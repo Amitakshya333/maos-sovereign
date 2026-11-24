@@ -1,0 +1,25 @@
+[package]
+name = "sovereign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sovereign"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+sovereign-types.workspace = true
+sovereign-safety = { path = "../sovereign-safety" }
+sovereign-llm = { path = "../sovereign-llm" }
+sovereign-agent = { path = "../sovereign-agent" }
+sovereign-kb = { path = "../sovereign-kb" }
+sovereign-ingest = { path = "../sovereign-ingest" }
+sovereign-office = { path = "../sovereign-office" }
+sovereign-sandbox = { path = "../sovereign-sandbox" }
+sovereign-netmon = { path = "../sovereign-netmon" }

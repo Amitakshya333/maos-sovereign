@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sovereign-types",
+    "crates/sovereign-safety",
+    "crates/sovereign-llm",
+    "crates/sovereign-agent",
+    "crates/sovereign",
+    "crates/sovereign-kb",
+    "crates/sovereign-ingest",
+    "crates/sovereign-office",
+    "crates/sovereign-sandbox",
+    "crates/sovereign-netmon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Amitakshya Sutar <CodeSplinter>"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+sovereign-types = { path = "crates/sovereign-types" }

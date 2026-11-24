@@ -1,0 +1,9 @@
+[package]
+name = "sovereign-netmon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+sovereign-types.workspace = true
