@@ -1,5 +1,13 @@
 # LEAD Status
 
+## 03:35 int-1 — DONE
+- Merged `dev/ingest` (`f0789e9`, I1–I5) cleanly into `main` (`merge --no-ff`, 46 files changed).
+- Ran `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **46 passed, 0 failed, 1 ignored** (`stage0_real_pdfium_and_oar_ocr_integration`), 0 clippy warnings.
+- Verified `web-gui npm run build` passes after integration.
+- Tagged `int-1` on `main`.
+### Decisions
+- Forwarded `ingest.md` C4 wiring interface notes and cleared a queued non-workspace `read_file` modal on `core` so CORE can integrate `int-1` and continue C1–C4 smoothly.
+
 ## 03:25 M3 — DONE
 - Built standalone thin Tauri v2 desktop wrapper in `desktop/src-tauri/` (`tauri 2.12.7`, `tauri-build 2.7.6`, `#![forbid(unsafe_code)]`, updater omitted/disabled).
 - Auto-checks `GET /api/health` on `127.0.0.1:7341`, auto-spawns `sovereign daemon` (via `Command::new(...).args(["daemon"])`, no shell strings) if offline, resolves `<data_dir>/daemon.token` from `sovereign.toml` / env / OS data dir, loads `http://127.0.0.1:7341/?token=<tok>` (or falls back to offline `desktop/fallback-dist/index.html`), and cleanly terminates any spawned daemon on exit.
