@@ -1,5 +1,12 @@
 # LEAD Status
 
+## 03:25 M3 — DONE
+- Built standalone thin Tauri v2 desktop wrapper in `desktop/src-tauri/` (`tauri 2.12.7`, `tauri-build 2.7.6`, `#![forbid(unsafe_code)]`, updater omitted/disabled).
+- Auto-checks `GET /api/health` on `127.0.0.1:7341`, auto-spawns `sovereign daemon` (via `Command::new(...).args(["daemon"])`, no shell strings) if offline, resolves `<data_dir>/daemon.token` from `sovereign.toml` / env / OS data dir, loads `http://127.0.0.1:7341/?token=<tok>` (or falls back to offline `desktop/fallback-dist/index.html`), and cleanly terminates any spawned daemon on exit.
+- Verified `cargo fmt --all`, `cargo clippy -- -D warnings`, `cargo test` (`2 passed; 0 failed`), and `cargo build` (`maos-sovereign-desktop.exe` built and linked on Windows).
+### Decisions
+- Placed `[workspace]` inside `desktop/src-tauri/Cargo.toml` so `desktop/` stays isolated from the root Rust workspace and `cargo test --workspace` on headless Linux/CI does not require GTK/WebKit system dev packages.
+
 ## 03:15 M2 — DONE
 - Built `web-gui/` (React 18 + Vite 6 + TypeScript, zero CDN/external URLs) implementing 3 operational views: Team Chat (persona roster, path attachments, SSE token/tool/approval/artifact cards), Knowledge Base (ingest + BM25/TagGraph search with `NEEDS REVIEW` badge), and Air-Gap & Audit Monitor (live socket table, hash-chain verify button).
 - Created standalone Node mock API (`web-gui/mock/server.mjs`) covering all `docs/API.md` endpoints, loopback Host/Origin checks, Bearer token auth, and real async approval gating over SSE.
