@@ -1,5 +1,23 @@
+#![forbid(unsafe_code)]
 //! PDFium text/raster + oar-ocr PP-OCRv5 + VLM tiled P&ID ingestion pipeline.
-//! INGEST implements I2 in this crate.
+
+pub mod ocr;
+pub mod pdf;
+pub mod pipeline;
+mod temp;
+pub mod vlm;
+
+pub use ocr::{OarOcrConfig, OarOcrEngine, DEFAULT_DET_LIMIT_SIDE_LEN, DEFAULT_DET_UNCLIP_RATIO};
+pub use pdf::{
+    PdfExtractor, PdfPageContent, PdfiumExtractor, DEFAULT_RENDER_TARGET_WIDTH,
+    DEFAULT_SPARSE_TEXT_THRESHOLD,
+};
+pub use pipeline::{IngestPipeline, IngestReport};
+pub use vlm::{
+    classify_drawing, filename_hints_drawing, format_vlm_kb_text, merge_tile_facts,
+    parse_vlm_tile_json, tile_and_describe_drawing, DrawingClassification, VlmTileFacts,
+    MAX_DRAWING_PROSE_CHARS, MIN_DRAWING_TAG_COUNT, VLM_TILE_PROMPT,
+};
 
 pub fn ingest_stub_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
