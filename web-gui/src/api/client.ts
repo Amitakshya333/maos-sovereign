@@ -1,0 +1,234 @@
+import type {
+  AuditEvent,
+  AuditVerifyResult,
+  BotPersona,
+  DaemonStatus,
+  KbHit,
+  NetmonSnapshot,
+} from '../types';
+
+const TOKEN_STORAGE_KEY = 'maos_sovereign_token';
+
+export function bootstrapSessionToken(): string {
+  const params = new URLSearchParams(window.location.search);
+  const urlToken = params.get('token')?.trim();
+  if (urlToken) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, urlToken);
+    params.delete('token');
+    const qs = params.toString();
+    const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+    return urlToken;
+  }
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+}
+
+export function setSessionToken(token: string): void {
+  sessionStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
+}
+
+export function getSessionToken(): string {
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = getSessionToken();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra,
+  };
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: authHeaders(init?.headers as Record<string, string> | undefined),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status}: ${body || res.statusText}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export async function fetchStatus(): Promise<DaemonStatus> {
+  return apiJson<DaemonStatus>('/api/status');
+}
+
+export async function fetchBots(): Promise<BotPersona[]> {
+  const data = await apiJson<{ bots: BotPersona[] }>('/api/bots');
+  return data.bots;
+}
+
+export async function submitApproval(id: string, allow: boolean): Promise<void> {
+  await apiJson(`/api/approvals/${encodeURIComponent(id)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allow }),
+  });
+}
+
+export async function searchKb(query: string, limit = 20): Promise<KbHit[]> {
+  const data = await apiJson<{ hits: KbHit[] }>(
+    `/api/kb/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+  );
+  return data.hits;
+}
+
+export async function ingestPath(
+  path: string,
+): Promise<{ ok: boolean; ingested_docs: number; requires_review_count?: number }> {
+  return apiJson('/api/kb/ingest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function fetchNetmon(): Promise<NetmonSnapshot> {
+  return apiJson<NetmonSnapshot>('/api/netmon');
+}
+
+export async function fetchAudit(since = 0): Promise<AuditEvent[]> {
+  const data = await apiJson<{ events: AuditEvent[] }>(`/api/audit?since=${since}`);
+  return data.events;
+}
+
+export async function verifyAudit(): Promise<AuditVerifyResult> {
+  return apiJson<AuditVerifyResult>('/api/audit/verify');
+}
+
+export async function downloadArtifact(id: string, filename: string): Promise<void> {
+  const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(`Artifact download failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export interface StreamHandlers {
+  onToken: (delta: string) => void;
+  onToolCall: (tc: { id: string; name: string; arguments: Record<string, unknown> }) => void;
+  onApprovalRequired: (req: {
+    id: string;
+    tool: string;
+    args: Record<string, unknown>;
+    risk: string;
+  }) => void;
+  onArtifact: (art: {
+    id: string;
+    kind: 'xlsx' | 'docx' | 'pptx' | 'png' | 'text';
+    path: string;
+    sha256: string;
+  }) => void;
+  onDone: (meta: { summary?: string; model_used?: string; audit_seq?: number }) => void;
+  onError: (err: { code?: string; message: string }) => void;
+}
+
+export async function streamChat(
+  bot: string,
+  message: string,
+  attachments: string[],
+  handlers: StreamHandlers,
+): Promise<void> {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ bot, message, attachments }),
+  });
+
+  if (!res.ok || !res.body) {
+    const errText = await res.text().catch(() => res.statusText);
+    handlers.onError({ code: `http_${res.status}`, message: errText || 'Chat request failed' });
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const dispatchFrame = (frame: string) => {
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    switch (eventName) {
+      case 'token':
+        handlers.onToken(String(payload.delta ?? ''));
+        break;
+      case 'tool_call':
+        handlers.onToolCall({
+          id: String(payload.id ?? ''),
+          name: String(payload.name ?? ''),
+          arguments: (payload.arguments as Record<string, unknown>) ?? {},
+        });
+        break;
+      case 'approval_required':
+        handlers.onApprovalRequired({
+          id: String(payload.id ?? ''),
+          tool: String(payload.tool ?? ''),
+          args: (payload.args as Record<string, unknown>) ?? {},
+          risk: String(payload.risk ?? 'medium'),
+        });
+        break;
+      case 'artifact':
+        handlers.onArtifact({
+          id: String(payload.id ?? ''),
+          kind: (payload.kind as 'xlsx' | 'docx' | 'pptx' | 'png' | 'text') ?? 'text',
+          path: String(payload.path ?? ''),
+          sha256: String(payload.sha256 ?? ''),
+        });
+        break;
+      case 'done':
+        handlers.onDone({
+          summary: payload.summary ? String(payload.summary) : undefined,
+          model_used: payload.model_used ? String(payload.model_used) : undefined,
+          audit_seq: typeof payload.audit_seq === 'number' ? payload.audit_seq : undefined,
+        });
+        break;
+      case 'error':
+        handlers.onError({
+          code: payload.code ? String(payload.code) : undefined,
+          message: String(payload.message ?? 'Unknown error'),
+        });
+        break;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      if (part.trim()) dispatchFrame(part);
+    }
+  }
+  if (buffer.trim()) {
+    dispatchFrame(buffer);
+  }
+}

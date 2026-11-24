@@ -1,5 +1,11 @@
 # LEAD Status
 
+## 03:15 M2 — DONE
+- Built `web-gui/` (React 18 + Vite 6 + TypeScript, zero CDN/external URLs) implementing 3 operational views: Team Chat (persona roster, path attachments, SSE token/tool/approval/artifact cards), Knowledge Base (ingest + BM25/TagGraph search with `NEEDS REVIEW` badge), and Air-Gap & Audit Monitor (live socket table, hash-chain verify button).
+- Created standalone Node mock API (`web-gui/mock/server.mjs`) covering all `docs/API.md` endpoints, loopback Host/Origin checks, Bearer token auth, and real async approval gating over SSE.
+- Verified `npm install && npm run build` (`dist/index.html` 0.43 kB, `dist/assets/*.js` 163.48 kB, `dist/assets/*.css` 6.24 kB, zero external URLs) and mock server smoke tests (`/api/health`, 401 auth rejection, `/api/bots`, SSE `/api/chat`, `/api/audit/verify`).
+- Note for CORE C4: `web-gui/dist/` builds cleanly with `npm run build`; daemon (`sovereign-agent` / `sovereign`) can serve static assets from `web-gui/dist/` (relative `./assets/...`, `base: './'` set in `vite.config.ts`).
+
 ## 03:11 M1 — DONE
 - Created 3-OS matrix CI workflow `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (no `--ignored`), and `web-gui` `npm ci && npm run build`.
 - Validated YAML syntax cleanly locally.

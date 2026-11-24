@@ -1,0 +1,337 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+
+const PORT = Number(process.env.PORT ?? 7341);
+const HOST = process.env.HOST ?? '127.0.0.1';
+const TOKEN = process.env.MOCK_TOKEN ?? 'demo-token';
+const ALLOW_LAN = process.env.ALLOW_LAN === '1';
+
+const BOTS = [
+  {
+    id: 'lead',
+    name: 'Ring Lead',
+    description: 'Auto-routes tasks by intent and coordinates deliverables.',
+    model_role: 'reasoning',
+    tools: ['kb_search', 'read_file', 'write_file', 'run_sandbox', 'make_xlsx', 'make_docx', 'make_pptx'],
+  },
+  {
+    id: 'analyst',
+    name: 'Plant Analyst',
+    description: 'Cross-checks inspection logs, OCR outputs, and P&IDs against SOP thresholds.',
+    model_role: 'reasoning',
+    tools: ['kb_search', 'read_file', 'inspect_image', 'run_sandbox', 'verify_calculation'],
+  },
+  {
+    id: 'drafter',
+    name: 'Deliverable Drafter',
+    description: 'Produces xlsx workbooks with charts, docx approval notes, and pptx briefs.',
+    model_role: 'code',
+    tools: ['kb_search', 'make_xlsx', 'make_docx', 'make_pptx', 'write_file'],
+  },
+  {
+    id: 'reviewer',
+    name: 'QA Reviewer',
+    description: 'Verifies numbers, calculations, and audit citations before sign-off.',
+    model_role: 'reasoning',
+    tools: ['kb_search', 'read_file', 'verify_calculation'],
+  },
+];
+
+const KB_DOCS = [
+  {
+    doc_id: 'doc_sop_p12',
+    chunk_id: 'chk_1',
+    text: 'Pump P-12 normal bearing vibration <= 4.5 mm/s RMS; alarm >= 7.1 mm/s; trip >= 11.2 mm/s per SOP-P12-REV4.',
+    score: 0.048,
+    source_path: 'demo/industrial/sop_pump_p12_monitoring.md',
+    page: 1,
+    requires_review: false,
+  },
+  {
+    doc_id: 'doc_scan_p12',
+    chunk_id: 'chk_2',
+    text: 'Inspection scan OCR: Bearing DE peak velocity measured 8.4 mm/s during 14:30 run; recommend seal check.',
+    score: 0.039,
+    source_path: 'demo/industrial/pump_p12_inspection_scan.png',
+    page: 1,
+    requires_review: true,
+  },
+];
+
+const ARTIFACTS = new Map([
+  [
+    'art_p12_mock',
+    {
+      id: 'art_p12_mock',
+      kind: 'text',
+      filename: 'p12_vibration_summary.txt',
+      path: 'artifacts/p12_vibration_summary.txt',
+      body: 'MAOS Sovereign Mock Deliverable\nPump: P-12\nMeasured Vibration: 8.4 mm/s RMS (Alarm >= 7.1 mm/s)\nAction: Schedule bearing inspection.\n',
+    },
+  ],
+]);
+
+const PENDING_APPROVALS = new Map();
+const AUDIT_LOG = [
+  {
+    seq: 1,
+    ts: '2026-11-25T03:00:00Z',
+    event: { kind: 'daemon_started', mode: 'mock', bind: `${HOST}:${PORT}` },
+    prev_hash: '0'.repeat(64),
+    hash: crypto.createHash('sha256').update('mock-init-1').digest('hex'),
+  },
+];
+
+function appendAudit(event) {
+  const prev = AUDIT_LOG[AUDIT_LOG.length - 1];
+  const seq = prev.seq + 1;
+  const ts = new Date().toISOString();
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${prev.hash}|${seq}|${ts}|${JSON.stringify(event)}`)
+    .digest('hex');
+  const entry = { seq, ts, event, prev_hash: prev.hash, hash };
+  AUDIT_LOG.push(entry);
+  return entry;
+}
+
+function isLoopbackHostHeader(value) {
+  if (!value) return false;
+  const lower = String(value).toLowerCase();
+  return lower.startsWith('127.0.0.1') || lower.startsWith('localhost') || lower.startsWith('[::1]');
+}
+
+function checkSecurity(req, res, requireAuth) {
+  if (!ALLOW_LAN) {
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'forbidden_host' }));
+      return false;
+    }
+    const origin = req.headers.origin;
+    if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'forbidden_origin' }));
+      return false;
+    }
+  }
+
+  if (requireAuth) {
+    const auth = req.headers.authorization ?? '';
+    if (auth !== `Bearer ${TOKEN}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return false;
+    }
+  }
+  return true;
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(data));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function writeSse(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
+  const path = url.pathname;
+
+  if (req.method === 'GET' && path === '/api/health') {
+    if (!checkSecurity(req, res, false)) return;
+    return sendJson(res, 200, {
+      status: 'ok',
+      version: '0.1.0-mock',
+      mode: ALLOW_LAN ? 'lan' : 'loopback',
+    });
+  }
+
+  if (!path.startsWith('/api/')) {
+    return sendJson(res, 404, { error: 'not_found', hint: 'Run Vite dev server for static UI' });
+  }
+
+  if (!checkSecurity(req, res, true)) return;
+
+  if (req.method === 'GET' && path === '/api/status') {
+    return sendJson(res, 200, {
+      model_resident: 'qwen2.5-coder-7b (mock)',
+      model_role: 'code',
+      gpu_queue_depth: 0,
+      vram_used_mb: 5824,
+      vram_total_mb: 8188,
+      net_status: { status: 'clean' },
+      audit_ok: true,
+      sandbox_tier: 'appcontainer-mock',
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/bots') {
+    return sendJson(res, 200, { bots: BOTS });
+  }
+
+  if (req.method === 'GET' && path === '/api/kb/search') {
+    const q = (url.searchParams.get('q') ?? '').toLowerCase();
+    const limit = Number(url.searchParams.get('limit') ?? 10);
+    const hits = KB_DOCS.filter(
+      (d) =>
+        !q ||
+        d.text.toLowerCase().includes(q) ||
+        d.source_path.toLowerCase().includes(q),
+    ).slice(0, limit);
+    return sendJson(res, 200, { hits });
+  }
+
+  if (req.method === 'POST' && path === '/api/kb/ingest') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    appendAudit({ kind: 'kb_ingest', path: String(body.path ?? '') });
+    return sendJson(res, 200, { ok: true, ingested_docs: 2, requires_review_count: 1 });
+  }
+
+  if (req.method === 'GET' && path === '/api/netmon') {
+    return sendJson(res, 200, {
+      root_pid: process.pid,
+      net_status: { status: 'clean' },
+      observations: [],
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/audit') {
+    const since = Number(url.searchParams.get('since') ?? 0);
+    return sendJson(res, 200, {
+      events: AUDIT_LOG.filter((e) => e.seq >= since),
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/audit/verify') {
+    return sendJson(res, 200, {
+      ok: true,
+      checked_events: AUDIT_LOG.length,
+      error: null,
+    });
+  }
+
+  if (req.method === 'GET' && path.startsWith('/api/artifacts/')) {
+    const id = decodeURIComponent(path.slice('/api/artifacts/'.length));
+    const art = ARTIFACTS.get(id);
+    if (!art) return sendJson(res, 404, { error: 'artifact_not_found' });
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${art.filename}"`,
+    });
+    return res.end(art.body);
+  }
+
+  if (req.method === 'POST' && path.startsWith('/api/approvals/')) {
+    const id = decodeURIComponent(path.slice('/api/approvals/'.length));
+    const body = await readJsonBody(req).catch(() => ({ allow: false }));
+    const allow = Boolean(body.allow);
+    appendAudit({ kind: 'approval_decision', id, allow });
+    const resolver = PENDING_APPROVALS.get(id);
+    if (resolver) {
+      PENDING_APPROVALS.delete(id);
+      resolver(allow);
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      id,
+      decision: allow ? 'allowed' : 'denied',
+    });
+  }
+
+  if (req.method === 'POST' && path === '/api/chat') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const bot = String(body.bot ?? 'lead');
+    const message = String(body.message ?? '');
+    const needApproval = /\b(write|approve|export|spreadsheet|xlsx)\b/i.test(message);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+
+    writeSse(res, 'tool_call', {
+      id: `tc_${Date.now()}`,
+      name: 'kb_search',
+      arguments: { query: message.slice(0, 64) || 'P-12' },
+    });
+    writeSse(res, 'token', {
+      delta: `[${bot}] Checked local knowledge base for "${message}".\n`,
+    });
+
+    if (needApproval && url.searchParams.get('no_wait') !== '1') {
+      const aprId = `apr_${Date.now()}`;
+      writeSse(res, 'approval_required', {
+        id: aprId,
+        tool: 'write_file',
+        args: { path: 'artifacts/p12_vibration_summary.txt' },
+        risk: 'medium',
+      });
+
+      const decision = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          PENDING_APPROVALS.delete(aprId);
+          resolve(false);
+        }, 12000);
+        PENDING_APPROVALS.set(aprId, (allow) => {
+          clearTimeout(timer);
+          resolve(allow);
+        });
+      });
+
+      if (!decision) {
+        writeSse(res, 'token', { delta: 'Write action was denied or timed out.\n' });
+        const audit = appendAudit({ kind: 'chat_done', bot, approved: false });
+        writeSse(res, 'done', {
+          summary: 'Action skipped after approval gate.',
+          model_used: 'qwen2.5-coder-7b (mock)',
+          audit_seq: audit.seq,
+        });
+        return res.end();
+      }
+    }
+
+    const art = ARTIFACTS.get('art_p12_mock');
+    const sha256 = crypto.createHash('sha256').update(art.body).digest('hex');
+    writeSse(res, 'artifact', {
+      id: art.id,
+      kind: art.kind,
+      path: art.path,
+      sha256,
+    });
+    writeSse(res, 'token', {
+      delta: 'Finding: Pump P-12 scan reports 8.4 mm/s vs SOP alarm threshold 7.1 mm/s.',
+    });
+    const audit = appendAudit({ kind: 'chat_done', bot, approved: true });
+    writeSse(res, 'done', {
+      summary: 'Completed mock grounded run.',
+      model_used: 'qwen2.5-coder-7b (mock)',
+      audit_seq: audit.seq,
+    });
+    return res.end();
+  }
+
+  return sendJson(res, 404, { error: 'unknown_endpoint' });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`MAOS Sovereign mock API listening at http://${HOST}:${PORT} (token=${TOKEN})`);
+});
