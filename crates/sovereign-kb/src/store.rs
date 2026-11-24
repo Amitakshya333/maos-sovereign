@@ -1,0 +1,578 @@
+//! SQLite-backed FTS5 + vector cosine + deterministic tag graph knowledge base.
+
+use crate::chunker::{chunk_text, ChunkConfig};
+use crate::embedder::{
+    cosine_similarity, decode_f32_le, encode_f32_le, Embedder, OnnxMiniLmEmbedder,
+};
+use crate::fts::sanitize_fts5_query;
+use crate::tags::extract_tags;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sovereign_types::{KbDocInput, KbHit, KbStore, Result, SovereignError};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Reciprocal Rank Fusion constant (`k = 60`).
+pub const RRF_K: f64 = 60.0;
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS docs (
+    doc_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    page INTEGER,
+    requires_review INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES docs(doc_id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    page INTEGER,
+    requires_review INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    doc_id UNINDEXED,
+    chunk_id UNINDEXED,
+    page UNINDEXED,
+    text,
+    tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS vectors (
+    chunk_id TEXT PRIMARY KEY REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+    dims INTEGER NOT NULL,
+    embedding BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS entities (
+    tag TEXT PRIMARY KEY,
+    kind TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS edges (
+    src_tag TEXT NOT NULL,
+    rel TEXT NOT NULL,
+    dst_tag TEXT NOT NULL,
+    source_doc_id TEXT NOT NULL,
+    PRIMARY KEY (src_tag, rel, dst_tag, source_doc_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_tag);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_tag);
+"#;
+
+/// Entity stored in the `entities` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entity {
+    pub tag: String,
+    pub kind: String,
+}
+
+/// Directed or co-occurrence edge stored in the `edges` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub src_tag: String,
+    pub rel: String,
+    pub dst_tag: String,
+    pub source_doc_id: String,
+}
+
+impl GraphEdge {
+    /// Return the other endpoint of this edge given `tag` (case-insensitive).
+    pub fn peer(&self, tag: &str) -> &str {
+        if self.src_tag.eq_ignore_ascii_case(tag) {
+            &self.dst_tag
+        } else {
+            &self.src_tag
+        }
+    }
+}
+
+/// Thread-safe embedded SQLite FTS5 + vector cosine + tag graph store.
+pub struct SqliteKbStore {
+    conn: Mutex<Connection>,
+    embedder: Arc<dyn Embedder>,
+    chunk_config: ChunkConfig,
+}
+
+impl SqliteKbStore {
+    /// Open or create a persistent SQLite KB database at `path`.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    SovereignError::Io(format!(
+                        "failed to create KB directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let conn = Connection::open(path).map_err(sqlite_err)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
+            .map_err(sqlite_err)?;
+        Self::from_connection(conn)
+    }
+
+    /// Open an isolated in-memory SQLite KB database (useful for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self> {
+        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            embedder: Arc::new(OnnxMiniLmEmbedder::default()),
+            chunk_config: ChunkConfig::default(),
+        })
+    }
+
+    /// Override the embedding provider (defaults to `OnnxMiniLmEmbedder`).
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = embedder;
+        self
+    }
+
+    /// Override chunking window/overlap parameters.
+    pub fn with_chunk_config(mut self, chunk_config: ChunkConfig) -> Self {
+        self.chunk_config = chunk_config;
+        self
+    }
+
+    /// Directly store a vector embedding for an existing `chunk_id` (useful for testing hybrid RRF).
+    pub fn store_chunk_vector(&self, chunk_id: &str, embedding: &[f32]) -> Result<()> {
+        if embedding.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "embedding vector must not be empty".into(),
+            ));
+        }
+        let blob = encode_f32_le(embedding);
+        let dims = embedding.len() as i64;
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "INSERT OR REPLACE INTO vectors (chunk_id, dims, embedding)
+                 SELECT chunk_id, ?2, ?3 FROM chunks WHERE chunk_id = ?1",
+                params![chunk_id, dims, blob],
+            )
+            .map_err(sqlite_err)?;
+        if affected == 0 {
+            return Err(SovereignError::InvalidInput(format!(
+                "unknown chunk_id '{chunk_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// List all `chunk_id` values belonging to `doc_id` in chunk order.
+    pub fn get_chunk_ids_for_doc(&self, doc_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT chunk_id FROM chunks WHERE doc_id = ?1 ORDER BY chunk_index ASC")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![doc_id], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Fetch an entity from the `entities` table by tag name.
+    pub fn get_entity(&self, tag: &str) -> Result<Option<Entity>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT tag, kind FROM entities WHERE UPPER(tag) = UPPER(?1)",
+            params![tag],
+            |row| {
+                Ok(Entity {
+                    tag: row.get(0)?,
+                    kind: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    /// Return all graph edges incident to `tag` (`src_tag` or `dst_tag`, case-insensitive).
+    pub fn graph_neighbors(&self, tag: &str) -> Result<Vec<GraphEdge>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT src_tag, rel, dst_tag, source_doc_id
+                 FROM edges
+                 WHERE UPPER(src_tag) = UPPER(?1) OR UPPER(dst_tag) = UPPER(?1)
+                 ORDER BY rel ASC, src_tag ASC, dst_tag ASC, source_doc_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![tag], |row| {
+                Ok(GraphEdge {
+                    src_tag: row.get(0)?,
+                    rel: row.get(1)?,
+                    dst_tag: row.get(2)?,
+                    source_doc_id: row.get(3)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Perform vector cosine similarity search over stored chunk embeddings.
+    pub fn search_vectors(&self, query_vec: &[f32], limit: usize) -> Result<Vec<KbHit>> {
+        if limit == 0 || query_vec.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut hits = search_vectors_inner(&conn, query_vec, limit)?;
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Hybrid Reciprocal Rank Fusion (`k = 60`) search combining FTS5 BM25 and vector cosine
+    /// similarity when `query_vec` is `Some` and stored vectors exist.
+    pub fn search_hybrid_with_vector(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let candidate_limit = limit.saturating_mul(4).max(20);
+        let conn = self.lock_conn()?;
+
+        let fts_hits = match sanitize_fts5_query(query) {
+            Some(fts_query) => search_fts_inner(&conn, &fts_query, candidate_limit)?,
+            None => Vec::new(),
+        };
+
+        let vec_hits = match query_vec {
+            Some(qv) if !qv.is_empty() => search_vectors_inner(&conn, qv, candidate_limit)?,
+            _ => Vec::new(),
+        };
+
+        Ok(fuse_rrf(fts_hits, vec_hits, limit))
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| SovereignError::Internal("KB SQLite mutex poisoned".into()))
+    }
+}
+
+impl KbStore for SqliteKbStore {
+    fn ingest_text(&self, doc: &KbDocInput) -> Result<String> {
+        let doc_sha = compute_doc_sha256(doc);
+        let doc_id = doc_sha.clone();
+        let chunks = chunk_text(&doc.text, doc.page, doc.requires_review, &self.chunk_config);
+
+        // Precompute optional embeddings outside the SQLite lock.
+        let mut chunk_embeddings: Vec<Option<Vec<f32>>> = Vec::with_capacity(chunks.len());
+        let mut embedder_unavailable = false;
+        for chunk in &chunks {
+            if embedder_unavailable {
+                chunk_embeddings.push(None);
+                continue;
+            }
+            match self.embedder.embed(&chunk.text) {
+                Ok(vec) if !vec.is_empty() => chunk_embeddings.push(Some(vec)),
+                Ok(_) => chunk_embeddings.push(None),
+                Err(SovereignError::Unavailable(msg)) => {
+                    tracing::warn!(
+                        target: "sovereign_kb::store",
+                        "Embedding skipped during ingest ({msg}); storing FTS5 + graph only"
+                    );
+                    embedder_unavailable = true;
+                    chunk_embeddings.push(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let title_tags = extract_tags(&doc.title);
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        // Make re-ingestion of the exact same document idempotent.
+        tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![&doc_id])
+            .map_err(sqlite_err)?;
+        tx.execute(
+            "DELETE FROM edges WHERE source_doc_id = ?1",
+            params![&doc_id],
+        )
+        .map_err(sqlite_err)?;
+        tx.execute("DELETE FROM docs WHERE doc_id = ?1", params![&doc_id])
+            .map_err(sqlite_err)?;
+
+        tx.execute(
+            "INSERT INTO docs (doc_id, title, source_path, page, requires_review, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &doc_id,
+                &doc.title,
+                &doc.source_path,
+                doc.page.map(i64::from),
+                i64::from(doc.requires_review),
+                &doc_sha,
+            ],
+        )
+        .map_err(sqlite_err)?;
+
+        let mut doc_tag_names = BTreeSet::new();
+        for tt in &title_tags {
+            tx.execute(
+                "INSERT OR IGNORE INTO entities (tag, kind) VALUES (?1, ?2)",
+                params![&tt.tag, tt.kind.as_str()],
+            )
+            .map_err(sqlite_err)?;
+            doc_tag_names.insert(tt.tag.clone());
+        }
+
+        for (chunk, maybe_vec) in chunks.iter().zip(chunk_embeddings) {
+            let chunk_id = format!("{doc_id}:{}", chunk.chunk_index);
+            let page_i64 = chunk.page.map(i64::from);
+
+            tx.execute(
+                "INSERT INTO chunks (chunk_id, doc_id, chunk_index, page, requires_review, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &chunk_id,
+                    &doc_id,
+                    chunk.chunk_index as i64,
+                    page_i64,
+                    i64::from(chunk.requires_review),
+                    &chunk.text,
+                ],
+            )
+            .map_err(sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO chunks_fts (doc_id, chunk_id, page, text)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&doc_id, &chunk_id, page_i64, &chunk.text],
+            )
+            .map_err(sqlite_err)?;
+
+            if let Some(vec) = maybe_vec {
+                let dims = vec.len() as i64;
+                let blob = encode_f32_le(&vec);
+                tx.execute(
+                    "INSERT INTO vectors (chunk_id, dims, embedding) VALUES (?1, ?2, ?3)",
+                    params![&chunk_id, dims, blob],
+                )
+                .map_err(sqlite_err)?;
+            }
+
+            let chunk_tags = extract_tags(&chunk.text);
+            for ct in &chunk_tags {
+                tx.execute(
+                    "INSERT OR IGNORE INTO entities (tag, kind) VALUES (?1, ?2)",
+                    params![&ct.tag, ct.kind.as_str()],
+                )
+                .map_err(sqlite_err)?;
+                doc_tag_names.insert(ct.tag.clone());
+            }
+
+            // Deterministic co-occurrence edges between distinct tags in the same chunk.
+            for i in 0..chunk_tags.len() {
+                for j in (i + 1)..chunk_tags.len() {
+                    let a = &chunk_tags[i].tag;
+                    let b = &chunk_tags[j].tag;
+                    let (src, dst) = if a < b { (a, b) } else { (b, a) };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges (src_tag, rel, dst_tag, source_doc_id)
+                         VALUES (?1, 'CO_OCCURS', ?2, ?3)",
+                        params![src, dst, &doc_id],
+                    )
+                    .map_err(sqlite_err)?;
+                }
+            }
+        }
+
+        // Record MENTIONS edges from the document (and any title-level SOP/doc tag) to all extracted tags.
+        for tag in &doc_tag_names {
+            tx.execute(
+                "INSERT OR IGNORE INTO edges (src_tag, rel, dst_tag, source_doc_id)
+                 VALUES (?1, 'MENTIONS', ?2, ?3)",
+                params![&doc_id, tag, &doc_id],
+            )
+            .map_err(sqlite_err)?;
+
+            for tt in &title_tags {
+                if &tt.tag != tag {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges (src_tag, rel, dst_tag, source_doc_id)
+                         VALUES (?1, 'MENTIONS', ?2, ?3)",
+                        params![&tt.tag, tag, &doc_id],
+                    )
+                    .map_err(sqlite_err)?;
+                }
+            }
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(doc_id)
+    }
+
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<KbHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vec = match self.embedder.embed(query) {
+            Ok(v) if !v.is_empty() => Some(v),
+            Ok(_) => None,
+            Err(SovereignError::Unavailable(msg)) => {
+                tracing::warn!(
+                    target: "sovereign_kb::store",
+                    "Embedder unavailable during search ({msg}); using FTS5-only ranking"
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        self.search_hybrid_with_vector(query, query_vec.as_deref(), limit)
+    }
+}
+
+fn search_fts_inner(conn: &Connection, fts_query: &str, limit: usize) -> Result<Vec<KbHit>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.doc_id, f.chunk_id, f.text, bm25(chunks_fts) AS bm25_score,
+                    d.source_path, c.page, c.requires_review
+             FROM chunks_fts f
+             JOIN chunks c ON c.chunk_id = f.chunk_id
+             JOIN docs d ON d.doc_id = f.doc_id
+             WHERE chunks_fts MATCH ?1
+             ORDER BY bm25(chunks_fts) ASC, c.chunk_index ASC
+             LIMIT ?2",
+        )
+        .map_err(sqlite_err)?;
+
+    let rows = stmt
+        .query_map(params![fts_query, limit as i64], |row| {
+            let page_opt: Option<i64> = row.get(5)?;
+            let req_review: i64 = row.get(6)?;
+            let raw_bm25: f64 = row.get(3)?;
+            Ok(KbHit {
+                doc_id: row.get(0)?,
+                chunk_id: row.get(1)?,
+                text: row.get(2)?,
+                score: -raw_bm25,
+                source_path: row.get(4)?,
+                page: page_opt.and_then(|p| u32::try_from(p).ok()),
+                requires_review: req_review != 0,
+            })
+        })
+        .map_err(sqlite_err)?;
+
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_err)
+}
+
+fn search_vectors_inner(conn: &Connection, query_vec: &[f32], limit: usize) -> Result<Vec<KbHit>> {
+    let target_dims = query_vec.len() as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.doc_id, c.chunk_id, c.text, d.source_path, c.page, c.requires_review, v.embedding
+             FROM vectors v
+             JOIN chunks c ON c.chunk_id = v.chunk_id
+             JOIN docs d ON d.doc_id = c.doc_id
+             WHERE v.dims = ?1",
+        )
+        .map_err(sqlite_err)?;
+
+    let mut scored = Vec::new();
+    let mut rows = stmt.query(params![target_dims]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let blob: Vec<u8> = row.get(6).map_err(sqlite_err)?;
+        let emb = decode_f32_le(&blob)?;
+        let sim = f64::from(cosine_similarity(query_vec, &emb));
+        let page_opt: Option<i64> = row.get(4).map_err(sqlite_err)?;
+        let req_review: i64 = row.get(5).map_err(sqlite_err)?;
+        scored.push(KbHit {
+            doc_id: row.get(0).map_err(sqlite_err)?,
+            chunk_id: row.get(1).map_err(sqlite_err)?,
+            text: row.get(2).map_err(sqlite_err)?,
+            score: sim,
+            source_path: row.get(3).map_err(sqlite_err)?,
+            page: page_opt.and_then(|p| u32::try_from(p).ok()),
+            requires_review: req_review != 0,
+        });
+    }
+
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    scored.truncate(limit);
+    Ok(scored)
+}
+
+fn fuse_rrf(fts_hits: Vec<KbHit>, vec_hits: Vec<KbHit>, limit: usize) -> Vec<KbHit> {
+    let mut fused: HashMap<String, KbHit> = HashMap::new();
+
+    for (rank, mut hit) in fts_hits.into_iter().enumerate() {
+        let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+        hit.score = rrf;
+        fused.insert(hit.chunk_id.clone(), hit);
+    }
+
+    for (rank, mut hit) in vec_hits.into_iter().enumerate() {
+        let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+        match fused.get_mut(&hit.chunk_id) {
+            Some(existing) => existing.score += rrf,
+            None => {
+                hit.score = rrf;
+                fused.insert(hit.chunk_id.clone(), hit);
+            }
+        }
+    }
+
+    let mut out: Vec<KbHit> = fused.into_values().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    out.truncate(limit);
+    out
+}
+
+fn compute_doc_sha256(doc: &KbDocInput) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(doc.title.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(doc.source_path.as_bytes());
+    hasher.update([0u8]);
+    if let Some(page) = doc.page {
+        hasher.update(page.to_le_bytes());
+    }
+    hasher.update([0u8]);
+    hasher.update([u8::from(doc.requires_review)]);
+    hasher.update([0u8]);
+    hasher.update(doc.text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn sqlite_err(err: rusqlite::Error) -> SovereignError {
+    SovereignError::Internal(format!("sqlite error: {err}"))
+}
