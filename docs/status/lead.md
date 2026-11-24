@@ -1,5 +1,14 @@
 # LEAD Status
 
+## 03:11 M1 — DONE
+- Created 3-OS matrix CI workflow `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (no `--ignored`), and `web-gui` `npm ci && npm run build`.
+- Validated YAML syntax cleanly locally.
+### Requests
+- None pending.
+### Decisions
+- Applied `-D warnings` strictly to `cargo clippy` rather than global `RUSTFLAGS` so upstream dependency updates do not trip non-clippy warnings during `cargo test`.
+- Guarded `web-gui` CI steps cleanly on `web-gui/package-lock.json` presence until M2 lands.
+
 ## 03:08 M0 — DONE
 - Computed exact SHA-256 + byte sizes for all Stage 0 assets (`docs/ASSETS.md`, `sovereign.example.toml`).
 - Scaffolded `Cargo.toml` workspace (resolver 2, edition 2021) + all 10 crates + `sovereign-types` v0 traits/structs + `docs/API.md` + `.gitignore`.
