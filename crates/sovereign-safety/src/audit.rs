@@ -1,30 +1,39 @@
-//! Append-only JSONL SHA-256 hash-chained audit ledger (`AuditLog` / `AuditChain`).
+//! Append-only JSONL HMAC-SHA256 hash-chained audit ledger (`AuditLog` / `AuditChain`).
 //!
 //! Guarantees:
 //! - **Single writer:** one dedicated OS thread owns the append `File` handle and `audit.head`
 //!   checkpoint; callers submit commands over an `std::sync::mpsc` channel and wait for the
 //!   persisted `AuditEvent`.
+//! - **Keyed HMAC-SHA256 chain:** each entry is authenticated with an HMAC-SHA256 key stored
+//!   outside `data_dir` (DPAPI-sealed on Windows, `0600` file on Unix), preventing an attacker
+//!   with write access to `audit.jsonl`/`audit.head` from forging a valid chain.
 //! - **Credential redaction:** all event payloads pass through [`crate::redaction::redact_value`]
-//!   prior to SHA-256 hashing and disk persistence.
+//!   prior to HMAC computation and disk persistence.
 //! - **Monotonic `seq` across restarts:** reloads the existing chain and companion `audit.head`
 //!   checkpoint on `open()` so subsequent appends continue monotonically (`seq == 0` starts with
 //!   [`GENESIS_PREV_HASH`]).
-//! - **Tamper + tail-truncation detection:** `verify()` checks canonical SHA-256 hashes, `seq`
-//!   continuity, `prev_hash` links, line termination, and the companion `audit.head` checkpoint
-//!   (`event_count`, `last_seq`, `last_hash`, `byte_len`).
+//! - **Tamper + tail-truncation + key-loss detection:** `verify()` reports
+//!   [`AuditVerifyStatus::KeyMissing`] distinctly from [`AuditVerifyStatus::Tampered`], while
+//!   `verify_incremental()` keeps `/api/status` O(1) when steady-state and O(delta) on new tail
+//!   writes.
 
 use crate::evidence::canonical_json;
+use crate::key_protect::{
+    create_and_store_key, default_key_path_for_audit_dir, ensure_key_outside_dir,
+    load_existing_key, KeyLoadResult,
+};
 use crate::redaction::redact_value;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sovereign_types::{AuditEvent, Result, SovereignError};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::UNIX_EPOCH;
 
 /// Canonical genesis `prev_hash` for `seq == 0` (64 lowercase hex zeros).
 pub const GENESIS_PREV_HASH: &str =
@@ -34,11 +43,24 @@ const HEAD_SCHEMA_VERSION: u32 = 1;
 const AUDIT_LOG_FILENAME: &str = "audit.jsonl";
 const AUDIT_HEAD_FILENAME: &str = "audit.head";
 
+/// Distinct outcome category for audit verification (`key_missing` vs `tampered`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditVerifyStatus {
+    #[default]
+    Verified,
+    KeyMissing,
+    Tampered,
+    IoError,
+}
+
 /// Verification summary returned by [`AuditLog::verify`] and [`verify_audit_dir`],
 /// matching `/api/audit/verify` in `docs/API.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditVerifyReport {
     pub ok: bool,
+    #[serde(default)]
+    pub status: AuditVerifyStatus,
     pub checked_events: u64,
     pub error: Option<String>,
 }
@@ -54,13 +76,62 @@ pub struct AuditHead {
     pub byte_len: u64,
 }
 
-/// Compute the deterministic SHA-256 hash for an [`AuditEvent`] using canonical JSON.
-pub fn hash_audit_event(seq: u64, ts: &str, event: &serde_json::Value, prev_hash: &str) -> String {
+/// Compute RFC 2104 HMAC-SHA256 over `message` using `key`.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let mut h = Sha256::new();
+        h.update(key);
+        let digest = h.finalize();
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&out);
+    tag
+}
+
+/// Compute the deterministic HMAC-SHA256 tag for an [`AuditEvent`] using canonical JSON.
+pub fn hash_audit_event_keyed(
+    key: &[u8; 32],
+    seq: u64,
+    ts: &str,
+    event: &serde_json::Value,
+    prev_hash: &str,
+) -> String {
     let canonical_event = canonical_json(event);
     let payload = format!("{prev_hash}|{seq}|{ts}|{canonical_event}");
-    let mut hasher = Sha256::new();
-    hasher.update(payload.as_bytes());
-    hex::encode(hasher.finalize())
+    hex::encode(hmac_sha256(key, payload.as_bytes()))
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
 }
 
 enum WriterCmd {
@@ -69,6 +140,9 @@ enum WriterCmd {
         reply: SyncSender<Result<AuditEvent>>,
     },
     Verify {
+        reply: SyncSender<AuditVerifyReport>,
+    },
+    VerifyIncremental {
         reply: SyncSender<AuditVerifyReport>,
     },
     EventsSince {
@@ -80,14 +154,18 @@ enum WriterCmd {
 struct WriterState {
     audit_path: PathBuf,
     head_path: PathBuf,
+    key_path: PathBuf,
+    hmac_key: Option<[u8; 32]>,
     file: Option<File>,
     next_seq: u64,
     last_hash: String,
     byte_len: u64,
+    last_mtime_nanos: Option<u128>,
     corrupt_reason: Option<String>,
+    corrupt_status: Option<AuditVerifyStatus>,
 }
 
-/// Thread-safe, `Clone + Send + Sync` handle to an append-only hash-chained audit ledger
+/// Thread-safe, `Clone + Send + Sync` handle to an append-only HMAC-chained audit ledger
 /// backed by a single dedicated writer thread.
 #[derive(Clone)]
 pub struct AuditLog {
@@ -100,6 +178,7 @@ pub type AuditChain = AuditLog;
 struct AuditLogInner {
     audit_path: PathBuf,
     head_path: PathBuf,
+    key_path: PathBuf,
     tx: Mutex<Option<Sender<WriterCmd>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -122,30 +201,66 @@ impl std::fmt::Debug for AuditLog {
         f.debug_struct("AuditLog")
             .field("audit_path", &self.inner.audit_path)
             .field("head_path", &self.inner.head_path)
+            .field("key_path", &self.inner.key_path)
             .finish()
     }
 }
 
 impl AuditLog {
-    /// Open (or initialize) an audit ledger in `dir`, using `dir/audit.jsonl` and `dir/audit.head`.
+    /// Open (or initialize) an audit ledger in `dir`, using `dir/audit.jsonl`, `dir/audit.head`,
+    /// and an OS-protected HMAC key stored outside `dir`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
-        Self::open_paths(dir.join(AUDIT_LOG_FILENAME), dir.join(AUDIT_HEAD_FILENAME))
+        std::fs::create_dir_all(dir).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed to create audit directory '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        let key_path = default_key_path_for_audit_dir(dir);
+        Self::open_paths_with_key(
+            dir.join(AUDIT_LOG_FILENAME),
+            dir.join(AUDIT_HEAD_FILENAME),
+            key_path,
+        )
     }
 
-    /// Open (or initialize) an audit ledger at an explicit JSONL path and companion `.head` path.
+    /// Open (or initialize) an audit ledger at an explicit JSONL path and companion `.head` path,
+    /// storing the HMAC key outside the audit directory.
     pub fn open_file(audit_path: impl AsRef<Path>) -> Result<Self> {
         let audit_path = audit_path.as_ref().to_path_buf();
+        validate_audit_file_path(&audit_path)?;
+        let parent_dir = audit_parent_dir(&audit_path);
+        if !parent_dir.as_os_str().is_empty() && parent_dir != Path::new(".") {
+            std::fs::create_dir_all(&parent_dir).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed to create audit directory '{}': {e}",
+                    parent_dir.display()
+                ))
+            })?;
+        }
         let head_path = companion_head_path(&audit_path);
-        Self::open_paths(audit_path, head_path)
+        let key_path = default_key_path_for_audit_dir(&parent_dir);
+        Self::open_paths_with_key(audit_path, head_path, key_path)
     }
 
-    fn open_paths(audit_path: PathBuf, head_path: PathBuf) -> Result<Self> {
-        if audit_path.as_os_str().is_empty() {
-            return Err(SovereignError::InvalidInput(
-                "audit log path cannot be empty".to_string(),
-            ));
-        }
+    /// Open (or initialize) an audit ledger using an explicit external HMAC key path.
+    pub fn open_with_key_file(
+        audit_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let audit_path = audit_path.as_ref().to_path_buf();
+        validate_audit_file_path(&audit_path)?;
+        let head_path = companion_head_path(&audit_path);
+        Self::open_paths_with_key(audit_path, head_path, key_path.as_ref().to_path_buf())
+    }
+
+    fn open_paths_with_key(
+        audit_path: PathBuf,
+        head_path: PathBuf,
+        key_path: PathBuf,
+    ) -> Result<Self> {
+        validate_audit_file_path(&audit_path)?;
         if let Ok(meta) = std::fs::metadata(&audit_path) {
             if !meta.is_file() {
                 return Err(SovereignError::InvalidInput(format!(
@@ -163,24 +278,39 @@ impl AuditLog {
             }
         }
 
-        if let Some(parent) = audit_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    SovereignError::Io(format!(
-                        "failed to create audit directory '{}': {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
+        let parent_dir = audit_parent_dir(&audit_path);
+        if !parent_dir.as_os_str().is_empty() && parent_dir != Path::new(".") {
+            std::fs::create_dir_all(&parent_dir).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed to create audit directory '{}': {e}",
+                    parent_dir.display()
+                ))
+            })?;
         }
+        ensure_key_outside_dir(&key_path, &parent_dir)?;
 
-        let initial_verify = verify_audit_files(&audit_path, &head_path);
-        let (next_seq, last_hash, byte_len, corrupt_reason) = if initial_verify.ok {
+        let has_existing_data = has_existing_ledger_data(&audit_path, &head_path);
+        let loaded_key = match load_existing_key(&key_path) {
+            KeyLoadResult::Loaded(k) => Some(k),
+            KeyLoadResult::Missing => {
+                if has_existing_data {
+                    None
+                } else {
+                    Some(create_and_store_key(&key_path)?)
+                }
+            }
+            KeyLoadResult::Invalid(_) => None,
+        };
+
+        let initial_verify = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        let last_mtime_nanos = file_mtime_nanos(&audit_path);
+
+        let (next_seq, last_hash, byte_len, corrupt_reason, corrupt_status) = if initial_verify.ok {
             if initial_verify.checked_events == 0 {
-                (0, GENESIS_PREV_HASH.to_string(), 0, None)
+                (0, GENESIS_PREV_HASH.to_string(), 0, None, None)
             } else {
                 let head = read_head_file(&head_path).map_err(SovereignError::Io)?;
-                (head.event_count, head.last_hash, head.byte_len, None)
+                (head.event_count, head.last_hash, head.byte_len, None, None)
             }
         } else {
             (
@@ -192,6 +322,7 @@ impl AuditLog {
                         .error
                         .unwrap_or_else(|| "audit ledger failed startup verification".to_string()),
                 ),
+                Some(initial_verify.status),
             )
         };
 
@@ -199,11 +330,15 @@ impl AuditLog {
         let state = WriterState {
             audit_path: audit_path.clone(),
             head_path: head_path.clone(),
+            key_path: key_path.clone(),
+            hmac_key: loaded_key,
             file: None,
             next_seq,
             last_hash,
             byte_len,
+            last_mtime_nanos,
             corrupt_reason,
+            corrupt_status,
         };
 
         let handle = std::thread::Builder::new()
@@ -217,6 +352,7 @@ impl AuditLog {
             inner: Arc::new(AuditLogInner {
                 audit_path,
                 head_path,
+                key_path,
                 tx: Mutex::new(Some(tx)),
                 handle: Mutex::new(Some(handle)),
             }),
@@ -231,6 +367,11 @@ impl AuditLog {
     /// Path to companion `audit.head`.
     pub fn head_path(&self) -> &Path {
         &self.inner.head_path
+    }
+
+    /// Path to external OS-protected HMAC key file.
+    pub fn key_path(&self) -> &Path {
+        &self.inner.key_path
     }
 
     fn send_cmd<T>(&self, build: impl FnOnce(SyncSender<T>) -> WriterCmd) -> Result<T> {
@@ -251,22 +392,67 @@ impl AuditLog {
         })
     }
 
-    /// Redact credentials from `event`, compute its SHA-256 chain link, append it to
+    /// Redact credentials from `event`, compute its HMAC-SHA256 chain link, append it to
     /// `audit.jsonl`, atomically update `audit.head`, and return the persisted [`AuditEvent`].
     pub fn append(&self, event: serde_json::Value) -> Result<AuditEvent> {
         self.send_cmd(|reply| WriterCmd::Append { event, reply })?
     }
 
-    /// Verify the full on-disk hash chain and companion `audit.head` checkpoint through the
-    /// writer thread (ensuring linearizability with concurrent appends).
+    /// Verify the full on-disk HMAC chain, external key, and companion `audit.head` checkpoint
+    /// through the writer thread.
     pub fn verify(&self) -> Result<AuditVerifyReport> {
         self.send_cmd(|reply| WriterCmd::Verify { reply })
+    }
+
+    /// Verify incrementally using the writer thread's verified watermark (`O(1)` when unchanged,
+    /// `O(delta)` on tail additions, and falling back/failing on external modification or key loss).
+    pub fn verify_incremental(&self) -> Result<AuditVerifyReport> {
+        self.send_cmd(|reply| WriterCmd::VerifyIncremental { reply })
     }
 
     /// Return all recorded [`AuditEvent`] entries with `seq >= since_seq`.
     pub fn events_since(&self, since_seq: u64) -> Result<Vec<AuditEvent>> {
         self.send_cmd(|reply| WriterCmd::EventsSince { since_seq, reply })?
     }
+}
+
+fn validate_audit_file_path(audit_path: &Path) -> Result<()> {
+    if audit_path.as_os_str().is_empty() {
+        return Err(SovereignError::InvalidInput(
+            "audit log path cannot be empty".to_string(),
+        ));
+    }
+    if audit_path.is_dir() {
+        return Err(SovereignError::InvalidInput(format!(
+            "audit log path '{}' is a directory",
+            audit_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn audit_parent_dir(audit_path: &Path) -> PathBuf {
+    audit_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn has_existing_ledger_data(audit_path: &Path, head_path: &Path) -> bool {
+    if let Ok(meta) = std::fs::metadata(audit_path) {
+        if meta.len() > 0 {
+            return true;
+        }
+    }
+    if let Ok(head) = read_head_file(head_path) {
+        if head.event_count > 0 || head.byte_len > 0 {
+            return true;
+        }
+    } else if head_path.exists() {
+        return true;
+    }
+    false
 }
 
 fn companion_head_path(audit_path: &Path) -> PathBuf {
@@ -279,6 +465,14 @@ fn companion_head_path(audit_path: &Path) -> PathBuf {
     }
 }
 
+fn file_mtime_nanos(path: &Path) -> Option<u128> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
 fn writer_loop(mut state: WriterState, rx: Receiver<WriterCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -287,7 +481,15 @@ fn writer_loop(mut state: WriterState, rx: Receiver<WriterCmd>) {
                 let _ = reply.send(res);
             }
             WriterCmd::Verify { reply } => {
-                let report = verify_audit_files(&state.audit_path, &state.head_path);
+                let report = verify_audit_files_with_key(
+                    &state.audit_path,
+                    &state.head_path,
+                    &state.key_path,
+                );
+                let _ = reply.send(report);
+            }
+            WriterCmd::VerifyIncremental { reply } => {
+                let report = handle_verify_incremental(&mut state);
                 let _ = reply.send(report);
             }
             WriterCmd::EventsSince { since_seq, reply } => {
@@ -301,11 +503,299 @@ fn writer_loop(mut state: WriterState, rx: Receiver<WriterCmd>) {
     }
 }
 
+fn handle_verify_incremental(state: &mut WriterState) -> AuditVerifyReport {
+    if let Some(ref reason) = state.corrupt_reason {
+        let status = state.corrupt_status.unwrap_or_else(|| {
+            if reason.starts_with("key_missing") {
+                AuditVerifyStatus::KeyMissing
+            } else {
+                AuditVerifyStatus::Tampered
+            }
+        });
+        return AuditVerifyReport {
+            ok: false,
+            status,
+            checked_events: state.next_seq,
+            error: Some(reason.clone()),
+        };
+    }
+
+    // Always verify external HMAC key presence/readiness (fast stat if key file exists).
+    if !state.key_path.is_file() {
+        let msg = format!(
+            "key_missing: audit HMAC key '{}' is missing",
+            state.key_path.display()
+        );
+        state.corrupt_reason = Some(msg.clone());
+        state.corrupt_status = Some(AuditVerifyStatus::KeyMissing);
+        return AuditVerifyReport {
+            ok: false,
+            status: AuditVerifyStatus::KeyMissing,
+            checked_events: 0,
+            error: Some(msg),
+        };
+    }
+    let Some(key) = state.hmac_key else {
+        let report =
+            verify_audit_files_with_key(&state.audit_path, &state.head_path, &state.key_path);
+        if !report.ok {
+            state.corrupt_reason = report.error.clone();
+            state.corrupt_status = Some(report.status);
+        }
+        return report;
+    };
+
+    let audit_meta = match std::fs::metadata(&state.audit_path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return AuditVerifyReport {
+                ok: false,
+                status: AuditVerifyStatus::IoError,
+                checked_events: state.next_seq,
+                error: Some(format!("failed to stat audit log: {e}")),
+            };
+        }
+    };
+
+    if state.next_seq == 0 && state.byte_len == 0 {
+        let head_exists = state.head_path.exists();
+        if audit_meta.as_ref().is_none_or(|m| m.len() == 0) && !head_exists {
+            return AuditVerifyReport {
+                ok: true,
+                status: AuditVerifyStatus::Verified,
+                checked_events: 0,
+                error: None,
+            };
+        }
+    }
+
+    let Some(meta) = audit_meta else {
+        let report =
+            verify_audit_files_with_key(&state.audit_path, &state.head_path, &state.key_path);
+        if !report.ok {
+            state.corrupt_reason = report.error.clone();
+            state.corrupt_status = Some(report.status);
+        }
+        return report;
+    };
+
+    let disk_len = meta.len();
+    let disk_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+
+    let head = match read_head_file(&state.head_path) {
+        Ok(h) => h,
+        Err(err) => {
+            let msg = format!("tampered: {err}");
+            state.corrupt_reason = Some(msg.clone());
+            state.corrupt_status = Some(AuditVerifyStatus::Tampered);
+            return AuditVerifyReport {
+                ok: false,
+                status: AuditVerifyStatus::Tampered,
+                checked_events: state.next_seq,
+                error: Some(msg),
+            };
+        }
+    };
+
+    // Fast O(1) steady-state check when neither byte length, mtime, nor audit.head changed.
+    if disk_len == state.byte_len
+        && disk_mtime == state.last_mtime_nanos
+        && head.event_count == state.next_seq
+        && head.byte_len == state.byte_len
+        && head.last_hash == state.last_hash
+        && head.last_seq == state.next_seq.checked_sub(1)
+    {
+        return AuditVerifyReport {
+            ok: true,
+            status: AuditVerifyStatus::Verified,
+            checked_events: state.next_seq,
+            error: None,
+        };
+    }
+
+    // If only appended cleanly after our verified watermark, verify just the unverified tail.
+    if disk_len > state.byte_len && head.event_count >= state.next_seq {
+        if let Some(delta_report) = verify_tail_delta(
+            &state.audit_path,
+            &head,
+            &key,
+            state.next_seq,
+            state.byte_len,
+            &state.last_hash,
+        ) {
+            if delta_report.ok {
+                state.next_seq = head.event_count;
+                state.last_hash = head.last_hash;
+                state.byte_len = head.byte_len;
+                state.last_mtime_nanos = disk_mtime;
+                return delta_report;
+            }
+            state.corrupt_reason = delta_report.error.clone();
+            state.corrupt_status = Some(delta_report.status);
+            return delta_report;
+        }
+    }
+
+    // Any shrinkage, mtime divergence without growth, or mismatch triggers full verification.
+    let report = verify_audit_files_with_key(&state.audit_path, &state.head_path, &state.key_path);
+    if !report.ok {
+        state.corrupt_reason = report.error.clone();
+        state.corrupt_status = Some(report.status);
+    }
+    report
+}
+
+fn verify_tail_delta(
+    audit_path: &Path,
+    head: &AuditHead,
+    key: &[u8; 32],
+    start_seq: u64,
+    start_byte_len: u64,
+    start_prev_hash: &str,
+) -> Option<AuditVerifyReport> {
+    let mut file = File::open(audit_path).ok()?;
+    if file.seek(SeekFrom::Start(start_byte_len)).is_err() {
+        return None;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut checked = start_seq;
+    let mut expected_prev = start_prev_hash.to_owned();
+    let mut total_bytes = start_byte_len;
+
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                return Some(AuditVerifyReport {
+                    ok: false,
+                    status: AuditVerifyStatus::IoError,
+                    checked_events: checked,
+                    error: Some(format!("I/O error reading line {}: {e}", checked + 1)),
+                });
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        if !buf.ends_with(b"\n") {
+            return Some(AuditVerifyReport {
+                ok: false,
+                status: AuditVerifyStatus::Tampered,
+                checked_events: checked,
+                error: Some(format!(
+                    "tampered: tail truncation detected: line {} is missing terminating newline",
+                    checked + 1
+                )),
+            });
+        }
+        let line_bytes = &buf[..buf.len() - 1];
+        if line_bytes.is_empty() || line_bytes.ends_with(b"\r") {
+            return Some(AuditVerifyReport {
+                ok: false,
+                status: AuditVerifyStatus::Tampered,
+                checked_events: checked,
+                error: Some(format!(
+                    "tampered: invalid line framing at line {}",
+                    checked + 1
+                )),
+            });
+        }
+        let ev: AuditEvent = match serde_json::from_slice(line_bytes) {
+            Ok(ev) => ev,
+            Err(e) => {
+                return Some(AuditVerifyReport {
+                    ok: false,
+                    status: AuditVerifyStatus::Tampered,
+                    checked_events: checked,
+                    error: Some(format!(
+                        "tampered: corrupt JSON at line {}: {e}",
+                        checked + 1
+                    )),
+                });
+            }
+        };
+        if ev.seq != checked || ev.prev_hash != expected_prev {
+            return Some(AuditVerifyReport {
+                ok: false,
+                status: AuditVerifyStatus::Tampered,
+                checked_events: checked,
+                error: Some(format!(
+                    "tampered: sequence or prev_hash mismatch at seq {}",
+                    ev.seq
+                )),
+            });
+        }
+        let computed = hash_audit_event_keyed(key, ev.seq, &ev.ts, &ev.event, &ev.prev_hash);
+        if !constant_time_eq_bytes(ev.hash.as_bytes(), computed.as_bytes()) {
+            return Some(AuditVerifyReport {
+                ok: false,
+                status: AuditVerifyStatus::Tampered,
+                checked_events: checked,
+                error: Some(format!(
+                    "tampered: hash mismatch at seq {}: stored '{}', computed '{}'",
+                    ev.seq, ev.hash, computed
+                )),
+            });
+        }
+        expected_prev = ev.hash;
+        checked += 1;
+    }
+
+    if checked != head.event_count
+        || total_bytes != head.byte_len
+        || expected_prev != head.last_hash
+        || checked.checked_sub(1) != head.last_seq
+    {
+        return Some(AuditVerifyReport {
+            ok: false,
+            status: AuditVerifyStatus::Tampered,
+            checked_events: checked,
+            error: Some("tampered: tail delta did not match audit.head checkpoint".to_owned()),
+        });
+    }
+
+    Some(AuditVerifyReport {
+        ok: true,
+        status: AuditVerifyStatus::Verified,
+        checked_events: checked,
+        error: None,
+    })
+}
+
 fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<AuditEvent> {
     if let Some(ref reason) = state.corrupt_reason {
         return Err(SovereignError::PolicyDenied(format!(
             "refusing append to compromised audit ledger: {reason}"
         )));
+    }
+
+    let Some(ref key) = state.hmac_key else {
+        let msg = format!(
+            "key_missing: cannot append without audit HMAC key '{}'",
+            state.key_path.display()
+        );
+        state.corrupt_reason = Some(msg.clone());
+        state.corrupt_status = Some(AuditVerifyStatus::KeyMissing);
+        return Err(SovereignError::PolicyDenied(msg));
+    };
+
+    if !state.key_path.is_file() {
+        let msg = format!(
+            "key_missing: audit HMAC key '{}' disappeared while ledger was open",
+            state.key_path.display()
+        );
+        state.corrupt_reason = Some(msg.clone());
+        state.corrupt_status = Some(AuditVerifyStatus::KeyMissing);
+        return Err(SovereignError::PolicyDenied(msg));
     }
 
     // Fail closed if the on-disk file was externally modified or truncated while open.
@@ -318,6 +808,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
                     meta.len()
                 );
                 state.corrupt_reason = Some(msg.clone());
+                state.corrupt_status = Some(AuditVerifyStatus::Tampered);
                 return Err(SovereignError::PolicyDenied(msg));
             }
         }
@@ -325,6 +816,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
             if state.byte_len != 0 || state.next_seq != 0 {
                 let msg = "audit log disappeared externally on disk".to_string();
                 state.corrupt_reason = Some(msg.clone());
+                state.corrupt_status = Some(AuditVerifyStatus::Tampered);
                 return Err(SovereignError::PolicyDenied(msg));
             }
         }
@@ -349,6 +841,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
                         state.head_path.display()
                     );
                     state.corrupt_reason = Some(msg.clone());
+                    state.corrupt_status = Some(AuditVerifyStatus::Tampered);
                     return Err(SovereignError::PolicyDenied(msg));
                 }
             }
@@ -358,6 +851,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
                     state.head_path.display()
                 );
                 state.corrupt_reason = Some(msg.clone());
+                state.corrupt_status = Some(AuditVerifyStatus::Tampered);
                 return Err(SovereignError::PolicyDenied(msg));
             }
         }
@@ -367,7 +861,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
     let seq = state.next_seq;
     let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let prev_hash = state.last_hash.clone();
-    let hash = hash_audit_event(seq, &ts, &redacted, &prev_hash);
+    let hash = hash_audit_event_keyed(key, seq, &ts, &redacted, &prev_hash);
 
     let record = AuditEvent {
         seq,
@@ -435,6 +929,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
     state.next_seq = seq + 1;
     state.last_hash = record.hash.clone();
     state.byte_len = new_byte_len;
+    state.last_mtime_nanos = file_mtime_nanos(&state.audit_path);
 
     Ok(record)
 }
@@ -547,21 +1042,40 @@ fn read_events_since_file(audit_path: &Path, since_seq: u64) -> Result<Vec<Audit
     Ok(events)
 }
 
-/// Verify an audit ledger directory (`dir/audit.jsonl` + `dir/audit.head`) without opening a writer thread.
+/// Verify an audit ledger directory (`dir/audit.jsonl` + `dir/audit.head`) using the default
+/// external HMAC key without opening a writer thread.
 pub fn verify_audit_dir(dir: impl AsRef<Path>) -> AuditVerifyReport {
     let dir = dir.as_ref();
-    verify_audit_files(
+    let key_path = default_key_path_for_audit_dir(dir);
+    verify_audit_files_with_key(
         &dir.join(AUDIT_LOG_FILENAME),
         &dir.join(AUDIT_HEAD_FILENAME),
+        &key_path,
     )
 }
 
-/// Verify explicit `audit.jsonl` and `audit.head` paths without mutating any files.
+/// Verify explicit `audit.jsonl` and `audit.head` paths using the default external HMAC key.
 pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyReport {
-    let fail = |checked_events: u64, msg: String| AuditVerifyReport {
-        ok: false,
-        checked_events,
-        error: Some(msg),
+    let parent_dir = audit_parent_dir(audit_path);
+    let key_path = default_key_path_for_audit_dir(&parent_dir);
+    verify_audit_files_with_key(audit_path, head_path, &key_path)
+}
+
+/// Verify explicit `audit.jsonl`, `audit.head`, and external HMAC key paths without mutating files.
+pub fn verify_audit_files_with_key(
+    audit_path: &Path,
+    head_path: &Path,
+    key_path: &Path,
+) -> AuditVerifyReport {
+    let fail_with =
+        |status: AuditVerifyStatus, checked_events: u64, msg: String| AuditVerifyReport {
+            ok: false,
+            status,
+            checked_events,
+            error: Some(msg),
+        };
+    let fail = |checked_events: u64, msg: String| {
+        fail_with(AuditVerifyStatus::Tampered, checked_events, msg)
     };
 
     let audit_meta = match std::fs::metadata(audit_path) {
@@ -570,7 +1084,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
                 return fail(
                     0,
                     format!(
-                        "audit path '{}' is not a regular file",
+                        "tampered: audit path '{}' is not a regular file",
                         audit_path.display()
                     ),
                 );
@@ -579,7 +1093,8 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => {
-            return fail(
+            return fail_with(
+                AuditVerifyStatus::IoError,
                 0,
                 format!("failed to stat audit log '{}': {e}", audit_path.display()),
             );
@@ -592,21 +1107,54 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
                 return fail(
                     0,
                     format!(
-                        "audit head path '{}' is not a regular file",
+                        "tampered: audit head path '{}' is not a regular file",
                         head_path.display()
                     ),
                 );
             }
             match read_head_file(head_path) {
                 Ok(h) => Some(h),
-                Err(e) => return fail(0, e),
+                Err(e) => return fail(0, format!("tampered: {e}")),
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => {
-            return fail(
+            return fail_with(
+                AuditVerifyStatus::IoError,
                 0,
                 format!("failed to stat audit head '{}': {e}", head_path.display()),
+            );
+        }
+    };
+
+    let is_empty_uninitialized = audit_meta.as_ref().is_none_or(|m| m.len() == 0)
+        && head_opt
+            .as_ref()
+            .is_none_or(|h| h.event_count == 0 && h.byte_len == 0);
+
+    let key = match load_existing_key(key_path) {
+        KeyLoadResult::Loaded(k) => Some(k),
+        KeyLoadResult::Missing => {
+            if is_empty_uninitialized {
+                None
+            } else {
+                return fail_with(
+                    AuditVerifyStatus::KeyMissing,
+                    0,
+                    format!(
+                        "key_missing: audit HMAC key '{}' not found",
+                        key_path.display()
+                    ),
+                );
+            }
+        }
+        KeyLoadResult::Invalid(reason) => {
+            return fail(
+                0,
+                format!(
+                    "tampered: audit HMAC key '{}' is invalid or unreadable: {reason}",
+                    key_path.display()
+                ),
             );
         }
     };
@@ -615,18 +1163,20 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         return match head_opt {
             None => AuditVerifyReport {
                 ok: true,
+                status: AuditVerifyStatus::Verified,
                 checked_events: 0,
                 error: None,
             },
             Some(head) if head.event_count == 0 && head.byte_len == 0 => AuditVerifyReport {
                 ok: true,
+                status: AuditVerifyStatus::Verified,
                 checked_events: 0,
                 error: None,
             },
             Some(head) => fail(
                 0,
                 format!(
-                    "audit log '{}' is missing while head checkpoint expects {} events ({} bytes)",
+                    "tampered: audit log '{}' is missing while head checkpoint expects {} events ({} bytes)",
                     audit_path.display(),
                     head.event_count,
                     head.byte_len
@@ -640,18 +1190,20 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         return match head_opt {
             None => AuditVerifyReport {
                 ok: true,
+                status: AuditVerifyStatus::Verified,
                 checked_events: 0,
                 error: None,
             },
             Some(head) if head.event_count == 0 && head.byte_len == 0 => AuditVerifyReport {
                 ok: true,
+                status: AuditVerifyStatus::Verified,
                 checked_events: 0,
                 error: None,
             },
             Some(head) => fail(
                 0,
                 format!(
-                    "audit log '{}' is empty (0 bytes) while head checkpoint expects {} events ({} bytes)",
+                    "tampered: audit log '{}' is empty (0 bytes) while head checkpoint expects {} events ({} bytes)",
                     audit_path.display(),
                     head.event_count,
                     head.byte_len
@@ -660,11 +1212,22 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         };
     }
 
+    let Some(key) = key else {
+        return fail_with(
+            AuditVerifyStatus::KeyMissing,
+            0,
+            format!(
+                "key_missing: audit HMAC key '{}' not found",
+                key_path.display()
+            ),
+        );
+    };
+
     let Some(head) = head_opt else {
         return fail(
             0,
             format!(
-                "missing companion head checkpoint '{}' for non-empty audit log '{}'",
+                "tampered: missing companion head checkpoint '{}' for non-empty audit log '{}'",
                 head_path.display(),
                 audit_path.display()
             ),
@@ -674,7 +1237,8 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
     let file = match File::open(audit_path) {
         Ok(f) => f,
         Err(e) => {
-            return fail(
+            return fail_with(
+                AuditVerifyStatus::IoError,
                 0,
                 format!("failed to open audit log '{}': {e}", audit_path.display()),
             );
@@ -692,7 +1256,8 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         let n = match reader.read_until(b'\n', &mut buf) {
             Ok(n) => n,
             Err(e) => {
-                return fail(
+                return fail_with(
+                    AuditVerifyStatus::IoError,
                     checked_events,
                     format!("I/O error reading line {}: {e}", checked_events + 1),
                 );
@@ -707,7 +1272,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
             return fail(
                 checked_events,
                 format!(
-                    "tail truncation detected: line {} is missing terminating newline",
+                    "tampered: tail truncation detected: line {} is missing terminating newline",
                     checked_events + 1
                 ),
             );
@@ -717,14 +1282,17 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         if line_bytes.is_empty() {
             return fail(
                 checked_events,
-                format!("corrupt empty line at line {}", checked_events + 1),
+                format!(
+                    "tampered: corrupt empty line at line {}",
+                    checked_events + 1
+                ),
             );
         }
         if line_bytes.ends_with(b"\r") {
             return fail(
                 checked_events,
                 format!(
-                    "unexpected CRLF line ending at line {} (expected canonical LF)",
+                    "tampered: unexpected CRLF line ending at line {} (expected canonical LF)",
                     checked_events + 1
                 ),
             );
@@ -735,7 +1303,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
             Err(e) => {
                 return fail(
                     checked_events,
-                    format!("corrupt JSON at line {}: {e}", checked_events + 1),
+                    format!("tampered: corrupt JSON at line {}: {e}", checked_events + 1),
                 );
             }
         };
@@ -744,7 +1312,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
             return fail(
                 checked_events,
                 format!(
-                    "sequence mismatch at line {}: found seq {}, expected {} (possible deletion or reordering)",
+                    "tampered: sequence mismatch at line {}: found seq {}, expected {} (possible deletion or reordering)",
                     checked_events + 1,
                     ev.seq,
                     checked_events
@@ -756,18 +1324,18 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
             return fail(
                 checked_events,
                 format!(
-                    "prev_hash mismatch at seq {}: expected '{}', found '{}'",
+                    "tampered: prev_hash mismatch at seq {}: expected '{}', found '{}'",
                     ev.seq, expected_prev_hash, ev.prev_hash
                 ),
             );
         }
 
-        let computed_hash = hash_audit_event(ev.seq, &ev.ts, &ev.event, &ev.prev_hash);
-        if ev.hash != computed_hash {
+        let computed_hash = hash_audit_event_keyed(&key, ev.seq, &ev.ts, &ev.event, &ev.prev_hash);
+        if !constant_time_eq_bytes(ev.hash.as_bytes(), computed_hash.as_bytes()) {
             return fail(
                 checked_events,
                 format!(
-                    "hash mismatch at seq {}: stored '{}', computed '{}'",
+                    "tampered: hash mismatch at seq {}: stored '{}', computed '{}'",
                     ev.seq, ev.hash, computed_hash
                 ),
             );
@@ -781,7 +1349,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         return fail(
             checked_events,
             format!(
-                "tail truncation or head count mismatch: audit log has {} events, head checkpoint expects {}",
+                "tampered: tail truncation or head count mismatch: audit log has {} events, head checkpoint expects {}",
                 checked_events, head.event_count
             ),
         );
@@ -791,7 +1359,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         return fail(
             checked_events,
             format!(
-                "tail truncation or byte length mismatch: audit log has {} bytes, head checkpoint expects {} bytes",
+                "tampered: tail truncation or byte length mismatch: audit log has {} bytes, head checkpoint expects {} bytes",
                 total_bytes, head.byte_len
             ),
         );
@@ -801,7 +1369,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         return fail(
             checked_events,
             format!(
-                "head last_hash mismatch: log tail hash '{}', head checkpoint '{}'",
+                "tampered: head last_hash mismatch: log tail hash '{}', head checkpoint '{}'",
                 expected_prev_hash, head.last_hash
             ),
         );
@@ -811,7 +1379,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
         return fail(
             checked_events,
             format!(
-                "head last_seq mismatch: log last seq {:?}, head checkpoint {:?}",
+                "tampered: head last_seq mismatch: log last seq {:?}, head checkpoint {:?}",
                 checked_events.checked_sub(1),
                 head.last_seq
             ),
@@ -820,6 +1388,7 @@ pub fn verify_audit_files(audit_path: &Path, head_path: &Path) -> AuditVerifyRep
 
     AuditVerifyReport {
         ok: true,
+        status: AuditVerifyStatus::Verified,
         checked_events,
         error: None,
     }
@@ -832,24 +1401,73 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_audit_dir(label: &str) -> PathBuf {
+    fn temp_audit_dir(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "sovereign-safety-audit-{label}-{}-{id}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let key_dir = root.join("keys");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let key_path = key_dir.join("audit.key");
+        (root, data_dir, key_path)
+    }
+
+    fn unkeyed_sha256_event(
+        seq: u64,
+        ts: &str,
+        event: &serde_json::Value,
+        prev_hash: &str,
+    ) -> String {
+        let canonical_event = canonical_json(event);
+        let payload = format!("{prev_hash}|{seq}|{ts}|{canonical_event}");
+        let mut h = Sha256::new();
+        h.update(payload.as_bytes());
+        hex::encode(h.finalize())
     }
 
     #[test]
-    fn clean_empty_and_populated_verification() {
-        let dir = temp_audit_dir("clean");
+    fn hmac_sha256_matches_rfc4231_test_vectors() {
+        // RFC 4231 Test Case 1
+        let k1 = [0x0bu8; 20];
+        let d1 = b"Hi There";
+        assert_eq!(
+            hex::encode(hmac_sha256(&k1, d1)),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2
+        let k2 = b"Jefe";
+        let d2 = b"what do ya want for nothing?";
+        assert_eq!(
+            hex::encode(hmac_sha256(k2, d2)),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 3
+        let k3 = [0xaau8; 20];
+        let d3 = [0xddu8; 50];
+        assert_eq!(
+            hex::encode(hmac_sha256(&k3, &d3)),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+    }
+
+    #[test]
+    fn clean_empty_and_populated_verification_with_external_key() {
+        let (root, dir, key_path) = temp_audit_dir("clean");
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log =
+                AuditLog::open_with_key_file(dir.join(AUDIT_LOG_FILENAME), &key_path).unwrap();
+            assert!(!log.key_path().starts_with(&dir));
+            assert!(log.key_path().is_file());
+
             let empty_report = log.verify().unwrap();
             assert!(empty_report.ok);
+            assert_eq!(empty_report.status, AuditVerifyStatus::Verified);
             assert_eq!(empty_report.checked_events, 0);
             assert!(empty_report.error.is_none());
 
@@ -867,8 +1485,13 @@ mod tests {
 
             let report = log.verify().unwrap();
             assert!(report.ok);
+            assert_eq!(report.status, AuditVerifyStatus::Verified);
             assert_eq!(report.checked_events, 2);
             assert!(report.error.is_none());
+
+            let inc = log.verify_incremental().unwrap();
+            assert!(inc.ok);
+            assert_eq!(inc.checked_events, 2);
 
             let all = log.events_since(0).unwrap();
             assert_eq!(all.len(), 2);
@@ -876,18 +1499,244 @@ mod tests {
             assert_eq!(since_1.len(), 1);
             assert_eq!(since_1[0].seq, 1);
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_key_inside_audit_dir_and_distinguishes_key_missing_from_tampered() {
+        let (root, dir, key_path) = temp_audit_dir("key-missing");
+        let inside_err =
+            AuditLog::open_with_key_file(dir.join(AUDIT_LOG_FILENAME), dir.join("audit.key"))
+                .unwrap_err();
+        assert!(matches!(inside_err, SovereignError::PolicyDenied(_)));
+
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
+        {
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            log.append(serde_json::json!({"kind": "boot"})).unwrap();
+            log.append(serde_json::json!({"kind": "search"})).unwrap();
+            assert!(log.verify().unwrap().ok);
+
+            // Deleting key file while open -> verify() & verify_incremental() report KeyMissing
+            std::fs::remove_file(&key_path).unwrap();
+            let rep = log.verify().unwrap();
+            assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::KeyMissing);
+            assert!(rep.error.as_deref().unwrap_or("").contains("key_missing"));
+
+            let inc = log.verify_incremental().unwrap();
+            assert!(!inc.ok);
+            assert_eq!(inc.status, AuditVerifyStatus::KeyMissing);
+
+            let append_err = log
+                .append(serde_json::json!({"kind": "after"}))
+                .unwrap_err();
+            assert!(matches!(append_err, SovereignError::PolicyDenied(_)));
+        }
+
+        // Reopening with missing key MUST NOT regenerate a new key over existing events!
+        {
+            let reopened = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            assert!(!key_path.exists());
+            let rep = reopened.verify().unwrap();
+            assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::KeyMissing);
+            let append_err = reopened
+                .append(serde_json::json!({"kind": "blocked"}))
+                .unwrap_err();
+            assert!(matches!(append_err, SovereignError::PolicyDenied(_)));
+        }
+
+        // Corrupting the key file reports Tampered (not KeyMissing)
+        std::fs::write(&key_path, b"corrupted-not-a-dpapi-or-raw-key").unwrap();
+        let corrupt_rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        assert!(!corrupt_rep.ok);
+        assert_eq!(corrupt_rep.status, AuditVerifyStatus::Tampered);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forged_unkeyed_or_recomputed_chain_fails_verification() {
+        let (root, dir, key_path) = temp_audit_dir("forged");
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
+
+        {
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            log.append(serde_json::json!({"kind": "boot"})).unwrap();
+            log.append(serde_json::json!({"kind": "tool_call", "tool": "read_file"}))
+                .unwrap();
+        }
+
+        // Attacker overwrites audit.jsonl AND audit.head with a fully consistent UNKEYED SHA-256 chain
+        let ev0_val = serde_json::json!({"kind": "forged_boot"});
+        let ev0_hash =
+            unkeyed_sha256_event(0, "2026-11-25T10:00:00.000Z", &ev0_val, GENESIS_PREV_HASH);
+        let ev0 = AuditEvent {
+            seq: 0,
+            ts: "2026-11-25T10:00:00.000Z".to_owned(),
+            event: ev0_val,
+            prev_hash: GENESIS_PREV_HASH.to_owned(),
+            hash: ev0_hash.clone(),
+        };
+        let line0 = serde_json::to_string(&ev0).unwrap();
+        let payload = format!("{line0}\n");
+        std::fs::write(&audit_path, payload.as_bytes()).unwrap();
+        let forged_head = AuditHead {
+            version: HEAD_SCHEMA_VERSION,
+            event_count: 1,
+            last_seq: Some(0),
+            last_hash: ev0_hash,
+            byte_len: payload.len() as u64,
+        };
+        write_head_atomic(&head_path, &forged_head).unwrap();
+
+        let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        assert!(!rep.ok);
+        assert_eq!(rep.status, AuditVerifyStatus::Tampered);
+        assert!(rep.error.as_deref().unwrap_or("").contains("hash mismatch"));
+
+        // Attacker recomputes chain with a wrong 32-byte key -> still fails verification
+        let wrong_key = [0x42u8; 32];
+        let ev_wrong_val = serde_json::json!({"kind": "forged_with_wrong_key"});
+        let wrong_hash = hash_audit_event_keyed(
+            &wrong_key,
+            0,
+            "2026-11-25T10:00:00.000Z",
+            &ev_wrong_val,
+            GENESIS_PREV_HASH,
+        );
+        let ev_wrong = AuditEvent {
+            seq: 0,
+            ts: "2026-11-25T10:00:00.000Z".to_owned(),
+            event: ev_wrong_val,
+            prev_hash: GENESIS_PREV_HASH.to_owned(),
+            hash: wrong_hash.clone(),
+        };
+        let wrong_payload = format!("{}\n", serde_json::to_string(&ev_wrong).unwrap());
+        std::fs::write(&audit_path, wrong_payload.as_bytes()).unwrap();
+        let wrong_head = AuditHead {
+            version: HEAD_SCHEMA_VERSION,
+            event_count: 1,
+            last_seq: Some(0),
+            last_hash: wrong_hash,
+            byte_len: wrong_payload.len() as u64,
+        };
+        write_head_atomic(&head_path, &wrong_head).unwrap();
+
+        let wrong_rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        assert!(!wrong_rep.ok);
+        assert_eq!(wrong_rep.status, AuditVerifyStatus::Tampered);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_verify_is_fast_with_10k_events_and_catches_in_place_edit() {
+        use std::io::BufWriter;
+
+        let (root, dir, key_path) = temp_audit_dir("inc-10k");
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
+
+        let key = create_and_store_key(&key_path).unwrap();
+        let total_initial = 10_000u64;
+        let mut prev_hash = GENESIS_PREV_HASH.to_owned();
+        let mut byte_len = 0u64;
+        {
+            let file = File::create(&audit_path).unwrap();
+            let mut writer = BufWriter::new(file);
+            let ts = "2026-11-25T10:00:00.000Z";
+            for seq in 0..total_initial {
+                let ev_val = serde_json::json!({"seq_hint": seq});
+                let hash = hash_audit_event_keyed(&key, seq, ts, &ev_val, &prev_hash);
+                let rec = AuditEvent {
+                    seq,
+                    ts: ts.to_owned(),
+                    event: ev_val,
+                    prev_hash: prev_hash.clone(),
+                    hash: hash.clone(),
+                };
+                let mut line = serde_json::to_string(&rec).unwrap();
+                line.push('\n');
+                writer.write_all(line.as_bytes()).unwrap();
+                byte_len += line.len() as u64;
+                prev_hash = hash;
+            }
+            writer.flush().unwrap();
+        }
+        write_head_atomic(
+            &head_path,
+            &AuditHead {
+                version: HEAD_SCHEMA_VERSION,
+                event_count: total_initial,
+                last_seq: Some(total_initial - 1),
+                last_hash: prev_hash,
+                byte_len,
+            },
+        )
+        .unwrap();
+
+        {
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            let mut samples_ms = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let inc = log.verify_incremental().unwrap();
+                let elapsed = start.elapsed();
+                assert!(inc.ok);
+                assert_eq!(inc.checked_events, total_initial);
+                samples_ms.push(elapsed.as_secs_f64() * 1000.0);
+            }
+            samples_ms.sort_by(|a, b| a.total_cmp(b));
+            let p95_ms = samples_ms[18];
+            assert!(
+                p95_ms < 50.0,
+                "10k verify_incremental p95 should be < 50 ms, got {p95_ms:.2} ms"
+            );
+
+            // Live tail append keeps incremental verify fast on delta
+            log.append(serde_json::json!({"seq_hint": total_initial}))
+                .unwrap();
+            let after_append = log.verify_incremental().unwrap();
+            assert!(after_append.ok);
+            assert_eq!(after_append.checked_events, total_initial + 1);
+
+            // External in-place edit preserving exact byte length ("seq_hint" -> "bad_hint")
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let original = std::fs::read_to_string(&audit_path).unwrap();
+            let modified = original.replacen("seq_hint", "bad_hint", 1);
+            assert_eq!(original.len(), modified.len());
+            std::fs::write(&audit_path, modified).unwrap();
+
+            let caught = log.verify_incremental().unwrap();
+            assert!(!caught.ok);
+            assert_eq!(caught.status, AuditVerifyStatus::Tampered);
+        }
+
+        // Verify raw key file permissions on Unix if applicable
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn redacts_secrets_before_hashing_and_disk_persistence() {
-        let dir = temp_audit_dir("redact");
+        let (root, dir, key_path) = temp_audit_dir("redact");
         let secret_api_key = "sk-proj-SECRETKEY998877665544332211";
         let secret_password = "SUPER_SECRET_DB_PASSWORD_XYZ";
         let secret_bearer = "Bearer SECRET_TOKEN_ABCDEF1234567890";
 
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log =
+                AuditLog::open_with_key_file(dir.join(AUDIT_LOG_FILENAME), &key_path).unwrap();
             let ev = log
                 .append(serde_json::json!({
                     "kind": "tool_call",
@@ -915,15 +1764,17 @@ mod tests {
             assert!(report.ok);
             assert_eq!(report.checked_events, 1);
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn reloads_across_restarts_with_monotonic_seq() {
-        let dir = temp_audit_dir("restart");
+        let (root, dir, key_path) = temp_audit_dir("restart");
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
         let last_hash_run1;
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
             let e0 = log.append(serde_json::json!({"step": 0})).unwrap();
             let e1 = log.append(serde_json::json!({"step": 1})).unwrap();
             assert_eq!(e0.seq, 0);
@@ -931,9 +1782,9 @@ mod tests {
             last_hash_run1 = e1.hash.clone();
         }
 
-        // Reopen on the same directory
+        // Reopen on the same directory and same key
         {
-            let log2 = AuditLog::open(&dir).unwrap();
+            let log2 = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
             let e2 = log2.append(serde_json::json!({"step": 2})).unwrap();
             assert_eq!(e2.seq, 2);
             assert_eq!(e2.prev_hash, last_hash_run1);
@@ -947,24 +1798,24 @@ mod tests {
             assert_eq!(report.checked_events, 4);
         }
 
-        // Verify standalone without opening a writer
-        let standalone = verify_audit_dir(&dir);
+        let standalone = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
         assert!(standalone.ok);
         assert_eq!(standalone.checked_events, 4);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detects_mid_file_tampering_deletion_and_json_corruption() {
-        let dir = temp_audit_dir("tamper");
+        let (root, dir, key_path) = temp_audit_dir("tamper");
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
             log.append(serde_json::json!({"step": 0})).unwrap();
             log.append(serde_json::json!({"step": 1})).unwrap();
             log.append(serde_json::json!({"step": 2})).unwrap();
         }
 
-        let audit_path = dir.join(AUDIT_LOG_FILENAME);
         let original = std::fs::read_to_string(&audit_path).unwrap();
         let lines: Vec<&str> = original.lines().collect();
         assert_eq!(lines.len(), 3);
@@ -981,8 +1832,9 @@ mod tests {
             );
             std::fs::write(&audit_path, modified).unwrap();
 
-            let rep = verify_audit_dir(&dir);
+            let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
             assert!(rep.error.as_deref().unwrap_or("").contains("hash mismatch"));
         }
 
@@ -990,52 +1842,56 @@ mod tests {
         {
             let deleted = format!("{}\n{}\n", lines[0], lines[2]);
             std::fs::write(&audit_path, deleted).unwrap();
-            let rep = verify_audit_dir(&dir);
+            let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
         }
 
         // 3. Corrupt JSON mid-file
         {
             let corrupt = format!("{}\n{{broken json\n{}\n", lines[0], lines[2]);
             std::fs::write(&audit_path, corrupt).unwrap();
-            let rep = verify_audit_dir(&dir);
+            let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
             assert!(rep.error.as_deref().unwrap_or("").contains("corrupt JSON"));
         }
 
         // Reopening compromised ledger fails closed on append while still reporting verify error
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
             assert!(!log.verify().unwrap().ok);
             let err = log.append(serde_json::json!({"step": 3})).unwrap_err();
             assert!(matches!(err, SovereignError::PolicyDenied(_)));
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detects_tail_truncation_whole_lines_partial_line_and_full_wipe() {
-        let dir = temp_audit_dir("tail-trunc");
+        let (root, dir, key_path) = temp_audit_dir("tail-trunc");
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
             log.append(serde_json::json!({"step": 0})).unwrap();
             log.append(serde_json::json!({"step": 1})).unwrap();
             log.append(serde_json::json!({"step": 2})).unwrap();
         }
 
-        let audit_path = dir.join(AUDIT_LOG_FILENAME);
         let original = std::fs::read(&audit_path).unwrap();
         let original_text = String::from_utf8(original.clone()).unwrap();
         let lines: Vec<&str> = original_text.lines().collect();
 
-        // 1. Tail truncation removing the final complete event (lines 0 and 1 remain valid prefix!)
+        // 1. Tail truncation removing the final complete event
         {
             let truncated = format!("{}\n{}\n", lines[0], lines[1]);
             std::fs::write(&audit_path, truncated).unwrap();
-            let log = AuditLog::open(&dir).unwrap();
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
             let rep = log.verify().unwrap();
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
             assert_eq!(rep.checked_events, 2);
             assert!(rep
                 .error
@@ -1044,39 +1900,43 @@ mod tests {
                 .contains("tail truncation"));
         }
 
-        // 2. Partial-line tail truncation (chopping final bytes)
+        // 2. Partial-line tail truncation
         {
             let partial = &original[..original.len() - 5];
             std::fs::write(&audit_path, partial).unwrap();
-            let rep = verify_audit_dir(&dir);
+            let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
         }
 
         // 3. Full truncation to 0 bytes
         {
             std::fs::write(&audit_path, b"").unwrap();
-            let rep = verify_audit_dir(&dir);
+            let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
             assert!(rep.error.as_deref().unwrap_or("").contains("empty"));
         }
 
         // 4. Deleting audit.head while audit.jsonl is non-empty
         {
             std::fs::write(&audit_path, &original).unwrap();
-            std::fs::remove_file(dir.join(AUDIT_HEAD_FILENAME)).unwrap();
-            let rep = verify_audit_dir(&dir);
+            std::fs::remove_file(&head_path).unwrap();
+            let rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
             assert!(!rep.ok);
+            assert_eq!(rep.status, AuditVerifyStatus::Tampered);
             assert!(rep.error.as_deref().unwrap_or("").contains("head"));
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn concurrent_appends_through_single_writer_keep_strict_monotonic_seq() {
-        let dir = temp_audit_dir("concurrent");
+        let (root, dir, key_path) = temp_audit_dir("concurrent");
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log =
+                AuditLog::open_with_key_file(dir.join(AUDIT_LOG_FILENAME), &key_path).unwrap();
             let mut handles = Vec::new();
             for t in 0..4u64 {
                 let log_clone = log.clone();
@@ -1102,16 +1962,17 @@ mod tests {
                 assert_eq!(ev.seq, idx as u64);
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn supports_paths_with_spaces_custom_file_and_detects_tampered_head() {
-        let base = temp_audit_dir("space dir test");
+        let (root, base, key_path) = temp_audit_dir("space dir test");
         let custom_jsonl = base.join("custom audit.jsonl");
+        let head_path = base.join("custom audit.head");
         {
-            let log = AuditLog::open_file(&custom_jsonl).unwrap();
-            assert_eq!(log.head_path(), base.join("custom audit.head"));
+            let log = AuditLog::open_with_key_file(&custom_jsonl, &key_path).unwrap();
+            assert_eq!(log.head_path(), head_path);
             let e0 = log.append(serde_json::json!({"ok": true})).unwrap();
             let e1 = log.append(serde_json::json!({"ok": true})).unwrap();
             assert_eq!(e0.seq, 0);
@@ -1119,17 +1980,16 @@ mod tests {
             assert!(log.verify().unwrap().ok);
         }
 
-        // Tamper audit.head count/last_hash to mismatch audit.jsonl
-        let head_path = base.join("custom audit.head");
         let mut head = read_head_file(&head_path).unwrap();
         head.last_hash = "f".repeat(64);
         std::fs::write(&head_path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
 
-        let rep = verify_audit_files(&custom_jsonl, &head_path);
+        let rep = verify_audit_files_with_key(&custom_jsonl, &head_path, &key_path);
         assert!(!rep.ok);
+        assert_eq!(rep.status, AuditVerifyStatus::Tampered);
         assert!(rep.error.as_deref().unwrap_or("").contains("last_hash"));
 
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1137,23 +1997,41 @@ mod tests {
         let empty_err = AuditLog::open_file("").unwrap_err();
         assert!(matches!(empty_err, SovereignError::InvalidInput(_)));
 
-        let dir = temp_audit_dir("live-head");
+        let (root, dir, key_path) = temp_audit_dir("live-head");
         let dir_err = AuditLog::open_file(&dir).unwrap_err();
         assert!(matches!(dir_err, SovereignError::InvalidInput(_)));
 
         {
-            let log = AuditLog::open(&dir).unwrap();
+            let log =
+                AuditLog::open_with_key_file(dir.join(AUDIT_LOG_FILENAME), &key_path).unwrap();
             log.append(serde_json::json!({"float": 1.5, "nested": {"z": 2, "a": 1}}))
                 .unwrap();
             assert!(log.verify().unwrap().ok);
 
-            // External process deletes audit.head while writer thread is running
             std::fs::remove_file(log.head_path()).unwrap();
             let append_err = log.append(serde_json::json!({"step": 1})).unwrap_err();
             assert!(matches!(append_err, SovereignError::PolicyDenied(_)));
             assert!(!log.verify().unwrap().ok);
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_open_uses_external_dpapi_or_0600_key_outside_data_dir() {
+        let (root, dir, _) = temp_audit_dir("default-key");
+        let key_path = default_key_path_for_audit_dir(&dir);
+        assert!(!key_path.starts_with(&dir));
+
+        {
+            let log = AuditLog::open(&dir).unwrap();
+            log.append(serde_json::json!({"kind": "default_key_test"}))
+                .unwrap();
+            assert!(log.verify().unwrap().ok);
+            assert!(verify_audit_dir(&dir).ok);
+        }
+
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

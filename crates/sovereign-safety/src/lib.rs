@@ -1,20 +1,31 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-//! Deterministic safety verification, credential redaction, and hash-chained audit ledger (`C1`).
+//! Deterministic safety verification, credential redaction, and HMAC-chained audit ledger (`C1`).
 
+#[forbid(unsafe_code)]
 pub mod audit;
+#[forbid(unsafe_code)]
 pub mod calculation;
+#[forbid(unsafe_code)]
 mod csv_reader;
+#[forbid(unsafe_code)]
 pub mod evidence;
+mod key_protect;
+#[forbid(unsafe_code)]
 pub mod numeric;
+#[forbid(unsafe_code)]
 pub mod parser;
+#[forbid(unsafe_code)]
 pub mod protocol;
+#[forbid(unsafe_code)]
 pub mod redaction;
+#[forbid(unsafe_code)]
 pub mod threshold;
 
 pub use audit::{
-    hash_audit_event, verify_audit_dir, verify_audit_files, AuditChain, AuditHead, AuditLog,
-    AuditVerifyReport, GENESIS_PREV_HASH,
+    hash_audit_event_keyed, hmac_sha256, verify_audit_dir, verify_audit_files,
+    verify_audit_files_with_key, AuditChain, AuditHead, AuditLog, AuditVerifyReport,
+    AuditVerifyStatus, GENESIS_PREV_HASH,
 };
 pub use calculation::{
     verify_calculation, CalculationVerificationResult, VerifyCalculationRequest,

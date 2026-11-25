@@ -1,5 +1,5 @@
 use sovereign_agent::AgentAuditSink;
-use sovereign_safety::{AuditLog, AuditVerifyReport};
+use sovereign_safety::{AuditLog, AuditVerifyReport, AuditVerifyStatus};
 use sovereign_types::{AuditEvent, Result};
 use std::path::Path;
 
@@ -10,12 +10,17 @@ pub type AuditVerifyResult = AuditVerifyReport;
 pub struct AuditStore(AuditLog);
 
 impl AuditStore {
-    /// Open or create `audit.jsonl` + `audit.head` under `data_dir`.
+    /// Open or create `audit.jsonl` + `audit.head` under `data_dir` with external HMAC key.
     pub fn open(data_dir: &Path) -> Result<Self> {
         AuditLog::open(data_dir).map(Self)
     }
 
-    /// Redact credentials, hash-chain, and persist `event` through the single-writer ledger.
+    /// Path to external OS-protected HMAC key file.
+    pub fn key_path(&self) -> &Path {
+        self.0.key_path()
+    }
+
+    /// Redact credentials, HMAC-chain, and persist `event` through the single-writer ledger.
     pub fn append(&self, event: serde_json::Value) -> Result<AuditEvent> {
         self.0.append(event)
     }
@@ -25,12 +30,26 @@ impl AuditStore {
         self.0.events_since(since_seq)
     }
 
-    /// Verify chain integrity and companion `audit.head` against tail truncation.
+    /// Verify full chain integrity, external HMAC key, and companion `audit.head`.
     pub fn verify(&self) -> AuditVerifyResult {
         match self.0.verify() {
             Ok(report) => report,
             Err(err) => AuditVerifyResult {
                 ok: false,
+                status: AuditVerifyStatus::IoError,
+                checked_events: 0,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// Verify incrementally using the writer thread's verified watermark (`O(1)` when steady).
+    pub fn verify_incremental(&self) -> AuditVerifyResult {
+        match self.0.verify_incremental() {
+            Ok(report) => report,
+            Err(err) => AuditVerifyResult {
+                ok: false,
+                status: AuditVerifyStatus::IoError,
                 checked_events: 0,
                 error: Some(err.to_string()),
             },

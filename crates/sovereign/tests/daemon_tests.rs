@@ -21,7 +21,10 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard {
+    dir: PathBuf,
+    extra_file: Option<PathBuf>,
+}
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
@@ -32,17 +35,27 @@ impl TempDirGuard {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self {
+            dir,
+            extra_file: None,
+        }
+    }
+
+    fn track_cleanup(&mut self, path: PathBuf) {
+        self.extra_file = Some(path);
     }
 
     fn path(&self) -> &std::path::Path {
-        &self.0
+        &self.dir
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(ref f) = self.extra_file {
+            let _ = fs::remove_file(f);
+        }
     }
 }
 
@@ -80,7 +93,7 @@ async fn spawn_test_daemon_custom(
     AppState,
     tokio::task::JoinHandle<()>,
 ) {
-    let tmp = TempDirGuard::new(label);
+    let mut tmp = TempDirGuard::new(label);
     let data_dir = tmp.path().join("space data dir");
     let bots_dir = tmp.path().join("bots");
     let web_gui_dist = tmp.path().join("web-gui").join("dist");
@@ -132,6 +145,7 @@ system_prompt = "Analyse telemetry."
 
     let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
     let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
+    tmp.track_cleanup(audit.key_path().to_path_buf());
     audit
         .append(serde_json::json!({ "kind": "test_boot" }))
         .unwrap();
@@ -167,10 +181,13 @@ fn host_and_origin_validation_rules() {
 }
 
 #[test]
-fn audit_store_detects_tamper_truncation_and_preserves_monotonic_seq() {
-    let tmp = TempDirGuard::new("audit with spaces");
+fn audit_store_detects_tamper_truncation_key_loss_and_preserves_monotonic_seq() {
+    let mut tmp = TempDirGuard::new("audit with spaces");
+    let key_path;
     {
         let audit = AuditStore::open(tmp.path()).unwrap();
+        key_path = audit.key_path().to_path_buf();
+        tmp.track_cleanup(key_path.clone());
         let e0 = audit
             .append(serde_json::json!({"kind": "boot", "api_key": "sk-secret999999"}))
             .unwrap();
@@ -180,6 +197,7 @@ fn audit_store_detects_tamper_truncation_and_preserves_monotonic_seq() {
         assert!(!e0.event.to_string().contains("sk-secret999999"));
         assert_eq!(e1.seq, 1);
         assert!(audit.verify().ok);
+        assert!(audit.verify_incremental().ok);
     }
 
     // Reopen and ensure seq increments monotonically to 2
@@ -201,6 +219,10 @@ fn audit_store_detects_tamper_truncation_and_preserves_monotonic_seq() {
     let audit = AuditStore::open(tmp.path()).unwrap();
     let truncated = audit.verify();
     assert!(!truncated.ok);
+    assert_eq!(
+        truncated.status,
+        sovereign_safety::AuditVerifyStatus::Tampered
+    );
     assert!(truncated.error.unwrap_or_default().contains("truncation"));
 
     // Mid-file tamper
@@ -212,6 +234,22 @@ fn audit_store_detects_tamper_truncation_and_preserves_monotonic_seq() {
     .unwrap();
     let tampered = audit.verify();
     assert!(!tampered.ok);
+    assert_eq!(
+        tampered.status,
+        sovereign_safety::AuditVerifyStatus::Tampered
+    );
+
+    // Key loss is reported distinctly as KeyMissing
+    fs::write(&jsonl, &content).unwrap();
+    drop(audit);
+    fs::remove_file(&key_path).unwrap();
+    let missing_audit = AuditStore::open(tmp.path()).unwrap();
+    let missing = missing_audit.verify();
+    assert!(!missing.ok);
+    assert_eq!(
+        missing.status,
+        sovereign_safety::AuditVerifyStatus::KeyMissing
+    );
 }
 
 #[test]

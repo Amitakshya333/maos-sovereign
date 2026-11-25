@@ -20,7 +20,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard {
+    dir: PathBuf,
+    extra_file: Option<PathBuf>,
+}
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
@@ -31,17 +34,23 @@ impl TempDirGuard {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self {
+            dir,
+            extra_file: None,
+        }
     }
 
     fn path(&self) -> &std::path::Path {
-        &self.0
+        &self.dir
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(ref f) = self.extra_file {
+            let _ = fs::remove_file(f);
+        }
     }
 }
 
@@ -113,8 +122,9 @@ impl AgentLlm for ScriptedLlm {
 }
 
 fn setup_deps(
-    root: &std::path::Path,
+    guard: &mut TempDirGuard,
 ) -> (Arc<ToolDependencies>, Arc<AuditLog>, Arc<ArtifactRegistry>) {
+    let root = guard.path();
     let ws = root.join("workspace");
     let data = root.join("data");
     fs::create_dir_all(&ws).unwrap();
@@ -134,6 +144,7 @@ fn setup_deps(
 
     let artifacts = Arc::new(ArtifactRegistry::open(&data).unwrap());
     let audit = Arc::new(AuditLog::open(&data).unwrap());
+    guard.extra_file = Some(audit.key_path().to_path_buf());
     let deps = Arc::new(ToolDependencies {
         workspace_root: ws,
         kb,
@@ -146,8 +157,8 @@ fn setup_deps(
 
 #[tokio::test]
 async fn path_confinement_rejects_traversal_unc_drives_ads_and_external_images() {
-    let tmp = TempDirGuard::new("paths");
-    let (deps, audit, _) = setup_deps(tmp.path());
+    let mut tmp = TempDirGuard::new("paths");
+    let (deps, audit, _) = setup_deps(&mut tmp);
     fs::write(tmp.path().join("outside_secret.txt"), "top-secret").unwrap();
 
     let mut bad_paths = vec![
@@ -268,8 +279,8 @@ async fn path_confinement_rejects_traversal_unc_drives_ads_and_external_images()
 
 #[tokio::test]
 async fn agent_loop_runs_kb_verify_write_and_xlsx_with_approvals_and_audit() {
-    let tmp = TempDirGuard::new("full_loop");
-    let (deps, audit, artifacts) = setup_deps(tmp.path());
+    let mut tmp = TempDirGuard::new("full_loop");
+    let (deps, audit, artifacts) = setup_deps(&mut tmp);
 
     let csv_data =
         "timestamp,vibration_rms_mm_s\n2026-01-01T00:00:00Z,3.0\n2026-01-01T00:01:00Z,5.0\n";
@@ -426,8 +437,8 @@ async fn agent_loop_runs_kb_verify_write_and_xlsx_with_approvals_and_audit() {
 
 #[tokio::test]
 async fn approval_denial_and_timeout_block_execution_and_audit() {
-    let tmp = TempDirGuard::new("deny_timeout");
-    let (deps, audit, _) = setup_deps(tmp.path());
+    let mut tmp = TempDirGuard::new("deny_timeout");
+    let (deps, audit, _) = setup_deps(&mut tmp);
 
     // 1. Explicit deny stops execution before touching workspace
     let llm_deny = ScriptedLlm::from_responses(vec![CompletionResponse {
@@ -510,8 +521,8 @@ async fn approval_denial_and_timeout_block_execution_and_audit() {
 
 #[tokio::test]
 async fn sse_disconnect_cancels_wait_during_approval_and_slow_llm() {
-    let tmp = TempDirGuard::new("cancel");
-    let (deps, audit, _) = setup_deps(tmp.path());
+    let mut tmp = TempDirGuard::new("cancel");
+    let (deps, audit, _) = setup_deps(&mut tmp);
 
     // Cancel while waiting for approval
     let llm = ScriptedLlm::from_responses(vec![CompletionResponse {
@@ -584,8 +595,8 @@ async fn sse_disconnect_cancels_wait_during_approval_and_slow_llm() {
 
 #[tokio::test]
 async fn enforces_8_step_limit_allowlist_unknown_tool_and_restart_refusal() {
-    let tmp = TempDirGuard::new("limits");
-    let (deps, audit, _) = setup_deps(tmp.path());
+    let mut tmp = TempDirGuard::new("limits");
+    let (deps, audit, _) = setup_deps(&mut tmp);
 
     // 1. Restart approval refused calmly before invoking LLM
     let empty_llm = ScriptedLlm::from_responses(Vec::new());
