@@ -2,6 +2,27 @@
 
 Owned by INGEST (Tab 2) in `C:\maos-sovereign-wt\ingest` on `dev/ingest`.
 
+## 12:03 C1 & bots/*.toml — DONE
+Implemented **C1 (`crates/sovereign-safety`)** and the 5 bot persona manifests in **`bots/*.toml`**, with zero modifications to `Cargo.toml` or `Cargo.lock` (`#![forbid(unsafe_code)]`, `safety_stub_version()` preserved, pure-Rust RFC 4180 CSV reader + pure-Rust credential redaction + `std::sync::mpsc` single-writer audit ledger). Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline` (**123 passed, 0 failed, 2 ignored**; **`sovereign-safety`: 66 passed, 0 failed**).
+
+- **C1 `crates/sovereign-safety`:**
+  - Ported `protocol.rs`, `numeric.rs`, `parser.rs`, `threshold.rs`, `evidence.rs`, and `calculation.rs` from `C:\maos\rust\crates\maos-industrial-engine\src\` as library modules (plus internal `csv_reader.rs` replacing `csv` so `Cargo.lock` stays unmodified), preserving all original unit tests and adding `verify_calculation(...)` + `calculation` and `csv_reader` unit tests (including NaN/overflow/hash/unit/row-anomaly fail-closed checks).
+  - Implemented `redaction.rs` (`is_sensitive_key`, `redact_sensitive_string`, `redact_value`, `REDACTED_MARKER`) patterned on `C:\maos\src\core\redaction.ts` (PEM private keys, `sk-`/`sk-ant-`/`key-` API keys, JWTs, Bearer/Basic headers, AWS `AKIA...`, inline `password`/`secret`/`api_key`/`token`/`auth` assignments, and recursive sensitive-key JSON object redaction).
+  - Implemented `audit.rs` (`AuditLog` / `AuditChain` over `sovereign_types::AuditEvent` + SHA-256 canonical hashing):
+    - **Single writer:** dedicated `sovereign-audit-writer` thread owns the append `File` handle and `audit.head`; `AuditLog` is `Clone + Send + Sync` and submits `Append`, `Verify`, and `EventsSince` over `std::sync::mpsc`.
+    - **Redaction before hash/disk:** `redact_value` sanitizes every event payload prior to `hash_audit_event` and JSONL persistence.
+    - **Monotonic `seq` across restarts:** `AuditLog::open(dir)` reloads `audit.jsonl` + `audit.head` so subsequent appends continue monotonically (`seq == 0` starts with `GENESIS_PREV_HASH = "0".repeat(64)`), failing closed (`SovereignError::PolicyDenied`) if on-disk state was tampered.
+    - **Tamper + tail-truncation detection:** `audit.head` (`AuditHead { version, event_count, last_seq, last_hash, byte_len }`) is updated atomically via `.head.tmp` + `sync_data` + `rename`; `verify()` / `verify_audit_dir()` returns `AuditVerifyReport { ok, checked_events, error }` matching `/api/audit/verify` and catches mid-file edits/deletions/JSON corruption, head tampering/deletion, partial-line truncation, whole-line tail truncation, and full file wipes.
+- **`bots/*.toml` (`lead.toml`, `analyst.toml`, `engineer.toml`, `doc-writer.toml`, `inspector.toml`):**
+  - Created all 5 persona TOMLs matching `web-gui/mock/server.mjs` IDs, names, descriptions, `model_role` (`reasoning`/`code`/`vision`), and `tools` arrays verbatim, plus concise role-appropriate `system_prompt` strings for C3; verified all 5 parse cleanly via Python `tomllib`.
+
+### Requests
+- [to CORE] C1 `sovereign-safety` API summary for `C4-skel` / C3 wiring:
+  - `sovereign_safety::AuditLog` (`AuditChain`): `AuditLog::open(dir)` / `AuditLog::open_file(jsonl_path)` (`Clone + Send + Sync`), `.append(serde_json::Value) -> Result<AuditEvent>`, `.verify() -> Result<AuditVerifyReport>`, `.events_since(since_seq: u64) -> Result<Vec<AuditEvent>>`, `.audit_path()`, `.head_path()`.
+  - `sovereign_safety::verify_audit_dir(dir) -> AuditVerifyReport`, `AuditVerifyReport { ok: bool, checked_events: u64, error: Option<String> }` (serializes directly for `GET /api/audit/verify`).
+  - `sovereign_safety::{redact_value, redact_sensitive_string, is_sensitive_key}`.
+  - `sovereign_safety::{evaluate, ThresholdRule, ThresholdBound, EvaluationResult, ComplianceStatus}`, `sovereign_safety::{verify_calculation, VerifyCalculationRequest, CalculationVerificationResult}`, `sovereign_safety::{parse_csv, ParseConfig, ParseResult}`, `sovereign_safety::{parse_numeric, parse_unit, convert_units, Unit}`, `sovereign_safety::{canonical_json, hash_data, verify_chain, verify_chain_window, EvidenceRecord}`.
+
 ## 10:42 C4 Readiness & Hardening Review Fixes — DONE
 Verified real Stage 0 CPU assets and hardened additional edge cases across all five INGEST crates (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: 57 passed, 0 failed, 2 ignored; `cargo test -p sovereign-ingest -- --ignored`: 2 passed, 0 failed).
 
