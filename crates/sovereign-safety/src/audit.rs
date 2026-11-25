@@ -135,9 +135,9 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 enum WriterCmd {
-    Append {
-        event: serde_json::Value,
-        reply: SyncSender<Result<AuditEvent>>,
+    AppendBatch {
+        events: Vec<serde_json::Value>,
+        reply: SyncSender<Result<Vec<AuditEvent>>>,
     },
     Verify {
         reply: SyncSender<AuditVerifyReport>,
@@ -395,7 +395,18 @@ impl AuditLog {
     /// Redact credentials from `event`, compute its HMAC-SHA256 chain link, append it to
     /// `audit.jsonl`, atomically update `audit.head`, and return the persisted [`AuditEvent`].
     pub fn append(&self, event: serde_json::Value) -> Result<AuditEvent> {
-        self.send_cmd(|reply| WriterCmd::Append { event, reply })?
+        let mut records = self.append_batch(vec![event])?;
+        records
+            .pop()
+            .ok_or_else(|| SovereignError::Internal("audit append produced no record".to_owned()))
+    }
+
+    /// Redact and append a non-empty batch of events under a single fsync and head checkpoint.
+    pub fn append_batch(&self, events: Vec<serde_json::Value>) -> Result<Vec<AuditEvent>> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.send_cmd(|reply| WriterCmd::AppendBatch { events, reply })?
     }
 
     /// Verify the full on-disk HMAC chain, external key, and companion `audit.head` checkpoint
@@ -476,8 +487,8 @@ fn file_mtime_nanos(path: &Path) -> Option<u128> {
 fn writer_loop(mut state: WriterState, rx: Receiver<WriterCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            WriterCmd::Append { event, reply } => {
-                let res = handle_append(&mut state, event);
+            WriterCmd::AppendBatch { events, reply } => {
+                let res = handle_append_batch(&mut state, events);
                 let _ = reply.send(res);
             }
             WriterCmd::Verify { reply } => {
@@ -771,7 +782,13 @@ fn verify_tail_delta(
     })
 }
 
-fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<AuditEvent> {
+fn handle_append_batch(
+    state: &mut WriterState,
+    events: Vec<serde_json::Value>,
+) -> Result<Vec<AuditEvent>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
     if let Some(ref reason) = state.corrupt_reason {
         return Err(SovereignError::PolicyDenied(format!(
             "refusing append to compromised audit ledger: {reason}"
@@ -857,24 +874,31 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
         }
     }
 
-    let redacted = redact_value(&event).sanitized;
-    let seq = state.next_seq;
-    let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let prev_hash = state.last_hash.clone();
-    let hash = hash_audit_event_keyed(key, seq, &ts, &redacted, &prev_hash);
+    let mut records = Vec::with_capacity(events.len());
+    let mut batch_buf = Vec::new();
+    let mut seq = state.next_seq;
+    let mut prev_hash = state.last_hash.clone();
 
-    let record = AuditEvent {
-        seq,
-        ts,
-        event: redacted,
-        prev_hash,
-        hash,
-    };
-
-    let mut line = serde_json::to_string(&record)
-        .map_err(|e| SovereignError::Internal(format!("failed to serialize audit event: {e}")))?;
-    line.push('\n');
-    let line_bytes = line.as_bytes();
+    for event in events {
+        let redacted = redact_value(&event).sanitized;
+        let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let hash = hash_audit_event_keyed(key, seq, &ts, &redacted, &prev_hash);
+        let record = AuditEvent {
+            seq,
+            ts,
+            event: redacted,
+            prev_hash: prev_hash.clone(),
+            hash: hash.clone(),
+        };
+        let mut line = serde_json::to_string(&record).map_err(|e| {
+            SovereignError::Internal(format!("failed to serialize audit event: {e}"))
+        })?;
+        line.push('\n');
+        batch_buf.extend_from_slice(line.as_bytes());
+        prev_hash = hash;
+        seq += 1;
+        records.push(record);
+    }
 
     if state.file.is_none() {
         let file = OpenOptions::new()
@@ -895,7 +919,7 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
             .file
             .as_mut()
             .ok_or_else(|| SovereignError::Internal("audit file handle missing".to_string()))?;
-        file.write_all(line_bytes).map_err(|e| {
+        file.write_all(&batch_buf).map_err(|e| {
             state.corrupt_reason = Some(format!("write failed: {e}"));
             SovereignError::Io(format!(
                 "failed to append to audit log '{}': {e}",
@@ -912,12 +936,13 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
         })?;
     }
 
-    let new_byte_len = state.byte_len + line_bytes.len() as u64;
+    let new_byte_len = state.byte_len + batch_buf.len() as u64;
+    let last_seq = seq - 1;
     let head = AuditHead {
         version: HEAD_SCHEMA_VERSION,
-        event_count: seq + 1,
-        last_seq: Some(seq),
-        last_hash: record.hash.clone(),
+        event_count: seq,
+        last_seq: Some(last_seq),
+        last_hash: prev_hash.clone(),
         byte_len: new_byte_len,
     };
 
@@ -926,12 +951,12 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
         SovereignError::Io(e)
     })?;
 
-    state.next_seq = seq + 1;
-    state.last_hash = record.hash.clone();
+    state.next_seq = seq;
+    state.last_hash = prev_hash;
     state.byte_len = new_byte_len;
     state.last_mtime_nanos = file_mtime_nanos(&state.audit_path);
 
-    Ok(record)
+    Ok(records)
 }
 
 fn write_head_atomic(head_path: &Path, head: &AuditHead) -> std::result::Result<(), String> {

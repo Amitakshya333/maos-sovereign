@@ -19,7 +19,7 @@ use sovereign_agent::{
 };
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
 use sovereign_kb::SqliteKbStore;
-use sovereign_llm::{query_vram_nvidia_smi, GpuCoordinator};
+use sovereign_llm::{GpuCoordinator, VramCache};
 use sovereign_netmon::SovereignNetMonitor;
 use sovereign_types::{
     KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
@@ -54,6 +54,7 @@ pub struct AppState {
     pub tool_deps: Arc<ToolDependencies>,
     pub approval_timeout: Duration,
     pub netmon_snapshot: Arc<RwLock<NetmonSnapshot>>,
+    pub vram_cache: Arc<VramCache>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +211,7 @@ pub fn build_app_state(
             net_status: initial_net,
             observations,
         })),
+        vram_cache: Arc::new(VramCache::default()),
     }
 }
 
@@ -559,9 +561,10 @@ async fn get_health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
     let audit = state.audit.clone();
+    let vram_cache = state.vram_cache.clone();
     let (audit_res, vram) = tokio::join!(
-        tokio::task::spawn_blocking(move || audit.verify().ok),
-        query_vram_nvidia_smi()
+        tokio::task::spawn_blocking(move || audit.verify_incremental().ok),
+        vram_cache.get()
     );
     let audit_ok = audit_res.unwrap_or(false);
 
@@ -840,6 +843,9 @@ async fn post_chat(State(state): State<AppState>, Json(body): Json<ChatRequestBo
     let mut run_cfg = AgentRunConfig::new(persona, message);
     run_cfg.attachments = body.attachments;
     run_cfg.approval_timeout = state.approval_timeout;
+    run_cfg.context_token_budget = (state.config.runtime_context_size as usize)
+        .saturating_sub(2048)
+        .max(1024);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancelSignal::new();

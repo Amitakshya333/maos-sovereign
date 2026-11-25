@@ -4,7 +4,8 @@
 [server]
 bind_host = "127.0.0.1"
 port = 7341
-data_dir = "./data"
+# Optional override; defaults to %LOCALAPPDATA%\MAOS-Sovereign (Windows) or $XDG_DATA_HOME/maos-sovereign (Unix), kept outside workspace_root.
+# data_dir = ""
 web_gui_dist = "./web-gui/dist"
 workspace_root = "."
 bots_dir = "./bots"

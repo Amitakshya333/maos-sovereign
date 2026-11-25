@@ -297,14 +297,43 @@ fn find_daemon_token() -> Option<String> {
     }
     candidates.extend(collect_relative_token_candidates(None));
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(local_app)
-                .join("maos-sovereign")
-                .join("daemon.token"),
-        );
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join("MAOS-Sovereign")
+                    .join("daemon.token"),
+            );
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join("maos-sovereign")
+                    .join("daemon.token"),
+            );
+        }
+    }
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg_data.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join("maos-sovereign")
+                    .join("daemon.token"),
+            );
+        }
     }
     if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/share/maos-sovereign/daemon.token"));
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("maos-sovereign")
+                    .join("daemon.token"),
+            );
+            candidates
+                .push(PathBuf::from(trimmed).join(".local/share/maos-sovereign/daemon.token"));
+        }
     }
 
     candidates

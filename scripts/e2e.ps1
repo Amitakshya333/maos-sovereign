@@ -238,17 +238,27 @@ function Invoke-HttpProbe {
         [Parameter(Mandatory)][System.Net.Http.HttpClient]$Client,
         [Parameter(Mandatory)][string]$Url,
         [object]$Token = $null,
-        [object]$Origin = $null
+        [object]$Origin = $null,
+        [string]$Method = 'GET',
+        [object]$JsonBody = $null
     )
     $req = $null
     $resp = $null
     try {
-        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Url)
+        $httpMethod = if ($Method.ToUpperInvariant() -eq 'POST') {
+            [System.Net.Http.HttpMethod]::Post
+        } else {
+            [System.Net.Http.HttpMethod]::Get
+        }
+        $req = [System.Net.Http.HttpRequestMessage]::new($httpMethod, $Url)
         if ($null -ne $Token -and -not [string]::IsNullOrEmpty([string]$Token)) {
             [void]$req.Headers.TryAddWithoutValidation('Authorization', ("Bearer {0}" -f [string]$Token))
         }
         if ($null -ne $Origin) {
             [void]$req.Headers.TryAddWithoutValidation('Origin', [string]$Origin)
+        }
+        if ($null -ne $JsonBody) {
+            $req.Content = [System.Net.Http.StringContent]::new([string]$JsonBody, [System.Text.Encoding]::UTF8, 'application/json')
         }
         $resp = $Client.SendAsync($req).GetAwaiter().GetResult()
         $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
@@ -808,6 +818,23 @@ try {
                     }
                 } catch {
                     Add-StepResult -Step 'Origin check (foreign -> 403)' -Status 'FAIL' -Detail $_.Exception.Message
+                }
+
+                # 403 on confined KB ingest (foreign path, data_dir, and traversal)
+                try {
+                    $foreignDir = Join-Path $tempRoot 'foreign_secrets'
+                    [void](New-Item -ItemType Directory -Path $foreignDir -Force)
+                    [System.IO.File]::WriteAllText((Join-Path $foreignDir 'secret.txt'), 'private')
+                    $rForeign = Invoke-HttpProbe -Client $httpClient -Url "$baseUrl/api/kb/ingest" -Token $daemonToken -Method 'POST' -JsonBody (@{ path = $foreignDir } | ConvertTo-Json)
+                    $rData = Invoke-HttpProbe -Client $httpClient -Url "$baseUrl/api/kb/ingest" -Token $daemonToken -Method 'POST' -JsonBody (@{ path = $dataDir } | ConvertTo-Json)
+                    $rTrav = Invoke-HttpProbe -Client $httpClient -Url "$baseUrl/api/kb/ingest" -Token $daemonToken -Method 'POST' -JsonBody (@{ path = '../foreign_secrets' } | ConvertTo-Json)
+                    if ($rForeign.StatusCode -eq 403 -and $rData.StatusCode -eq 403 -and $rTrav.StatusCode -eq 403) {
+                        Add-StepResult -Step 'Ingest confinement (foreign/data/.. -> 403)' -Status 'PASS' -Detail '403 Forbidden on foreign path, data_dir, and ..'
+                    } else {
+                        Add-StepResult -Step 'Ingest confinement (foreign/data/.. -> 403)' -Status 'FAIL' -Detail ("Expected 403/403/403, got {0}/{1}/{2}" -f $rForeign.StatusCode, $rData.StatusCode, $rTrav.StatusCode)
+                    }
+                } catch {
+                    Add-StepResult -Step 'Ingest confinement (foreign/data/.. -> 403)' -Status 'FAIL' -Detail $_.Exception.Message
                 }
 
                 # (h) Live GPU SSE chat + interactive approval gate + xlsx download (only under -WithGpuChat)

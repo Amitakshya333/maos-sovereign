@@ -86,6 +86,7 @@ impl LlamaServerSupervisor {
             "127.0.0.1".to_owned(),
             "--port".to_owned(),
             port.to_string(),
+            "--jinja".to_owned(),
             "--parallel".to_owned(),
             self.config.parallel_slots.to_string(),
             "-ngl".to_owned(),

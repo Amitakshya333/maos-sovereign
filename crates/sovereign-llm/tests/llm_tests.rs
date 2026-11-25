@@ -260,6 +260,7 @@ fn llama_args_support_paths_with_spaces_and_vlm_flags() {
 
     assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
     assert!(args.windows(2).any(|w| w == ["--port", "18080"]));
+    assert!(args.iter().any(|a| a == "--jinja"));
     assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
     assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
     assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
@@ -288,6 +289,7 @@ async fn gpu_queue_orders_by_priority_and_swaps_cleanly() {
             role: ChatRole::User,
             content: text.to_owned(),
             tool_call_id: None,
+            tool_calls: Vec::new(),
             images: Vec::new(),
         }]
     };
@@ -431,6 +433,7 @@ async fn openai_sse_reassembles_fragmented_tool_calls_over_http() {
                 role: ChatRole::User,
                 content: "ping".into(),
                 tool_call_id: None,
+                tool_calls: Vec::new(),
                 images: Vec::new(),
             }],
             &CompletionOptions::default(),
@@ -500,6 +503,7 @@ async fn openai_client_extracts_embedded_qwen_double_brace_and_tag_tool_calls() 
                 role: ChatRole::User,
                 content: "Check P-12 and make xlsx".into(),
                 tool_call_id: None,
+                tool_calls: Vec::new(),
                 images: Vec::new(),
             }],
             &opts,
@@ -597,6 +601,7 @@ async fn stage0_real_llama_server_coder_vlm_swap_and_vision() {
                 role: ChatRole::User,
                 content: "Reply with the single token: P12_OK".into(),
                 tool_call_id: None,
+                tool_calls: Vec::new(),
                 images: Vec::new(),
             }],
             CompletionOptions {
@@ -637,4 +642,156 @@ async fn stage0_real_llama_server_coder_vlm_swap_and_vision() {
     // 3. Clean unload
     coord.shutdown().await;
     assert_eq!(coord.status().model_resident, None);
+}
+
+#[tokio::test]
+async fn vram_cache_honors_ttl_before_refreshing() {
+    use sovereign_llm::{VramCache, VramSnapshot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cache = VramCache::new(Duration::from_millis(80));
+
+    let fetch = || {
+        let c = Arc::clone(&calls);
+        async move {
+            let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(VramSnapshot {
+                used_mb: 1000 + n as u64,
+                total_mb: 8188,
+            })
+        }
+    };
+
+    let s1 = cache.get_with(fetch).await.unwrap();
+    let s2 = cache.get_with(fetch).await.unwrap();
+    assert_eq!(s1, s2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s3 = cache.get_with(fetch).await.unwrap();
+    assert_eq!(s3.used_mb, 1002);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants() {
+    use sovereign_llm::client::extract_fallback_tool_calls;
+
+    let allowed = vec![
+        sovereign_llm::ToolDefinition::function(
+            "kb_search",
+            "search",
+            serde_json::json!({"type": "object"}),
+        ),
+        sovereign_llm::ToolDefinition::function(
+            "make_xlsx",
+            "xlsx",
+            serde_json::json!({"type": "object"}),
+        ),
+    ];
+
+    // 1. Native `--jinja` SSE tool_calls stream takes precedence even when content also has JSON.
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunks = vec![
+                Ok::<_, std::convert::Infallible>(
+                    "data: {\"model\":\"qwen2.5-coder-7b\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Checking KB: {\\\"name\\\":\\\"make_xlsx\\\",\\\"arguments\\\":{}}\",\"tool_calls\":[{\"index\":0,\"id\":\"call_native_1\",\"type\":\"function\",\"function\":{\"name\":\"kb_search\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n".to_owned(),
+                ),
+                Ok(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"P-12\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".to_owned(),
+                ),
+                Ok("data: [DONE]\n\n".to_owned()),
+            ];
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let opts = CompletionOptions {
+        tools: allowed.clone(),
+        ..CompletionOptions::default()
+    };
+    let client = OpenAiCompatClient::new();
+    let resp = client
+        .stream_complete(
+            &format!("http://{addr}"),
+            "qwen2.5-coder-7b",
+            &[ChatMessage::new(ChatRole::User, "Check P-12")],
+            &opts,
+            None,
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "call_native_1");
+    assert_eq!(resp.tool_calls[0].name, "kb_search");
+    assert_eq!(resp.tool_calls[0].arguments["query"], "P-12");
+
+    // 2. Multi-turn request serialization carries structured assistant tool_calls + tool reply.
+    let history = vec![
+        ChatMessage::new(ChatRole::User, "Check P-12"),
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: resp.tool_calls.clone(),
+            images: Vec::new(),
+        },
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: r#"{"ok":true,"count":1}"#.into(),
+            tool_call_id: Some("call_native_1".into()),
+            tool_calls: Vec::new(),
+            images: Vec::new(),
+        },
+    ];
+    let body = OpenAiCompatClient::build_request_body("qwen2.5-coder-7b", &history, &opts, true);
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_native_1");
+    assert_eq!(
+        body["messages"][1]["tool_calls"][0]["function"]["name"],
+        "kb_search"
+    );
+    assert_eq!(body["messages"][2]["tool_call_id"], "call_native_1");
+
+    // 3. Real captured fallback formats: fenced JSON + `parameters` key + array wrapper,
+    // while ignoring non-tool JSON objects in prose.
+    let mut fenced_resp = CompletionResponse {
+        content: concat!(
+            "```json\n",
+            r#"[{"name": "kb_search", "parameters": {"query": "P-12 vibration"}}, {"name": "unrelated_schema", "arguments": {"x": 1}}]"#,
+            "\n```"
+        )
+        .to_owned(),
+        tool_calls: Vec::new(),
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("stop".into()),
+    };
+    extract_fallback_tool_calls(&mut fenced_resp, &allowed);
+    assert_eq!(fenced_resp.tool_calls.len(), 1);
+    assert_eq!(fenced_resp.tool_calls[0].name, "kb_search");
+    assert_eq!(
+        fenced_resp.tool_calls[0].arguments["query"],
+        "P-12 vibration"
+    );
+
+    let mut array_only = CompletionResponse {
+        content: r#"[{"name": "kb_search", "arguments": {"query": "T-07"}}, {"name": "make_xlsx", "arguments": {"sheet_name": "S1"}}]"#.to_owned(),
+        tool_calls: Vec::new(),
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("stop".into()),
+    };
+    extract_fallback_tool_calls(&mut array_only, &allowed);
+    assert_eq!(array_only.tool_calls.len(), 2);
+    assert!(array_only.content.is_empty());
 }

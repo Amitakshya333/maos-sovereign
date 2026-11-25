@@ -38,6 +38,7 @@ impl VisionClient for SovereignVisionClient {
             role: ChatRole::User,
             content: prompt.to_owned(),
             tool_call_id: None,
+            tool_calls: Vec::new(),
             images: vec![data_url],
         };
         let opts = CompletionOptions {
