@@ -7,7 +7,7 @@ use sovereign_agent::{
     DEFAULT_APPROVAL_TIMEOUT,
 };
 use sovereign_ingest::{IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor, PdfiumExtractor};
-use sovereign_kb::SqliteKbStore;
+use sovereign_kb::{OnnxMiniLmEmbedder, SqliteKbStore};
 use sovereign_llm::{
     GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig, SovereignVisionClient,
 };
@@ -22,9 +22,18 @@ pub struct LlmServices {
     pub has_vision: bool,
 }
 
-/// Open `<data_dir>/kb.sqlite` with `SqliteKbStore`.
+/// Open `<data_dir>/kb.sqlite` with `SqliteKbStore` and configured embedding paths.
 pub fn open_kb_store(cfg: &SovereignConfig) -> Result<Arc<SqliteKbStore>> {
     let store = SqliteKbStore::open(cfg.kb_db_path())?;
+    let store = if let Some(ref model_path) = cfg.embeddings_onnx_path {
+        let tok_path = model_path.parent().map(|d| d.join("tokenizer.json"));
+        store.with_embedder(Arc::new(OnnxMiniLmEmbedder::new(
+            Some(model_path.clone()),
+            tok_path,
+        )))
+    } else {
+        store
+    };
     Ok(Arc::new(store))
 }
 
@@ -114,6 +123,23 @@ pub fn build_app_services(
     llm_override: Option<Arc<dyn AgentLlm>>,
 ) -> Result<AppServices> {
     let kb = open_kb_store(cfg)?;
+    if cfg
+        .embeddings_onnx_path
+        .as_ref()
+        .is_some_and(|p| p.is_file())
+        && tokio::runtime::Handle::try_current().is_ok()
+    {
+        let kb_backfill = Arc::clone(&kb);
+        tokio::task::spawn_blocking(move || match kb_backfill.backfill_missing_vectors(256) {
+            Ok(n) if n > 0 => {
+                tracing::info!(backfilled = n, "completed background KB vector backfill");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "background KB vector backfill failed");
+            }
+        });
+    }
     let llm_runtime = build_gpu_coordinator(cfg);
     let vision = vision_client_from_llm(llm_runtime.as_ref());
     let pipeline = Arc::new(build_ingest_pipeline_with_vision(cfg, vision));

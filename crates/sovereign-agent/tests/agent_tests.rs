@@ -1163,3 +1163,163 @@ async fn context_budget_caps_kb_and_read_outputs_and_prunes_oldest_turns_across_
     // Structured Assistant.tool_calls matches Tool.tool_call_id pairs on remaining turns.
     assert!(final_msgs.iter().any(|m| !m.tool_calls.is_empty()));
 }
+
+#[tokio::test]
+async fn make_docx_and_pptx_auto_ground_sources_from_kb_search_hits() {
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
+
+    let mut tmp = TempDirGuard::new("grounded_citations");
+    let (deps, audit, artifacts) = setup_deps(&mut tmp);
+    deps.kb
+        .ingest_text(&KbDocInput {
+            title: "scanned_boiler_plate.pdf".into(),
+            source_path: "demo/industrial/scanned_boiler_plate.pdf".into(),
+            text: "OCR inspection scan for Pump P-12 vibration damper plate.".into(),
+            page: Some(3),
+            requires_review: true,
+        })
+        .unwrap();
+
+    let responses = vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_kb".into(),
+                name: "kb_search".into(),
+                arguments: serde_json::json!({
+                    "query": "Pump P-12 vibration",
+                    "limit": 5
+                }),
+            }],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "tc_docx".into(),
+                    name: "make_docx".into(),
+                    arguments: serde_json::json!({
+                        "title": "Pump P-12 Inspection Memo",
+                        "subtitle": "Grounded Report",
+                        "sections": [{
+                            "heading": "Findings",
+                            "paragraphs": ["Pump P-12 vibration warning threshold is 4.5 mm/s."]
+                        }]
+                    }),
+                },
+                ToolCall {
+                    id: "tc_pptx".into(),
+                    name: "make_pptx".into(),
+                    arguments: serde_json::json!({
+                        "deck_title": "Pump P-12 Briefing",
+                        "slides": [{
+                            "title": "Findings",
+                            "bullets": ["Warning threshold 4.5 mm/s", "Damper plate inspected"]
+                        }]
+                    }),
+                },
+            ],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Generated memo and deck with grounded citations.".into(),
+            tool_calls: Vec::new(),
+            model: "mock-coder".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ];
+
+    let llm = ScriptedLlm::from_responses(responses);
+    let approvals = Arc::new(ApprovalHub::new());
+    let approvals_responder = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cfg = AgentRunConfig::new(
+        AgentPersona::default(),
+        "Draft a memo and presentation on Pump P-12 vibration.",
+    );
+    let handle = tokio::spawn(run_agent_loop(
+        cfg,
+        llm,
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(audit)),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut artifact_ids = Vec::new();
+    let mut done_summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approvals_responder.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => artifact_ids.push(art.id),
+            AgentEvent::Done { summary, .. } => done_summary = Some(summary),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    handle.await.unwrap();
+    assert_eq!(
+        done_summary.as_deref(),
+        Some("Generated memo and deck with grounded citations.")
+    );
+    assert_eq!(artifact_ids.len(), 2);
+
+    let read_zip_xml = |bytes: &[u8], prefix: &str| -> String {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut combined = String::new();
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            let name = file.name().to_owned();
+            if name.starts_with(prefix) && name.ends_with(".xml") {
+                let mut text = String::new();
+                file.read_to_string(&mut text).unwrap();
+                combined.push_str(&text);
+            }
+        }
+        combined
+    };
+
+    let docx_id = artifact_ids
+        .iter()
+        .find(|id| id.starts_with("art_docx_"))
+        .expect("missing docx artifact");
+    let pptx_id = artifact_ids
+        .iter()
+        .find(|id| id.starts_with("art_pptx_"))
+        .expect("missing pptx artifact");
+
+    let docx_loaded = artifacts.get_bytes(docx_id).unwrap().unwrap();
+    let pptx_loaded = artifacts.get_bytes(pptx_id).unwrap().unwrap();
+    let docx_xml = read_zip_xml(&docx_loaded.bytes, "word/document.xml");
+    let pptx_xml = read_zip_xml(&pptx_loaded.bytes, "ppt/slides/slide");
+
+    for (label, xml) in [("docx", &docx_xml), ("pptx", &pptx_xml)] {
+        assert!(
+            xml.contains("Sources &amp; Verification") || xml.contains("Sources & Verification"),
+            "{label} missing Sources & Verification heading: {xml}"
+        );
+        assert!(
+            xml.contains("VERIFICATION NOTICE"),
+            "{label} missing VERIFICATION NOTICE for requires_review hit"
+        );
+        assert!(
+            xml.contains("demo/industrial/sop_pump_p12_monitoring.md (p. 1)"),
+            "{label} missing grounded SOP citation"
+        );
+        assert!(
+            xml.contains("demo/industrial/scanned_boiler_plate.pdf (p. 3)"),
+            "{label} missing grounded OCR/VLM citation"
+        );
+        assert!(
+            xml.contains("REQUIRES REVIEW"),
+            "{label} missing REQUIRES REVIEW badge"
+        );
+    }
+}

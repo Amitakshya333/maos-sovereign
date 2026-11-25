@@ -4,7 +4,9 @@ use crate::xml::{
     escape_xml, fit_emu_dimensions, insert_before_marker, load_png_with_dimensions, max_rid_number,
     normalize_zip_path, pack_zip_entries,
 };
-use sovereign_types::{Artifact, ArtifactKind, DocxSpec, Result, SovereignError, TableSpec};
+use sovereign_types::{
+    Artifact, ArtifactKind, DocxSpec, Result, SourceCitation, SovereignError, TableSpec,
+};
 use std::io::{Cursor, Read};
 use std::path::Path;
 use zip::ZipArchive;
@@ -104,6 +106,10 @@ pub(crate) fn write_docx_impl(
         }
     }
 
+    if !spec.sources.is_empty() {
+        body_xml.push_str(&render_sources_section(&spec.sources));
+    }
+
     if added_png {
         doc_rels_xml = insert_before_marker(
             &doc_rels_xml,
@@ -152,6 +158,32 @@ pub(crate) fn write_docx_impl(
     let out_bytes = pack_zip_entries(&entries)?;
     crate::validate_ooxml_bytes(&out_bytes)?;
     artifact_from_bytes(ArtifactKind::Docx, out, &out_bytes)
+}
+
+fn render_sources_section(sources: &[SourceCitation]) -> String {
+    let mut out = render_paragraph("Sources & Verification", Some("Heading1"));
+    if sources.iter().any(|s| s.requires_review) {
+        out.push_str(&render_paragraph(
+            "VERIFICATION NOTICE: One or more cited sources are VLM/OCR-derived and marked REQUIRES REVIEW; verify readings against primary engineering drawings/logs.",
+            None,
+        ));
+    }
+    for src in sources {
+        let page_part = match src.page {
+            Some(p) => format!(" (p. {p})"),
+            None => String::new(),
+        };
+        let review_part = if src.requires_review {
+            " [REQUIRES REVIEW — VLM/OCR derived]"
+        } else {
+            ""
+        };
+        out.push_str(&render_paragraph(
+            &format!("- {}{page_part}{review_part}", src.source_path),
+            None,
+        ));
+    }
+    out
 }
 
 fn render_paragraph(text: &str, style: Option<&str>) -> String {

@@ -4,7 +4,10 @@ use crate::chunker::{chunk_text, ChunkConfig};
 use crate::embedder::{
     cosine_similarity, decode_f32_le, encode_f32_le, Embedder, OnnxMiniLmEmbedder,
 };
-use crate::fts::sanitize_fts5_query;
+use crate::fts::{
+    build_expanded_fts5_and_query, build_expanded_fts5_or_query, sanitize_fts5_content_query,
+    sanitize_fts5_query,
+};
 use crate::tags::extract_tags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -154,6 +157,103 @@ impl SqliteKbStore {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    /// Return the total number of indexed text chunks in the store.
+    pub fn chunk_count(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Return the number of stored chunk embedding vectors.
+    pub fn vector_count(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vectors", [], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Backfill missing chunk embeddings for chunks not yet present in `vectors`.
+    ///
+    /// Computes embeddings outside the SQLite lock, skips gracefully (`Ok(inserted_so_far)`) if
+    /// the configured embedder reports [`SovereignError::Unavailable`], and writes completed
+    /// vectors in a single transaction. Returns the number of vectors written.
+    pub fn backfill_missing_vectors(&self, batch_limit: usize) -> Result<usize> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+
+        let pending: Vec<(String, String)> = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.chunk_id, c.text
+                     FROM chunks c
+                     LEFT JOIN vectors v ON v.chunk_id = c.chunk_id
+                     WHERE v.chunk_id IS NULL
+                     ORDER BY c.doc_id ASC, c.chunk_index ASC
+                     LIMIT ?1",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![batch_limit as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(sqlite_err)?
+        };
+
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let mut encoded = Vec::new();
+        for (chunk_id, text) in pending {
+            match self.embedder.embed(&text) {
+                Ok(vec) if !vec.is_empty() => {
+                    let dims = vec.len() as i64;
+                    let blob = encode_f32_le(&vec);
+                    encoded.push((chunk_id, dims, blob));
+                }
+                Ok(_) => {}
+                Err(SovereignError::Unavailable(msg)) => {
+                    tracing::warn!(
+                        target: "sovereign_kb::store",
+                        "Vector backfill paused because embedder is unavailable: {msg}"
+                    );
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if encoded.is_empty() {
+            return Ok(0);
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let count = encoded.len();
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO vectors (chunk_id, dims, embedding)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(sqlite_err)?;
+            for (chunk_id, dims, blob) in encoded {
+                insert
+                    .execute(params![chunk_id, dims, blob])
+                    .map_err(sqlite_err)?;
+            }
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(count)
+    }
+
     /// Return the number of indexed documents flagged `requires_review = 1`.
     pub fn requires_review_count(&self) -> Result<usize> {
         let conn = self.lock_conn()?;
@@ -284,10 +384,7 @@ impl SqliteKbStore {
         let candidate_limit = limit.saturating_mul(4).max(20);
         let conn = self.lock_conn()?;
 
-        let fts_hits = match sanitize_fts5_query(query) {
-            Some(fts_query) => search_fts_inner(&conn, &fts_query, candidate_limit)?,
-            None => Vec::new(),
-        };
+        let fts_hits = search_fts_cascaded(&conn, query, candidate_limit)?;
 
         let vec_hits = match query_vec {
             Some(qv) if !qv.is_empty() => search_vectors_inner(&conn, qv, candidate_limit)?,
@@ -477,6 +574,104 @@ impl KbStore for SqliteKbStore {
         };
         self.search_hybrid_with_vector(query, query_vec.as_deref(), limit)
     }
+}
+
+fn search_fts_cascaded(
+    conn: &Connection,
+    query: &str,
+    candidate_limit: usize,
+) -> Result<Vec<KbHit>> {
+    use std::collections::HashSet;
+
+    let mut combined = Vec::new();
+    let mut seen_chunks = HashSet::new();
+
+    let push_unique = |hits: Vec<KbHit>, out: &mut Vec<KbHit>, seen: &mut HashSet<String>| {
+        for hit in hits {
+            if out.len() >= candidate_limit {
+                break;
+            }
+            if seen.insert(hit.chunk_id.clone()) {
+                out.push(hit);
+            }
+        }
+    };
+
+    // Tier 1: Exact FTS5 implicit-AND over all sanitized tokens (highest precision).
+    let exact_query = sanitize_fts5_query(query);
+    if let Some(ref fts_query) = exact_query {
+        let hits = search_fts_inner(conn, fts_query, candidate_limit)?;
+        push_unique(hits, &mut combined, &mut seen_chunks);
+    }
+
+    if combined.len() >= candidate_limit {
+        return Ok(combined);
+    }
+
+    // Tier 2: Content-only FTS5 AND (strips conversational stopwords such as "what is the").
+    let content_query = sanitize_fts5_content_query(query);
+    if let Some(ref cq) = content_query {
+        if content_query != exact_query {
+            let hits = search_fts_inner(conn, cq, candidate_limit)?;
+            push_unique(hits, &mut combined, &mut seen_chunks);
+        }
+    }
+
+    if combined.len() >= candidate_limit {
+        return Ok(combined);
+    }
+
+    // Tier 3: Synonym/stem/prefix-expanded conjunctive AND (keeps high multi-concept precision).
+    if let Some(expanded_and) = build_expanded_fts5_and_query(query) {
+        let hits = search_fts_inner(conn, &expanded_and, candidate_limit)?;
+        push_unique(hits, &mut combined, &mut seen_chunks);
+    }
+
+    if !combined.is_empty() {
+        return Ok(combined);
+    }
+
+    // Tier 4: Zero-hit fallback — relaxed synonym/stem OR + 1-hop graph neighbors.
+    let neighbor_tags = collect_query_neighbor_tags(conn, query)?;
+    if let Some(expanded_or) = build_expanded_fts5_or_query(query, &neighbor_tags) {
+        let hits = search_fts_inner(conn, &expanded_or, candidate_limit)?;
+        push_unique(hits, &mut combined, &mut seen_chunks);
+    }
+
+    Ok(combined)
+}
+
+fn collect_query_neighbor_tags(conn: &Connection, query: &str) -> Result<Vec<String>> {
+    let tags = extract_tags(query);
+    if tags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut neighbors = BTreeSet::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT src_tag, dst_tag
+             FROM edges
+             WHERE UPPER(src_tag) = UPPER(?1) OR UPPER(dst_tag) = UPPER(?1)",
+        )
+        .map_err(sqlite_err)?;
+
+    for tag in tags {
+        let mut rows = stmt.query(params![&tag.tag]).map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let src: String = row.get(0).map_err(sqlite_err)?;
+            let dst: String = row.get(1).map_err(sqlite_err)?;
+            let peer = if src.eq_ignore_ascii_case(&tag.tag) {
+                dst
+            } else {
+                src
+            };
+            // Skip SHA-256 hex doc_id vertices; keep human-readable equipment/SOP tags.
+            if peer.len() <= 24 {
+                neighbors.insert(peer);
+            }
+        }
+    }
+    Ok(neighbors.into_iter().collect())
 }
 
 fn search_fts_inner(conn: &Connection, fts_query: &str, limit: usize) -> Result<Vec<KbHit>> {

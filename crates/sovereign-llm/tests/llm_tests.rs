@@ -794,4 +794,31 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
     extract_fallback_tool_calls(&mut array_only, &allowed);
     assert_eq!(array_only.tool_calls.len(), 2);
     assert!(array_only.content.is_empty());
+
+    // 4. Bare deliverable JSON argument object when wrapped `{name, arguments}` is omitted.
+    let mut bare_docx = CompletionResponse {
+        content: concat!(
+            "Here is the memo via `make_docx`:\n```json\n",
+            r#"{"filename": "p12_memo", "sections": [{"heading": "Summary", "paragraphs": ["4.5 mm/s"]}]}"#,
+            "\n```"
+        )
+        .to_owned(),
+        tool_calls: Vec::new(),
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("stop".into()),
+    };
+    // Not extracted unless `make_docx` is in allowed tools.
+    extract_fallback_tool_calls(&mut bare_docx, &allowed);
+    assert!(bare_docx.tool_calls.is_empty());
+
+    let mut with_docx = allowed.clone();
+    with_docx.push(sovereign_llm::ToolDefinition::function(
+        "make_docx",
+        "docx",
+        serde_json::json!({"type": "object"}),
+    ));
+    extract_fallback_tool_calls(&mut bare_docx, &with_docx);
+    assert_eq!(bare_docx.tool_calls.len(), 1);
+    assert_eq!(bare_docx.tool_calls[0].name, "make_docx");
+    assert_eq!(bare_docx.tool_calls[0].arguments["title"], "p12_memo");
 }

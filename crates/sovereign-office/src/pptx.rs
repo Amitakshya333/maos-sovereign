@@ -4,7 +4,9 @@ use crate::xml::{
     escape_xml, fit_emu_dimensions, insert_before_marker, load_png_with_dimensions, max_rid_number,
     normalize_zip_path, pack_zip_entries,
 };
-use sovereign_types::{Artifact, ArtifactKind, PptxSlideSpec, PptxSpec, Result, SovereignError};
+use sovereign_types::{
+    Artifact, ArtifactKind, PptxSlideSpec, PptxSpec, Result, SourceCitation, SovereignError,
+};
 use std::io::{Cursor, Read};
 use std::path::Path;
 use zip::ZipArchive;
@@ -46,7 +48,7 @@ pub(crate) fn write_pptx_impl(
         entries.push((name, data));
     }
 
-    let slides_to_render: Vec<PptxSlideSpec> = if spec.slides.is_empty() {
+    let mut slides_to_render: Vec<PptxSlideSpec> = if spec.slides.is_empty() {
         vec![PptxSlideSpec {
             title: spec.deck_title.clone(),
             bullets: Vec::new(),
@@ -55,6 +57,9 @@ pub(crate) fn write_pptx_impl(
     } else {
         spec.slides.clone()
     };
+    if !spec.sources.is_empty() {
+        slides_to_render.push(build_sources_slide(&spec.sources));
+    }
 
     // Determine layout target available in template (prefer slideLayout2 for content, fallback slideLayout1)
     let layout_target = if entries
@@ -185,6 +190,33 @@ pub(crate) fn write_pptx_impl(
     let out_bytes = pack_zip_entries(&entries)?;
     crate::validate_ooxml_bytes(&out_bytes)?;
     artifact_from_bytes(ArtifactKind::Pptx, out, &out_bytes)
+}
+
+fn build_sources_slide(sources: &[SourceCitation]) -> PptxSlideSpec {
+    let mut bullets = Vec::with_capacity(sources.len() + 1);
+    if sources.iter().any(|s| s.requires_review) {
+        bullets.push(
+            "VERIFICATION NOTICE: Includes VLM/OCR-derived sources marked REQUIRES REVIEW."
+                .to_owned(),
+        );
+    }
+    for src in sources {
+        let page_part = match src.page {
+            Some(p) => format!(" (p. {p})"),
+            None => String::new(),
+        };
+        let review_part = if src.requires_review {
+            " [REQUIRES REVIEW — VLM/OCR derived]"
+        } else {
+            ""
+        };
+        bullets.push(format!("{}{page_part}{review_part}", src.source_path));
+    }
+    PptxSlideSpec {
+        title: "Sources & Verification".to_owned(),
+        bullets,
+        image_path: None,
+    }
 }
 
 fn strip_xml_elements<F>(xml: &str, tag_name: &str, predicate: F) -> String

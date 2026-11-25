@@ -8,13 +8,59 @@ use sha2::{Digest, Sha256};
 use sovereign_llm::ToolDefinition;
 use sovereign_safety::{verify_calculation, VerifyCalculationRequest};
 use sovereign_types::{
-    Artifact, ArtifactKind, DocxSpec, KbStore, OfficeWriter, PptxSpec, Result, Sandbox,
-    SandboxLimits, SovereignError, ToolCall, ToolResult, XlsxSpec,
+    Artifact, ArtifactKind, DocxSpec, KbHit, KbStore, OfficeWriter, PptxSpec, Result, Sandbox,
+    SandboxLimits, SourceCitation, SovereignError, ToolCall, ToolResult, XlsxSpec,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Per-run grounded KB evidence collected from `kb_search` calls and automatically attached to
+/// generated `.docx` and `.pptx` deliverables.
+#[derive(Debug, Default)]
+pub struct RunEvidence {
+    sources: Mutex<Vec<SourceCitation>>,
+}
+
+impl RunEvidence {
+    pub fn record_hits(&self, hits: &[KbHit]) {
+        let Ok(mut guard) = self.sources.lock() else {
+            return;
+        };
+        for hit in hits {
+            merge_source(
+                &mut guard,
+                SourceCitation {
+                    source_path: hit.source_path.clone(),
+                    page: hit.page,
+                    requires_review: hit.requires_review,
+                },
+            );
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<SourceCitation> {
+        self.sources.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+fn merge_source(target: &mut Vec<SourceCitation>, item: SourceCitation) {
+    if let Some(existing) = target
+        .iter_mut()
+        .find(|s| s.source_path == item.source_path && s.page == item.page)
+    {
+        existing.requires_review |= item.requires_review;
+    } else {
+        target.push(item);
+    }
+}
+
+fn merge_sources(target: &mut Vec<SourceCitation>, extra: Vec<SourceCitation>) {
+    for src in extra {
+        merge_source(target, src);
+    }
+}
 
 pub const ALL_TOOL_NAMES: [&str; 8] = [
     "kb_search",
@@ -88,7 +134,12 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 8 }
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 3,
+                        "maximum": 8,
+                        "description": "Number of chunks to return (5 to 8 recommended for complete context)."
+                    }
                 },
                 "required": ["query"]
             }),
@@ -207,6 +258,18 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                             },
                             "required": ["heading", "paragraphs"]
                         }
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source_path": { "type": "string" },
+                                "page": { "type": "integer" },
+                                "requires_review": { "type": "boolean" }
+                            },
+                            "required": ["source_path"]
+                        }
                     }
                 },
                 "required": ["title", "sections"]
@@ -230,6 +293,18 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                                 "image_path": { "type": "string" }
                             },
                             "required": ["title", "bullets"]
+                        }
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source_path": { "type": "string" },
+                                "page": { "type": "integer" },
+                                "requires_review": { "type": "boolean" }
+                            },
+                            "required": ["source_path"]
                         }
                     }
                 },
@@ -268,15 +343,23 @@ pub async fn execute_tool_call(
     deps: &ToolDependencies,
     call: &ToolCall,
 ) -> std::result::Result<ToolResult, SovereignError> {
+    execute_tool_call_with_evidence(deps, call, None).await
+}
+
+pub async fn execute_tool_call_with_evidence(
+    deps: &ToolDependencies,
+    call: &ToolCall,
+    evidence: Option<&RunEvidence>,
+) -> std::result::Result<ToolResult, SovereignError> {
     let args = call.arguments.clone();
     let mut result = match call.name.as_str() {
-        "kb_search" => exec_kb_search(deps, call, args).await?,
+        "kb_search" => exec_kb_search(deps, call, args, evidence).await?,
         "read_file" => exec_read_file(deps, call, args).await?,
         "write_file" => exec_write_file(deps, call, args).await?,
         "run_sandbox" => exec_run_sandbox(deps, call, args).await?,
         "make_xlsx" => exec_make_xlsx(deps, call, args).await?,
-        "make_docx" => exec_make_docx(deps, call, args).await?,
-        "make_pptx" => exec_make_pptx(deps, call, args).await?,
+        "make_docx" => exec_make_docx(deps, call, args, evidence).await?,
+        "make_pptx" => exec_make_pptx(deps, call, args, evidence).await?,
         "verify_calculation" => exec_verify_calculation(deps, call, args).await?,
         unknown => {
             return Err(SovereignError::PolicyDenied(format!(
@@ -331,6 +414,7 @@ async fn exec_kb_search(
     deps: &ToolDependencies,
     call: &ToolCall,
     args: serde_json::Value,
+    evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
     let query = args
         .get("query")
@@ -342,15 +426,21 @@ async fn exec_kb_search(
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).clamp(1, MAX_KB_SEARCH_HITS))
+        .map(|n| (n as usize).clamp(5, MAX_KB_SEARCH_HITS))
         .unwrap_or(MAX_KB_SEARCH_HITS);
 
     let kb = Arc::clone(&deps.kb);
-    let mut hits = tokio::task::spawn_blocking(move || kb.search(&query, limit))
+    let fetch_limit = (limit.saturating_mul(2)).max(MAX_KB_SEARCH_HITS * 2);
+    let raw_hits = tokio::task::spawn_blocking(move || kb.search(&query, fetch_limit))
         .await
         .map_err(|e| SovereignError::Internal(format!("kb_search join error: {e}")))??;
 
+    // Prefer one top hit per distinct document source before repeating multiple chunks from the same file.
+    let mut hits = diversify_kb_hits(raw_hits, limit);
     hits.truncate(MAX_KB_SEARCH_HITS);
+    if let Some(ev) = evidence {
+        ev.record_hits(&hits);
+    }
     for hit in &mut hits {
         let (clipped, _) = clip_chars(&hit.text, MAX_KB_HIT_TEXT_CHARS, "... [truncated]");
         hit.text = clipped;
@@ -365,7 +455,7 @@ async fn exec_kb_search(
     let mut omitted_hits = 0usize;
 
     loop {
-        let body = serde_json::to_string_pretty(&serde_json::json!({
+        let body = serde_json::to_string(&serde_json::json!({
             "ok": true,
             "count": kept_hits.len(),
             "omitted_hits": omitted_hits,
@@ -390,7 +480,7 @@ async fn exec_kb_search(
             let next_max = cur_len.saturating_sub(over).max(48);
             let (clipped, _) = truncate_utf8_bytes(&kept_hits[0].text, next_max, "... [truncated]");
             kept_hits[0].text = clipped;
-            let body2 = serde_json::to_string_pretty(&serde_json::json!({
+            let body2 = serde_json::to_string(&serde_json::json!({
                 "ok": true,
                 "count": kept_hits.len(),
                 "omitted_hits": total_hits.saturating_sub(kept_hits.len()),
@@ -410,6 +500,35 @@ async fn exec_kb_search(
         kept_hits.pop();
         omitted_hits += 1;
     }
+}
+
+fn diversify_kb_hits(
+    raw: Vec<sovereign_types::KbHit>,
+    limit: usize,
+) -> Vec<sovereign_types::KbHit> {
+    let mut selected = Vec::with_capacity(limit.min(raw.len()));
+    let mut overflow = Vec::new();
+    let mut seen_docs = std::collections::HashSet::new();
+
+    for hit in raw {
+        if selected.len() >= limit {
+            break;
+        }
+        if seen_docs.insert(hit.doc_id.clone()) {
+            selected.push(hit);
+        } else {
+            overflow.push(hit);
+        }
+    }
+
+    for hit in overflow {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(hit);
+    }
+
+    selected
 }
 
 async fn exec_read_file(
@@ -793,6 +912,7 @@ async fn exec_make_docx(
     deps: &ToolDependencies,
     call: &ToolCall,
     args: serde_json::Value,
+    evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
     let hint = args
         .get("filename")
@@ -803,6 +923,9 @@ async fn exec_make_docx(
     let mut spec: DocxSpec = serde_json::from_value(args).map_err(|e| {
         SovereignError::InvalidInput(format!("invalid make_docx spec arguments: {e}"))
     })?;
+    if let Some(ev) = evidence {
+        merge_sources(&mut spec.sources, ev.snapshot());
+    }
 
     let root = deps.workspace_root.clone();
     let deny_roots = deps.deny_roots.clone();
@@ -843,6 +966,7 @@ async fn exec_make_pptx(
     deps: &ToolDependencies,
     call: &ToolCall,
     args: serde_json::Value,
+    evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
     let hint = args
         .get("filename")
@@ -853,6 +977,9 @@ async fn exec_make_pptx(
     let mut spec: PptxSpec = serde_json::from_value(args).map_err(|e| {
         SovereignError::InvalidInput(format!("invalid make_pptx spec arguments: {e}"))
     })?;
+    if let Some(ev) = evidence {
+        merge_sources(&mut spec.sources, ev.snapshot());
+    }
 
     let root = deps.workspace_root.clone();
     let deny_roots = deps.deny_roots.clone();

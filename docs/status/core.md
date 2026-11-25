@@ -2,6 +2,19 @@
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
+## 16:45 M3 Demo-Grade Quality & Rehearsal (`demo-rc1`) — DONE
+- **M3-3 Grounded Citations & `REQUIRES REVIEW` (`sovereign-types`, `sovereign-office`, `sovereign-agent`):**
+  - Added `SourceCitation { source_path, page, requires_review }` and `sources` fields on `DocxSpec` and `PptxSpec`.
+  - Updated `sovereign-office` (`docx.rs`, `pptx.rs`) to automatically render a `"Sources & Verification"` section/slide with `[REQUIRES REVIEW — VLM/OCR derived]` badges and upfront `VERIFICATION NOTICE` warnings whenever `requires_review` hits are referenced.
+  - Added `RunEvidence` and `execute_tool_call_with_evidence` in `sovereign-agent` (`tools.rs`, `loop_runner.rs`) so `make_docx`/`make_pptx` inherit citations from `kb_search` hits in the same run automatically, plus `office_tests` and `agent_tests` integration coverage (`make_docx_and_pptx_auto_ground_sources_from_kb_search_hits`).
+- **M3-1 KB Vector Backfill & Retrieval Quality (`sovereign-kb`, `sovereign/src/services.rs`):**
+  - Added `chunk_count()`, `vector_count()`, and lock-free `backfill_missing_vectors(batch_limit)` on `SqliteKbStore` (wired with `OnnxMiniLmEmbedder` and guarded daemon startup backfill in `crates/sovereign/src/services.rs`; gracefully skips in `fts_only` mode when no ONNX weights exist on disk).
+  - Upgraded FTS5 ranking (`fts.rs`, `store.rs`) to cascade strict `AND` -> content-only `AND` -> conjunctive synonym/stem/prefix `AND` -> `OR` + 1-hop TagGraph fallback without breaking RRF scores (`backfill_missing_vectors_populates_chunks_and_enables_hybrid_search`).
+  - Added 30-question industrial retrieval eval (`crates/sovereign-kb/tests/retrieval_eval.rs`): **`30/30` (`100.0%` `recall@5`)** in both `fts_cascaded` and `hybrid_backfilled` modes.
+- **Live Tool Reliability & M3-4 Cold-Boot Demo Rehearsal (`sovereign-agent`, `sovereign-llm`, `scripts/demo-rehearsal.ps1`):**
+  - Hardened `exec_kb_search` (floor 5..8 diverse-source hits in compact JSON), set greedy `temperature = Some(0.0)` in `run_agent_loop`, and added Pass 2 bare deliverable JSON fallback inference (`make_docx`/`make_pptx`/`make_xlsx`, still approval-gated) in `extract_fallback_tool_calls`.
+  - Created `scripts/demo-rehearsal.ps1` and passed **3/3 consecutive cold-boot runs** (`31.81s`, `32.18s`, `31.80s` total; `5242–5244 -> 364 MB` VRAM unload; grounded `.docx` with `Sources & Verification` + `.xlsx` chart artifacts + `audit=18`; telemetry logged to `C:\maos-sovereign-wt\demo_rehearsal_timings.csv`).
+
 ## 16:04 M1+M2 Trust & Robustness (`stage1.2`) — DONE
 - **M1-1 `data_dir` separation & `deny_roots` (`crates/sovereign/src/config.rs`, `sovereign.example.toml`, `crates/sovereign-llm/src/config.rs`, `desktop/src-tauri/src/main.rs`):**
   - Moved default `data_dir` out of `./data` to `%LOCALAPPDATA%\MAOS-Sovereign` on Windows, `$XDG_DATA_HOME/maos-sovereign` (`~/.local/share/maos-sovereign`) on Linux, and `~/Library/Application Support/maos-sovereign` on macOS.
