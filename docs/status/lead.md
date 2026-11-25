@@ -1,5 +1,14 @@
 # LEAD Status
 
+## M7 Offline Packaging, Windows Installers & Clean-Profile E2E — DONE
+- Audited and merged `--no-ff dev/ingest` (`fd5dcf2`) into `main` (`ab81b5f`), integrating `sovereign verify-pack` (`verify_pack_tests` 8/8), installed config precedence & resource fallback (`desktop/src-tauri` 13/13), `scripts/package-windows.ps1`, `scripts/package-model-pack.ps1`, `scripts/offline-install-e2e.ps1`, and `docs/INSTALL.md`.
+- Post-merge verification on `main @ ab81b5f`:
+  - `cargo +1.100.0 fmt --all -- --check` & `cargo +1.100.0 clippy --workspace --all-targets --offline -- -D warnings` (0 warnings); `cargo +1.100.0 test --workspace --offline`: **197 passed, 0 failed, 5 ignored**; `desktop/src-tauri`: **13 passed, 0 failed** (pre- and post-package); `web-gui` offline build (`165.07 kB` JS, `6.24 kB` CSS).
+  - Windows offline packaging (`package-windows.ps1 -SkipWebGui`): `MAOS Sovereign_0.1.0_x64-setup.exe` (`14,238,015` B, sha256 `1c0c8de2c41da988439b201309dd1d8c3d05287b3db0c440f41cba254c926e23`) and `MAOS Sovereign_0.1.0_x64_en-US.msi` (`21,340,160` B, sha256 `3e70162404f6a95307bef0e0d9c456f8978bec4b8f737811fa234b12f65948aa`).
+  - Clean-profile offline E2E (`scripts/offline-install-e2e.ps1`): **8 PASS, 0 FAIL, 1 SKIP** on `main @ ab81b5f` (NSIS `-SkipRepoE2e`), matching full merged `dev/ingest` validation (**9 PASS, 0 FAIL, 0 SKIP** NSIS incl. `scripts/e2e.ps1` CPU-only **15 PASS, 0 FAIL, 1 SKIP**; **8 PASS, 0 FAIL, 1 SKIP** WiX `.msi`).
+  - GitHub Actions 3-OS CI (`main @ ab81b5f`, run `45662565444`): **6/6 green** (`Rust` + `Web GUI` across `windows-latest`, `ubuntu-latest`, `macos-latest`).
+  - Linux `box-23a059` (`/data/workspace/maos-sovereign` @ `ab81b5f`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` passed (**192 passed, 0 failed, 5 ignored**).
+
 ## M4 ONNX Hybrid KB, Reasoning GGUF, GitHub CI & `demo-rc3` Sign-Off — DONE
 - Merged `dev/core` (`f4b7395` -> `ff73c22`, `2bb95ba` -> `84fe936`) to `main`: macOS `sovereign-sandbox` & `sovereign-netmon` test alignment (`84fe936`) and held-out `retrieval_eval` update (`30/30` ONNX MiniLM, `7/10` `real_industrial_held_out`, `5/10` vs `4/10` FTS-only on `real_onnx_minilm_held_out`, `2/2` ignored tests pass).
 - GitHub Actions 3-OS CI (`main @ 84fe936`, run `45655276639`): **6/6 green** (`Rust` + `Web GUI` across `windows-latest`, `ubuntu-latest`, `macos-latest`).
