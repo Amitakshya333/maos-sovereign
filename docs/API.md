@@ -1,6 +1,6 @@
 # MAOS Sovereign HTTP & SSE API Contract (`v0.1`)
 
-All endpoints (except static GUI assets at `/` and `/health`) are served under `/api` on `127.0.0.1:7341` by default (configurable in `sovereign.toml`).
+All endpoints (except static GUI assets at `/` and `GET /api/health`, with `/health` as an optional alias) are served under `/api` on `127.0.0.1:7341` by default (configurable in `sovereign.toml`).
 
 ## Security & Authentication
 - **Loopback Enforcement (Default):** Requests MUST present a valid loopback `Host` (`127.0.0.1:<port>` or `localhost:<port>`) and if `Origin` is set, it MUST match loopback. Foreign `Host` / `Origin` headers are rejected with `403 Forbidden`.
@@ -28,7 +28,8 @@ Returns `200 OK`:
   "vram_total_mb": 8188,
   "net_status": { "status": "clean" },
   "audit_ok": true,
-  "sandbox_tier": "appcontainer"
+  "sandbox_tier": "appcontainer",
+  "kb_mode": "fts_only"
 }
 ```
 
@@ -88,7 +89,20 @@ Response: `{ "ok": true, "id": "apr_1", "decision": "allowed" }`
 
 ### `POST /api/kb/ingest`
 Request: `{ "path": "C:\\path\\to\\file_or_dir" }`  
-Response: `{ "ok": true, "ingested_docs": 4, "requires_review_count": 1 }`
+Response:
+```json
+{
+  "ok": true,
+  "ingested_docs": 4,
+  "requires_review_count": 1,
+  "failed_files": [
+    { "path": "C:\\path\\to\\corrupt.png", "reason": "invalid PNG IHDR CRC" }
+  ],
+  "warnings": [
+    { "path": "C:\\path\\to\\drawing.png", "page": null, "code": "vision_unavailable", "message": "OCR fallback only" }
+  ]
+}
+```
 
 ### `GET /api/artifacts/{id}`
 Downloads artifact bytes cleanly with safe `Content-Disposition` (path verified inside workspace artifact dir).

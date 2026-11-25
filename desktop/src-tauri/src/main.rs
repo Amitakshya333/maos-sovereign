@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -326,9 +326,46 @@ fn collect_relative_daemon_bins(base_dir: Option<&Path>) -> Vec<PathBuf> {
     bins
 }
 
-fn spawn_daemon_if_needed(addr: &str) -> Option<Child> {
+fn extract_url_with_token(line: &str) -> Option<String> {
+    let start = line.find("http://").or_else(|| line.find("https://"))?;
+    let candidate = line[start..]
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([',', ';', ')', ']', '"', '\'']);
+    if candidate.contains("?token=") {
+        let parsed = tauri::Url::parse(candidate).ok()?;
+        let has_nonempty_token = parsed
+            .query_pairs()
+            .any(|(k, v)| k == "token" && !v.trim().is_empty());
+        if has_nonempty_token {
+            return Some(parsed.to_string());
+        }
+    }
+    None
+}
+
+fn find_canonical_config() -> Option<PathBuf> {
+    if let Ok(env_cfg) = std::env::var("SOVEREIGN_CONFIG") {
+        let trimmed = env_cfg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
+    }
+    for rel in CONFIG_CANDIDATES {
+        let p = PathBuf::from(rel);
+        if p.is_file() {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    None
+}
+
+fn spawn_daemon_if_needed(addr: &str) -> (Option<Child>, Option<String>) {
     if daemon_is_healthy(addr) {
-        return None;
+        return (None, None);
     }
 
     let mut bins = Vec::<PathBuf>::new();
@@ -344,22 +381,71 @@ fn spawn_daemon_if_needed(addr: &str) -> Option<Child> {
     bins.extend(collect_relative_daemon_bins(None));
     bins.push(PathBuf::from("sovereign"));
 
+    let mut daemon_args = vec!["daemon".to_owned()];
+    if let Some(cfg) = find_canonical_config() {
+        daemon_args.push("--config".to_owned());
+        daemon_args.push(cfg.to_string_lossy().into_owned());
+    }
+    if let Ok(data_dir) = std::env::var("MAOS_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            daemon_args.push("--data-dir".to_owned());
+            daemon_args.push(trimmed.to_owned());
+        }
+    }
+
     for bin in bins {
-        if let Ok(child) = Command::new(&bin).args(["daemon"]).spawn() {
+        let mut cmd = Command::new(&bin);
+        cmd.args(&daemon_args).stdout(Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            let (url_tx, url_rx) = mpsc::channel::<String>();
+            if let Some(stdout) = child.stdout.take() {
+                thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    let mut sent = false;
+                    for line in reader.lines().map_while(|r| r.ok()) {
+                        if !sent {
+                            if let Some(url) = extract_url_with_token(&line) {
+                                let _ = url_tx.send(url);
+                                sent = true;
+                            }
+                        }
+                    }
+                });
+            }
+
+            let mut spawned_url = None;
             for _ in 0..35 {
-                if daemon_is_healthy(addr) && find_daemon_token().is_some() {
+                if spawned_url.is_none() {
+                    if let Ok(url) = url_rx.try_recv() {
+                        spawned_url = Some(url);
+                    }
+                }
+                if daemon_is_healthy(addr)
+                    && (spawned_url.is_some() || find_daemon_token().is_some())
+                {
                     break;
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            return Some(child);
+            if spawned_url.is_none() {
+                if let Ok(url) = url_rx.try_recv() {
+                    spawned_url = Some(url);
+                }
+            }
+            return (Some(child), spawned_url);
         }
     }
-    None
+    (None, None)
 }
 
-fn resolve_target_url(addr: &str) -> WebviewUrl {
+fn resolve_target_url(addr: &str, spawned_url: Option<&str>) -> WebviewUrl {
     if daemon_is_healthy(addr) {
+        if let Some(url) = spawned_url {
+            if let Ok(parsed) = tauri::Url::parse(url) {
+                return WebviewUrl::External(parsed);
+            }
+        }
         let url_str = match find_daemon_token() {
             Some(tok) => format!("http://{addr}/?token={tok}"),
             None => format!("http://{addr}/"),
@@ -380,11 +466,11 @@ fn main() {
 
     let app = tauri::Builder::default()
         .setup(move |app| {
-            let spawned = spawn_daemon_if_needed(&addr_for_setup);
+            let (spawned, spawned_url) = spawn_daemon_if_needed(&addr_for_setup);
             if let Ok(mut guard) = child_for_setup.lock() {
                 *guard = spawned;
             }
-            let target = resolve_target_url(&addr_for_setup);
+            let target = resolve_target_url(&addr_for_setup, spawned_url.as_deref());
             WebviewWindowBuilder::new(app, "main", target)
                 .title("MAOS Sovereign")
                 .inner_size(1280.0, 840.0)
@@ -422,8 +508,48 @@ mod tests {
 
     #[test]
     fn resolves_fallback_app_when_daemon_offline() {
-        let url = resolve_target_url("127.0.0.1:1");
+        let url = resolve_target_url("127.0.0.1:1", None);
         assert!(matches!(url, WebviewUrl::App(_)));
+    }
+
+    #[test]
+    fn extracts_stdout_token_url_and_ignores_unrelated_lines() {
+        assert_eq!(
+            extract_url_with_token("daemon ready on 127.0.0.1:7341"),
+            None
+        );
+        assert_eq!(
+            extract_url_with_token("Open Web GUI: http://127.0.0.1:7341/?token=abc123def,"),
+            Some("http://127.0.0.1:7341/?token=abc123def".to_owned())
+        );
+        assert_eq!(
+            extract_url_with_token("http://127.0.0.1:7341/?token="),
+            None
+        );
+    }
+
+    #[test]
+    fn prefers_spawned_stdout_url_over_disk_token() {
+        let (addr, handle) = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut req_buf = [0_u8; 256];
+                    let _ = conn.read(&mut req_buf);
+                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    let _ = conn.flush();
+                }
+            });
+            (addr, handle)
+        };
+        let spawned = format!("http://{addr}/?token=fresh_stdout_token");
+        let resolved = resolve_target_url(&addr.to_string(), Some(&spawned));
+        handle.join().unwrap();
+        match resolved {
+            WebviewUrl::External(url) => assert_eq!(url.as_str(), spawned),
+            other => panic!("expected external URL, got {other:?}"),
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ingestPath, searchKb } from '../api/client';
-import type { KbHit } from '../types';
+import type { FailedIngestFile, IngestWarning, KbHit } from '../types';
 
 interface Props {
   onAuthError: () => void;
@@ -10,6 +10,8 @@ export function KnowledgeView({ onAuthError }: Props) {
   const [ingestInput, setIngestInput] = useState('');
   const [ingesting, setIngesting] = useState(false);
   const [ingestStatus, setIngestStatus] = useState<string | null>(null);
+  const [ingestFailures, setIngestFailures] = useState<FailedIngestFile[]>([]);
+  const [ingestWarnings, setIngestWarnings] = useState<IngestWarning[]>([]);
 
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -24,13 +26,21 @@ export function KnowledgeView({ onAuthError }: Props) {
 
     setIngesting(true);
     setIngestStatus(null);
+    setIngestFailures([]);
+    setIngestWarnings([]);
     try {
       const res = await ingestPath(target);
+      const failures = res.failed_files ?? [];
+      const warnings = res.warnings ?? [];
+      setIngestFailures(failures);
+      setIngestWarnings(warnings);
       const reviewNote =
         res.requires_review_count && res.requires_review_count > 0
           ? ` (${res.requires_review_count} flagged NEEDS REVIEW)`
           : '';
-      setIngestStatus(`Ingested ${res.ingested_docs} document(s)${reviewNote}.`);
+      const failedNote = failures.length > 0 ? `, ${failures.length} failed` : '';
+      const warningNote = warnings.length > 0 ? `, ${warnings.length} warning(s)` : '';
+      setIngestStatus(`Ingested ${res.ingested_docs} document(s)${reviewNote}${failedNote}${warningNote}.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 401')) onAuthError();
@@ -88,6 +98,31 @@ export function KnowledgeView({ onAuthError }: Props) {
         {ingestStatus && (
           <div style={{ marginTop: 10 }} className="bot-desc">
             {ingestStatus}
+          </div>
+        )}
+        {ingestFailures.length > 0 && (
+          <div className="inline-card approval" style={{ marginTop: 10 }}>
+            <strong>Failed files ({ingestFailures.length}):</strong>
+            <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+              {ingestFailures.map((f) => (
+                <li key={`${f.path}:${f.reason}`}>
+                  <code>{f.path}</code>: {f.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {ingestWarnings.length > 0 && (
+          <div className="inline-card" style={{ marginTop: 10 }}>
+            <strong>Warnings ({ingestWarnings.length}):</strong>
+            <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+              {ingestWarnings.map((w, idx) => (
+                <li key={`${w.path}:${w.code}:${idx}`}>
+                  <span className="pill amber">{w.code}</span> <code>{w.path}</code>
+                  {w.page !== null ? ` (p.${w.page})` : ''}: {w.message}
+                </li>
+              ))}
+            </ul>
           </div>
         )}
       </section>
