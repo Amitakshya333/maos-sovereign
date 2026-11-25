@@ -1,8 +1,8 @@
 use crate::audit::AuditStore;
 use crate::bots::BotPublic;
-use crate::config::SovereignConfig;
+use crate::config::{IpCidr, SovereignConfig};
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -14,21 +14,24 @@ use futures_util::stream;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sovereign_agent::{
-    content_type_for_kind, run_agent_loop, AgentEvent, AgentLlm, AgentPersona, AgentRunConfig,
-    ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies,
+    content_type_for_kind, resolve_confined_existing_path, run_agent_loop, AgentEvent, AgentLlm,
+    AgentPersona, AgentRunConfig, ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies,
 };
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
 use sovereign_kb::SqliteKbStore;
 use sovereign_llm::{query_vram_nvidia_smi, GpuCoordinator};
 use sovereign_netmon::SovereignNetMonitor;
-use sovereign_types::{KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation};
+use sovereign_types::{
+    KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
+};
 use std::convert::Infallible;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
@@ -36,9 +39,11 @@ pub struct AppState {
     pub config: Arc<SovereignConfig>,
     pub token: String,
     pub lan_mode: bool,
+    pub lan_allowed_cidrs: Arc<Vec<IpCidr>>,
     pub expected_port: u16,
     pub kb: Arc<SqliteKbStore>,
     pub pipeline: Arc<IngestPipeline>,
+    pub ingest_semaphore: Arc<Semaphore>,
     pub audit: Arc<AuditStore>,
     pub bots: Arc<Vec<BotPublic>>,
     pub personas: Arc<Vec<AgentPersona>>,
@@ -181,13 +186,16 @@ pub fn build_app_state(
     let root_pid = std::process::id();
     let initial_net = SovereignNetMonitor::new().snapshot(root_pid);
     let observations = extract_observations(&initial_net);
+    let lan_allowed_cidrs = Arc::new(config.lan_allowed_cidrs.clone());
     AppState {
         config: Arc::new(config),
         token,
         lan_mode,
+        lan_allowed_cidrs,
         expected_port,
         kb: services.kb,
         pipeline: services.pipeline,
+        ingest_semaphore: Arc::new(Semaphore::new(1)),
         audit: services.audit,
         bots: Arc::new(services.bots),
         personas: Arc::new(services.personas),
@@ -248,6 +256,12 @@ pub async fn run_daemon(
     port_override: Option<u16>,
     services: AppServices,
 ) -> sovereign_types::Result<()> {
+    if lan_mode && config.lan_allowed_cidrs.is_empty() {
+        return Err(SovereignError::PolicyDenied(
+            "refusing --lan mode without [server].lan_allowed_cidrs configured (e.g. lan_allowed_cidrs = [\"192.168.1.0/24\"])".to_owned(),
+        ));
+    }
+
     let port = port_override.unwrap_or(config.port);
     let bind_ip = if lan_mode {
         "0.0.0.0"
@@ -255,10 +269,19 @@ pub async fn run_daemon(
         config.bind_host.as_str()
     };
     let addr: SocketAddr = format!("{bind_ip}:{port}").parse().map_err(|e| {
-        sovereign_types::SovereignError::InvalidInput(format!(
-            "invalid bind address '{bind_ip}:{port}': {e}"
-        ))
+        SovereignError::InvalidInput(format!("invalid bind address '{bind_ip}:{port}': {e}"))
     })?;
+
+    if lan_mode {
+        tracing::warn!(
+            cidr_count = config.lan_allowed_cidrs.len(),
+            "LAN mode active over UNENCRYPTED plain HTTP; traffic and bearer tokens are not protected by TLS"
+        );
+        eprintln!(
+            "WARNING: --lan mode serves UNENCRYPTED plain HTTP over the network ({} allowed CIDR block(s)); Bearer tokens and chat traffic are NOT encrypted by TLS.",
+            config.lan_allowed_cidrs.len()
+        );
+    }
 
     let listener = TcpListener::bind(addr).await.map_err(|e| {
         sovereign_types::SovereignError::Io(format!("failed binding daemon on {addr}: {e}"))
@@ -314,12 +337,13 @@ pub async fn run_daemon(
 
     let shutdown_gpu = state.gpu.clone();
     let app = build_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| {
-            sovereign_types::SovereignError::Internal(format!("daemon serve error: {e}"))
-        })?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| sovereign_types::SovereignError::Internal(format!("daemon serve error: {e}")))?;
 
     netmon_task.abort();
     if let Some(gpu) = shutdown_gpu {
@@ -339,12 +363,31 @@ fn extract_observations(status: &NetStatus) -> Vec<SocketObservation> {
     }
 }
 
+pub fn check_lan_client_ip(cidrs: &[IpCidr], ip: IpAddr) -> bool {
+    !cidrs.is_empty() && cidrs.iter().any(|cidr| cidr.contains(ip))
+}
+
 async fn enforce_host_and_origin(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if !state.lan_mode {
+    if state.lan_mode {
+        let client_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        let allowed = client_ip.is_some_and(|ip| check_lan_client_ip(&state.lan_allowed_cidrs, ip));
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "forbidden_client_ip".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    } else {
         let host_ok = req
             .headers()
             .get(HOST)
@@ -587,7 +630,41 @@ async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBo
         return api_error(StatusCode::BAD_REQUEST, "ingest path must not be empty");
     }
 
-    let target = PathBuf::from(&raw_path);
+    let mut allowed_roots = vec![state.config.workspace_root.clone()];
+    allowed_roots.extend(state.config.ingest_roots.iter().cloned());
+    let deny_roots = state.tool_deps.deny_roots.clone();
+    let path_for_check = raw_path.clone();
+    let confined = tokio::task::spawn_blocking(move || {
+        resolve_confined_existing_path(&allowed_roots, &deny_roots, &path_for_check)
+    })
+    .await;
+
+    let target = match confined {
+        Ok(Ok(p)) => p,
+        Ok(Err(SovereignError::PolicyDenied(msg))) => {
+            return api_error(StatusCode::FORBIDDEN, msg);
+        }
+        Ok(Err(SovereignError::InvalidInput(msg))) => {
+            return api_error(StatusCode::BAD_REQUEST, msg);
+        }
+        Ok(Err(err)) => {
+            return api_error(StatusCode::FORBIDDEN, err.to_string());
+        }
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ingest path check failed: {err}"),
+            );
+        }
+    };
+
+    let Ok(_ingest_permit) = state.ingest_semaphore.clone().try_acquire_owned() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "ingest_busy: another KB ingest is already in progress",
+        );
+    };
+
     let pipeline = state.pipeline.clone();
     let kb = state.kb.clone();
     let handle = tokio::runtime::Handle::current();

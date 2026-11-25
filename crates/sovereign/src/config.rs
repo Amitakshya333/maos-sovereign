@@ -1,6 +1,88 @@
 use serde::Deserialize;
 use sovereign_types::{Result, SovereignError};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
+
+/// Parsed IPv4 or IPv6 CIDR block used to enforce `--lan` client allow-listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let (addr_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip: IpAddr = addr_str.parse().map_err(|e| {
+            SovereignError::InvalidInput(format!("invalid CIDR IP '{trimmed}': {e}"))
+        })?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32u8,
+            IpAddr::V6(_) => 128u8,
+        };
+        let prefix = match prefix_opt {
+            Some(p) => {
+                let parsed: u8 = p.parse().map_err(|e| {
+                    SovereignError::InvalidInput(format!("invalid CIDR prefix in '{trimmed}': {e}"))
+                })?;
+                if parsed > max_prefix {
+                    return Err(SovereignError::InvalidInput(format!(
+                        "CIDR prefix /{parsed} out of range (max /{max_prefix}) in '{trimmed}'"
+                    )));
+                }
+                parsed
+            }
+            None => max_prefix,
+        };
+        Ok(Self {
+            network: mask_ip(ip, prefix),
+            prefix,
+        })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => {
+                mask_ip(ip, self.prefix) == self.network
+            }
+            (IpAddr::V4(_), IpAddr::V6(v6)) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    mask_ip(IpAddr::V4(mapped), self.prefix) == self.network
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn mask_ip(ip: IpAddr, prefix: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let bits = u32::from(v4);
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - u32::from(prefix))
+            };
+            IpAddr::V4(Ipv4Addr::from(bits & mask))
+        }
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - u32::from(prefix))
+            };
+            IpAddr::V6(Ipv6Addr::from(bits & mask))
+        }
+    }
+}
 
 /// Loaded configuration resolved relative to the config file or working directory.
 #[derive(Debug, Clone)]
@@ -11,6 +93,8 @@ pub struct SovereignConfig {
     pub data_dir: PathBuf,
     pub web_gui_dist: PathBuf,
     pub workspace_root: PathBuf,
+    pub ingest_roots: Vec<PathBuf>,
+    pub lan_allowed_cidrs: Vec<IpCidr>,
     pub bots_dir: PathBuf,
     pub templates_dir: PathBuf,
     pub pdfium_lib_dir: Option<PathBuf>,
@@ -41,6 +125,10 @@ struct RawServer {
     data_dir: Option<String>,
     web_gui_dist: Option<String>,
     workspace_root: Option<String>,
+    #[serde(default)]
+    ingest_roots: Vec<String>,
+    #[serde(default)]
+    lan_allowed_cidrs: Vec<String>,
     bots_dir: Option<String>,
     templates_dir: Option<String>,
 }
@@ -144,6 +232,22 @@ impl SovereignConfig {
         );
         let workspace_root =
             resolve_or_default(&base_dir, raw.server.workspace_root.as_deref(), ".");
+        let ingest_roots = raw
+            .server
+            .ingest_roots
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| make_absolute(&base_dir, Path::new(s)))
+            .collect();
+        let lan_allowed_cidrs = raw
+            .server
+            .lan_allowed_cidrs
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(IpCidr::parse)
+            .collect::<Result<Vec<_>>>()?;
         let bots_dir = resolve_or_default(&base_dir, raw.server.bots_dir.as_deref(), "./bots");
         let templates_dir = resolve_or_default(
             &base_dir,
@@ -165,6 +269,8 @@ impl SovereignConfig {
             data_dir,
             web_gui_dist,
             workspace_root,
+            ingest_roots,
+            lan_allowed_cidrs,
             bots_dir,
             templates_dir,
             pdfium_lib_dir,

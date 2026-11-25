@@ -106,8 +106,11 @@ export interface AuditEvent {
   hash: string;
 }
 
+export type AuditVerifyStatus = 'verified' | 'key_missing' | 'tampered' | 'io_error';
+
 export interface AuditVerifyResult {
   ok: boolean;
+  status?: AuditVerifyStatus;
   checked_events: number;
   error: string | null;
 }

@@ -268,4 +268,21 @@ mod tests {
         let row = rdr.records().next().unwrap();
         assert!(row.is_err());
     }
+
+    #[test]
+    fn handles_bom_multiline_quotes_and_trailing_comma_at_eof() {
+        let data = "\u{FEFF}a,b,c\n\"line1\nline2\",2,\n3,4,";
+        let mut rdr = CsvReader::new(
+            data,
+            CsvReaderConfig {
+                flexible: false,
+                trim_all: false,
+            },
+        );
+        assert_eq!(rdr.headers().unwrap(), vec!["a", "b", "c"]);
+        let rows: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], vec!["line1\nline2", "2", ""]);
+        assert_eq!(rows[1], vec!["3", "4", ""]);
+    }
 }

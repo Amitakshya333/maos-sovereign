@@ -291,9 +291,30 @@ fn redact_auth_headers(input: &str, count: &mut usize) -> String {
     out
 }
 
+fn is_redacted_marker_only(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    if bytes.len() < 10
+        || !bytes[..9].eq_ignore_ascii_case(b"[REDACTED")
+        || *bytes.last().unwrap_or(&0) != b']'
+    {
+        return false;
+    }
+    // Must be a single bracketed marker like `[REDACTED]` or `[REDACTED_JWT]`
+    // with no whitespace, delimiters, or trailing text after the closing `]`.
+    !bytes[9..bytes.len() - 1].iter().any(|&b| {
+        b == b']'
+            || b.is_ascii_whitespace()
+            || matches!(b, b'"' | b'\'' | b'`' | b',' | b';' | b'=' | b':')
+    })
+}
+
 fn match_inline_keyword(bytes: &[u8], i: usize) -> Option<usize> {
     if prev_is_alnum(bytes, i) {
-        return None;
+        let is_camel_boundary =
+            i > 0 && bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase();
+        if !is_camel_boundary {
+            return None;
+        }
     }
     const KEYWORDS: &[&[u8]] = &[
         b"client_secret",
@@ -322,6 +343,18 @@ fn match_inline_keyword(bytes: &[u8], i: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn scan_unquoted_value_end(bytes: &[u8], val_start: usize) -> usize {
+    let mut v_end = val_start;
+    while v_end < bytes.len() {
+        let b = bytes[v_end];
+        if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'`' | b',' | b';') {
+            break;
+        }
+        v_end += 1;
+    }
+    v_end
 }
 
 fn redact_inline_assignments(input: &str, count: &mut usize) -> String {
@@ -355,23 +388,26 @@ fn redact_inline_assignments(input: &str, count: &mut usize) -> String {
                         {
                             q_end += 1;
                         }
-                        if q_end < bytes.len() && bytes[q_end] == q && q_end > val_start {
-                            Some((val_start, q_end, q_end + 1))
+                        if q_end < bytes.len() && bytes[q_end] == q {
+                            if q_end > val_start {
+                                Some((val_start, q_end, q_end + 1))
+                            } else {
+                                // Empty quoted literal like password=""
+                                None
+                            }
                         } else {
-                            None
+                            // Unclosed quote: fall back to scanning unquoted delimiter span
+                            // so truncated secrets cannot leak.
+                            let v_end = scan_unquoted_value_end(bytes, val_start);
+                            if v_end > val_start {
+                                Some((val_start, v_end, v_end))
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         let val_start = p;
-                        let mut v_end = val_start;
-                        while v_end < bytes.len() {
-                            let b = bytes[v_end];
-                            if b.is_ascii_whitespace()
-                                || matches!(b, b'"' | b'\'' | b'`' | b',' | b';')
-                            {
-                                break;
-                            }
-                            v_end += 1;
-                        }
+                        let v_end = scan_unquoted_value_end(bytes, val_start);
                         if v_end > val_start {
                             Some((val_start, v_end, v_end))
                         } else {
@@ -381,9 +417,7 @@ fn redact_inline_assignments(input: &str, count: &mut usize) -> String {
 
                     if let Some((val_start, val_end, match_end)) = val_bounds {
                         let val_slice = &input[val_start..val_end];
-                        if val_slice.len() >= 9
-                            && val_slice.as_bytes()[..9].eq_ignore_ascii_case(b"[REDACTED")
-                        {
+                        if is_redacted_marker_only(val_slice) {
                             i = match_end;
                             continue;
                         }
@@ -601,5 +635,32 @@ mod tests {
         assert_eq!(res.sanitized["items"][1]["name"], "safe_item");
         assert_eq!(res.sanitized["items"][1]["count"], 42);
         assert!(res.redacted_count >= 5);
+    }
+
+    #[test]
+    fn redacts_unclosed_quotes_camelcase_and_trailing_bypass_attempts() {
+        let unclosed = "truncated log: password=\"UnclosedSecret123; api_key='HalfQuotedKey99";
+        let res1 = redact_sensitive_string(unclosed);
+        assert!(!res1.sanitized.contains("UnclosedSecret123"));
+        assert!(!res1.sanitized.contains("HalfQuotedKey99"));
+        assert_eq!(
+            res1.sanitized,
+            "truncated log: password=[REDACTED]; api_key=[REDACTED]"
+        );
+
+        let bypass = "password=\"[REDACTED] real_secret=hunter2\" token=[REDACTED]_leak_xyz ok_token='[REDACTED]' oauth=enabled";
+        let res2 = redact_sensitive_string(bypass);
+        assert!(!res2.sanitized.contains("hunter2"));
+        assert!(!res2.sanitized.contains("_leak_xyz"));
+        assert!(res2.sanitized.contains("password=[REDACTED]"));
+        assert!(res2.sanitized.contains("token=[REDACTED]"));
+        assert!(res2.sanitized.contains("ok_token='[REDACTED]'"));
+        assert!(res2.sanitized.contains("oauth=enabled"));
+
+        let camel = "dbPassword=CamelSecret1 myToken=CamelTok2";
+        let res3 = redact_sensitive_string(camel);
+        assert!(!res3.sanitized.contains("CamelSecret1"));
+        assert!(!res3.sanitized.contains("CamelTok2"));
+        assert_eq!(res3.sanitized, "dbPassword=[REDACTED] myToken=[REDACTED]");
     }
 }

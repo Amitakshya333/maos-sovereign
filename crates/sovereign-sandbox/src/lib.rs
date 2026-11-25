@@ -9,8 +9,111 @@ mod linux;
 
 use async_trait::async_trait;
 use sovereign_types::{Result, Sandbox, SandboxLimits, SandboxOutput, SovereignError};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
+
+/// Summary of startup sandbox cleanup across `sandbox_root` and extra workspace roots.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxSweepReport {
+    pub revoked_aces: usize,
+    pub removed_entries: usize,
+}
+
+/// Remove a file or directory tree after clearing any read-only permissions on staged files.
+pub fn remove_dir_all_force(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    clear_readonly_recursive(path)?;
+    if path.is_dir() {
+        fs::remove_dir_all(path).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed removing sandbox scratch '{}': {e}",
+                path.display()
+            ))
+        })?;
+    } else {
+        fs::remove_file(path).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed removing sandbox file '{}': {e}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn clear_readonly_recursive(path: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path())?;
+            }
+        }
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    Ok(())
+}
+
+/// Revoke any stale AppContainer ACEs left by crashed runs on `extra_roots`/`sandbox_root`
+/// and delete leftover per-run scratch directories inside `sandbox_root`.
+pub fn sweep_stale_sandbox_state(
+    sandbox_root: &Path,
+    extra_roots: &[&Path],
+) -> Result<SandboxSweepReport> {
+    let mut report = SandboxSweepReport::default();
+
+    #[cfg(windows)]
+    for root in extra_roots {
+        if root.exists() {
+            report.revoked_aces += windows::revoke_stale_appcontainer_aces(root)?;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = extra_roots;
+
+    if sandbox_root.is_dir() {
+        #[cfg(windows)]
+        {
+            report.revoked_aces += windows::revoke_stale_appcontainer_aces(sandbox_root)?;
+        }
+        let entries = fs::read_dir(sandbox_root).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed scanning sandbox root '{}': {e}",
+                sandbox_root.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed reading sandbox entry in '{}': {e}",
+                    sandbox_root.display()
+                ))
+            })?;
+            let path = entry.path();
+            #[cfg(windows)]
+            if path.is_dir() {
+                let _ = windows::revoke_stale_appcontainer_aces(&path);
+            }
+            remove_dir_all_force(&path)?;
+            report.removed_entries += 1;
+        }
+    }
+
+    Ok(report)
+}
 
 /// Returns the crate version (used by workspace smoke checks).
 pub fn sandbox_stub_version() -> &'static str {

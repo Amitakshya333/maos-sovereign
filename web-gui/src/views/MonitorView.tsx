@@ -125,7 +125,9 @@ export function MonitorView({ onAuthError }: Props) {
               <span className={`pill ${verifyResult.ok ? 'green' : 'red'}`}>
                 {verifyResult.ok
                   ? `VERIFIED (${verifyResult.checked_events} events)`
-                  : `FAILED: ${verifyResult.error ?? 'corrupt chain'}`}
+                  : verifyResult.status === 'key_missing'
+                    ? `KEY MISSING: ${verifyResult.error ?? 'external HMAC key not found'}`
+                    : `FAILED: ${verifyResult.error ?? 'corrupt chain'}`}
               </span>
             )}
             <button
