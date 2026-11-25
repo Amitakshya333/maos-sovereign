@@ -174,7 +174,9 @@ pub(crate) fn parse_proc_net_table(
     let header = lines
         .next()
         .ok_or_else(|| format!("empty /proc/net/{protocol} table"))?;
-    if !header.contains("local_address") || !header.contains("rem_address") {
+    if !header.contains("local_address")
+        || (!header.contains("rem_address") && !header.contains("remote_address"))
+    {
         return Err(format!(
             "unexpected header in /proc/net/{protocol}: {header}"
         ));
@@ -304,10 +306,11 @@ mod tests {
         assert_eq!(obs[0].remote_addr, "192.0.2.1:80");
 
         // IPv6 loopback ::1 and external 2001:db8::1 (00000000 -> 2001:0db8 -> 0xB80D0120 in LE)
+        // Note: Linux /proc/net/tcp6 and /proc/net/udp6 use `remote_address` (vs `rem_address` in v4).
         let mut inodes6 = HashMap::new();
         inodes6.insert(77701, 300);
         let tcp6_table = "\
-  sl  local_address                         rem_address                           st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 00000000000000000000000001000000:1F90 B80D0120000000000000000001000000:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 77701 1\n";
         let mut obs6 = Vec::new();
         parse_proc_net_table("tcp6", tcp6_table, true, &inodes6, &mut obs6).expect("parse tcp6");

@@ -429,3 +429,80 @@ async fn sandbox_denies_external_or_non_exe_cmd_without_mutating_icacls() {
     .into_owned();
     assert_eq!(before_probe_acl, after_probe_acl);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_denies_external_non_exec_and_traversal_cmds_on_linux() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = SovereignSandbox::new();
+    let root = TempDirGuard::new("deny_linux_cmds");
+    let workdir = root.path().join("scratch");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // 1. Non-executable file inside workdir must be denied
+    let non_exec = workdir.join("notes.txt");
+    std::fs::write(&non_exec, "not executable").unwrap();
+    let mut perms = std::fs::metadata(&non_exec).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&non_exec, perms).unwrap();
+    let res_non_exec = sandbox
+        .run(
+            non_exec.to_str().unwrap(),
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await;
+    if should_skip_unavailable(&res_non_exec) {
+        return;
+    }
+    let err_non_exec = res_non_exec.expect_err("non-executable workspace file must be denied");
+    assert!(matches!(err_non_exec, SovereignError::PolicyDenied(_)));
+
+    // 2. Host file outside workdir and allowed OS binary dirs must be denied
+    let err_etc = sandbox
+        .run("/etc/passwd", &[], &workdir, &SandboxLimits::default())
+        .await
+        .expect_err("host /etc/passwd must be denied");
+    assert!(matches!(err_etc, SovereignError::PolicyDenied(_)));
+
+    // 3. Un-staged external executable outside workdir and OS binary dirs must be denied
+    let probe = probe_bin_path();
+    let err_ext = sandbox
+        .run(
+            probe.to_str().unwrap(),
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect_err("external unstaged binary must be denied");
+    assert!(matches!(err_ext, SovereignError::PolicyDenied(_)));
+
+    // 4. Parent-directory traversal must be denied
+    let err_trav = sandbox
+        .run(
+            "/usr/bin/../../etc/passwd",
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect_err("traversal cmd must be denied");
+    assert!(matches!(err_trav, SovereignError::PolicyDenied(_)));
+
+    // 5. Symlink inside workdir pointing outside workdir must be denied
+    let symlink_escape = workdir.join("escape_link");
+    std::os::unix::fs::symlink("/etc/passwd", &symlink_escape).unwrap();
+    let err_sym = sandbox
+        .run(
+            symlink_escape.to_str().unwrap(),
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect_err("symlink escaping workdir must be denied");
+    assert!(matches!(err_sym, SovereignError::PolicyDenied(_)));
+}
