@@ -793,7 +793,17 @@ try {
         } catch {
             $statusLabel = 'FAIL'
             $allPassed = $false
-            $notes = ($_.Exception.Message -replace '[,\r\n]+', ' ').Trim()
+            $errDetail = $_.Exception.Message
+            if ($null -ne $daemonProc -and $daemonProc.HasExited) {
+                $errDetail += " [daemon exited code=$($daemonProc.ExitCode)]"
+            }
+            if (Test-Path -LiteralPath $errLog) {
+                $tail = (@(Get-Content -LiteralPath $errLog -Tail 25 -ErrorAction SilentlyContinue) -join ' | ')
+                if (-not [string]::IsNullOrWhiteSpace($tail)) {
+                    $errDetail += " [stderr: $tail]"
+                }
+            }
+            $notes = ($errDetail -replace '[,\r\n]+', ' ').Trim()
         } finally {
             if ($null -ne $sseClient) { $sseClient.Dispose() }
             if ($null -ne $apiClient) { $apiClient.Dispose() }

@@ -24,7 +24,7 @@ use uuid::Uuid;
 pub const MAX_AGENT_STEPS: usize = 8;
 pub const DEFAULT_CONTEXT_SIZE_TOKENS: usize = 8192;
 pub const DEFAULT_CONTEXT_TOKEN_BUDGET: usize = 6144;
-pub const DEFAULT_RESPONSE_MAX_TOKENS: u32 = 1024;
+pub const DEFAULT_RESPONSE_MAX_TOKENS: u32 = 2048;
 const OMITTED_TOOL_STUB: &str =
     r#"{"ok":true,"omitted":true,"note":"[earlier tool output omitted to fit context budget]"}"#;
 const OMITTED_TURN_NOTE: &str =
@@ -430,8 +430,10 @@ pub async fn run_agent_loop(
     let mut last_model_used = String::new();
     let mut succeeded_consequential_calls: HashSet<(String, String)> = HashSet::new();
     let mut attempted_tools: HashSet<String> = HashSet::new();
+    let mut succeeded_tools: HashSet<String> = HashSet::new();
     let mut kb_nudge_used = false;
     let mut deliverable_nudge_used = false;
+    let mut malformed_tool_retry_used = false;
 
     for step in 1..=max_steps {
         if cancel.is_cancelled() {
@@ -470,8 +472,30 @@ pub async fn run_agent_loop(
         let resp = match llm_res {
             Ok(r) => r,
             Err(err) => {
-                let code = error_code_for(&err).to_owned();
                 let message = err.to_string();
+                if !malformed_tool_retry_used
+                    && step < max_steps
+                    && message.contains("invalid JSON arguments for tool")
+                {
+                    malformed_tool_retry_used = true;
+                    tracing::warn!(
+                        run_id = %run_id,
+                        step,
+                        error = %message,
+                        "retrying once after truncated/malformed streamed tool JSON"
+                    );
+                    messages.push(ChatMessage {
+                        role: ChatRole::User,
+                        content: format!(
+                            "Your previous tool call could not be parsed because the streamed JSON arguments were malformed or truncated ({message}). Retry the tool call now with valid, complete, concise JSON arguments; keep sections/slides short and omit `sources` and `image_path`/`image_paths`."
+                        ),
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                        images: Vec::new(),
+                    });
+                    continue;
+                }
+                let code = error_code_for(&err).to_owned();
                 let _ = record_audit(
                     &audit,
                     serde_json::json!({
@@ -525,14 +549,14 @@ pub async fn run_agent_loop(
                 );
                 messages.push(ChatMessage {
                     role: ChatRole::Assistant,
-                    content: summary,
+                    content: "(No tool called yet.)".to_owned(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
                 });
                 messages.push(ChatMessage {
                     role: ChatRole::User,
-                    content: "You replied without invoking `kb_search`. Call `kb_search` now (e.g. ```json\n{\"name\":\"kb_search\",\"arguments\":{\"query\":\"<search query>\",\"limit\":8}}\n```) before answering.".to_owned(),
+                    content: "Discard any ungrounded answer. You MUST invoke the `kb_search` tool right now with JSON arguments (e.g. ```json\n{\"name\":\"kb_search\",\"arguments\":{\"query\":\"<search query>\",\"limit\":8}}\n```) before answering.".to_owned(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
@@ -543,7 +567,7 @@ pub async fn run_agent_loop(
             {
                 if let Some(req_tool) = requested_deliverable_tool(&config.prompt, &config.persona)
                 {
-                    if !attempted_tools.contains(req_tool) {
+                    if !succeeded_tools.contains(req_tool) {
                         deliverable_nudge_used = true;
                         tracing::info!(
                             run_id = %run_id,
@@ -592,8 +616,9 @@ pub async fn run_agent_loop(
         }
 
         // Preserve structured assistant tool calls before tool outputs for multi-turn `--jinja` coherence.
-        // Drop duplicate consequential/deliverable calls matching `(tool, canonical_args)` already succeeded.
+        // Drop duplicate calls within the same step and duplicate already-succeeded consequential calls.
         let mut normalized_calls: Vec<ToolCall> = Vec::new();
+        let mut seen_in_step: HashSet<(String, String)> = HashSet::new();
         for tc in resp.tool_calls {
             let id = if tc.id.trim().is_empty() {
                 format!("tc_{}", &Uuid::new_v4().simple().to_string()[..8])
@@ -605,11 +630,20 @@ pub async fn run_agent_loop(
                 name: tc.name,
                 arguments: tc.arguments,
             };
+            let key = (
+                normalized.name.clone(),
+                canonical_json(&normalized.arguments),
+            );
+            if !seen_in_step.insert(key.clone()) {
+                tracing::info!(
+                    run_id = %run_id,
+                    tool = %normalized.name,
+                    "dropping duplicate identical tool call within same step"
+                );
+                continue;
+            }
             if consequential_risk(&normalized.name).is_some()
-                && succeeded_consequential_calls.contains(&(
-                    normalized.name.clone(),
-                    canonical_json(&normalized.arguments),
-                ))
+                && succeeded_consequential_calls.contains(&key)
             {
                 tracing::info!(
                     run_id = %run_id,
@@ -817,8 +851,11 @@ pub async fn run_agent_loop(
                     .await;
             match exec {
                 Ok(res) => {
-                    if res.ok && consequential_risk(&normalized_call.name).is_some() {
-                        succeeded_consequential_calls.insert(call_dedup_key);
+                    if res.ok {
+                        succeeded_tools.insert(normalized_call.name.clone());
+                        if consequential_risk(&normalized_call.name).is_some() {
+                            succeeded_consequential_calls.insert(call_dedup_key);
+                        }
                     }
                     let artifact_ids: Vec<&str> =
                         res.artifacts.iter().map(|a| a.id.as_str()).collect();

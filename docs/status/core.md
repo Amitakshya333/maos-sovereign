@@ -2,6 +2,25 @@
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
+## M4 ONNX MiniLM Embeddings, Reasoning GGUF & Rust 1.100 CI Fixes (`demo-rc3`) — DONE
+- **ONNX `all-MiniLM-L6-v2` Hybrid KB (`crates/sovereign-kb`, `crates/sovereign-ingest`, `crates/sovereign`):**
+  - Replaced stub MiniLM embedder with real CPU ORT (`ort = "=2.0.0-rc.15"`) + `tokenizers = "0.23"` inference in `OnnxMiniLmEmbedder` (`MAX_MINILM_SEQ_LEN = 256`, masked mean pooling, L2 normalization, graceful `SovereignError::Unavailable` fallback when model or tokenizer files are missing).
+  - Coordinated process-wide single ORT environment via `sovereign_kb::shared_ort_environment()`, `sovereign_ingest::install_ocr_ort_environment()`, and `ensure_shared_ort_env()` in `services.rs`.
+  - Updated `Config` (`embeddings_tokenizer_path` + `resolved_embeddings_tokenizer_path()`) and `kb_mode()` to report `"hybrid"` only when both `model.onnx` and `tokenizer.json` exist on disk (`sovereign --config .\sovereign.example.toml status` -> `kb_mode=hybrid`; default config -> `kb_mode=fts_only`).
+  - Audited vector candidate limit in `SqliteKbStore::hybrid_search` (`limit` passed to `search_vectors_inner`) and verified `retrieval_eval` (`3/3` non-ignored + `2/2` `--ignored`: `[real_onnx_minilm_30q]` `30/30` = `100.0%`, `[real_onnx_minilm_held_out]` `6/10` = `60.0%`, `[real_industrial_held_out]` `7/10` = `70.0%`).
+- **Standalone Reasoning Model (`Qwen2.5-7B-Instruct-Q4_K_M.gguf`) & Tool/Router Hardening:**
+  - Configured `[models.reasoning]` (`id = "qwen2.5-7b-instruct"`, `4683074240` bytes, `sha256=65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423`) alongside `[embeddings]` (`model.onnx` `90405214` B, `tokenizer.json` `466247` B) in `sovereign.example.toml` and `docs/ASSETS.md`.
+  - Updated `route_task` (`crates/sovereign-llm/src/router.rs`) to keep summary/document prompts and unattached explicit text-tool requests on `TaskKind::Reasoning`, avoiding unnecessary VLM/Code swaps, plus `llm_tests` swap assertion.
+  - Raised `DEFAULT_RESPONSE_MAX_TOKENS` (`1024 -> 2048`), improved `kb_nudge` assistant turn handling + per-turn `(tool, canonical_args)` dedup (`loop_runner.rs`), and added `normalize_sources_array` / `coerce_string_list` / `normalize_doc_entry_array` in `tools.rs` (`make_docx` / `make_pptx`) with recovery tests in `agent_tests.rs`.
+- **Rust 1.100 Clippy CI Fixes:** Removed unused `authors` field from `[workspace.package]` (`Cargo.toml`) and replaced `.chunks_exact(4)` with `.as_chunks::<4>().0` (`crates/sovereign-kb/src/embedder.rs`).
+- **Verification (Post-Edit):**
+  - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`: pass (0 warnings).
+  - `desktop/src-tauri` (`fmt`, `clippy --offline -- -D warnings`, `cargo test --offline`): `10/10` pass.
+  - `npm --prefix web-gui run build`: pass (`971ms`).
+  - `scripts/e2e.ps1 -WithGpuChat`: `17/17` pass (`cargo test --workspace`: `184` pass, `0` fail, `5` ignored; live GPU SSE `.xlsx` `art_xlsx_478ce1522b`, `model=qwen2.5-7b-instruct`, `vram=5637/8188MB`, `audit_seq=13`).
+  - `scripts/demo-rehearsal.ps1 -Runs 3 -SkipBuild`: `3/3` pass (`total=70.72–73.98s`, `ingest=17.15–17.37s`, `vram=5632–5639 -> 751–758MB`, `audit=30`).
+  - `scripts/demo-rehearsal.ps1 -Runs 1 -SkipBuild -LiveBattery`: `19/20` LiveBattery pass + cold-boot rehearsal pass (`total=383.23s`, `ingest=17.31s`, `vram=5683->802MB`, `audit=142`).
+
 ## 18:16 M3.1 Hardening & Desktop Smoke Verification (`demo-rc2`) — DONE
 - Addressed Section 2A (A1–A12) from `claude_demo_rc1_review.md`:
   - **R1 Fail-closed audit in agent loop (`sovereign-agent/src/loop_runner.rs`):** Added `record_audit_or_emit_error!` across run start, safety refusal, tool call, disallowed tool, approval request/resolution, and tool result so consequential tools halt fail-closed (`audit_unavailable`) before execution on audit failure (`audit_failure_aborts_consequential_tool_execution_fail_closed`).

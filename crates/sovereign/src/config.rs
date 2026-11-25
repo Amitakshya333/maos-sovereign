@@ -104,6 +104,7 @@ pub struct SovereignConfig {
     pub ocr_det_limit_side_len: u32,
     pub ocr_det_unclip_ratio: f32,
     pub embeddings_onnx_path: Option<PathBuf>,
+    pub embeddings_tokenizer_path: Option<PathBuf>,
     pub runtime_context_size: u32,
 }
 
@@ -158,6 +159,7 @@ struct RawOcr {
 #[derive(Debug, Default, Deserialize)]
 struct RawEmbeddings {
     model_onnx_path: Option<String>,
+    tokenizer_json_path: Option<String>,
 }
 
 impl SovereignConfig {
@@ -300,6 +302,8 @@ impl SovereignConfig {
         let ocr_dict_path = resolve_optional(&base_dir, raw.ocr.dict_path.as_deref());
         let embeddings_onnx_path =
             resolve_optional(&base_dir, raw.embeddings.model_onnx_path.as_deref());
+        let embeddings_tokenizer_path =
+            resolve_optional(&base_dir, raw.embeddings.tokenizer_json_path.as_deref());
 
         Ok(Self {
             config_path,
@@ -325,6 +329,7 @@ impl SovereignConfig {
                 .det_unclip_ratio
                 .unwrap_or(sovereign_ingest::DEFAULT_DET_UNCLIP_RATIO),
             embeddings_onnx_path,
+            embeddings_tokenizer_path,
             runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
         })
     }
@@ -337,9 +342,23 @@ impl SovereignConfig {
         self.data_dir.join("daemon.token")
     }
 
+    /// Resolve the ONNX MiniLM tokenizer path (explicit `[embeddings].tokenizer_json_path`
+    /// or sibling `tokenizer.json` beside `model_onnx_path`).
+    pub fn resolved_embeddings_tokenizer_path(&self) -> Option<PathBuf> {
+        self.embeddings_tokenizer_path.clone().or_else(|| {
+            self.embeddings_onnx_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join("tokenizer.json"))
+        })
+    }
+
     pub fn kb_mode(&self) -> &'static str {
-        match &self.embeddings_onnx_path {
-            Some(p) if p.is_file() => "hybrid",
+        match (
+            &self.embeddings_onnx_path,
+            self.resolved_embeddings_tokenizer_path(),
+        ) {
+            (Some(model), Some(tok)) if model.is_file() && tok.is_file() => "hybrid",
             _ => "fts_only",
         }
     }

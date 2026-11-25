@@ -1,5 +1,11 @@
 # LEAD Status
 
+## M4 ONNX Hybrid KB, Reasoning GGUF & GitHub CI Alignment (`demo-rc3`) — DONE
+- Pushed baseline `main` (`demo-rc2` @ `a961792`) to `https://github.com/Amitakshya333/maos-sovereign.git` and diagnosed Rust 1.100 Clippy CI failures (`clippy::chunks-exact-to-as-chunks`, unused `[workspace.package].authors`).
+- Landed and verified M4 on `dev/core`: real CPU ONNX `all-MiniLM-L6-v2` embeddings + shared ORT environment with `oar-ocr`, standalone `Qwen2.5-7B-Instruct-Q4_K_M.gguf` `[models.reasoning]` routing/normalization/recovery fixes, and Rust 1.100 Clippy fixes.
+- Post-edit gates passed: `fmt`, `clippy -D warnings` (workspace + Tauri `10/10`), `web-gui` build, `e2e.ps1 -WithGpuChat` (`17/17`, `184` workspace tests), `retrieval_eval` (`3/3` + `2/2` `--ignored`: `30/30` benchmark, `6/10` / `7/10` real-corpus held-out), `3/3` rehearsal (`70.72–73.98s`), and `19/20` `-LiveBattery`.
+- Note on Linux SSH test host: existing `instabox-vm` (`ssh.instabox.sh:2222`) returned `Permission denied (publickey)`; awaiting user's Linux SSH host/key details for live Linux verification.
+
 ## 18:16 demo-rc2 (Claude Review A1–A12 Hardening & Desktop Smoke) — DONE
 - Completed all local/offline A1–A12 hardening items from `claude_demo_rc1_review.md` (`dev/core` -> `main`):
   - **Fail-closed safety & host hardening (`R1`–`R4`, `#11`):** Fail-closed `record_audit_or_emit_error!` across `loop_runner.rs`; removed external `icacls` mutation and constrained sandbox binaries to `.exe`/`.com` under scratch/`%SystemRoot%`; HMAC-keyed `audit.head` (`v2` `head_mac`) + external `AuditAnchor` rollback detection; symlink/junction/cycle/`deny_roots`-safe `ingest_dir`; full startup KB vector backfill loop; `LOCALAPPDATA`-first desktop token resolution; friendly GUI 403/409 ingest errors.

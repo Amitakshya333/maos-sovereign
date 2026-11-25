@@ -18,7 +18,10 @@ pub mod store;
 pub mod tags;
 
 pub use chunker::{chunk_text, ChunkConfig, TextChunk, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE};
-pub use embedder::{cosine_similarity, decode_f32_le, encode_f32_le, Embedder, OnnxMiniLmEmbedder};
+pub use embedder::{
+    cosine_similarity, decode_f32_le, encode_f32_le, shared_ort_environment, Embedder,
+    OnnxMiniLmEmbedder,
+};
 pub use fts::{
     build_expanded_fts5_and_query, build_expanded_fts5_or_query, sanitize_fts5_content_query,
     sanitize_fts5_query,

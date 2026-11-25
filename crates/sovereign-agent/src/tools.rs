@@ -1035,13 +1035,135 @@ fn fill_title_fallback(
     }
 }
 
+fn normalize_sources_array(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    match obj.get_mut("sources") {
+        Some(serde_json::Value::Array(items)) => {
+            let mut normalized = Vec::with_capacity(items.len());
+            for item in items.drain(..) {
+                match item {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => {
+                        normalized.push(serde_json::json!({ "source_path": s.trim() }));
+                    }
+                    serde_json::Value::Object(map) if map.get("source_path").is_some() => {
+                        normalized.push(serde_json::Value::Object(map));
+                    }
+                    _ => {}
+                }
+            }
+            *items = normalized;
+        }
+        Some(_) => {
+            obj.remove("sources");
+        }
+        None => {}
+    }
+}
+
+fn coerce_string_list(val: Option<&serde_json::Value>) -> Option<Vec<serde_json::Value>> {
+    match val? {
+        serde_json::Value::Array(arr) => {
+            let items: Vec<serde_json::Value> = arr
+                .iter()
+                .filter_map(|v| match v {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => {
+                        Some(serde_json::Value::String(s.clone()))
+                    }
+                    serde_json::Value::Number(n) => Some(serde_json::Value::String(n.to_string())),
+                    _ => None,
+                })
+                .collect();
+            Some(items)
+        }
+        serde_json::Value::String(s) => {
+            let items: Vec<serde_json::Value> = s
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::Value::String(line.to_owned()))
+                .collect();
+            Some(items)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_doc_entry_array(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    array_key: &str,
+    title_target: &str,
+    title_aliases: &[&str],
+    text_target: &str,
+    text_aliases: &[&str],
+    allow_empty_tables: bool,
+) {
+    let Some(serde_json::Value::Array(entries)) = obj.get_mut(array_key) else {
+        return;
+    };
+    for entry in entries.iter_mut() {
+        let Some(map) = entry.as_object_mut() else {
+            continue;
+        };
+        if map
+            .get(title_target)
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            for alias in title_aliases {
+                if let Some(s) = map
+                    .get(*alias)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    map.insert(title_target.to_owned(), serde_json::json!(s));
+                    break;
+                }
+            }
+        }
+
+        if let Some(coerced) = coerce_string_list(map.get(text_target)) {
+            map.insert(text_target.to_owned(), serde_json::Value::Array(coerced));
+        } else {
+            for alias in text_aliases {
+                if let Some(coerced) = coerce_string_list(map.get(*alias)) {
+                    map.insert(text_target.to_owned(), serde_json::Value::Array(coerced));
+                    break;
+                }
+            }
+            if !map.contains_key(text_target) && allow_empty_tables && map.contains_key("tables") {
+                map.insert(text_target.to_owned(), serde_json::Value::Array(Vec::new()));
+            }
+        }
+
+        if let Some(serde_json::Value::String(s)) = map.get("image_path") {
+            if s.trim().is_empty() {
+                map.remove("image_path");
+            }
+        }
+        if let Some(serde_json::Value::Array(imgs)) = map.get_mut("image_paths") {
+            imgs.retain(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()));
+        }
+    }
+}
+
 async fn exec_make_docx(
     deps: &ToolDependencies,
     call: &ToolCall,
     mut args: serde_json::Value,
     evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
-    fill_title_fallback(&mut args, "title", &["filename"], ".docx");
+    fill_title_fallback(&mut args, "title", &["filename", "deck_title"], ".docx");
+    if let Some(obj) = args.as_object_mut() {
+        normalize_sources_array(obj);
+        normalize_doc_entry_array(
+            obj,
+            "sections",
+            "heading",
+            &["title", "name"],
+            "paragraphs",
+            &["bullets", "content", "text", "body", "items"],
+            true,
+        );
+    }
     let hint = args
         .get("filename")
         .and_then(|v| v.as_str())
@@ -1095,6 +1217,18 @@ async fn exec_make_pptx(
     evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
     fill_title_fallback(&mut args, "deck_title", &["title", "filename"], ".pptx");
+    if let Some(obj) = args.as_object_mut() {
+        normalize_sources_array(obj);
+        normalize_doc_entry_array(
+            obj,
+            "slides",
+            "title",
+            &["heading", "name"],
+            "bullets",
+            &["paragraphs", "points", "items", "content", "text"],
+            false,
+        );
+    }
     let hint = args
         .get("filename")
         .and_then(|v| v.as_str())
