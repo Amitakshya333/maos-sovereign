@@ -105,6 +105,7 @@ pub struct SovereignConfig {
     pub ocr_det_unclip_ratio: f32,
     pub embeddings_onnx_path: Option<PathBuf>,
     pub embeddings_tokenizer_path: Option<PathBuf>,
+    pub embeddings_fts_weight: f64,
     pub runtime_context_size: u32,
 }
 
@@ -160,6 +161,7 @@ struct RawOcr {
 struct RawEmbeddings {
     model_onnx_path: Option<String>,
     tokenizer_json_path: Option<String>,
+    fts_weight: Option<f64>,
 }
 
 impl SovereignConfig {
@@ -304,6 +306,15 @@ impl SovereignConfig {
             resolve_optional(&base_dir, raw.embeddings.model_onnx_path.as_deref());
         let embeddings_tokenizer_path =
             resolve_optional(&base_dir, raw.embeddings.tokenizer_json_path.as_deref());
+        let embeddings_fts_weight = match raw.embeddings.fts_weight {
+            Some(w) if w.is_finite() && w >= 0.0 => w,
+            Some(w) => {
+                return Err(SovereignError::InvalidInput(format!(
+                    "invalid [embeddings].fts_weight {w}: must be finite and >= 0.0"
+                )));
+            }
+            None => sovereign_kb::DEFAULT_FTS_WEIGHT,
+        };
 
         Ok(Self {
             config_path,
@@ -330,6 +341,7 @@ impl SovereignConfig {
                 .unwrap_or(sovereign_ingest::DEFAULT_DET_UNCLIP_RATIO),
             embeddings_onnx_path,
             embeddings_tokenizer_path,
+            embeddings_fts_weight,
             runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
         })
     }
@@ -546,6 +558,56 @@ mod tests {
             &loaded.data_dir,
             &loaded.workspace_root
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embeddings_fts_weight_defaults_parses_and_rejects_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_fts_w_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let ws = dir.join("workspace");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let cfg_default = dir.join("default.toml");
+        std::fs::write(
+            &cfg_default,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded_default =
+            SovereignConfig::load_with_env(Some(&cfg_default), None, None, None).unwrap();
+        assert!(
+            (loaded_default.embeddings_fts_weight - sovereign_kb::DEFAULT_FTS_WEIGHT).abs() < 1e-12
+        );
+
+        let cfg_custom = dir.join("custom.toml");
+        std::fs::write(
+            &cfg_custom,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[embeddings]\nfts_weight = 2.25\n",
+        )
+        .unwrap();
+        let loaded_custom =
+            SovereignConfig::load_with_env(Some(&cfg_custom), None, None, None).unwrap();
+        assert!((loaded_custom.embeddings_fts_weight - 2.25).abs() < 1e-12);
+
+        for bad in ["fts_weight = -0.5\n", "fts_weight = nan\n"] {
+            let cfg_bad = dir.join("bad.toml");
+            std::fs::write(
+                &cfg_bad,
+                format!(
+                    "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[embeddings]\n{bad}"
+                ),
+            )
+            .unwrap();
+            let err = SovereignConfig::load_with_env(Some(&cfg_bad), None, None, None).unwrap_err();
+            assert!(matches!(err, SovereignError::InvalidInput(_)));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

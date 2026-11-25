@@ -1,4 +1,6 @@
-use sovereign_kb::{sanitize_fts5_query, Embedder, OnnxMiniLmEmbedder, SqliteKbStore};
+use sovereign_kb::{
+    sanitize_fts5_query, Embedder, OnnxMiniLmEmbedder, SqliteKbStore, DEFAULT_FTS_WEIGHT, RRF_K,
+};
 use sovereign_types::{KbDocInput, KbStore, Result, SovereignError};
 use std::sync::Arc;
 
@@ -146,7 +148,9 @@ fn chunk_overlap_and_page_requires_review_preservation() {
 
 #[test]
 fn hybrid_rrf_orders_combined_fts_and_synthetic_vectors_highest() {
-    let kb = SqliteKbStore::open_in_memory().expect("open kb");
+    let kb = SqliteKbStore::open_in_memory()
+        .expect("open kb")
+        .with_fts_weight(1.0);
 
     // Chunk A: matches both FTS ("P-101") and vector ([1, 0, 0]) -> highest RRF score!
     let doc_a = kb
@@ -220,7 +224,85 @@ fn hybrid_rrf_orders_combined_fts_and_synthetic_vectors_highest() {
         .unwrap();
     let emb_hits = kb_with_emb.search("cavitation", 5).unwrap();
     assert_eq!(emb_hits.len(), 1);
-    assert!((emb_hits[0].score - (2.0 / 61.0)).abs() < 1e-9);
+    assert!((emb_hits[0].score - ((DEFAULT_FTS_WEIGHT + 1.0) / (RRF_K + 1.0))).abs() < 1e-9);
+}
+
+#[test]
+fn weighted_rrf_fts_weight_changes_ranking_and_validates_inputs() {
+    let kb = SqliteKbStore::open_in_memory().expect("open kb");
+    assert!((kb.fts_weight() - DEFAULT_FTS_WEIGHT).abs() < 1e-12);
+
+    // Invalid weights fall back to DEFAULT_FTS_WEIGHT.
+    let kb_neg = SqliteKbStore::open_in_memory()
+        .expect("open kb")
+        .with_fts_weight(-2.0);
+    assert!((kb_neg.fts_weight() - DEFAULT_FTS_WEIGHT).abs() < 1e-12);
+    let kb_nan = SqliteKbStore::open_in_memory()
+        .expect("open kb")
+        .with_fts_weight(f64::NAN);
+    assert!((kb_nan.fts_weight() - DEFAULT_FTS_WEIGHT).abs() < 1e-12);
+
+    let doc_a = kb
+        .ingest_text(&KbDocInput {
+            title: "Doc A".into(),
+            source_path: "a.txt".into(),
+            text: "Pump P-101 shows early cavitation symptoms.".into(),
+            page: Some(1),
+            requires_review: false,
+        })
+        .unwrap();
+    let doc_b = kb
+        .ingest_text(&KbDocInput {
+            title: "Doc B".into(),
+            source_path: "b.txt".into(),
+            text: "Pump P-101 P-101 P-101 routine lubrication log.".into(),
+            page: Some(1),
+            requires_review: false,
+        })
+        .unwrap();
+    let doc_c = kb
+        .ingest_text(&KbDocInput {
+            title: "Doc C".into(),
+            source_path: "c.txt".into(),
+            text: "Suction strainer differential pressure alert.".into(),
+            page: Some(1),
+            requires_review: false,
+        })
+        .unwrap();
+
+    let chunk_a = kb.get_chunk_ids_for_doc(&doc_a).unwrap().pop().unwrap();
+    let chunk_b = kb.get_chunk_ids_for_doc(&doc_b).unwrap().pop().unwrap();
+    let chunk_c = kb.get_chunk_ids_for_doc(&doc_c).unwrap().pop().unwrap();
+    kb.store_chunk_vector(&chunk_a, &[1.0, 0.0, 0.0]).unwrap();
+    kb.store_chunk_vector(&chunk_b, &[0.0, 1.0, 0.0]).unwrap();
+    kb.store_chunk_vector(&chunk_c, &[0.7, 0.7, 0.0]).unwrap();
+
+    // Equal weight (1.0): Doc A (1/62 + 1/61) > Doc B (1/61 + 1/63) > Doc C (1/62).
+    let kb_equal = kb.with_fts_weight(1.0);
+    let equal_hits = kb_equal
+        .search_hybrid_with_vector("P-101", Some(&[1.0, 0.0, 0.0]), 5)
+        .unwrap();
+    assert_eq!(equal_hits[0].doc_id, doc_a);
+    assert_eq!(equal_hits[1].doc_id, doc_b);
+    assert_eq!(equal_hits[2].doc_id, doc_c);
+
+    // Higher FTS weight (2.5): FTS rank-1 Doc B (2.5/61 + 1/63) overtakes Doc A (2.5/62 + 1/61).
+    let kb_fts_heavy = kb_equal.with_fts_weight(2.5);
+    let heavy_hits = kb_fts_heavy
+        .search_hybrid_with_vector("P-101", Some(&[1.0, 0.0, 0.0]), 5)
+        .unwrap();
+    assert_eq!(heavy_hits[0].doc_id, doc_b);
+    assert_eq!(heavy_hits[1].doc_id, doc_a);
+    assert_eq!(heavy_hits[2].doc_id, doc_c);
+
+    // Zero FTS weight (0.0): pure vector cosine ranking Doc A > Doc C > Doc B.
+    let kb_vec_only = kb_fts_heavy.with_fts_weight(0.0);
+    let vec_hits = kb_vec_only
+        .search_hybrid_with_vector("P-101", Some(&[1.0, 0.0, 0.0]), 5)
+        .unwrap();
+    assert_eq!(vec_hits[0].doc_id, doc_a);
+    assert_eq!(vec_hits[1].doc_id, doc_c);
+    assert_eq!(vec_hits[2].doc_id, doc_b);
 }
 
 #[test]
@@ -388,11 +470,11 @@ fn backfill_missing_vectors_populates_chunks_and_enables_hybrid_search() {
     assert_eq!(kb_emb.vector_count().unwrap(), 2);
     assert_eq!(kb_emb.backfill_missing_vectors(10).unwrap(), 0);
 
-    // Hybrid search combines FTS5 + backfilled cosine vector -> RRF score 2/61 for exact single-doc match.
+    // Hybrid search combines FTS5 + backfilled cosine vector -> RRF score (DEFAULT_FTS_WEIGHT + 1)/61.
     let hits = kb_emb.search("cavitation", 5).unwrap();
     assert!(!hits.is_empty());
     assert_eq!(hits[0].source_path, "reports/cav_check.txt");
-    assert!((hits[0].score - (2.0 / 61.0)).abs() < 1e-9);
+    assert!((hits[0].score - ((DEFAULT_FTS_WEIGHT + 1.0) / (RRF_K + 1.0))).abs() < 1e-9);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

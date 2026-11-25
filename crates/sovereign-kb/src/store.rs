@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 /// Reciprocal Rank Fusion constant (`k = 60`).
 pub const RRF_K: f64 = 60.0;
 
+/// Default Reciprocal Rank Fusion weight applied to FTS5 results (vector weight is `1.0`).
+pub const DEFAULT_FTS_WEIGHT: f64 = 1.5;
+
 const SCHEMA_SQL: &str = r#"
 PRAGMA foreign_keys = ON;
 
@@ -107,6 +110,7 @@ pub struct SqliteKbStore {
     conn: Mutex<Connection>,
     embedder: Arc<dyn Embedder>,
     chunk_config: ChunkConfig,
+    fts_weight: f64,
 }
 
 impl SqliteKbStore {
@@ -145,6 +149,7 @@ impl SqliteKbStore {
             conn: Mutex::new(conn),
             embedder: Arc::new(OnnxMiniLmEmbedder::default()),
             chunk_config: ChunkConfig::default(),
+            fts_weight: DEFAULT_FTS_WEIGHT,
         })
     }
 
@@ -279,6 +284,29 @@ impl SqliteKbStore {
         self
     }
 
+    /// Override the Reciprocal Rank Fusion weight applied to FTS5 ranks (vector weight is `1.0`).
+    ///
+    /// Non-finite or negative values fall back to [`DEFAULT_FTS_WEIGHT`].
+    pub fn with_fts_weight(mut self, fts_weight: f64) -> Self {
+        if fts_weight.is_finite() && fts_weight >= 0.0 {
+            self.fts_weight = fts_weight;
+        } else {
+            tracing::warn!(
+                target: "sovereign_kb::store",
+                fts_weight,
+                fallback = DEFAULT_FTS_WEIGHT,
+                "ignoring invalid FTS weight; using default"
+            );
+            self.fts_weight = DEFAULT_FTS_WEIGHT;
+        }
+        self
+    }
+
+    /// Return the configured FTS5 Reciprocal Rank Fusion weight (vector weight is `1.0`).
+    pub fn fts_weight(&self) -> f64 {
+        self.fts_weight
+    }
+
     /// Directly store a vector embedding for an existing `chunk_id` (useful for testing hybrid RRF).
     pub fn store_chunk_vector(&self, chunk_id: &str, embedding: &[f32]) -> Result<()> {
         if embedding.is_empty() {
@@ -391,7 +419,7 @@ impl SqliteKbStore {
             _ => Vec::new(),
         };
 
-        Ok(fuse_rrf(fts_hits, vec_hits, limit))
+        Ok(fuse_rrf(fts_hits, vec_hits, self.fts_weight, limit))
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -749,11 +777,16 @@ fn search_vectors_inner(conn: &Connection, query_vec: &[f32], limit: usize) -> R
     Ok(scored)
 }
 
-fn fuse_rrf(fts_hits: Vec<KbHit>, vec_hits: Vec<KbHit>, limit: usize) -> Vec<KbHit> {
+fn fuse_rrf(
+    fts_hits: Vec<KbHit>,
+    vec_hits: Vec<KbHit>,
+    fts_weight: f64,
+    limit: usize,
+) -> Vec<KbHit> {
     let mut fused: HashMap<String, KbHit> = HashMap::new();
 
     for (rank, mut hit) in fts_hits.into_iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+        let rrf = fts_weight / (RRF_K + (rank + 1) as f64);
         hit.score = rrf;
         fused.insert(hit.chunk_id.clone(), hit);
     }

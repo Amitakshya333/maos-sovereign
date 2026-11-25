@@ -1,9 +1,9 @@
 # LEAD Status
 
 ## M4 ONNX Hybrid KB, Reasoning GGUF & GitHub CI Alignment (`demo-rc3`) — DONE
-- Pushed baseline `main` (`demo-rc2` @ `a961792`) and initial M4 (`4d3c307`) to `https://github.com/Amitakshya333/maos-sovereign.git`, diagnosed Rust 1.100 Clippy CI failures (`chunks-exact-to-as-chunks`, `needless-bool` at `sovereign-safety/src/audit.rs:522`, unused workspace `authors`), and verified locally against `rustc 1.100.0` (`+1.100.0` workspace + Tauri Clippy `-D warnings`, 0 warnings).
-- Merged `dev/ingest` (`7dd1932`: Linux IPv6 `/proc/net` `remote_address` + hardened `bwrap` confinement & `--dir /proc` container fallback) and cleaned test-only `tokio` dep into `[dev-dependencies]` (`crates/sovereign-ingest/Cargo.toml`).
-- Post-final-edit gates passed: `cargo +1.100.0 fmt` + `clippy -- -D warnings` (workspace + Tauri `10/10`), `e2e.ps1 -WithGpuChat` (`17/17`, `184` workspace tests, live `.xlsx` `art_xlsx_91c43e5091`), and `retrieval_eval --ignored` (`2/2`: `30/30` benchmark, `6/10` / `7/10` real-corpus held-out); prior M4 rehearsal (`Runs 3` `3/3`, `70.72–73.98s`; `-LiveBattery` `19/20`) also passed cleanly.
+- Pushed `main` to `https://github.com/Amitakshya333/maos-sovereign.git`, passed `Web GUI` (Linux/macOS/Windows) and `Rust (windows-latest)` in CI run `45636150839`, and fixed remaining Ubuntu/macOS Rust 1.100 Clippy findings (`needless-bool` in `sovereign-ingest/src/pipeline.rs:628`, `dead_code` allowances on non-Windows/Linux helpers in `sovereign-netmon/src/lib.rs` & `sovereign-sandbox/src/lib.rs`).
+- Folded in `dev/ingest` (`7dd1932`: Linux IPv6 `/proc/net` `remote_address` + hardened `bwrap` confinement) and `claude` M4.1 quality improvements (`MAX_DELIVERABLE_NUDGES = 2` in `loop_runner.rs`, `DEFAULT_FTS_WEIGHT = 1.5` & `[embeddings].fts_weight` in `sovereign-kb`/`SovereignConfig`).
+- Post-final-edit gates passed: `cargo +1.100.0 fmt --all -- --check`, `cargo +1.100.0 clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo test --workspace --offline` (`187` pass, `0` fail, `6` ignored) + `desktop/src-tauri` (`10/10`), and `retrieval_eval --ignored` (`3/3` pass: `30/30` benchmark across `w=1.0..=5.0`, `top21/rec24` `setA` `8/10` vs `7/10` FTS-only).
 - Note on Linux SSH test host: existing `instabox-vm` (`ssh.instabox.sh:2222`) returned `Permission denied (publickey)`; awaiting user's Linux SSH host/key details for live Linux verification.
 
 ## 18:16 demo-rc2 (Claude Review A1–A12 Hardening & Desktop Smoke) — DONE
