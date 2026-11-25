@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sovereign_agent::AgentPersona;
 use sovereign_types::{ModelRole, Result, SovereignError};
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,11 +40,38 @@ impl From<BotConfig> for BotPublic {
     }
 }
 
-/// Load `bots/*.toml` from `bots_dir`.
+impl From<BotConfig> for AgentPersona {
+    fn from(cfg: BotConfig) -> Self {
+        Self {
+            id: cfg.id,
+            name: cfg.name,
+            description: cfg.description,
+            model_role: cfg.model_role,
+            tools: cfg.tools,
+            system_prompt: cfg.system_prompt,
+        }
+    }
+}
+
+/// Load `bots/*.toml` public metadata from `bots_dir`.
+pub fn load_bots(bots_dir: &Path) -> Result<Vec<BotPublic>> {
+    Ok(load_agent_personas(bots_dir)?
+        .into_iter()
+        .map(|p| BotPublic {
+            id: p.id,
+            name: p.name,
+            description: p.description,
+            model_role: p.model_role,
+            tools: p.tools,
+        })
+        .collect())
+}
+
+/// Load full `bots/*.toml` personas (including `system_prompt`) from `bots_dir`.
 ///
 /// If `bots_dir` does not exist, logs a warning and returns an empty roster so the daemon
 /// can start before `bots/*.toml` files are installed.
-pub fn load_bots(bots_dir: &Path) -> Result<Vec<BotPublic>> {
+pub fn load_agent_personas(bots_dir: &Path) -> Result<Vec<AgentPersona>> {
     if !bots_dir.exists() {
         tracing::warn!(
             bots_dir = %bots_dir.display(),
@@ -102,7 +130,7 @@ pub fn load_bots(bots_dir: &Path) -> Result<Vec<BotPublic>> {
                 path.display()
             )));
         }
-        bots.push(BotPublic::from(cfg));
+        bots.push(AgentPersona::from(cfg));
     }
 
     bots.sort_by(|a, b| {

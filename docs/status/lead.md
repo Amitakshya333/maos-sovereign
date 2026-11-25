@@ -1,5 +1,16 @@
 # LEAD Status
 
+## 13:02 int-6 — DONE
+- Integrated **CORE (`dev/core` `73eb084`)**: **C4-full** + Windows netmon PID-reuse fix.
+  - `crates/sovereign/src/server.rs`: full `POST /api/chat` SSE stream (`token|tool_call|approval_required|artifact|done|error`) matching `docs/API.md` verbatim with `CancelOnDrop` SSE disconnect cancellation, `POST /api/approvals/{id}`, and ID-indexed `GET /api/artifacts/{id}`.
+  - `crates/sovereign/src/main.rs`: streaming `sovereign chat [--bot <id>] [--attach <path>] [--yes]` CLI with token streaming, approval gating, and clean `gpu.shutdown().await` exit cleanup.
+  - `crates/sovereign/tests/daemon_tests.rs`: added `daemon_chat_sse_approval_artifact_download_and_disconnect` verifying SSE events, `/api/approvals/{id}` decision handling, `.xlsx` artifact download (`PK`), path traversal `404` blocking, and mid-approval HTTP disconnect cancellation.
+  - `crates/sovereign-netmon/src/windows.rs`: hardened `collect_process_tree` with `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` (`child_ct >= parent_ct`) so OS PID reuse cannot misattribute older unrelated background processes to the daemon tree.
+- Verified green on `main`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, **143 passed, 0 failed, 3 ignored** on `cargo test --workspace`, and `scripts/e2e.ps1` (**14 PASS, 0 FAIL, 1 SKIP**).
+- Tagged `int-6` on `main` and synced `dev/core` and `dev/ingest`.
+### Requests
+- [to USER / CI] Ready for final Stage 1 validation: run hardened `scripts/e2e.ps1 -WithGpuChat` (including VLM ingest + live `/api/chat` SSE + `/api/approvals/{id}` + `.xlsx` download under `gpu.lock`), verify desktop shell & GUI builds, write `docs/status/MORNING_REPORT.md`, and tag `stage1-night`.
+
 ## 12:52 int-5 — DONE
 - Integrated **CORE (`dev/core` `47fd63c`)**: **C3 (`crates/sovereign-agent`)** + `SovereignVisionClient` ingest wiring in `crates/sovereign`.
   - `sovereign-agent`: canonical workspace confinement (`resolve_confined_read`/`resolve_confined_write` rejecting `..`, symlinks/reparse points, UNC prefixes, cross-drive access, and ADS `:`), ID-only `<data_dir>/artifacts/index.json` registry (`ArtifactRegistry`), `ApprovalHub` with 5-minute default timeout (`AgentEvent::ApprovalRequired`) + `CancelSignal` disconnect cancellation, single-role task routing (`select_task_role`) keeping bots as personas without model swaps, calm refusal gate (`restart_or_certification_refusal`), all 8 tools (`kb_search`, `read_file`, `write_file`, `run_sandbox`, `make_xlsx`, `make_docx`, `make_pptx`, `verify_calculation` supporting inline CSV or confined `csv_path`), fail-closed persona allowlists & unknown tools, and 8-step bounded loop auditing every run/call/approval/timeout/cancellation.

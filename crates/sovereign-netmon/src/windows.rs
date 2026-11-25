@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr;
 
 use sovereign_types::{NetStatus, SocketObservation};
 use tracing::warn;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, HANDLE,
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
     INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -16,6 +16,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::{is_external_remote, is_loopback_ip};
@@ -104,13 +107,29 @@ fn collect_process_tree(root_pid: u32) -> Result<HashSet<u32>, String> {
     }
 
     let mut tree = HashSet::new();
+    let mut creation_times = HashMap::new();
     tree.insert(root_pid);
+    if let Some(root_ct) = process_creation_time(root_pid) {
+        creation_times.insert(root_pid, root_ct);
+    }
+
     loop {
         let before = tree.len();
         for &(pid, ppid) in &pairs {
             // PID 0 (System Idle Process) has ppid 0; avoid pulling it into unrelated trees.
-            if pid != 0 && tree.contains(&ppid) {
-                tree.insert(pid);
+            if pid == 0 || tree.contains(&pid) || !tree.contains(&ppid) {
+                continue;
+            }
+            // Reject stale parent-PID matches caused by Windows PID reuse: a real child
+            // cannot have started earlier than its parent process.
+            let parent_ct = creation_times.get(&ppid).copied();
+            let child_ct = process_creation_time(pid);
+            if matches!((child_ct, parent_ct), (Some(c), Some(p)) if c < p) {
+                continue;
+            }
+            tree.insert(pid);
+            if let Some(c) = child_ct {
+                creation_times.insert(pid, c);
             }
         }
         if tree.len() == before {
@@ -118,6 +137,41 @@ fn collect_process_tree(root_pid: u32) -> Result<HashSet<u32>, String> {
         }
     }
     Ok(tree)
+}
+
+fn process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` returns NULL on error
+    // or a handle that `HandleGuard` closes cleanly after `GetProcessTimes`.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut create = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64))
 }
 
 /// Queries a Win32 IP Helper table into an 8-byte aligned buffer, retrying if the

@@ -2,6 +2,15 @@
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
+## 13:01 C4-full (streaming `/api/chat`, `/api/approvals/{id}`, `/api/artifacts/{id}`, `sovereign chat`, Windows PID-reuse netmon fix) — DONE
+- Updated `crates/sovereign`:
+  - `src/bots.rs` & `src/audit.rs` & `src/services.rs`: added `load_agent_personas`, `AgentAuditSink` impl for `AuditStore`, and `build_app_services` unifying `SqliteKbStore`, `IngestPipeline` (+ `SovereignVisionClient`), `GpuCoordinator`, `CoordinatorAgentLlm`, `ApprovalHub`, `ArtifactRegistry`, `ToolDependencies`, `SovereignOfficeWriter`, and `SovereignSandbox`.
+  - `src/server.rs`: wired `POST /api/chat` SSE stream emitting `token|tool_call|approval_required|artifact|done|error` matching `docs/API.md` verbatim with `CancelOnDrop` (disconnect cancels agent run and releases waiting GPU/approval slots), `POST /api/approvals/{id}` resolving pending gates, and `GET /api/artifacts/{id}` looking up artifacts strictly by opaque ID in `ArtifactRegistry`.
+  - `src/main.rs`: wired streaming `sovereign chat [--bot <id>] [--attach <path>] [--yes] <message>` with live token streaming, interactive/explicit approval gating, and clean `gpu.shutdown().await` on exit.
+  - `tests/daemon_tests.rs`: added `daemon_chat_sse_approval_artifact_download_and_disconnect` exercising full SSE `/api/chat`, `/api/approvals/{id}` allow, `GET /api/artifacts/{id}` `.xlsx` download (`PK` header + OOXML content-type), traversal `404` rejection, and mid-approval HTTP disconnect cancellation.
+- Fixed a Windows PID-reuse bug in `crates/sovereign-netmon/src/windows.rs` (`process_creation_time` via `OpenProcess` + `GetProcessTimes` rejecting stale parent-PID matches where `child_ct < parent_ct`).
+- Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline` (all passing).
+
 ## 12:50 C3 (`sovereign-agent` + `VisionClient` ingest wiring) — DONE
 - Implemented `crates/sovereign-agent`:
   - `src/paths.rs`: canonical confinement for `read_file`, `write_file`, and attachments under `workspace_root` (rejects `..` traversal, symlinks/junctions, UNC/network prefixes, cross-drive paths, and Windows Alternate Data Streams).

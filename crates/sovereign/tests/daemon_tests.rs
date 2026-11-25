@@ -1,18 +1,20 @@
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HOST, ORIGIN};
 use sovereign::audit::AuditStore;
-use sovereign::bots::load_bots;
 use sovereign::config::SovereignConfig;
 use sovereign::server::{
     build_app_state, build_router, format_ingest_summary, generate_session_token,
-    is_allowed_origin, is_loopback_host, AppServices, TokenFileGuard,
+    is_allowed_origin, is_loopback_host, AppState, TokenFileGuard,
 };
-use sovereign::services::{build_ingest_pipeline, open_kb_store};
+use sovereign::services::build_app_services;
+use sovereign_agent::AgentLlm;
 use sovereign_llm::{
     CompletionOptions, CompletionResponse, GpuCoordinator, JobPriority, LlmBackend, ModelEntry,
     ModelRegistry, ResidentModelInfo, StreamChunk,
 };
-use sovereign_types::{ChatMessage, ChatRole, ModelRole};
+use sovereign_types::{ChatMessage, ChatRole, ModelRole, ToolCall};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -49,7 +51,9 @@ async fn spawn_test_daemon(
     with_bots: bool,
     with_gui: bool,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
-    spawn_test_daemon_with_gpu(label, with_bots, with_gui, None).await
+    let (tmp, base, token, _state, handle) =
+        spawn_test_daemon_custom(label, with_bots, with_gui, None, None).await;
+    (tmp, base, token, handle)
 }
 
 async fn spawn_test_daemon_with_gpu(
@@ -58,6 +62,24 @@ async fn spawn_test_daemon_with_gpu(
     with_gui: bool,
     gpu: Option<Arc<GpuCoordinator>>,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
+    let (tmp, base, token, _state, handle) =
+        spawn_test_daemon_custom(label, with_bots, with_gui, gpu, None).await;
+    (tmp, base, token, handle)
+}
+
+async fn spawn_test_daemon_custom(
+    label: &str,
+    with_bots: bool,
+    with_gui: bool,
+    gpu: Option<Arc<GpuCoordinator>>,
+    llm_override: Option<Arc<dyn AgentLlm>>,
+) -> (
+    TempDirGuard,
+    String,
+    String,
+    AppState,
+    tokio::task::JoinHandle<()>,
+) {
     let tmp = TempDirGuard::new(label);
     let data_dir = tmp.path().join("space data dir");
     let bots_dir = tmp.path().join("bots");
@@ -74,7 +96,7 @@ async fn spawn_test_daemon_with_gpu(
 name = "Ring Lead"
 description = "Coordinates deliverables"
 model_role = "reasoning"
-tools = ["kb_search", "read_file"]
+tools = ["kb_search", "read_file", "write_file", "make_xlsx"]
 system_prompt = "Coordinate safely."
 "#,
         )
@@ -109,35 +131,22 @@ system_prompt = "Analyse telemetry."
     .unwrap();
 
     let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
-    let kb = open_kb_store(&cfg).unwrap();
-    let pipeline = Arc::new(build_ingest_pipeline(&cfg));
     let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
     audit
         .append(serde_json::json!({ "kind": "test_boot" }))
         .unwrap();
-    let bots = load_bots(&cfg.bots_dir).unwrap();
+    let mut services = build_app_services(&cfg, audit, llm_override).unwrap();
+    services.gpu = gpu;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let token = generate_session_token();
-    let state = build_app_state(
-        cfg,
-        token.clone(),
-        false,
-        addr.port(),
-        AppServices {
-            kb,
-            pipeline,
-            audit,
-            bots,
-            gpu,
-        },
-    );
-    let app = build_router(state);
+    let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
+    let app = build_router(state.clone());
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (tmp, format!("http://{addr}"), token, handle)
+    (tmp, format!("http://{addr}"), token, state, handle)
 }
 
 #[test]
@@ -530,6 +539,248 @@ async fn daemon_status_reflects_live_gpu_coordinator_residency_and_role() {
         .unwrap();
     assert!(r2["model_resident"].is_null());
     assert!(r2["model_role"].is_null());
+
+    handle.abort();
+}
+
+struct MockChatLlm {
+    steps: Mutex<VecDeque<CompletionResponse>>,
+}
+
+impl MockChatLlm {
+    fn new(steps: Vec<CompletionResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            steps: Mutex::new(steps.into()),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentLlm for MockChatLlm {
+    async fn stream_completion(
+        &self,
+        _role: ModelRole,
+        _messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> sovereign_types::Result<CompletionResponse> {
+        let resp = self.steps.lock().unwrap().pop_front().ok_or_else(|| {
+            sovereign_types::SovereignError::Internal("no more mock steps".into())
+        })?;
+        if !resp.content.is_empty() {
+            let _ = delta_tx.send(resp.content.clone());
+        }
+        Ok(resp)
+    }
+}
+
+fn parse_sse_frame(frame: &str) -> Option<(String, serde_json::Value)> {
+    let mut ev_name = "message".to_owned();
+    let mut data_lines = Vec::new();
+    for line in frame.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("event:") {
+            ev_name = rest.trim().to_owned();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start().to_owned());
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let val = serde_json::from_str(&data_lines.join("\n")).ok()?;
+    Some((ev_name, val))
+}
+
+#[tokio::test]
+async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
+    let llm = MockChatLlm::new(vec![
+        // Run 1 step 1: write_file + make_xlsx
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "tc_write".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": "notes/p12_report.md",
+                        "content": "P-12 verified note"
+                    }),
+                },
+                ToolCall {
+                    id: "tc_xlsx".into(),
+                    name: "make_xlsx".into(),
+                    arguments: serde_json::json!({
+                        "filename": "p12_vibrations",
+                        "sheet_name": "P12",
+                        "headers": ["Point", "RMS"],
+                        "rows": [["DE", 4.12]]
+                    }),
+                },
+            ],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        // Run 1 step 2: final streamed answer
+        CompletionResponse {
+            content: "Deliverables ready.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+        // Run 2 step 1: approval wait that client will disconnect from
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_disc".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({
+                    "path": "notes/should_not_exist.md",
+                    "content": "aborted"
+                }),
+            }],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+    ]);
+
+    let (tmp, base, token, state, handle) =
+        spawn_test_daemon_custom("c4_full_sse", true, false, None, Some(llm)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Streaming SSE /api/chat with 2 interactive approvals and 1 .xlsx artifact download
+    let resp = client
+        .post(format!("{base}/api/chat"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "bot": "lead",
+            "message": "Write note and xlsx",
+            "attachments": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut seen_events = Vec::new();
+    let mut artifact_id = None;
+    let mut done_audit_seq = None;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.unwrap();
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find("\n\n") {
+            let frame = buf[..pos].to_owned();
+            buf = buf[pos + 2..].to_owned();
+            if let Some((ev_name, data)) = parse_sse_frame(&frame) {
+                seen_events.push(ev_name.clone());
+                match ev_name.as_str() {
+                    "approval_required" => {
+                        let apr_id = data["id"].as_str().unwrap().to_owned();
+                        let apr_res = client
+                            .post(format!("{base}/api/approvals/{apr_id}"))
+                            .header(AUTHORIZATION, format!("Bearer {token}"))
+                            .json(&serde_json::json!({ "allow": true }))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(apr_res.status(), reqwest::StatusCode::OK);
+                        let apr_json: serde_json::Value = apr_res.json().await.unwrap();
+                        assert_eq!(apr_json["decision"], "allowed");
+                    }
+                    "artifact" => {
+                        artifact_id = data["id"].as_str().map(ToOwned::to_owned);
+                    }
+                    "done" => {
+                        done_audit_seq = data["audit_seq"].as_u64();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert!(seen_events.contains(&"tool_call".to_owned()));
+    assert!(seen_events.contains(&"approval_required".to_owned()));
+    assert!(seen_events.contains(&"artifact".to_owned()));
+    assert!(seen_events.contains(&"token".to_owned()));
+    assert!(seen_events.contains(&"done".to_owned()));
+    assert!(done_audit_seq.unwrap() > 0);
+    assert!(tmp
+        .path()
+        .join("workspace")
+        .join("notes")
+        .join("p12_report.md")
+        .is_file());
+
+    // Download generated .xlsx by ID and ensure traversal returns 404
+    let art_id = artifact_id.expect("artifact ID must be emitted");
+    let dl = client
+        .get(format!("{base}/api/artifacts/{art_id}"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), reqwest::StatusCode::OK);
+    let ct = dl
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(ct.contains("spreadsheetml"));
+    let xlsx_bytes = dl.bytes().await.unwrap();
+    assert_eq!(&xlsx_bytes[..2], b"PK");
+
+    let bad_dl = client
+        .get(format!("{base}/api/artifacts/..%2Fkb.sqlite"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_dl.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. SSE disconnect mid-approval cancels wait cleanly and leaves no pending approval or written file
+    let resp2 = client
+        .post(format!("{base}/api/chat"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "bot": "lead",
+            "message": "Write aborted note",
+            "attachments": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mut stream2 = resp2.bytes_stream();
+    let mut buf2 = String::new();
+    'wait_approval: while let Some(chunk_res) = stream2.next().await {
+        let chunk = chunk_res.unwrap();
+        buf2.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf2.find("\n\n") {
+            let frame = buf2[..pos].to_owned();
+            buf2 = buf2[pos + 2..].to_owned();
+            if let Some((ev_name, _)) = parse_sse_frame(&frame) {
+                if ev_name == "approval_required" {
+                    break 'wait_approval;
+                }
+            }
+        }
+    }
+    drop(stream2);
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(state.approvals.pending_count(), 0);
+    assert!(!tmp
+        .path()
+        .join("workspace")
+        .join("notes")
+        .join("should_not_exist.md")
+        .exists());
+    assert!(state.audit.verify().ok);
 
     handle.abort();
 }

@@ -4,14 +4,15 @@
 
 use clap::{Parser, Subcommand};
 use sovereign::audit::AuditStore;
-use sovereign::bots::load_bots;
 use sovereign::config::SovereignConfig;
-use sovereign::server::{format_ingest_summary, run_daemon, AppServices};
+use sovereign::server::{format_ingest_summary, run_daemon};
 use sovereign::services::{
-    build_gpu_coordinator, build_ingest_pipeline, build_ingest_pipeline_with_vision, open_kb_store,
-    vision_client_from_llm,
+    build_app_services, build_gpu_coordinator, build_ingest_pipeline,
+    build_ingest_pipeline_with_vision, open_kb_store, vision_client_from_llm,
 };
+use sovereign_agent::{run_agent_loop, AgentEvent, AgentPersona, AgentRunConfig, CancelSignal};
 use sovereign_types::KbStore;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -74,13 +75,19 @@ enum Commands {
         #[arg(long)]
         watch: bool,
     },
-    /// Stream a chat request to an agent persona (requires C2/C3 LLM runtime).
+    /// Stream a chat request to an agent persona against the local GGUF runtime.
     Chat {
         /// Prompt message for the agent.
         message: String,
         /// Persona ID from bots/*.toml.
         #[arg(long, default_value = "lead")]
         bot: String,
+        /// Attach workspace file(s) to the prompt.
+        #[arg(long = "attach")]
+        attachments: Vec<PathBuf>,
+        /// Automatically approve consequential tools on non-interactive CLI runs.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -141,12 +148,18 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Chat { message: _, bot } => {
-            eprintln!(
-                "Error (unavailable): local LLM runtime and agent loop (C2/C3) are not yet enabled for bot '{bot}'"
-            );
-            ExitCode::FAILURE
-        }
+        Commands::Chat {
+            message,
+            bot,
+            attachments,
+            yes,
+        } => match cmd_chat(&cfg, &bot, &message, &attachments, yes).await {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("Chat error: {err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -155,26 +168,138 @@ async fn cmd_daemon(
     lan: bool,
     port: Option<u16>,
 ) -> sovereign_types::Result<()> {
-    let kb = open_kb_store(&cfg)?;
-    let llm = build_gpu_coordinator(&cfg);
-    let vision = vision_client_from_llm(llm.as_ref());
-    let pipeline = Arc::new(build_ingest_pipeline_with_vision(&cfg, vision));
     let audit = Arc::new(AuditStore::open(&cfg.data_dir)?);
-    let bots = load_bots(&cfg.bots_dir)?;
-    let gpu = llm.map(|l| l.coordinator);
-    run_daemon(
-        cfg,
-        lan,
-        port,
-        AppServices {
-            kb,
-            pipeline,
-            audit,
-            bots,
-            gpu,
-        },
-    )
-    .await
+    let services = build_app_services(&cfg, audit, None)?;
+    run_daemon(cfg, lan, port, services).await
+}
+
+async fn cmd_chat(
+    cfg: &SovereignConfig,
+    bot_id: &str,
+    message: &str,
+    attachments: &[PathBuf],
+    auto_approve: bool,
+) -> sovereign_types::Result<ExitCode> {
+    let audit = Arc::new(AuditStore::open(&cfg.data_dir)?);
+    let services = build_app_services(cfg, Arc::clone(&audit), None)?;
+    let Some(llm) = services.agent_llm.clone() else {
+        eprintln!(
+            "Error (unavailable): local LLM runtime is not configured (set [runtime] & [models] in sovereign.toml)"
+        );
+        return Ok(ExitCode::FAILURE);
+    };
+
+    let persona = if let Some(found) = services.personas.iter().find(|p| p.id == bot_id) {
+        found.clone()
+    } else if bot_id == "lead" && services.personas.is_empty() {
+        AgentPersona::default()
+    } else {
+        if let Some(gpu) = services.gpu {
+            gpu.shutdown().await;
+        }
+        eprintln!("Unknown bot persona '{bot_id}'");
+        return Ok(ExitCode::FAILURE);
+    };
+
+    let mut run_cfg = AgentRunConfig::new(persona, message);
+    run_cfg.attachments = attachments
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    run_cfg.approval_timeout = services.approval_timeout;
+
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancelSignal::new();
+    let approvals = Arc::clone(&services.approvals);
+    let loop_handle = tokio::spawn(run_agent_loop(
+        run_cfg,
+        llm,
+        services.tool_deps,
+        Arc::clone(&approvals),
+        audit,
+        event_tx,
+        cancel,
+    ));
+
+    let mut exit_code = ExitCode::SUCCESS;
+    let mut streamed_text = false;
+    while let Some(ev) = event_rx.recv().await {
+        match ev {
+            AgentEvent::Token { delta } => {
+                print!("{delta}");
+                let _ = std::io::stdout().flush();
+                streamed_text = true;
+            }
+            AgentEvent::ToolCall(tc) => {
+                if streamed_text {
+                    println!();
+                    streamed_text = false;
+                }
+                eprintln!("[tool] {} {}", tc.name, tc.arguments);
+            }
+            AgentEvent::ApprovalRequired(req) => {
+                if auto_approve {
+                    eprintln!("[approval:auto] {} ({}) id={}", req.tool, req.risk, req.id);
+                    let _ = approvals.resolve(&req.id, true);
+                } else {
+                    eprint!(
+                        "[approval required] {} (risk={}) args={} Approve? [y/N]: ",
+                        req.tool, req.risk, req.args
+                    );
+                    let _ = std::io::stderr().flush();
+                    let approvals_clone = Arc::clone(&approvals);
+                    let id_clone = req.id.clone();
+                    tokio::spawn(async move {
+                        let allow = tokio::task::spawn_blocking(|| {
+                            let stdin = std::io::stdin();
+                            let mut line = String::new();
+                            stdin
+                                .lock()
+                                .read_line(&mut line)
+                                .map(|_| {
+                                    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                                })
+                                .unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        let _ = approvals_clone.resolve(&id_clone, allow);
+                    });
+                }
+            }
+            AgentEvent::Artifact(art) => {
+                eprintln!(
+                    "[artifact] id={} kind={:?} path={}",
+                    art.id, art.kind, art.path
+                );
+            }
+            AgentEvent::Done {
+                summary,
+                model_used,
+                audit_seq,
+            } => {
+                if streamed_text {
+                    println!();
+                } else if !summary.is_empty() {
+                    println!("{summary}");
+                }
+                eprintln!("[done] model={model_used} audit_seq={audit_seq}");
+            }
+            AgentEvent::Error { code, message } => {
+                if streamed_text {
+                    println!();
+                }
+                eprintln!("[error:{code}] {message}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let _ = loop_handle.await;
+    if let Some(gpu) = services.gpu {
+        gpu.shutdown().await;
+    }
+    Ok(exit_code)
 }
 
 async fn cmd_ingest(
