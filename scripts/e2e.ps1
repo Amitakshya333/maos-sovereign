@@ -351,9 +351,6 @@ try {
         -TemplatesDirPath $templatesDir
     [System.IO.File]::WriteAllText($tempConfigPath, $configText, [System.Text.UTF8Encoding]::new($false))
 
-    $env:SOVEREIGN_CONFIG = $tempConfigPath
-    $env:MAOS_DATA_DIR = $dataDir
-
     Write-Host "MAOS Sovereign E2E Harness"
     Write-Host "  Repo root : $repoRoot"
     Write-Host "  Temp root : $tempRoot"
@@ -362,7 +359,9 @@ try {
     Write-Host "  Port      : $effectivePort"
     Write-Host ""
 
-    # (a) cargo test --workspace
+    # (a) cargo test --workspace runs cleanly without e2e env overrides (CI parity)
+    Remove-Item Env:SOVEREIGN_CONFIG -ErrorAction SilentlyContinue
+    Remove-Item Env:MAOS_DATA_DIR -ErrorAction SilentlyContinue
     try {
         $testRes = Invoke-NativeCommand -FilePath 'cargo' -Arguments @('test', '--workspace') -WorkingDirectory $repoRoot -StreamOutput
         if ($testRes.ExitCode -eq 0) {
@@ -385,6 +384,9 @@ try {
     } catch {
         Add-StepResult -Step 'cargo test --workspace' -Status 'FAIL' -Detail $_.Exception.Message
     }
+
+    $env:SOVEREIGN_CONFIG = $tempConfigPath
+    $env:MAOS_DATA_DIR = $dataDir
 
     # (b) build sovereign binary
     $buildPassed = $false
