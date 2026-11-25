@@ -1,9 +1,18 @@
+use crate::audit::AuditStore;
+use crate::bots::{load_agent_personas, BotPublic};
 use crate::config::SovereignConfig;
+use crate::server::AppServices;
+use sovereign_agent::{
+    AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
+    DEFAULT_APPROVAL_TIMEOUT,
+};
 use sovereign_ingest::{IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor, PdfiumExtractor};
 use sovereign_kb::SqliteKbStore;
 use sovereign_llm::{
     GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig, SovereignVisionClient,
 };
+use sovereign_office::SovereignOfficeWriter;
+use sovereign_sandbox::SovereignSandbox;
 use sovereign_types::{OcrEngine, Result, VisionClient};
 use std::sync::Arc;
 
@@ -96,6 +105,59 @@ pub fn vision_client_from_llm(llm: Option<&LlmServices>) -> Option<Arc<dyn Visio
     Some(Arc::new(SovereignVisionClient::new(Arc::clone(
         &svc.coordinator,
     ))))
+}
+
+/// Construct complete daemon [`AppServices`] cleanly shared by `sovereign daemon` and tests.
+pub fn build_app_services(
+    cfg: &SovereignConfig,
+    audit: Arc<AuditStore>,
+    llm_override: Option<Arc<dyn AgentLlm>>,
+) -> Result<AppServices> {
+    let kb = open_kb_store(cfg)?;
+    let llm_runtime = build_gpu_coordinator(cfg);
+    let vision = vision_client_from_llm(llm_runtime.as_ref());
+    let pipeline = Arc::new(build_ingest_pipeline_with_vision(cfg, vision));
+    let personas = load_agent_personas(&cfg.bots_dir)?;
+    let bots: Vec<BotPublic> = personas
+        .iter()
+        .map(|p| BotPublic {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            description: p.description.clone(),
+            model_role: p.model_role,
+            tools: p.tools.clone(),
+        })
+        .collect();
+
+    let gpu = llm_runtime.map(|l| l.coordinator);
+    let agent_llm = llm_override.or_else(|| {
+        gpu.as_ref()
+            .map(|coord| Arc::new(CoordinatorAgentLlm::new(Arc::clone(coord))) as Arc<dyn AgentLlm>)
+    });
+
+    let artifacts = Arc::new(ArtifactRegistry::open(&cfg.data_dir)?);
+    let approvals = Arc::new(ApprovalHub::new());
+    let tool_deps = Arc::new(ToolDependencies {
+        workspace_root: cfg.workspace_root.clone(),
+        kb: kb.clone(),
+        office: Arc::new(SovereignOfficeWriter::new(&cfg.templates_dir)),
+        sandbox: Arc::new(SovereignSandbox::new()),
+        artifacts: Arc::clone(&artifacts),
+    });
+
+    Ok(AppServices {
+        kb,
+        pipeline,
+        audit,
+        bots,
+        personas,
+        gpu,
+        agent_llm,
+        approvals,
+        artifacts,
+        tool_deps,
+        approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+    })
 }
 
 fn build_optional_pdf(cfg: &SovereignConfig) -> Option<Arc<dyn PdfExtractor>> {

@@ -1,3 +1,4 @@
+use sovereign_agent::AgentAuditSink;
 use sovereign_safety::{AuditLog, AuditVerifyReport};
 use sovereign_types::{AuditEvent, Result};
 use std::path::Path;
@@ -34,5 +35,11 @@ impl AuditStore {
                 error: Some(err.to_string()),
             },
         }
+    }
+}
+
+impl AgentAuditSink for AuditStore {
+    fn record_event(&self, payload: serde_json::Value) -> Result<u64> {
+        Ok(self.append(payload)?.seq)
     }
 }
