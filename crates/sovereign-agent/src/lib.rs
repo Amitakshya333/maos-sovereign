@@ -12,9 +12,10 @@ pub mod tools;
 pub use approval::{ApprovalHub, ApprovalOutcome, CancelSignal, DEFAULT_APPROVAL_TIMEOUT};
 pub use artifacts::{content_type_for_kind, ArtifactRegistry, LoadedArtifact};
 pub use loop_runner::{
-    estimate_conversation_tokens, estimate_message_tokens, fit_messages_to_budget, run_agent_loop,
-    AgentAuditSink, AgentEvent, AgentLlm, AgentRunConfig, CoordinatorAgentLlm,
-    DEFAULT_CONTEXT_TOKEN_BUDGET, MAX_AGENT_STEPS,
+    estimate_conversation_tokens, estimate_message_tokens, estimate_tool_definitions_tokens,
+    fit_messages_to_budget, run_agent_loop, AgentAuditSink, AgentEvent, AgentLlm, AgentRunConfig,
+    CoordinatorAgentLlm, DEFAULT_CONTEXT_SIZE_TOKENS, DEFAULT_CONTEXT_TOKEN_BUDGET,
+    DEFAULT_RESPONSE_MAX_TOKENS, MAX_AGENT_STEPS,
 };
 pub use paths::{
     canonical_root, canonicalize_best_effort, paths_overlap, relative_display_path,
@@ -24,8 +25,9 @@ pub use paths::{
 pub use persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 pub use tools::{
     consequential_risk, execute_tool_call, execute_tool_call_with_evidence, is_known_tool,
-    is_tool_allowed, tool_definitions_for_persona, RunEvidence, ToolDependencies, ALL_TOOL_NAMES,
-    MAX_KB_HIT_TEXT_CHARS, MAX_KB_SEARCH_HITS, MAX_KB_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
+    is_tool_allowed, sanitize_citation_path, tool_definitions_for_persona, RunEvidence,
+    ToolDependencies, ALL_TOOL_NAMES, MAX_KB_HIT_TEXT_CHARS, MAX_KB_SEARCH_HITS,
+    MAX_KB_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
 };
 
 pub fn agent_stub_version() -> &'static str {

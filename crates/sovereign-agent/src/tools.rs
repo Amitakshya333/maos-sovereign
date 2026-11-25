@@ -32,7 +32,7 @@ impl RunEvidence {
             merge_source(
                 &mut guard,
                 SourceCitation {
-                    source_path: hit.source_path.clone(),
+                    source_path: sanitize_citation_path(&hit.source_path),
                     page: hit.page,
                     requires_review: hit.requires_review,
                 },
@@ -42,6 +42,68 @@ impl RunEvidence {
 
     pub fn snapshot(&self) -> Vec<SourceCitation> {
         self.sources.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+pub fn sanitize_citation_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_owned();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let no_unc = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+
+    // Strip Windows drive root (`C:/...`).
+    let after_drive =
+        if no_unc.len() >= 3 && no_unc.as_bytes()[0].is_ascii_alphabetic() && &no_unc[1..3] == ":/"
+        {
+            &no_unc[3..]
+        } else {
+            no_unc.trim_start_matches('/')
+        };
+
+    // Strip host home directory segments (`Users/<name>/...` or `home/<name>/...`).
+    let mut parts: Vec<&str> = after_drive.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 3
+        && (parts[0].eq_ignore_ascii_case("users") || parts[0].eq_ignore_ascii_case("home"))
+    {
+        parts.drain(0..2);
+    }
+
+    if parts.is_empty() {
+        "unknown".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn apply_run_evidence_citations(sources: &mut Vec<SourceCitation>, evidence: Option<&RunEvidence>) {
+    let model_supplied = std::mem::take(sources);
+    let Some(ev) = evidence else {
+        for mut src in model_supplied {
+            src.source_path = sanitize_citation_path(&src.source_path);
+            merge_source(sources, src);
+        }
+        return;
+    };
+
+    let grounded = ev.snapshot();
+    merge_sources(sources, grounded.clone());
+    for mut src in model_supplied {
+        let clean_path = sanitize_citation_path(&src.source_path);
+        let verified_match = grounded
+            .iter()
+            .any(|g| g.source_path == clean_path && (src.page.is_none() || g.page == src.page));
+        if verified_match {
+            src.source_path = clean_path;
+        } else {
+            src.source_path = if clean_path.starts_with("[UNVERIFIED CITATION]") {
+                clean_path
+            } else {
+                format!("[UNVERIFIED CITATION] {clean_path}")
+            };
+        }
+        merge_source(sources, src);
     }
 }
 
@@ -136,7 +198,7 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                     "query": { "type": "string" },
                     "limit": {
                         "type": "integer",
-                        "minimum": 3,
+                        "minimum": 5,
                         "maximum": 8,
                         "description": "Number of chunks to return (5 to 8 recommended for complete context)."
                     }
@@ -193,7 +255,7 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
         ),
         "make_xlsx" => ToolDefinition::function(
             "make_xlsx",
-            "Generate a validated Excel (.xlsx) workbook with optional chart inside data_dir/artifacts (requires human approval).",
+            "Generate a downloadable Excel (.xlsx) workbook with optional chart inside data_dir/artifacts (requires human approval). Required args: sheet_name, headers, rows. Invoke this tool directly rather than writing a table as chat text.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -229,7 +291,7 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
         ),
         "make_docx" => ToolDefinition::function(
             "make_docx",
-            "Generate a Word (.docx) memo/report inside data_dir/artifacts (requires human approval).",
+            "Generate a downloadable Word (.docx) memo/report file inside data_dir/artifacts (requires human approval). Required args: title (string), sections ([{heading, paragraphs}]). Invoke this tool directly; NEVER write the memo/report only as Markdown chat text.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -254,13 +316,18 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                                         "required": ["headers", "rows"]
                                     }
                                 },
-                                "image_paths": { "type": "array", "items": { "type": "string" } }
+                                "image_paths": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "Optional image paths strictly inside workspace_root ONLY. NEVER pass kb_search source_path files (e.g., industrial/*.png); omit unless embedding a workspace file."
+                                }
                             },
                             "required": ["heading", "paragraphs"]
                         }
                     },
                     "sources": {
                         "type": "array",
+                        "description": "Omit this field (verified KB citations are attached automatically). Only supply exact verbatim source_path strings from kb_search hits.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -277,7 +344,7 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
         ),
         "make_pptx" => ToolDefinition::function(
             "make_pptx",
-            "Generate a PowerPoint (.pptx) brief inside data_dir/artifacts (requires human approval).",
+            "Generate a downloadable PowerPoint (.pptx) deck inside data_dir/artifacts (requires human approval). Required args: deck_title (string), slides ([{title, bullets}]). Invoke this tool directly; NEVER write slides only as Markdown chat text.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -290,13 +357,17 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                             "properties": {
                                 "title": { "type": "string" },
                                 "bullets": { "type": "array", "items": { "type": "string" } },
-                                "image_path": { "type": "string" }
+                                "image_path": {
+                                    "type": "string",
+                                    "description": "Optional image path strictly inside workspace_root ONLY. NEVER pass a kb_search source_path (e.g., industrial/*.png); omit unless embedding a workspace file."
+                                }
                             },
                             "required": ["title", "bullets"]
                         }
                     },
                     "sources": {
                         "type": "array",
+                        "description": "Omit this field (verified KB citations are attached automatically). Only supply exact verbatim source_path strings from kb_search hits.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -313,7 +384,7 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
         ),
         _ => ToolDefinition::function(
             "verify_calculation",
-            "Verify deterministic RMS vibration calculation trace, SHA-256 source digest, unit, and threshold anomalies.",
+            "Verify deterministic RMS vibration calculation trace, SHA-256 source digest, unit, and threshold anomalies. Requires all 11 fields; if source_hash or expected values were omitted by the user, report the missing trace fields after at most one validation error rather than guessing hashes.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -438,12 +509,10 @@ async fn exec_kb_search(
     // Prefer one top hit per distinct document source before repeating multiple chunks from the same file.
     let mut hits = diversify_kb_hits(raw_hits, limit);
     hits.truncate(MAX_KB_SEARCH_HITS);
-    if let Some(ev) = evidence {
-        ev.record_hits(&hits);
-    }
     for hit in &mut hits {
         let (clipped, _) = clip_chars(&hit.text, MAX_KB_HIT_TEXT_CHARS, "... [truncated]");
         hit.text = clipped;
+        hit.source_path = sanitize_citation_path(&hit.source_path);
     }
 
     let total_hits = hits.len();
@@ -466,6 +535,9 @@ async fn exec_kb_search(
         .map_err(|e| SovereignError::Internal(format!("serialize kb_search hits: {e}")))?;
 
         if body.len() <= json_budget || kept_hits.is_empty() {
+            if let Some(ev) = evidence {
+                ev.record_hits(&kept_hits);
+            }
             return Ok(ToolResult {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
@@ -489,6 +561,9 @@ async fn exec_kb_search(
                 "hits": &kept_hits,
             }))
             .map_err(|e| SovereignError::Internal(format!("serialize kb_search hits: {e}")))?;
+            if let Some(ev) = evidence {
+                ev.record_hits(&kept_hits);
+            }
             return Ok(ToolResult {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
@@ -550,24 +625,41 @@ async fn exec_read_file(
     let root = deps.workspace_root.clone();
     let deny_roots = deps.deny_roots.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::Read;
         let resolved = resolve_confined_read_with_deny(&root, &deny_roots, &raw_path)?;
-        let bytes = fs::read(&resolved).map_err(|e| {
-            SovereignError::Io(format!("failed reading '{}': {e}", resolved.display()))
+        let mut file = fs::File::open(&resolved).map_err(|e| {
+            SovereignError::Io(format!("failed opening '{}': {e}", resolved.display()))
         })?;
-        let req_len = bytes.len().min(max_bytes);
-        let raw_text = String::from_utf8_lossy(&bytes[..req_len]).into_owned();
+        let total_file_bytes = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut limited = Vec::with_capacity(max_bytes.min(total_file_bytes));
+        file.by_ref()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut limited)
+            .map_err(|e| {
+                SovereignError::Io(format!("failed reading '{}': {e}", resolved.display()))
+            })?;
+        let read_exceeded_max = limited.len() > max_bytes;
+        if read_exceeded_max {
+            limited.truncate(max_bytes);
+        }
+        let reported_total_bytes = total_file_bytes.max(limited.len());
+        let raw_text = String::from_utf8_lossy(&limited).into_owned();
         let rel = relative_display_path(&root, &resolved);
 
         // Keep serialized JSON strictly <= MAX_TOOL_OUTPUT_BYTES while preserving evidence tags.
         let mut text_cap = 1450usize.min(raw_text.len());
         loop {
-            let marker = format!("\n... [truncated: showing head of {} bytes]", bytes.len());
+            let marker = format!(
+                "\n... [truncated: showing head of {} bytes]",
+                reported_total_bytes
+            );
             let (clipped, clipped_by_cap) = truncate_utf8_bytes(&raw_text, text_cap, &marker);
-            let truncated = bytes.len() > req_len || clipped_by_cap;
+            let truncated =
+                read_exceeded_max || reported_total_bytes > limited.len() || clipped_by_cap;
             let body = serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
                 "path": rel,
-                "bytes": bytes.len(),
+                "bytes": reported_total_bytes,
                 "truncated": truncated,
                 "content": format!("{EVIDENCE_PREFIX}\n{clipped}\n{EVIDENCE_SUFFIX}"),
             }))
@@ -908,12 +1000,48 @@ async fn exec_make_xlsx(
     })
 }
 
+fn fill_title_fallback(
+    args: &mut serde_json::Value,
+    target_key: &str,
+    fallback_keys: &[&str],
+    ext_suffix: &str,
+) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let missing_target = obj
+        .get(target_key)
+        .and_then(|v| v.as_str())
+        .is_none_or(|s| s.trim().is_empty());
+    if !missing_target {
+        return;
+    }
+    for key in fallback_keys {
+        if let Some(raw) = obj
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let upper_ext = ext_suffix.to_ascii_uppercase();
+            let derived = raw
+                .strip_suffix(ext_suffix)
+                .or_else(|| raw.strip_suffix(&upper_ext))
+                .unwrap_or(raw)
+                .to_owned();
+            obj.insert(target_key.to_owned(), serde_json::json!(derived));
+            return;
+        }
+    }
+}
+
 async fn exec_make_docx(
     deps: &ToolDependencies,
     call: &ToolCall,
-    args: serde_json::Value,
+    mut args: serde_json::Value,
     evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
+    fill_title_fallback(&mut args, "title", &["filename"], ".docx");
     let hint = args
         .get("filename")
         .and_then(|v| v.as_str())
@@ -923,9 +1051,7 @@ async fn exec_make_docx(
     let mut spec: DocxSpec = serde_json::from_value(args).map_err(|e| {
         SovereignError::InvalidInput(format!("invalid make_docx spec arguments: {e}"))
     })?;
-    if let Some(ev) = evidence {
-        merge_sources(&mut spec.sources, ev.snapshot());
-    }
+    apply_run_evidence_citations(&mut spec.sources, evidence);
 
     let root = deps.workspace_root.clone();
     let deny_roots = deps.deny_roots.clone();
@@ -965,9 +1091,10 @@ async fn exec_make_docx(
 async fn exec_make_pptx(
     deps: &ToolDependencies,
     call: &ToolCall,
-    args: serde_json::Value,
+    mut args: serde_json::Value,
     evidence: Option<&RunEvidence>,
 ) -> Result<ToolResult> {
+    fill_title_fallback(&mut args, "deck_title", &["title", "filename"], ".pptx");
     let hint = args
         .get("filename")
         .and_then(|v| v.as_str())
@@ -977,9 +1104,7 @@ async fn exec_make_pptx(
     let mut spec: PptxSpec = serde_json::from_value(args).map_err(|e| {
         SovereignError::InvalidInput(format!("invalid make_pptx spec arguments: {e}"))
     })?;
-    if let Some(ev) = evidence {
-        merge_sources(&mut spec.sources, ev.snapshot());
-    }
+    apply_run_evidence_citations(&mut spec.sources, evidence);
 
     let root = deps.workspace_root.clone();
     let deny_roots = deps.deny_roots.clone();

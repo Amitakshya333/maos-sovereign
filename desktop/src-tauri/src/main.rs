@@ -295,7 +295,6 @@ fn find_daemon_token() -> Option<String> {
             candidates.push(PathBuf::from(trimmed).join("daemon.token"));
         }
     }
-    candidates.extend(collect_relative_token_candidates(None));
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let trimmed = local_app.trim();
         if !trimmed.is_empty() {
@@ -335,6 +334,8 @@ fn find_daemon_token() -> Option<String> {
                 .push(PathBuf::from(trimmed).join(".local/share/maos-sovereign/daemon.token"));
         }
     }
+    // Fall back to legacy repo/relative paths only if no per-user OS data_dir token exists.
+    candidates.extend(collect_relative_token_candidates(None));
 
     candidates
         .into_iter()

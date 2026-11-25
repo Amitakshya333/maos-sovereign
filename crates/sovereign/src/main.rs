@@ -317,12 +317,19 @@ async fn cmd_ingest(
         build_gpu_coordinator(cfg)
     };
     let vision = vision_client_from_llm(llm.as_ref());
-    let pipeline = Arc::new(if vision.is_some() {
-        build_ingest_pipeline_with_vision(cfg, vision)
-    } else {
-        build_ingest_pipeline(cfg)
-    });
     let audit = AuditStore::open(&cfg.data_dir)?;
+    let mut deny_roots = vec![cfg.data_dir.clone()];
+    if let Some(key_parent) = audit.key_path().parent() {
+        deny_roots.push(key_parent.to_path_buf());
+    }
+    let pipeline = Arc::new(
+        if vision.is_some() {
+            build_ingest_pipeline_with_vision(cfg, vision)
+        } else {
+            build_ingest_pipeline(cfg)
+        }
+        .with_deny_roots(deny_roots),
+    );
 
     let target = path.to_path_buf();
     let handle = tokio::runtime::Handle::current();

@@ -52,7 +52,12 @@ async fn sandbox_blocks_network_and_host_read_and_allows_workdir_write() {
     let host_secret = root.path().join("host_secret.txt");
     std::fs::write(&host_secret, "TOP_SECRET_HOST_DATA").unwrap();
 
-    let probe = probe_bin_path();
+    let probe = workdir.join(if cfg!(windows) {
+        "sandbox_probe.exe"
+    } else {
+        "sandbox_probe"
+    });
+    std::fs::copy(probe_bin_path(), &probe).unwrap();
     let args = vec![
         "--net-target".into(),
         "1.1.1.1:80".into(),
@@ -110,7 +115,12 @@ async fn sandbox_kills_process_on_timeout() {
     let workdir = root.path().join("workdir");
     std::fs::create_dir_all(&workdir).unwrap();
 
-    let probe = probe_bin_path();
+    let probe = workdir.join(if cfg!(windows) {
+        "sandbox_probe.exe"
+    } else {
+        "sandbox_probe"
+    });
+    std::fs::copy(probe_bin_path(), &probe).unwrap();
     let args = vec!["--sleep-ms".into(), "10000".into()];
     let limits = SandboxLimits {
         timeout_ms: 250,
@@ -134,8 +144,8 @@ async fn sandbox_kills_process_on_timeout() {
 async fn sandbox_supports_paths_with_spaces_and_quoted_args() {
     let sandbox = SovereignSandbox::new();
     let root = TempDirGuard::new("spaces");
-    let spaced_bin_dir = root.path().join("space dir").join("bin folder");
     let spaced_workdir = root.path().join("space dir").join("work folder");
+    let spaced_bin_dir = spaced_workdir.join("bin folder");
     std::fs::create_dir_all(&spaced_bin_dir).unwrap();
     std::fs::create_dir_all(&spaced_workdir).unwrap();
 
@@ -191,7 +201,12 @@ async fn sandbox_bounds_large_stdout_and_stderr_without_deadlock() {
     let workdir = root.path().join("workdir");
     std::fs::create_dir_all(&workdir).unwrap();
 
-    let probe = probe_bin_path();
+    let probe = workdir.join(if cfg!(windows) {
+        "sandbox_probe.exe"
+    } else {
+        "sandbox_probe"
+    });
+    std::fs::copy(probe_bin_path(), &probe).unwrap();
     let args = vec!["--flood-bytes".into(), "131072".into()];
     let limits = SandboxLimits {
         max_output_bytes: 1024,
@@ -331,4 +346,86 @@ async fn sweep_removes_stale_scratch_dirs_with_readonly_inputs() {
     assert_eq!(report.removed_entries, 1);
     assert!(!stale_run.exists());
     assert!(sandbox_root.is_dir());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sandbox_denies_external_or_non_exe_cmd_without_mutating_icacls() {
+    let sandbox = SovereignSandbox::new();
+    let root = TempDirGuard::new("deny_acl_mutation");
+    let workdir = root.path().join("scratch");
+    let ws = root.path().join("workspace");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let non_exe_secret = ws.join("ssh_key_note.txt");
+    std::fs::write(&non_exe_secret, "private host note").unwrap();
+    let before_acl = String::from_utf8_lossy(
+        &std::process::Command::new("icacls")
+            .arg(&non_exe_secret)
+            .output()
+            .expect("icacls before")
+            .stdout,
+    )
+    .into_owned();
+
+    let txt_err = sandbox
+        .run(
+            non_exe_secret.to_str().unwrap(),
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect_err("non-.exe/.com file cmd must be denied");
+    assert!(
+        matches!(txt_err, SovereignError::PolicyDenied(_)),
+        "expected PolicyDenied for workspace .txt cmd, got {txt_err:?}"
+    );
+
+    let after_acl = String::from_utf8_lossy(
+        &std::process::Command::new("icacls")
+            .arg(&non_exe_secret)
+            .output()
+            .expect("icacls after")
+            .stdout,
+    )
+    .into_owned();
+    assert_eq!(
+        before_acl, after_acl,
+        "ACL on non-exe host file must never be mutated"
+    );
+
+    // Even an un-staged .exe outside workdir and %SystemRoot% must be rejected rather than ACL-mutated.
+    let probe = probe_bin_path();
+    let before_probe_acl = String::from_utf8_lossy(
+        &std::process::Command::new("icacls")
+            .arg(&probe)
+            .output()
+            .expect("icacls probe before")
+            .stdout,
+    )
+    .into_owned();
+    let ext_err = sandbox
+        .run(
+            probe.to_str().unwrap(),
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect_err("external un-staged .exe must be denied");
+    assert!(
+        matches!(ext_err, SovereignError::PolicyDenied(_)),
+        "expected PolicyDenied for external exe, got {ext_err:?}"
+    );
+    let after_probe_acl = String::from_utf8_lossy(
+        &std::process::Command::new("icacls")
+            .arg(&probe)
+            .output()
+            .expect("icacls probe after")
+            .stdout,
+    )
+    .into_owned();
+    assert_eq!(before_probe_acl, after_probe_acl);
 }

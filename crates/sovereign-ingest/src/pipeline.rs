@@ -119,6 +119,7 @@ pub struct IngestPipeline {
     pdf: Option<Arc<dyn PdfExtractor>>,
     vision: Option<Arc<dyn VisionClient>>,
     sparse_pdf_threshold: usize,
+    deny_roots: Vec<PathBuf>,
 }
 
 impl Default for IngestPipeline {
@@ -135,7 +136,13 @@ impl IngestPipeline {
             pdf: None,
             vision: None,
             sparse_pdf_threshold: DEFAULT_SPARSE_TEXT_THRESHOLD,
+            deny_roots: Vec::new(),
         }
+    }
+
+    pub fn with_deny_roots(mut self, deny_roots: Vec<PathBuf>) -> Self {
+        self.deny_roots = deny_roots;
+        self
     }
 
     pub fn with_ocr(mut self, ocr: Arc<dyn OcrEngine>) -> Self {
@@ -177,6 +184,12 @@ impl IngestPipeline {
 
     /// Ingest either a single file or recursively ingest all supported files in a directory.
     pub async fn ingest_path(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
+        if is_reparse_or_symlink(path) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "refusing symlink/junction ingestion target: {}",
+                path.display()
+            )));
+        }
         if path.is_dir() {
             self.ingest_dir(path, kb).await
         } else if path.is_file() {
@@ -191,16 +204,42 @@ impl IngestPipeline {
 
     /// Recursively ingest all supported files under `dir`.
     ///
+    /// Never follows symlinks or NTFS junctions, prevents directory cycles using a canonical
+    /// visited set, enforces `deny_roots`, and records relative display paths under `dir`.
     /// Per-file errors are recorded in [`IngestReport::failed_files`] and
     /// [`IngestReport::file_outcomes`] without aborting healthy files in the batch.
     /// Returns `Err(...)` only when zero files were indexed across the directory.
     pub async fn ingest_dir(&self, dir: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
+        if is_reparse_or_symlink(dir) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "refusing symlink/junction ingestion directory: {}",
+                dir.display()
+            )));
+        }
         if !dir.is_dir() {
             return Err(SovereignError::Io(format!(
                 "not a directory: {}",
                 dir.display()
             )));
         }
+
+        let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed to canonicalize ingest dir {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let canon_deny = canonicalize_deny_roots(&self.deny_roots);
+        if is_under_deny_root(&canon_dir, &canon_deny) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "ingestion directory {} overlaps protected deny root",
+                dir.display()
+            )));
+        }
+
+        let mut report = IngestReport::default();
+        let mut visited_dirs = std::collections::HashSet::new();
+        visited_dirs.insert(canon_dir);
 
         let mut stack = vec![dir.to_path_buf()];
         let mut files = Vec::new();
@@ -219,23 +258,64 @@ impl IngestPipeline {
                     ))
                 })?;
                 let p = entry.path();
-                if p.is_dir() {
+                if is_reparse_or_symlink(&p) {
+                    tracing::warn!(
+                        path = %p.display(),
+                        "skipping symlink/junction entry during KB directory walk"
+                    );
+                    report.skipped_files.push(p);
+                    continue;
+                }
+                let Ok(ftype) = entry.file_type() else {
+                    report.skipped_files.push(p);
+                    continue;
+                };
+                if ftype.is_dir() {
+                    let Ok(canon_sub) = std::fs::canonicalize(&p) else {
+                        report.skipped_files.push(p);
+                        continue;
+                    };
+                    if is_under_deny_root(&canon_sub, &canon_deny)
+                        || !visited_dirs.insert(canon_sub)
+                    {
+                        tracing::warn!(
+                            path = %p.display(),
+                            "skipping protected or cyclic directory during KB walk"
+                        );
+                        report.skipped_files.push(p);
+                        continue;
+                    }
                     stack.push(p);
-                } else if p.is_file() {
+                } else if ftype.is_file() {
+                    let Ok(canon_file) = std::fs::canonicalize(&p) else {
+                        report.skipped_files.push(p);
+                        continue;
+                    };
+                    if is_under_deny_root(&canon_file, &canon_deny) {
+                        tracing::warn!(
+                            path = %p.display(),
+                            "skipping file inside protected deny root during KB walk"
+                        );
+                        report.skipped_files.push(p);
+                        continue;
+                    }
                     files.push(p);
                 }
             }
         }
         files.sort();
 
-        let mut report = IngestReport::default();
         let mut all_unavailable = true;
         for file_path in files {
             if classify_extension(&file_path) == FileKind::Unsupported {
                 report.skipped_files.push(file_path);
                 continue;
             }
-            match self.ingest_file(&file_path, kb).await {
+            let logical_source = relative_source_path(dir, &file_path);
+            match self
+                .ingest_file_with_source(&file_path, &logical_source, kb)
+                .await
+            {
                 Ok(sub) => report.merge(sub),
                 Err(err) => {
                     if !matches!(err, SovereignError::Unavailable(_)) {
@@ -274,7 +354,7 @@ impl IngestPipeline {
                 return Err(SovereignError::Io(summary));
             }
             return Err(SovereignError::InvalidInput(format!(
-                "no indexable files ingested from {} (skipped {} unsupported file(s))",
+                "no indexable files ingested from {} (skipped {} unsupported/untraversed file(s))",
                 dir.display(),
                 report.skipped_files.len()
             )));
@@ -287,6 +367,32 @@ impl IngestPipeline {
     ///
     /// Single-file errors always bubble up as `Err(...)`.
     pub async fn ingest_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
+        if is_reparse_or_symlink(path) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "refusing symlink/junction file: {}",
+                path.display()
+            )));
+        }
+        let canon_deny = canonicalize_deny_roots(&self.deny_roots);
+        if let Ok(canon_file) = std::fs::canonicalize(path) {
+            if is_under_deny_root(&canon_file, &canon_deny) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "refusing file inside protected deny root: {}",
+                    path.display()
+                )));
+            }
+        }
+        let logical_source = PathBuf::from(file_title(path));
+        self.ingest_file_with_source(path, &logical_source, kb)
+            .await
+    }
+
+    async fn ingest_file_with_source(
+        &self,
+        path: &Path,
+        logical_source: &Path,
+        kb: &dyn KbStore,
+    ) -> Result<IngestReport> {
         if !path.is_file() {
             return Err(SovereignError::Io(format!(
                 "file not found: {}",
@@ -295,9 +401,9 @@ impl IngestPipeline {
         }
 
         let mut report = match classify_extension(path) {
-            FileKind::Text => self.ingest_text_file(path, kb)?,
-            FileKind::Image => self.ingest_image_file(path, kb).await?,
-            FileKind::Pdf => self.ingest_pdf_file(path, kb).await?,
+            FileKind::Text => self.ingest_text_file(path, logical_source, kb)?,
+            FileKind::Image => self.ingest_image_file(path, logical_source, kb).await?,
+            FileKind::Pdf => self.ingest_pdf_file(path, logical_source, kb).await?,
             FileKind::Unsupported => {
                 return Err(SovereignError::InvalidInput(format!(
                     "unsupported file type for ingestion: {}",
@@ -315,14 +421,19 @@ impl IngestPipeline {
         Ok(report)
     }
 
-    fn ingest_text_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
+    fn ingest_text_file(
+        &self,
+        path: &Path,
+        logical_source: &Path,
+        kb: &dyn KbStore,
+    ) -> Result<IngestReport> {
         let text = std::fs::read_to_string(path).map_err(|e| {
             SovereignError::Io(format!("failed to read UTF-8 file {}: {e}", path.display()))
         })?;
 
         let doc = KbDocInput {
             title: file_title(path),
-            source_path: path.to_string_lossy().into_owned(),
+            source_path: format_logical_source(logical_source),
             text,
             page: None,
             requires_review: false,
@@ -333,8 +444,15 @@ impl IngestPipeline {
         Ok(report)
     }
 
-    async fn ingest_image_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
-        let prepared = self.prepare_visual_asset(path, path, None, None).await?;
+    async fn ingest_image_file(
+        &self,
+        path: &Path,
+        logical_source: &Path,
+        kb: &dyn KbStore,
+    ) -> Result<IngestReport> {
+        let prepared = self
+            .prepare_visual_asset(path, logical_source, path, None, None)
+            .await?;
         let doc_id = kb.ingest_text(&prepared.doc)?;
         let mut report = IngestReport::default();
         report.record_doc(doc_id, prepared.doc.requires_review);
@@ -344,7 +462,12 @@ impl IngestPipeline {
         Ok(report)
     }
 
-    async fn ingest_pdf_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
+    async fn ingest_pdf_file(
+        &self,
+        path: &Path,
+        logical_source: &Path,
+        kb: &dyn KbStore,
+    ) -> Result<IngestReport> {
         let pdf = self
             .pdf
             .as_deref()
@@ -352,7 +475,7 @@ impl IngestPipeline {
 
         let render_dir = TempWorkDir::new("sovereign_pdf_pages")?;
         let pages = pdf.extract_pages(path, self.sparse_pdf_threshold, render_dir.path())?;
-        let source_path = path.to_string_lossy().into_owned();
+        let source_path = format_logical_source(logical_source);
         let base_title = file_title(path);
 
         // Prepare all pages before writing to KB so a failed page does not half-ingest the PDF.
@@ -365,7 +488,13 @@ impl IngestPipeline {
                     Some(page.text.as_str())
                 };
                 let prepared = self
-                    .prepare_visual_asset(path, rendered_png, Some(page.page_number), prefix)
+                    .prepare_visual_asset(
+                        path,
+                        logical_source,
+                        rendered_png,
+                        Some(page.page_number),
+                        prefix,
+                    )
                     .await?;
                 prepared_pages.push(prepared);
             } else {
@@ -397,6 +526,7 @@ impl IngestPipeline {
 
     async fn prepare_visual_asset(
         &self,
+        actual_file_path: &Path,
         logical_source_path: &Path,
         image_path: &Path,
         page: Option<u32>,
@@ -415,7 +545,7 @@ impl IngestPipeline {
             Some(p) => format!("{base_title} (page {p})"),
             None => base_title,
         };
-        let source_path = logical_source_path.to_string_lossy().into_owned();
+        let source_path = format_logical_source(logical_source_path);
 
         let mut warning = None;
         let (text, requires_review) = if classification.is_drawing {
@@ -439,16 +569,16 @@ impl IngestPipeline {
                 Err(reason) => {
                     let message = format!(
                         "{WARNING_VISION_UNAVAILABLE}: degraded drawing {} to OCR-only text ({reason})",
-                        logical_source_path.display()
+                        actual_file_path.display()
                     );
                     tracing::warn!(
-                        path = %logical_source_path.display(),
+                        path = %actual_file_path.display(),
                         page = ?page,
                         code = WARNING_VISION_UNAVAILABLE,
                         "{message}"
                     );
                     warning = Some(IngestWarning {
-                        path: logical_source_path.to_path_buf(),
+                        path: actual_file_path.to_path_buf(),
                         page,
                         code: WARNING_VISION_UNAVAILABLE.to_string(),
                         message,
@@ -493,4 +623,49 @@ fn format_ocr_drawing_fallback(ocr_text: &str, extra_text: Option<&str>) -> Stri
     } else {
         format!("{header}\n\n{combined}")
     }
+}
+
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonicalize_deny_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect()
+}
+
+fn is_under_deny_root(canon_path: &Path, canon_deny: &[PathBuf]) -> bool {
+    canon_deny.iter().any(|deny| canon_path.starts_with(deny))
+}
+
+fn relative_source_path(root: &Path, file: &Path) -> PathBuf {
+    let root_label = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty());
+    match (root_label, file.strip_prefix(root).ok()) {
+        (Some(label), Some(rel)) => Path::new(label).join(rel),
+        (_, Some(rel)) => rel.to_path_buf(),
+        _ => PathBuf::from(file_title(file)),
+    }
+}
+
+fn format_logical_source(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }

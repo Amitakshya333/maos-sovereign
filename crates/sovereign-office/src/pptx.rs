@@ -58,7 +58,7 @@ pub(crate) fn write_pptx_impl(
         spec.slides.clone()
     };
     if !spec.sources.is_empty() {
-        slides_to_render.push(build_sources_slide(&spec.sources));
+        slides_to_render.extend(build_sources_slides(&spec.sources));
     }
 
     // Determine layout target available in template (prefer slideLayout2 for content, fallback slideLayout1)
@@ -192,31 +192,46 @@ pub(crate) fn write_pptx_impl(
     artifact_from_bytes(ArtifactKind::Pptx, out, &out_bytes)
 }
 
-fn build_sources_slide(sources: &[SourceCitation]) -> PptxSlideSpec {
-    let mut bullets = Vec::with_capacity(sources.len() + 1);
-    if sources.iter().any(|s| s.requires_review) {
-        bullets.push(
-            "VERIFICATION NOTICE: Includes VLM/OCR-derived sources marked REQUIRES REVIEW."
-                .to_owned(),
-        );
-    }
-    for src in sources {
-        let page_part = match src.page {
-            Some(p) => format!(" (p. {p})"),
-            None => String::new(),
-        };
-        let review_part = if src.requires_review {
-            " [REQUIRES REVIEW — VLM/OCR derived]"
-        } else {
-            ""
-        };
-        bullets.push(format!("{}{page_part}{review_part}", src.source_path));
-    }
-    PptxSlideSpec {
-        title: "Sources & Verification".to_owned(),
-        bullets,
-        image_path: None,
-    }
+const MAX_PPTX_SOURCES_PER_SLIDE: usize = 8;
+
+fn build_sources_slides(sources: &[SourceCitation]) -> Vec<PptxSlideSpec> {
+    let has_review = sources.iter().any(|s| s.requires_review);
+    let total_pages = sources.len().div_ceil(MAX_PPTX_SOURCES_PER_SLIDE);
+    sources
+        .chunks(MAX_PPTX_SOURCES_PER_SLIDE)
+        .enumerate()
+        .map(|(page_idx, chunk)| {
+            let mut bullets = Vec::with_capacity(chunk.len() + 1);
+            if page_idx == 0 && has_review {
+                bullets.push(
+                    "VERIFICATION NOTICE: Includes VLM/OCR-derived sources marked REQUIRES REVIEW."
+                        .to_owned(),
+                );
+            }
+            for src in chunk {
+                let page_part = match src.page {
+                    Some(p) => format!(" (p. {p})"),
+                    None => String::new(),
+                };
+                let review_part = if src.requires_review {
+                    " [REQUIRES REVIEW — VLM/OCR derived]"
+                } else {
+                    ""
+                };
+                bullets.push(format!("{}{page_part}{review_part}", src.source_path));
+            }
+            let title = if total_pages == 1 || page_idx == 0 {
+                "Sources & Verification".to_owned()
+            } else {
+                format!("Sources & Verification ({})", page_idx + 1)
+            };
+            PptxSlideSpec {
+                title,
+                bullets,
+                image_path: None,
+            }
+        })
+        .collect()
 }
 
 fn strip_xml_elements<F>(xml: &str, tag_name: &str, predicate: F) -> String

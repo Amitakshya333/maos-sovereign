@@ -39,7 +39,8 @@ use std::time::UNIX_EPOCH;
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
-const HEAD_SCHEMA_VERSION: u32 = 1;
+const HEAD_SCHEMA_VERSION: u32 = 2;
+const ANCHOR_SCHEMA_VERSION: u32 = 1;
 const AUDIT_LOG_FILENAME: &str = "audit.jsonl";
 const AUDIT_HEAD_FILENAME: &str = "audit.head";
 
@@ -74,6 +75,55 @@ pub struct AuditHead {
     pub last_seq: Option<u64>,
     pub last_hash: String,
     pub byte_len: u64,
+    pub head_mac: String,
+}
+
+/// High-water checkpoint stored outside `data_dir` next to the HMAC key file so consistent
+/// ledger truncation + rewritten `audit.head` or deleting log/head while keeping the key
+/// cannot reset verification back to `Verified`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditAnchor {
+    pub version: u32,
+    pub event_count: u64,
+    pub last_seq: Option<u64>,
+    pub last_hash: String,
+    pub anchor_mac: String,
+}
+
+/// Compute the external high-water anchor path paired with `key_path`.
+pub fn anchor_path_for_key(key_path: &Path) -> PathBuf {
+    let mut os = key_path.as_os_str().to_os_string();
+    os.push(".anchor");
+    PathBuf::from(os)
+}
+
+/// Compute keyed HMAC-SHA256 over [`AuditHead`] fields.
+pub fn compute_head_mac(
+    key: &[u8; 32],
+    event_count: u64,
+    last_seq: Option<u64>,
+    last_hash: &str,
+    byte_len: u64,
+) -> String {
+    let seq_str = last_seq
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_owned());
+    let payload =
+        format!("head|{HEAD_SCHEMA_VERSION}|{event_count}|{seq_str}|{last_hash}|{byte_len}");
+    hex::encode(hmac_sha256(key, payload.as_bytes()))
+}
+
+fn compute_anchor_mac(
+    key: &[u8; 32],
+    event_count: u64,
+    last_seq: Option<u64>,
+    last_hash: &str,
+) -> String {
+    let seq_str = last_seq
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_owned());
+    let payload = format!("anchor|{ANCHOR_SCHEMA_VERSION}|{event_count}|{seq_str}|{last_hash}");
+    hex::encode(hmac_sha256(key, payload.as_bytes()))
 }
 
 /// Compute RFC 2104 HMAC-SHA256 over `message` using `key`.
@@ -289,7 +339,8 @@ impl AuditLog {
         }
         ensure_key_outside_dir(&key_path, &parent_dir)?;
 
-        let has_existing_data = has_existing_ledger_data(&audit_path, &head_path);
+        let has_existing_data =
+            has_existing_ledger_data(&audit_path, &head_path, &anchor_path_for_key(&key_path));
         let loaded_key = match load_existing_key(&key_path) {
             KeyLoadResult::Loaded(k) => Some(k),
             KeyLoadResult::Missing => {
@@ -374,6 +425,11 @@ impl AuditLog {
         &self.inner.key_path
     }
 
+    /// Path to external high-water anchor checkpoint paired with the HMAC key.
+    pub fn anchor_path(&self) -> PathBuf {
+        anchor_path_for_key(&self.inner.key_path)
+    }
+
     fn send_cmd<T>(&self, build: impl FnOnce(SyncSender<T>) -> WriterCmd) -> Result<T> {
         let tx = {
             let guard = self.inner.tx.lock().map_err(|_| {
@@ -450,7 +506,7 @@ fn audit_parent_dir(audit_path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-fn has_existing_ledger_data(audit_path: &Path, head_path: &Path) -> bool {
+fn has_existing_ledger_data(audit_path: &Path, head_path: &Path, anchor_path: &Path) -> bool {
     if let Ok(meta) = std::fs::metadata(audit_path) {
         if meta.len() > 0 {
             return true;
@@ -461,6 +517,9 @@ fn has_existing_ledger_data(audit_path: &Path, head_path: &Path) -> bool {
             return true;
         }
     } else if head_path.exists() {
+        return true;
+    }
+    if anchor_path.exists() {
         return true;
     }
     false
@@ -571,7 +630,8 @@ fn handle_verify_incremental(state: &mut WriterState) -> AuditVerifyReport {
 
     if state.next_seq == 0 && state.byte_len == 0 {
         let head_exists = state.head_path.exists();
-        if audit_meta.as_ref().is_none_or(|m| m.len() == 0) && !head_exists {
+        let anchor_exists = anchor_path_for_key(&state.key_path).exists();
+        if audit_meta.as_ref().is_none_or(|m| m.len() == 0) && !head_exists && !anchor_exists {
             return AuditVerifyReport {
                 ok: true,
                 status: AuditVerifyStatus::Verified,
@@ -612,6 +672,45 @@ fn handle_verify_incremental(state: &mut WriterState) -> AuditVerifyReport {
             };
         }
     };
+
+    let expected_head_mac = compute_head_mac(
+        &key,
+        head.event_count,
+        head.last_seq,
+        &head.last_hash,
+        head.byte_len,
+    );
+    if !constant_time_eq_bytes(head.head_mac.as_bytes(), expected_head_mac.as_bytes()) {
+        let msg = format!(
+            "tampered: audit.head MAC mismatch on '{}'",
+            state.head_path.display()
+        );
+        state.corrupt_reason = Some(msg.clone());
+        state.corrupt_status = Some(AuditVerifyStatus::Tampered);
+        return AuditVerifyReport {
+            ok: false,
+            status: AuditVerifyStatus::Tampered,
+            checked_events: state.next_seq,
+            error: Some(msg),
+        };
+    }
+
+    let anchor_path = anchor_path_for_key(&state.key_path);
+    if anchor_path.exists() {
+        match verify_anchor_against_head(&anchor_path, &key, Some(&head)) {
+            Ok(()) => {}
+            Err(msg) => {
+                state.corrupt_reason = Some(msg.clone());
+                state.corrupt_status = Some(AuditVerifyStatus::Tampered);
+                return AuditVerifyReport {
+                    ok: false,
+                    status: AuditVerifyStatus::Tampered,
+                    checked_events: state.next_seq,
+                    error: Some(msg),
+                };
+            }
+        }
+    }
 
     // Fast O(1) steady-state check when neither byte length, mtime, nor audit.head changed.
     if disk_len == state.byte_len
@@ -848,10 +947,18 @@ fn handle_append_batch(
     if state.next_seq > 0 {
         match read_head_file(&state.head_path) {
             Ok(head) => {
+                let expected_mac = compute_head_mac(
+                    key,
+                    head.event_count,
+                    head.last_seq,
+                    &head.last_hash,
+                    head.byte_len,
+                );
                 if head.event_count != state.next_seq
                     || head.last_seq != Some(state.next_seq - 1)
                     || head.last_hash != state.last_hash
                     || head.byte_len != state.byte_len
+                    || !constant_time_eq_bytes(head.head_mac.as_bytes(), expected_mac.as_bytes())
                 {
                     let msg = format!(
                         "audit head checkpoint '{}' changed externally while ledger was open",
@@ -944,10 +1051,24 @@ fn handle_append_batch(
         last_seq: Some(last_seq),
         last_hash: prev_hash.clone(),
         byte_len: new_byte_len,
+        head_mac: compute_head_mac(key, seq, Some(last_seq), &prev_hash, new_byte_len),
     };
 
     write_head_atomic(&state.head_path, &head).map_err(|e| {
         state.corrupt_reason = Some(format!("head checkpoint write failed: {e}"));
+        SovereignError::Io(e)
+    })?;
+
+    let anchor_path = anchor_path_for_key(&state.key_path);
+    let anchor = AuditAnchor {
+        version: ANCHOR_SCHEMA_VERSION,
+        event_count: seq,
+        last_seq: Some(last_seq),
+        last_hash: prev_hash.clone(),
+        anchor_mac: compute_anchor_mac(key, seq, Some(last_seq), &prev_hash),
+    };
+    write_anchor_atomic(&anchor_path, &anchor).map_err(|e| {
+        state.corrupt_reason = Some(format!("audit anchor checkpoint write failed: {e}"));
         SovereignError::Io(e)
     })?;
 
@@ -990,6 +1111,12 @@ fn write_head_atomic(head_path: &Path, head: &AuditHead) -> std::result::Result<
     Ok(())
 }
 
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 fn read_head_file(head_path: &Path) -> std::result::Result<AuditHead, String> {
     let bytes = std::fs::read(head_path)
         .map_err(|e| format!("failed to read audit head '{}': {e}", head_path.display()))?;
@@ -1001,20 +1128,118 @@ fn read_head_file(head_path: &Path) -> std::result::Result<AuditHead, String> {
             head.version
         ));
     }
+    if !is_lower_hex_64(&head.head_mac) {
+        return Err("invalid audit head MAC format".to_string());
+    }
     if head.event_count == 0 {
         if head.last_seq.is_some() || head.last_hash != GENESIS_PREV_HASH || head.byte_len != 0 {
             return Err("inconsistent empty audit head checkpoint".to_string());
         }
-    } else if head.last_seq != Some(head.event_count - 1)
-        || head.last_hash.len() != 64
-        || !head
-            .last_hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    {
+    } else if head.last_seq != Some(head.event_count - 1) || !is_lower_hex_64(&head.last_hash) {
         return Err("inconsistent non-empty audit head checkpoint".to_string());
     }
     Ok(head)
+}
+
+fn write_anchor_atomic(
+    anchor_path: &Path,
+    anchor: &AuditAnchor,
+) -> std::result::Result<(), String> {
+    let mut tmp_os = anchor_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let payload = serde_json::to_vec_pretty(anchor)
+        .map_err(|e| format!("failed to serialize audit anchor: {e}"))?;
+    {
+        let mut tmp = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to open temp anchor '{}': {e}", tmp_path.display()))?;
+        tmp.write_all(&payload)
+            .map_err(|e| format!("failed to write temp anchor '{}': {e}", tmp_path.display()))?;
+        tmp.flush()
+            .map_err(|e| format!("failed to flush temp anchor '{}': {e}", tmp_path.display()))?;
+        tmp.sync_data()
+            .map_err(|e| format!("failed to sync temp anchor '{}': {e}", tmp_path.display()))?;
+    }
+    std::fs::rename(&tmp_path, anchor_path).map_err(|e| {
+        format!(
+            "failed to rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            anchor_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn read_anchor_file(anchor_path: &Path) -> std::result::Result<AuditAnchor, String> {
+    let bytes = std::fs::read(anchor_path).map_err(|e| {
+        format!(
+            "failed to read audit anchor '{}': {e}",
+            anchor_path.display()
+        )
+    })?;
+    let anchor: AuditAnchor = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("corrupt audit anchor JSON '{}': {e}", anchor_path.display()))?;
+    if anchor.version != ANCHOR_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported audit anchor schema version {} (expected {ANCHOR_SCHEMA_VERSION})",
+            anchor.version
+        ));
+    }
+    if !is_lower_hex_64(&anchor.anchor_mac) {
+        return Err("invalid audit anchor MAC format".to_string());
+    }
+    if anchor.event_count == 0 {
+        if anchor.last_seq.is_some() || anchor.last_hash != GENESIS_PREV_HASH {
+            return Err("inconsistent empty audit anchor".to_string());
+        }
+    } else if anchor.last_seq != Some(anchor.event_count - 1) || !is_lower_hex_64(&anchor.last_hash)
+    {
+        return Err("inconsistent non-empty audit anchor".to_string());
+    }
+    Ok(anchor)
+}
+
+fn verify_anchor_against_head(
+    anchor_path: &Path,
+    key: &[u8; 32],
+    head_opt: Option<&AuditHead>,
+) -> std::result::Result<(), String> {
+    let anchor = read_anchor_file(anchor_path).map_err(|e| format!("tampered: {e}"))?;
+    let expected_mac =
+        compute_anchor_mac(key, anchor.event_count, anchor.last_seq, &anchor.last_hash);
+    if !constant_time_eq_bytes(anchor.anchor_mac.as_bytes(), expected_mac.as_bytes()) {
+        return Err(format!(
+            "tampered: external audit anchor MAC mismatch on '{}'",
+            anchor_path.display()
+        ));
+    }
+    if anchor.event_count > 0 {
+        let Some(head) = head_opt else {
+            return Err(format!(
+                "tampered: audit ledger/head wiped or empty behind external high-water anchor ({} events expected)",
+                anchor.event_count
+            ));
+        };
+        if head.event_count < anchor.event_count {
+            return Err(format!(
+                "tampered: consistent truncation detected: ledger has {} events behind external high-water anchor ({})",
+                head.event_count, anchor.event_count
+            ));
+        }
+        if head.event_count == anchor.event_count
+            && (head.last_hash != anchor.last_hash || head.last_seq != anchor.last_seq)
+        {
+            return Err(
+                "tampered: ledger tail diverges from external high-water anchor".to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn read_events_since_file(audit_path: &Path, since_seq: u64) -> Result<Vec<AuditEvent>> {
@@ -1152,10 +1377,14 @@ pub fn verify_audit_files_with_key(
         }
     };
 
+    let anchor_path = anchor_path_for_key(key_path);
+    let anchor_exists = anchor_path.exists();
+
     let is_empty_uninitialized = audit_meta.as_ref().is_none_or(|m| m.len() == 0)
         && head_opt
             .as_ref()
-            .is_none_or(|h| h.event_count == 0 && h.byte_len == 0);
+            .is_none_or(|h| h.event_count == 0 && h.byte_len == 0)
+        && !anchor_exists;
 
     let key = match load_existing_key(key_path) {
         KeyLoadResult::Loaded(k) => Some(k),
@@ -1184,7 +1413,50 @@ pub fn verify_audit_files_with_key(
         }
     };
 
+    let anchor_opt = if anchor_exists {
+        let Some(ref k) = key else {
+            return fail_with(
+                AuditVerifyStatus::KeyMissing,
+                0,
+                format!(
+                    "key_missing: audit HMAC key '{}' not found for anchor",
+                    key_path.display()
+                ),
+            );
+        };
+        let anchor = match read_anchor_file(&anchor_path) {
+            Ok(a) => a,
+            Err(e) => return fail(0, format!("tampered: {e}")),
+        };
+        let expected_mac =
+            compute_anchor_mac(k, anchor.event_count, anchor.last_seq, &anchor.last_hash);
+        if !constant_time_eq_bytes(anchor.anchor_mac.as_bytes(), expected_mac.as_bytes()) {
+            return fail(
+                0,
+                format!(
+                    "tampered: external audit anchor MAC mismatch on '{}'",
+                    anchor_path.display()
+                ),
+            );
+        }
+        Some(anchor)
+    } else {
+        None
+    };
+
     let Some(meta) = audit_meta else {
+        if let Some(ref anchor) = anchor_opt {
+            if anchor.event_count > 0 {
+                return fail(
+                    0,
+                    format!(
+                        "tampered: audit log '{}' was wiped behind external high-water anchor ({} events expected)",
+                        audit_path.display(),
+                        anchor.event_count
+                    ),
+                );
+            }
+        }
         return match head_opt {
             None => AuditVerifyReport {
                 ok: true,
@@ -1212,6 +1484,18 @@ pub fn verify_audit_files_with_key(
 
     let disk_len = meta.len();
     if disk_len == 0 {
+        if let Some(ref anchor) = anchor_opt {
+            if anchor.event_count > 0 {
+                return fail(
+                    0,
+                    format!(
+                        "tampered: audit log '{}' is empty (0 bytes) behind external high-water anchor ({} events expected)",
+                        audit_path.display(),
+                        anchor.event_count
+                    ),
+                );
+            }
+        }
         return match head_opt {
             None => AuditVerifyReport {
                 ok: true,
@@ -1409,6 +1693,44 @@ pub fn verify_audit_files_with_key(
                 head.last_seq
             ),
         );
+    }
+
+    let expected_head_mac = compute_head_mac(
+        &key,
+        head.event_count,
+        head.last_seq,
+        &head.last_hash,
+        head.byte_len,
+    );
+    if !constant_time_eq_bytes(head.head_mac.as_bytes(), expected_head_mac.as_bytes()) {
+        return fail(
+            checked_events,
+            format!(
+                "tampered: audit.head HMAC verification failed on '{}'",
+                head_path.display()
+            ),
+        );
+    }
+
+    if let Some(ref anchor) = anchor_opt {
+        if checked_events < anchor.event_count {
+            return fail(
+                checked_events,
+                format!(
+                    "tampered: consistent truncation detected: log has {} events behind external high-water anchor ({})",
+                    checked_events, anchor.event_count
+                ),
+            );
+        }
+        if checked_events == anchor.event_count
+            && (expected_prev_hash != anchor.last_hash
+                || checked_events.checked_sub(1) != anchor.last_seq)
+        {
+            return fail(
+                checked_events,
+                "tampered: log tail diverges from external high-water anchor".to_string(),
+            );
+        }
     }
 
     AuditVerifyReport {
@@ -1613,8 +1935,9 @@ mod tests {
             version: HEAD_SCHEMA_VERSION,
             event_count: 1,
             last_seq: Some(0),
-            last_hash: ev0_hash,
+            last_hash: ev0_hash.clone(),
             byte_len: payload.len() as u64,
+            head_mac: "0".repeat(64),
         };
         write_head_atomic(&head_path, &forged_head).unwrap();
 
@@ -1646,8 +1969,15 @@ mod tests {
             version: HEAD_SCHEMA_VERSION,
             event_count: 1,
             last_seq: Some(0),
-            last_hash: wrong_hash,
+            last_hash: wrong_hash.clone(),
             byte_len: wrong_payload.len() as u64,
+            head_mac: compute_head_mac(
+                &wrong_key,
+                1,
+                Some(0),
+                &wrong_hash,
+                wrong_payload.len() as u64,
+            ),
         };
         write_head_atomic(&head_path, &wrong_head).unwrap();
 
@@ -1698,8 +2028,15 @@ mod tests {
                 version: HEAD_SCHEMA_VERSION,
                 event_count: total_initial,
                 last_seq: Some(total_initial - 1),
-                last_hash: prev_hash,
+                last_hash: prev_hash.clone(),
                 byte_len,
+                head_mac: compute_head_mac(
+                    &key,
+                    total_initial,
+                    Some(total_initial - 1),
+                    &prev_hash,
+                    byte_len,
+                ),
             },
         )
         .unwrap();
@@ -2056,7 +2393,92 @@ mod tests {
             assert!(verify_audit_dir(&dir).ok);
         }
 
+        let _ = std::fs::remove_file(anchor_path_for_key(&key_path));
         let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_consistent_truncation_with_rewritten_head_and_wiped_files_with_kept_key() {
+        let (root, dir, key_path) = temp_audit_dir("anchor-tamper");
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
+        let anchor_path = anchor_path_for_key(&key_path);
+
+        let lines: Vec<String>;
+        let events: Vec<AuditEvent>;
+        {
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            let e0 = log.append(serde_json::json!({"step": 0})).unwrap();
+            let e1 = log.append(serde_json::json!({"step": 1})).unwrap();
+            let e2 = log.append(serde_json::json!({"step": 2})).unwrap();
+            events = vec![e0, e1, e2];
+            assert!(anchor_path.is_file());
+            let raw = std::fs::read_to_string(&audit_path).unwrap();
+            lines = raw.lines().map(ToString::to_string).collect();
+            assert_eq!(lines.len(), 3);
+        }
+
+        // Case A: Attacker drops event 2 and rewrites a consistent AuditHead matching 2 events.
+        // Even with matching log lines/hashes/head fields, both head_mac and external anchor catch it!
+        let trunc_payload = format!("{}\n{}\n", lines[0], lines[1]);
+        std::fs::write(&audit_path, trunc_payload.as_bytes()).unwrap();
+        let rewritten_head = AuditHead {
+            version: HEAD_SCHEMA_VERSION,
+            event_count: 2,
+            last_seq: Some(1),
+            last_hash: events[1].hash.clone(),
+            byte_len: trunc_payload.len() as u64,
+            head_mac: "a".repeat(64),
+        };
+        write_head_atomic(&head_path, &rewritten_head).unwrap();
+
+        let trunc_rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        assert!(!trunc_rep.ok);
+        assert_eq!(trunc_rep.status, AuditVerifyStatus::Tampered);
+
+        // Even if an attacker had captured an authentic signed v2 head at seq=1 before event 2,
+        // the external high-water anchor catches consistent rollback to event count=2!
+        let KeyLoadResult::Loaded(key) = load_existing_key(&key_path) else {
+            panic!("key missing");
+        };
+        let rolled_back_head = AuditHead {
+            version: HEAD_SCHEMA_VERSION,
+            event_count: 2,
+            last_seq: Some(1),
+            last_hash: events[1].hash.clone(),
+            byte_len: trunc_payload.len() as u64,
+            head_mac: compute_head_mac(
+                &key,
+                2,
+                Some(1),
+                &events[1].hash,
+                trunc_payload.len() as u64,
+            ),
+        };
+        write_head_atomic(&head_path, &rolled_back_head).unwrap();
+        let rollback_rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        assert!(!rollback_rep.ok);
+        assert_eq!(rollback_rep.status, AuditVerifyStatus::Tampered);
+        assert!(rollback_rep
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("high-water anchor"));
+
+        // Case B: Attacker wipes both audit.jsonl and audit.head while key stays on disk -> Tampered!
+        std::fs::remove_file(&audit_path).unwrap();
+        std::fs::remove_file(&head_path).unwrap();
+        let wiped_rep = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
+        assert!(!wiped_rep.ok);
+        assert_eq!(wiped_rep.status, AuditVerifyStatus::Tampered);
+
+        let reopened = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+        let err = reopened
+            .append(serde_json::json!({"after_wipe": true}))
+            .unwrap_err();
+        assert!(matches!(err, SovereignError::PolicyDenied(_)));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

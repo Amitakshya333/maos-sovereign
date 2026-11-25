@@ -623,10 +623,17 @@ pub fn extract_fallback_tool_calls(
         matched_spans.push((*start, *end));
     }
 
-    // Pass 2: Fallback for 7B GGUF outputs that place an unambiguous Office deliverable
-    // argument object (`make_docx`/`make_pptx`/`make_xlsx`) directly in a fenced JSON block.
+    // Pass 2: Fallback ONLY inside a ```json ... ``` fence for 7B GGUF outputs that emit a bare
+    // Office deliverable argument object (`make_docx`/`make_pptx`/`make_xlsx`).
     if extracted.is_empty() {
+        let fenced_ranges = json_fence_ranges(src);
         for (start, end, obj) in &parsed_spans {
+            if !fenced_ranges
+                .iter()
+                .any(|(f_start, f_end)| *start >= *f_start && *end <= *f_end)
+            {
+                continue;
+            }
             if let Some((inferred_name, args)) = infer_bare_deliverable_tool(obj, &allowed) {
                 let idx = extracted.len();
                 extracted.push(ToolCall {
@@ -674,6 +681,26 @@ pub fn extract_fallback_tool_calls(
         };
         resp.tool_calls = extracted;
     }
+}
+
+fn json_fence_ranges(input: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = input[cursor..].find("```json") {
+        let open_pos = cursor + rel_open + "```json".len();
+        let after_nl = if let Some(nl_rel) = input[open_pos..].find('\n') {
+            open_pos + nl_rel + 1
+        } else {
+            break;
+        };
+        let Some(rel_close) = input[after_nl..].find("```") else {
+            break;
+        };
+        let close_pos = after_nl + rel_close;
+        ranges.push((after_nl, close_pos));
+        cursor = close_pos + 3;
+    }
+    ranges
 }
 
 fn infer_bare_deliverable_tool(

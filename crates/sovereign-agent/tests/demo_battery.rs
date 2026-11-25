@@ -50,6 +50,7 @@ impl Drop for TempDirGuard {
         let _ = fs::remove_dir_all(&self.dir);
         if let Some(ref f) = self.extra_file {
             let _ = fs::remove_file(f);
+            let _ = fs::remove_file(sovereign_safety::anchor_path_for_key(f));
         }
     }
 }

@@ -506,7 +506,10 @@ async fn handles_paths_with_spaces_across_text_image_and_pdf() {
     let docs = kb.snapshot();
     assert!(docs
         .iter()
-        .any(|(_, d)| d.source_path.contains("folder with spaces") && d.requires_review));
+        .any(|(_, d)| d.source_path == "unit 01/loop pid drawing.png" && d.requires_review));
+    assert!(docs
+        .iter()
+        .all(|(_, d)| !d.source_path.contains(r":\Users\")));
 }
 
 #[test]
@@ -979,4 +982,74 @@ async fn stage0_real_full_demo_industrial_ingest_and_p12_search() {
         png_hit.is_some(),
         "expected OCR hit from pump_p12_inspection_scan.png"
     );
+}
+
+#[tokio::test]
+async fn ingest_dir_skips_junctions_symlinks_deny_roots_and_records_relative_sources() {
+    let temp = TestTempDir::new("junction_escape");
+    let allowed_root = temp.path().join("allowed_docs");
+    let data_dir = temp.path().join("protected_data");
+    std::fs::create_dir_all(&allowed_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    std::fs::write(
+        allowed_root.join("pump_note.txt"),
+        "Pump P-12 vibration normal under test conditions.",
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("secret_token_leak.txt"),
+        "PRIVATE_TOKEN_MUST_NEVER_BE_INGESTED",
+    )
+    .unwrap();
+
+    let link_path = allowed_root.join("escape_to_data");
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &data_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("create junction via mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&data_dir, &link_path).expect("create symlink");
+    }
+
+    let kb = SqliteKbStore::open_in_memory().unwrap();
+    let pipeline = IngestPipeline::new().with_deny_roots(vec![data_dir.clone()]);
+    let report = pipeline.ingest_path(&allowed_root, &kb).await.unwrap();
+
+    assert_eq!(report.ingested_docs, 1);
+    assert!(
+        report
+            .skipped_files
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("escape_to_data")),
+        "expected symlink/junction in skipped_files: {:?}",
+        report.skipped_files
+    );
+
+    let leak_hits = kb
+        .search("PRIVATE_TOKEN_MUST_NEVER_BE_INGESTED", 5)
+        .unwrap();
+    assert!(
+        leak_hits.is_empty(),
+        "protected target must never be ingested via junction"
+    );
+
+    let safe_hits = kb.search("Pump P-12", 5).unwrap();
+    assert_eq!(safe_hits.len(), 1);
+    assert_eq!(safe_hits[0].source_path, "allowed_docs/pump_note.txt");
 }
