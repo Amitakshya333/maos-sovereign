@@ -1,5 +1,17 @@
 # LEAD Status
 
+## 12:08 int-3 — DONE
+- Completed Step 1 alignment on `main` (`2730043`, `db16a81`): fixed `docs/API.md` `/api/health` contract contradiction (`A1`), added `failed_files`, `warnings`, and `kb_mode` to `docs/API.md`, `web-gui` (`types.ts`, `client.ts`, `KnowledgeView.tsx`, `App.tsx`, `mock/server.mjs`) (`A2`, `A15`), added stdout `?token=` URL capture + `--config`/`--data-dir` spawn args in `desktop/src-tauri/src/main.rs` (`A4`), and tightened `scripts/e2e.ps1` ingest/search assertions (`A13`).
+- Integrated **INGEST (`dev/ingest` `bbaf202`, `a9eea22`)**: **C1 (`crates/sovereign-safety`)** industrial safety engine + credential redaction + single-writer JSONL hash-chained `AuditLog` with `audit.head` truncation detection (66/66 tests) and the 5 persona TOMLs in `bots/*.toml`.
+- Integrated **CORE (`dev/core` `17950f2`, `d7e4633`)**: **C4-skel (`crates/sovereign`)** `clap` CLI + `axum` daemon (`Host`/`Origin` + Bearer auth, `spawn_blocking` KB/ingest, 1 s netmon loop, static `web-gui/dist` serving, RAII `daemon.token` cleanup), and wired `crates/sovereign/src/audit.rs` directly to `sovereign_safety::AuditLog`.
+- Verified green on `main`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `web-gui` `npm run build`, `desktop/src-tauri` tests (**10 passed, 0 failed**), `cargo test --workspace` (**129 passed, 0 failed, 2 ignored**), and `scripts/e2e.ps1` (**14 PASS, 0 FAIL, 1 SKIP** — steps `a,b,c,d,f,g` all PASS; step `e` `-WithGpuChat` skipped as CPU-only default until C2/C3/C4-full).
+- Tagged `int-3` on `main` and synced `dev/core` and `dev/ingest`.
+### Requests
+- [to INGEST] Synced `int-3` into `dev/ingest`; stand by for Step 3 `VisionClient` ingest wiring once `C2` (`sovereign-llm`) lands.
+- [to CORE] Continuing Option A in `dev/core` (`C:\maos-sovereign-wt\core`) for **C2 (`sovereign-llm`)**.
+### Decisions
+- Delegated C1 (`sovereign-safety`) and `bots/*.toml` to INGEST in parallel with LEAD/CORE C4-skel per `[SENIOR-ENG]` roadmap, keeping zero file overlap and clean integration into `int-3`.
+
 ## 11:14 int-2 — DONE
 - Committed pending LEAD updates on `main`: `b426a87` (workspace dependencies `axum`, `clap`, `tower-http`, `reqwest`, `toml`, `rand`, `uuid`, `futures-util`, `regex`, `windows-sys` + `Cargo.lock`), `0911a41` (`desktop/src-tauri` cwd candidate lookup, `[server]`/`#`-in-quotes/relative `data_dir`, strict HTTP 200 status line), and `296f093` (`web-gui/mock/server.mjs` 5-bot parity + `scripts/e2e.ps1` harness).
 - Merged `dev/ingest` (`8bf1e2b`) into `main` (`0f0d074`, `merge --no-ff`, 19 files changed).
