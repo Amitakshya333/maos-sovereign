@@ -835,8 +835,15 @@ fn stage0_real_onnx_minilm_hybrid_eval_against_demo_industrial_corpus() {
             &["industrial/safety_thresholds.json"][..],
         ),
     ];
+    let mut fts_hits = 0usize;
     let mut hits = 0usize;
     for (idx, (q, expected)) in held_out.iter().enumerate() {
+        let fts_res = real_kb.search_hybrid_with_vector(q, None, 5).unwrap();
+        let fts_top: BTreeSet<&str> = fts_res.iter().map(|h| h.source_path.as_str()).collect();
+        if expected.iter().any(|e| fts_top.contains(*e)) {
+            fts_hits += 1;
+        }
+
         let res = real_kb.search(q, 5).unwrap();
         let top: BTreeSet<&str> = res.iter().map(|h| h.source_path.as_str()).collect();
         if expected.iter().any(|e| top.contains(*e)) {
@@ -849,258 +856,19 @@ fn stage0_real_onnx_minilm_hybrid_eval_against_demo_industrial_corpus() {
         }
     }
     eprintln!(
+        "[real_onnx_minilm_held_out_fts_only] recall@5 = {fts_hits}/{} ({:.1}%)",
+        held_out.len(),
+        (fts_hits as f64 / held_out.len() as f64) * 100.0
+    );
+    eprintln!(
         "[real_onnx_minilm_held_out] recall@5 = {hits}/{} ({:.1}%)",
         held_out.len(),
         (hits as f64 / held_out.len() as f64) * 100.0
     );
-}
-
-#[test]
-#[ignore = "diagnostic weight sweep on local Stage 0 ONNX MiniLM and C:\\maos\\demo\\industrial"]
-fn diagnostic_fts_weight_sweep() {
-    let profile = std::env::var("USERPROFILE").expect("USERPROFILE set on Windows host");
-    let model = std::path::PathBuf::from(&profile)
-        .join(".cache\\maos-models\\embeddings\\all-MiniLM-L6-v2\\model.onnx");
-    let tok = std::path::PathBuf::from(&profile)
-        .join(".cache\\maos-models\\embeddings\\all-MiniLM-L6-v2\\tokenizer.json");
-    let embedder = Arc::new(sovereign_kb::OnnxMiniLmEmbedder::new(
-        Some(model),
-        Some(tok),
-    ));
-    let demo_dir = std::path::Path::new(r"C:\maos\demo\industrial");
-
-    let ingest_corpus = |kb: &SqliteKbStore, recursive: bool| {
-        let mut stack = vec![demo_dir.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    if recursive {
-                        stack.push(p);
-                    }
-                    continue;
-                }
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json") {
-                    continue;
-                }
-                let raw = std::fs::read_to_string(&p).unwrap();
-                let rel = format!(
-                    "industrial/{}",
-                    p.strip_prefix(demo_dir)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                );
-                kb.ingest_text(&KbDocInput {
-                    title: p.file_name().unwrap().to_string_lossy().into_owned(),
-                    source_path: rel,
-                    text: raw,
-                    page: None,
-                    requires_review: false,
-                })
-                .unwrap();
-            }
-        }
-    };
-
-    let set_a: [(&str, &[&str]); 10] = [
-        (
-            "Pump P-12 warning vibration threshold mm/s",
-            &[
-                "industrial/sop_pump_p12_monitoring.md",
-                "industrial/safety_thresholds.json",
-            ],
-        ),
-        (
-            "MR-P12-2026-0910 drive-end seal weep wiped recheck",
-            &["industrial/maintenance_report_p12.txt"],
-        ),
-        (
-            "Coupling guard in place and external fasteners secure",
-            &["industrial/maintenance_report_p12.txt"],
-        ),
-        (
-            "LOTO lockout verify against site procedure disclaimer",
-            &[
-                "industrial/sop_pump_p12_monitoring.md",
-                "industrial/DEMO_PACK_PROVENANCE.json",
-            ],
-        ),
-        (
-            "T-07 vibration log baseline sensor comparison",
-            &[
-                "industrial/turbine_vibration_log.csv",
-                "industrial/sop_turbine_vibration_monitoring.md",
-                "industrial/maintenance_report.txt",
-            ],
-        ),
-        (
-            "Sensor export rows anomalous bearing temp values",
-            &[
-                "industrial/pump_p12_vibration_log.csv",
-                "industrial/expected_findings.json",
-                "industrial/ground_truth.json",
-            ],
-        ),
-        (
-            "Regulatory disclaimer not a certified standard",
-            &[
-                "industrial/sop_pump_p12_monitoring.md",
-                "industrial/sop_turbine_vibration_monitoring.md",
-            ],
-        ),
-        (
-            "Expected anomalies count critical rows summary",
-            &[
-                "industrial/expected_findings.json",
-                "industrial/ground_truth.json",
-            ],
-        ),
-        (
-            "Turbine maintenance report heat exchanger findings",
-            &["industrial/maintenance_report.txt"],
-        ),
-        (
-            "Safety thresholds warning and critical bounds JSON",
-            &["industrial/safety_thresholds.json"],
-        ),
-    ];
-
-    let set_b: [(&str, &[&str]); 10] = [
-        (
-            "How fast did Pump P-12 sample telemetry record rows",
-            &["industrial/pump_p12_vibration_log.csv"],
-        ),
-        (
-            "Drive-end bearing metal alarm temperature limit Celsius",
-            &[
-                "industrial/sop_pump_p12_monitoring.md",
-                "industrial/safety_thresholds.json",
-            ],
-        ),
-        (
-            "Oil cooler fouling outlet differential temperature finding",
-            &[
-                "industrial/maintenance_report.txt",
-                "industrial/generated/hx201_lube_oil_cooler_log.md",
-            ],
-        ),
-        (
-            "Seal weep observed recheck in 1 hour maintenance note",
-            &["industrial/maintenance_report_p12.txt"],
-        ),
-        set_a[4],
-        set_a[5],
-        set_a[6],
-        set_a[7],
-        set_a[8],
-        set_a[9],
-    ];
-
-    let run_eval = |kb: &SqliteKbStore,
-                    query_vecs: &[Option<Vec<f32>>],
-                    cases: &[(&str, &[&str])],
-                    tag: &str| {
-        let mut hits = 0usize;
-        let mut misses = Vec::new();
-        for (i, ((q, exp), qv)) in cases.iter().zip(query_vecs.iter()).enumerate() {
-            let res = kb.search_hybrid_with_vector(q, qv.as_deref(), 5).unwrap();
-            let top: BTreeSet<&str> = res.iter().map(|h| h.source_path.as_str()).collect();
-            if exp.iter().any(|e| top.contains(*e)) {
-                hits += 1;
-            } else {
-                misses.push(format!("Q{}:got={top:?}", i + 1));
-            }
-        }
-        eprintln!("[{tag}] {hits}/{} misses={misses:?}", cases.len());
-    };
-
-    // Precompute query embeddings once per set
-    let qvecs_a: Vec<Option<Vec<f32>>> = set_a
-        .iter()
-        .map(|(q, _)| Some(embedder.embed(q).unwrap()))
-        .collect();
-    let qvecs_b: Vec<Option<Vec<f32>>> = set_b
-        .iter()
-        .map(|(q, _)| Some(embedder.embed(q).unwrap()))
-        .collect();
-    let qvecs_none: Vec<Option<Vec<f32>>> = vec![None; 10];
-
-    let cases_30 = eval_cases();
-    let qvecs_30: Vec<Option<Vec<f32>>> = cases_30
-        .iter()
-        .map(|c| Some(embedder.embed(c.question).unwrap()))
-        .collect();
-
-    let tmp_dir = std::env::temp_dir().join(format!("kb_sweep_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-
-    // 1. 30Q real ONNX MiniLM
-    let db_30 = tmp_dir.join("30q.sqlite");
-    {
-        let kb = SqliteKbStore::open(&db_30)
-            .unwrap()
-            .with_embedder(Arc::clone(&embedder) as Arc<dyn Embedder>);
-        ingest_industrial_eval_corpus(&kb);
-    }
-    for w in [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0] {
-        let kb = SqliteKbStore::open(&db_30).unwrap().with_fts_weight(w);
-        let mut hits = 0usize;
-        let mut misses = Vec::new();
-        for (i, (c, qv)) in cases_30.iter().zip(qvecs_30.iter()).enumerate() {
-            let res = kb
-                .search_hybrid_with_vector(c.question, qv.as_deref(), 5)
-                .unwrap();
-            let top: BTreeSet<&str> = res.iter().map(|h| h.source_path.as_str()).collect();
-            if c.expected_sources.iter().any(|e| top.contains(*e)) {
-                hits += 1;
-            } else {
-                misses.push(format!("Q{}:got={top:?}", i + 1));
-            }
-        }
-        eprintln!("[30q_onnx w={w:.1}] {hits}/30 misses={misses:?}");
-    }
-
-    // 2. Top-level (21 files) and Recursive (24 files) real industrial corpus
-    for (scope, recursive) in [("top21", false), ("rec24", true)] {
-        let db = tmp_dir.join(format!("{scope}.sqlite"));
-        {
-            let kb = SqliteKbStore::open(&db)
-                .unwrap()
-                .with_embedder(Arc::clone(&embedder) as Arc<dyn Embedder>);
-            ingest_corpus(&kb, recursive);
-            eprintln!(
-                "[{scope}] docs={} chunks={} vecs={}",
-                kb.doc_count().unwrap(),
-                kb.chunk_count().unwrap(),
-                kb.vector_count().unwrap()
-            );
-        }
-        let kb_fts = SqliteKbStore::open(&db).unwrap();
-        run_eval(
-            &kb_fts,
-            &qvecs_none,
-            &set_a,
-            &format!("{scope}_setA_fts_only"),
-        );
-        run_eval(
-            &kb_fts,
-            &qvecs_none,
-            &set_b,
-            &format!("{scope}_setB_fts_only"),
-        );
-        for w in [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0] {
-            let kb_w = SqliteKbStore::open(&db).unwrap().with_fts_weight(w);
-            run_eval(&kb_w, &qvecs_a, &set_a, &format!("{scope}_setA_w={w:.1}"));
-            run_eval(&kb_w, &qvecs_b, &set_b, &format!("{scope}_setB_w={w:.1}"));
-        }
-    }
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        hits >= fts_hits,
+        "weighted hybrid recall@5 ({hits}/{}) regressed below same-set FTS-only ({fts_hits}/{})",
+        held_out.len(),
+        held_out.len()
+    );
 }
