@@ -141,6 +141,28 @@ impl AuditLog {
     }
 
     fn open_paths(audit_path: PathBuf, head_path: PathBuf) -> Result<Self> {
+        if audit_path.as_os_str().is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "audit log path cannot be empty".to_string(),
+            ));
+        }
+        if let Ok(meta) = std::fs::metadata(&audit_path) {
+            if !meta.is_file() {
+                return Err(SovereignError::InvalidInput(format!(
+                    "audit log path '{}' is not a regular file",
+                    audit_path.display()
+                )));
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(&head_path) {
+            if !meta.is_file() {
+                return Err(SovereignError::InvalidInput(format!(
+                    "audit head path '{}' is not a regular file",
+                    head_path.display()
+                )));
+            }
+        }
+
         if let Some(parent) = audit_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -311,6 +333,33 @@ fn handle_append(state: &mut WriterState, event: serde_json::Value) -> Result<Au
                 "failed to stat audit log '{}': {e}",
                 state.audit_path.display()
             )));
+        }
+    }
+
+    if state.next_seq > 0 {
+        match read_head_file(&state.head_path) {
+            Ok(head) => {
+                if head.event_count != state.next_seq
+                    || head.last_seq != Some(state.next_seq - 1)
+                    || head.last_hash != state.last_hash
+                    || head.byte_len != state.byte_len
+                {
+                    let msg = format!(
+                        "audit head checkpoint '{}' changed externally while ledger was open",
+                        state.head_path.display()
+                    );
+                    state.corrupt_reason = Some(msg.clone());
+                    return Err(SovereignError::PolicyDenied(msg));
+                }
+            }
+            Err(reason) => {
+                let msg = format!(
+                    "audit head checkpoint '{}' compromised while ledger was open: {reason}",
+                    state.head_path.display()
+                );
+                state.corrupt_reason = Some(msg.clone());
+                return Err(SovereignError::PolicyDenied(msg));
+            }
         }
     }
 
@@ -1081,5 +1130,30 @@ mod tests {
         assert!(rep.error.as_deref().unwrap_or("").contains("last_hash"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_invalid_paths_and_fails_closed_if_head_deleted_while_open() {
+        let empty_err = AuditLog::open_file("").unwrap_err();
+        assert!(matches!(empty_err, SovereignError::InvalidInput(_)));
+
+        let dir = temp_audit_dir("live-head");
+        let dir_err = AuditLog::open_file(&dir).unwrap_err();
+        assert!(matches!(dir_err, SovereignError::InvalidInput(_)));
+
+        {
+            let log = AuditLog::open(&dir).unwrap();
+            log.append(serde_json::json!({"float": 1.5, "nested": {"z": 2, "a": 1}}))
+                .unwrap();
+            assert!(log.verify().unwrap().ok);
+
+            // External process deletes audit.head while writer thread is running
+            std::fs::remove_file(log.head_path()).unwrap();
+            let append_err = log.append(serde_json::json!({"step": 1})).unwrap_err();
+            assert!(matches!(append_err, SovereignError::PolicyDenied(_)));
+            assert!(!log.verify().unwrap().ok);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

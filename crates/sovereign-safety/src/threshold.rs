@@ -161,6 +161,30 @@ pub fn evaluate(
         let warning_max = rule.warning.as_ref().and_then(|b| b.max_value());
         let warning_min = rule.warning.as_ref().and_then(|b| b.min_value());
 
+        if [critical_max, critical_min, warning_max, warning_min]
+            .into_iter()
+            .flatten()
+            .any(|bound| !bound.is_finite())
+        {
+            findings.push(Finding {
+                rule_id: format_rule_id(ruleset_id, metric),
+                metric: metric.clone(),
+                value: value_str,
+                observed_numeric: numeric,
+                unit: rule.unit.clone(),
+                status: ComplianceStatus::Fail,
+                threshold: ThresholdInfo {
+                    warning: None,
+                    critical: None,
+                },
+                deviation: None,
+                recommendation:
+                    "Invalid non-finite threshold bound configured; review and fix rule."
+                        .to_string(),
+            });
+            continue;
+        }
+
         let mut status = ComplianceStatus::Pass;
         let mut limit: Option<f64> = None;
 
@@ -465,5 +489,22 @@ mod tests {
         let result = evaluate(&measurements, &rules, None);
         // One PASS + one FAIL → overall FAIL
         assert_eq!(result.status, ComplianceStatus::Fail);
+    }
+
+    #[test]
+    fn test_non_finite_threshold_bound_fails_closed() {
+        let mut measurements = HashMap::new();
+        measurements.insert("vibration".to_string(), serde_json::json!(100.0));
+        let mut rules = HashMap::new();
+        rules.insert(
+            "vibration".to_string(),
+            make_rule(f64::NAN, f64::NAN, "mm/s"),
+        );
+        let result = evaluate(&measurements, &rules, None);
+        assert_eq!(result.status, ComplianceStatus::Fail);
+        assert_eq!(result.findings[0].status, ComplianceStatus::Fail);
+        assert!(result.findings[0]
+            .recommendation
+            .contains("non-finite threshold"));
     }
 }

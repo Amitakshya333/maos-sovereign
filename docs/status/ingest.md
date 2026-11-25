@@ -2,6 +2,13 @@
 
 Owned by INGEST (Tab 2) in `C:\maos-sovereign-wt\ingest` on `dev/ingest`.
 
+## 12:19 C1 & bots/*.toml Review Hardening — DONE
+Hardened edge cases uncovered during skeptical review of `sovereign-safety` and verified end-to-end against `int-3` `sovereign` daemon/CLI (`toml 0.9` + `AuditStore`):
+- **`redaction.rs`:** Fixed unclosed-quote inline credential leaks (`password="secret`), trailing-secret bypasses when an inline value merely starts with `[REDACTED` (e.g. `password="[REDACTED] real_secret=..."` or `token=[REDACTED]_leak`), and camelCase inline credential prefixes (`dbPassword=...`, `myToken=...`) while keeping `oauth=...` unmangled.
+- **`threshold.rs`:** Fail closed (`ComplianceStatus::Fail`) when any configured `ThresholdBound` contains a non-finite (`NaN`/`Infinity`) limit instead of silently evaluating comparisons to `Pass`.
+- **`audit.rs`:** Reject empty paths and directory/non-regular-file targets immediately in `AuditLog::open_file` (`InvalidInput`), and verify companion `audit.head` matches live writer state before appending (`next_seq > 0`) so external deletion/tampering of `audit.head` while open fails closed (`PolicyDenied`) instead of silently overwriting evidence.
+- **Added tests:** Unit tests covering the redaction bypasses, non-finite threshold bounds, invalid audit paths / live `audit.head` deletion, and BOM / multiline quoted / EOF trailing-comma CSV parsing (`sovereign-safety`: **70 passed, 0 failed**), plus verified real `sovereign.exe` CLI (`ingest`, `audit verify`) and daemon HTTP (`/api/bots` loading all 5 `bots/*.toml`, `/api/status`, `/api/audit/verify`).
+
 ## 12:03 C1 & bots/*.toml — DONE
 Implemented **C1 (`crates/sovereign-safety`)** and the 5 bot persona manifests in **`bots/*.toml`**, with zero modifications to `Cargo.toml` or `Cargo.lock` (`#![forbid(unsafe_code)]`, `safety_stub_version()` preserved, pure-Rust RFC 4180 CSV reader + pure-Rust credential redaction + `std::sync::mpsc` single-writer audit ledger). Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline` (**123 passed, 0 failed, 2 ignored**; **`sovereign-safety`: 66 passed, 0 failed**).
 
