@@ -418,14 +418,25 @@ try {
             } else {
                 $ingestRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments @('ingest', $demoCorpusDir) -WorkingDirectory $tempRoot
                 $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue)
+                $ingestedCount = -1
+                if ($ingestRes.Output -match '(?i)\bingested\s+(\d+)\s+document') {
+                    $ingestedCount = [int]$Matches[1]
+                }
+                $failedCount = -1
+                if ($ingestRes.Output -match '(?i)\bfailed\s+(\d+)\s+file') {
+                    $failedCount = [int]$Matches[1]
+                }
+                $hasCorruptReasons = ($ingestRes.Output -match '(?i)pid_drawing\.png') -and ($ingestRes.Output -match '(?i)(crc|ihdr|png)')
                 if ($ingestRes.Output -match 'M0 bootstrap scaffold') {
                     Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail 'sovereign binary is still M0 bootstrap stub'
                 } elseif ($ingestRes.ExitCode -ne 0) {
                     Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail ("exit {0}: {1}" -f $ingestRes.ExitCode, ($ingestRes.Output.Trim() -replace '\s+', ' '))
                 } elseif ($dataFiles.Count -eq 0) {
                     Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail "Exited 0 but created no files in data_dir ($dataDir)"
+                } elseif ($ingestedCount -lt 27 -or $failedCount -ne 3 -or -not $hasCorruptReasons) {
+                    Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail ("Expected >=27 ingested and 3 failed PNGs with reasons; got ingested={0}, failed={1}" -f $ingestedCount, $failedCount)
                 } else {
-                    Add-StepResult -Step 'sovereign ingest' -Status 'PASS' -Detail ("{0} file(s) in data_dir" -f $dataFiles.Count)
+                    Add-StepResult -Step 'sovereign ingest' -Status 'PASS' -Detail ("ingested={0}, failed={1} corrupt PNG(s), {2} data file(s)" -f $ingestedCount, $failedCount, $dataFiles.Count)
                 }
             }
         } catch {
@@ -435,14 +446,16 @@ try {
         # (d) sovereign search "P-12 vibration"
         try {
             $searchRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments @('search', 'P-12 vibration') -WorkingDirectory $tempRoot
+            $hasSourcePath = ($searchRes.Output -match '(?i)(sop_pump_p12|pump_p12)') -and ($searchRes.Output -match '(?i)\.(md|png|csv|pdf|txt)')
+            $hasPage = ($searchRes.Output -match '(?i)(?:\bp\.|\bpage\b)\s*[:=]?\s*(?:\d+|none|n/a|-)')
             if ($searchRes.Output -match 'M0 bootstrap scaffold') {
                 Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail 'sovereign binary is still M0 bootstrap stub'
             } elseif ($searchRes.ExitCode -ne 0) {
                 Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail ("exit {0}: {1}" -f $searchRes.ExitCode, ($searchRes.Output.Trim() -replace '\s+', ' '))
-            } elseif ($searchRes.Output -notmatch '(?i)P-12' -or $searchRes.Output -notmatch '(?i)(sop_pump_p12|pump_p12|demo[\\/]|page|\.(md|png|csv|pdf|txt))') {
-                Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail 'Output did not contain expected P-12 hit with source/page'
+            } elseif ($searchRes.Output -notmatch '(?i)P-12' -or -not $hasSourcePath -or -not $hasPage) {
+                Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail 'Output did not contain expected P-12 hit with source_path AND page'
             } else {
-                Add-StepResult -Step 'sovereign search' -Status 'PASS' -Detail 'Matched P-12 hit with source citation'
+                Add-StepResult -Step 'sovereign search' -Status 'PASS' -Detail 'Matched P-12 hit with source_path and page'
             }
         } catch {
             Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail $_.Exception.Message

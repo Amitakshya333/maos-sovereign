@@ -138,6 +138,7 @@ export function App() {
             {status?.model_resident ? `${status.model_resident}` : 'model: idle'}
             {status?.model_role ? ` (${status.model_role})` : ''}
           </span>
+          {status?.kb_mode && <span className="pill">kb: {status.kb_mode}</span>}
           <span className={`pill ${vramClass}`}>{vramText}</span>
           {status && status.gpu_queue_depth > 0 && (
             <span className="pill amber">queue:{status.gpu_queue_depth}</span>

@@ -23,6 +23,7 @@ export interface DaemonStatus {
   net_status: NetStatus;
   audit_ok: boolean;
   sandbox_tier?: string;
+  kb_mode?: string;
 }
 
 export interface BotPersona {
@@ -75,6 +76,26 @@ export interface KbHit {
   source_path: string;
   page: number | null;
   requires_review?: boolean;
+}
+
+export interface FailedIngestFile {
+  path: string;
+  reason: string;
+}
+
+export interface IngestWarning {
+  path: string;
+  page: number | null;
+  code: string;
+  message: string;
+}
+
+export interface IngestResponse {
+  ok: boolean;
+  ingested_docs: number;
+  requires_review_count?: number;
+  failed_files?: FailedIngestFile[];
+  warnings?: IngestWarning[];
 }
 
 export interface AuditEvent {

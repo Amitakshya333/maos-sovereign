@@ -3,6 +3,7 @@ import type {
   AuditVerifyResult,
   BotPersona,
   DaemonStatus,
+  IngestResponse,
   KbHit,
   NetmonSnapshot,
 } from '../types';
@@ -75,10 +76,8 @@ export async function searchKb(query: string, limit = 20): Promise<KbHit[]> {
   return data.hits;
 }
 
-export async function ingestPath(
-  path: string,
-): Promise<{ ok: boolean; ingested_docs: number; requires_review_count?: number }> {
-  return apiJson('/api/kb/ingest', {
+export async function ingestPath(path: string): Promise<IngestResponse> {
+  return apiJson<IngestResponse>('/api/kb/ingest', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
