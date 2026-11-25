@@ -1,5 +1,17 @@
 # LEAD Status
 
+## 16:45 demo-rc1 (M3 Answer Quality, Grounded Citations & Cold-Boot Rehearsal) — DONE
+- Landed offline M3 improvements from `claude_stage1_review.md` (`dev/core` -> `main`):
+  - **M3-3 (Grounded Citations & `REQUIRES REVIEW`):** Added `SourceCitation` & automatic `"Sources & Verification"` rendering in `sovereign-office` (`docx.rs`/`pptx.rs`), wired per-run `RunEvidence` from `kb_search` -> `make_docx`/`make_pptx` in `sovereign-agent`, and verified XML output in `office_tests` and `agent_tests`.
+  - **M3-1 (KB Vector Backfill & Retrieval Eval):** Added `chunk_count()`, `vector_count()`, and `backfill_missing_vectors()` on `SqliteKbStore` (wired in `crates/sovereign/src/services.rs`), upgraded cascaded FTS5 + synonym + TagGraph retrieval, and verified **`30/30` (`100.0%` `recall@5`)** across 30 industrial queries in `crates/sovereign-kb/tests/retrieval_eval.rs`.
+  - **M3-4 (Live GPU Determinism & 3-Run Cold-Boot Rehearsal):** Floored `exec_kb_search` to 5..8 distinct-source hits in compact JSON, set `temperature = Some(0.0)` in `run_agent_loop`, added approval-gated bare deliverable fallback inference in `extract_fallback_tool_calls`, and built `scripts/demo-rehearsal.ps1`.
+- Final observed verification after last code edit:
+  - `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets --offline -- -D warnings`: **0 warnings/errors**.
+  - `desktop/src-tauri` (`cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline`): **10 passed, 0 failed**.
+  - `npm --prefix web-gui run build`: passed (`tsc -b && vite build`).
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e.ps1 -WithGpuChat`: **17 PASS, 0 FAIL, 0 SKIP** (`cargo test --workspace` **172 passed, 0 failed, 3 ignored**; live RTX 4060 SSE `.xlsx` `art_xlsx_cd1253ce6f` 7459 B, `5242/8188MB`, `audit_seq=13`).
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-rehearsal.ps1 -Runs 3 -SkipBuild`: **3/3 PASS** (`total=31.81s / 32.18s / 31.80s`, `ingest=3.12–3.17s`, `boot=0.57–0.81s`, grounded `.docx` `art_docx_37cc6ec928`/`af1a9ceee2`/`0f003e74a9` (`sources=True`), `.xlsx` `art_xlsx_530efe459a`/`8b3aa60793`/`3ebc6a2c79`, `vram=5242–5244 -> 364MB`, `audit=18`).
+
 ## 16:04 stage1.2 (M1+M2 Trust & Robustness) — DONE
 - Completed all M1 + M2 Trust & Robustness items from `claude_stage1_review.md` across `dev/ingest` (`1baec64`, M1-2/3/4) and `dev/core` (M1-1, M2-5/6/7):
   - **M1-1 (`data_dir` separation & `deny_roots`):** Default `data_dir` moved to `%LOCALAPPDATA%\MAOS-Sovereign` (Windows) / `$XDG_DATA_HOME/maos-sovereign` (Unix); `SovereignConfig::load` refuses overlapping `data_dir` & `workspace_root`; `sovereign.example.toml`, `sovereign-llm`, and `desktop/src-tauri` updated; negative tests added for `read_file`/`write_file` against protected `data_dir` & tokens and `POST /api/kb/ingest` `403` rejections in `scripts/e2e.ps1`.

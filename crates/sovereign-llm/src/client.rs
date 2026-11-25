@@ -566,9 +566,8 @@ pub fn extract_fallback_tool_calls(
         .collect();
 
     let src = resp.content.as_str();
-    let mut extracted = Vec::new();
-    let mut keep_spans: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut cursor = 0usize;
+    let mut parsed_spans: Vec<(usize, usize, serde_json::Map<String, serde_json::Value>)> =
+        Vec::new();
 
     for (start, end) in top_level_brace_spans(src) {
         let slice = &src[start..end];
@@ -583,10 +582,16 @@ pub fn extract_fallback_tool_calls(
                 }
             });
 
-        let Some(val) = parsed else { continue };
-        let Some(obj) = val.as_object() else {
-            continue;
-        };
+        if let Some(serde_json::Value::Object(obj)) = parsed {
+            parsed_spans.push((start, end, obj));
+        }
+    }
+
+    let mut extracted = Vec::new();
+    let mut matched_spans: Vec<(usize, usize)> = Vec::new();
+
+    // Pass 1: Explicit `{ "name": "<tool>", "arguments": ... }` objects.
+    for (start, end, obj) in &parsed_spans {
         let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -615,13 +620,37 @@ pub fn extract_fallback_tool_calls(
             name: name.to_owned(),
             arguments: args,
         });
-        if cursor < start {
-            keep_spans.push(cursor..start);
+        matched_spans.push((*start, *end));
+    }
+
+    // Pass 2: Fallback for 7B GGUF outputs that place an unambiguous Office deliverable
+    // argument object (`make_docx`/`make_pptx`/`make_xlsx`) directly in a fenced JSON block.
+    if extracted.is_empty() {
+        for (start, end, obj) in &parsed_spans {
+            if let Some((inferred_name, args)) = infer_bare_deliverable_tool(obj, &allowed) {
+                let idx = extracted.len();
+                extracted.push(ToolCall {
+                    id: format!(
+                        "tc_emb_{idx}_{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    name: inferred_name.to_owned(),
+                    arguments: args,
+                });
+                matched_spans.push((*start, *end));
+            }
         }
-        cursor = end;
     }
 
     if !extracted.is_empty() {
+        let mut keep_spans: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut cursor = 0usize;
+        for (start, end) in matched_spans {
+            if cursor < start {
+                keep_spans.push(cursor..start);
+            }
+            cursor = end;
+        }
         if cursor < src.len() {
             keep_spans.push(cursor..src.len());
         }
@@ -645,6 +674,61 @@ pub fn extract_fallback_tool_calls(
         };
         resp.tool_calls = extracted;
     }
+}
+
+fn infer_bare_deliverable_tool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allowed: &std::collections::HashSet<&str>,
+) -> Option<(&'static str, serde_json::Value)> {
+    if obj.contains_key("name") {
+        return None;
+    }
+    if allowed.contains("make_docx")
+        && obj
+            .get("sections")
+            .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        let has_title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let filename_fallback = obj
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if has_title || filename_fallback.is_some() {
+            let mut normalized = obj.clone();
+            if !has_title {
+                if let Some(fname) = filename_fallback {
+                    normalized.insert("title".to_owned(), serde_json::json!(fname));
+                }
+            }
+            return Some(("make_docx", serde_json::Value::Object(normalized)));
+        }
+    }
+    if allowed.contains("make_pptx")
+        && obj
+            .get("deck_title")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        && obj
+            .get("slides")
+            .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        return Some(("make_pptx", serde_json::Value::Object(obj.clone())));
+    }
+    if allowed.contains("make_xlsx")
+        && obj
+            .get("sheet_name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        && obj.get("headers").is_some_and(|v| v.as_array().is_some())
+        && obj.get("rows").is_some_and(|v| v.as_array().is_some())
+    {
+        return Some(("make_xlsx", serde_json::Value::Object(obj.clone())));
+    }
+    None
 }
 
 fn top_level_brace_spans(input: &str) -> Vec<(usize, usize)> {

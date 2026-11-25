@@ -345,3 +345,54 @@ fn empty_kb_search_returns_empty_and_concurrent_open_waits_for_write_lock() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn backfill_missing_vectors_populates_chunks_and_enables_hybrid_search() {
+    let dir = std::env::temp_dir().join(format!("sovereign_kb_backfill_{}", std::process::id()));
+    let db_path = dir.join("kb.sqlite");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Phase 1: ingest without embedder (FTS5 only); verify vector_count == 0 and backfill is a safe no-op.
+    {
+        let kb = SqliteKbStore::open(&db_path).expect("open kb without embedder");
+        kb.ingest_text(&KbDocInput {
+            title: "Pump Inspection".into(),
+            source_path: "reports/cav_check.txt".into(),
+            text: "Observed mild cavitation near impeller inlet vane.".into(),
+            page: Some(1),
+            requires_review: false,
+        })
+        .unwrap();
+        kb.ingest_text(&KbDocInput {
+            title: "Bearing Inspection".into(),
+            source_path: "reports/bearing_check.txt".into(),
+            text: "Drive-end bearing oil film temperature steady at 72 C.".into(),
+            page: Some(2),
+            requires_review: false,
+        })
+        .unwrap();
+
+        assert_eq!(kb.chunk_count().unwrap(), 2);
+        assert_eq!(kb.vector_count().unwrap(), 0);
+        assert_eq!(kb.backfill_missing_vectors(10).unwrap(), 0);
+        assert_eq!(kb.vector_count().unwrap(), 0);
+    }
+
+    // Phase 2: attach embedder and backfill in incremental batches of 1.
+    let kb_emb = SqliteKbStore::open(&db_path)
+        .expect("reopen kb with embedder")
+        .with_embedder(Arc::new(StaticTestEmbedder { dim: 4 }));
+    assert_eq!(kb_emb.backfill_missing_vectors(1).unwrap(), 1);
+    assert_eq!(kb_emb.vector_count().unwrap(), 1);
+    assert_eq!(kb_emb.backfill_missing_vectors(10).unwrap(), 1);
+    assert_eq!(kb_emb.vector_count().unwrap(), 2);
+    assert_eq!(kb_emb.backfill_missing_vectors(10).unwrap(), 0);
+
+    // Hybrid search combines FTS5 + backfilled cosine vector -> RRF score 2/61 for exact single-doc match.
+    let hits = kb_emb.search("cavitation", 5).unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].source_path, "reports/cav_check.txt");
+    assert!((hits[0].score - (2.0 / 61.0)).abs() < 1e-9);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

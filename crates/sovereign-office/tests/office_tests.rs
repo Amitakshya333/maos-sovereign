@@ -258,6 +258,7 @@ fn write_docx_with_table_png_escaping_and_space_path() {
             }],
             image_paths: vec![png_path.to_string_lossy().into_owned()],
         }],
+        sources: Vec::new(),
     };
 
     let artifact = writer.write_docx(&spec, &out).expect("write docx");
@@ -307,6 +308,7 @@ fn write_pptx_multi_slide_with_png_and_embedded_fallback() {
                 image_path: Some(png_path.to_string_lossy().into_owned()),
             },
         ],
+        sources: Vec::new(),
     };
 
     let artifact = writer.write_pptx(&spec, &out).expect("write pptx");
@@ -401,6 +403,7 @@ fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
                     tables: vec![],
                     image_paths: vec![corrupt_path.to_string_lossy().into_owned()],
                 }],
+                sources: Vec::new(),
             },
             &dir.join("out.docx"),
         )
@@ -416,6 +419,7 @@ fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
                     bullets: vec![],
                     image_path: Some(corrupt_path.to_string_lossy().into_owned()),
                 }],
+                sources: Vec::new(),
             },
             &dir.join("out.pptx"),
         )
@@ -459,6 +463,7 @@ fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
                     tables: vec![],
                     image_paths: vec![truncated_path.to_string_lossy().into_owned()],
                 }],
+                sources: Vec::new(),
             },
             &dir.join("trunc.docx"),
         )
@@ -480,6 +485,7 @@ fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
                     bullets: vec![],
                     image_path: Some(bad_idat_path.to_string_lossy().into_owned()),
                 }],
+                sources: Vec::new(),
             },
             &dir.join("bad_idat.pptx"),
         )
@@ -502,6 +508,7 @@ fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
                     }],
                     image_paths: vec![],
                 }],
+                sources: Vec::new(),
             },
             &empty_tbl_docx,
         )
@@ -584,6 +591,7 @@ fn write_pptx_supports_single_line_minified_xml_template() {
                         image_path: None,
                     },
                 ],
+                sources: Vec::new(),
             },
             &out_pptx,
         )
@@ -593,6 +601,73 @@ fn write_pptx_supports_single_line_minified_xml_template() {
     assert!(pres_rels.contains("slideMaster1.xml"));
     assert!(pres_rels.contains("slides/slide1.xml"));
     assert!(pres_rels.contains("slides/slide2.xml"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_docx_and_pptx_render_grounded_sources_and_requires_review_notices() {
+    use sovereign_types::SourceCitation;
+
+    let dir = temp_test_dir("grounded_sources");
+    let writer = SovereignOfficeWriter::default();
+
+    let sources = vec![
+        SourceCitation {
+            source_path: "demo/industrial/sop_pump_p12_monitoring.md".into(),
+            page: Some(1),
+            requires_review: false,
+        },
+        SourceCitation {
+            source_path: "demo/industrial/pump_p12_inspection_scan.png".into(),
+            page: None,
+            requires_review: true,
+        },
+    ];
+
+    let out_docx = dir.join("grounded.docx");
+    writer
+        .write_docx(
+            &DocxSpec {
+                title: "P-12 Audit".into(),
+                subtitle: None,
+                sections: vec![DocxSectionSpec {
+                    heading: "Findings".into(),
+                    paragraphs: vec!["Vibration warning threshold 4.5 mm/s.".into()],
+                    tables: vec![],
+                    image_paths: vec![],
+                }],
+                sources: sources.clone(),
+            },
+            &out_docx,
+        )
+        .unwrap();
+    validate_ooxml(&out_docx).unwrap();
+    let doc_xml = read_zip_text(&out_docx, "word/document.xml");
+    assert!(doc_xml.contains("Sources &amp; Verification"));
+    assert!(doc_xml.contains("sop_pump_p12_monitoring.md (p. 1)"));
+    assert!(doc_xml.contains("pump_p12_inspection_scan.png [REQUIRES REVIEW"));
+
+    let out_pptx = dir.join("grounded.pptx");
+    writer
+        .write_pptx(
+            &PptxSpec {
+                deck_title: "P-12 Brief".into(),
+                slides: vec![PptxSlideSpec {
+                    title: "Overview".into(),
+                    bullets: vec!["DE vibration exceeded 4.5 mm/s".into()],
+                    image_path: None,
+                }],
+                sources,
+            },
+            &out_pptx,
+        )
+        .unwrap();
+    validate_ooxml(&out_pptx).unwrap();
+    let slide2 = read_zip_text(&out_pptx, "ppt/slides/slide2.xml");
+    assert!(slide2.contains("Sources &amp; Verification"));
+    assert!(slide2.contains("sop_pump_p12_monitoring.md (p. 1)"));
+    assert!(slide2.contains("pump_p12_inspection_scan.png [REQUIRES REVIEW"));
 
     let _ = fs::remove_dir_all(&dir);
 }

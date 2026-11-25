@@ -23,9 +23,9 @@ pub use paths::{
 };
 pub use persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 pub use tools::{
-    consequential_risk, execute_tool_call, is_known_tool, is_tool_allowed,
-    tool_definitions_for_persona, ToolDependencies, ALL_TOOL_NAMES, MAX_KB_HIT_TEXT_CHARS,
-    MAX_KB_SEARCH_HITS, MAX_KB_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
+    consequential_risk, execute_tool_call, execute_tool_call_with_evidence, is_known_tool,
+    is_tool_allowed, tool_definitions_for_persona, RunEvidence, ToolDependencies, ALL_TOOL_NAMES,
+    MAX_KB_HIT_TEXT_CHARS, MAX_KB_SEARCH_HITS, MAX_KB_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
 };
 
 pub fn agent_stub_version() -> &'static str {

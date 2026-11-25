@@ -228,11 +228,21 @@ pub struct DocxSectionSpec {
     pub image_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCitation {
+    pub source_path: String,
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub requires_review: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocxSpec {
     pub title: String,
     pub subtitle: Option<String>,
     pub sections: Vec<DocxSectionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceCitation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -247,6 +257,8 @@ pub struct PptxSlideSpec {
 pub struct PptxSpec {
     pub deck_title: String,
     pub slides: Vec<PptxSlideSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceCitation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
