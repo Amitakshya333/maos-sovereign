@@ -197,13 +197,28 @@ mod tests {
         let _udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
 
         let status = monitor.snapshot(std::process::id());
-        assert_eq!(status, NetStatus::Clean);
+        if cfg!(any(windows, target_os = "linux")) {
+            assert_eq!(status, NetStatus::Clean);
+        } else {
+            assert!(
+                matches!(status, NetStatus::MonitorError(ref msg) if msg.contains("unavailable")),
+                "expected fail-closed MonitorError on unsupported OS, got {status:?}"
+            );
+        }
     }
 
     #[test]
     fn non_loopback_test_socket_reports_violation() {
         let _guard = SOCKET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let monitor = SovereignNetMonitor::new();
+        if !cfg!(any(windows, target_os = "linux")) {
+            let status = monitor.snapshot(std::process::id());
+            assert!(
+                matches!(status, NetStatus::MonitorError(ref msg) if msg.contains("unavailable")),
+                "expected fail-closed MonitorError on unsupported OS, got {status:?}"
+            );
+            return;
+        }
 
         // Spawn a short-lived thread attempting a TCP connect to RFC 5737 TEST-NET-1
         // (192.0.2.1:80). While the handshake is in SYN_SENT (or pending), the OS
