@@ -1,0 +1,9 @@
+#![forbid(unsafe_code)]
+
+//! MAOS Sovereign daemon, CLI wiring, and HTTP/SSE runtime.
+
+pub mod audit;
+pub mod bots;
+pub mod config;
+pub mod server;
+pub mod services;
