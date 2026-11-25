@@ -6,8 +6,11 @@ use sovereign_agent::{
     AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
     DEFAULT_APPROVAL_TIMEOUT,
 };
-use sovereign_ingest::{IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor, PdfiumExtractor};
-use sovereign_kb::{OnnxMiniLmEmbedder, SqliteKbStore};
+use sovereign_ingest::{
+    install_ocr_ort_environment, IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor,
+    PdfiumExtractor,
+};
+use sovereign_kb::{shared_ort_environment, OnnxMiniLmEmbedder, SqliteKbStore};
 use sovereign_llm::{
     GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig, SovereignVisionClient,
 };
@@ -22,11 +25,19 @@ pub struct LlmServices {
     pub has_vision: bool,
 }
 
+/// Ensure ONNX Runtime initializes once and is shared cleanly across `sovereign-kb` and `oar-ocr`.
+fn ensure_shared_ort_env() {
+    if let Ok(env) = shared_ort_environment() {
+        let _ = install_ocr_ort_environment(env.clone());
+    }
+}
+
 /// Open `<data_dir>/kb.sqlite` with `SqliteKbStore` and configured embedding paths.
 pub fn open_kb_store(cfg: &SovereignConfig) -> Result<Arc<SqliteKbStore>> {
+    ensure_shared_ort_env();
     let store = SqliteKbStore::open(cfg.kb_db_path())?;
     let store = if let Some(ref model_path) = cfg.embeddings_onnx_path {
-        let tok_path = model_path.parent().map(|d| d.join("tokenizer.json"));
+        let tok_path = cfg.resolved_embeddings_tokenizer_path();
         store.with_embedder(Arc::new(OnnxMiniLmEmbedder::new(
             Some(model_path.clone()),
             tok_path,
@@ -123,12 +134,7 @@ pub fn build_app_services(
     llm_override: Option<Arc<dyn AgentLlm>>,
 ) -> Result<AppServices> {
     let kb = open_kb_store(cfg)?;
-    if cfg
-        .embeddings_onnx_path
-        .as_ref()
-        .is_some_and(|p| p.is_file())
-        && tokio::runtime::Handle::try_current().is_ok()
-    {
+    if cfg.kb_mode() == "hybrid" && tokio::runtime::Handle::try_current().is_ok() {
         let kb_backfill = Arc::clone(&kb);
         tokio::task::spawn_blocking(move || {
             let mut total_backfilled = 0usize;
@@ -238,6 +244,7 @@ fn build_optional_pdf(cfg: &SovereignConfig) -> Option<Arc<dyn PdfExtractor>> {
 }
 
 fn build_optional_ocr(cfg: &SovereignConfig) -> Option<Arc<dyn OcrEngine>> {
+    ensure_shared_ort_env();
     let (Some(det), Some(rec), Some(dict)) = (
         cfg.ocr_det_model_path.as_ref(),
         cfg.ocr_rec_model_path.as_ref(),

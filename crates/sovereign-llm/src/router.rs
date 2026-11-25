@@ -18,13 +18,56 @@ pub fn route_task(
     if attachments.iter().any(|p| is_image_attachment(p)) {
         return TaskKind::Vision;
     }
-    if bot_default_role == Some(ModelRole::Vision) {
+
+    let lower = prompt.to_ascii_lowercase();
+    if is_visual_prompt(&lower) {
         return TaskKind::Vision;
     }
 
-    let lower = prompt.to_ascii_lowercase();
+    // Unattached Vision-bot turns that explicitly ask for KB/file/calc/doc text tools route to
+    // Reasoning so tool-heavy lookups avoid unnecessary VLM swaps while generic inspector prompts
+    // without image attachments still default to Vision.
+    if bot_default_role == Some(ModelRole::Vision) {
+        if attachments.is_empty() && has_explicit_text_tool_request(&lower) {
+            return TaskKind::Reasoning;
+        }
+        return TaskKind::Vision;
+    }
+
+    if bot_default_role == Some(ModelRole::Code) {
+        return TaskKind::Code;
+    }
+
+    if is_document_or_summary_prompt(&lower) && !has_explicit_code_execution_intent(&lower) {
+        return TaskKind::Reasoning;
+    }
+
     if contains_any(
         &lower,
+        &[
+            "python",
+            "script",
+            "code",
+            "rust",
+            "function",
+            "refactor",
+            "debug",
+            "regex",
+            "sql",
+            "formula",
+            "run_sandbox",
+            "diagnostic script",
+        ],
+    ) {
+        return TaskKind::Code;
+    }
+
+    TaskKind::Reasoning
+}
+
+fn is_visual_prompt(lower: &str) -> bool {
+    contains_any(
+        lower,
         &[
             "p&id",
             "p&id ",
@@ -38,33 +81,61 @@ pub fn route_task(
             "handwritten",
             "diagram",
         ],
-    ) {
-        return TaskKind::Vision;
-    }
+    )
+}
 
-    if bot_default_role == Some(ModelRole::Code)
-        || contains_any(
-            &lower,
-            &[
-                "python",
-                "script",
-                "code",
-                "rust",
-                "function",
-                "refactor",
-                "debug",
-                "regex",
-                "sql",
-                "formula",
-                "run_sandbox",
-                "diagnostic script",
-            ],
-        )
-    {
-        return TaskKind::Code;
-    }
+fn has_explicit_text_tool_request(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "kb_search",
+            "read_file",
+            "verify_calculation",
+            "make_docx",
+            "make_pptx",
+            "make_xlsx",
+        ],
+    )
+}
 
-    TaskKind::Reasoning
+fn is_document_or_summary_prompt(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "make_docx",
+            ".docx",
+            "word memo",
+            "word document",
+            "word report",
+            "docx memo",
+            "make_pptx",
+            ".pptx",
+            "powerpoint",
+            "slide deck",
+            "briefing deck",
+            "make_xlsx",
+            ".xlsx",
+            "spreadsheet",
+            "excel workbook",
+            "executive summary",
+            "summarize",
+            "summarise",
+        ],
+    )
+}
+
+fn has_explicit_code_execution_intent(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "run_sandbox",
+            "write a python",
+            "python script",
+            "diagnostic script",
+            "write a rust",
+            "refactor",
+        ],
+    )
 }
 
 /// Resolve the target [`ModelEntry`] for a routed [`TaskKind`].

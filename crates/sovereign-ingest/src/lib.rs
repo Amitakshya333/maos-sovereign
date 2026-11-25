@@ -7,7 +7,10 @@ pub mod pipeline;
 mod temp;
 pub mod vlm;
 
-pub use ocr::{OarOcrConfig, OarOcrEngine, DEFAULT_DET_LIMIT_SIDE_LEN, DEFAULT_DET_UNCLIP_RATIO};
+pub use ocr::{
+    install_ocr_ort_environment, OarOcrConfig, OarOcrEngine, DEFAULT_DET_LIMIT_SIDE_LEN,
+    DEFAULT_DET_UNCLIP_RATIO,
+};
 pub use pdf::{
     PdfExtractor, PdfPageContent, PdfiumExtractor, DEFAULT_RENDER_TARGET_WIDTH,
     DEFAULT_SPARSE_TEXT_THRESHOLD,

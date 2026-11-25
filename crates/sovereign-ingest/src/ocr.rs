@@ -66,6 +66,12 @@ impl OarOcrConfig {
     }
 }
 
+/// Install an application-owned ONNX Runtime environment into `oar-ocr` so OCR and KB
+/// embeddings share the single allowed process-wide ORT environment.
+pub fn install_ocr_ort_environment(env: ort::environment::Environment) -> bool {
+    oar_ocr::core::inference::set_ort_environment(env).is_ok()
+}
+
 /// Local PP-OCRv5 text detector + recognizer backed by `oar-ocr`.
 pub struct OarOcrEngine {
     ocr: OAROCR,

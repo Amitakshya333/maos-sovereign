@@ -660,3 +660,197 @@ fn stage0_held_out_eval_against_real_demo_industrial_corpus() {
         recall * 100.0
     );
 }
+
+#[test]
+fn onnx_embedder_fails_gracefully_when_tokenizer_or_model_missing() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "sovereign_onnx_missing_{}_{nanos}",
+        std::process::id(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_model = dir.join("model.onnx");
+    std::fs::write(&fake_model, b"not-an-onnx-file").unwrap();
+    let emb = sovereign_kb::OnnxMiniLmEmbedder::new(Some(fake_model), None);
+    let err = emb.embed("pump vibration warning").unwrap_err();
+    assert!(matches!(
+        err,
+        sovereign_types::SovereignError::Unavailable(_)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local Stage 0 ONNX MiniLM weights and C:\\maos\\demo\\industrial corpus"]
+fn stage0_real_onnx_minilm_hybrid_eval_against_demo_industrial_corpus() {
+    let profile = std::env::var("USERPROFILE").expect("USERPROFILE set on Windows host");
+    let model = std::path::PathBuf::from(&profile)
+        .join(".cache\\maos-models\\embeddings\\all-MiniLM-L6-v2\\model.onnx");
+    let tok = std::path::PathBuf::from(&profile)
+        .join(".cache\\maos-models\\embeddings\\all-MiniLM-L6-v2\\tokenizer.json");
+    assert!(
+        model.is_file(),
+        "missing ONNX MiniLM at {}",
+        model.display()
+    );
+    assert!(tok.is_file(), "missing tokenizer.json at {}", tok.display());
+
+    let embedder = Arc::new(sovereign_kb::OnnxMiniLmEmbedder::new(
+        Some(model),
+        Some(tok),
+    ));
+    let v1 = embedder
+        .embed("Pump P-12 drive-end bearing vibration RMS threshold 4.5 mm/s")
+        .expect("real MiniLM embedding");
+    assert_eq!(v1.len(), 384, "all-MiniLM-L6-v2 must output 384 dims");
+    let norm = v1.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!(
+        (norm - 1.0).abs() < 1e-3,
+        "MiniLM vector should be L2-normalized, got norm={norm}"
+    );
+
+    // 1. Evaluate real ONNX MiniLM hybrid search across the 30 industrial benchmark queries
+    let bench_kb = SqliteKbStore::open_in_memory()
+        .unwrap()
+        .with_embedder(Arc::clone(&embedder) as Arc<dyn Embedder>);
+    ingest_industrial_eval_corpus(&bench_kb);
+    assert_eq!(
+        bench_kb.vector_count().unwrap(),
+        bench_kb.chunk_count().unwrap()
+    );
+    let bench_recall = measure_recall_at_5(&bench_kb, "real_onnx_minilm_30q");
+    assert!(
+        bench_recall >= 0.90,
+        "real ONNX MiniLM 30Q recall@5 dropped to {:.1}%",
+        bench_recall * 100.0
+    );
+
+    // 2. Evaluate real ONNX MiniLM hybrid search across real C:\maos\demo\industrial held-out queries
+    let demo_dir = std::path::Path::new(r"C:\maos\demo\industrial");
+    assert!(demo_dir.is_dir(), "missing C:\\maos\\demo\\industrial");
+    let real_kb = SqliteKbStore::open_in_memory()
+        .unwrap()
+        .with_embedder(embedder);
+    let mut stack = vec![demo_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&p).unwrap();
+            let rel = format!(
+                "industrial/{}",
+                p.strip_prefix(demo_dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+            real_kb
+                .ingest_text(&KbDocInput {
+                    title: p.file_name().unwrap().to_string_lossy().into_owned(),
+                    source_path: rel,
+                    text: raw,
+                    page: None,
+                    requires_review: false,
+                })
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        real_kb.vector_count().unwrap(),
+        real_kb.chunk_count().unwrap()
+    );
+    let held_out = [
+        (
+            "How fast did Pump P-12 sample telemetry record rows",
+            &["industrial/pump_p12_vibration_log.csv"][..],
+        ),
+        (
+            "Drive-end bearing metal alarm temperature limit Celsius",
+            &[
+                "industrial/sop_pump_p12_monitoring.md",
+                "industrial/safety_thresholds.json",
+            ][..],
+        ),
+        (
+            "Oil cooler fouling outlet differential temperature finding",
+            &[
+                "industrial/maintenance_report.txt",
+                "industrial/generated/hx201_lube_oil_cooler_log.md",
+            ][..],
+        ),
+        (
+            "Seal weep observed recheck in 1 hour maintenance note",
+            &["industrial/maintenance_report_p12.txt"][..],
+        ),
+        (
+            "T-07 vibration log baseline sensor comparison",
+            &[
+                "industrial/turbine_vibration_log.csv",
+                "industrial/sop_turbine_vibration_monitoring.md",
+                "industrial/maintenance_report.txt",
+            ][..],
+        ),
+        (
+            "Sensor export rows anomalous bearing temp values",
+            &[
+                "industrial/pump_p12_vibration_log.csv",
+                "industrial/expected_findings.json",
+                "industrial/ground_truth.json",
+            ][..],
+        ),
+        (
+            "Regulatory disclaimer not a certified standard",
+            &[
+                "industrial/sop_pump_p12_monitoring.md",
+                "industrial/sop_turbine_vibration_monitoring.md",
+            ][..],
+        ),
+        (
+            "Expected anomalies count critical rows summary",
+            &[
+                "industrial/expected_findings.json",
+                "industrial/ground_truth.json",
+            ][..],
+        ),
+        (
+            "Turbine maintenance report heat exchanger findings",
+            &["industrial/maintenance_report.txt"][..],
+        ),
+        (
+            "Safety thresholds warning and critical bounds JSON",
+            &["industrial/safety_thresholds.json"][..],
+        ),
+    ];
+    let mut hits = 0usize;
+    for (idx, (q, expected)) in held_out.iter().enumerate() {
+        let res = real_kb.search(q, 5).unwrap();
+        let top: BTreeSet<&str> = res.iter().map(|h| h.source_path.as_str()).collect();
+        if expected.iter().any(|e| top.contains(*e)) {
+            hits += 1;
+        } else {
+            eprintln!(
+                "[real_onnx_minilm_held_out] MISS Q{} '{q}': got {top:?}",
+                idx + 1
+            );
+        }
+    }
+    eprintln!(
+        "[real_onnx_minilm_held_out] recall@5 = {hits}/{} ({:.1}%)",
+        held_out.len(),
+        (hits as f64 / held_out.len() as f64) * 100.0
+    );
+}

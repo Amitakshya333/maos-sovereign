@@ -387,7 +387,7 @@ impl SqliteKbStore {
         let fts_hits = search_fts_cascaded(&conn, query, candidate_limit)?;
 
         let vec_hits = match query_vec {
-            Some(qv) if !qv.is_empty() => search_vectors_inner(&conn, qv, candidate_limit)?,
+            Some(qv) if !qv.is_empty() => search_vectors_inner(&conn, qv, limit)?,
             _ => Vec::new(),
         };
 

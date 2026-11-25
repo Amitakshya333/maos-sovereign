@@ -838,3 +838,99 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
     assert_eq!(bare_docx.tool_calls[0].name, "make_docx");
     assert_eq!(bare_docx.tool_calls[0].arguments["title"], "p12_memo");
 }
+
+#[tokio::test]
+async fn reasoning_model_routes_docs_summaries_and_unattached_kb_with_at_most_one_swap() {
+    let mut reg = sample_registry(Path::new("."));
+    reg.reasoning = Some(ModelEntry {
+        id: "qwen2.5-7b-instruct".into(),
+        role: ModelRole::Reasoning,
+        model_path: Path::new("qwen2.5-7b-instruct.gguf").to_path_buf(),
+        size_bytes: None,
+        sha256: None,
+        mmproj_path: None,
+        mmproj_size_bytes: None,
+        mmproj_sha256: None,
+    });
+
+    // Summary/deliverable prompts stay on Reasoning even if they mention "formula" or "script",
+    // and unattached Vision-bot kb_search lookups avoid a pointless VLM swap.
+    let docx_heavy =
+        "Summarize Pump P-12 vibration thresholds, include the RMS calculation formula, and produce a Word memo using make_docx.";
+    assert_eq!(
+        route_task(docx_heavy, &[], Some(ModelRole::Reasoning)),
+        TaskKind::Reasoning
+    );
+    assert_eq!(
+        select_model_for_task(TaskKind::Reasoning, &reg).unwrap().id,
+        "qwen2.5-7b-instruct"
+    );
+    assert_eq!(
+        route_task(
+            "Use kb_search for 'pump_p12_inspection_scan' and note whether requires_review is true.",
+            &[],
+            Some(ModelRole::Vision),
+        ),
+        TaskKind::Reasoning
+    );
+    assert_eq!(
+        route_task(
+            "Summarize P-12 logs.",
+            &["scan.png".into()],
+            Some(ModelRole::Reasoning),
+        ),
+        TaskKind::Vision
+    );
+
+    let backend = Arc::new(MockBackend::new(0));
+    let state = Arc::clone(&backend.state);
+    let coord = GpuCoordinator::new(reg, backend);
+    let msg = |text: &str| {
+        vec![ChatMessage {
+            role: ChatRole::User,
+            content: text.to_owned(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            images: Vec::new(),
+        }]
+    };
+
+    // Start with Code model resident, then execute a 3-turn docx-heavy workflow.
+    coord
+        .complete(
+            ModelRole::Code,
+            JobPriority::Interactive,
+            msg("python helper"),
+            CompletionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let role = ModelRole::from(route_task(docx_heavy, &[], Some(ModelRole::Reasoning)));
+    for turn in ["step1:kb_search", "step2:make_docx", "step3:summary"] {
+        let out = coord
+            .complete(
+                role,
+                JobPriority::Interactive,
+                msg(turn),
+                CompletionOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.model, "qwen2.5-7b-instruct");
+    }
+
+    let events = state.lock().unwrap().events.clone();
+    let starts_after_code: Vec<&str> = events
+        .iter()
+        .skip_while(|e| *e != "run:qwen2.5-coder-7b:python helper")
+        .skip(1)
+        .filter(|e| e.starts_with("start:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        starts_after_code,
+        vec!["start:qwen2.5-7b-instruct"],
+        "docx-heavy workflow must perform at most 1 swap into Reasoning model: {events:?}"
+    );
+    coord.shutdown().await;
+}

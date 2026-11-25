@@ -67,6 +67,7 @@ impl AgentAuditSink for SafetyAuditSink {
 enum ScriptStep {
     Respond(CompletionResponse),
     SleepThenRespond(Duration, CompletionResponse),
+    Fail(String),
 }
 
 struct ScriptedLlm {
@@ -114,6 +115,7 @@ impl AgentLlm for ScriptedLlm {
                 tokio::time::sleep(dur).await;
                 r
             }
+            ScriptStep::Fail(msg) => return Err(SovereignError::Internal(msg)),
         };
         if !resp.content.is_empty() {
             let _ = delta_tx.send(resp.content.clone());
@@ -1803,4 +1805,139 @@ async fn kb_search_nudge_prompts_once_when_explicitly_requested_tool_skipped() {
     assert_eq!(tools_seen, vec!["kb_search"]);
     assert!(summary.unwrap().contains("requires_review"));
     assert_eq!(llm.seen_messages.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn loop_recovers_after_failed_docx_schema_and_malformed_streamed_pptx_json() {
+    let mut tmp = TempDirGuard::new("doc_recovery");
+    let (deps, audit, _artifacts) = setup_deps(&mut tmp);
+    let persona = AgentPersona {
+        tools: vec!["kb_search".into(), "make_docx".into(), "make_pptx".into()],
+        ..AgentPersona::default()
+    };
+
+    // 1. Malformed streamed tool JSON recovers via one retry, and make_pptx normalizes aliases.
+    let llm_pptx = ScriptedLlm::from_steps(vec![
+        ScriptStep::Fail(
+            "invalid JSON arguments for tool 'make_pptx': EOF while parsing a string at line 1 column 387"
+                .into(),
+        ),
+        ScriptStep::Respond(CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_pptx_ok".into(),
+                name: "make_pptx".into(),
+                arguments: serde_json::json!({
+                    "title": "P-12 Supervisor Brief",
+                    "slides": [{"heading": "Overview", "content": "Line A\nLine B", "image_path": ""}],
+                    "sources": ["industrial/p12_sop.md"]
+                }),
+            }],
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("tool_calls".into()),
+        }),
+        ScriptStep::Respond(CompletionResponse {
+            content: "Created Supervisor Brief deck.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("stop".into()),
+        }),
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(persona.clone(), "Build a brief deck via make_pptx."),
+        llm_pptx,
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+    let mut pptx_ids = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => pptx_ids.push(art.id),
+            AgentEvent::Error { code, message } => {
+                panic!("unexpected pptx error {code}: {message}")
+            }
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+    assert_eq!(pptx_ids.len(), 1);
+    assert!(pptx_ids[0].starts_with("art_pptx_"));
+
+    // 2. Failed make_docx call must NOT block deliverable_nudge if the model next emits prose.
+    let llm_docx = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_docx_bad".into(),
+                name: "make_docx".into(),
+                arguments: serde_json::json!({ "title": "Broken", "sections": "not-an-array" }),
+            }],
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "### Memo draft in prose instead of calling make_docx.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_docx_fixed".into(),
+                name: "make_docx".into(),
+                arguments: serde_json::json!({
+                    "filename": "p12_memo.docx",
+                    "sections": [{"title": "Thresholds", "bullets": "Warning 4.5 mm/s"}]
+                }),
+            }],
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Generated p12_memo.docx.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals2 = Arc::new(ApprovalHub::new());
+    let approver2 = Arc::clone(&approvals2);
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let h2 = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(persona, "Produce a Word memo using make_docx."),
+        llm_docx,
+        Arc::clone(&deps),
+        approvals2,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx2,
+        CancelSignal::new(),
+    ));
+    let mut docx_ids = Vec::new();
+    while let Some(ev) = rx2.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver2.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => docx_ids.push(art.id),
+            AgentEvent::Error { code, message } => {
+                panic!("unexpected docx error {code}: {message}")
+            }
+            _ => {}
+        }
+    }
+    h2.await.unwrap();
+    assert_eq!(docx_ids.len(), 1);
+    assert!(docx_ids[0].starts_with("art_docx_"));
 }
