@@ -1,20 +1,67 @@
 use crate::pdf::{PdfExtractor, DEFAULT_SPARSE_TEXT_THRESHOLD};
 use crate::temp::TempWorkDir;
 use crate::vlm::{classify_drawing, format_vlm_kb_text, tile_and_describe_drawing};
+use serde::{Deserialize, Serialize};
 use sovereign_types::{KbDocInput, KbStore, OcrEngine, Result, SovereignError, VisionClient};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Machine-readable warning code emitted when a drawing/P&ID is ingested via OCR
+/// fallback because no Vision LLM client was available.
+pub const WARNING_VISION_UNAVAILABLE: &str = "vision_unavailable";
+
+/// Outcome for a single attempted file inside [`IngestReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileIngestStatus {
+    Ok { doc_ids: Vec<String> },
+    Failed { reason: String },
+}
+
+/// Per-file outcome record produced during ingestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIngestRecord {
+    pub path: PathBuf,
+    pub status: FileIngestStatus,
+}
+
+/// Summary of a file that failed to ingest during a batch directory run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedFile {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+/// Non-fatal ingestion warning (e.g. `"vision_unavailable"` OCR degradation on a drawing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestWarning {
+    pub path: PathBuf,
+    pub page: Option<u32>,
+    pub code: String,
+    pub message: String,
+}
+
 /// Summary of an ingestion run for a file or directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestReport {
     pub ingested_docs: usize,
     pub requires_review_count: usize,
     pub doc_ids: Vec<String>,
     pub skipped_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub failed_files: Vec<FailedFile>,
+    #[serde(default)]
+    pub file_outcomes: Vec<FileIngestRecord>,
+    #[serde(default)]
+    pub warnings: Vec<IngestWarning>,
 }
 
 impl IngestReport {
+    /// Returns `true` if `warnings` contains at least one warning with the given `code`.
+    pub fn has_warning(&self, code: &str) -> bool {
+        self.warnings.iter().any(|w| w.code == code)
+    }
+
     fn record_doc(&mut self, doc_id: String, requires_review: bool) {
         self.ingested_docs += 1;
         if requires_review {
@@ -28,7 +75,15 @@ impl IngestReport {
         self.requires_review_count += other.requires_review_count;
         self.doc_ids.extend(other.doc_ids);
         self.skipped_files.extend(other.skipped_files);
+        self.failed_files.extend(other.failed_files);
+        self.file_outcomes.extend(other.file_outcomes);
+        self.warnings.extend(other.warnings);
     }
+}
+
+struct PreparedVisualDoc {
+    doc: KbDocInput,
+    warning: Option<IngestWarning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,13 +143,28 @@ impl IngestPipeline {
         self
     }
 
+    pub fn with_optional_ocr(mut self, ocr: Option<Arc<dyn OcrEngine>>) -> Self {
+        self.ocr = ocr;
+        self
+    }
+
     pub fn with_pdf(mut self, pdf: Arc<dyn PdfExtractor>) -> Self {
         self.pdf = Some(pdf);
         self
     }
 
+    pub fn with_optional_pdf(mut self, pdf: Option<Arc<dyn PdfExtractor>>) -> Self {
+        self.pdf = pdf;
+        self
+    }
+
     pub fn with_vision(mut self, vision: Arc<dyn VisionClient>) -> Self {
         self.vision = Some(vision);
+        self
+    }
+
+    pub fn with_optional_vision(mut self, vision: Option<Arc<dyn VisionClient>>) -> Self {
+        self.vision = vision;
         self
     }
 
@@ -120,6 +190,10 @@ impl IngestPipeline {
     }
 
     /// Recursively ingest all supported files under `dir`.
+    ///
+    /// Per-file errors are recorded in [`IngestReport::failed_files`] and
+    /// [`IngestReport::file_outcomes`] without aborting healthy files in the batch.
+    /// Returns `Err(...)` only when zero files were indexed across the directory.
     pub async fn ingest_dir(&self, dir: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
         if !dir.is_dir() {
             return Err(SovereignError::Io(format!(
@@ -155,18 +229,63 @@ impl IngestPipeline {
         files.sort();
 
         let mut report = IngestReport::default();
+        let mut all_unavailable = true;
         for file_path in files {
             if classify_extension(&file_path) == FileKind::Unsupported {
                 report.skipped_files.push(file_path);
                 continue;
             }
-            let sub = self.ingest_file(&file_path, kb).await?;
-            report.merge(sub);
+            match self.ingest_file(&file_path, kb).await {
+                Ok(sub) => report.merge(sub),
+                Err(err) => {
+                    if !matches!(err, SovereignError::Unavailable(_)) {
+                        all_unavailable = false;
+                    }
+                    let reason = err.to_string();
+                    tracing::warn!(
+                        path = %file_path.display(),
+                        error = %reason,
+                        "failed to ingest file in batch; continuing remaining files"
+                    );
+                    report.failed_files.push(FailedFile {
+                        path: file_path.clone(),
+                        reason: reason.clone(),
+                    });
+                    report.file_outcomes.push(FileIngestRecord {
+                        path: file_path,
+                        status: FileIngestStatus::Failed { reason },
+                    });
+                }
+            }
         }
+
+        if report.ingested_docs == 0 {
+            if let Some(first_failure) = report.failed_files.first() {
+                let summary = format!(
+                    "0 files indexed from {}; {} file(s) failed (first: {}: {})",
+                    dir.display(),
+                    report.failed_files.len(),
+                    first_failure.path.display(),
+                    first_failure.reason
+                );
+                if all_unavailable {
+                    return Err(SovereignError::Unavailable(summary));
+                }
+                return Err(SovereignError::Io(summary));
+            }
+            return Err(SovereignError::InvalidInput(format!(
+                "no indexable files ingested from {} (skipped {} unsupported file(s))",
+                dir.display(),
+                report.skipped_files.len()
+            )));
+        }
+
         Ok(report)
     }
 
     /// Ingest a single file according to its extension and content.
+    ///
+    /// Single-file errors always bubble up as `Err(...)`.
     pub async fn ingest_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
         if !path.is_file() {
             return Err(SovereignError::Io(format!(
@@ -175,15 +294,25 @@ impl IngestPipeline {
             )));
         }
 
-        match classify_extension(path) {
-            FileKind::Text => self.ingest_text_file(path, kb),
-            FileKind::Image => self.ingest_image_file(path, kb).await,
-            FileKind::Pdf => self.ingest_pdf_file(path, kb).await,
-            FileKind::Unsupported => Err(SovereignError::InvalidInput(format!(
-                "unsupported file type for ingestion: {}",
-                path.display()
-            ))),
-        }
+        let mut report = match classify_extension(path) {
+            FileKind::Text => self.ingest_text_file(path, kb)?,
+            FileKind::Image => self.ingest_image_file(path, kb).await?,
+            FileKind::Pdf => self.ingest_pdf_file(path, kb).await?,
+            FileKind::Unsupported => {
+                return Err(SovereignError::InvalidInput(format!(
+                    "unsupported file type for ingestion: {}",
+                    path.display()
+                )));
+            }
+        };
+
+        report.file_outcomes.push(FileIngestRecord {
+            path: path.to_path_buf(),
+            status: FileIngestStatus::Ok {
+                doc_ids: report.doc_ids.clone(),
+            },
+        });
+        Ok(report)
     }
 
     fn ingest_text_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
@@ -205,7 +334,14 @@ impl IngestPipeline {
     }
 
     async fn ingest_image_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
-        self.ingest_visual_asset(path, path, None, None, kb).await
+        let prepared = self.prepare_visual_asset(path, path, None, None).await?;
+        let doc_id = kb.ingest_text(&prepared.doc)?;
+        let mut report = IngestReport::default();
+        report.record_doc(doc_id, prepared.doc.requires_review);
+        if let Some(warning) = prepared.warning {
+            report.warnings.push(warning);
+        }
+        Ok(report)
     }
 
     async fn ingest_pdf_file(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
@@ -219,7 +355,8 @@ impl IngestPipeline {
         let source_path = path.to_string_lossy().into_owned();
         let base_title = file_title(path);
 
-        let mut report = IngestReport::default();
+        // Prepare all pages before writing to KB so a failed page does not half-ingest the PDF.
+        let mut prepared_pages = Vec::with_capacity(pages.len());
         for page in pages {
             if let Some(rendered_png) = page.rendered_image_path.as_deref() {
                 let prefix = if page.text.trim().is_empty() {
@@ -227,34 +364,44 @@ impl IngestPipeline {
                 } else {
                     Some(page.text.as_str())
                 };
-                let page_report = self
-                    .ingest_visual_asset(path, rendered_png, Some(page.page_number), prefix, kb)
+                let prepared = self
+                    .prepare_visual_asset(path, rendered_png, Some(page.page_number), prefix)
                     .await?;
-                report.merge(page_report);
+                prepared_pages.push(prepared);
             } else {
-                let doc = KbDocInput {
-                    title: format!("{base_title} (page {})", page.page_number),
-                    source_path: source_path.clone(),
-                    text: page.text,
-                    page: Some(page.page_number),
-                    requires_review: false,
-                };
-                let doc_id = kb.ingest_text(&doc)?;
-                report.record_doc(doc_id, false);
+                prepared_pages.push(PreparedVisualDoc {
+                    doc: KbDocInput {
+                        title: format!("{base_title} (page {})", page.page_number),
+                        source_path: source_path.clone(),
+                        text: page.text,
+                        page: Some(page.page_number),
+                        requires_review: false,
+                    },
+                    warning: None,
+                });
+            }
+        }
+
+        let mut report = IngestReport::default();
+        for prepared in prepared_pages {
+            let requires_review = prepared.doc.requires_review;
+            let doc_id = kb.ingest_text(&prepared.doc)?;
+            report.record_doc(doc_id, requires_review);
+            if let Some(warning) = prepared.warning {
+                report.warnings.push(warning);
             }
         }
 
         Ok(report)
     }
 
-    async fn ingest_visual_asset(
+    async fn prepare_visual_asset(
         &self,
         logical_source_path: &Path,
         image_path: &Path,
         page: Option<u32>,
         extra_text: Option<&str>,
-        kb: &dyn KbStore,
-    ) -> Result<IngestReport> {
+    ) -> Result<PreparedVisualDoc> {
         let ocr = self
             .ocr
             .as_deref()
@@ -270,40 +417,80 @@ impl IngestPipeline {
         };
         let source_path = logical_source_path.to_string_lossy().into_owned();
 
+        let mut warning = None;
         let (text, requires_review) = if classification.is_drawing {
-            let vision = self.vision.as_deref().ok_or_else(|| {
-                SovereignError::Unavailable(format!(
-                    "VisionClient is required for drawing/P&ID VLM tiling on {}",
-                    logical_source_path.display()
-                ))
-            })?;
-            let merged = tile_and_describe_drawing(image_path, vision, None).await?;
-            let mut body = format_vlm_kb_text(&merged, &ocr_out.full_text);
-            if let Some(prefix) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
-                body = format!("{prefix}\n\n{body}");
-            }
-            (body, true)
-        } else {
-            let body = match extra_text.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(prefix) if !ocr_out.full_text.trim().is_empty() => {
-                    format!("{prefix}\n\n{}", ocr_out.full_text)
-                }
-                Some(prefix) => prefix.to_string(),
-                None => ocr_out.full_text,
+            let vlm_attempt = match self.vision.as_deref() {
+                Some(vision) => match tile_and_describe_drawing(image_path, vision, None).await {
+                    Ok(merged) => Ok(merged),
+                    Err(SovereignError::Unavailable(reason)) => Err(reason),
+                    Err(err) => return Err(err),
+                },
+                None => Err("VisionClient is not configured".to_string()),
             };
+
+            match vlm_attempt {
+                Ok(merged) => {
+                    let mut body = format_vlm_kb_text(&merged, &ocr_out.full_text);
+                    if let Some(prefix) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
+                        body = format!("{prefix}\n\n{body}");
+                    }
+                    (body, true)
+                }
+                Err(reason) => {
+                    let message = format!(
+                        "{WARNING_VISION_UNAVAILABLE}: degraded drawing {} to OCR-only text ({reason})",
+                        logical_source_path.display()
+                    );
+                    tracing::warn!(
+                        path = %logical_source_path.display(),
+                        page = ?page,
+                        code = WARNING_VISION_UNAVAILABLE,
+                        "{message}"
+                    );
+                    warning = Some(IngestWarning {
+                        path: logical_source_path.to_path_buf(),
+                        page,
+                        code: WARNING_VISION_UNAVAILABLE.to_string(),
+                        message,
+                    });
+                    (
+                        format_ocr_drawing_fallback(&ocr_out.full_text, extra_text),
+                        true,
+                    )
+                }
+            }
+        } else {
+            let body = combine_text_with_prefix(extra_text, &ocr_out.full_text);
             (body, false)
         };
 
-        let doc = KbDocInput {
-            title,
-            source_path,
-            text,
-            page,
-            requires_review,
-        };
-        let doc_id = kb.ingest_text(&doc)?;
-        let mut report = IngestReport::default();
-        report.record_doc(doc_id, requires_review);
-        Ok(report)
+        Ok(PreparedVisualDoc {
+            doc: KbDocInput {
+                title,
+                source_path,
+                text,
+                page,
+                requires_review,
+            },
+            warning,
+        })
+    }
+}
+
+fn combine_text_with_prefix(extra_text: Option<&str>, ocr_text: &str) -> String {
+    match extra_text.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prefix) if !ocr_text.trim().is_empty() => format!("{prefix}\n\n{ocr_text}"),
+        Some(prefix) => prefix.to_string(),
+        None => ocr_text.to_string(),
+    }
+}
+
+fn format_ocr_drawing_fallback(ocr_text: &str, extra_text: Option<&str>) -> String {
+    let combined = combine_text_with_prefix(extra_text, ocr_text);
+    let header = "[OCR fallback (vision_unavailable): drawing/P&ID not inspected by VLM; requires manual review]";
+    if combined.trim().is_empty() {
+        format!("{header}\nNo OCR text was extracted.")
+    } else {
+        format!("{header}\n\n{combined}")
     }
 }

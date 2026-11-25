@@ -150,6 +150,7 @@ pub(crate) fn write_docx_impl(
     entries.extend(new_media_entries);
 
     let out_bytes = pack_zip_entries(&entries)?;
+    crate::validate_ooxml_bytes(&out_bytes)?;
     artifact_from_bytes(ArtifactKind::Docx, out, &out_bytes)
 }
 
@@ -165,6 +166,9 @@ fn render_paragraph(text: &str, style: Option<&str>) -> String {
 }
 
 fn render_table(table: &TableSpec) -> String {
+    if table.headers.is_empty() && table.rows.is_empty() {
+        return String::new();
+    }
     let col_count = table
         .headers
         .len()

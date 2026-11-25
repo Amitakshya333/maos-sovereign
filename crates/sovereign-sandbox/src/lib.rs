@@ -42,6 +42,11 @@ impl Sandbox for SovereignSandbox {
                 "sandbox command must not be empty".into(),
             ));
         }
+        if workdir.as_os_str().is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "sandbox workdir must not be empty".into(),
+            ));
+        }
 
         #[cfg(windows)]
         {
