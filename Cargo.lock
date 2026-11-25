@@ -2544,6 +2544,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sovereign-kb",
  "sovereign-types",
  "tokio",
  "tracing",

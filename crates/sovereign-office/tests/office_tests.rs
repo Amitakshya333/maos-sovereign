@@ -374,3 +374,75 @@ fn validate_ooxml_rejects_broken_target_and_malformed_xml() {
     ]);
     assert!(validate_ooxml_bytes(&bad_xml_zip).is_err());
 }
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
+    assert_send_sync::<SovereignOfficeWriter>();
+
+    let dir = temp_test_dir("edge_cases");
+    let writer = SovereignOfficeWriter::default();
+
+    // Corrupt PNG (zero IHDR CRC, mirroring C:\maos\demo\industrial\images\pid_drawing.png)
+    let mut corrupt_png = make_test_png_bytes();
+    corrupt_png[29..33].copy_from_slice(&0u32.to_be_bytes());
+    let corrupt_path = dir.join("corrupt.png");
+    fs::write(&corrupt_path, &corrupt_png).unwrap();
+
+    let docx_err = writer
+        .write_docx(
+            &DocxSpec {
+                title: "Bad Img".into(),
+                subtitle: None,
+                sections: vec![DocxSectionSpec {
+                    heading: "S1".into(),
+                    paragraphs: vec![],
+                    tables: vec![],
+                    image_paths: vec![corrupt_path.to_string_lossy().into_owned()],
+                }],
+            },
+            &dir.join("out.docx"),
+        )
+        .expect_err("corrupt PNG IHDR CRC must be rejected by write_docx");
+    assert!(docx_err.to_string().to_ascii_lowercase().contains("crc"));
+
+    let pptx_err = writer
+        .write_pptx(
+            &PptxSpec {
+                deck_title: "Bad Img".into(),
+                slides: vec![PptxSlideSpec {
+                    title: "S1".into(),
+                    bullets: vec![],
+                    image_path: Some(corrupt_path.to_string_lossy().into_owned()),
+                }],
+            },
+            &dir.join("out.pptx"),
+        )
+        .expect_err("corrupt PNG IHDR CRC must be rejected by write_pptx");
+    assert!(pptx_err.to_string().to_ascii_lowercase().contains("crc"));
+
+    let xlsx_err = writer
+        .write_xlsx(
+            &XlsxSpec {
+                sheet_name: "Data".into(),
+                headers: vec!["A".into(), "B".into()],
+                rows: vec![vec![json!(1), json!(2)]],
+                chart: Some(XlsxChartSpec {
+                    title: "Empty".into(),
+                    chart_type: "line".into(),
+                    x_axis: "X".into(),
+                    y_axis: "Y".into(),
+                    series: vec![],
+                }),
+            },
+            &dir.join("empty_series.xlsx"),
+        )
+        .expect_err("empty chart series must be rejected");
+    assert!(matches!(
+        xlsx_err,
+        sovereign_types::SovereignError::InvalidInput(_)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

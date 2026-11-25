@@ -183,6 +183,7 @@ pub(crate) fn write_pptx_impl(
     entries[ct_idx].1 = updated_ct.into_bytes();
 
     let out_bytes = pack_zip_entries(&entries)?;
+    crate::validate_ooxml_bytes(&out_bytes)?;
     artifact_from_bytes(ArtifactKind::Pptx, out, &out_bytes)
 }
 

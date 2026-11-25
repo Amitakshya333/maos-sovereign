@@ -7,8 +7,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_SUCCESS, FALSE, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_ACCESS_DENIED,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, FALSE, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
@@ -35,7 +36,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -104,38 +105,51 @@ struct AppContainerProfile {
     sid: PSID,
 }
 
+const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+
 impl AppContainerProfile {
     fn create_unique() -> Result<Self> {
-        let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .subsec_nanos();
-        // Profile name limit is 64 chars.
-        let name = format!("MaosSovereign.{pid}.{seq}.{ts:08x}");
-        let name_w = wide(&name);
-        let display_w = wide("MAOS Sovereign Sandbox");
-        let desc_w = wide("Zero-capability per-run AppContainer");
+            .as_nanos();
+        for _attempt in 0..4 {
+            let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            // Profile name limit is 64 chars.
+            let name = format!(
+                "MaosSovereign.{pid}.{seq}.{:08x}",
+                (ts & 0xFFFF_FFFF) as u32
+            );
+            let name_w = wide(&name);
+            let display_w = wide("MAOS Sovereign Sandbox");
+            let desc_w = wide("Zero-capability per-run AppContainer");
 
-        let mut sid: PSID = ptr::null_mut();
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                name_w.as_ptr(),
-                display_w.as_ptr(),
-                desc_w.as_ptr(),
-                ptr::null(),
-                0,
-                &mut sid,
-            )
-        };
-        if hr != S_OK || sid.is_null() {
+            let mut sid: PSID = ptr::null_mut();
+            let hr = unsafe {
+                CreateAppContainerProfile(
+                    name_w.as_ptr(),
+                    display_w.as_ptr(),
+                    desc_w.as_ptr(),
+                    ptr::null(),
+                    0,
+                    &mut sid,
+                )
+            };
+            if hr == S_OK && !sid.is_null() {
+                return Ok(Self { name_w, sid });
+            }
+            if hr == HRESULT_ERROR_ALREADY_EXISTS {
+                continue;
+            }
             return Err(SovereignError::Internal(format!(
                 "CreateAppContainerProfile({name}) failed: HRESULT=0x{:08x}",
                 hr as u32
             )));
         }
-        Ok(Self { name_w, sid })
+        Err(SovereignError::Internal(
+            "CreateAppContainerProfile failed after retries (profile name collision)".into(),
+        ))
     }
 }
 
@@ -317,7 +331,7 @@ fn is_under_system_root(path: &Path) -> bool {
         .to_string_lossy()
         .to_ascii_lowercase();
     let path_norm = path.to_string_lossy().to_ascii_lowercase();
-    path_norm.starts_with(&sys_norm)
+    Path::new(&path_norm).starts_with(Path::new(&sys_norm))
 }
 
 fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
@@ -349,6 +363,22 @@ fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
         let in_workdir_exe = in_workdir.with_extension("exe");
         if in_workdir_exe.is_file() {
             return Ok(Some(in_workdir_exe));
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let has_ext = Path::new(cmd).extension().is_some();
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(cmd);
+            if candidate.is_file() {
+                return Ok(Some(normalize_path(&candidate)?));
+            }
+            if !has_ext {
+                let candidate_exe = candidate.with_extension("exe");
+                if candidate_exe.is_file() {
+                    return Ok(Some(normalize_path(&candidate_exe)?));
+                }
+            }
         }
     }
 
@@ -486,7 +516,20 @@ pub(crate) fn run_blocking(
     let resolved_exe = resolve_executable(cmd, &workdir_norm)?;
     if let Some(ref exe_path) = resolved_exe {
         if !exe_path.starts_with(&workdir_norm) && !is_under_system_root(exe_path) {
-            grant_all_app_packages_rx(exe_path)?;
+            if let Err(err) = grant_all_app_packages_rx(exe_path) {
+                let msg = err.to_string();
+                let is_perm_err = msg.contains(&format!("Win32 error {ERROR_ACCESS_DENIED}"))
+                    || msg.contains(&format!("Win32 error {ERROR_PRIVILEGE_NOT_HELD}"));
+                if is_perm_err {
+                    tracing::warn!(
+                        path = %exe_path.display(),
+                        error = %msg,
+                        "could not update ALL APPLICATION PACKAGES ACL on external binary; proceeding in case ACL is already present"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -543,6 +586,11 @@ pub(crate) fn run_blocking(
 
     if ok == FALSE {
         let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            return Err(SovereignError::PolicyDenied(format!(
+                "CreateProcessW({cmd}) denied by AppContainer (GetLastError=5): ensure 'ALL APPLICATION PACKAGES' (S-1-15-2-1) has Read+Execute ACL on the executable and runtime folder"
+            )));
+        }
         return Err(SovereignError::Io(format!(
             "CreateProcessW({cmd}) failed: GetLastError={err}"
         )));
@@ -551,7 +599,15 @@ pub(crate) fn run_blocking(
     let proc_handle = OwnedHandle::new(pi.hProcess)?;
     let thread_handle = OwnedHandle::new(pi.hThread)?;
 
-    let job = create_and_assign_job(proc_handle.as_raw(), limits)?;
+    let job = match create_and_assign_job(proc_handle.as_raw(), limits) {
+        Ok(job) => job,
+        Err(err) => {
+            unsafe {
+                TerminateProcess(proc_handle.as_raw(), 1);
+            }
+            return Err(err);
+        }
+    };
 
     let resume_rc = unsafe { ResumeThread(thread_handle.as_raw()) };
     if resume_rc == u32::MAX {

@@ -150,6 +150,7 @@ pub(crate) fn write_docx_impl(
     entries.extend(new_media_entries);
 
     let out_bytes = pack_zip_entries(&entries)?;
+    crate::validate_ooxml_bytes(&out_bytes)?;
     artifact_from_bytes(ArtifactKind::Docx, out, &out_bytes)
 }
 

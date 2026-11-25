@@ -49,6 +49,11 @@ pub(crate) fn write_xlsx_impl(spec: &XlsxSpec, out: &Path) -> Result<Artifact> {
     }
 
     if let Some(chart_spec) = &spec.chart {
+        if chart_spec.series.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "XlsxChartSpec.series must not be empty when chart is specified".into(),
+            ));
+        }
         let chart_type = match chart_spec.chart_type.trim().to_ascii_lowercase().as_str() {
             "line" => ChartType::Line,
             "bar" => ChartType::Bar,
@@ -99,6 +104,7 @@ pub(crate) fn write_xlsx_impl(spec: &XlsxSpec, out: &Path) -> Result<Artifact> {
         .save(out)
         .map_err(|e| SovereignError::Io(format!("failed saving xlsx '{}': {e}", out.display())))?;
 
+    crate::validate_ooxml(out)?;
     artifact_from_file(ArtifactKind::Xlsx, out)
 }
 

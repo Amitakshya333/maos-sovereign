@@ -28,14 +28,29 @@ pub(crate) fn escape_xml(input: &str) -> String {
     out
 }
 
-/// Reads a PNG file from disk, verifies its PNG/IHDR signature, and returns
-/// `(bytes, width_px, height_px)`.
+/// Reads a PNG file from disk, verifies its PNG/IHDR signature and IHDR CRC-32,
+/// and returns `(bytes, width_px, height_px)`.
 pub(crate) fn load_png_with_dimensions(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
     let bytes = std::fs::read(path)
         .map_err(|e| SovereignError::Io(format!("failed to read PNG '{}': {e}", path.display())))?;
-    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return Err(SovereignError::InvalidInput(format!(
             "file '{}' is not a valid PNG image",
+            path.display()
+        )));
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 {
+        return Err(SovereignError::InvalidInput(format!(
+            "PNG '{}' has invalid IHDR length ({ihdr_len})",
+            path.display()
+        )));
+    }
+    let stored_crc = u32::from_be_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]);
+    let computed_crc = crc32_ieee(&bytes[12..29]);
+    if stored_crc != computed_crc {
+        return Err(SovereignError::InvalidInput(format!(
+            "PNG '{}' has corrupt IHDR CRC (stored 0x{stored_crc:08x}, expected 0x{computed_crc:08x})",
             path.display()
         )));
     }
@@ -48,6 +63,18 @@ pub(crate) fn load_png_with_dimensions(path: &Path) -> Result<(Vec<u8>, u32, u32
         )));
     }
     Ok((bytes, width, height))
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Scales pixel dimensions into OOXML EMUs (`9525` EMUs per pixel at 96 DPI)

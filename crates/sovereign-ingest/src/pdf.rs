@@ -57,7 +57,11 @@ impl PdfiumExtractor {
 
     /// Expected path to the platform PDFium shared library.
     pub fn library_path(&self) -> PathBuf {
-        Pdfium::pdfium_platform_library_name_at_path(&self.pdfium_lib_dir)
+        if self.pdfium_lib_dir.is_file() {
+            self.pdfium_lib_dir.clone()
+        } else {
+            Pdfium::pdfium_platform_library_name_at_path(&self.pdfium_lib_dir)
+        }
     }
 
     fn bind_pdfium(&self) -> Result<Pdfium> {

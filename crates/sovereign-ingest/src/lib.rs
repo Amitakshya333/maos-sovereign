@@ -12,7 +12,10 @@ pub use pdf::{
     PdfExtractor, PdfPageContent, PdfiumExtractor, DEFAULT_RENDER_TARGET_WIDTH,
     DEFAULT_SPARSE_TEXT_THRESHOLD,
 };
-pub use pipeline::{IngestPipeline, IngestReport};
+pub use pipeline::{
+    FailedFile, FileIngestRecord, FileIngestStatus, IngestPipeline, IngestReport, IngestWarning,
+    WARNING_VISION_UNAVAILABLE,
+};
 pub use vlm::{
     classify_drawing, filename_hints_drawing, format_vlm_kb_text, merge_tile_facts,
     parse_vlm_tile_json, tile_and_describe_drawing, DrawingClassification, VlmTileFacts,

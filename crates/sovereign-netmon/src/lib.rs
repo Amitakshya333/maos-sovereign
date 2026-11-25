@@ -52,11 +52,22 @@ impl NetMonitor for SovereignNetMonitor {
     }
 }
 
+fn output_has_marker(output: &SandboxOutput, markers: &[&str]) -> bool {
+    output
+        .stdout
+        .lines()
+        .chain(output.stderr.lines())
+        .any(|line| {
+            let trimmed = line.trim();
+            markers.iter().any(|m| trimmed.starts_with(m))
+        })
+}
+
 /// Runs an outbound-network canary probe inside `sandbox` without coupling to a
 /// concrete sandbox implementation.
 ///
 /// Fails closed if `probe_cmd` is empty, if the sandbox returns an error, or if
-/// the probe reports `CANARY_NET:LEAKED` in stdout/stderr.
+/// the probe reports `CANARY_NET:LEAKED` or `NET:LEAKED` in stdout/stderr.
 pub async fn canary(
     sandbox: &dyn Sandbox,
     probe_cmd: &str,
@@ -71,7 +82,7 @@ pub async fn canary(
     }
 
     let output = sandbox.run(probe_cmd, probe_args, workdir, limits).await?;
-    if output.stdout.contains("CANARY_NET:LEAKED") || output.stderr.contains("CANARY_NET:LEAKED") {
+    if output_has_marker(&output, &["CANARY_NET:LEAKED", "NET:LEAKED"]) {
         return Err(SovereignError::PolicyDenied(
             "canary probe detected an outbound network leak inside sandbox".into(),
         ));
@@ -83,14 +94,10 @@ pub async fn canary(
 /// network access was blocked.
 #[must_use]
 pub fn is_canary_blocked(output: &SandboxOutput) -> bool {
-    let leaked =
-        output.stdout.contains("CANARY_NET:LEAKED") || output.stderr.contains("CANARY_NET:LEAKED");
-    if leaked {
+    if output_has_marker(output, &["CANARY_NET:LEAKED", "NET:LEAKED"]) {
         return false;
     }
-    output.stdout.contains("CANARY_NET:BLOCKED")
-        || output.stderr.contains("CANARY_NET:BLOCKED")
-        || output.exit_code != 0
+    output_has_marker(output, &["CANARY_NET:BLOCKED", "NET:BLOCKED"]) || output.exit_code != 0
 }
 
 /// Returns `true` if `ip` is a loopback address, including IPv4-mapped IPv6
@@ -297,5 +304,48 @@ mod tests {
         .await
         .expect_err("unavailable sandbox must propagate error");
         assert!(matches!(err2, SovereignError::Unavailable(_)));
+
+        // Verify compatibility with sovereign-sandbox's `sandbox_probe` output prefixes.
+        let probe_blocked = MockSandbox {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            response: Ok(SandboxOutput {
+                exit_code: 0,
+                stdout: "WORKDIR_WRITE:OK\nNET:BLOCKED:PermissionDenied:access denied\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+                isolation_tier: "windows_appcontainer".into(),
+            }),
+        };
+        let probe_out = canary(
+            &probe_blocked,
+            "sandbox_probe.exe",
+            &[],
+            Path::new("."),
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect("blocked sandbox_probe should pass canary");
+        assert!(is_canary_blocked(&probe_out));
+
+        let probe_leaked = MockSandbox {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            response: Ok(SandboxOutput {
+                exit_code: 0,
+                stdout: "WORKDIR_WRITE:OK\nNET:LEAKED\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+                isolation_tier: "none".into(),
+            }),
+        };
+        let err3 = canary(
+            &probe_leaked,
+            "sandbox_probe.exe",
+            &[],
+            Path::new("."),
+            &SandboxLimits::default(),
+        )
+        .await
+        .expect_err("leaked sandbox_probe must fail closed");
+        assert!(matches!(err3, SovereignError::PolicyDenied(_)));
     }
 }

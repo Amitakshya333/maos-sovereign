@@ -108,7 +108,8 @@ pub struct SqliteKbStore {
 
 impl SqliteKbStore {
     /// Open or create a persistent SQLite KB database at `path`.
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -132,12 +133,36 @@ impl SqliteKbStore {
     }
 
     fn from_connection(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
         Ok(Self {
             conn: Mutex::new(conn),
             embedder: Arc::new(OnnxMiniLmEmbedder::default()),
             chunk_config: ChunkConfig::default(),
         })
+    }
+
+    /// Return the total number of distinct indexed documents in the store.
+    pub fn doc_count(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Return the number of indexed documents flagged `requires_review = 1`.
+    pub fn requires_review_count(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE requires_review != 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// Override the embedding provider (defaults to `OnnxMiniLmEmbedder`).

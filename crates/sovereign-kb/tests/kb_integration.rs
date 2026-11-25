@@ -293,6 +293,28 @@ fn persistent_db_at_path_with_spaces_round_trips_and_is_idempotent() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].doc_id, doc_id);
     assert_eq!(hits[0].page, Some(3));
+    assert_eq!(reopened.doc_count().unwrap(), 1);
+    assert_eq!(reopened.requires_review_count().unwrap(), 0);
+
+    // Also test PathBuf ownership (`impl AsRef<Path>`) and "P-12 vibration" query.
+    let reopened_owned = SqliteKbStore::open(db_path.clone()).expect("open with owned PathBuf");
+    reopened_owned
+        .ingest_text(&KbDocInput {
+            title: "SOP P-12".into(),
+            source_path: "sop_pump_p12_monitoring.md".into(),
+            text: "Centrifugal Pump P-12 Drive-End Bearing vibration_rms_mm_s threshold 7.1 mm/s."
+                .into(),
+            page: None,
+            requires_review: true,
+        })
+        .unwrap();
+    assert_eq!(reopened_owned.doc_count().unwrap(), 2);
+    assert_eq!(reopened_owned.requires_review_count().unwrap(), 1);
+
+    let vib_hits = reopened_owned.search("P-12 vibration", 5).unwrap();
+    assert_eq!(vib_hits.len(), 1);
+    assert_eq!(vib_hits[0].source_path, "sop_pump_p12_monitoring.md");
+    assert!(vib_hits[0].requires_review);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

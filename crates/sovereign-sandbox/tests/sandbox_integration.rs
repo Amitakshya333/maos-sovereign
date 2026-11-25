@@ -212,3 +212,54 @@ async fn sandbox_bounds_large_stdout_and_stderr_without_deadlock() {
     assert_eq!(out.stdout.len(), 1024);
     assert_eq!(out.stderr.len(), 1024);
 }
+
+#[tokio::test]
+async fn sandbox_rejects_empty_cmd_empty_workdir_and_missing_exe() {
+    let sandbox = SovereignSandbox::new();
+    let root = TempDirGuard::new("invalid_inputs");
+    let workdir = root.path().join("workdir");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let empty_cmd = sandbox
+        .run("   ", &[], &workdir, &SandboxLimits::default())
+        .await
+        .expect_err("empty cmd must error");
+    assert!(matches!(empty_cmd, SovereignError::InvalidInput(_)));
+
+    let empty_workdir = sandbox
+        .run("echo", &[], Path::new(""), &SandboxLimits::default())
+        .await
+        .expect_err("empty workdir must error");
+    assert!(matches!(empty_workdir, SovereignError::InvalidInput(_)));
+
+    let missing_exe = sandbox
+        .run(
+            "definitely_missing_sovereign_tool_xyz.exe",
+            &[],
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await;
+    if should_skip_unavailable(&missing_exe) {
+        return;
+    }
+    assert!(missing_exe.is_err());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sandbox_can_launch_system_root_cmd_without_acl_mutation() {
+    let sandbox = SovereignSandbox::new();
+    let root = TempDirGuard::new("sysroot_cmd");
+    let workdir = root.path().join("workdir");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let args = vec!["/C".into(), "echo".into(), "APPCONTAINER_SYS_OK".into()];
+    let out = sandbox
+        .run("cmd.exe", &args, &workdir, &SandboxLimits::default())
+        .await
+        .expect("cmd.exe under SystemRoot should launch cleanly in AppContainer");
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert!(out.stdout.contains("APPCONTAINER_SYS_OK"));
+    assert_eq!(out.isolation_tier, "windows_appcontainer");
+}
