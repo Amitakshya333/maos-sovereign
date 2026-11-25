@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HOST, ORIGIN};
 use sovereign::audit::AuditStore;
 use sovereign::bots::load_bots;
@@ -7,10 +8,16 @@ use sovereign::server::{
     is_allowed_origin, is_loopback_host, AppServices, TokenFileGuard,
 };
 use sovereign::services::{build_ingest_pipeline, open_kb_store};
+use sovereign_llm::{
+    CompletionOptions, CompletionResponse, GpuCoordinator, JobPriority, LlmBackend, ModelEntry,
+    ModelRegistry, ResidentModelInfo, StreamChunk,
+};
+use sovereign_types::{ChatMessage, ChatRole, ModelRole};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 struct TempDirGuard(PathBuf);
 
@@ -41,6 +48,15 @@ async fn spawn_test_daemon(
     label: &str,
     with_bots: bool,
     with_gui: bool,
+) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
+    spawn_test_daemon_with_gpu(label, with_bots, with_gui, None).await
+}
+
+async fn spawn_test_daemon_with_gpu(
+    label: &str,
+    with_bots: bool,
+    with_gui: bool,
+    gpu: Option<Arc<GpuCoordinator>>,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
     let tmp = TempDirGuard::new(label);
     let data_dir = tmp.path().join("space data dir");
@@ -114,6 +130,7 @@ system_prompt = "Analyse telemetry."
             pipeline,
             audit,
             bots,
+            gpu,
         },
     );
     let app = build_router(state);
@@ -376,4 +393,143 @@ fn ingest_summary_formatting_matches_e2e_expectation() {
     assert!(text.contains("Ingested 27 document(s)"));
     assert!(text.contains("failed 1 file(s)"));
     assert!(text.contains("pid_drawing.png"));
+}
+
+#[derive(Default)]
+struct MockStatusBackend {
+    resident: Mutex<Option<ResidentModelInfo>>,
+}
+
+#[async_trait]
+impl LlmBackend for MockStatusBackend {
+    async fn ensure_loaded(&self, model: &ModelEntry) -> sovereign_types::Result<()> {
+        *self.resident.lock().unwrap() = Some(ResidentModelInfo {
+            model_id: model.id.clone(),
+            role: model.role,
+        });
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        model: &ModelEntry,
+        _messages: &[ChatMessage],
+        _opts: &CompletionOptions,
+    ) -> sovereign_types::Result<CompletionResponse> {
+        *self.resident.lock().unwrap() = Some(ResidentModelInfo {
+            model_id: model.id.clone(),
+            role: model.role,
+        });
+        Ok(CompletionResponse {
+            content: "ok".to_owned(),
+            tool_calls: Vec::new(),
+            model: model.id.clone(),
+            finish_reason: Some("stop".to_owned()),
+        })
+    }
+
+    async fn stream_complete(
+        &self,
+        model: &ModelEntry,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+        tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+    ) -> sovereign_types::Result<CompletionResponse> {
+        let resp = self.complete(model, messages, opts).await?;
+        if let Some(sender) = tx {
+            let _ = sender.send(StreamChunk::Done(resp.clone()));
+        }
+        Ok(resp)
+    }
+
+    async fn unload(&self) -> sovereign_types::Result<()> {
+        *self.resident.lock().unwrap() = None;
+        Ok(())
+    }
+
+    async fn resident_info(&self) -> Option<ResidentModelInfo> {
+        self.resident.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn daemon_status_reflects_live_gpu_coordinator_residency_and_role() {
+    let registry = ModelRegistry {
+        code: Some(ModelEntry {
+            id: "qwen2.5-coder-7b".to_owned(),
+            role: ModelRole::Code,
+            model_path: PathBuf::from("mock-coder.gguf"),
+            size_bytes: None,
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+        }),
+        reasoning: None,
+        vision: None,
+    };
+    let backend = Arc::new(MockStatusBackend::default());
+    let gpu = GpuCoordinator::new(registry, backend);
+
+    let (_tmp, base, token, handle) =
+        spawn_test_daemon_with_gpu("gpu_status", false, false, Some(Arc::clone(&gpu))).await;
+    let client = reqwest::Client::new();
+
+    // Initially unloaded -> null
+    let r0: serde_json::Value = client
+        .get(format!("{base}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r0["model_resident"].is_null());
+    assert!(r0["model_role"].is_null());
+    assert_eq!(r0["gpu_queue_depth"], 0);
+
+    // After inference -> coder model stays resident with role "code"
+    let _ = gpu
+        .complete(
+            ModelRole::Code,
+            JobPriority::Interactive,
+            vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_owned(),
+                tool_call_id: None,
+                images: Vec::new(),
+            }],
+            CompletionOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let r1: serde_json::Value = client
+        .get(format!("{base}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["model_resident"], "qwen2.5-coder-7b");
+    assert_eq!(r1["model_role"], "code");
+
+    // After shutdown -> unloaded again
+    gpu.shutdown().await;
+    let r2: serde_json::Value = client
+        .get(format!("{base}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r2["model_resident"].is_null());
+    assert!(r2["model_role"].is_null());
+
+    handle.abort();
 }

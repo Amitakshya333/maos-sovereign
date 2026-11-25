@@ -1,0 +1,568 @@
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::Response;
+use axum::routing::post;
+use axum::Router;
+use futures_util::stream;
+use sovereign_llm::{
+    encode_image_as_data_url, parse_nvidia_smi_csv, route_task, select_model_for_task,
+    CompletionOptions, CompletionResponse, GpuCoordinator, JobPriority, LlamaServerSupervisor,
+    LlmBackend, LlmRuntimeConfig, ModelEntry, ModelRegistry, OpenAiCompatClient,
+    OpenAiSseAssembler, ResidentModelInfo, ShaCacheStore, SovereignVisionClient, StreamChunk,
+    MIN_VLM_OUTPUT_TOKENS,
+};
+use sovereign_types::{
+    ChatMessage, ChatRole, ModelRole, Result, SovereignError, TaskKind, VisionClient,
+};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_llm_test_{label}_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample_registry(base: &Path) -> ModelRegistry {
+    ModelRegistry {
+        code: Some(ModelEntry {
+            id: "qwen2.5-coder-7b".into(),
+            role: ModelRole::Code,
+            model_path: base.join("coder.gguf"),
+            size_bytes: None,
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+        }),
+        reasoning: None,
+        vision: Some(ModelEntry {
+            id: "qwen2.5-vl-7b".into(),
+            role: ModelRole::Vision,
+            model_path: base.join("vl.gguf"),
+            size_bytes: None,
+            sha256: None,
+            mmproj_path: Some(base.join("mmproj.gguf")),
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+        }),
+    }
+}
+
+#[derive(Default)]
+struct MockBackendState {
+    events: Vec<String>,
+    resident: Option<ResidentModelInfo>,
+    delay_ms: u64,
+    last_images: Vec<String>,
+    last_max_tokens: Option<u32>,
+}
+
+struct MockBackend {
+    state: Arc<Mutex<MockBackendState>>,
+}
+
+impl MockBackend {
+    fn new(delay_ms: u64) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockBackendState {
+                delay_ms,
+                ..MockBackendState::default()
+            })),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmBackend for MockBackend {
+    async fn ensure_loaded(&self, model: &ModelEntry) -> Result<()> {
+        let mut guard = self.state.lock().unwrap();
+        let prev_id = guard.resident.as_ref().map(|prev| prev.model_id.clone());
+        match prev_id {
+            Some(prev_id) if prev_id != model.id => {
+                guard.events.push(format!("stop:{prev_id}"));
+                guard.events.push(format!("start:{}", model.id));
+            }
+            None => {
+                guard.events.push(format!("start:{}", model.id));
+            }
+            Some(_) => {}
+        }
+        guard.resident = Some(ResidentModelInfo {
+            model_id: model.id.clone(),
+            role: model.role,
+        });
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        model: &ModelEntry,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+    ) -> Result<CompletionResponse> {
+        self.ensure_loaded(model).await?;
+        let delay = {
+            let mut guard = self.state.lock().unwrap();
+            let tag = messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            guard.events.push(format!("run:{}:{tag}", model.id));
+            guard.last_images = messages.iter().flat_map(|m| m.images.clone()).collect();
+            guard.last_max_tokens = opts.max_tokens;
+            guard.delay_ms
+        };
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        Ok(CompletionResponse {
+            content: format!("ok:{}", model.id),
+            tool_calls: Vec::new(),
+            model: model.id.clone(),
+            finish_reason: Some("stop".into()),
+        })
+    }
+
+    async fn stream_complete(
+        &self,
+        model: &ModelEntry,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+        tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+    ) -> Result<CompletionResponse> {
+        let resp = self.complete(model, messages, opts).await?;
+        if let Some(sender) = tx {
+            let _ = sender.send(StreamChunk::Token(resp.content.clone()));
+            let _ = sender.send(StreamChunk::Done(resp.clone()));
+        }
+        Ok(resp)
+    }
+
+    async fn unload(&self) -> Result<()> {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(prev) = guard.resident.take() {
+            guard.events.push(format!("unload:{}", prev.model_id));
+        }
+        Ok(())
+    }
+
+    async fn resident_info(&self) -> Option<ResidentModelInfo> {
+        self.state.lock().unwrap().resident.clone()
+    }
+}
+
+#[test]
+fn rule_router_table_and_fallback() {
+    let reg = sample_registry(Path::new("."));
+
+    // Image attachment overrides prompt/bot to Vision
+    assert_eq!(
+        route_task(
+            "summarise pump",
+            &["scan.png".into()],
+            Some(ModelRole::Reasoning)
+        ),
+        TaskKind::Vision
+    );
+    // Visual bot role -> Vision
+    assert_eq!(
+        route_task("check log", &[], Some(ModelRole::Vision)),
+        TaskKind::Vision
+    );
+    // Code keywords or Code bot -> Code
+    assert_eq!(
+        route_task("write a python script for RMS", &[], None),
+        TaskKind::Code
+    );
+    assert_eq!(
+        route_task("inspect trend", &[], Some(ModelRole::Code)),
+        TaskKind::Code
+    );
+    // General reasoning falls back to Code when models.reasoning is absent
+    let kind = route_task(
+        "Summarise P-12 vibration vs SOP",
+        &[],
+        Some(ModelRole::Reasoning),
+    );
+    assert_eq!(kind, TaskKind::Reasoning);
+    assert_eq!(
+        select_model_for_task(kind, &reg).unwrap().id,
+        "qwen2.5-coder-7b"
+    );
+}
+
+#[test]
+fn sha_cache_verifies_once_and_rejects_tamper() {
+    let tmp = TempDirGuard::new("sha cache with spaces");
+    let asset = tmp.path().join("model file.gguf");
+    fs::write(&asset, b"maos-sovereign-mock-gguf-payload").unwrap();
+
+    let cache = ShaCacheStore::in_data_dir(&tmp.path().join("data dir"));
+    let h1 = cache.verify_file(&asset, Some(32), None).unwrap();
+    let h2 = cache.verify_file(&asset, Some(32), Some(&h1)).unwrap();
+    assert_eq!(h1, h2);
+    assert!(tmp
+        .path()
+        .join("data dir")
+        .join("sha256_cache.json")
+        .is_file());
+
+    // Wrong expected sha fails closed
+    let err = cache
+        .verify_file(&asset, Some(32), Some(&"0".repeat(64)))
+        .unwrap_err();
+    assert!(matches!(err, SovereignError::PolicyDenied(_)));
+}
+
+#[test]
+fn llama_args_support_paths_with_spaces_and_vlm_flags() {
+    let tmp = TempDirGuard::new("args space");
+    let cfg = LlmRuntimeConfig {
+        data_dir: tmp.path().join("data dir"),
+        llama_server_bin: Some(tmp.path().join("llama dir").join("llama-server.exe")),
+        llama_server_sha256: None,
+        context_size: 8192,
+        parallel_slots: 1,
+        gpu_layers: 99,
+        vlm_image_min_tokens: 1024,
+        startup_timeout_ms: 5000,
+        registry: sample_registry(&tmp.path().join("models dir")),
+    };
+    let sup = LlamaServerSupervisor::new(cfg.clone());
+    let vl = cfg.registry.vision.as_ref().unwrap();
+    let args = sup.build_llama_args(vl, 18080);
+
+    assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+    assert!(args.windows(2).any(|w| w == ["--port", "18080"]));
+    assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
+    assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
+    assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
+    assert!(args.windows(2).any(|w| w == ["--image-min-tokens", "1024"]));
+    assert!(args.iter().any(|a| a.contains("models dir")));
+}
+
+#[test]
+fn nvidia_smi_csv_parser_handles_valid_and_invalid_outputs() {
+    let parsed = parse_nvidia_smi_csv("1156, 8188\r\n").unwrap();
+    assert_eq!(parsed.used_mb, 1156);
+    assert_eq!(parsed.total_mb, 8188);
+    assert_eq!(parse_nvidia_smi_csv(""), None);
+    assert_eq!(parse_nvidia_smi_csv("error, 0"), None);
+}
+
+#[tokio::test]
+async fn gpu_queue_orders_by_priority_and_swaps_cleanly() {
+    let reg = sample_registry(Path::new("."));
+    let backend = Arc::new(MockBackend::new(40));
+    let state = Arc::clone(&backend.state);
+    let coord = GpuCoordinator::new(reg, backend);
+
+    let msg = |text: &str| {
+        vec![ChatMessage {
+            role: ChatRole::User,
+            content: text.to_owned(),
+            tool_call_id: None,
+            images: Vec::new(),
+        }]
+    };
+
+    let c1 = Arc::clone(&coord);
+    let h_hold = tokio::spawn(async move {
+        c1.complete(
+            ModelRole::Code,
+            JobPriority::Background,
+            msg("hold"),
+            CompletionOptions::default(),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let c2 = Arc::clone(&coord);
+    let h_bg = tokio::spawn(async move {
+        c2.complete(
+            ModelRole::Code,
+            JobPriority::Background,
+            msg("bg"),
+            CompletionOptions::default(),
+        )
+        .await
+    });
+    let c3 = Arc::clone(&coord);
+    let h_ing = tokio::spawn(async move {
+        c3.complete(
+            ModelRole::Vision,
+            JobPriority::Ingest,
+            msg("ingest"),
+            CompletionOptions::default(),
+        )
+        .await
+    });
+    let c4 = Arc::clone(&coord);
+    let h_int = tokio::spawn(async move {
+        c4.complete(
+            ModelRole::Code,
+            JobPriority::Interactive,
+            msg("interactive"),
+            CompletionOptions::default(),
+        )
+        .await
+    });
+
+    assert!(coord.status().queue_depth >= 1);
+
+    assert_eq!(
+        h_hold.await.unwrap().unwrap().content,
+        "ok:qwen2.5-coder-7b"
+    );
+    assert_eq!(h_int.await.unwrap().unwrap().content, "ok:qwen2.5-coder-7b");
+    assert_eq!(h_ing.await.unwrap().unwrap().content, "ok:qwen2.5-vl-7b");
+    assert_eq!(h_bg.await.unwrap().unwrap().content, "ok:qwen2.5-coder-7b");
+
+    let events = state.lock().unwrap().events.clone();
+    let run_order: Vec<&str> = events
+        .iter()
+        .filter(|e| e.starts_with("run:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        run_order,
+        vec![
+            "run:qwen2.5-coder-7b:hold",
+            "run:qwen2.5-coder-7b:interactive",
+            "run:qwen2.5-vl-7b:ingest",
+            "run:qwen2.5-coder-7b:bg",
+        ]
+    );
+    assert!(events.iter().any(|e| e == "stop:qwen2.5-coder-7b"));
+    assert!(events.iter().any(|e| e == "stop:qwen2.5-vl-7b"));
+
+    coord.shutdown().await;
+    assert_eq!(coord.status().queue_depth, 0);
+    assert_eq!(coord.status().model_resident, None);
+}
+
+#[tokio::test]
+async fn openai_sse_reassembles_fragmented_tool_calls_over_http() {
+    let mut asm = OpenAiSseAssembler::default();
+    assert_eq!(
+        asm.push_payload(
+            r#"{"model":"qwen2.5-coder-7b","choices":[{"delta":{"content":"Check "}}]}"#
+        )
+        .unwrap(),
+        Some("Check ".to_owned())
+    );
+    assert_eq!(
+        asm.push_payload(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"kb_search","arguments":"{\"query\":\"P-"}}]}}]}"#
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        asm.push_payload(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"12\"}"}}]},"finish_reason":"tool_calls"}]}"#
+        )
+        .unwrap(),
+        None
+    );
+    let done = asm.finish("fallback").unwrap();
+    assert_eq!(done.content, "Check ");
+    assert_eq!(done.tool_calls.len(), 1);
+    assert_eq!(done.tool_calls[0].name, "kb_search");
+    assert_eq!(done.tool_calls[0].arguments["query"], "P-12");
+
+    // Live HTTP SSE stream test over Axum
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunks = vec![
+                Ok::<_, std::convert::Infallible>(
+                    "data: {\"model\":\"mock-coder\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n".to_owned(),
+                ),
+                Ok("data: {\"choices\":[{\"delta\":{\"content\":\"P-12\"}}]}\n\n".to_owned()),
+                Ok("data: [DONE]\n\n".to_owned()),
+            ];
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = OpenAiCompatClient::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let resp = client
+        .stream_complete(
+            &format!("http://{addr}"),
+            "mock-coder",
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "ping".into(),
+                tool_call_id: None,
+                images: Vec::new(),
+            }],
+            &CompletionOptions::default(),
+            Some(tx),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(resp.content, "Hi P-12");
+    assert_eq!(rx.recv().await.unwrap(), StreamChunk::Token("Hi ".into()));
+    assert_eq!(rx.recv().await.unwrap(), StreamChunk::Token("P-12".into()));
+}
+
+#[tokio::test]
+async fn vision_client_validates_bounds_and_enforces_min_tokens() {
+    let tmp = TempDirGuard::new("vision");
+    let bad = tmp.path().join("notes.txt");
+    fs::write(&bad, b"not an image").unwrap();
+    assert!(matches!(
+        encode_image_as_data_url(&bad),
+        Err(SovereignError::InvalidInput(_))
+    ));
+
+    let png = tmp.path().join("scan.png");
+    fs::write(&png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+    let reg = sample_registry(tmp.path());
+    let backend = Arc::new(MockBackend::new(0));
+    let state = Arc::clone(&backend.state);
+    let coord = GpuCoordinator::new(reg, backend);
+    let vision = SovereignVisionClient::new(Arc::clone(&coord));
+
+    let out = vision.describe_image(&png, "Extract tags").await.unwrap();
+    assert_eq!(out, "ok:qwen2.5-vl-7b");
+
+    {
+        let recorded = state.lock().unwrap();
+        assert!(recorded.last_max_tokens.unwrap() >= MIN_VLM_OUTPUT_TOKENS);
+        assert!(recorded.last_images[0].starts_with("data:image/png;base64,"));
+    }
+    coord.shutdown().await;
+}
+
+struct GpuLockGuard(PathBuf);
+
+impl GpuLockGuard {
+    fn acquire() -> Self {
+        let lock_path = PathBuf::from(r"C:\maos-sovereign-wt\gpu.lock");
+        if lock_path.exists() {
+            panic!("GPU lock already active at {}", lock_path.display());
+        }
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("failed creating gpu.lock");
+        let _ = writeln!(f, "pid={} test=sovereign_llm_gpu_swap", std::process::id());
+        Self(lock_path)
+    }
+}
+
+impl Drop for GpuLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local RTX 4060 GPU, Stage 0 llama-server.exe, and GGUF models"]
+async fn stage0_real_llama_server_coder_vlm_swap_and_vision() {
+    let _gpu_lock = GpuLockGuard::acquire();
+    let tmp = TempDirGuard::new("real_gpu");
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let cfg_path = std::env::var("SOVEREIGN_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo_root.join("sovereign.example.toml"));
+
+    let cfg = LlmRuntimeConfig::from_toml_file(&cfg_path, Some(tmp.path())).unwrap();
+    let sup = Arc::new(LlamaServerSupervisor::new(cfg.clone()));
+    let coord = GpuCoordinator::new(cfg.registry.clone(), sup.clone());
+
+    // 1. Start Coder-7B and run a completion
+    let coder_resp = coord
+        .complete(
+            ModelRole::Code,
+            JobPriority::Interactive,
+            vec![ChatMessage {
+                role: ChatRole::User,
+                content: "Reply with the single token: P12_OK".into(),
+                tool_call_id: None,
+                images: Vec::new(),
+            }],
+            CompletionOptions {
+                max_tokens: Some(32),
+                temperature: Some(0.0),
+                ..CompletionOptions::default()
+            },
+        )
+        .await
+        .expect("coder completion should succeed");
+    assert!(!coder_resp.content.trim().is_empty());
+    assert_eq!(
+        coord.status().model_resident.as_deref(),
+        Some("qwen2.5-coder-7b")
+    );
+
+    // 2. Swap to Qwen2.5-VL-7B and inspect fixture image via VisionClient
+    let fixture_png = repo_root
+        .join("crates")
+        .join("sovereign-ingest")
+        .join("tests")
+        .join("fixtures")
+        .join("pump_p12_inspection_scan.png");
+    let vision = SovereignVisionClient::new(Arc::clone(&coord));
+    let vlm_out = vision
+        .describe_image(
+            &fixture_png,
+            "Read equipment tag and vibration value. Reply strictly as JSON {\"tags\":[],\"values\":[],\"notes\":[]}.",
+        )
+        .await
+        .expect("VLM inspection should succeed");
+    assert!(!vlm_out.trim().is_empty());
+    assert_eq!(
+        coord.status().model_resident.as_deref(),
+        Some("qwen2.5-vl-7b")
+    );
+
+    // 3. Clean unload
+    coord.shutdown().await;
+    assert_eq!(coord.status().model_resident, None);
+}

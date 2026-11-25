@@ -1,6 +1,33 @@
-//! llama-server supervisor, GPU job queue, rule router, and VisionClient.
-//! CORE implements C2 in this crate.
+//! `llama-server` supervisor, single-worker GPU queue, rule router, OpenAI client, and `VisionClient`.
 
+pub mod client;
+pub mod config;
+pub mod job;
+pub mod queue;
+pub mod router;
+pub mod supervisor;
+pub mod vision;
+pub mod vram;
+
+pub use client::{
+    parse_non_stream_completion, CompletionOptions, CompletionResponse, JsonSchemaResponseFormat,
+    OpenAiCompatClient, OpenAiSseAssembler, StreamChunk, ToolDefinition, ToolFunctionDef,
+};
+pub use config::{
+    compute_file_sha256_chunked, CachedHashRecord, LlmRuntimeConfig, ModelEntry, ModelRegistry,
+    ShaCacheStore,
+};
+pub use job::ChildProcessGuard;
+pub use queue::{GpuCoordinator, GpuStatusSnapshot, JobPriority};
+pub use router::{route_task, select_model_for_task};
+pub use supervisor::{LlamaServerSupervisor, LlmBackend, ResidentModelInfo};
+pub use vision::{
+    encode_image_as_data_url, image_mime_for_path, SovereignVisionClient, MAX_VISION_IMAGE_BYTES,
+    MIN_VLM_OUTPUT_TOKENS,
+};
+pub use vram::{parse_nvidia_smi_csv, query_vram_nvidia_smi, VramSnapshot};
+
+/// Crate version helper kept for workspace binary link checks.
 pub fn llm_stub_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
