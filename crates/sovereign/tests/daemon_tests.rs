@@ -145,9 +145,13 @@ fn audit_store_detects_tamper_truncation_and_preserves_monotonic_seq() {
     let tmp = TempDirGuard::new("audit with spaces");
     {
         let audit = AuditStore::open(tmp.path()).unwrap();
-        let e0 = audit.append(serde_json::json!({"kind": "boot"})).unwrap();
+        let e0 = audit
+            .append(serde_json::json!({"kind": "boot", "api_key": "sk-secret999999"}))
+            .unwrap();
         let e1 = audit.append(serde_json::json!({"kind": "ingest"})).unwrap();
         assert_eq!(e0.seq, 0);
+        assert_eq!(e0.event["api_key"], sovereign_safety::REDACTED_MARKER);
+        assert!(!e0.event.to_string().contains("sk-secret999999"));
         assert_eq!(e1.seq, 1);
         assert!(audit.verify().ok);
     }

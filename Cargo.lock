@@ -3188,7 +3188,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "chrono",
  "clap",
  "futures-util",
  "hex",
@@ -3197,7 +3196,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "sovereign-agent",
  "sovereign-ingest",
  "sovereign-kb",
