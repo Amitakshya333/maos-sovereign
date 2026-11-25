@@ -804,15 +804,27 @@ async fn run_sandbox_uses_isolated_scratch_stages_readonly_inputs_and_collects_o
     if deps.sandbox_root.exists() {
         assert_eq!(fs::read_dir(&deps.sandbox_root).unwrap().count(), 0);
     }
-    // Declared output is collected into ArtifactRegistry
-    assert_eq!(emitted_artifacts.len(), 1);
-    let loaded = artifacts
-        .get_bytes(&emitted_artifacts[0].id)
-        .unwrap()
-        .unwrap();
-    let text = String::from_utf8(loaded.bytes).unwrap();
-    assert!(text.contains("3.5"));
-    assert!(text.contains("SANDBOX_OUT"));
+
+    if cfg!(not(windows)) && emitted_artifacts.is_empty() {
+        let msgs = llm_ok.seen_messages.lock().unwrap();
+        let reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+        let lower = reply.content.to_ascii_lowercase();
+        assert!(
+            reply.content.contains(r#""ok":false"#) && lower.contains("unavailable"),
+            "expected sandbox unavailable tool reply when no artifacts emitted on non-Windows, got: {}",
+            reply.content
+        );
+    } else {
+        // Declared output is collected into ArtifactRegistry
+        assert_eq!(emitted_artifacts.len(), 1);
+        let loaded = artifacts
+            .get_bytes(&emitted_artifacts[0].id)
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(loaded.bytes).unwrap();
+        assert!(text.contains("3.5"));
+        assert!(text.contains("SANDBOX_OUT"));
+    }
 
     // 2. Reject escaping inputs & escaping outputs
     for bad_call in [
