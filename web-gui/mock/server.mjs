@@ -226,6 +226,7 @@ const server = http.createServer(async (req, res) => {
       net_status: { status: 'clean' },
       audit_ok: true,
       sandbox_tier: 'appcontainer-mock',
+      kb_mode: 'fts_only',
     });
   }
 
@@ -248,7 +249,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && path === '/api/kb/ingest') {
     const body = await readJsonBody(req).catch(() => ({}));
     appendAudit({ kind: 'kb_ingest', path: String(body.path ?? '') });
-    return sendJson(res, 200, { ok: true, ingested_docs: 2, requires_review_count: 1 });
+    return sendJson(res, 200, {
+      ok: true,
+      ingested_docs: 2,
+      requires_review_count: 1,
+      failed_files: [],
+      warnings: [],
+    });
   }
 
   if (req.method === 'GET' && path === '/api/netmon') {
