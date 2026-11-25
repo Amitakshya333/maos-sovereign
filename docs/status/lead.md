@@ -1,5 +1,16 @@
 # LEAD Status
 
+## 13:20 stage1-night — DONE
+- Completed Stage 1 end-to-end delivery and wrote [MORNING_REPORT.md](MORNING_REPORT.md).
+- Resolved live GPU tool-calling behavior (`a960bc1`, `ed02df5`): added `extract_fallback_tool_calls` and `tool_calls: null` resilience in `crates/sovereign-llm/src/client.rs` after probing `qwen2.5-coder-7b-instruct-q4_k_m.gguf` streaming embedded `{{"name": ..., "arguments": ...}}` responses on RTX 4060.
+- Hardened `scripts/e2e.ps1` (`01fb1af`) with `Acquire-GpuLock`/`Release-GpuLock` synchronous process teardown, VLM-enabled ingest, streaming `sovereign chat (GPU CLI)`, live `POST /api/chat` SSE -> 2 interactive `approval_required` gates via `POST /api/approvals/{id}` -> `.xlsx` download via `GET /api/artifacts/{id}` -> post-chat `/api/audit/verify`.
+- Final observed verification on `main` after all edits:
+  - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --offline -- -D warnings`: **0 warnings/errors**.
+  - `npm --prefix web-gui run build`: passed (`tsc -b && vite build`).
+  - `desktop/src-tauri` (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --offline`): **10 passed, 0 failed**.
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e.ps1 -WithGpuChat`: **16 PASS, 0 FAIL, 0 SKIP** (`cargo test --workspace` **144 passed, 0 failed, 3 ignored**; `POST /api/chat` real `qwen2.5-coder-7b` at `5518/8188MB`, 2 approvals, `art_xlsx_9dfa2069fd` 5348 B valid ZIP/XLSX, `audit_seq=17`; `llama-server` stopped and VRAM returned to `639/8188MB`, `gpu.lock` removed).
+- Tagged `stage1-night` on `main` and synchronized `dev/core` and `dev/ingest`.
+
 ## 13:02 int-6 — DONE
 - Integrated **CORE (`dev/core` `73eb084`)**: **C4-full** + Windows netmon PID-reuse fix.
   - `crates/sovereign/src/server.rs`: full `POST /api/chat` SSE stream (`token|tool_call|approval_required|artifact|done|error`) matching `docs/API.md` verbatim with `CancelOnDrop` SSE disconnect cancellation, `POST /api/approvals/{id}`, and ID-indexed `GET /api/artifacts/{id}`.
