@@ -3187,6 +3187,7 @@ name = "sovereign"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
  "futures-util",
@@ -3260,13 +3261,19 @@ name = "sovereign-llm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "futures-util",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "sovereign-types",
  "tokio",
+ "toml",
  "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

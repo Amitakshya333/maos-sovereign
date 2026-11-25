@@ -1,0 +1,562 @@
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sovereign_types::{ChatMessage, ChatRole, Result, SovereignError, ToolCall};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionDef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFunctionDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+impl ToolDefinition {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            kind: "function".to_owned(),
+            function: ToolFunctionDef {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonSchemaResponseFormat {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub strict: bool,
+    pub schema: serde_json::Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompletionOptions {
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub tools: Vec<ToolDefinition>,
+    pub json_schema: Option<JsonSchemaResponseFormat>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionResponse {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub model: String,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamChunk {
+    Token(String),
+    Done(CompletionResponse),
+}
+
+#[derive(Debug, Default)]
+struct ToolCallSlot {
+    id: String,
+    name: String,
+    arguments_raw: String,
+}
+
+/// Incremental SSE assembler collecting `delta.content` and indexed `delta.tool_calls`
+/// across arbitrary chunk boundaries before parsing JSON arguments.
+#[derive(Debug, Default)]
+pub struct OpenAiSseAssembler {
+    content: String,
+    slots: BTreeMap<usize, ToolCallSlot>,
+    model: Option<String>,
+    finish_reason: Option<String>,
+    saw_chunk: bool,
+}
+
+impl OpenAiSseAssembler {
+    pub fn push_payload(&mut self, json_str: &str) -> Result<Option<String>> {
+        let trimmed = json_str.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(None);
+        }
+
+        let chunk: RawStreamChunk = serde_json::from_str(trimmed)
+            .map_err(|e| SovereignError::Internal(format!("invalid OpenAI SSE chunk JSON: {e}")))?;
+        self.saw_chunk = true;
+        if let Some(m) = chunk.model.filter(|s| !s.trim().is_empty()) {
+            self.model = Some(m);
+        }
+
+        let mut emitted = None;
+        if let Some(choice) = chunk.choices.into_iter().next() {
+            if let Some(fr) = choice.finish_reason {
+                self.finish_reason = Some(fr);
+            }
+            if let Some(delta) = choice.delta {
+                if let Some(text) = delta.content {
+                    if !text.is_empty() {
+                        self.content.push_str(&text);
+                        emitted = Some(text);
+                    }
+                }
+                for tc in delta.tool_calls {
+                    let slot = self.slots.entry(tc.index.unwrap_or(0)).or_default();
+                    if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                        if slot.id.is_empty() {
+                            slot.id = id;
+                        }
+                    }
+                    if let Some(func) = tc.function {
+                        if let Some(name) = func.name.filter(|s| !s.is_empty()) {
+                            if slot.name.is_empty() {
+                                slot.name = name;
+                            } else if slot.name != name {
+                                slot.name.push_str(&name);
+                            }
+                        }
+                        if let Some(args) = func.arguments {
+                            slot.arguments_raw.push_str(&args);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(emitted)
+    }
+
+    pub fn saw_chunk(&self) -> bool {
+        self.saw_chunk
+    }
+
+    pub fn finish(self, default_model: &str) -> Result<CompletionResponse> {
+        let mut tool_calls = Vec::new();
+        for (idx, slot) in self.slots {
+            if slot.id.is_empty() && slot.name.is_empty() && slot.arguments_raw.is_empty() {
+                continue;
+            }
+            if slot.name.trim().is_empty() {
+                return Err(SovereignError::Internal(format!(
+                    "streamed tool call at index {idx} omitted function name"
+                )));
+            }
+            let raw_args = if slot.arguments_raw.trim().is_empty() {
+                "{}"
+            } else {
+                slot.arguments_raw.trim()
+            };
+            let parsed_args: serde_json::Value = serde_json::from_str(raw_args).map_err(|e| {
+                SovereignError::Internal(format!(
+                    "invalid JSON arguments for tool '{}': {e}",
+                    slot.name
+                ))
+            })?;
+            tool_calls.push(ToolCall {
+                id: if slot.id.is_empty() {
+                    format!("tc_{idx}_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    slot.id
+                },
+                name: slot.name,
+                arguments: parsed_args,
+            });
+        }
+
+        Ok(CompletionResponse {
+            content: self.content,
+            tool_calls,
+            model: self.model.unwrap_or_else(|| default_model.to_owned()),
+            finish_reason: self.finish_reason,
+        })
+    }
+}
+
+/// OpenAI-compatible HTTP/SSE client targeting local `llama-server` `/v1/chat/completions`.
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatClient {
+    http: Client,
+}
+
+impl Default for OpenAiCompatClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenAiCompatClient {
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { http }
+    }
+
+    pub fn build_request_body(
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+        stream: bool,
+    ) -> serde_json::Value {
+        let encoded_messages: Vec<serde_json::Value> =
+            messages.iter().map(encode_message).collect();
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": encoded_messages,
+            "stream": stream,
+        });
+        if let Some(max_tokens) = opts.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temp) = opts.temperature {
+            body["temperature"] = serde_json::json!(temp);
+        }
+        if !opts.tools.is_empty() {
+            body["tools"] = serde_json::json!(opts.tools);
+        }
+        if let Some(schema) = &opts.json_schema {
+            body["response_format"] = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.name,
+                    "strict": schema.strict,
+                    "schema": schema.schema,
+                }
+            });
+        }
+        body
+    }
+
+    pub async fn complete(
+        &self,
+        base_url: &str,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+    ) -> Result<CompletionResponse> {
+        let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(120_000));
+        let body = Self::build_request_body(model, messages, opts, false);
+
+        let resp = self
+            .http
+            .post(url)
+            .timeout(timeout)
+            .json(&body)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(SovereignError::Internal(format!(
+                "llama-server returned HTTP {status}: {}",
+                text.chars().take(400).collect::<String>()
+            )));
+        }
+        parse_non_stream_completion(&bytes, model)
+    }
+
+    pub async fn stream_complete(
+        &self,
+        base_url: &str,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+        tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+    ) -> Result<CompletionResponse> {
+        let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(120_000));
+        let body = Self::build_request_body(model, messages, opts, true);
+
+        let resp = self
+            .http
+            .post(url)
+            .timeout(timeout)
+            .json(&body)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        let status = resp.status();
+        let is_json_fallback = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+        if !status.is_success() {
+            let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(SovereignError::Internal(format!(
+                "llama-server returned HTTP {status}: {}",
+                text.chars().take(400).collect::<String>()
+            )));
+        }
+
+        if is_json_fallback {
+            let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
+            let parsed = parse_non_stream_completion(&bytes, model)?;
+            if let Some(ref sender) = tx {
+                if !parsed.content.is_empty() {
+                    let _ = sender.send(StreamChunk::Token(parsed.content.clone()));
+                }
+                let _ = sender.send(StreamChunk::Done(parsed.clone()));
+            }
+            return Ok(parsed);
+        }
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut assembler = OpenAiSseAssembler::default();
+        let mut saw_done = false;
+
+        while let Some(next_chunk) = byte_stream.next().await {
+            let bytes = next_chunk.map_err(map_reqwest_err)?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = line_buf.find('\n') {
+                let raw_line = line_buf[..pos].trim_end_matches('\r').to_owned();
+                line_buf.drain(..=pos);
+                if process_sse_line(&raw_line, &mut assembler, tx.as_ref())? {
+                    saw_done = true;
+                    break;
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+
+        if !saw_done && !line_buf.trim().is_empty() {
+            let tail = line_buf.trim().to_owned();
+            let _ = process_sse_line(&tail, &mut assembler, tx.as_ref())?;
+        }
+
+        if !assembler.saw_chunk() {
+            return self.complete(base_url, model, messages, opts).await;
+        }
+
+        let final_resp = assembler.finish(model)?;
+        if let Some(ref sender) = tx {
+            let _ = sender.send(StreamChunk::Done(final_resp.clone()));
+        }
+        Ok(final_resp)
+    }
+}
+
+fn process_sse_line(
+    line: &str,
+    assembler: &mut OpenAiSseAssembler,
+    tx: Option<&mpsc::UnboundedSender<StreamChunk>>,
+) -> Result<bool> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return Ok(false);
+    }
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let payload = data.trim();
+    if payload == "[DONE]" {
+        return Ok(true);
+    }
+    if let Some(delta) = assembler.push_payload(payload)? {
+        if let Some(sender) = tx {
+            let _ = sender.send(StreamChunk::Token(delta));
+        }
+    }
+    Ok(false)
+}
+
+pub fn parse_non_stream_completion(
+    bytes: &[u8],
+    default_model: &str,
+) -> Result<CompletionResponse> {
+    let raw: RawCompletionResponse = serde_json::from_slice(bytes)
+        .map_err(|e| SovereignError::Internal(format!("invalid completion JSON response: {e}")))?;
+    let model = raw
+        .model
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_model.to_owned());
+
+    let Some(choice) = raw.choices.into_iter().next() else {
+        return Err(SovereignError::Internal(
+            "completion response contained no choices".into(),
+        ));
+    };
+
+    let mut tool_calls = Vec::new();
+    for (idx, tc) in choice.message.tool_calls.into_iter().enumerate() {
+        let name = tc.function.name;
+        if name.trim().is_empty() {
+            return Err(SovereignError::Internal(format!(
+                "tool call {idx} had empty function name"
+            )));
+        }
+        let raw_args = if tc.function.arguments.trim().is_empty() {
+            "{}"
+        } else {
+            tc.function.arguments.trim()
+        };
+        let arguments: serde_json::Value = serde_json::from_str(raw_args).map_err(|e| {
+            SovereignError::Internal(format!(
+                "invalid tool call JSON arguments for '{name}': {e}"
+            ))
+        })?;
+        tool_calls.push(ToolCall {
+            id: if tc.id.is_empty() {
+                format!("tc_{idx}_{}", uuid::Uuid::new_v4().simple())
+            } else {
+                tc.id
+            },
+            name,
+            arguments,
+        });
+    }
+
+    Ok(CompletionResponse {
+        content: choice.message.content.unwrap_or_default(),
+        tool_calls,
+        model,
+        finish_reason: choice.finish_reason,
+    })
+}
+
+fn encode_message(msg: &ChatMessage) -> serde_json::Value {
+    let role = match msg.role {
+        ChatRole::System => "system",
+        ChatRole::User => "user",
+        ChatRole::Assistant => "assistant",
+        ChatRole::Tool => "tool",
+    };
+
+    if msg.images.is_empty() {
+        let mut obj = serde_json::json!({
+            "role": role,
+            "content": msg.content,
+        });
+        if let Some(ref tc_id) = msg.tool_call_id {
+            obj["tool_call_id"] = serde_json::json!(tc_id);
+        }
+        return obj;
+    }
+
+    let mut parts = Vec::with_capacity(1 + msg.images.len());
+    if !msg.content.is_empty() {
+        parts.push(serde_json::json!({
+            "type": "text",
+            "text": msg.content,
+        }));
+    }
+    for img_url in &msg.images {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": img_url },
+        }));
+    }
+    let mut obj = serde_json::json!({
+        "role": role,
+        "content": parts,
+    });
+    if let Some(ref tc_id) = msg.tool_call_id {
+        obj["tool_call_id"] = serde_json::json!(tc_id);
+    }
+    obj
+}
+
+fn map_reqwest_err(err: reqwest::Error) -> SovereignError {
+    if err.is_timeout() {
+        SovereignError::Timeout(format!("llama-server request timed out: {err}"))
+    } else if err.is_connect() {
+        SovereignError::Unavailable(format!("cannot connect to llama-server: {err}"))
+    } else {
+        SovereignError::Internal(format!("llama-server HTTP error: {err}"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStreamChunk {
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<RawStreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStreamChoice {
+    finish_reason: Option<String>,
+    delta: Option<RawStreamDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStreamDelta {
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<RawStreamToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStreamToolCall {
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<RawStreamToolFunction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStreamToolFunction {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompletionResponse {
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<RawCompletionChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompletionChoice {
+    finish_reason: Option<String>,
+    message: RawCompletionMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompletionMessage {
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<RawCompletionToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompletionToolCall {
+    #[serde(default)]
+    id: String,
+    function: RawCompletionToolFunction,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompletionToolFunction {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: String,
+}

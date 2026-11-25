@@ -1,6 +1,7 @@
 use crate::config::SovereignConfig;
 use sovereign_ingest::{IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor, PdfiumExtractor};
 use sovereign_kb::SqliteKbStore;
+use sovereign_llm::{GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig};
 use sovereign_types::{OcrEngine, Result};
 use std::sync::Arc;
 
@@ -21,6 +22,49 @@ pub fn build_ingest_pipeline(cfg: &SovereignConfig) -> IngestPipeline {
     IngestPipeline::new()
         .with_optional_pdf(pdf)
         .with_optional_ocr(ocr)
+}
+
+/// Build an optional [`GpuCoordinator`] from `sovereign.toml` `[runtime]` and `[models]`.
+///
+/// Returns `None` without error when no `sovereign.toml` was loaded, `[runtime]` omits
+/// `llama_server_bin`, the binary path is missing, or no GGUF models are registered.
+pub fn build_gpu_coordinator(cfg: &SovereignConfig) -> Option<Arc<GpuCoordinator>> {
+    let config_path = cfg.config_path.as_ref()?;
+    let llm_cfg = match LlmRuntimeConfig::from_toml_file(config_path, Some(&cfg.data_dir)) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                path = %config_path.display(),
+                error = %err,
+                "failed parsing LLM runtime config; GPU coordinator disabled"
+            );
+            return None;
+        }
+    };
+
+    let Some(ref bin_path) = llm_cfg.llama_server_bin else {
+        tracing::info!("runtime.llama_server_bin not configured; GPU coordinator disabled");
+        return None;
+    };
+    if !bin_path.is_file() {
+        tracing::warn!(
+            path = %bin_path.display(),
+            "llama-server binary not found; GPU coordinator disabled"
+        );
+        return None;
+    }
+
+    let has_any_model = llm_cfg.registry.code.is_some()
+        || llm_cfg.registry.reasoning.is_some()
+        || llm_cfg.registry.vision.is_some();
+    if !has_any_model {
+        tracing::info!("no [models.*] configured; GPU coordinator disabled");
+        return None;
+    }
+
+    let registry = llm_cfg.registry.clone();
+    let supervisor = Arc::new(LlamaServerSupervisor::new(llm_cfg));
+    Some(GpuCoordinator::new(registry, supervisor))
 }
 
 fn build_optional_pdf(cfg: &SovereignConfig) -> Option<Arc<dyn PdfExtractor>> {

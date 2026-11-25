@@ -15,8 +15,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
 use sovereign_kb::SqliteKbStore;
+use sovereign_llm::{query_vram_nvidia_smi, GpuCoordinator};
 use sovereign_netmon::SovereignNetMonitor;
-use sovereign_types::{KbStore, NetMonitor, NetStatus, SocketObservation};
+use sovereign_types::{KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation};
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub pipeline: Arc<IngestPipeline>,
     pub audit: Arc<AuditStore>,
     pub bots: Arc<Vec<BotPublic>>,
+    pub gpu: Option<Arc<GpuCoordinator>>,
     pub netmon_snapshot: Arc<RwLock<NetmonSnapshot>>,
 }
 
@@ -150,6 +152,7 @@ pub struct AppServices {
     pub pipeline: Arc<IngestPipeline>,
     pub audit: Arc<AuditStore>,
     pub bots: Vec<BotPublic>,
+    pub gpu: Option<Arc<GpuCoordinator>>,
 }
 
 pub fn build_app_state(
@@ -171,6 +174,7 @@ pub fn build_app_state(
         pipeline: services.pipeline,
         audit: services.audit,
         bots: Arc::new(services.bots),
+        gpu: services.gpu,
         netmon_snapshot: Arc::new(RwLock::new(NetmonSnapshot {
             root_pid,
             net_status: initial_net,
@@ -286,6 +290,7 @@ pub async fn run_daemon(
     );
     let _ = std::io::stdout().flush();
 
+    let shutdown_gpu = state.gpu.clone();
     let app = build_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -295,6 +300,9 @@ pub async fn run_daemon(
         })?;
 
     netmon_task.abort();
+    if let Some(gpu) = shutdown_gpu {
+        gpu.shutdown().await;
+    }
     Ok(())
 }
 
@@ -486,9 +494,11 @@ async fn get_health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
     let audit = state.audit.clone();
-    let audit_ok = tokio::task::spawn_blocking(move || audit.verify().ok)
-        .await
-        .unwrap_or(false);
+    let (audit_res, vram) = tokio::join!(
+        tokio::task::spawn_blocking(move || audit.verify().ok),
+        query_vram_nvidia_smi()
+    );
+    let audit_ok = audit_res.unwrap_or(false);
 
     let net_status = state
         .netmon_snapshot
@@ -496,17 +506,32 @@ async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
         .map(|g| g.net_status.clone())
         .unwrap_or_else(|_| NetStatus::MonitorError("netmon lock poisoned".to_owned()));
 
+    let gpu_snapshot = state.gpu.as_ref().map(|g| g.status());
+    let model_resident = gpu_snapshot.as_ref().and_then(|s| s.model_resident.clone());
+    let model_role = gpu_snapshot
+        .as_ref()
+        .and_then(|s| s.model_role.map(model_role_label));
+    let gpu_queue_depth = gpu_snapshot.map(|s| s.queue_depth).unwrap_or(0);
+
     Json(StatusResponse {
-        model_resident: None,
-        model_role: None,
-        gpu_queue_depth: 0,
-        vram_used_mb: None,
-        vram_total_mb: None,
+        model_resident,
+        model_role,
+        gpu_queue_depth,
+        vram_used_mb: vram.map(|v| v.used_mb),
+        vram_total_mb: vram.map(|v| v.total_mb),
         net_status,
         audit_ok,
         sandbox_tier: current_sandbox_tier(),
         kb_mode: state.config.kb_mode(),
     })
+}
+
+fn model_role_label(role: ModelRole) -> String {
+    match role {
+        ModelRole::Code => "code".to_owned(),
+        ModelRole::Reasoning => "reasoning".to_owned(),
+        ModelRole::Vision => "vision".to_owned(),
+    }
 }
 
 async fn get_bots(State(state): State<AppState>) -> Json<serde_json::Value> {
