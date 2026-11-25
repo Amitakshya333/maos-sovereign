@@ -10,10 +10,19 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 sovereign-types.workspace = true
 sovereign-safety = { path = "../sovereign-safety" }
 sovereign-llm = { path = "../sovereign-llm" }
@@ -23,3 +32,6 @@ sovereign-ingest = { path = "../sovereign-ingest" }
 sovereign-office = { path = "../sovereign-office" }
 sovereign-sandbox = { path = "../sovereign-sandbox" }
 sovereign-netmon = { path = "../sovereign-netmon" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

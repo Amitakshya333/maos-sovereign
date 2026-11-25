@@ -15,3 +15,6 @@ serde_json.workspace = true
 sovereign-types.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+sovereign-kb = { path = "../sovereign-kb" }

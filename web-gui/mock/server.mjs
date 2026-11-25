@@ -12,27 +12,43 @@ const BOTS = [
     name: 'Ring Lead',
     description: 'Auto-routes tasks by intent and coordinates deliverables.',
     model_role: 'reasoning',
-    tools: ['kb_search', 'read_file', 'write_file', 'run_sandbox', 'make_xlsx', 'make_docx', 'make_pptx'],
+    tools: [
+      'kb_search',
+      'read_file',
+      'write_file',
+      'run_sandbox',
+      'make_xlsx',
+      'make_docx',
+      'make_pptx',
+      'verify_calculation',
+    ],
   },
   {
     id: 'analyst',
     name: 'Plant Analyst',
-    description: 'Cross-checks inspection logs, OCR outputs, and P&IDs against SOP thresholds.',
+    description: 'Cross-checks inspection logs, OCR outputs, and SOP thresholds with verified calculations.',
     model_role: 'reasoning',
-    tools: ['kb_search', 'read_file', 'inspect_image', 'run_sandbox', 'verify_calculation'],
+    tools: ['kb_search', 'read_file', 'run_sandbox', 'make_xlsx', 'verify_calculation'],
   },
   {
-    id: 'drafter',
-    name: 'Deliverable Drafter',
-    description: 'Produces xlsx workbooks with charts, docx approval notes, and pptx briefs.',
+    id: 'engineer',
+    name: 'Systems Engineer',
+    description: 'Writes and executes isolated diagnostic scripts, data transforms, and engineering checks.',
     model_role: 'code',
-    tools: ['kb_search', 'make_xlsx', 'make_docx', 'make_pptx', 'write_file'],
+    tools: ['kb_search', 'read_file', 'write_file', 'run_sandbox', 'make_xlsx', 'verify_calculation'],
   },
   {
-    id: 'reviewer',
-    name: 'QA Reviewer',
-    description: 'Verifies numbers, calculations, and audit citations before sign-off.',
+    id: 'doc-writer',
+    name: 'Doc Writer',
+    description: 'Produces xlsx workbooks with charts, docx approval notes, and pptx briefs.',
     model_role: 'reasoning',
+    tools: ['kb_search', 'read_file', 'write_file', 'make_xlsx', 'make_docx', 'make_pptx'],
+  },
+  {
+    id: 'inspector',
+    name: 'Visual Inspector',
+    description: 'Inspects P&ID drawings, scanned logs, and equipment photos using on-device vision.',
+    model_role: 'vision',
     tools: ['kb_search', 'read_file', 'verify_calculation'],
   },
 ];
@@ -97,8 +113,16 @@ function appendAudit(event) {
 
 function isLoopbackHostHeader(value) {
   if (!value) return false;
-  const lower = String(value).toLowerCase();
-  return lower.startsWith('127.0.0.1') || lower.startsWith('localhost') || lower.startsWith('[::1]');
+  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(value).trim());
+}
+
+function isAllowedOrigin(origin) {
+  const trimmed = String(origin).trim();
+  return (
+    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(trimmed) ||
+    /^tauri:\/\/localhost$/i.test(trimmed) ||
+    /^https?:\/\/tauri\.localhost(:\d+)?$/i.test(trimmed)
+  );
 }
 
 function checkSecurity(req, res, requireAuth) {
@@ -109,7 +133,7 @@ function checkSecurity(req, res, requireAuth) {
       return false;
     }
     const origin = req.headers.origin;
-    if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)) {
+    if (origin !== undefined && !isAllowedOrigin(origin)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'forbidden_origin' }));
       return false;
@@ -151,8 +175,30 @@ function writeSse(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
+function parseRequestUrl(req) {
+  const raw = req.url ?? '/';
+  if (raw.startsWith('//')) return null;
+  try {
+    return new URL(raw, `http://${HOST}:${PORT}`);
+  } catch {
+    return null;
+  }
+}
+
+function safeDecodeParam(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
+  const url = parseRequestUrl(req);
+  if (!url) {
+    if (!checkSecurity(req, res, false)) return;
+    return sendJson(res, 400, { error: 'bad_request' });
+  }
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/api/health') {
@@ -229,7 +275,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && path.startsWith('/api/artifacts/')) {
-    const id = decodeURIComponent(path.slice('/api/artifacts/'.length));
+    const id = safeDecodeParam(path.slice('/api/artifacts/'.length));
+    if (id === null) return sendJson(res, 400, { error: 'invalid_encoding' });
     const art = ARTIFACTS.get(id);
     if (!art) return sendJson(res, 404, { error: 'artifact_not_found' });
     res.writeHead(200, {
@@ -240,7 +287,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && path.startsWith('/api/approvals/')) {
-    const id = decodeURIComponent(path.slice('/api/approvals/'.length));
+    const id = safeDecodeParam(path.slice('/api/approvals/'.length));
+    if (id === null) return sendJson(res, 400, { error: 'invalid_encoding' });
     const body = await readJsonBody(req).catch(() => ({ allow: false }));
     const allow = Boolean(body.allow);
     appendAudit({ kind: 'approval_decision', id, allow });

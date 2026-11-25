@@ -1,9 +1,11 @@
 use async_trait::async_trait;
 use image::GenericImageView;
 use sovereign_ingest::{
-    classify_drawing, filename_hints_drawing, parse_vlm_tile_json, IngestPipeline, OarOcrConfig,
-    OarOcrEngine, PdfExtractor, PdfPageContent, PdfiumExtractor,
+    classify_drawing, filename_hints_drawing, parse_vlm_tile_json, FileIngestStatus,
+    IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor, PdfPageContent, PdfiumExtractor,
+    WARNING_VISION_UNAVAILABLE,
 };
+use sovereign_kb::SqliteKbStore;
 use sovereign_types::{
     KbDocInput, KbHit, KbStore, OcrEngine, OcrOutput, OcrRegion, Result, SovereignError,
     VisionClient,
@@ -142,6 +144,13 @@ impl OcrEngine for FakeOcrEngine {
                 image_path.display()
             )));
         }
+        // Mirror OarOcrEngine's real image::ImageReader decode check so corrupt PNGs fail cleanly.
+        image::open(image_path).map_err(|e| {
+            SovereignError::InvalidInput(format!(
+                "failed to decode image {}: {e}",
+                image_path.display()
+            ))
+        })?;
         self.calls
             .lock()
             .expect("ocr calls")
@@ -523,6 +532,14 @@ fn missing_ocr_models_and_missing_pdfium_return_unavailable() {
         )
         .expect_err("expected Unavailable when pdfium library is missing");
     assert!(matches!(pdf_err, SovereignError::Unavailable(_)));
+
+    let direct_missing_dll = temp.path().join("missing_dir").join("pdfium.dll");
+    let pdfium_direct = PdfiumExtractor::new(&direct_missing_dll);
+    assert_eq!(pdfium_direct.library_path(), direct_missing_dll);
+    assert!(matches!(
+        pdfium_direct.check_available(),
+        Err(SovereignError::Unavailable(_))
+    ));
 }
 
 #[test]
@@ -545,6 +562,279 @@ fn drawing_classifier_avoids_false_positive_on_substring_and_parses_json() {
     assert_eq!(parsed.tags, vec!["P-12"]);
     assert_eq!(parsed.values, vec!["7.4 mm/s"]);
     assert_eq!(parsed.notes, vec!["OK"]);
+}
+
+/// Builds a PNG byte stream with a valid signature and IHDR chunk payload but zeroed
+/// chunk CRCs (matching `C:\maos\demo\industrial\images\pid_drawing.png`).
+fn corrupt_png_invalid_ihdr_crc() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    // IHDR length = 13
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&500u32.to_be_bytes());
+    bytes.extend_from_slice(&350u32.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    // Corrupt CRC (0 instead of real CRC-32)
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    // IEND chunk with zero CRC
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(b"IEND");
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes
+}
+
+struct FailingVisionClient {
+    unavailable: bool,
+}
+
+#[async_trait]
+impl VisionClient for FailingVisionClient {
+    async fn describe_image(&self, _path: &Path, _prompt: &str) -> Result<String> {
+        if self.unavailable {
+            Err(SovereignError::Unavailable("VLM server offline".into()))
+        } else {
+            Err(SovereignError::Internal("unexpected VLM crash".into()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn ingest_dir_records_failed_corrupt_png_without_aborting_healthy_files() {
+    let temp = TestTempDir::new("batch_partial_fail");
+    let valid_txt = temp.path().join("zz_healthy_report.txt");
+    // Name the corrupt PNG so it sorts alphabetically BEFORE the valid text file.
+    let corrupt_png = temp.path().join("aa_pid_drawing.png");
+    std::fs::copy(fixture_path("maintenance_report_p12.txt"), &valid_txt).unwrap();
+    std::fs::write(&corrupt_png, corrupt_png_invalid_ihdr_crc()).unwrap();
+
+    let ocr = Arc::new(FakeOcrEngine::with_default("unused"));
+    let kb = InMemoryKbStore::default();
+    let pipeline = IngestPipeline::new().with_ocr(ocr);
+
+    let report = pipeline
+        .ingest_dir(temp.path(), &kb)
+        .await
+        .expect("batch ingest should succeed when at least one file is indexed");
+
+    assert_eq!(report.ingested_docs, 1);
+    assert_eq!(report.doc_ids.len(), 1);
+    assert_eq!(report.failed_files.len(), 1);
+    assert_eq!(report.failed_files[0].path, corrupt_png);
+    let reason = report.failed_files[0].reason.to_ascii_lowercase();
+    assert!(
+        reason.contains("crc") || reason.contains("decode") || reason.contains("png"),
+        "expected clear PNG/CRC decode error reason, got: {}",
+        report.failed_files[0].reason
+    );
+
+    assert_eq!(report.file_outcomes.len(), 2);
+    assert!(matches!(
+        &report.file_outcomes[0].status,
+        FileIngestStatus::Failed { .. }
+    ));
+    assert!(matches!(
+        &report.file_outcomes[1].status,
+        FileIngestStatus::Ok { doc_ids } if doc_ids.len() == 1
+    ));
+
+    let docs = kb.snapshot();
+    assert_eq!(docs.len(), 1);
+    assert!(docs[0].1.text.contains("Centrifugal Pump P-12"));
+}
+
+#[tokio::test]
+async fn ingest_dir_fails_only_when_zero_files_indexed_and_ingest_file_stays_strict() {
+    let temp = TestTempDir::new("all_fail_and_strict");
+    let corrupt_png = temp.path().join("bad_pid.png");
+    std::fs::write(&corrupt_png, corrupt_png_invalid_ihdr_crc()).unwrap();
+
+    let ocr = Arc::new(FakeOcrEngine::with_default("unused"));
+    let kb = InMemoryKbStore::default();
+    let pipeline = IngestPipeline::new().with_ocr(ocr);
+
+    // 1. Single-file ingest_file MUST still return Err on corrupt PNG.
+    let single_err = pipeline
+        .ingest_file(&corrupt_png, &kb)
+        .await
+        .expect_err("single-file ingest_file must stay strict");
+    assert!(matches!(
+        single_err,
+        SovereignError::InvalidInput(_) | SovereignError::Io(_)
+    ));
+
+    // 2. Batch ingest_dir where ALL files fail (0 indexed) MUST fail.
+    let batch_err = pipeline
+        .ingest_dir(temp.path(), &kb)
+        .await
+        .expect_err("ingest_dir must fail when zero files were indexed");
+    assert!(
+        batch_err.to_string().contains("0 files indexed"),
+        "unexpected error: {batch_err}"
+    );
+
+    // 3. Batch ingest_dir on a directory with only unsupported files MUST fail.
+    let empty_temp = TestTempDir::new("only_unsupported");
+    std::fs::write(empty_temp.path().join("blob.bin"), [1u8, 2, 3, 4]).unwrap();
+    let empty_err = pipeline
+        .ingest_dir(empty_temp.path(), &kb)
+        .await
+        .expect_err("ingest_dir with zero indexable files must fail");
+    assert!(matches!(empty_err, SovereignError::InvalidInput(_)));
+}
+
+#[tokio::test]
+async fn drawing_degrades_gracefully_when_vision_is_none_or_unavailable() {
+    let pid_file = fixture_path("pid_drawing.png");
+    let ocr = Arc::new(FakeOcrEngine::with_default("P-12 HX-201 PT-301"));
+
+    // Case 1: VisionClient is None
+    let kb_none = InMemoryKbStore::default();
+    let pipeline_none = IngestPipeline::new().with_ocr(ocr.clone());
+    let report_none = pipeline_none
+        .ingest_file(&pid_file, &kb_none)
+        .await
+        .expect("drawing without VisionClient should degrade to OCR text");
+
+    assert_eq!(report_none.ingested_docs, 1);
+    assert_eq!(report_none.requires_review_count, 1);
+    assert!(report_none.has_warning(WARNING_VISION_UNAVAILABLE));
+    assert_eq!(report_none.warnings[0].code, "vision_unavailable");
+
+    let docs_none = kb_none.snapshot();
+    assert_eq!(docs_none.len(), 1);
+    assert!(docs_none[0].1.requires_review);
+    assert!(docs_none[0].1.text.contains("P-12 HX-201 PT-301"));
+    assert!(docs_none[0].1.text.contains("vision_unavailable"));
+    assert!(!docs_none[0]
+        .1
+        .text
+        .contains("VLM P&ID / Drawing Extraction"));
+    assert!(!docs_none[0].1.text.contains("VLM-verified"));
+
+    // Case 2: VisionClient returns SovereignError::Unavailable
+    let kb_unavail = InMemoryKbStore::default();
+    let pipeline_unavail = IngestPipeline::new()
+        .with_ocr(ocr.clone())
+        .with_vision(Arc::new(FailingVisionClient { unavailable: true }));
+    let report_unavail = pipeline_unavail
+        .ingest_file(&pid_file, &kb_unavail)
+        .await
+        .expect("drawing with Unavailable VisionClient should degrade to OCR text");
+
+    assert_eq!(report_unavail.ingested_docs, 1);
+    assert_eq!(report_unavail.requires_review_count, 1);
+    assert!(report_unavail.has_warning(WARNING_VISION_UNAVAILABLE));
+    assert!(kb_unavail.snapshot()[0].1.requires_review);
+
+    // Case 3: VisionClient returns non-Unavailable Internal error -> still fails strictly
+    let kb_err = InMemoryKbStore::default();
+    let pipeline_err = IngestPipeline::new()
+        .with_ocr(ocr)
+        .with_vision(Arc::new(FailingVisionClient { unavailable: false }));
+    let err = pipeline_err
+        .ingest_file(&pid_file, &kb_err)
+        .await
+        .expect_err("non-Unavailable VisionClient error must propagate");
+    assert!(matches!(err, SovereignError::Internal(_)));
+    assert!(kb_err.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn pdf_with_failing_second_page_does_not_partially_ingest_page_one() {
+    let temp = TestTempDir::new("pdf_atomic");
+    let pdf_path = temp.path().join("broken_bundle.pdf");
+    std::fs::copy(fixture_path("turbine_inspection_scan.pdf"), &pdf_path).unwrap();
+    let corrupt_sample = temp.path().join("corrupt_page.png");
+    std::fs::write(&corrupt_sample, corrupt_png_invalid_ihdr_crc()).unwrap();
+
+    let fake_pdf = Arc::new(FakePdfExtractor {
+        pages: vec![
+            (
+                1,
+                "Rich page one text that exceeds fifty characters easily without OCR fallback."
+                    .into(),
+                false,
+            ),
+            (2, String::new(), true),
+        ],
+        sample_png: corrupt_sample,
+    });
+    let ocr = Arc::new(FakeOcrEngine::with_default("unused"));
+    let kb = InMemoryKbStore::default();
+
+    let pipeline = IngestPipeline::new().with_pdf(fake_pdf).with_ocr(ocr);
+    let err = pipeline
+        .ingest_file(&pdf_path, &kb)
+        .await
+        .expect_err("corrupt page 2 should fail whole PDF");
+    assert!(matches!(err, SovereignError::InvalidInput(_)));
+    assert!(
+        kb.snapshot().is_empty(),
+        "page 1 must not be committed when page 2 fails"
+    );
+}
+
+struct RejectingPdfExtractor;
+
+impl PdfExtractor for RejectingPdfExtractor {
+    fn extract_pages(
+        &self,
+        pdf_path: &Path,
+        _sparse_threshold: usize,
+        _render_dir: &Path,
+    ) -> Result<Vec<PdfPageContent>> {
+        Err(SovereignError::Io(format!(
+            "failed to load PDF {}: corrupt header",
+            pdf_path.display()
+        )))
+    }
+}
+
+#[tokio::test]
+async fn ingest_dir_mixed_batch_combines_drawing_fallback_and_multi_format_failures() {
+    let temp = TestTempDir::new("mixed_batch_isolation");
+    let bad_pdf = temp.path().join("01_corrupt.pdf");
+    let bad_png = temp.path().join("02_corrupt.png");
+    let bad_txt = temp.path().join("03_non_utf8.txt");
+    let valid_drawing = temp.path().join("04_pid_drawing.png");
+    let valid_txt = temp.path().join("05_pump_p12.txt");
+
+    std::fs::write(&bad_pdf, b"%PDF-1.4\n%%BROKEN").unwrap();
+    std::fs::write(&bad_png, corrupt_png_invalid_ihdr_crc()).unwrap();
+    std::fs::write(&bad_txt, [0xFFu8, 0xFE, 0x80, 0x81]).unwrap();
+    std::fs::copy(fixture_path("pid_drawing.png"), &valid_drawing).unwrap();
+    std::fs::copy(fixture_path("maintenance_report_p12.txt"), &valid_txt).unwrap();
+
+    let ocr = Arc::new(FakeOcrEngine::with_default("P-12 HX-201 PT-301"));
+    let kb = SqliteKbStore::open_in_memory().expect("open in-memory SqliteKbStore");
+    let pipeline = IngestPipeline::new()
+        .with_pdf(Arc::new(RejectingPdfExtractor))
+        .with_ocr(ocr);
+
+    let report = pipeline
+        .ingest_dir(temp.path(), &kb)
+        .await
+        .expect("mixed batch with healthy docs must succeed");
+
+    assert_eq!(report.ingested_docs, 2);
+    assert_eq!(report.requires_review_count, 1);
+    assert_eq!(report.failed_files.len(), 3);
+    assert_eq!(report.file_outcomes.len(), 5);
+    assert!(report.has_warning(WARNING_VISION_UNAVAILABLE));
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].path, valid_drawing);
+
+    assert_eq!(kb.doc_count().unwrap(), 2);
+    assert_eq!(kb.requires_review_count().unwrap(), 1);
+    let hits = kb.search("P-12", 10).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .iter()
+        .any(|h| h.requires_review && h.text.contains("vision_unavailable")));
+    assert!(hits
+        .iter()
+        .any(|h| !h.requires_review && h.source_path.ends_with("05_pump_p12.txt")));
 }
 
 #[tokio::test]
@@ -584,6 +874,109 @@ async fn stage0_real_pdfium_and_oar_ocr_integration() {
 
     let docs = kb.snapshot();
     assert_eq!(docs.len(), 2);
+    println!("PDF OCR text: {:?}", docs[0].1.text);
+    println!("PNG OCR text: {:?}", docs[1].1.text);
     assert!(!docs[0].1.text.trim().is_empty());
     assert!(!docs[1].1.text.trim().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires local Stage 0 assets and C:\\maos\\demo\\industrial"]
+async fn stage0_real_full_demo_industrial_ingest_and_p12_search() {
+    let demo_dir = PathBuf::from(r"C:\maos\demo\industrial");
+    assert!(demo_dir.is_dir(), "missing {}", demo_dir.display());
+
+    let user_profile = std::env::var("USERPROFILE").expect("USERPROFILE set");
+    let pdfium_dir = PathBuf::from(&user_profile)
+        .join(r".gemini\antigravity-cli\brain\41d7717b-cecc-47c6-a77e-bad60e34e167\scratch\stage0\bin\pdfium\bin");
+    let ocr_dir = PathBuf::from(&user_profile).join(r".cache\maos-models\ocr");
+
+    let pdfium = Arc::new(PdfiumExtractor::new(&pdfium_dir));
+    pdfium.check_available().expect("Stage 0 pdfium available");
+    let ocr = Arc::new(
+        OarOcrEngine::new(OarOcrConfig::new(
+            ocr_dir.join("pp-ocrv5_mobile_det.onnx"),
+            ocr_dir.join("en_pp-ocrv5_mobile_rec.onnx"),
+            ocr_dir.join("ppocrv5_en_dict.txt"),
+        ))
+        .expect("Stage 0 oar-ocr available"),
+    );
+
+    let kb = SqliteKbStore::open_in_memory().expect("open in-memory SqliteKbStore");
+    // Deliberately leave VisionClient = None to verify graceful OCR fallback + corrupt PNG isolation.
+    let pipeline = IngestPipeline::new().with_pdf(pdfium).with_ocr(ocr);
+    let report = pipeline
+        .ingest_dir(&demo_dir, &kb)
+        .await
+        .expect("ingest full C:\\maos\\demo\\industrial without VisionClient");
+
+    println!(
+        "industrial ingest: docs={}, review={}, failed={:?}, warnings={:?}",
+        report.ingested_docs, report.requires_review_count, report.failed_files, report.warnings
+    );
+
+    assert_eq!(report.doc_ids.len(), report.ingested_docs);
+    assert!(
+        report.ingested_docs >= 26,
+        "expected >=26 healthy docs from C:\\maos\\demo\\industrial, got {}",
+        report.ingested_docs
+    );
+    assert_eq!(
+        report.failed_files.len(),
+        3,
+        "expected the 3 zero-CRC PNGs to fail cleanly, got: {:?}",
+        report.failed_files
+    );
+    for f in &report.failed_files {
+        assert!(
+            f.reason.to_ascii_lowercase().contains("crc"),
+            "expected CRC error on corrupt PNG {}, got: {}",
+            f.path.display(),
+            f.reason
+        );
+    }
+
+    let p12_hits = kb
+        .search("P-12 vibration", 10)
+        .expect("search P-12 vibration");
+    assert!(
+        !p12_hits.is_empty(),
+        "expected hits for 'P-12 vibration' in C:\\maos\\demo\\industrial"
+    );
+    assert!(
+        p12_hits
+            .iter()
+            .any(|h| h.source_path.contains("sop_pump_p12_monitoring.md")
+                || h.source_path.contains("maintenance_report_p12.txt")),
+        "unexpected hits: {p12_hits:?}"
+    );
+    println!(
+        "P-12 vibration hits ({}): {:?}",
+        p12_hits.len(),
+        p12_hits
+            .iter()
+            .map(|h| (&h.source_path, h.page, h.score))
+            .collect::<Vec<_>>()
+    );
+
+    let pdf_hits = kb.search("turbine", 200).expect("search turbine");
+    let pdf_hit = pdf_hits
+        .iter()
+        .find(|h| h.source_path.contains("turbine_inspection_scan.pdf") && h.page == Some(1));
+    println!("turbine_inspection_scan.pdf hit: {pdf_hit:?}");
+    assert!(
+        pdf_hit.is_some(),
+        "expected hit from turbine_inspection_scan.pdf page 1 (got {} total hits)",
+        pdf_hits.len()
+    );
+
+    let scan_hits = kb.search("P-12", 50).expect("search P-12");
+    let png_hit = scan_hits
+        .iter()
+        .find(|h| h.source_path.contains("pump_p12_inspection_scan.png"));
+    println!("pump_p12_inspection_scan.png hit: {png_hit:?}");
+    assert!(
+        png_hit.is_some(),
+        "expected OCR hit from pump_p12_inspection_scan.png"
+    );
 }

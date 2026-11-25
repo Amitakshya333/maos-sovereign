@@ -79,8 +79,8 @@ pub(crate) fn write_pptx_impl(
         SovereignError::InvalidInput(format!("presentation.xml.rels is not UTF-8: {e}"))
     })?;
 
-    let mut kept_pres_rels = strip_xml_lines(&pres_rels_xml, |line| {
-        line.contains("/relationships/slide\"") || line.contains("/relationships/slide'")
+    let mut kept_pres_rels = strip_xml_elements(&pres_rels_xml, "Relationship", |elem| {
+        elem.contains("/relationships/slide\"") || elem.contains("/relationships/slide'")
     });
     let base_pres_rid = max_rid_number(&kept_pres_rels) + 1;
 
@@ -169,9 +169,9 @@ pub(crate) fn write_pptx_impl(
     let ct_xml = String::from_utf8(entries[ct_idx].1.clone()).map_err(|e| {
         SovereignError::InvalidInput(format!("[Content_Types].xml is not UTF-8: {e}"))
     })?;
-    let mut updated_ct = strip_xml_lines(&ct_xml, |line| {
-        line.contains("PartName=\"/ppt/slides/slide")
-            || line.contains("PartName='/ppt/slides/slide")
+    let mut updated_ct = strip_xml_elements(&ct_xml, "Override", |elem| {
+        elem.contains("PartName=\"/ppt/slides/slide")
+            || elem.contains("PartName='/ppt/slides/slide")
     });
     if added_png
         && !updated_ct.contains("Extension=\"png\"")
@@ -183,21 +183,86 @@ pub(crate) fn write_pptx_impl(
     entries[ct_idx].1 = updated_ct.into_bytes();
 
     let out_bytes = pack_zip_entries(&entries)?;
+    crate::validate_ooxml_bytes(&out_bytes)?;
     artifact_from_bytes(ArtifactKind::Pptx, out, &out_bytes)
 }
 
-fn strip_xml_lines<F>(xml: &str, predicate: F) -> String
+fn strip_xml_elements<F>(xml: &str, tag_name: &str, predicate: F) -> String
 where
     F: Fn(&str) -> bool,
 {
+    let open_prefix = format!("<{tag_name}");
+    let close_tag = format!("</{tag_name}>");
     let mut out = String::with_capacity(xml.len());
-    for line in xml.lines() {
-        if !predicate(line) {
-            out.push_str(line);
-            out.push('\n');
+    let mut cursor = 0usize;
+
+    while let Some(rel_pos) = xml[cursor..].find(&open_prefix) {
+        let tag_start = cursor + rel_pos;
+        let after_name_idx = tag_start + open_prefix.len();
+        let next_byte = xml.as_bytes().get(after_name_idx).copied();
+        if !matches!(next_byte, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+            out.push_str(&xml[cursor..after_name_idx]);
+            cursor = after_name_idx;
+            continue;
+        }
+
+        let Some(tag_end) = find_xml_tag_end(xml, tag_start) else {
+            break;
+        };
+        let is_self_closing = xml[tag_start..tag_end].trim_end().ends_with('/');
+        let elem_end = if is_self_closing {
+            tag_end + 1
+        } else if let Some(rel_close) = xml[tag_end + 1..].find(&close_tag) {
+            tag_end + 1 + rel_close + close_tag.len()
+        } else {
+            tag_end + 1
+        };
+
+        let elem = &xml[tag_start..elem_end];
+        if predicate(elem) {
+            let mut prefix_slice = &xml[cursor..tag_start];
+            let line_start = prefix_slice.rfind('\n').map_or(0, |i| i + 1);
+            let only_indent_before = prefix_slice[line_start..]
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t');
+            let mut next_cursor = elem_end;
+            if only_indent_before {
+                if xml[next_cursor..].starts_with("\r\n") {
+                    prefix_slice = &prefix_slice[..line_start];
+                    next_cursor += 2;
+                } else if xml[next_cursor..].starts_with('\n') {
+                    prefix_slice = &prefix_slice[..line_start];
+                    next_cursor += 1;
+                }
+            }
+            out.push_str(prefix_slice);
+            cursor = next_cursor;
+        } else {
+            out.push_str(&xml[cursor..elem_end]);
+            cursor = elem_end;
         }
     }
+
+    out.push_str(&xml[cursor..]);
     out
+}
+
+fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn replace_sld_id_lst(pres_xml: &str, replacement: &str) -> Result<String> {

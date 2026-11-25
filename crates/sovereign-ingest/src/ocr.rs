@@ -36,6 +36,18 @@ impl OarOcrConfig {
         }
     }
 
+    /// Override the maximum side length used during text detection.
+    pub fn with_det_limit_side_len(mut self, limit_side_len: u32) -> Self {
+        self.det_limit_side_len = limit_side_len;
+        self
+    }
+
+    /// Override the DBNet unclip ratio used during text detection.
+    pub fn with_det_unclip_ratio(mut self, unclip_ratio: f32) -> Self {
+        self.det_unclip_ratio = unclip_ratio;
+        self
+    }
+
     /// Verify all configured ONNX/dictionary files exist on disk.
     pub fn validate_paths(&self) -> Result<()> {
         for (label, path) in [
@@ -98,16 +110,18 @@ impl OcrEngine for OarOcrEngine {
         }
 
         let img = load_image(image_path).map_err(|e| {
-            SovereignError::Io(format!(
-                "failed to load image {}: {e}",
-                image_path.display()
+            SovereignError::InvalidInput(format!(
+                "failed to decode image {}: {}",
+                image_path.display(),
+                format_error_chain(&e)
             ))
         })?;
 
         let results = self.ocr.predict(vec![img]).map_err(|e| {
             SovereignError::Internal(format!(
-                "OCR inference failed for {}: {e}",
-                image_path.display()
+                "OCR inference failed for {}: {}",
+                image_path.display(),
+                format_error_chain(&e)
             ))
         })?;
 
@@ -144,4 +158,17 @@ impl OcrEngine for OarOcrEngine {
             regions,
         })
     }
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(source) = cur {
+        let s = source.to_string();
+        if !parts.last().is_some_and(|prev| prev.contains(&s)) {
+            parts.push(s);
+        }
+        cur = source.source();
+    }
+    parts.join(": ")
 }
