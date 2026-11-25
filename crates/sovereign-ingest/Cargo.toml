@@ -14,8 +14,8 @@ regex = "1.11"
 serde.workspace = true
 serde_json.workspace = true
 sovereign-types.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 sovereign-kb = { path = "../sovereign-kb" }
+tokio.workspace = true

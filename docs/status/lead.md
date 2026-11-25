@@ -1,9 +1,9 @@
 # LEAD Status
 
 ## M4 ONNX Hybrid KB, Reasoning GGUF & GitHub CI Alignment (`demo-rc3`) — DONE
-- Pushed baseline `main` (`demo-rc2` @ `a961792`) to `https://github.com/Amitakshya333/maos-sovereign.git` and diagnosed Rust 1.100 Clippy CI failures (`clippy::chunks-exact-to-as-chunks`, unused `[workspace.package].authors`).
-- Landed and verified M4 on `dev/core`: real CPU ONNX `all-MiniLM-L6-v2` embeddings + shared ORT environment with `oar-ocr`, standalone `Qwen2.5-7B-Instruct-Q4_K_M.gguf` `[models.reasoning]` routing/normalization/recovery fixes, and Rust 1.100 Clippy fixes.
-- Post-edit gates passed: `fmt`, `clippy -D warnings` (workspace + Tauri `10/10`), `web-gui` build, `e2e.ps1 -WithGpuChat` (`17/17`, `184` workspace tests), `retrieval_eval` (`3/3` + `2/2` `--ignored`: `30/30` benchmark, `6/10` / `7/10` real-corpus held-out), `3/3` rehearsal (`70.72–73.98s`), and `19/20` `-LiveBattery`.
+- Pushed baseline `main` (`demo-rc2` @ `a961792`) and initial M4 (`4d3c307`) to `https://github.com/Amitakshya333/maos-sovereign.git`, diagnosed Rust 1.100 Clippy CI failures (`chunks-exact-to-as-chunks`, `needless-bool` at `sovereign-safety/src/audit.rs:522`, unused workspace `authors`), and verified locally against `rustc 1.100.0` (`+1.100.0` workspace + Tauri Clippy `-D warnings`, 0 warnings).
+- Merged `dev/ingest` (`7dd1932`: Linux IPv6 `/proc/net` `remote_address` + hardened `bwrap` confinement & `--dir /proc` container fallback) and cleaned test-only `tokio` dep into `[dev-dependencies]` (`crates/sovereign-ingest/Cargo.toml`).
+- Post-final-edit gates passed: `cargo +1.100.0 fmt` + `clippy -- -D warnings` (workspace + Tauri `10/10`), `e2e.ps1 -WithGpuChat` (`17/17`, `184` workspace tests, live `.xlsx` `art_xlsx_91c43e5091`), and `retrieval_eval --ignored` (`2/2`: `30/30` benchmark, `6/10` / `7/10` real-corpus held-out); prior M4 rehearsal (`Runs 3` `3/3`, `70.72–73.98s`; `-LiveBattery` `19/20`) also passed cleanly.
 - Note on Linux SSH test host: existing `instabox-vm` (`ssh.instabox.sh:2222`) returned `Permission denied (publickey)`; awaiting user's Linux SSH host/key details for live Linux verification.
 
 ## 18:16 demo-rc2 (Claude Review A1–A12 Hardening & Desktop Smoke) — DONE

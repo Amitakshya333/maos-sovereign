@@ -12,14 +12,15 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - Configured `[models.reasoning]` (`id = "qwen2.5-7b-instruct"`, `4683074240` bytes, `sha256=65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423`) alongside `[embeddings]` (`model.onnx` `90405214` B, `tokenizer.json` `466247` B) in `sovereign.example.toml` and `docs/ASSETS.md`.
   - Updated `route_task` (`crates/sovereign-llm/src/router.rs`) to keep summary/document prompts and unattached explicit text-tool requests on `TaskKind::Reasoning`, avoiding unnecessary VLM/Code swaps, plus `llm_tests` swap assertion.
   - Raised `DEFAULT_RESPONSE_MAX_TOKENS` (`1024 -> 2048`), improved `kb_nudge` assistant turn handling + per-turn `(tool, canonical_args)` dedup (`loop_runner.rs`), and added `normalize_sources_array` / `coerce_string_list` / `normalize_doc_entry_array` in `tools.rs` (`make_docx` / `make_pptx`) with recovery tests in `agent_tests.rs`.
-- **Rust 1.100 Clippy CI Fixes:** Removed unused `authors` field from `[workspace.package]` (`Cargo.toml`) and replaced `.chunks_exact(4)` with `.as_chunks::<4>().0` (`crates/sovereign-kb/src/embedder.rs`).
-- **Verification (Post-Edit):**
-  - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`: pass (0 warnings).
-  - `desktop/src-tauri` (`fmt`, `clippy --offline -- -D warnings`, `cargo test --offline`): `10/10` pass.
-  - `npm --prefix web-gui run build`: pass (`971ms`).
-  - `scripts/e2e.ps1 -WithGpuChat`: `17/17` pass (`cargo test --workspace`: `184` pass, `0` fail, `5` ignored; live GPU SSE `.xlsx` `art_xlsx_478ce1522b`, `model=qwen2.5-7b-instruct`, `vram=5637/8188MB`, `audit_seq=13`).
-  - `scripts/demo-rehearsal.ps1 -Runs 3 -SkipBuild`: `3/3` pass (`total=70.72–73.98s`, `ingest=17.15–17.37s`, `vram=5632–5639 -> 751–758MB`, `audit=30`).
-  - `scripts/demo-rehearsal.ps1 -Runs 1 -SkipBuild -LiveBattery`: `19/20` LiveBattery pass + cold-boot rehearsal pass (`total=383.23s`, `ingest=17.31s`, `vram=5683->802MB`, `audit=142`).
+- **Rust 1.100 Clippy & Linux CI Fixes:**
+  - Removed unused `authors` field from `[workspace.package]` (`Cargo.toml`), moved test-only `tokio` dep in `crates/sovereign-ingest/Cargo.toml` to `[dev-dependencies]`, replaced `.chunks_exact(4)` with `.as_chunks::<4>().0` (`crates/sovereign-kb/src/embedder.rs`), and simplified `has_existing_ledger_data` (`crates/sovereign-safety/src/audit.rs:522`, `clippy::needless-bool`).
+  - Merged `dev/ingest` (`7dd1932`: IPv6 `/proc/net` `remote_address` support + hardened `bwrap` command confinement and `--dir /proc` container fallback).
+- **Verification (Post-Final-Edit):**
+  - `cargo +1.100.0 fmt --all -- --check` & `cargo +1.100.0 clippy --workspace --all-targets --offline -- -D warnings`: pass (0 errors/warnings).
+  - `desktop/src-tauri` (`cargo +1.100.0 fmt`, `cargo +1.100.0 clippy --offline -- -D warnings`, `cargo test --offline`): `10/10` pass.
+  - `scripts/e2e.ps1 -WithGpuChat`: `17/17` pass (`cargo test --workspace`: `184` pass, `0` fail, `5` ignored; live GPU SSE `.xlsx` `art_xlsx_91c43e5091` 7439 B, `model=qwen2.5-7b-instruct`, `vram=5656/8188MB`, `audit_seq=13`).
+  - `retrieval_eval` (`3/3` non-ignored via workspace suite; `--ignored`: `2/2` pass — `[real_onnx_minilm_30q]` `30/30`, `[real_onnx_minilm_held_out]` `6/10`, `[real_industrial_held_out]` `7/10`).
+  - Earlier M4 multi-run & 20-prompt checks (`97bf8f9`, prior to `audit.rs`/Cargo cleanup & Linux merge): `scripts/demo-rehearsal.ps1 -Runs 3 -SkipBuild` (`3/3` pass, `70.72–73.98s`) and `-LiveBattery` (`19/20` pass + cold-boot rehearsal `383.23s`).
 
 ## 18:16 M3.1 Hardening & Desktop Smoke Verification (`demo-rc2`) — DONE
 - Addressed Section 2A (A1–A12) from `claude_demo_rc1_review.md`:
