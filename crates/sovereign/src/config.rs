@@ -98,13 +98,21 @@ pub struct SovereignConfig {
     pub bots_dir: PathBuf,
     pub templates_dir: PathBuf,
     pub pdfium_lib_dir: Option<PathBuf>,
+    pub pdfium_sha256: Option<String>,
     pub ocr_det_model_path: Option<PathBuf>,
+    pub ocr_det_model_sha256: Option<String>,
     pub ocr_rec_model_path: Option<PathBuf>,
+    pub ocr_rec_model_sha256: Option<String>,
     pub ocr_dict_path: Option<PathBuf>,
+    pub ocr_dict_sha256: Option<String>,
     pub ocr_det_limit_side_len: u32,
     pub ocr_det_unclip_ratio: f32,
     pub embeddings_onnx_path: Option<PathBuf>,
+    pub embeddings_model_sha256: Option<String>,
+    pub embeddings_model_size_bytes: Option<u64>,
     pub embeddings_tokenizer_path: Option<PathBuf>,
+    pub embeddings_tokenizer_sha256: Option<String>,
+    pub embeddings_tokenizer_size_bytes: Option<u64>,
     pub embeddings_fts_weight: f64,
     pub runtime_context_size: u32,
 }
@@ -146,13 +154,17 @@ struct RawServer {
 #[derive(Debug, Default, Deserialize)]
 struct RawPdf {
     pdfium_lib_dir: Option<String>,
+    pdfium_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawOcr {
     det_model_path: Option<String>,
+    det_model_sha256: Option<String>,
     rec_model_path: Option<String>,
+    rec_model_sha256: Option<String>,
     dict_path: Option<String>,
+    dict_sha256: Option<String>,
     det_limit_side_len: Option<u32>,
     det_unclip_ratio: Option<f32>,
 }
@@ -160,7 +172,11 @@ struct RawOcr {
 #[derive(Debug, Default, Deserialize)]
 struct RawEmbeddings {
     model_onnx_path: Option<String>,
+    model_sha256: Option<String>,
+    model_size_bytes: Option<u64>,
     tokenizer_json_path: Option<String>,
+    tokenizer_sha256: Option<String>,
+    tokenizer_size_bytes: Option<u64>,
     fts_weight: Option<f64>,
 }
 
@@ -168,6 +184,19 @@ impl SovereignConfig {
     /// Load configuration using precedence:
     /// `--config` -> `SOVEREIGN_CONFIG` -> `./sovereign.toml` -> built-in defaults.
     pub fn load(cli_config: Option<&Path>, cli_data_dir: Option<&Path>) -> Result<Self> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        Self::load_with_exe_dir(cli_config, cli_data_dir, exe_dir.as_deref())
+    }
+
+    /// Load configuration while overriding the executable directory used for
+    /// installed-bundle resource fallbacks (`web-gui/dist`, `bots`, `assets/templates`).
+    pub fn load_with_exe_dir(
+        cli_config: Option<&Path>,
+        cli_data_dir: Option<&Path>,
+        exe_dir: Option<&Path>,
+    ) -> Result<Self> {
         let env_cfg = std::env::var("SOVEREIGN_CONFIG")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -177,19 +206,84 @@ impl SovereignConfig {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        Self::load_with_env(
+        Self::load_with_env_and_exe(
             cli_config,
             cli_data_dir,
             env_cfg.as_deref(),
             env_data.as_deref(),
+            exe_dir,
         )
     }
 
+    /// Resolve `data_dir` using the standard CLI/env/config/platform precedence
+    /// without rejecting `workspace_root` overlap (for read-only commands like
+    /// `verify-pack --pack-dir`).
+    pub fn resolve_data_dir(
+        cli_config: Option<&Path>,
+        cli_data_dir: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let cwd = std::env::current_dir().map_err(|e| {
+            SovereignError::Io(format!("failed to determine current directory: {e}"))
+        })?;
+        if let Some(cli_dir) = cli_data_dir {
+            return Ok(make_absolute(&cwd, cli_dir));
+        }
+        if let Ok(env_dir) = std::env::var("MAOS_DATA_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(make_absolute(&cwd, Path::new(trimmed)));
+            }
+        }
+        let env_cfg = std::env::var("SOVEREIGN_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let cfg_candidate = cli_config
+            .map(|p| make_absolute(&cwd, p))
+            .or_else(|| env_cfg.map(|p| make_absolute(&cwd, &p)))
+            .or_else(|| {
+                let local = cwd.join("sovereign.toml");
+                local.is_file().then_some(local)
+            });
+        if let Some(cfg_path) = cfg_candidate {
+            if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+                if let Ok(parsed) = toml::from_str::<RawConfig>(&text) {
+                    if let Some(cfg_dir) = parsed
+                        .server
+                        .data_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let base_dir = cfg_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| cwd.clone());
+                        return Ok(make_absolute(&base_dir, Path::new(cfg_dir)));
+                    }
+                }
+            }
+        }
+        Ok(normalize_lexical(&default_data_dir()))
+    }
+
+    #[cfg(test)]
     fn load_with_env(
         cli_config: Option<&Path>,
         cli_data_dir: Option<&Path>,
         env_config: Option<&Path>,
         env_data_dir: Option<&str>,
+    ) -> Result<Self> {
+        Self::load_with_env_and_exe(cli_config, cli_data_dir, env_config, env_data_dir, None)
+    }
+
+    fn load_with_env_and_exe(
+        cli_config: Option<&Path>,
+        cli_data_dir: Option<&Path>,
+        env_config: Option<&Path>,
+        env_data_dir: Option<&str>,
+        exe_dir: Option<&Path>,
     ) -> Result<Self> {
         let cwd = std::env::current_dir().map_err(|e| {
             SovereignError::Io(format!("failed to determine current directory: {e}"))
@@ -259,10 +353,12 @@ impl SovereignConfig {
 
         let bind_host = non_empty_or(raw.server.bind_host, "127.0.0.1");
         let port = raw.server.port.unwrap_or(7341);
-        let web_gui_dist = resolve_or_default(
+        let web_gui_dist = resolve_resource_dir(
             &base_dir,
             raw.server.web_gui_dist.as_deref(),
             "./web-gui/dist",
+            exe_dir,
+            "web-gui/dist",
         );
         let workspace_root =
             resolve_or_default(&base_dir, raw.server.workspace_root.as_deref(), ".");
@@ -291,21 +387,37 @@ impl SovereignConfig {
             .filter(|s| !s.is_empty())
             .map(IpCidr::parse)
             .collect::<Result<Vec<_>>>()?;
-        let bots_dir = resolve_or_default(&base_dir, raw.server.bots_dir.as_deref(), "./bots");
-        let templates_dir = resolve_or_default(
+        let bots_dir = resolve_resource_dir(
+            &base_dir,
+            raw.server.bots_dir.as_deref(),
+            "./bots",
+            exe_dir,
+            "bots",
+        );
+        let templates_dir = resolve_resource_dir(
             &base_dir,
             raw.server.templates_dir.as_deref(),
             "./assets/templates",
+            exe_dir,
+            "assets/templates",
         );
 
         let pdfium_lib_dir = resolve_optional(&base_dir, raw.pdf.pdfium_lib_dir.as_deref());
+        let pdfium_sha256 = clean_opt(raw.pdf.pdfium_sha256);
         let ocr_det_model_path = resolve_optional(&base_dir, raw.ocr.det_model_path.as_deref());
+        let ocr_det_model_sha256 = clean_opt(raw.ocr.det_model_sha256);
         let ocr_rec_model_path = resolve_optional(&base_dir, raw.ocr.rec_model_path.as_deref());
+        let ocr_rec_model_sha256 = clean_opt(raw.ocr.rec_model_sha256);
         let ocr_dict_path = resolve_optional(&base_dir, raw.ocr.dict_path.as_deref());
+        let ocr_dict_sha256 = clean_opt(raw.ocr.dict_sha256);
         let embeddings_onnx_path =
             resolve_optional(&base_dir, raw.embeddings.model_onnx_path.as_deref());
+        let embeddings_model_sha256 = clean_opt(raw.embeddings.model_sha256);
+        let embeddings_model_size_bytes = raw.embeddings.model_size_bytes;
         let embeddings_tokenizer_path =
             resolve_optional(&base_dir, raw.embeddings.tokenizer_json_path.as_deref());
+        let embeddings_tokenizer_sha256 = clean_opt(raw.embeddings.tokenizer_sha256);
+        let embeddings_tokenizer_size_bytes = raw.embeddings.tokenizer_size_bytes;
         let embeddings_fts_weight = match raw.embeddings.fts_weight {
             Some(w) if w.is_finite() && w >= 0.0 => w,
             Some(w) => {
@@ -328,9 +440,13 @@ impl SovereignConfig {
             bots_dir,
             templates_dir,
             pdfium_lib_dir,
+            pdfium_sha256,
             ocr_det_model_path,
+            ocr_det_model_sha256,
             ocr_rec_model_path,
+            ocr_rec_model_sha256,
             ocr_dict_path,
+            ocr_dict_sha256,
             ocr_det_limit_side_len: raw
                 .ocr
                 .det_limit_side_len
@@ -340,7 +456,11 @@ impl SovereignConfig {
                 .det_unclip_ratio
                 .unwrap_or(sovereign_ingest::DEFAULT_DET_UNCLIP_RATIO),
             embeddings_onnx_path,
+            embeddings_model_sha256,
+            embeddings_model_size_bytes,
             embeddings_tokenizer_path,
+            embeddings_tokenizer_sha256,
+            embeddings_tokenizer_size_bytes,
             embeddings_fts_weight,
             runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
         })
@@ -451,6 +571,11 @@ fn non_empty_or(opt: Option<String>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+fn clean_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
 fn resolve_optional(base: &Path, raw: Option<&str>) -> Option<PathBuf> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -466,6 +591,29 @@ fn resolve_or_default(base: &Path, raw: Option<&str>, default_rel: &str) -> Path
         .filter(|s| !s.is_empty())
         .unwrap_or(default_rel);
     make_absolute(base, Path::new(chosen))
+}
+
+fn resolve_resource_dir(
+    base: &Path,
+    raw: Option<&str>,
+    default_rel: &str,
+    exe_dir: Option<&Path>,
+    exe_rel: &str,
+) -> PathBuf {
+    if let Some(explicit) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return make_absolute(base, Path::new(explicit));
+    }
+    let default_path = make_absolute(base, Path::new(default_rel));
+    if default_path.is_dir() {
+        return default_path;
+    }
+    if let Some(dir) = exe_dir {
+        let bundled = make_absolute(dir, Path::new(exe_rel));
+        if bundled.is_dir() {
+            return bundled;
+        }
+    }
+    default_path
 }
 
 fn make_absolute(base: &Path, raw: &Path) -> PathBuf {

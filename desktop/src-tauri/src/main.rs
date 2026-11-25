@@ -280,58 +280,54 @@ fn collect_relative_token_candidates(base_dir: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
+fn non_empty_env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn find_daemon_token() -> Option<String> {
-    if let Ok(tok) = std::env::var("MAOS_SOVEREIGN_TOKEN") {
-        let t = tok.trim();
-        if !t.is_empty() {
-            return Some(t.to_owned());
-        }
+    if let Some(tok) = non_empty_env_var("MAOS_SOVEREIGN_TOKEN") {
+        return Some(tok);
     }
 
     let mut candidates = Vec::<PathBuf>::new();
-    if let Ok(dir) = std::env::var("MAOS_DATA_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            candidates.push(PathBuf::from(trimmed).join("daemon.token"));
+    if let Some(dir) = non_empty_env_var("MAOS_DATA_DIR") {
+        candidates.push(PathBuf::from(dir).join("daemon.token"));
+    }
+    if let Some(cfg) = non_empty_env_var("SOVEREIGN_CONFIG").map(PathBuf::from) {
+        if cfg.is_file() {
+            if let Some(dir) = parse_data_dir_from_toml(&cfg) {
+                candidates.push(dir.join("daemon.token"));
+            }
         }
     }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local_app.trim();
-        if !trimmed.is_empty() {
-            candidates.push(
-                PathBuf::from(trimmed)
-                    .join("MAOS-Sovereign")
-                    .join("daemon.token"),
-            );
-            candidates.push(
-                PathBuf::from(trimmed)
-                    .join("maos-sovereign")
-                    .join("daemon.token"),
-            );
-        }
+    if let Some(local_app) = non_empty_env_var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app);
+        candidates.push(base.join("MAOS-Sovereign").join("daemon.token"));
+        candidates.push(base.join("maos-sovereign").join("daemon.token"));
     }
-    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg_data.trim();
-        if !trimmed.is_empty() {
-            candidates.push(
-                PathBuf::from(trimmed)
-                    .join("maos-sovereign")
-                    .join("daemon.token"),
-            );
-        }
+    if let Some(xdg_data) = non_empty_env_var("XDG_DATA_HOME") {
+        candidates.push(
+            PathBuf::from(xdg_data)
+                .join("maos-sovereign")
+                .join("daemon.token"),
+        );
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            candidates.push(
-                PathBuf::from(trimmed)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("maos-sovereign")
-                    .join("daemon.token"),
-            );
-            candidates
-                .push(PathBuf::from(trimmed).join(".local/share/maos-sovereign/daemon.token"));
+    if let Some(home) = non_empty_env_var("HOME") {
+        let base = PathBuf::from(home);
+        candidates.push(
+            base.join("Library")
+                .join("Application Support")
+                .join("maos-sovereign")
+                .join("daemon.token"),
+        );
+        candidates.push(base.join(".local/share/maos-sovereign/daemon.token"));
+    }
+    if let Some(cfg) = find_canonical_config() {
+        if let Some(dir) = parse_data_dir_from_toml(&cfg) {
+            candidates.push(dir.join("daemon.token"));
         }
     }
     // Fall back to legacy repo/relative paths only if no per-user OS data_dir token exists.
@@ -374,23 +370,87 @@ fn extract_url_with_token(line: &str) -> Option<String> {
     None
 }
 
-fn find_canonical_config() -> Option<PathBuf> {
-    if let Ok(env_cfg) = std::env::var("SOVEREIGN_CONFIG") {
-        let trimmed = env_cfg.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(fs::canonicalize(&p).unwrap_or(p));
-            }
-        }
+fn collect_canonical_config_candidates(
+    sovereign_config_env: Option<&str>,
+    maos_data_dir_env: Option<&str>,
+    local_appdata_env: Option<&str>,
+    exe_dir: Option<&Path>,
+    cwd_base: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Some(env_cfg) = sovereign_config_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(PathBuf::from(env_cfg));
+    }
+    if let Some(data_dir) = maos_data_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(data_dir).join("sovereign.toml"));
+    }
+    if let Some(local_app) = local_appdata_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = PathBuf::from(local_app);
+        candidates.push(base.join("MAOS-Sovereign").join("sovereign.toml"));
+        candidates.push(base.join("maos-sovereign").join("sovereign.toml"));
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("sovereign.toml"));
     }
     for rel in CONFIG_CANDIDATES {
-        let p = PathBuf::from(rel);
-        if p.is_file() {
-            return Some(fs::canonicalize(&p).unwrap_or(p));
-        }
+        let p = match cwd_base {
+            Some(base) => base.join(rel),
+            None => PathBuf::from(rel),
+        };
+        candidates.push(p);
     }
-    None
+    candidates
+}
+
+fn find_canonical_config_with(
+    sovereign_config_env: Option<&str>,
+    maos_data_dir_env: Option<&str>,
+    local_appdata_env: Option<&str>,
+    exe_dir: Option<&Path>,
+    cwd_base: Option<&Path>,
+) -> Option<PathBuf> {
+    collect_canonical_config_candidates(
+        sovereign_config_env,
+        maos_data_dir_env,
+        local_appdata_env,
+        exe_dir,
+        cwd_base,
+    )
+    .into_iter()
+    .find(|p| p.is_file())
+    .map(|p| fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn find_canonical_config() -> Option<PathBuf> {
+    let sovereign_config_env = non_empty_env_var("SOVEREIGN_CONFIG");
+    let maos_data_dir_env = non_empty_env_var("MAOS_DATA_DIR");
+    let local_appdata_env = non_empty_env_var("LOCALAPPDATA");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    find_canonical_config_with(
+        sovereign_config_env.as_deref(),
+        maos_data_dir_env.as_deref(),
+        local_appdata_env.as_deref(),
+        exe_dir.as_deref(),
+        None,
+    )
+}
+
+fn build_daemon_command(bin: &Path, daemon_args: &[String]) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(daemon_args).stdout(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Hide the console window when a GUI Windows-subsystem parent spawns console sovereign.exe.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 fn spawn_daemon_if_needed(addr: &str) -> (Option<Child>, Option<String>) {
@@ -416,17 +476,13 @@ fn spawn_daemon_if_needed(addr: &str) -> (Option<Child>, Option<String>) {
         daemon_args.push("--config".to_owned());
         daemon_args.push(cfg.to_string_lossy().into_owned());
     }
-    if let Ok(data_dir) = std::env::var("MAOS_DATA_DIR") {
-        let trimmed = data_dir.trim();
-        if !trimmed.is_empty() {
-            daemon_args.push("--data-dir".to_owned());
-            daemon_args.push(trimmed.to_owned());
-        }
+    if let Some(data_dir) = non_empty_env_var("MAOS_DATA_DIR") {
+        daemon_args.push("--data-dir".to_owned());
+        daemon_args.push(data_dir);
     }
 
     for bin in bins {
-        let mut cmd = Command::new(&bin);
-        cmd.args(&daemon_args).stdout(Stdio::piped());
+        let mut cmd = build_daemon_command(&bin, &daemon_args);
         if let Ok(mut child) = cmd.spawn() {
             let (url_tx, url_rx) = mpsc::channel::<String>();
             if let Some(stdout) = child.stdout.take() {
@@ -743,5 +799,166 @@ mod tests {
             spawn_mock_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         assert!(daemon_is_healthy(&ok_addr.to_string()));
         ok_handle.join().unwrap();
+    }
+
+    #[test]
+    fn find_canonical_config_follows_installed_precedence() {
+        let root = unique_test_dir("canonical_cfg_precedence");
+        let explicit_dir = root.join("explicit");
+        let data_dir = root.join("data_dir");
+        let local_app_upper = root.join("local_app_upper");
+        let local_app_lower = root.join("local_app_lower");
+        let local_upper = local_app_upper.join("MAOS-Sovereign");
+        let local_lower = local_app_lower.join("maos-sovereign");
+        let exe_dir = root.join("install");
+        let cwd_root = root.join("repo");
+        let tauri_cwd = cwd_root.join("desktop").join("src-tauri");
+        for dir in [
+            &explicit_dir,
+            &data_dir,
+            &local_upper,
+            &local_lower,
+            &exe_dir,
+            &tauri_cwd,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let explicit_cfg = explicit_dir.join("custom.toml");
+        let data_cfg = data_dir.join("sovereign.toml");
+        let upper_cfg = local_upper.join("sovereign.toml");
+        let lower_cfg = local_lower.join("sovereign.toml");
+        let exe_cfg = exe_dir.join("sovereign.toml");
+        let cwd_cfg = cwd_root.join("sovereign.toml");
+        for cfg in [
+            &explicit_cfg,
+            &data_cfg,
+            &upper_cfg,
+            &lower_cfg,
+            &exe_cfg,
+            &cwd_cfg,
+        ] {
+            fs::write(cfg, "[server]\nport = 7341\n").unwrap();
+        }
+
+        let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let data_str = data_dir.to_string_lossy().into_owned();
+        let local_upper_str = local_app_upper.to_string_lossy().into_owned();
+        let local_lower_str = local_app_lower.to_string_lossy().into_owned();
+        let explicit_str = explicit_cfg.to_string_lossy().into_owned();
+        let missing_str = root.join("missing.toml").to_string_lossy().into_owned();
+
+        assert_eq!(
+            find_canonical_config_with(
+                Some(&explicit_str),
+                Some(&data_str),
+                Some(&local_upper_str),
+                Some(&exe_dir),
+                Some(&tauri_cwd),
+            ),
+            Some(canon(&explicit_cfg))
+        );
+
+        assert_eq!(
+            find_canonical_config_with(
+                Some(&missing_str),
+                Some(&data_str),
+                Some(&local_upper_str),
+                Some(&exe_dir),
+                Some(&tauri_cwd),
+            ),
+            Some(canon(&data_cfg))
+        );
+
+        fs::remove_file(&data_cfg).unwrap();
+        assert_eq!(
+            find_canonical_config_with(
+                Some("   "),
+                Some(&data_str),
+                Some(&local_upper_str),
+                Some(&exe_dir),
+                Some(&tauri_cwd),
+            ),
+            Some(canon(&upper_cfg))
+        );
+
+        // Verify lowercase fallback when only `maos-sovereign/sovereign.toml` exists.
+        assert_eq!(
+            find_canonical_config_with(
+                None,
+                None,
+                Some(&local_lower_str),
+                Some(&exe_dir),
+                Some(&tauri_cwd),
+            ),
+            Some(canon(&lower_cfg))
+        );
+
+        fs::remove_file(&lower_cfg).unwrap();
+        assert_eq!(
+            find_canonical_config_with(
+                None,
+                None,
+                Some(&local_lower_str),
+                Some(&exe_dir),
+                Some(&tauri_cwd),
+            ),
+            Some(canon(&exe_cfg))
+        );
+
+        fs::remove_file(&exe_cfg).unwrap();
+        assert_eq!(
+            find_canonical_config_with(None, None, None, Some(&exe_dir), Some(&tauri_cwd)),
+            Some(canon(&cwd_cfg))
+        );
+
+        fs::remove_file(&cwd_cfg).unwrap();
+        assert_eq!(
+            find_canonical_config_with(None, None, None, Some(&exe_dir), Some(&tauri_cwd)),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_exe_dir_config_resolves_custom_data_dir_token() {
+        let root = unique_test_dir("exe_dir_token");
+        let exe_dir = root.join("ProgramFiles").join("MAOS Sovereign");
+        let custom_data = root.join("ProgramFiles").join("data");
+        let unrelated_cwd = root.join("anywhere");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&custom_data).unwrap();
+        fs::create_dir_all(&unrelated_cwd).unwrap();
+
+        let exe_cfg = exe_dir.join("sovereign.toml");
+        fs::write(&exe_cfg, "[server]\ndata_dir = \"../data\"\n").unwrap();
+        fs::write(custom_data.join("daemon.token"), "tok_installed\n").unwrap();
+
+        let found_cfg =
+            find_canonical_config_with(None, None, None, Some(&exe_dir), Some(&unrelated_cwd))
+                .expect("expected exe_dir sovereign.toml");
+        let parsed_data =
+            parse_data_dir_from_toml(&found_cfg).expect("expected data_dir from exe_dir config");
+        let tok = read_token_from_file(&parsed_data.join("daemon.token"));
+        assert_eq!(tok.as_deref(), Some("tok_installed"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_daemon_command_sets_expected_program_and_args() {
+        let args = vec![
+            "daemon".to_owned(),
+            "--config".to_owned(),
+            "C:\\install\\sovereign.toml".to_owned(),
+        ];
+        let cmd = build_daemon_command(Path::new("sovereign.exe"), &args);
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("sovereign.exe"));
+        let collected: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(collected, args);
     }
 }

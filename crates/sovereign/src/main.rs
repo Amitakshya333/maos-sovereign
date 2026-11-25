@@ -2,6 +2,8 @@
 
 //! `sovereign` daemon & CLI entrypoint.
 
+mod verify_pack;
+
 use clap::{Parser, Subcommand};
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
@@ -89,6 +91,18 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Verify model pack or configured asset integrity (size + SHA-256) via ShaCacheStore.
+    VerifyPack {
+        /// Path to a model pack directory containing pack-manifest.json or SHA256SUMS.txt.
+        #[arg(long)]
+        pack_dir: Option<PathBuf>,
+        /// Path to an explicit pack-manifest.json or SHA256SUMS.txt file.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Emit machine-readable JSON verification report.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -100,20 +114,77 @@ enum AuditAction {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let explicit_config = cli.config.is_some();
+
+    let Some(command) = cli.command else {
+        let _cfg = match SovereignConfig::load(cli.config.as_deref(), cli.data_dir.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Configuration error: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        println!(
+            "sovereign {} (use `sovereign daemon`, `ingest`, `search`, `audit verify`, `verify-pack`, `status`, or `--help`)",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    };
+
+    if let Commands::VerifyPack {
+        pack_dir,
+        manifest,
+        json,
+    } = command
+    {
+        let pack_only = (pack_dir.is_some() || manifest.is_some()) && !explicit_config;
+        if pack_only {
+            let data_dir = match SovereignConfig::resolve_data_dir(
+                cli.config.as_deref(),
+                cli.data_dir.as_deref(),
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("Configuration error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            return verify_pack::run_verify_pack(
+                None,
+                &data_dir,
+                false,
+                &verify_pack::VerifyPackArgs {
+                    pack_dir,
+                    manifest,
+                    json,
+                },
+            );
+        }
+        let cfg = match SovereignConfig::load(cli.config.as_deref(), cli.data_dir.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Configuration error: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        return verify_pack::run_verify_pack(
+            Some(&cfg),
+            &cfg.data_dir,
+            explicit_config,
+            &verify_pack::VerifyPackArgs {
+                pack_dir,
+                manifest,
+                json,
+            },
+        );
+    }
+
     let cfg = match SovereignConfig::load(cli.config.as_deref(), cli.data_dir.as_deref()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("Configuration error: {err}");
             return ExitCode::from(2);
         }
-    };
-
-    let Some(command) = cli.command else {
-        println!(
-            "sovereign {} (use `sovereign daemon`, `ingest`, `search`, `audit verify`, `status`, or `--help`)",
-            env!("CARGO_PKG_VERSION")
-        );
-        return ExitCode::SUCCESS;
     };
 
     match command {
@@ -160,6 +231,7 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::VerifyPack { .. } => unreachable!("handled above"),
     }
 }
 

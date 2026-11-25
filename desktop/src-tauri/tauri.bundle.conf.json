@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "frontendDist": "../fallback-dist"
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "createUpdaterArtifacts": false,
+    "publisher": "MAOS",
+    "shortDescription": "MAOS Sovereign local AI workspace",
+    "externalBin": [
+      "binaries/sovereign"
+    ],
+    "resources": {
+      "../../web-gui/dist": "web-gui/dist",
+      "../../bots": "bots",
+      "../../assets/templates": "assets/templates",
+      "../../sovereign.example.toml": "sovereign.example.toml"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}
