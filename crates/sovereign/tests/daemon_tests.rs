@@ -108,7 +108,7 @@ system_prompt = "Analyse telemetry."
     )
     .unwrap();
 
-    let cfg = SovereignConfig::load(Some(&cfg_path), None).unwrap();
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
     let kb = open_kb_store(&cfg).unwrap();
     let pipeline = Arc::new(build_ingest_pipeline(&cfg));
     let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
