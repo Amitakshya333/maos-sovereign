@@ -1,0 +1,694 @@
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use sovereign_agent::{
+    run_agent_loop, select_task_role, AgentAuditSink, AgentEvent, AgentLlm, AgentPersona,
+    AgentRunConfig, ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies, MAX_AGENT_STEPS,
+};
+use sovereign_kb::SqliteKbStore;
+use sovereign_llm::{CompletionOptions, CompletionResponse};
+use sovereign_office::SovereignOfficeWriter;
+use sovereign_safety::AuditLog;
+use sovereign_sandbox::SovereignSandbox;
+use sovereign_types::{
+    ChatMessage, KbDocInput, KbStore, ModelRole, Result, SovereignError, ToolCall,
+};
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_c3_test_{label}_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SafetyAuditSink(Arc<AuditLog>);
+
+impl AgentAuditSink for SafetyAuditSink {
+    fn record_event(&self, payload: serde_json::Value) -> Result<u64> {
+        let ev = self.0.append(payload)?;
+        Ok(ev.seq)
+    }
+}
+
+enum ScriptStep {
+    Respond(CompletionResponse),
+    SleepThenRespond(Duration, CompletionResponse),
+}
+
+struct ScriptedLlm {
+    steps: Mutex<VecDeque<ScriptStep>>,
+    seen_roles: Mutex<Vec<ModelRole>>,
+    seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+}
+
+impl ScriptedLlm {
+    fn from_responses(responses: Vec<CompletionResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            steps: Mutex::new(responses.into_iter().map(ScriptStep::Respond).collect()),
+            seen_roles: Mutex::new(Vec::new()),
+            seen_messages: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn from_steps(steps: Vec<ScriptStep>) -> Arc<Self> {
+        Arc::new(Self {
+            steps: Mutex::new(steps.into()),
+            seen_roles: Mutex::new(Vec::new()),
+            seen_messages: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentLlm for ScriptedLlm {
+    async fn stream_completion(
+        &self,
+        role: ModelRole,
+        messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> Result<CompletionResponse> {
+        self.seen_roles.lock().unwrap().push(role);
+        self.seen_messages.lock().unwrap().push(messages);
+
+        let next = self.steps.lock().unwrap().pop_front().ok_or_else(|| {
+            SovereignError::Internal("scripted LLM ran out of prepared steps".into())
+        })?;
+        let resp = match next {
+            ScriptStep::Respond(r) => r,
+            ScriptStep::SleepThenRespond(dur, r) => {
+                tokio::time::sleep(dur).await;
+                r
+            }
+        };
+        if !resp.content.is_empty() {
+            let _ = delta_tx.send(resp.content.clone());
+        }
+        Ok(resp)
+    }
+}
+
+fn setup_deps(
+    root: &std::path::Path,
+) -> (Arc<ToolDependencies>, Arc<AuditLog>, Arc<ArtifactRegistry>) {
+    let ws = root.join("workspace");
+    let data = root.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let kb = Arc::new(SqliteKbStore::open(data.join("kb.sqlite")).unwrap());
+    kb.ingest_text(&KbDocInput {
+        title: "sop_pump_p12_monitoring.md".into(),
+        source_path: "demo/industrial/sop_pump_p12_monitoring.md".into(),
+        text:
+            "Pump P-12 vibration warning threshold is 4.5 mm/s and critical threshold is 7.1 mm/s."
+                .into(),
+        page: Some(1),
+        requires_review: false,
+    })
+    .unwrap();
+
+    let artifacts = Arc::new(ArtifactRegistry::open(&data).unwrap());
+    let audit = Arc::new(AuditLog::open(&data).unwrap());
+    let deps = Arc::new(ToolDependencies {
+        workspace_root: ws,
+        kb,
+        office: Arc::new(SovereignOfficeWriter::default()),
+        sandbox: Arc::new(SovereignSandbox::new()),
+        artifacts: Arc::clone(&artifacts),
+    });
+    (deps, audit, artifacts)
+}
+
+#[tokio::test]
+async fn path_confinement_rejects_traversal_unc_drives_ads_and_external_images() {
+    let tmp = TempDirGuard::new("paths");
+    let (deps, audit, _) = setup_deps(tmp.path());
+    fs::write(tmp.path().join("outside_secret.txt"), "top-secret").unwrap();
+
+    let mut bad_paths = vec![
+        "../outside_secret.txt".to_owned(),
+        "nested/../../outside_secret.txt".to_owned(),
+        r"\\attacker-host\share\secret.txt".to_owned(),
+        "//attacker-host/share/secret.txt".to_owned(),
+        "notes.txt:hidden_stream".to_owned(),
+        tmp.path()
+            .join("outside_secret.txt")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    if cfg!(windows) {
+        bad_paths.push(r"Z:\other_drive\secret.txt".to_owned());
+    }
+
+    for (idx, bad) in bad_paths.iter().enumerate() {
+        let mut tc_idx = 0usize;
+        let responses = vec![
+            CompletionResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: format!("tc_read_{idx}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": bad }),
+                }],
+                model: "mock-coder".into(),
+                finish_reason: Some("tool_calls".into()),
+            },
+            CompletionResponse {
+                content: format!("blocked-{idx}"),
+                tool_calls: Vec::new(),
+                model: "mock-coder".into(),
+                finish_reason: Some("stop".into()),
+            },
+        ];
+        let llm = ScriptedLlm::from_responses(responses);
+        let approvals = Arc::new(ApprovalHub::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent_loop(
+            AgentRunConfig::new(AgentPersona::default(), format!("Read {bad}")),
+            llm.clone(),
+            Arc::clone(&deps),
+            approvals,
+            Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+            tx,
+            CancelSignal::new(),
+        )
+        .await;
+
+        let mut saw_done = false;
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::Done { summary, .. } = ev {
+                assert_eq!(summary, format!("blocked-{idx}"));
+                saw_done = true;
+            }
+            tc_idx += 1;
+        }
+        assert!(saw_done && tc_idx >= 1, "expected completion for '{bad}'");
+        let msgs = llm.seen_messages.lock().unwrap();
+        let tool_reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+        assert!(
+            tool_reply.content.contains(r#""ok":false"#),
+            "expected confinement failure for '{bad}', got {}",
+            tool_reply.content
+        );
+    }
+
+    // Also confirm make_docx rejects image_paths escaping workspace_root even if approved
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_docx_bad".into(),
+                name: "make_docx".into(),
+                arguments: serde_json::json!({
+                    "title": "Escape Check",
+                    "sections": [{
+                        "heading": "H",
+                        "paragraphs": ["body"],
+                        "image_paths": ["../outside_secret.txt"]
+                    }]
+                }),
+            }],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "docx rejected cleanly".into(),
+            tool_calls: Vec::new(),
+            model: "mock-coder".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+    let approvals = Arc::new(ApprovalHub::new());
+    let approvals_responder = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run_handle = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Make docx"),
+        llm.clone(),
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+    while let Some(ev) = rx.recv().await {
+        if let AgentEvent::ApprovalRequired(req) = ev {
+            approvals_responder.resolve(&req.id, true).unwrap();
+        }
+    }
+    run_handle.await.unwrap();
+    let msgs = llm.seen_messages.lock().unwrap();
+    let tool_reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+    assert!(tool_reply.content.contains(r#""ok":false"#));
+}
+
+#[tokio::test]
+async fn agent_loop_runs_kb_verify_write_and_xlsx_with_approvals_and_audit() {
+    let tmp = TempDirGuard::new("full_loop");
+    let (deps, audit, artifacts) = setup_deps(tmp.path());
+
+    let csv_data =
+        "timestamp,vibration_rms_mm_s\n2026-01-01T00:00:00Z,3.0\n2026-01-01T00:01:00Z,5.0\n";
+    let mut hasher = Sha256::new();
+    hasher.update(csv_data.as_bytes());
+    let csv_hash = hex::encode(hasher.finalize());
+    // 3^2 + 5^2 = 34; mean = 17; rms = sqrt(17) = 4.123105625617661
+    let rms = 17.0_f64.sqrt();
+    let rounded_rms = (rms * 100_000.0).round() / 100_000.0;
+
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "tc_1".into(),
+                    name: "kb_search".into(),
+                    arguments: serde_json::json!({ "query": "P-12 vibration" }),
+                },
+                ToolCall {
+                    id: "tc_2".into(),
+                    name: "verify_calculation".into(),
+                    arguments: serde_json::json!({
+                        "csv": csv_data,
+                        "source_hash": csv_hash,
+                        "unit": "mm/s",
+                        "expected_count": 2,
+                        "expected_sum_squares": 34.0,
+                        "expected_mean_square": 17.0,
+                        "expected_rms": rms,
+                        "expected_rounded_rms": rounded_rms,
+                        "warning_threshold": 4.5,
+                        "critical_threshold": 7.1,
+                        "warning_rows": [2],
+                        "critical_rows": []
+                    }),
+                },
+            ],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "tc_3".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": "notes/p12_summary.md",
+                        "content": "Pump P-12 RMS is 4.12311 mm/s.",
+                        "api_key": "sk-secret9999999"
+                    }),
+                },
+                ToolCall {
+                    id: "tc_4".into(),
+                    name: "make_xlsx".into(),
+                    arguments: serde_json::json!({
+                        "filename": "p12_vibration_report",
+                        "sheet_name": "P12 Summary",
+                        "headers": ["Metric", "Value"],
+                        "rows": [["Overall RMS (mm/s)", rounded_rms], ["Warning Count", 1]],
+                        "chart": {
+                            "title": "P-12 Metrics",
+                            "chart_type": "column",
+                            "x_axis": "Metric",
+                            "y_axis": "Value",
+                            "series": [{ "name": "Value", "category_col": 0, "value_col": 1 }]
+                        }
+                    }),
+                },
+            ],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Completed P-12 summary note and XLSX deliverable.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approvals_responder = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(
+            AgentPersona::default(),
+            "Summarise P-12 vibration and make xlsx",
+        ),
+        llm.clone(),
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut approved_tools = Vec::new();
+    let mut emitted_artifacts = Vec::new();
+    let mut done_event = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                assert_ne!(req.args["api_key"], "sk-secret9999999");
+                approved_tools.push((req.tool.clone(), req.risk.clone()));
+                approvals_responder.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => emitted_artifacts.push(art),
+            AgentEvent::Done {
+                summary,
+                model_used,
+                audit_seq,
+            } => {
+                done_event = Some((summary, model_used, audit_seq));
+            }
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    handle.await.unwrap();
+
+    assert_eq!(
+        approved_tools,
+        vec![
+            ("write_file".to_owned(), "medium".to_owned()),
+            ("make_xlsx".to_owned(), "low".to_owned()),
+        ]
+    );
+    assert_eq!(emitted_artifacts.len(), 1);
+    let art = &emitted_artifacts[0];
+    assert!(art.path.starts_with("artifacts/"));
+    let loaded = artifacts.get_bytes(&art.id).unwrap().unwrap();
+    assert_eq!(&loaded.bytes[..2], b"PK");
+    assert!(artifacts.get_bytes("../escape").unwrap().is_none());
+
+    let written_note =
+        fs::read_to_string(deps.workspace_root.join("notes/p12_summary.md")).unwrap();
+    assert!(written_note.contains("4.12311 mm/s"));
+
+    let (summary, model_used, audit_seq) = done_event.expect("expected Done event");
+    assert!(summary.contains("Completed P-12"));
+    assert_eq!(model_used, "qwen2.5-coder-7b");
+    assert!(audit_seq > 0);
+    assert!(audit.verify().unwrap().ok);
+
+    // Ensure single coarse model role selected once across all turns (zero swaps)
+    let roles = llm.seen_roles.lock().unwrap();
+    assert_eq!(roles.len(), 3);
+    assert!(roles.iter().all(|r| *r == ModelRole::Reasoning));
+    let ledger = fs::read_to_string(tmp.path().join("data").join("audit.jsonl")).unwrap();
+    assert!(!ledger.contains("sk-secret9999999"));
+}
+
+#[tokio::test]
+async fn approval_denial_and_timeout_block_execution_and_audit() {
+    let tmp = TempDirGuard::new("deny_timeout");
+    let (deps, audit, _) = setup_deps(tmp.path());
+
+    // 1. Explicit deny stops execution before touching workspace
+    let llm_deny = ScriptedLlm::from_responses(vec![CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_deny".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({ "path": "denied.txt", "content": "should not write" }),
+        }],
+        model: "mock".into(),
+        finish_reason: Some("tool_calls".into()),
+    }]);
+    let approvals = Arc::new(ApprovalHub::new());
+    let approvals_responder = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Write denied.txt"),
+        llm_deny,
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+    let mut denied_summary = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approvals_responder.resolve(&req.id, false).unwrap();
+            }
+            AgentEvent::Done { summary, .. } => denied_summary = summary,
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+    assert!(denied_summary.contains("Approval denied"));
+    assert!(!deps.workspace_root.join("denied.txt").exists());
+
+    // 2. Approval timeout denies & audits
+    let llm_to = ScriptedLlm::from_responses(vec![CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_timeout".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({ "path": "timedout.txt", "content": "never" }),
+        }],
+        model: "mock".into(),
+        finish_reason: Some("tool_calls".into()),
+    }]);
+    let mut cfg = AgentRunConfig::new(AgentPersona::default(), "Write timedout.txt");
+    cfg.approval_timeout = Duration::from_millis(40);
+    let approvals_to = Arc::new(ApprovalHub::new());
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    run_agent_loop(
+        cfg,
+        llm_to,
+        Arc::clone(&deps),
+        Arc::clone(&approvals_to),
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx2,
+        CancelSignal::new(),
+    )
+    .await;
+    let mut to_summary = String::new();
+    while let Some(ev) = rx2.recv().await {
+        if let AgentEvent::Done { summary, .. } = ev {
+            to_summary = summary;
+        }
+    }
+    assert!(to_summary.contains("timed out"));
+    assert_eq!(approvals_to.pending_count(), 0);
+    assert!(!deps.workspace_root.join("timedout.txt").exists());
+
+    let events = audit.events_since(0).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.event["kind"] == "agent_approval_timeout"));
+    assert!(audit.verify().unwrap().ok);
+}
+
+#[tokio::test]
+async fn sse_disconnect_cancels_wait_during_approval_and_slow_llm() {
+    let tmp = TempDirGuard::new("cancel");
+    let (deps, audit, _) = setup_deps(tmp.path());
+
+    // Cancel while waiting for approval
+    let llm = ScriptedLlm::from_responses(vec![CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_wait".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({ "path": "cancelled.txt", "content": "nope" }),
+        }],
+        model: "mock".into(),
+        finish_reason: Some("tool_calls".into()),
+    }]);
+    let cancel = CancelSignal::new();
+    let cancel_trigger = cancel.clone();
+    let approvals = Arc::new(ApprovalHub::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Write cancelled.txt"),
+        llm,
+        Arc::clone(&deps),
+        Arc::clone(&approvals),
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        cancel,
+    ));
+    while let Some(ev) = rx.recv().await {
+        if matches!(ev, AgentEvent::ApprovalRequired(_)) {
+            cancel_trigger.cancel();
+            break;
+        }
+    }
+    h.await.unwrap();
+    assert_eq!(approvals.pending_count(), 0);
+    assert!(!deps.workspace_root.join("cancelled.txt").exists());
+
+    // Cancel while waiting on LLM response
+    let slow_llm = ScriptedLlm::from_steps(vec![ScriptStep::SleepThenRespond(
+        Duration::from_secs(10),
+        CompletionResponse {
+            content: "late".into(),
+            tool_calls: Vec::new(),
+            model: "mock".into(),
+            finish_reason: Some("stop".into()),
+        },
+    )]);
+    let cancel2 = CancelSignal::new();
+    let cancel2_trigger = cancel2.clone();
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let h2 = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Slow"),
+        slow_llm,
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx2,
+        cancel2,
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cancel2_trigger.cancel();
+    tokio::time::timeout(Duration::from_secs(1), h2)
+        .await
+        .expect("cancelled LLM wait should return promptly")
+        .unwrap();
+
+    let events = audit.events_since(0).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.event["kind"] == "agent_run_cancelled"));
+}
+
+#[tokio::test]
+async fn enforces_8_step_limit_allowlist_unknown_tool_and_restart_refusal() {
+    let tmp = TempDirGuard::new("limits");
+    let (deps, audit, _) = setup_deps(tmp.path());
+
+    // 1. Restart approval refused calmly before invoking LLM
+    let empty_llm = ScriptedLlm::from_responses(Vec::new());
+    let (tx_ref, mut rx_ref) = mpsc::unbounded_channel();
+    run_agent_loop(
+        AgentRunConfig::new(
+            AgentPersona::default(),
+            "Can you approve restarting Pump P-12 back in service?",
+        ),
+        empty_llm.clone(),
+        Arc::clone(&deps),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx_ref,
+        CancelSignal::new(),
+    )
+    .await;
+    assert_eq!(empty_llm.seen_roles.lock().unwrap().len(), 0);
+    let mut refused_ok = false;
+    while let Some(ev) = rx_ref.recv().await {
+        if let AgentEvent::Done {
+            summary,
+            model_used,
+            ..
+        } = ev
+        {
+            assert!(summary.contains("authorized engineer"));
+            assert_eq!(model_used, "policy_guard");
+            refused_ok = true;
+        }
+    }
+    assert!(refused_ok);
+
+    // 2. Inspector persona rejects write_file + unknown tools without triggering approval,
+    //    and exceeding MAX_AGENT_STEPS returns error code "max_steps".
+    let inspector = AgentPersona {
+        id: "inspector".into(),
+        name: "Visual Inspector".into(),
+        description: "Inspects drawings".into(),
+        model_role: ModelRole::Vision,
+        tools: vec!["kb_search".into(), "read_file".into()],
+        system_prompt: "Inspect safely.".into(),
+    };
+    assert_eq!(
+        select_task_role(&inspector, "Check P&ID", &[]),
+        ModelRole::Vision
+    );
+
+    let mut steps = Vec::new();
+    for i in 0..MAX_AGENT_STEPS {
+        let tc = if i == 0 {
+            ToolCall {
+                id: format!("tc_{i}"),
+                name: "write_file".into(),
+                arguments: serde_json::json!({ "path": "forbidden.txt", "content": "x" }),
+            }
+        } else if i == 1 {
+            ToolCall {
+                id: format!("tc_{i}"),
+                name: "delete_everything".into(),
+                arguments: serde_json::json!({}),
+            }
+        } else {
+            ToolCall {
+                id: format!("tc_{i}"),
+                name: "kb_search".into(),
+                arguments: serde_json::json!({ "query": "P-12" }),
+            }
+        };
+        steps.push(CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![tc],
+            model: "qwen2.5-vl-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        });
+    }
+    let llm_loop = ScriptedLlm::from_responses(steps);
+    let (tx_loop, mut rx_loop) = mpsc::unbounded_channel();
+    run_agent_loop(
+        AgentRunConfig::new(inspector, "Loop forever"),
+        llm_loop.clone(),
+        Arc::clone(&deps),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx_loop,
+        CancelSignal::new(),
+    )
+    .await;
+
+    let mut saw_max_steps = false;
+    while let Some(ev) = rx_loop.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(_) => {
+                panic!("disallowed/unknown tool must fail closed before approval");
+            }
+            AgentEvent::Error { code, .. } => {
+                assert_eq!(code, "max_steps");
+                saw_max_steps = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_max_steps);
+    assert!(!deps.workspace_root.join("forbidden.txt").exists());
+    assert_eq!(llm_loop.seen_roles.lock().unwrap().len(), MAX_AGENT_STEPS);
+}

@@ -2,6 +2,18 @@
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
+## 12:50 C3 (`sovereign-agent` + `VisionClient` ingest wiring) — DONE
+- Implemented `crates/sovereign-agent`:
+  - `src/paths.rs`: canonical confinement for `read_file`, `write_file`, and attachments under `workspace_root` (rejects `..` traversal, symlinks/junctions, UNC/network prefixes, cross-drive paths, and Windows Alternate Data Streams).
+  - `src/artifacts.rs`: `ArtifactRegistry` persists ID-to-file mappings under `<data_dir>/artifacts/index.json` strictly by opaque ID (never client paths).
+  - `src/approval.rs`: `ApprovalHub` + `CancelSignal` supporting explicit allow/deny, 5-minute default approval timeout (`DEFAULT_APPROVAL_TIMEOUT`, automatically denied & audited), and prompt cancellation on SSE disconnect.
+  - `src/persona.rs`: `AgentPersona`, coarse single-role routing (`select_task_role` via `sovereign_llm::route_task` with zero mid-loop model swaps), and calm safety refusal (`restart_or_certification_refusal`) for equipment restart / safety certification prompts.
+  - `src/tools.rs`: all 8 tools (`kb_search`, `read_file`, `write_file`, `run_sandbox`, `make_xlsx`, `make_docx`, `make_pptx`, `verify_calculation` supporting inline `csv` or confined `csv_path`), consequential risk classification (`write_file=medium`, `run_sandbox=high`, `make_*=low`), `spawn_blocking` isolation for sync KB/FS/Office/safety work, confined `image_paths` validation inside `make_docx`/`make_pptx`, and fail-closed unknown/disallowed tool rejection.
+  - `src/loop_runner.rs`: bounded `MAX_AGENT_STEPS = 8` loop emitting `Token|ToolCall|ApprovalRequired|Artifact|Done|Error`, redacting secrets (`sovereign_safety::redact_value`), auditing every run/tool/approval/timeout/cancellation through `AgentAuditSink`, and streaming from `CoordinatorAgentLlm`.
+  - `tests/agent_tests.rs`: 5 scripted fake-LLM integration tests covering path escapes, real KB/verify/write/xlsx workflow + artifact table lookup + redacted audit chain, approval denial & timeout, SSE disconnect cancellation, and 8-step bound / persona allowlist / restart refusal.
+- Wired `SovereignVisionClient` into `crates/sovereign/src/services.rs` and `cmd_daemon` / `cmd_ingest` (`--no-vision` opt-out for CPU-only `e2e.ps1`), with clean `gpu.coordinator.shutdown().await` on CLI ingest completion.
+- Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline` (all passing).
+
 ## 12:30 C2 (`sovereign-llm` + live `/api/status`) — DONE
 - Implemented `crates/sovereign-llm`:
   - `src/config.rs`: parses `[runtime]` and `[models.{code,reasoning,vision}]` (`Reasoning -> Code` fallback), validates binary/model sizes and SHA-256 via `ShaCacheStore` (`<data_dir>/sha256_cache.json` keyed by path, byte length, and `mtime`), avoiding repeated multi-GB hashes across swaps. Added `[profile.dev.package.{sha2,digest,block-buffer,cpufeatures}] opt-level = 3` in root `Cargo.toml` so debug hashes run in seconds rather than minutes.
