@@ -14,6 +14,52 @@ use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:7341";
 
+const CONFIG_CANDIDATES: [&str; 3] = [
+    "sovereign.toml",
+    "../sovereign.toml",
+    "../../sovereign.toml",
+];
+
+const TOKEN_FALLBACK_CANDIDATES: [&str; 4] = [
+    "data/daemon.token",
+    "../data/daemon.token",
+    "../../data/daemon.token",
+    "daemon.token",
+];
+
+const DAEMON_BIN_CANDIDATES: [&str; 12] = [
+    "target/release/sovereign.exe",
+    "target/debug/sovereign.exe",
+    "../target/release/sovereign.exe",
+    "../target/debug/sovereign.exe",
+    "../../target/release/sovereign.exe",
+    "../../target/debug/sovereign.exe",
+    "target/release/sovereign",
+    "target/debug/sovereign",
+    "../target/release/sovereign",
+    "../target/debug/sovereign",
+    "../../target/release/sovereign",
+    "../../target/debug/sovereign",
+];
+
+fn is_http_200_status_line(raw: &str) -> bool {
+    let Some(first_line) = raw.lines().next() else {
+        return false;
+    };
+    let first_line = first_line.trim_end_matches('\r');
+    if !first_line.starts_with("HTTP/1.") {
+        return false;
+    }
+    let mut parts = first_line.split_ascii_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(status_code) = parts.next() else {
+        return false;
+    };
+    version.starts_with("HTTP/1.") && status_code == "200"
+}
+
 fn daemon_is_healthy(addr: &str) -> bool {
     let Ok(sock_addr) = addr.parse::<SocketAddr>() else {
         return false;
@@ -26,10 +72,26 @@ fn daemon_is_healthy(addr: &str) -> bool {
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0_u8; 256];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    std::str::from_utf8(&buf[..n])
-        .map(|s| s.starts_with("HTTP/1.") && s.contains("200"))
+    let mut buf = [0_u8; 512];
+    let mut total = 0;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let line_end = buf[..total]
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(total);
+    std::str::from_utf8(&buf[..line_end])
+        .map(is_http_200_status_line)
         .unwrap_or(false)
 }
 
@@ -43,19 +105,179 @@ fn read_token_from_file(path: &Path) -> Option<String> {
     }
 }
 
-fn parse_data_dir_from_toml(path: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        let cleaned = line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = cleaned.strip_prefix("data_dir") {
-            let rhs = rest.trim_start().strip_prefix('=')?.trim();
-            let unquoted = rhs.trim_matches(|c| c == '"' || c == '\'');
-            if !unquoted.is_empty() {
-                return Some(PathBuf::from(unquoted));
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
             }
         }
     }
+    line
+}
+
+fn parse_toml_string_value(rhs: &str) -> Option<String> {
+    let rhs = rhs.trim();
+    if rhs.len() >= 2 && rhs.starts_with('"') && rhs.ends_with('"') {
+        let inner = &rhs[1..rhs.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return None,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return if out.trim().is_empty() {
+            None
+        } else {
+            Some(out)
+        };
+    }
+    if rhs.len() >= 2 && rhs.starts_with('\'') && rhs.ends_with('\'') {
+        let inner = &rhs[1..rhs.len() - 1];
+        return if inner.trim().is_empty() {
+            None
+        } else {
+            Some(inner.to_owned())
+        };
+    }
     None
+}
+
+fn resolve_against_config_dir(config_path: &Path, raw_dir: PathBuf) -> PathBuf {
+    if raw_dir.is_absolute() {
+        return raw_dir;
+    }
+    let Some(parent) = config_path.parent() else {
+        return raw_dir;
+    };
+    if parent.as_os_str().is_empty() {
+        return raw_dir;
+    }
+    let mut trimmed = PathBuf::new();
+    let mut started = false;
+    for comp in raw_dir.components() {
+        if !started && matches!(comp, std::path::Component::CurDir) {
+            continue;
+        }
+        started = true;
+        trimmed.push(comp.as_os_str());
+    }
+    if trimmed.as_os_str().is_empty() {
+        parent.to_path_buf()
+    } else {
+        parent.join(trimmed)
+    }
+}
+
+fn parse_data_dir_from_toml(path: &Path) -> Option<PathBuf> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        TopLevel,
+        Server,
+        Other,
+    }
+
+    let content = fs::read_to_string(path).ok()?;
+    let mut section = Section::TopLevel;
+    let mut server_dir: Option<PathBuf> = None;
+    let mut top_level_dir: Option<PathBuf> = None;
+
+    for line in content.lines() {
+        let cleaned = strip_toml_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.starts_with('[') && cleaned.ends_with(']') {
+            if cleaned.starts_with("[[") && cleaned.ends_with("]]") {
+                section = Section::Other;
+            } else {
+                let header = cleaned[1..cleaned.len() - 1].trim();
+                section = if header == "server" {
+                    Section::Server
+                } else {
+                    Section::Other
+                };
+            }
+            continue;
+        }
+
+        if section == Section::Other {
+            continue;
+        }
+
+        if let Some((key, rhs)) = cleaned.split_once('=') {
+            if key.trim() == "data_dir" {
+                if let Some(val) = parse_toml_string_value(rhs) {
+                    let resolved = resolve_against_config_dir(path, PathBuf::from(val));
+                    match section {
+                        Section::Server => {
+                            server_dir = Some(resolved);
+                            break;
+                        }
+                        Section::TopLevel => {
+                            if top_level_dir.is_none() {
+                                top_level_dir = Some(resolved);
+                            }
+                        }
+                        Section::Other => {}
+                    }
+                }
+            }
+        }
+    }
+
+    server_dir.or(top_level_dir)
+}
+
+fn collect_relative_token_candidates(base_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::<PathBuf>::new();
+    let resolve = |rel: &str| match base_dir {
+        Some(base) => base.join(rel),
+        None => PathBuf::from(rel),
+    };
+
+    for cfg in CONFIG_CANDIDATES {
+        let cfg_path = resolve(cfg);
+        if let Some(dir) = parse_data_dir_from_toml(&cfg_path) {
+            candidates.push(dir.join("daemon.token"));
+        }
+    }
+    for rel in TOKEN_FALLBACK_CANDIDATES {
+        candidates.push(resolve(rel));
+    }
+    candidates
 }
 
 fn find_daemon_token() -> Option<String> {
@@ -68,16 +290,12 @@ fn find_daemon_token() -> Option<String> {
 
     let mut candidates = Vec::<PathBuf>::new();
     if let Ok(dir) = std::env::var("MAOS_DATA_DIR") {
-        candidates.push(PathBuf::from(dir).join("daemon.token"));
-    }
-    for cfg in ["sovereign.toml", "../sovereign.toml"] {
-        if let Some(dir) = parse_data_dir_from_toml(Path::new(cfg)) {
-            candidates.push(dir.join("daemon.token"));
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("daemon.token"));
         }
     }
-    candidates.push(PathBuf::from("data/daemon.token"));
-    candidates.push(PathBuf::from("../data/daemon.token"));
-    candidates.push(PathBuf::from("daemon.token"));
+    candidates.extend(collect_relative_token_candidates(None));
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         candidates.push(
             PathBuf::from(local_app)
@@ -92,6 +310,20 @@ fn find_daemon_token() -> Option<String> {
     candidates
         .into_iter()
         .find_map(|p| read_token_from_file(&p))
+}
+
+fn collect_relative_daemon_bins(base_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut bins = Vec::<PathBuf>::new();
+    for rel in DAEMON_BIN_CANDIDATES {
+        let p = match base_dir {
+            Some(base) => base.join(rel),
+            None => PathBuf::from(rel),
+        };
+        if p.exists() {
+            bins.push(p);
+        }
+    }
+    bins
 }
 
 fn spawn_daemon_if_needed(addr: &str) -> Option<Child> {
@@ -109,21 +341,7 @@ fn spawn_daemon_if_needed(addr: &str) -> Option<Child> {
             }));
         }
     }
-    for rel in [
-        "target/release/sovereign.exe",
-        "target/debug/sovereign.exe",
-        "../target/release/sovereign.exe",
-        "../target/debug/sovereign.exe",
-        "target/release/sovereign",
-        "target/debug/sovereign",
-        "../target/release/sovereign",
-        "../target/debug/sovereign",
-    ] {
-        let p = PathBuf::from(rel);
-        if p.exists() {
-            bins.push(p);
-        }
-    }
+    bins.extend(collect_relative_daemon_bins(None));
     bins.push(PathBuf::from("sovereign"));
 
     for bin in bins {
@@ -192,6 +410,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("maos_desktop_test_{label}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn resolves_fallback_app_when_daemon_offline() {
@@ -206,5 +433,159 @@ mod tests {
         let parsed = parse_data_dir_from_toml(&tmp);
         let _ = fs::remove_file(&tmp);
         assert_eq!(parsed, Some(PathBuf::from("C:/custom/data")));
+    }
+
+    #[test]
+    fn resolves_relative_data_dir_against_config_parent() {
+        let root = unique_test_dir("rel_parent");
+        let cfg = root.join("sovereign.toml");
+        fs::write(
+            &cfg,
+            "[server]\nbind_host = \"127.0.0.1\"\ndata_dir = \"./data\"\n",
+        )
+        .unwrap();
+
+        let parsed = parse_data_dir_from_toml(&cfg);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(parsed, Some(root.join("data")));
+    }
+
+    #[test]
+    fn preserves_hash_inside_quotes_and_strips_trailing_comments() {
+        let root = unique_test_dir("hash_quotes");
+        let cfg_double = root.join("double.toml");
+        fs::write(
+            &cfg_double,
+            "[server]\ndata_dir = \"./team#1/data#dir\" # inline comment\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_data_dir_from_toml(&cfg_double),
+            Some(root.join("team#1/data#dir"))
+        );
+
+        let cfg_single = root.join("single.toml");
+        fs::write(
+            &cfg_single,
+            "[server]\ndata_dir = 'sub#dir\\inner' # single-quoted literal\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_data_dir_from_toml(&cfg_single),
+            Some(root.join("sub#dir\\inner"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_unrelated_sections_and_prefers_server_section() {
+        let root = unique_test_dir("sections");
+        let cfg = root.join("sovereign.toml");
+        fs::write(
+            &cfg,
+            "[other]\n\
+             data_dir = \"./wrong\"\n\
+             [runtime]\n\
+             data_dir = \"./also_wrong\"\n\
+             [server]\n\
+             data_dir_backup = \"./not_this\"\n\
+             data_dir = \"./server_data\" # keep this\n\
+             [[items]]\n\
+             data_dir = \"./wrong_array\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_data_dir_from_toml(&cfg),
+            Some(root.join("server_data"))
+        );
+
+        let cfg_only_other = root.join("other_only.toml");
+        fs::write(&cfg_only_other, "[other]\ndata_dir = \"./wrong\"\n").unwrap();
+        assert_eq!(parse_data_dir_from_toml(&cfg_only_other), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probes_two_levels_up_from_desktop_src_tauri() {
+        let root = unique_test_dir("two_levels");
+        let tauri_cwd = root.join("desktop").join("src-tauri");
+        let data_dir = root.join("custom_data");
+        let bin_dir = root.join("target").join("debug");
+        fs::create_dir_all(&tauri_cwd).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        fs::write(
+            root.join("sovereign.toml"),
+            "[server]\ndata_dir = \"./custom_data\"\n",
+        )
+        .unwrap();
+        fs::write(data_dir.join("daemon.token"), "tok_from_root\n").unwrap();
+        fs::write(bin_dir.join("sovereign.exe"), b"").unwrap();
+
+        let token_candidates = collect_relative_token_candidates(Some(&tauri_cwd));
+        let found_token = token_candidates
+            .iter()
+            .find_map(|p| read_token_from_file(p));
+        assert_eq!(found_token.as_deref(), Some("tok_from_root"));
+        assert!(token_candidates
+            .iter()
+            .any(|p| p.ends_with("data/daemon.token") || p.ends_with("data\\daemon.token")));
+
+        let bins = collect_relative_daemon_bins(Some(&tauri_cwd));
+        assert!(bins
+            .iter()
+            .any(|p| *p == tauri_cwd.join("../../target/debug/sovereign.exe")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strict_http_status_line_validation() {
+        assert!(is_http_200_status_line("HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(is_http_200_status_line("HTTP/1.0 200 OK\r\n\r\n"));
+        assert!(is_http_200_status_line("HTTP/1.1 200\r\n\r\n"));
+
+        assert!(!is_http_200_status_line(
+            "HTTP/1.1 503 Service Unavailable\r\nX-Fallback: 200\r\n\r\n200"
+        ));
+        assert!(!is_http_200_status_line(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 200\r\n\r\n"
+        ));
+        assert!(!is_http_200_status_line("HTTP/1.1 2000 Weird\r\n\r\n"));
+        assert!(!is_http_200_status_line("HTTP/2 200 OK\r\n\r\n"));
+        assert!(!is_http_200_status_line(" HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(!is_http_200_status_line("HTTP/1.1\r\n200 OK\r\n\r\n"));
+        assert!(!is_http_200_status_line(""));
+    }
+
+    #[test]
+    fn daemon_is_healthy_checks_actual_tcp_status_line() {
+        let spawn_mock_http = |response: &'static [u8]| -> (SocketAddr, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut req_buf = [0_u8; 256];
+                    let _ = conn.read(&mut req_buf);
+                    let _ = conn.write_all(response);
+                    let _ = conn.flush();
+                }
+            });
+            (addr, handle)
+        };
+
+        let (bad_addr, bad_handle) = spawn_mock_http(
+            b"HTTP/1.1 503 Service Unavailable\r\nX-Fake: 200\r\nContent-Length: 3\r\n\r\n200",
+        );
+        assert!(!daemon_is_healthy(&bad_addr.to_string()));
+        bad_handle.join().unwrap();
+
+        let (ok_addr, ok_handle) =
+            spawn_mock_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert!(daemon_is_healthy(&ok_addr.to_string()));
+        ok_handle.join().unwrap();
     }
 }
