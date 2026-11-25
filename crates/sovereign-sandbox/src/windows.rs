@@ -21,8 +21,11 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
-    CreateWellKnownSid, FreeSid, WinBuiltinAnyPackageSid, ACL, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    AclSizeInformation, CopySid, CreateWellKnownSid, FreeSid, GetAce, GetAclInformation,
+    GetLengthSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+    IsValidSid, WinBuiltinAnyPackageSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE,
+    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_APP_PACKAGE_AUTHORITY,
     SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -714,4 +717,171 @@ pub(crate) fn run_blocking(
         timed_out,
         isolation_tier: "windows_appcontainer".into(),
     })
+}
+
+/// Returns true when `psid` is a per-app AppContainer SID (`S-1-15-2-<8 subauthorities>`),
+/// explicitly excluding the well-known `ALL APPLICATION PACKAGES` group (`S-1-15-2-1`).
+unsafe fn is_per_app_container_sid(psid: PSID) -> bool {
+    if psid.is_null() || IsValidSid(psid) == FALSE {
+        return false;
+    }
+    let auth = GetSidIdentifierAuthority(psid);
+    let sub_count_ptr = GetSidSubAuthorityCount(psid);
+    if auth.is_null() || sub_count_ptr.is_null() {
+        return false;
+    }
+    if (*auth).Value != SECURITY_APP_PACKAGE_AUTHORITY.Value {
+        return false;
+    }
+    let sub_count = *sub_count_ptr;
+    if sub_count < 3 {
+        return false;
+    }
+    let first_sub = GetSidSubAuthority(psid, 0);
+    !first_sub.is_null() && *first_sub == 2
+}
+
+/// Revoke any leftover explicit (non-inherited) per-app AppContainer ACEs on `path`.
+pub(crate) fn revoke_stale_appcontainer_aces(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let norm = normalize_path(path)?;
+    let mut stale_sids: Vec<Vec<u8>> = Vec::new();
+    {
+        let _acl_guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let path_w = wide(&norm.to_string_lossy());
+        let mut old_dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut old_dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(SovereignError::Io(format!(
+                "GetNamedSecurityInfoW({}) failed with Win32 error {rc}",
+                norm.display()
+            )));
+        }
+
+        if !old_dacl.is_null() {
+            let mut size_info = ACL_SIZE_INFORMATION {
+                AceCount: 0,
+                AclBytesInUse: 0,
+                AclBytesFree: 0,
+            };
+            let ok = unsafe {
+                GetAclInformation(
+                    old_dacl,
+                    &mut size_info as *mut ACL_SIZE_INFORMATION as *mut _,
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            };
+            if ok != FALSE {
+                for idx in 0..size_info.AceCount {
+                    let mut ace_ptr: *mut core::ffi::c_void = ptr::null_mut();
+                    let ace_ok = unsafe { GetAce(old_dacl, idx, &mut ace_ptr) };
+                    if ace_ok == FALSE || ace_ptr.is_null() {
+                        continue;
+                    }
+                    let header = unsafe { *(ace_ptr as *const ACE_HEADER) };
+                    if (u32::from(header.AceFlags) & INHERITED_ACE) != 0 {
+                        continue;
+                    }
+                    // ACCESS_ALLOWED_ACE_TYPE (0) or ACCESS_DENIED_ACE_TYPE (1)
+                    if header.AceType != 0 && header.AceType != 1 {
+                        continue;
+                    }
+                    let sid_ptr = unsafe {
+                        &(*(ace_ptr as *const ACCESS_ALLOWED_ACE)).SidStart as *const u32
+                    } as PSID;
+                    if unsafe { is_per_app_container_sid(sid_ptr) } {
+                        let sid_len = unsafe { GetLengthSid(sid_ptr) } as usize;
+                        if sid_len > 0 && sid_len <= SECURITY_MAX_SID_SIZE as usize {
+                            let mut buf = vec![0u8; sid_len];
+                            let copied = unsafe {
+                                CopySid(sid_len as u32, buf.as_mut_ptr() as PSID, sid_ptr)
+                            };
+                            if copied != FALSE && !stale_sids.iter().any(|s| s == &buf) {
+                                stale_sids.push(buf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+    }
+
+    let mut revoked = 0usize;
+    for mut sid_bytes in stale_sids {
+        let sid_ptr = sid_bytes.as_mut_ptr() as PSID;
+        apply_sid_acl(
+            &norm,
+            sid_ptr,
+            TRUSTEE_IS_USER,
+            REVOKE_ACCESS,
+            0,
+            NO_INHERITANCE,
+        )?;
+        revoked += 1;
+    }
+    Ok(revoked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_revokes_leaked_per_app_sid_without_touching_all_app_packages() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_sbx_sweep_unit_{}_{}",
+            std::process::id(),
+            PROFILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        grant_all_app_packages_rx(&root).unwrap();
+        let leaked_profile = AppContainerProfile::create_unique().unwrap();
+        apply_sid_acl(
+            &root,
+            leaked_profile.sid,
+            TRUSTEE_IS_USER,
+            GRANT_ACCESS,
+            FILE_ALL_ACCESS,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )
+        .unwrap();
+
+        let revoked = revoke_stale_appcontainer_aces(&root).unwrap();
+        assert_eq!(revoked, 1);
+
+        let icacls = std::process::Command::new("icacls")
+            .arg(&root)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&icacls.stdout);
+        // Well-known ALL APPLICATION PACKAGES (S-1-15-2-1) stays intact while S-1-15-2-<app> is gone.
+        assert!(out.contains("S-1-15-2-1") || out.contains("ALL APPLICATION PACKAGES"));
+        assert!(!out.contains("S-1-15-2-") || out.matches("S-1-15-2-").count() <= 1);
+        assert_eq!(revoke_stale_appcontainer_aces(&root).unwrap(), 0);
+
+        drop(leaked_profile);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

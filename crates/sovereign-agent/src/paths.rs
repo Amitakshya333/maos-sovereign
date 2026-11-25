@@ -38,11 +38,20 @@ pub fn canonical_root(root: &Path, create_if_missing: bool) -> Result<PathBuf> {
     })
 }
 
-/// Resolve and verify an existing file path strictly within `root`.
+/// Resolve and verify an existing file path strictly within `root` (with no deny roots).
+pub fn resolve_confined_read(root: &Path, raw: &str) -> Result<PathBuf> {
+    resolve_confined_read_with_deny(root, &[], raw)
+}
+
+/// Resolve and verify an existing file path strictly within `root` and outside every `deny_roots`.
 ///
 /// Rejects `..` traversal, symlinks/reparse points, UNC/device paths, drive switches,
-/// Windows Alternate Data Streams, and any canonical path outside `root`.
-pub fn resolve_confined_read(root: &Path, raw: &str) -> Result<PathBuf> {
+/// Windows Alternate Data Streams, any path overlapping `deny_roots`, and any canonical path outside `root`.
+pub fn resolve_confined_read_with_deny(
+    root: &Path,
+    deny_roots: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf> {
     let canon_root = canonical_root(root, false)?;
     let candidate = build_checked_candidate(&canon_root, raw)?;
 
@@ -57,6 +66,7 @@ pub fn resolve_confined_read(root: &Path, raw: &str) -> Result<PathBuf> {
             canon_root.display()
         )));
     }
+    ensure_outside_deny_roots(&canon_target, deny_roots, raw)?;
 
     let meta = fs::symlink_metadata(&canon_target).map_err(|e| {
         SovereignError::InvalidInput(format!(
@@ -78,11 +88,20 @@ pub fn resolve_confined_read(root: &Path, raw: &str) -> Result<PathBuf> {
     Ok(canon_target)
 }
 
-/// Resolve and prepare a writable file path strictly within `root`.
+/// Resolve and prepare a writable file path strictly within `root` (with no deny roots).
+pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
+    resolve_confined_write_with_deny(root, &[], raw)
+}
+
+/// Resolve and prepare a writable file path strictly within `root` and outside every `deny_roots`.
 ///
 /// Creates missing intermediate subdirectories inside `root` after verifying every
-/// existing ancestor stays inside `root` without symlinks.
-pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
+/// existing ancestor stays inside `root` without symlinks or `deny_roots` overlap.
+pub fn resolve_confined_write_with_deny(
+    root: &Path,
+    deny_roots: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf> {
     let canon_root = canonical_root(root, true)?;
     let candidate = build_checked_candidate(&canon_root, raw)?;
 
@@ -93,6 +112,7 @@ pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
     }
 
     reject_symlinks_along_path(&canon_root, &candidate)?;
+    ensure_outside_deny_roots(&candidate, deny_roots, raw)?;
 
     let parent = candidate.parent().ok_or_else(|| {
         SovereignError::InvalidInput(format!("invalid target path '{raw}' without parent"))
@@ -116,6 +136,7 @@ pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
             "path '{raw}' escapes workspace_root"
         )));
     }
+    ensure_outside_deny_roots(&existing_canon, deny_roots, raw)?;
 
     fs::create_dir_all(parent).map_err(|e| {
         SovereignError::Io(format!(
@@ -141,6 +162,7 @@ pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
         .file_name()
         .ok_or_else(|| SovereignError::InvalidInput(format!("target '{raw}' missing file name")))?;
     let final_path = canon_parent.join(file_name);
+    ensure_outside_deny_roots(&final_path, deny_roots, raw)?;
 
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() {
@@ -157,6 +179,178 @@ pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
     }
 
     Ok(final_path)
+}
+
+/// Resolve an existing file or directory strictly inside one of `allowed_roots` (first root anchors
+/// relative paths) and completely disjoint from `deny_roots`.
+pub fn resolve_confined_existing_path(
+    allowed_roots: &[PathBuf],
+    deny_roots: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf> {
+    if allowed_roots.is_empty() {
+        return Err(SovereignError::PolicyDenied(
+            "no allowed ingest roots are configured".into(),
+        ));
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SovereignError::InvalidInput(
+            "path must not be empty".into(),
+        ));
+    }
+    let raw_is_abs = Path::new(trimmed).is_absolute();
+    let candidate_roots = if raw_is_abs {
+        allowed_roots
+    } else {
+        &allowed_roots[..1]
+    };
+
+    let mut last_err = None;
+    for root in candidate_roots {
+        let canon_root = match canonical_root(root, false) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let candidate = match build_checked_candidate(&canon_root, trimmed) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        reject_symlinks_along_path(&canon_root, &candidate)?;
+        let canon_target = match fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(err) if candidate.starts_with(&canon_root) => {
+                last_err = Some(SovereignError::InvalidInput(format!(
+                    "cannot access path '{raw}': {err}"
+                )));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if !canon_target.starts_with(&canon_root) {
+            continue;
+        }
+
+        let meta = fs::symlink_metadata(&canon_target).map_err(|e| {
+            SovereignError::InvalidInput(format!(
+                "cannot stat path '{}': {e}",
+                canon_target.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(SovereignError::PolicyDenied(format!(
+                "refusing symlink target '{}'",
+                canon_target.display()
+            )));
+        }
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(SovereignError::InvalidInput(format!(
+                "path '{raw}' is not a regular file or directory"
+            )));
+        }
+
+        ensure_disjoint_from_deny_roots(&canon_target, deny_roots, raw)?;
+        return Ok(canon_target);
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        SovereignError::PolicyDenied(format!("path '{raw}' is outside configured allowed roots"))
+    }))
+}
+
+/// Best-effort path normalization resolving existing prefix symlinks without requiring the tail
+/// leaf to exist on disk.
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| normalize_lexical_path(&abs));
+    if cur.exists() {
+        for part in tail.into_iter().rev() {
+            base.push(part);
+        }
+    }
+    normalize_lexical_path(&base)
+}
+
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let norm_a = comparable_path(&canonicalize_best_effort(a));
+    let norm_b = comparable_path(&canonicalize_best_effort(b));
+    norm_a.starts_with(&norm_b) || norm_b.starts_with(&norm_a)
+}
+
+fn ensure_outside_deny_roots(candidate: &Path, deny_roots: &[PathBuf], raw: &str) -> Result<()> {
+    let cand_norm = comparable_path(&canonicalize_best_effort(candidate));
+    for deny in deny_roots {
+        let deny_norm = comparable_path(&canonicalize_best_effort(deny));
+        if cand_norm.starts_with(&deny_norm) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "access to protected path '{raw}' inside '{}' is denied",
+                deny.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_disjoint_from_deny_roots(
+    candidate: &Path,
+    deny_roots: &[PathBuf],
+    raw: &str,
+) -> Result<()> {
+    let cand_norm = comparable_path(&canonicalize_best_effort(candidate));
+    for deny in deny_roots {
+        let deny_norm = comparable_path(&canonicalize_best_effort(deny));
+        if cand_norm.starts_with(&deny_norm) || deny_norm.starts_with(&cand_norm) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "path '{raw}' overlaps protected directory '{}'",
+                deny.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn comparable_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if cfg!(windows) {
+        PathBuf::from(stripped.to_ascii_lowercase().replace('/', "\\"))
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Produce a clean forward-slash relative display path under `root`.

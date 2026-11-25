@@ -311,3 +311,24 @@ async fn sandbox_concurrent_runs_on_shared_workdir_and_dotted_stem_exe() {
         "expected temporary AppContainer SID ACEs to be revoked from workdir, got:\n{acl_text}"
     );
 }
+
+#[tokio::test]
+async fn sweep_removes_stale_scratch_dirs_with_readonly_inputs() {
+    let root = TempDirGuard::new("sweep");
+    let sandbox_root = root.path().join("sandbox");
+    let stale_run = sandbox_root.join("sbx_crashed_run");
+    let ws = root.path().join("workspace");
+    std::fs::create_dir_all(&stale_run).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let ro_file = stale_run.join("input.csv");
+    std::fs::write(&ro_file, "a,b\n1,2\n").unwrap();
+    let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ro_file, perms).unwrap();
+
+    let report = sovereign_sandbox::sweep_stale_sandbox_state(&sandbox_root, &[&ws]).unwrap();
+    assert_eq!(report.removed_entries, 1);
+    assert!(!stale_run.exists());
+    assert!(sandbox_root.is_dir());
+}

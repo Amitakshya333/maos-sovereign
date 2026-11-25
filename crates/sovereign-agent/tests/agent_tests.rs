@@ -147,6 +147,8 @@ fn setup_deps(
     guard.extra_file = Some(audit.key_path().to_path_buf());
     let deps = Arc::new(ToolDependencies {
         workspace_root: ws,
+        sandbox_root: data.join("sandbox"),
+        deny_roots: vec![data],
         kb,
         office: Arc::new(SovereignOfficeWriter::default()),
         sandbox: Arc::new(SovereignSandbox::new()),
@@ -702,4 +704,172 @@ async fn enforces_8_step_limit_allowlist_unknown_tool_and_restart_refusal() {
     assert!(saw_max_steps);
     assert!(!deps.workspace_root.join("forbidden.txt").exists());
     assert_eq!(llm_loop.seen_roles.lock().unwrap().len(), MAX_AGENT_STEPS);
+}
+
+#[tokio::test]
+async fn run_sandbox_uses_isolated_scratch_stages_readonly_inputs_and_collects_outputs() {
+    let mut tmp = TempDirGuard::new("sbx_scratch");
+    let (deps, audit, artifacts) = setup_deps(&mut tmp);
+
+    fs::write(deps.workspace_root.join("input_sensor.csv"), "t,v\n1,3.5\n").unwrap();
+    fs::write(
+        tmp.path().join("data").join("daemon.token"),
+        "top-secret-token",
+    )
+    .unwrap();
+
+    let (cmd, args_vec) = if cfg!(windows) {
+        (
+            "cmd.exe".to_owned(),
+            vec![
+                "/C".to_owned(),
+                "type input_sensor.csv > collected.txt && echo SANDBOX_OUT>> collected.txt && echo LEAK> ..\\..\\workspace\\escape.txt 2>NUL & exit /b 0"
+                    .to_owned(),
+            ],
+        )
+    } else {
+        (
+            "sh".to_owned(),
+            vec![
+                "-c".to_owned(),
+                "cat input_sensor.csv > collected.txt && echo SANDBOX_OUT >> collected.txt"
+                    .to_owned(),
+            ],
+        )
+    };
+
+    // 1. Valid per-run scratch execution with input staging + output artifact collection
+    let llm_ok = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_sbx_1".into(),
+                name: "run_sandbox".into(),
+                arguments: serde_json::json!({
+                    "cmd": cmd,
+                    "args": args_vec,
+                    "inputs": ["input_sensor.csv"],
+                    "outputs": ["collected.txt"],
+                    "timeout_ms": 5000
+                }),
+            }],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "sandbox finished".into(),
+            tool_calls: Vec::new(),
+            model: "mock-coder".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Run sandbox check"),
+        llm_ok.clone(),
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+    let mut emitted_artifacts = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => emitted_artifacts.push(art),
+            AgentEvent::Error { code, message } => {
+                if cfg!(not(windows)) && code == "unavailable" {
+                    return;
+                }
+                panic!("unexpected error {code}: {message}");
+            }
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    // Scratch execution must not write into workspace_root
+    assert!(!deps.workspace_root.join("escape.txt").exists());
+    assert!(!deps.workspace_root.join("collected.txt").exists());
+    // Per-run scratch folder is cleaned up after completion
+    if deps.sandbox_root.exists() {
+        assert_eq!(fs::read_dir(&deps.sandbox_root).unwrap().count(), 0);
+    }
+    // Declared output is collected into ArtifactRegistry
+    assert_eq!(emitted_artifacts.len(), 1);
+    let loaded = artifacts
+        .get_bytes(&emitted_artifacts[0].id)
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(loaded.bytes).unwrap();
+    assert!(text.contains("3.5"));
+    assert!(text.contains("SANDBOX_OUT"));
+
+    // 2. Reject escaping inputs & escaping outputs
+    for bad_call in [
+        ToolCall {
+            id: "tc_bad_in".into(),
+            name: "run_sandbox".into(),
+            arguments: serde_json::json!({
+                "cmd": "cmd.exe",
+                "args": ["/C", "echo", "hi"],
+                "inputs": ["../data/daemon.token"],
+            }),
+        },
+        ToolCall {
+            id: "tc_bad_out".into(),
+            name: "run_sandbox".into(),
+            arguments: serde_json::json!({
+                "cmd": "cmd.exe",
+                "args": ["/C", "echo", "hi"],
+                "outputs": ["../daemon.token"],
+            }),
+        },
+    ] {
+        let llm_bad = ScriptedLlm::from_responses(vec![
+            CompletionResponse {
+                content: String::new(),
+                tool_calls: vec![bad_call],
+                model: "mock-coder".into(),
+                finish_reason: Some("tool_calls".into()),
+            },
+            CompletionResponse {
+                content: "blocked".into(),
+                tool_calls: Vec::new(),
+                model: "mock-coder".into(),
+                finish_reason: Some("stop".into()),
+            },
+        ]);
+        let ap2 = Arc::new(ApprovalHub::new());
+        let ap2_r = Arc::clone(&ap2);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let h2 = tokio::spawn(run_agent_loop(
+            AgentRunConfig::new(AgentPersona::default(), "Bad sandbox"),
+            llm_bad.clone(),
+            Arc::clone(&deps),
+            ap2,
+            Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+            tx2,
+            CancelSignal::new(),
+        ));
+        while let Some(ev) = rx2.recv().await {
+            if let AgentEvent::ApprovalRequired(req) = ev {
+                ap2_r.resolve(&req.id, true).unwrap();
+            }
+        }
+        h2.await.unwrap();
+        let msgs = llm_bad.seen_messages.lock().unwrap();
+        let reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+        assert!(
+            reply.content.contains(r#""ok":false"#),
+            "got: {}",
+            reply.content
+        );
+    }
 }

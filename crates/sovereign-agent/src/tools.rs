@@ -1,17 +1,20 @@
 use crate::artifacts::ArtifactRegistry;
 use crate::paths::{
-    canonical_root, relative_display_path, resolve_confined_read, resolve_confined_write,
+    relative_display_path, resolve_confined_read, resolve_confined_read_with_deny,
+    resolve_confined_write, resolve_confined_write_with_deny,
 };
 use crate::persona::AgentPersona;
+use sha2::{Digest, Sha256};
 use sovereign_llm::ToolDefinition;
 use sovereign_safety::{verify_calculation, VerifyCalculationRequest};
 use sovereign_types::{
-    Artifact, DocxSpec, KbStore, OfficeWriter, PptxSpec, Result, Sandbox, SandboxLimits,
-    SovereignError, ToolCall, ToolResult, XlsxSpec,
+    Artifact, ArtifactKind, DocxSpec, KbStore, OfficeWriter, PptxSpec, Result, Sandbox,
+    SandboxLimits, SovereignError, ToolCall, ToolResult, XlsxSpec,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use uuid::Uuid;
 
 pub const ALL_TOOL_NAMES: [&str; 8] = [
     "kb_search",
@@ -32,6 +35,8 @@ const EVIDENCE_SUFFIX: &str = "--- END EVIDENCE DATA ---";
 
 pub struct ToolDependencies {
     pub workspace_root: PathBuf,
+    pub sandbox_root: PathBuf,
+    pub deny_roots: Vec<PathBuf>,
     pub kb: Arc<dyn KbStore>,
     pub office: Arc<dyn OfficeWriter>,
     pub sandbox: Arc<dyn Sandbox>,
@@ -109,12 +114,22 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
         ),
         "run_sandbox" => ToolDefinition::function(
             "run_sandbox",
-            "Execute a local command strictly inside the isolated OS sandbox (requires human approval).",
+            "Execute a local command strictly inside an isolated per-run scratch directory (requires human approval).",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "cmd": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "inputs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional workspace paths copied read-only into the sandbox scratch dir."
+                    },
+                    "outputs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional scratch-relative file paths collected into artifacts after execution."
+                    },
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000 }
                 },
                 "required": ["cmd"]
@@ -268,8 +283,9 @@ async fn exec_read_file(
         .unwrap_or(DEFAULT_READ_MAX_BYTES);
 
     let root = deps.workspace_root.clone();
+    let deny_roots = deps.deny_roots.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<String> {
-        let resolved = resolve_confined_read(&root, &raw_path)?;
+        let resolved = resolve_confined_read_with_deny(&root, &deny_roots, &raw_path)?;
         let bytes = fs::read(&resolved).map_err(|e| {
             SovereignError::Io(format!("failed reading '{}': {e}", resolved.display()))
         })?;
@@ -319,8 +335,9 @@ async fn exec_write_file(
         .to_owned();
 
     let root = deps.workspace_root.clone();
+    let deny_roots = deps.deny_roots.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<String> {
-        let resolved = resolve_confined_write(&root, &raw_path)?;
+        let resolved = resolve_confined_write_with_deny(&root, &deny_roots, &raw_path)?;
         fs::write(&resolved, content.as_bytes()).map_err(|e| {
             SovereignError::Io(format!("failed writing '{}': {e}", resolved.display()))
         })?;
@@ -342,6 +359,57 @@ async fn exec_write_file(
         output: payload,
         artifacts: Vec::new(),
     })
+}
+
+struct ScratchDirGuard(PathBuf);
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        remove_dir_force(&self.0);
+    }
+}
+
+fn remove_dir_force(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                remove_dir_force(&entry.path());
+            }
+        }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn artifact_kind_and_ext(path: &Path) -> (ArtifactKind, &'static str) {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("xlsx") => (ArtifactKind::Xlsx, "xlsx"),
+        Some("docx") => (ArtifactKind::Docx, "docx"),
+        Some("pptx") => (ArtifactKind::Pptx, "pptx"),
+        Some("png") => (ArtifactKind::Png, "png"),
+        _ => (ArtifactKind::Text, "txt"),
+    }
 }
 
 async fn exec_run_sandbox(
@@ -367,32 +435,149 @@ async fn exec_run_sandbox(
         })
         .unwrap_or_default();
 
+    let inputs: Vec<String> = args
+        .get("inputs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let outputs: Vec<String> = args
+        .get("outputs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let timeout_ms = args
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
         .map(|ms| ms.clamp(100, MAX_SANDBOX_TIMEOUT_MS))
         .unwrap_or(15_000);
 
-    let root = deps.workspace_root.clone();
-    let workdir = tokio::task::spawn_blocking(move || canonical_root(&root, true))
-        .await
-        .map_err(|e| SovereignError::Internal(format!("sandbox workdir join error: {e}")))??;
+    let sandbox_root = deps.sandbox_root.clone();
+    let workspace_root = deps.workspace_root.clone();
+    let deny_roots = deps.deny_roots.clone();
+    let scratch_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let run_dir = sandbox_root.join(format!(
+            "sbx_{}",
+            &Uuid::new_v4().simple().to_string()[..12]
+        ));
+        fs::create_dir_all(&run_dir).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed creating sandbox scratch '{}': {e}",
+                run_dir.display()
+            ))
+        })?;
+        for raw_in in &inputs {
+            let src = resolve_confined_read_with_deny(&workspace_root, &deny_roots, raw_in)?;
+            let rel = relative_display_path(&workspace_root, &src);
+            let dst = resolve_confined_write(&run_dir, &rel)?;
+            fs::copy(&src, &dst).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed staging sandbox input '{}' -> '{}': {e}",
+                    src.display(),
+                    dst.display()
+                ))
+            })?;
+            let mut perms = fs::metadata(&dst)
+                .map_err(|e| {
+                    SovereignError::Io(format!("failed stat staged input '{}': {e}", dst.display()))
+                })?
+                .permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&dst, perms).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed marking staged input read-only '{}': {e}",
+                    dst.display()
+                ))
+            })?;
+        }
+        Ok(run_dir)
+    })
+    .await
+    .map_err(|e| SovereignError::Internal(format!("sandbox scratch setup join error: {e}")))??;
 
+    let _scratch_guard = ScratchDirGuard(scratch_dir.clone());
     let limits = SandboxLimits {
         timeout_ms,
         ..SandboxLimits::default()
     };
-    let out = deps.sandbox.run(&cmd, &cmd_args, &workdir, &limits).await?;
+    let out = deps
+        .sandbox
+        .run(&cmd, &cmd_args, &scratch_dir, &limits)
+        .await?;
+
+    let artifacts_reg = Arc::clone(&deps.artifacts);
+    let scratch_for_out = scratch_dir.clone();
+    let collected_artifacts = tokio::task::spawn_blocking(move || -> Result<Vec<Artifact>> {
+        let mut collected = Vec::with_capacity(outputs.len());
+        for raw_out in &outputs {
+            let src = resolve_confined_read(&scratch_for_out, raw_out)?;
+            let (kind, ext) = artifact_kind_and_ext(&src);
+            let stem = src
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sandbox_output");
+            let (assigned_id, dest_path) = artifacts_reg.allocate_output_path(stem, ext)?;
+            let bytes = fs::read(&src).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed reading sandbox output '{}': {e}",
+                    src.display()
+                ))
+            })?;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let sha256 = hex::encode(hasher.finalize());
+            fs::write(&dest_path, &bytes).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed persisting sandbox artifact '{}': {e}",
+                    dest_path.display()
+                ))
+            })?;
+            let registered = artifacts_reg.register(
+                Artifact {
+                    id: assigned_id.clone(),
+                    kind,
+                    path: dest_path.to_string_lossy().into_owned(),
+                    sha256,
+                },
+                Some(assigned_id),
+            )?;
+            collected.push(registered);
+        }
+        Ok(collected)
+    })
+    .await
+    .map_err(|e| {
+        SovereignError::Internal(format!("sandbox output collection join error: {e}"))
+    })??;
+
     let ok = out.exit_code == 0 && !out.timed_out;
-    let body = serde_json::to_string_pretty(&out)
-        .map_err(|e| SovereignError::Internal(format!("serialize sandbox output: {e}")))?;
+    let body = serde_json::to_string_pretty(&serde_json::json!({
+        "exit_code": out.exit_code,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+        "timed_out": out.timed_out,
+        "isolation_tier": out.isolation_tier,
+        "artifacts": &collected_artifacts,
+    }))
+    .map_err(|e| SovereignError::Internal(format!("serialize sandbox output: {e}")))?;
 
     Ok(ToolResult {
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
         ok,
         output: body,
-        artifacts: Vec::new(),
+        artifacts: collected_artifacts,
     })
 }
 
@@ -452,13 +637,14 @@ async fn exec_make_docx(
     })?;
 
     let root = deps.workspace_root.clone();
+    let deny_roots = deps.deny_roots.clone();
     let office = Arc::clone(&deps.office);
     let artifacts = Arc::clone(&deps.artifacts);
     let artifact = tokio::task::spawn_blocking(move || -> Result<Artifact> {
         for section in &mut spec.sections {
             let mut safe_imgs = Vec::with_capacity(section.image_paths.len());
             for raw_img in &section.image_paths {
-                let resolved = resolve_confined_read(&root, raw_img)?;
+                let resolved = resolve_confined_read_with_deny(&root, &deny_roots, raw_img)?;
                 safe_imgs.push(resolved.to_string_lossy().into_owned());
             }
             section.image_paths = safe_imgs;
@@ -501,12 +687,13 @@ async fn exec_make_pptx(
     })?;
 
     let root = deps.workspace_root.clone();
+    let deny_roots = deps.deny_roots.clone();
     let office = Arc::clone(&deps.office);
     let artifacts = Arc::clone(&deps.artifacts);
     let artifact = tokio::task::spawn_blocking(move || -> Result<Artifact> {
         for slide in &mut spec.slides {
             if let Some(ref raw_img) = slide.image_path {
-                let resolved = resolve_confined_read(&root, raw_img)?;
+                let resolved = resolve_confined_read_with_deny(&root, &deny_roots, raw_img)?;
                 slide.image_path = Some(resolved.to_string_lossy().into_owned());
             }
         }
@@ -538,6 +725,7 @@ async fn exec_verify_calculation(
     mut args: serde_json::Value,
 ) -> Result<ToolResult> {
     let root = deps.workspace_root.clone();
+    let deny_roots = deps.deny_roots.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(bool, String)> {
         let obj = args.as_object_mut().ok_or_else(|| {
             SovereignError::InvalidInput("verify_calculation expects JSON object args".into())
@@ -552,7 +740,7 @@ async fn exec_verify_calculation(
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned)
             {
-                let resolved = resolve_confined_read(&root, &csv_path)?;
+                let resolved = resolve_confined_read_with_deny(&root, &deny_roots, &csv_path)?;
                 let text = fs::read_to_string(&resolved).map_err(|e| {
                     SovereignError::Io(format!("failed reading csv '{}': {e}", resolved.display()))
                 })?;

@@ -16,7 +16,9 @@ pub use loop_runner::{
     MAX_AGENT_STEPS,
 };
 pub use paths::{
-    canonical_root, relative_display_path, resolve_confined_read, resolve_confined_write,
+    canonical_root, canonicalize_best_effort, paths_overlap, relative_display_path,
+    resolve_confined_existing_path, resolve_confined_read, resolve_confined_read_with_deny,
+    resolve_confined_write, resolve_confined_write_with_deny,
 };
 pub use persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 pub use tools::{

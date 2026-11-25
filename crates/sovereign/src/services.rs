@@ -12,7 +12,7 @@ use sovereign_llm::{
     GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig, SovereignVisionClient,
 };
 use sovereign_office::SovereignOfficeWriter;
-use sovereign_sandbox::SovereignSandbox;
+use sovereign_sandbox::{sweep_stale_sandbox_state, SovereignSandbox};
 use sovereign_types::{OcrEngine, Result, VisionClient};
 use std::sync::Arc;
 
@@ -135,10 +135,32 @@ pub fn build_app_services(
             .map(|coord| Arc::new(CoordinatorAgentLlm::new(Arc::clone(coord))) as Arc<dyn AgentLlm>)
     });
 
+    let sandbox_root = cfg.data_dir.join("sandbox");
+    match sweep_stale_sandbox_state(&sandbox_root, &[&cfg.workspace_root]) {
+        Ok(report) if report.revoked_aces > 0 || report.removed_entries > 0 => {
+            tracing::info!(
+                revoked_aces = report.revoked_aces,
+                removed_entries = report.removed_entries,
+                "swept stale sandbox scratch state on startup"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "startup sandbox sweep encountered an error");
+        }
+    }
+
+    let mut deny_roots = vec![cfg.data_dir.clone()];
+    if let Some(key_parent) = audit.key_path().parent() {
+        deny_roots.push(key_parent.to_path_buf());
+    }
+
     let artifacts = Arc::new(ArtifactRegistry::open(&cfg.data_dir)?);
     let approvals = Arc::new(ApprovalHub::new());
     let tool_deps = Arc::new(ToolDependencies {
         workspace_root: cfg.workspace_root.clone(),
+        sandbox_root,
+        deny_roots,
         kb: kb.clone(),
         office: Arc::new(SovereignOfficeWriter::new(&cfg.templates_dir)),
         sandbox: Arc::new(SovereignSandbox::new()),

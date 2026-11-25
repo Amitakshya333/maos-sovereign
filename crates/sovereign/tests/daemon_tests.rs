@@ -2,10 +2,11 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HOST, ORIGIN};
 use sovereign::audit::AuditStore;
-use sovereign::config::SovereignConfig;
+use sovereign::config::{IpCidr, SovereignConfig};
 use sovereign::server::{
-    build_app_state, build_router, format_ingest_summary, generate_session_token,
-    is_allowed_origin, is_loopback_host, AppState, TokenFileGuard,
+    build_app_state, build_router, check_lan_client_ip, format_ingest_summary,
+    generate_session_token, is_allowed_origin, is_loopback_host, run_daemon, AppState,
+    TokenFileGuard,
 };
 use sovereign::services::build_app_services;
 use sovereign_agent::AgentLlm;
@@ -332,8 +333,8 @@ async fn daemon_http_auth_host_origin_kb_audit_and_static_gui() {
     assert_eq!(bots_json["bots"][0]["id"], "lead");
     assert_eq!(bots_json["bots"][1]["id"], "analyst");
 
-    // /api/kb/ingest + /api/kb/search (including space path and failed_files field)
-    let corpus = tmp.path().join("space corpus");
+    // /api/kb/ingest + /api/kb/search (including space path inside workspace_root and failed_files field)
+    let corpus = tmp.path().join("workspace").join("space corpus");
     fs::create_dir_all(&corpus).unwrap();
     fs::write(
         corpus.join("sop_pump_p12.md"),
@@ -821,4 +822,206 @@ async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
     assert!(state.audit.verify().ok);
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn ingest_confinement_rejects_foreign_and_data_paths_allows_ingest_roots_and_returns_409_when_busy(
+) {
+    let mut tmp = TempDirGuard::new("ingest_conf");
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("workspace");
+    let extra_root = tmp.path().join("plant_archive");
+    let foreign_dir = tmp.path().join("foreign_secrets");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&extra_root).unwrap();
+    fs::create_dir_all(&foreign_dir).unwrap();
+
+    fs::write(data_dir.join("daemon.token"), "secret-tok\n").unwrap();
+    fs::write(foreign_dir.join("private.txt"), "private ssh key").unwrap();
+    fs::write(
+        extra_root.join("p12_extra.txt"),
+        "Pump P-12 extra archive measurement 4.6 mm/s.",
+    )
+    .unwrap();
+
+    let extra_escaped = extra_root.to_string_lossy().replace('\\', "/");
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\ningest_roots = [\"{extra_escaped}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
+    tmp.track_cleanup(audit.key_path().to_path_buf());
+    let services = build_app_services(&cfg, audit, None).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = generate_session_token();
+    let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
+    let app = build_router(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Foreign path outside workspace_root & ingest_roots -> 403
+    let foreign_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": foreign_dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Protected data_dir path -> 403
+    let data_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": data_dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(data_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Path traversal escape -> 403
+    let trav_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": "../foreign_secrets" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Configured ingest_roots path -> 200 OK
+    let ok_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": extra_root.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+    // 5. Concurrent ingest while semaphore is held -> 409 Conflict
+    let permit = state.ingest_semaphore.clone().try_acquire_owned().unwrap();
+    let busy_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": extra_root.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), reqwest::StatusCode::CONFLICT);
+    drop(permit);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lan_mode_requires_cidrs_and_enforces_client_ip_allowlist() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    // Unit checks on IPv4 & IPv6 CIDR parsing/containment
+    let v4 = IpCidr::parse("192.168.10.0/24").unwrap();
+    assert!(v4.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 42))));
+    assert!(!v4.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 11, 1))));
+    let v6 = IpCidr::parse("fd00:1234::/32").unwrap();
+    assert!(v6.contains(IpAddr::V6("fd00:1234::55".parse::<Ipv6Addr>().unwrap())));
+    assert!(!v6.contains(IpAddr::V6("fd00:9999::1".parse::<Ipv6Addr>().unwrap())));
+    assert!(!check_lan_client_ip(&[], IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+    // 1. run_daemon refuses --lan when lan_allowed_cidrs is empty
+    let mut tmp = TempDirGuard::new("lan_cidr");
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+    )
+    .unwrap();
+    let cfg_empty = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&cfg_empty.data_dir).unwrap());
+    tmp.track_cleanup(audit.key_path().to_path_buf());
+    let services_empty = build_app_services(&cfg_empty, Arc::clone(&audit), None).unwrap();
+    let deny_err = run_daemon(cfg_empty, true, Some(0), services_empty)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        deny_err,
+        sovereign_types::SovereignError::PolicyDenied(_)
+    ));
+
+    // 2. Real TCP server in lan_mode rejects loopback client when only 10.0.0.0/8 is allowed
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nlan_allowed_cidrs = [\"10.0.0.0/8\"]\n",
+    )
+    .unwrap();
+    let cfg_block = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let services_block = build_app_services(&cfg_block, Arc::clone(&audit), None).unwrap();
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let tok1 = generate_session_token();
+    let st1 = build_app_state(cfg_block, tok1.clone(), true, addr1.port(), services_block);
+    let app1 = build_router(st1);
+    let h1 = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener1,
+            app1.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let blocked = client
+        .get(format!("http://{addr1}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {tok1}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::FORBIDDEN);
+    h1.abort();
+
+    // 3. Real TCP server in lan_mode allows client when 127.0.0.0/8 is in lan_allowed_cidrs
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nlan_allowed_cidrs = [\"127.0.0.0/8\", \"192.168.1.0/24\"]\n",
+    )
+    .unwrap();
+    let cfg_allow = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let services_allow = build_app_services(&cfg_allow, audit, None).unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let tok2 = generate_session_token();
+    let st2 = build_app_state(cfg_allow, tok2.clone(), true, addr2.port(), services_allow);
+    let app2 = build_router(st2);
+    let h2 = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener2,
+            app2.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let allowed = client
+        .get(format!("http://{addr2}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {tok2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+    h2.abort();
 }

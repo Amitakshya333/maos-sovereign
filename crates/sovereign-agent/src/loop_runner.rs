@@ -1,5 +1,5 @@
 use crate::approval::{ApprovalHub, ApprovalOutcome, CancelSignal, DEFAULT_APPROVAL_TIMEOUT};
-use crate::paths::resolve_confined_read;
+use crate::paths::resolve_confined_read_with_deny;
 use crate::persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 use crate::tools::{
     consequential_risk, execute_tool_call, is_tool_allowed, tool_definitions_for_persona,
@@ -181,10 +181,13 @@ pub async fn run_agent_loop(
             continue;
         }
         let ws = tools.workspace_root.clone();
+        let deny = tools.deny_roots.clone();
         let raw_owned = trimmed.to_owned();
-        let checked = tokio::task::spawn_blocking(move || resolve_confined_read(&ws, &raw_owned))
-            .await
-            .unwrap_or_else(|e| Err(SovereignError::Internal(format!("attachment join: {e}"))));
+        let checked = tokio::task::spawn_blocking(move || {
+            resolve_confined_read_with_deny(&ws, &deny, &raw_owned)
+        })
+        .await
+        .unwrap_or_else(|e| Err(SovereignError::Internal(format!("attachment join: {e}"))));
         match checked {
             Ok(resolved) => {
                 if is_image_ext(&resolved) {
