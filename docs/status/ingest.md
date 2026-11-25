@@ -2,6 +2,15 @@
 
 Owned by INGEST (Tab 2) in `C:\maos-sovereign-wt\ingest` on `dev/ingest`.
 
+## M7 Offline Packaging, Windows Installers & Clean-Profile E2E — DONE
+- **Model Pack Verification & CLI:** Added `crates/sovereign/src/verify_pack.rs` (`verify_pack` subcommand supporting `--pack-dir`, `--manifest`, and `--config`, plus `--json`) reusing `sovereign_llm::ShaCacheStore` (`sha256_cache.json`), with `crates/sovereign/tests/verify_pack_tests.rs` (**8/8 pass**).
+- **Installed Config & Tauri Desktop Shell Integration:** Updated `crates/sovereign/src/{config,main}.rs`, `desktop/src-tauri/src/main.rs` (**13/13** tests pass), `sovereign.example.toml`, and `desktop/src-tauri/{tauri.bundle.conf.json,.gitignore}` for installed `sovereign.toml` discovery, relative `data_dir` & resource fallback (`<exe_dir>\web-gui\dist`, `bots`, `assets\templates`), bundled `sovereign.exe` sidecar launch, and offline `webviewInstallMode = { type = "skip" }` + updater disabled.
+- **Packaging, Model Pack & Documentation:** Added `scripts/package-windows.ps1`, `scripts/package-model-pack.ps1`, `scripts/offline-install-e2e.ps1`, and `docs/INSTALL.md`. Rebuilt offline after merging `main` (`demo-rc3` @ `3340a15`): `MAOS Sovereign_0.1.0_x64-setup.exe` (`14,235,773` B, sha256 `6e4cbe2af0f780e1bd0c50fe81ada9dac12543be81e6f5a03d2d949723e7689a`) and `MAOS Sovereign_0.1.0_x64_en-US.msi` (`21,340,160` B, sha256 `5efc91a64705e7e2c0d6b23a5169fd2d7a4200db454a14874d174c4e5ac336f3`).
+- **Post-Merge Verification (`3340a15`):**
+  - `cargo +1.100.0 fmt --all -- --check` & `cargo +1.100.0 clippy --workspace --all-targets --offline -- -D warnings` (0 warnings); `cargo +1.100.0 test --workspace --offline`: **197 passed, 0 failed, 5 ignored**; `desktop/src-tauri`: **13 passed, 0 failed** (verified both before and after `package-windows.ps1`).
+  - `scripts/offline-install-e2e.ps1` (NSIS `.exe`): **9 PASS, 0 FAIL, 0 SKIP** (`verify-pack` `11/11` cached on pass 2, `ingest --no-vision` `27` indexed / `3` corrupt PNGs skipped, live `/api/netmon` `clean` `0` external connections, `sovereign-netmon` `10/10`, `scripts/e2e.ps1` CPU-only **15 PASS, 0 FAIL, 1 SKIP**).
+  - `scripts/offline-install-e2e.ps1 -InstallerPath ".\dist\windows\MAOS Sovereign_0.1.0_x64_en-US.msi" -SkipRepoE2e`: **8 PASS, 0 FAIL, 1 SKIP**; 0 leftover `maos-clean-e2e*` temp dirs or `HKCU` uninstall entries.
+
 ## 12:19 C1 & bots/*.toml Review Hardening — DONE
 Hardened edge cases uncovered during skeptical review of `sovereign-safety` and verified end-to-end against `int-3` `sovereign` daemon/CLI (`toml 0.9` + `AuditStore`):
 - **`redaction.rs`:** Fixed unclosed-quote inline credential leaks (`password="secret`), trailing-secret bypasses when an inline value merely starts with `[REDACTED` (e.g. `password="[REDACTED] real_secret=..."` or `token=[REDACTED]_leak`), and camelCase inline credential prefixes (`dbPassword=...`, `myToken=...`) while keeping `oauth=...` unmangled.
