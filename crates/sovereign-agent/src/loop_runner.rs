@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const MAX_AGENT_STEPS: usize = 8;
+const MAX_DELIVERABLE_NUDGES: u8 = 2;
 pub const DEFAULT_CONTEXT_SIZE_TOKENS: usize = 8192;
 pub const DEFAULT_CONTEXT_TOKEN_BUDGET: usize = 6144;
 pub const DEFAULT_RESPONSE_MAX_TOKENS: u32 = 2048;
@@ -432,7 +433,7 @@ pub async fn run_agent_loop(
     let mut attempted_tools: HashSet<String> = HashSet::new();
     let mut succeeded_tools: HashSet<String> = HashSet::new();
     let mut kb_nudge_used = false;
-    let mut deliverable_nudge_used = false;
+    let mut deliverable_nudges: u8 = 0;
     let mut malformed_tool_retry_used = false;
 
     for step in 1..=max_steps {
@@ -563,18 +564,27 @@ pub async fn run_agent_loop(
                 });
                 continue;
             }
-            if !deliverable_nudge_used && step < max_steps && !response_looks_like_refusal(&summary)
+            if deliverable_nudges < MAX_DELIVERABLE_NUDGES
+                && step < max_steps
+                && !response_looks_like_refusal(&summary)
             {
                 if let Some(req_tool) = requested_deliverable_tool(&config.prompt, &config.persona)
                 {
                     if !succeeded_tools.contains(req_tool) {
-                        deliverable_nudge_used = true;
+                        deliverable_nudges += 1;
                         tracing::info!(
                             run_id = %run_id,
                             step,
+                            nudge = deliverable_nudges,
+                            max_nudges = MAX_DELIVERABLE_NUDGES,
                             tool = req_tool,
                             "deliverable tool requested in prompt was skipped; requesting tool call"
                         );
+                        let reminder_prefix = if deliverable_nudges > 1 {
+                            "Final reminder (do not write prose): "
+                        } else {
+                            ""
+                        };
                         messages.push(ChatMessage {
                             role: ChatRole::Assistant,
                             content: summary,
@@ -585,7 +595,7 @@ pub async fn run_agent_loop(
                         messages.push(ChatMessage {
                             role: ChatRole::User,
                             content: format!(
-                                "You replied with prose instead of calling `{req_tool}`, so no deliverable artifact was created. Invoke `{req_tool}` now with valid JSON arguments grounded in the evidence above (no plain-text memo); omit `sources` and `image_path`/`image_paths` unless using an existing workspace image."
+                                "{reminder_prefix}You replied with prose instead of calling `{req_tool}`, so no deliverable artifact was created. Invoke `{req_tool}` now with valid JSON arguments grounded in the evidence above (no plain-text memo); omit `sources` and `image_path`/`image_paths` unless using an existing workspace image."
                             ),
                             tool_call_id: None,
                             tool_calls: Vec::new(),

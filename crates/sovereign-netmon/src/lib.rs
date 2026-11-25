@@ -102,6 +102,7 @@ pub fn is_canary_blocked(output: &SandboxOutput) -> bool {
 
 /// Returns `true` if `ip` is a loopback address, including IPv4-mapped IPv6
 /// loopback addresses such as `::ffff:127.0.0.1`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -113,6 +114,7 @@ pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
 
 /// Returns `true` if `ip` is an unspecified address (`0.0.0.0`, `::`, or
 /// `::ffff:0.0.0.0`).
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn is_unspecified_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_unspecified(),
@@ -124,6 +126,7 @@ pub(crate) fn is_unspecified_ip(ip: IpAddr) -> bool {
 
 /// Returns `true` when a remote peer endpoint constitutes a non-loopback
 /// external network observation.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn is_external_remote(remote_ip: IpAddr, remote_port: u16) -> bool {
     remote_port != 0 && !is_unspecified_ip(remote_ip) && !is_loopback_ip(remote_ip)
 }

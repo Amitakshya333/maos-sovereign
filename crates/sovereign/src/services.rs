@@ -35,7 +35,7 @@ fn ensure_shared_ort_env() {
 /// Open `<data_dir>/kb.sqlite` with `SqliteKbStore` and configured embedding paths.
 pub fn open_kb_store(cfg: &SovereignConfig) -> Result<Arc<SqliteKbStore>> {
     ensure_shared_ort_env();
-    let store = SqliteKbStore::open(cfg.kb_db_path())?;
+    let store = SqliteKbStore::open(cfg.kb_db_path())?.with_fts_weight(cfg.embeddings_fts_weight);
     let store = if let Some(ref model_path) = cfg.embeddings_onnx_path {
         let tok_path = cfg.resolved_embeddings_tokenizer_path();
         store.with_embedder(Arc::new(OnnxMiniLmEmbedder::new(

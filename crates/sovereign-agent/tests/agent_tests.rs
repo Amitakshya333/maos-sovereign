@@ -1626,7 +1626,7 @@ async fn r6_r9_full_request_budget_with_schemas_and_duplicate_deliverable_guard(
 }
 
 #[tokio::test]
-async fn deliverable_nudge_prompts_once_when_prose_skips_requested_tool() {
+async fn deliverable_nudge_prompts_up_to_twice_when_prose_skips_requested_tool() {
     let mut tmp = TempDirGuard::new("deliverable_nudge");
     let (deps, audit, _artifacts) = setup_deps(&mut tmp);
     let persona = AgentPersona {
@@ -1699,7 +1699,7 @@ async fn deliverable_nudge_prompts_once_when_prose_skips_requested_tool() {
     assert_eq!(summary.as_deref(), Some("Generated nudged_memo.docx."));
     assert_eq!(llm.seen_messages.lock().unwrap().len(), 3);
 
-    // Confirm a stubborn prose-only model is nudged at most once, never loops.
+    // Confirm a stubborn prose-only model is nudged at most twice (3 turns), never loops.
     let stubborn_llm = ScriptedLlm::from_responses(vec![
         CompletionResponse {
             content: "Plain prose turn 1.".into(),
@@ -1709,6 +1709,18 @@ async fn deliverable_nudge_prompts_once_when_prose_skips_requested_tool() {
         },
         CompletionResponse {
             content: "Plain prose turn 2.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: "Plain prose turn 3.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: "Unreachable turn 4.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
@@ -1731,8 +1743,186 @@ async fn deliverable_nudge_prompts_once_when_prose_skips_requested_tool() {
             done2 = Some(s);
         }
     }
-    assert_eq!(done2.as_deref(), Some("Plain prose turn 2."));
-    assert_eq!(stubborn_llm.seen_messages.lock().unwrap().len(), 2);
+    assert_eq!(done2.as_deref(), Some("Plain prose turn 3."));
+    assert_eq!(stubborn_llm.seen_messages.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn deliverable_nudge_complies_on_second_nudge_and_caps_at_two() {
+    let mut tmp = TempDirGuard::new("deliverable_nudge_two");
+    let (deps, audit, _artifacts) = setup_deps(&mut tmp);
+    let persona = AgentPersona {
+        tools: vec![
+            "kb_search".into(),
+            "make_docx".into(),
+            "make_pptx".into(),
+            "make_xlsx".into(),
+        ],
+        ..AgentPersona::default()
+    };
+
+    // 1. Mimic 11_docx_freeform: kb_search -> prose (ignores 1st nudge) -> prose -> make_docx on 2nd nudge.
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_kb_p12".into(),
+                name: "kb_search".into(),
+                arguments: serde_json::json!({ "query": "Pump P-12 vibration", "limit": 5 }),
+            }],
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Draft memo in prose instead of calling make_docx.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: "Second prose response ignoring the first deliverable nudge.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_docx_second_nudge".into(),
+                name: "make_docx".into(),
+                arguments: serde_json::json!({
+                    "filename": "p12_second_nudge_memo",
+                    "title": "Pump P-12 Vibration Memo",
+                    "sections": [{
+                        "heading": "Thresholds",
+                        "paragraphs": ["Warning 4.5 mm/s, critical 7.1 mm/s."]
+                    }]
+                }),
+            }],
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Created p12_second_nudge_memo.docx after second nudge.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-7b-instruct".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(
+            persona.clone(),
+            "Use kb_search for 'Pump P-12 vibration' and produce a Word memo using make_docx summarizing thresholds and findings.",
+        ),
+        llm.clone(),
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut approval_tools = Vec::new();
+    let mut artifact_ids = Vec::new();
+    let mut summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approval_tools.push(req.tool.clone());
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => artifact_ids.push(art.id),
+            AgentEvent::Done { summary: s, .. } => summary = Some(s),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    assert_eq!(approval_tools, vec!["make_docx"]);
+    assert_eq!(artifact_ids.len(), 1);
+    assert!(artifact_ids[0].starts_with("art_docx_"));
+    assert_eq!(
+        summary.as_deref(),
+        Some("Created p12_second_nudge_memo.docx after second nudge.")
+    );
+    {
+        let seen = llm.seen_messages.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert!(seen[2]
+            .last()
+            .unwrap()
+            .content
+            .contains("instead of calling `make_docx`"));
+        assert!(seen[3]
+            .last()
+            .unwrap()
+            .content
+            .contains("Final reminder (do not write prose):"));
+    }
+
+    // 2. Bounded 2-nudge cap also holds for make_pptx / make_xlsx when prose never complies.
+    for (prompt, tool) in [
+        ("Build a brief deck via make_pptx.", "make_pptx"),
+        ("Create a spreadsheet using make_xlsx.", "make_xlsx"),
+    ] {
+        let stubborn = ScriptedLlm::from_responses(vec![
+            CompletionResponse {
+                content: "Initial prose.".into(),
+                tool_calls: Vec::new(),
+                model: "qwen2.5-7b-instruct".into(),
+                finish_reason: Some("stop".into()),
+            },
+            CompletionResponse {
+                content: "Ignored first nudge.".into(),
+                tool_calls: Vec::new(),
+                model: "qwen2.5-7b-instruct".into(),
+                finish_reason: Some("stop".into()),
+            },
+            CompletionResponse {
+                content: "Ignored second nudge.".into(),
+                tool_calls: Vec::new(),
+                model: "qwen2.5-7b-instruct".into(),
+                finish_reason: Some("stop".into()),
+            },
+            CompletionResponse {
+                content: "Must never reach turn 4.".into(),
+                tool_calls: Vec::new(),
+                model: "qwen2.5-7b-instruct".into(),
+                finish_reason: Some("stop".into()),
+            },
+        ]);
+        let (tx_cap, mut rx_cap) = mpsc::unbounded_channel();
+        run_agent_loop(
+            AgentRunConfig::new(persona.clone(), prompt),
+            stubborn.clone(),
+            Arc::clone(&deps),
+            Arc::new(ApprovalHub::new()),
+            Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+            tx_cap,
+            CancelSignal::new(),
+        )
+        .await;
+        let mut cap_done = None;
+        while let Some(ev) = rx_cap.recv().await {
+            if let AgentEvent::Done { summary: s, .. } = ev {
+                cap_done = Some(s);
+            }
+        }
+        assert_eq!(cap_done.as_deref(), Some("Ignored second nudge."));
+        let cap_seen = stubborn.seen_messages.lock().unwrap();
+        assert_eq!(cap_seen.len(), 3, "expected 2 nudges max for {tool}");
+        assert!(cap_seen[1].last().unwrap().content.contains(tool));
+        assert!(cap_seen[2]
+            .last()
+            .unwrap()
+            .content
+            .contains("Final reminder"));
+    }
 }
 
 #[tokio::test]

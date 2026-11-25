@@ -229,6 +229,7 @@ pub(crate) fn build_win32_cmdline(cmd: &str, args: &[String]) -> String {
 }
 
 /// Decode captured bytes into UTF-8 lossily, guaranteed `<= max_bytes` in UTF-8 byte length.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn decode_bounded_utf8(bytes: &[u8], max_bytes: usize) -> String {
     if max_bytes == 0 || bytes.is_empty() {
         return String::new();

@@ -39,6 +39,8 @@ det_unclip_ratio = 1.8
 # Provide an ONNX MiniLM embedding model + tokenizer.json; absent -> FTS5-only mode.
 model_onnx_path = "C:\\Users\\AMITAKSHYA SUTAR\\.cache\\maos-models\\embeddings\\all-MiniLM-L6-v2\\model.onnx"
 tokenizer_json_path = "C:\\Users\\AMITAKSHYA SUTAR\\.cache\\maos-models\\embeddings\\all-MiniLM-L6-v2\\tokenizer.json"
+# RRF weight applied to FTS5 rank relative to vector cosine rank (1.0).
+fts_weight = 1.5
 
 [models.code]
 id = "qwen2.5-coder-7b"

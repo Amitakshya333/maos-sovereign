@@ -26,7 +26,7 @@ pub use fts::{
     build_expanded_fts5_and_query, build_expanded_fts5_or_query, sanitize_fts5_content_query,
     sanitize_fts5_query,
 };
-pub use store::{Entity, GraphEdge, SqliteKbStore, RRF_K};
+pub use store::{Entity, GraphEdge, SqliteKbStore, DEFAULT_FTS_WEIGHT, RRF_K};
 pub use tags::{extract_tags, ExtractedTag, TagKind};
 
 /// Crate version helper kept for workspace binary smoke checks.
