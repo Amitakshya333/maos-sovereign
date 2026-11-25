@@ -519,10 +519,7 @@ fn has_existing_ledger_data(audit_path: &Path, head_path: &Path, anchor_path: &P
     } else if head_path.exists() {
         return true;
     }
-    if anchor_path.exists() {
-        return true;
-    }
-    false
+    anchor_path.exists()
 }
 
 fn companion_head_path(audit_path: &Path) -> PathBuf {
