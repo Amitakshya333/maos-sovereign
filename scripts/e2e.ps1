@@ -306,6 +306,49 @@ function Stop-ProcessTree {
     } catch {}
 }
 
+function Acquire-GpuLock {
+    param([Parameter(Mandatory)][string]$LockPath)
+    $parent = Split-Path -Parent $LockPath
+    if (-not (Test-Path -LiteralPath $parent)) {
+        throw "GPU lock directory not found: $parent"
+    }
+    if (Test-Path -LiteralPath $LockPath) {
+        $lockAgeMinutes = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $LockPath).LastWriteTimeUtc).TotalMinutes
+        if ($lockAgeMinutes -gt 30) {
+            Write-Warning ("Removing stale GPU lock (>30 min old, {0:N1} min): {1}" -f $lockAgeMinutes, $LockPath)
+            Remove-Item -LiteralPath $LockPath -Force
+        } else {
+            $holderInfo = (Get-Content -LiteralPath $LockPath -Raw -ErrorAction SilentlyContinue)
+            $holderLabel = if ($null -ne $holderInfo) { $holderInfo.Trim() } else { 'unknown' }
+            throw ("GPU lock is active ({0:N1} min old, holder='{1}'): {2}" -f $lockAgeMinutes, $holderLabel, $LockPath)
+        }
+    }
+    [void](New-Item -ItemType File -Path $LockPath -ErrorAction Stop)
+    Set-Content -LiteralPath $LockPath -Value ("{0} {1} {2} E2E" -f $env:COMPUTERNAME, $PID, (Get-Date -Format o))
+}
+
+function Release-GpuLock {
+    param(
+        [Parameter(Mandatory)][string]$LockPath,
+        [Parameter(Mandatory)][datetime]$StartedAt
+    )
+    try {
+        $procs = @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue |
+            Where-Object { try { $_.StartTime -ge $StartedAt.AddSeconds(-2) } catch { $false } })
+        foreach ($p in $procs) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) {
+            $still = @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue |
+                Where-Object { try { $_.StartTime -ge $StartedAt.AddSeconds(-2) } catch { $false } })
+            if ($still.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 150
+        }
+    } catch {}
+    Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+}
+
 $effectivePort = 0
 if ($PSBoundParameters.ContainsKey('Port') -or $Port -ne 0) {
     if ($Port -lt 1 -or $Port -gt 65535) {
@@ -414,10 +457,16 @@ try {
         Add-StepResult -Step 'daemon /api/health' -Status 'FAIL' -Detail 'Skipped because sovereign build failed'
     } else {
         # (c) sovereign ingest C:\maos\demo\industrial
+        $ingestGpuLocked = $false
+        $ingestStart = Get-Date
         try {
             if (-not (Test-Path -LiteralPath $demoCorpusDir)) {
                 Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail "Demo corpus not found: $demoCorpusDir"
             } else {
+                if ($WithGpuChat) {
+                    Acquire-GpuLock -LockPath $gpuLockPath
+                    $ingestGpuLocked = $true
+                }
                 $ingestArgs = if ($WithGpuChat) { @('ingest', $demoCorpusDir) } else { @('ingest', '--no-vision', $demoCorpusDir) }
                 $ingestRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments $ingestArgs -WorkingDirectory $tempRoot
                 $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue)
@@ -444,6 +493,10 @@ try {
             }
         } catch {
             Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail $_.Exception.Message
+        } finally {
+            if ($ingestGpuLocked) {
+                Release-GpuLock -LockPath $gpuLockPath -StartedAt $ingestStart
+            }
         }
 
         # (d) sovereign search "P-12 vibration"
@@ -464,53 +517,32 @@ try {
             Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail $_.Exception.Message
         }
 
-        # (e) optional sovereign chat under GPU lock
+        # (e) optional sovereign chat CLI check under GPU lock
         if (-not $WithGpuChat) {
             Add-StepResult -Step 'sovereign chat (GPU)' -Status 'SKIP' -Detail 'CPU-only default; pass -WithGpuChat to run'
         } else {
             $lockAcquired = $false
             $chatStart = Get-Date
             try {
-                $gpuLockParent = Split-Path -Parent $gpuLockPath
-                if (-not (Test-Path -LiteralPath $gpuLockParent)) {
-                    throw "GPU lock directory not found: $gpuLockParent"
-                }
-                if (Test-Path -LiteralPath $gpuLockPath) {
-                    $lockAgeMinutes = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $gpuLockPath).LastWriteTimeUtc).TotalMinutes
-                    if ($lockAgeMinutes -gt 30) {
-                        Write-Warning ("Removing stale GPU lock (>30 min old, {0:N1} min): {1}" -f $lockAgeMinutes, $gpuLockPath)
-                        Remove-Item -LiteralPath $gpuLockPath -Force
-                    } else {
-                        $holderInfo = (Get-Content -LiteralPath $gpuLockPath -Raw -ErrorAction SilentlyContinue)
-                        $holderLabel = if ($null -ne $holderInfo) { $holderInfo.Trim() } else { 'unknown' }
-                        throw ("GPU lock is active ({0:N1} min old, holder='{1}'): {2}" -f $lockAgeMinutes, $holderLabel, $gpuLockPath)
-                    }
-                }
-                [void](New-Item -ItemType File -Path $gpuLockPath -ErrorAction Stop)
+                Acquire-GpuLock -LockPath $gpuLockPath
                 $lockAcquired = $true
-                Set-Content -LiteralPath $gpuLockPath -Value ("{0} {1} {2} E2E" -f $env:COMPUTERNAME, $PID, (Get-Date -Format o))
 
-                $chatPrompt = 'Summarise the P-12 vibration log against the SOP thresholds and make an xlsx with a chart'
+                $chatPrompt = 'Use kb_search for P-12 vibration thresholds and summarise the findings briefly with source citations.'
                 $chatRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments @('chat', $chatPrompt, '--bot', 'analyst') -WorkingDirectory $tempRoot
                 if ($chatRes.Output -match 'M0 bootstrap scaffold') {
                     Add-StepResult -Step 'sovereign chat (GPU)' -Status 'FAIL' -Detail 'sovereign binary is still M0 bootstrap stub'
                 } elseif ($chatRes.ExitCode -ne 0) {
-                    Add-StepResult -Step 'sovereign chat (GPU)' -Status 'FAIL' -Detail ("exit {0}" -f $chatRes.ExitCode)
-                } elseif ($chatRes.Output -notmatch '(?i)P-12' -or $chatRes.Output -notmatch '(?i)\.xlsx') {
-                    Add-StepResult -Step 'sovereign chat (GPU)' -Status 'FAIL' -Detail 'Chat output must reference both P-12 analysis and a generated .xlsx artifact'
+                    Add-StepResult -Step 'sovereign chat (GPU)' -Status 'FAIL' -Detail ("exit {0}: {1}" -f $chatRes.ExitCode, ($chatRes.Output.Trim() -replace '\s+', ' '))
+                } elseif ($chatRes.Output -notmatch '(?i)P-12') {
+                    Add-StepResult -Step 'sovereign chat (GPU)' -Status 'FAIL' -Detail 'Chat output did not cite P-12 findings'
                 } else {
-                    Add-StepResult -Step 'sovereign chat (GPU)' -Status 'PASS' -Detail 'analyst chat completed with grounded/xlsx output'
+                    Add-StepResult -Step 'sovereign chat (GPU)' -Status 'PASS' -Detail 'analyst CLI chat grounded with P-12 citations'
                 }
             } catch {
                 Add-StepResult -Step 'sovereign chat (GPU)' -Status 'FAIL' -Detail $_.Exception.Message
             } finally {
                 if ($lockAcquired) {
-                    try {
-                        Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue |
-                            Where-Object { try { $_.StartTime -ge $chatStart.AddSeconds(-2) } catch { $false } } |
-                            ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-                    } catch {}
-                    Remove-Item -LiteralPath $gpuLockPath -Force -ErrorAction SilentlyContinue
+                    Release-GpuLock -LockPath $gpuLockPath -StartedAt $chatStart
                 }
             }
         }
@@ -776,6 +808,148 @@ try {
                     }
                 } catch {
                     Add-StepResult -Step 'Origin check (foreign -> 403)' -Status 'FAIL' -Detail $_.Exception.Message
+                }
+
+                # (h) Live GPU SSE chat + interactive approval gate + xlsx download (only under -WithGpuChat)
+                if ($WithGpuChat) {
+                    $sseLock = $false
+                    $sseStart = Get-Date
+                    $sseClient = $null
+                    try {
+                        Acquire-GpuLock -LockPath $gpuLockPath
+                        $sseLock = $true
+
+                        $sseHandler = [System.Net.Http.HttpClientHandler]::new()
+                        $sseHandler.UseProxy = $false
+                        $sseClient = [System.Net.Http.HttpClient]::new($sseHandler)
+                        $sseClient.Timeout = [TimeSpan]::FromSeconds(300)
+
+                        $chatPayload = @{
+                            bot = 'doc-writer'
+                            message = "Search the KB for 'P-12 vibration' with kb_search, then generate an xlsx workbook using make_xlsx (sheet_name='P12', headers=['Metric','Value'], rows=[['Warning (mm/s)', 4.5],['Critical (mm/s)', 7.1]]) with a column chart."
+                            attachments = @()
+                        } | ConvertTo-Json -Depth 5
+
+                        $chatReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$baseUrl/api/chat")
+                        [void]$chatReq.Headers.TryAddWithoutValidation('Authorization', "Bearer $daemonToken")
+                        $chatReq.Content = [System.Net.Http.StringContent]::new($chatPayload, [System.Text.Encoding]::UTF8, 'application/json')
+
+                        $sseResp = $sseClient.SendAsync($chatReq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                        if ([int]$sseResp.StatusCode -ne 200) {
+                            throw "POST /api/chat returned HTTP $([int]$sseResp.StatusCode)"
+                        }
+
+                        $sseStream = $sseResp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                        $reader = [System.IO.StreamReader]::new($sseStream, [System.Text.Encoding]::UTF8)
+
+                        $curEvent = ''
+                        $dataLines = [System.Collections.Generic.List[string]]::new()
+                        $approvalCount = 0
+                        $toolCallsSeen = [System.Collections.Generic.List[string]]::new()
+                        $tokenBuf = [System.Text.StringBuilder]::new()
+                        $artifactId = $null
+                        $doneModel = $null
+                        $doneAuditSeq = $null
+                        $doneSummary = ''
+                        $sseErr = $null
+
+                        while ($null -ne ($line = $reader.ReadLine())) {
+                            if ($line -eq '') {
+                                if ($dataLines.Count -gt 0) {
+                                    $rawJson = ($dataLines -join "`n")
+                                    $evObj = $null
+                                    try { $evObj = $rawJson | ConvertFrom-Json } catch {}
+                                    if ($null -ne $evObj) {
+                                        switch ($curEvent) {
+                                            'token' {
+                                                if ($evObj.PSObject.Properties['delta'] -and $tokenBuf.Length -lt 400) {
+                                                    [void]$tokenBuf.Append([string]$evObj.delta)
+                                                }
+                                            }
+                                            'tool_call' {
+                                                if ($evObj.PSObject.Properties['name']) { $toolCallsSeen.Add([string]$evObj.name) }
+                                            }
+                                            'approval_required' {
+                                                $approvalCount++
+                                                $aprId = [string]$evObj.id
+                                                $aprReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$baseUrl/api/approvals/$aprId")
+                                                [void]$aprReq.Headers.TryAddWithoutValidation('Authorization', "Bearer $daemonToken")
+                                                $aprReq.Content = [System.Net.Http.StringContent]::new('{"allow":true}', [System.Text.Encoding]::UTF8, 'application/json')
+                                                $aprRes = $httpClient.SendAsync($aprReq).GetAwaiter().GetResult()
+                                                if ([int]$aprRes.StatusCode -ne 200) {
+                                                    throw "POST /api/approvals/$aprId failed HTTP $([int]$aprRes.StatusCode)"
+                                                }
+                                            }
+                                            'artifact' {
+                                                $artifactId = [string]$evObj.id
+                                            }
+                                            'done' {
+                                                $doneModel = [string]$evObj.model_used
+                                                $doneAuditSeq = [int]$evObj.audit_seq
+                                                if ($evObj.PSObject.Properties['summary']) { $doneSummary = [string]$evObj.summary }
+                                            }
+                                            'error' {
+                                                $sseErr = "$($evObj.code): $($evObj.message)"
+                                            }
+                                        }
+                                    }
+                                    $dataLines.Clear()
+                                }
+                                $curEvent = ''
+                                continue
+                            }
+                            if ($line.StartsWith('event:')) {
+                                $curEvent = $line.Substring(6).Trim()
+                            } elseif ($line.StartsWith('data:')) {
+                                $dataLines.Add($line.Substring(5).TrimStart())
+                            }
+                        }
+
+                        if ($null -ne $sseErr) { throw "SSE error event: $sseErr" }
+                        $snippet = ($doneSummary + ' ' + $tokenBuf.ToString()).Trim() -replace '\s+', ' '
+                        if ($snippet.Length -gt 240) { $snippet = $snippet.Substring(0, 240) }
+                        if ($approvalCount -lt 1) { throw "approval_required event was not emitted during GPU chat (tools=$($toolCallsSeen -join ',') output='$snippet')" }
+                        if ([string]::IsNullOrWhiteSpace($artifactId)) { throw "artifact event was not emitted (tools=$($toolCallsSeen -join ',') output='$snippet')" }
+
+                        # Verify artifact download by ID produces valid OOXML zip (PK header)
+                        $dlReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "$baseUrl/api/artifacts/$artifactId")
+                        [void]$dlReq.Headers.TryAddWithoutValidation('Authorization', "Bearer $daemonToken")
+                        $dlResp = $httpClient.SendAsync($dlReq).GetAwaiter().GetResult()
+                        if ([int]$dlResp.StatusCode -ne 200) { throw "GET /api/artifacts/$artifactId failed HTTP $([int]$dlResp.StatusCode)" }
+                        $dlBytes = $dlResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                        if ($dlBytes.Length -lt 4 -or $dlBytes[0] -ne 0x50 -or $dlBytes[1] -ne 0x4B) {
+                            throw "Downloaded artifact $artifactId is not a valid XLSX/ZIP (len=$($dlBytes.Length))"
+                        }
+
+                        # Verify /api/status reports real resident model and GPU VRAM
+                        $stAfter = Invoke-HttpProbe -Client $httpClient -Url "$baseUrl/api/status" -Token $daemonToken
+                        $stJson = $stAfter.Body | ConvertFrom-Json
+                        if ([string]::IsNullOrWhiteSpace([string]$stJson.model_resident)) {
+                            throw "GET /api/status model_resident stayed null after GPU inference"
+                        }
+
+                        # Re-verify audit hash chain after live GPU chat, approvals, and artifact write
+                        $audAfter = Invoke-HttpProbe -Client $httpClient -Url "$baseUrl/api/audit/verify" -Token $daemonToken
+                        $audAfterJson = $audAfter.Body | ConvertFrom-Json
+                        if ($audAfter.StatusCode -ne 200 -or $audAfterJson.ok -ne $true -or [int]$audAfterJson.checked_events -lt $doneAuditSeq) {
+                            throw "Post-chat /api/audit/verify failed: $($audAfter.Body)"
+                        }
+
+                        Add-StepResult -Step 'POST /api/chat (GPU SSE + approval + xlsx)' -Status 'PASS' -Detail ("model={0} approvals={1} artifact={2} ({3} B) vram={4}/{5}MB audit_seq={6}" -f $stJson.model_resident, $approvalCount, $artifactId, $dlBytes.Length, $stJson.vram_used_mb, $stJson.vram_total_mb, $doneAuditSeq)
+                    } catch {
+                        Add-StepResult -Step 'POST /api/chat (GPU SSE + approval + xlsx)' -Status 'FAIL' -Detail $_.Exception.Message
+                    } finally {
+                        if ($null -ne $sseClient) { $sseClient.Dispose() }
+                        if ($null -ne $sseHandler) { $sseHandler.Dispose() }
+                        if ($null -ne $daemonProc) {
+                            Stop-ProcessTree -Process $daemonProc
+                            $daemonProc.Dispose()
+                            $daemonProc = $null
+                        }
+                        if ($sseLock) {
+                            Release-GpuLock -LockPath $gpuLockPath -StartedAt $sseStart
+                        }
+                    }
                 }
             }
         }

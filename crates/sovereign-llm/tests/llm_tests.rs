@@ -446,6 +446,78 @@ async fn openai_sse_reassembles_fragmented_tool_calls_over_http() {
 }
 
 #[tokio::test]
+async fn openai_client_extracts_embedded_qwen_double_brace_and_tag_tool_calls() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunks = vec![
+                Ok::<_, std::convert::Infallible>(
+                    "data: {\"model\":\"qwen2.5-coder-7b\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null},\"tool_calls\":null}]}\n\n".to_owned(),
+                ),
+                Ok(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"{{\\\"name\\\": \\\"kb_search\\\", \\\"arguments\\\": {\\\"query\\\": \\\"P-12 vibration\\\"}}}\"}}]}\n\n".to_owned(),
+                ),
+                Ok(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"\\n<tool_call>{\\\"name\\\": \\\"make_xlsx\\\", \\\"arguments\\\": {\\\"sheet_name\\\": \\\"P12\\\"}}</tool_call>\"}}]}\n\n".to_owned(),
+                ),
+                Ok("data: [DONE]\n\n".to_owned()),
+            ];
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let opts = CompletionOptions {
+        tools: vec![
+            sovereign_llm::ToolDefinition::function(
+                "kb_search",
+                "search",
+                serde_json::json!({"type": "object"}),
+            ),
+            sovereign_llm::ToolDefinition::function(
+                "make_xlsx",
+                "xlsx",
+                serde_json::json!({"type": "object"}),
+            ),
+        ],
+        ..CompletionOptions::default()
+    };
+
+    let client = OpenAiCompatClient::new();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let resp = client
+        .stream_complete(
+            &format!("http://{addr}"),
+            "qwen2.5-coder-7b",
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Check P-12 and make xlsx".into(),
+                tool_call_id: None,
+                images: Vec::new(),
+            }],
+            &opts,
+            Some(tx),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(resp.tool_calls.len(), 2);
+    assert_eq!(resp.tool_calls[0].name, "kb_search");
+    assert_eq!(resp.tool_calls[0].arguments["query"], "P-12 vibration");
+    assert_eq!(resp.tool_calls[1].name, "make_xlsx");
+    assert_eq!(resp.tool_calls[1].arguments["sheet_name"], "P12");
+    assert!(resp.content.is_empty());
+}
+
+#[tokio::test]
 async fn vision_client_validates_bounds_and_enforces_min_tokens() {
     let tmp = TempDirGuard::new("vision");
     let bad = tmp.path().join("notes.txt");
