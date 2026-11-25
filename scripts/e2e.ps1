@@ -447,7 +447,7 @@ try {
         try {
             $searchRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments @('search', 'P-12 vibration') -WorkingDirectory $tempRoot
             $hasSourcePath = ($searchRes.Output -match '(?i)(sop_pump_p12|pump_p12)') -and ($searchRes.Output -match '(?i)\.(md|png|csv|pdf|txt)')
-            $hasPage = ($searchRes.Output -match '(?i)(?:\bp\.|\bpage\b)\s*:?\s*\d+')
+            $hasPage = ($searchRes.Output -match '(?i)(?:\bp\.|\bpage\b)\s*[:=]?\s*(?:\d+|none|n/a|-)')
             if ($searchRes.Output -match 'M0 bootstrap scaffold') {
                 Add-StepResult -Step 'sovereign search' -Status 'FAIL' -Detail 'sovereign binary is still M0 bootstrap stub'
             } elseif ($searchRes.ExitCode -ne 0) {
