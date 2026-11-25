@@ -273,7 +273,9 @@ impl OpenAiCompatClient {
                 text.chars().take(400).collect::<String>()
             )));
         }
-        parse_non_stream_completion(&bytes, model)
+        let mut parsed = parse_non_stream_completion(&bytes, model)?;
+        extract_fallback_tool_calls(&mut parsed, &opts.tools);
+        Ok(parsed)
     }
 
     pub async fn stream_complete(
@@ -315,7 +317,8 @@ impl OpenAiCompatClient {
 
         if is_json_fallback {
             let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
-            let parsed = parse_non_stream_completion(&bytes, model)?;
+            let mut parsed = parse_non_stream_completion(&bytes, model)?;
+            extract_fallback_tool_calls(&mut parsed, &opts.tools);
             if let Some(ref sender) = tx {
                 if !parsed.content.is_empty() {
                     let _ = sender.send(StreamChunk::Token(parsed.content.clone()));
@@ -355,7 +358,8 @@ impl OpenAiCompatClient {
             return self.complete(base_url, model, messages, opts).await;
         }
 
-        let final_resp = assembler.finish(model)?;
+        let mut final_resp = assembler.finish(model)?;
+        extract_fallback_tool_calls(&mut final_resp, &opts.tools);
         if let Some(ref sender) = tx {
             let _ = sender.send(StreamChunk::Done(final_resp.clone()));
         }
@@ -509,8 +513,146 @@ struct RawStreamChoice {
 #[derive(Debug, Deserialize)]
 struct RawStreamDelta {
     content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     tool_calls: Vec<RawStreamToolCall>,
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Extract embedded JSON tool calls (`{{"name":...,"arguments":...}}` or `<tool_call>...</tool_call>`)
+/// when a local GGUF template emits tool calls in text content instead of OpenAI `delta.tool_calls`.
+pub fn extract_fallback_tool_calls(
+    resp: &mut CompletionResponse,
+    allowed_tools: &[ToolDefinition],
+) {
+    if allowed_tools.is_empty() || !resp.tool_calls.is_empty() || resp.content.trim().is_empty() {
+        return;
+    }
+
+    let allowed: std::collections::HashSet<&str> = allowed_tools
+        .iter()
+        .map(|t| t.function.name.as_str())
+        .collect();
+
+    let src = resp.content.as_str();
+    let mut extracted = Vec::new();
+    let mut keep_spans: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut cursor = 0usize;
+
+    for (start, end) in top_level_brace_spans(src) {
+        let slice = &src[start..end];
+        let parsed = serde_json::from_str::<serde_json::Value>(slice)
+            .ok()
+            .or_else(|| {
+                let inner = slice.strip_prefix('{')?.strip_suffix('}')?.trim();
+                if inner.starts_with('{') && inner.ends_with('}') {
+                    serde_json::from_str::<serde_json::Value>(inner).ok()
+                } else {
+                    None
+                }
+            });
+
+        let Some(val) = parsed else { continue };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !allowed.contains(name) {
+            continue;
+        }
+
+        let args = match obj.get("arguments") {
+            Some(serde_json::Value::Object(m)) => serde_json::Value::Object(m.clone()),
+            Some(serde_json::Value::String(s)) => {
+                match serde_json::from_str::<serde_json::Value>(s) {
+                    Ok(serde_json::Value::Object(m)) => serde_json::Value::Object(m),
+                    _ => continue,
+                }
+            }
+            None => serde_json::Value::Object(serde_json::Map::new()),
+            _ => continue,
+        };
+
+        let idx = extracted.len();
+        extracted.push(ToolCall {
+            id: format!(
+                "tc_emb_{idx}_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
+            name: name.to_owned(),
+            arguments: args,
+        });
+        if cursor < start {
+            keep_spans.push(cursor..start);
+        }
+        cursor = end;
+    }
+
+    if !extracted.is_empty() {
+        if cursor < src.len() {
+            keep_spans.push(cursor..src.len());
+        }
+        let mut rebuilt = String::new();
+        for span in keep_spans {
+            rebuilt.push_str(&src[span]);
+        }
+        let cleaned = rebuilt
+            .replace("<tool_call>", "")
+            .replace("</tool_call>", "")
+            .replace("```json", "")
+            .replace("```", "");
+        resp.content = cleaned.trim().to_owned();
+        resp.tool_calls = extracted;
+    }
+}
+
+fn top_level_brace_spans(input: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' if depth > 0 => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        spans.push((s, idx + ch.len_utf8()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
 }
 
 #[derive(Debug, Deserialize)]
