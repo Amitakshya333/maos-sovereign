@@ -1,0 +1,619 @@
+use crate::{build_win32_cmdline, read_pipe_bounded};
+use sovereign_types::{Result, SandboxLimits, SandboxOutput, SovereignError};
+use std::fs::File;
+use std::os::windows::io::FromRawHandle;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_SUCCESS, FALSE, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeleteAppContainerProfile,
+};
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, FreeSid, WinBuiltinAnyPackageSid, ACL, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+
+static PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn normalize_path(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path).map_err(|e| {
+        SovereignError::Io(format!("failed to resolve path {}: {e}", path.display()))
+    })?;
+    let s = abs.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(stripped))
+    } else {
+        Ok(abs)
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 HANDLEs owned exclusively by OwnedHandle can be sent across threads
+// (e.g., transferring pipe read handles to reader threads).
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> Result<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            return Err(SovereignError::Io(format!(
+                "invalid Win32 handle (GetLastError={err})"
+            )));
+        }
+        Ok(Self(handle))
+    }
+
+    fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn into_file(self) -> File {
+        let raw = self.0;
+        std::mem::forget(self);
+        // SAFETY: `raw` is a valid, exclusively owned Win32 file/pipe handle.
+        unsafe { File::from_raw_handle(raw) }
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+struct AppContainerProfile {
+    name_w: Vec<u16>,
+    sid: PSID,
+}
+
+impl AppContainerProfile {
+    fn create_unique() -> Result<Self> {
+        let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        // Profile name limit is 64 chars.
+        let name = format!("MaosSovereign.{pid}.{seq}.{ts:08x}");
+        let name_w = wide(&name);
+        let display_w = wide("MAOS Sovereign Sandbox");
+        let desc_w = wide("Zero-capability per-run AppContainer");
+
+        let mut sid: PSID = ptr::null_mut();
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name_w.as_ptr(),
+                display_w.as_ptr(),
+                desc_w.as_ptr(),
+                ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr != S_OK || sid.is_null() {
+            return Err(SovereignError::Internal(format!(
+                "CreateAppContainerProfile({name}) failed: HRESULT=0x{:08x}",
+                hr as u32
+            )));
+        }
+        Ok(Self { name_w, sid })
+    }
+}
+
+impl Drop for AppContainerProfile {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sid.is_null() {
+                FreeSid(self.sid);
+                self.sid = ptr::null_mut();
+            }
+            let hr = DeleteAppContainerProfile(self.name_w.as_ptr());
+            if hr != S_OK {
+                tracing::debug!(
+                    "DeleteAppContainerProfile returned HRESULT=0x{:08x}",
+                    hr as u32
+                );
+            }
+        }
+    }
+}
+
+struct ProcThreadAttrList {
+    _backing: Vec<usize>,
+    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+
+impl ProcThreadAttrList {
+    fn new_with_security_capabilities(sec_cap: &mut SECURITY_CAPABILITIES) -> Result<Self> {
+        let mut size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(SovereignError::Internal(format!(
+                "InitializeProcThreadAttributeList size query failed: GetLastError={err}"
+            )));
+        }
+
+        let words = size.div_ceil(std::mem::size_of::<usize>());
+        let mut backing = vec![0usize; words];
+        let ptr = backing.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+
+        let ok = unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) };
+        if ok == FALSE {
+            let err = unsafe { GetLastError() };
+            return Err(SovereignError::Internal(format!(
+                "InitializeProcThreadAttributeList failed: GetLastError={err}"
+            )));
+        }
+
+        let list = Self {
+            _backing: backing,
+            ptr,
+        };
+
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list.ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                sec_cap as *mut SECURITY_CAPABILITIES as *mut _,
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ok == FALSE {
+            let err = unsafe { GetLastError() };
+            return Err(SovereignError::Internal(format!(
+                "UpdateProcThreadAttribute failed: GetLastError={err}"
+            )));
+        }
+
+        Ok(list)
+    }
+}
+
+impl Drop for ProcThreadAttrList {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.ptr);
+        }
+    }
+}
+
+fn grant_sid_acl(
+    path: &Path,
+    sid: PSID,
+    trustee_type: i32,
+    access_mask: u32,
+    inheritance: u32,
+) -> Result<()> {
+    let mut path_w = wide(&path.to_string_lossy());
+    let mut old_dacl: *mut ACL = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut old_dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(SovereignError::Io(format!(
+            "GetNamedSecurityInfoW({}) failed with Win32 error {rc}",
+            path.display()
+        )));
+    }
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access_mask,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: inheritance,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: trustee_type,
+            ptstrName: sid as *mut u16,
+        },
+    };
+
+    let mut new_dacl: *mut ACL = ptr::null_mut();
+    let rc_acl = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+    if rc_acl != ERROR_SUCCESS {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        return Err(SovereignError::Io(format!(
+            "SetEntriesInAclW({}) failed with Win32 error {rc_acl}",
+            path.display()
+        )));
+    }
+
+    let rc_set = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_dacl,
+            ptr::null_mut(),
+        )
+    };
+
+    unsafe {
+        if !new_dacl.is_null() {
+            LocalFree(new_dacl as _);
+        }
+        if !sd.is_null() {
+            LocalFree(sd);
+        }
+    }
+
+    if rc_set != ERROR_SUCCESS {
+        return Err(SovereignError::Io(format!(
+            "SetNamedSecurityInfoW({}) failed with Win32 error {rc_set}",
+            path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+fn is_under_system_root(path: &Path) -> bool {
+    let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))
+    else {
+        return false;
+    };
+    let sys_norm = PathBuf::from(sys_root)
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let path_norm = path.to_string_lossy().to_ascii_lowercase();
+    path_norm.starts_with(&sys_norm)
+}
+
+fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
+    let p = Path::new(cmd);
+    if p.is_absolute() || cmd.contains('\\') || cmd.contains('/') {
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workdir.join(p)
+        };
+        let norm = normalize_path(&joined)?;
+        if norm.is_file() {
+            return Ok(Some(norm));
+        }
+        if norm.extension().is_none() {
+            let with_exe = norm.with_extension("exe");
+            if with_exe.is_file() {
+                return Ok(Some(with_exe));
+            }
+        }
+        return Ok(None);
+    }
+
+    let in_workdir = workdir.join(cmd);
+    if in_workdir.is_file() {
+        return Ok(Some(in_workdir));
+    }
+    if Path::new(cmd).extension().is_none() {
+        let in_workdir_exe = in_workdir.with_extension("exe");
+        if in_workdir_exe.is_file() {
+            return Ok(Some(in_workdir_exe));
+        }
+    }
+
+    Ok(None)
+}
+
+fn grant_all_app_packages_rx(path: &Path) -> Result<()> {
+    let mut sid_buf =
+        [0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(std::mem::size_of::<usize>())];
+    let mut sid_len = (sid_buf.len() * std::mem::size_of::<usize>()) as u32;
+    let sid_ptr = sid_buf.as_mut_ptr() as PSID;
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
+            ptr::null_mut(),
+            sid_ptr,
+            &mut sid_len,
+        )
+    };
+    if ok == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SovereignError::Internal(format!(
+            "CreateWellKnownSid(WinBuiltinAnyPackageSid) failed: GetLastError={err}"
+        )));
+    }
+    grant_sid_acl(
+        path,
+        sid_ptr,
+        TRUSTEE_IS_WELL_KNOWN_GROUP,
+        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        NO_INHERITANCE,
+    )
+}
+
+fn create_pipe_pair(child_is_read: bool) -> Result<(OwnedHandle, OwnedHandle)> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read_h: HANDLE = ptr::null_mut();
+    let mut write_h: HANDLE = ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) };
+    if ok == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SovereignError::Io(format!(
+            "CreatePipe failed: GetLastError={err}"
+        )));
+    }
+    let read_owned = OwnedHandle::new(read_h)?;
+    let write_owned = OwnedHandle::new(write_h)?;
+
+    let parent_raw = if child_is_read {
+        write_owned.as_raw()
+    } else {
+        read_owned.as_raw()
+    };
+    let ok = unsafe { SetHandleInformation(parent_raw, HANDLE_FLAG_INHERIT, 0) };
+    if ok == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SovereignError::Io(format!(
+            "SetHandleInformation failed: GetLastError={err}"
+        )));
+    }
+
+    Ok((read_owned, write_owned))
+}
+
+fn create_and_assign_job(process: HANDLE, limits: &SandboxLimits) -> Result<OwnedHandle> {
+    let job_raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    let job = OwnedHandle::new(job_raw)?;
+
+    let mut job_limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if limits.max_processes > 0 {
+        flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        job_limits.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
+    }
+    if limits.max_memory_mb > 0 {
+        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        job_limits.ProcessMemoryLimit = (limits.max_memory_mb as usize).saturating_mul(1024 * 1024);
+    }
+    job_limits.BasicLimitInformation.LimitFlags = flags;
+
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw(),
+            JobObjectExtendedLimitInformation,
+            &mut job_limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *mut _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SovereignError::Internal(format!(
+            "SetInformationJobObject failed: GetLastError={err}"
+        )));
+    }
+
+    let ok = unsafe { AssignProcessToJobObject(job.as_raw(), process) };
+    if ok == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SovereignError::Internal(format!(
+            "AssignProcessToJobObject failed: GetLastError={err}"
+        )));
+    }
+
+    Ok(job)
+}
+
+pub(crate) fn run_blocking(
+    cmd: &str,
+    args: &[String],
+    workdir: &Path,
+    limits: &SandboxLimits,
+) -> Result<SandboxOutput> {
+    std::fs::create_dir_all(workdir).map_err(|e| {
+        SovereignError::Io(format!(
+            "failed to create sandbox workdir {}: {e}",
+            workdir.display()
+        ))
+    })?;
+    let workdir_norm = normalize_path(workdir)?;
+
+    let profile = AppContainerProfile::create_unique()?;
+
+    grant_sid_acl(
+        &workdir_norm,
+        profile.sid,
+        TRUSTEE_IS_USER,
+        FILE_ALL_ACCESS,
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+    )?;
+
+    let resolved_exe = resolve_executable(cmd, &workdir_norm)?;
+    if let Some(ref exe_path) = resolved_exe {
+        if !exe_path.starts_with(&workdir_norm) && !is_under_system_root(exe_path) {
+            grant_all_app_packages_rx(exe_path)?;
+        }
+    }
+
+    let mut sec_cap = SECURITY_CAPABILITIES {
+        AppContainerSid: profile.sid,
+        Capabilities: ptr::null_mut(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    };
+    let attr_list = ProcThreadAttrList::new_with_security_capabilities(&mut sec_cap)?;
+
+    let (stdin_read, stdin_write) = create_pipe_pair(true)?;
+    let (stdout_read, stdout_write) = create_pipe_pair(false)?;
+    let (stderr_read, stderr_write) = create_pipe_pair(false)?;
+
+    let cmdline_str = match &resolved_exe {
+        Some(exe) => build_win32_cmdline(&exe.to_string_lossy(), args),
+        None => build_win32_cmdline(cmd, args),
+    };
+    let mut cmd_w = wide(&cmdline_str);
+    let workdir_w = wide(&workdir_norm.to_string_lossy());
+    let app_name_w = resolved_exe.as_ref().map(|p| wide(&p.to_string_lossy()));
+
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = stdin_read.as_raw();
+    si.StartupInfo.hStdOutput = stdout_write.as_raw();
+    si.StartupInfo.hStdError = stderr_write.as_raw();
+    si.lpAttributeList = attr_list.ptr;
+
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            app_name_w.as_ref().map_or(ptr::null(), |w| w.as_ptr()),
+            cmd_w.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            ptr::null(),
+            workdir_w.as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
+    };
+
+    // Close parent's copies of child pipe ends (and stdin_write for immediate EOF) right away.
+    drop(stdin_read);
+    drop(stdin_write);
+    drop(stdout_write);
+    drop(stderr_write);
+
+    if ok == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SovereignError::Io(format!(
+            "CreateProcessW({cmd}) failed: GetLastError={err}"
+        )));
+    }
+
+    let proc_handle = OwnedHandle::new(pi.hProcess)?;
+    let thread_handle = OwnedHandle::new(pi.hThread)?;
+
+    let job = create_and_assign_job(proc_handle.as_raw(), limits)?;
+
+    let resume_rc = unsafe { ResumeThread(thread_handle.as_raw()) };
+    if resume_rc == u32::MAX {
+        let err = unsafe { GetLastError() };
+        unsafe { TerminateJobObject(job.as_raw(), 1) };
+        return Err(SovereignError::Internal(format!(
+            "ResumeThread failed: GetLastError={err}"
+        )));
+    }
+    drop(thread_handle);
+
+    let max_out = limits.max_output_bytes;
+    let stdout_file = stdout_read.into_file();
+    let stderr_file = stderr_read.into_file();
+
+    let stdout_thread = std::thread::spawn(move || read_pipe_bounded(stdout_file, max_out));
+    let stderr_thread = std::thread::spawn(move || read_pipe_bounded(stderr_file, max_out));
+
+    let wait_ms = u32::try_from(limits.timeout_ms).unwrap_or(u32::MAX - 1);
+    let wait_rc = unsafe { WaitForSingleObject(proc_handle.as_raw(), wait_ms) };
+    let timed_out = if wait_rc == WAIT_TIMEOUT {
+        unsafe {
+            TerminateJobObject(job.as_raw(), 1);
+            WaitForSingleObject(proc_handle.as_raw(), 5_000);
+        }
+        true
+    } else if wait_rc == WAIT_OBJECT_0 {
+        false
+    } else {
+        let err = unsafe { GetLastError() };
+        unsafe { TerminateJobObject(job.as_raw(), 1) };
+        return Err(SovereignError::Internal(format!(
+            "WaitForSingleObject failed (rc={wait_rc}, GetLastError={err})"
+        )));
+    };
+
+    let mut raw_exit_code: u32 = 1;
+    let exit_ok = unsafe { GetExitCodeProcess(proc_handle.as_raw(), &mut raw_exit_code) };
+    let exit_code = if exit_ok == FALSE || (timed_out && raw_exit_code == STILL_ACTIVE as u32) {
+        -1
+    } else {
+        raw_exit_code as i32
+    };
+
+    // Ensure job is closed after process completes so any lingering grandchildren cannot hold pipes open.
+    drop(proc_handle);
+    drop(job);
+
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| SovereignError::Internal("stdout reader thread panicked".into()))?
+        .map_err(|e| SovereignError::Io(format!("stdout pipe read failed: {e}")))?;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| SovereignError::Internal("stderr reader thread panicked".into()))?
+        .map_err(|e| SovereignError::Io(format!("stderr pipe read failed: {e}")))?;
+
+    Ok(SandboxOutput {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        isolation_tier: "windows_appcontainer".into(),
+    })
+}

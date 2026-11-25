@@ -1,0 +1,98 @@
+export type ActiveTab = 'chat' | 'knowledge' | 'monitor';
+
+export type ModelRole = 'reasoning' | 'code' | 'vision';
+
+export type NetStatus =
+  | { status: 'clean' }
+  | { status: 'violation'; detail: SocketObservation[] }
+  | { status: 'monitor_error'; detail: string };
+
+export interface SocketObservation {
+  pid: number;
+  protocol: string;
+  local_addr: string;
+  remote_addr: string;
+}
+
+export interface DaemonStatus {
+  model_resident: string | null;
+  model_role: ModelRole | null;
+  gpu_queue_depth: number;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
+  net_status: NetStatus;
+  audit_ok: boolean;
+  sandbox_tier?: string;
+}
+
+export interface BotPersona {
+  id: string;
+  name: string;
+  description: string;
+  model_role: ModelRole;
+  tools: string[];
+}
+
+export interface ArtifactItem {
+  id: string;
+  kind: 'xlsx' | 'docx' | 'pptx' | 'png' | 'text';
+  path: string;
+  sha256: string;
+}
+
+export interface ApprovalItem {
+  id: string;
+  tool: string;
+  args: Record<string, unknown>;
+  risk: string;
+  decision?: 'allowed' | 'denied';
+  submitting?: boolean;
+}
+
+export interface ToolCallItem {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ChatThreadMessage {
+  id: string;
+  sender: 'user' | 'bot' | 'error';
+  botId: string;
+  text: string;
+  toolCalls: ToolCallItem[];
+  approvals: ApprovalItem[];
+  artifacts: ArtifactItem[];
+  streaming?: boolean;
+  meta?: string;
+}
+
+export interface KbHit {
+  doc_id: string;
+  chunk_id: string;
+  text: string;
+  score: number;
+  source_path: string;
+  page: number | null;
+  requires_review?: boolean;
+}
+
+export interface AuditEvent {
+  seq: number;
+  ts: string;
+  event: Record<string, unknown>;
+  prev_hash: string;
+  hash: string;
+}
+
+export interface AuditVerifyResult {
+  ok: boolean;
+  checked_events: number;
+  error: string | null;
+}
+
+export interface NetmonSnapshot {
+  root_pid: number;
+  net_status: NetStatus;
+  observations: SocketObservation[];
+}

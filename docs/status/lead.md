@@ -1,5 +1,35 @@
 # LEAD Status
 
+## 03:35 int-1 — DONE
+- Merged `dev/ingest` (`f0789e9`, I1–I5) cleanly into `main` (`merge --no-ff`, 46 files changed).
+- Ran `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **46 passed, 0 failed, 1 ignored** (`stage0_real_pdfium_and_oar_ocr_integration`), 0 clippy warnings.
+- Verified `web-gui npm run build` passes after integration.
+- Tagged `int-1` on `main`.
+### Decisions
+- Forwarded `ingest.md` C4 wiring interface notes and cleared a queued non-workspace `read_file` modal on `core` so CORE can integrate `int-1` and continue C1–C4 smoothly.
+
+## 03:25 M3 — DONE
+- Built standalone thin Tauri v2 desktop wrapper in `desktop/src-tauri/` (`tauri 2.12.7`, `tauri-build 2.7.6`, `#![forbid(unsafe_code)]`, updater omitted/disabled).
+- Auto-checks `GET /api/health` on `127.0.0.1:7341`, auto-spawns `sovereign daemon` (via `Command::new(...).args(["daemon"])`, no shell strings) if offline, resolves `<data_dir>/daemon.token` from `sovereign.toml` / env / OS data dir, loads `http://127.0.0.1:7341/?token=<tok>` (or falls back to offline `desktop/fallback-dist/index.html`), and cleanly terminates any spawned daemon on exit.
+- Verified `cargo fmt --all`, `cargo clippy -- -D warnings`, `cargo test` (`2 passed; 0 failed`), and `cargo build` (`maos-sovereign-desktop.exe` built and linked on Windows).
+### Decisions
+- Placed `[workspace]` inside `desktop/src-tauri/Cargo.toml` so `desktop/` stays isolated from the root Rust workspace and `cargo test --workspace` on headless Linux/CI does not require GTK/WebKit system dev packages.
+
+## 03:15 M2 — DONE
+- Built `web-gui/` (React 18 + Vite 6 + TypeScript, zero CDN/external URLs) implementing 3 operational views: Team Chat (persona roster, path attachments, SSE token/tool/approval/artifact cards), Knowledge Base (ingest + BM25/TagGraph search with `NEEDS REVIEW` badge), and Air-Gap & Audit Monitor (live socket table, hash-chain verify button).
+- Created standalone Node mock API (`web-gui/mock/server.mjs`) covering all `docs/API.md` endpoints, loopback Host/Origin checks, Bearer token auth, and real async approval gating over SSE.
+- Verified `npm install && npm run build` (`dist/index.html` 0.43 kB, `dist/assets/*.js` 163.48 kB, `dist/assets/*.css` 6.24 kB, zero external URLs) and mock server smoke tests (`/api/health`, 401 auth rejection, `/api/bots`, SSE `/api/chat`, `/api/audit/verify`).
+- Note for CORE C4: `web-gui/dist/` builds cleanly with `npm run build`; daemon (`sovereign-agent` / `sovereign`) can serve static assets from `web-gui/dist/` (relative `./assets/...`, `base: './'` set in `vite.config.ts`).
+
+## 03:11 M1 — DONE
+- Created 3-OS matrix CI workflow `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (no `--ignored`), and `web-gui` `npm ci && npm run build`.
+- Validated YAML syntax cleanly locally.
+### Requests
+- None pending.
+### Decisions
+- Applied `-D warnings` strictly to `cargo clippy` rather than global `RUSTFLAGS` so upstream dependency updates do not trip non-clippy warnings during `cargo test`.
+- Guarded `web-gui` CI steps cleanly on `web-gui/package-lock.json` presence until M2 lands.
+
 ## 03:08 M0 — DONE
 - Computed exact SHA-256 + byte sizes for all Stage 0 assets (`docs/ASSETS.md`, `sovereign.example.toml`).
 - Scaffolded `Cargo.toml` workspace (resolver 2, edition 2021) + all 10 crates + `sovereign-types` v0 traits/structs + `docs/API.md` + `.gitignore`.
