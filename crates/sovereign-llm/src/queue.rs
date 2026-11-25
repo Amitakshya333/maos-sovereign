@@ -1,0 +1,280 @@
+use crate::client::{CompletionOptions, CompletionResponse, StreamChunk};
+use crate::config::ModelRegistry;
+use crate::supervisor::LlmBackend;
+use serde::{Deserialize, Serialize};
+use sovereign_types::{ChatMessage, ModelRole, Result, SovereignError};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{mpsc, oneshot, Notify};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPriority {
+    Background = 0,
+    Ingest = 1,
+    Interactive = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuStatusSnapshot {
+    pub model_resident: Option<String>,
+    pub model_role: Option<ModelRole>,
+    pub queue_depth: usize,
+}
+
+struct QueuedJob {
+    priority: JobPriority,
+    seq: u64,
+    role: ModelRole,
+    messages: Vec<ChatMessage>,
+    opts: CompletionOptions,
+    stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+    reply: oneshot::Sender<Result<CompletionResponse>>,
+}
+
+impl PartialEq for QueuedJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+
+impl Eq for QueuedJob {}
+
+impl Ord for QueuedJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for QueuedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct QueueState {
+    heap: BinaryHeap<QueuedJob>,
+    next_seq: u64,
+    active: bool,
+    resident_model: Option<String>,
+    resident_role: Option<ModelRole>,
+    closed: bool,
+}
+
+/// Single-worker priority GPU queue (`Interactive > Ingest > Background`).
+///
+/// Ensures only one model/inference job accesses VRAM at any time, swaps models
+/// cleanly via `LlmBackend`, and exposes live residency + depth for `/api/status`.
+pub struct GpuCoordinator {
+    state: Arc<StdMutex<QueueState>>,
+    notify: Arc<Notify>,
+    worker: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl GpuCoordinator {
+    pub fn new(registry: ModelRegistry, backend: Arc<dyn LlmBackend>) -> Arc<Self> {
+        let state = Arc::new(StdMutex::new(QueueState::default()));
+        let notify = Arc::new(Notify::new());
+        let worker_state = Arc::clone(&state);
+        let worker_notify = Arc::clone(&notify);
+        let worker_backend = Arc::clone(&backend);
+
+        let handle = tokio::spawn(async move {
+            run_worker_loop(registry, worker_backend, worker_state, worker_notify).await;
+        });
+
+        Arc::new(Self {
+            state,
+            notify,
+            worker: StdMutex::new(Some(handle)),
+        })
+    }
+
+    pub fn status(&self) -> GpuStatusSnapshot {
+        match self.state.lock() {
+            Ok(guard) => {
+                let queued = guard
+                    .heap
+                    .iter()
+                    .filter(|job| !job.reply.is_closed())
+                    .count();
+                let depth = queued + usize::from(guard.active);
+                GpuStatusSnapshot {
+                    model_resident: guard.resident_model.clone(),
+                    model_role: guard.resident_role,
+                    queue_depth: depth,
+                }
+            }
+            Err(_) => GpuStatusSnapshot {
+                model_resident: None,
+                model_role: None,
+                queue_depth: 0,
+            },
+        }
+    }
+
+    pub async fn complete(
+        &self,
+        role: ModelRole,
+        priority: JobPriority,
+        messages: Vec<ChatMessage>,
+        opts: CompletionOptions,
+    ) -> Result<CompletionResponse> {
+        self.submit(role, priority, messages, opts, None).await
+    }
+
+    pub async fn stream_complete(
+        &self,
+        role: ModelRole,
+        priority: JobPriority,
+        messages: Vec<ChatMessage>,
+        opts: CompletionOptions,
+        tx: mpsc::UnboundedSender<StreamChunk>,
+    ) -> Result<CompletionResponse> {
+        self.submit(role, priority, messages, opts, Some(tx)).await
+    }
+
+    async fn submit(
+        &self,
+        role: ModelRole,
+        priority: JobPriority,
+        messages: Vec<ChatMessage>,
+        opts: CompletionOptions,
+        stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+    ) -> Result<CompletionResponse> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| SovereignError::Internal("GPU queue state mutex poisoned".into()))?;
+            if guard.closed {
+                return Err(SovereignError::Unavailable(
+                    "GPU coordinator has shut down".into(),
+                ));
+            }
+            let seq = guard.next_seq;
+            guard.next_seq += 1;
+            guard.heap.push(QueuedJob {
+                priority,
+                seq,
+                role,
+                messages,
+                opts,
+                stream_tx,
+                reply: reply_tx,
+            });
+        }
+        self.notify.notify_one();
+
+        reply_rx.await.map_err(|_| {
+            SovereignError::Unavailable("GPU worker dropped job before completion".into())
+        })?
+    }
+
+    pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            guard.heap.clear();
+        }
+        self.notify.notify_waiters();
+        let handle = self.worker.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+}
+
+async fn run_worker_loop(
+    registry: ModelRegistry,
+    backend: Arc<dyn LlmBackend>,
+    state: Arc<StdMutex<QueueState>>,
+    notify: Arc<Notify>,
+) {
+    loop {
+        let next_job = {
+            let Ok(mut guard) = state.lock() else {
+                break;
+            };
+            let mut picked = None;
+            while let Some(job) = guard.heap.pop() {
+                if !job.reply.is_closed() {
+                    picked = Some(job);
+                    break;
+                }
+            }
+            if picked.is_some() {
+                guard.active = true;
+                picked
+            } else if guard.closed {
+                break;
+            } else {
+                None
+            }
+        };
+
+        let Some(mut job) = next_job else {
+            notify.notified().await;
+            continue;
+        };
+
+        let result = match registry.resolve(job.role).cloned() {
+            Ok(entry) => {
+                if let Ok(mut guard) = state.lock() {
+                    guard.resident_model = Some(entry.id.clone());
+                    guard.resident_role = Some(entry.role);
+                }
+
+                let messages = job.messages;
+                let opts = job.opts;
+                let stream_tx = job.stream_tx;
+                let backend_ref = Arc::clone(&backend);
+                let entry_clone = entry.clone();
+
+                tokio::select! {
+                    biased;
+                    _ = job.reply.closed() => {
+                        tracing::debug!(model = %entry.id, "caller cancelled GPU job");
+                        Err(SovereignError::Timeout("GPU job cancelled by caller".into()))
+                    }
+                    res = async move {
+                        match stream_tx {
+                            Some(tx) => backend_ref.stream_complete(&entry_clone, &messages, &opts, Some(tx)).await,
+                            None => backend_ref.complete(&entry_clone, &messages, &opts).await,
+                        }
+                    } => {
+                        if let Some(info) = backend.resident_info().await {
+                            if let Ok(mut guard) = state.lock() {
+                                guard.resident_model = Some(info.model_id);
+                                guard.resident_role = Some(info.role);
+                            }
+                        } else if res.is_err() {
+                            if let Ok(mut guard) = state.lock() {
+                                guard.resident_model = None;
+                                guard.resident_role = None;
+                            }
+                        }
+                        res
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        if let Ok(mut guard) = state.lock() {
+            guard.active = false;
+        }
+        let _ = job.reply.send(result);
+    }
+
+    let _ = backend.unload().await;
+    if let Ok(mut guard) = state.lock() {
+        guard.resident_model = None;
+        guard.resident_role = None;
+        guard.active = false;
+    }
+}

@@ -6,10 +6,20 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 sovereign-types.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

@@ -2,6 +2,18 @@
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
+## 12:30 C2 (`sovereign-llm` + live `/api/status`) — DONE
+- Implemented `crates/sovereign-llm`:
+  - `src/config.rs`: parses `[runtime]` and `[models.{code,reasoning,vision}]` (`Reasoning -> Code` fallback), validates binary/model sizes and SHA-256 via `ShaCacheStore` (`<data_dir>/sha256_cache.json` keyed by path, byte length, and `mtime`), avoiding repeated multi-GB hashes across swaps. Added `[profile.dev.package.{sha2,digest,block-buffer,cpufeatures}] opt-level = 3` in root `Cargo.toml` so debug hashes run in seconds rather than minutes.
+  - `src/job.rs`: Windows `ChildProcessGuard` backed by `CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  - `src/supervisor.rs`: `LlmBackend` trait + `LlamaServerSupervisor` spawning `127.0.0.1:<ephemeral>` with `--parallel`, `-ngl`, `-c`, `-m`, `--alias`, `--mmproj`, `--image-min-tokens` (`>= 1024`), polling `/health`, and stopping the old server cleanly before loading a new model.
+  - `src/client.rs`: `OpenAiCompatClient` (`POST /v1/chat/completions`, streaming + non-streaming, tool definitions, `json_schema`) and `OpenAiSseAssembler` reassembling fragmented tool-call deltas.
+  - `src/queue.rs`: `GpuCoordinator` single-worker `BinaryHeap` priority queue (`Interactive > Ingest > Background`) with live `GpuStatusSnapshot`.
+  - `src/router.rs` & `src/vram.rs` & `src/vision.rs`: deterministic rule router, `query_vram_nvidia_smi()` (`nvidia-smi` CSV parser with 2 s timeout returning `None` on failure), and `SovereignVisionClient` (`VisionClient`, max 20 MiB image validation).
+  - `tests/llm_tests.rs`: 7 offline unit/mock tests + 1 `#[ignore]` RTX 4060 swap test (`stage0_real_llama_server_coder_vlm_swap_and_vision` under `C:\maos-sovereign-wt\gpu.lock`, completing Coder -> VLM -> PNG inspection -> unload in 41.38s and returning VRAM to 240 MiB).
+- Wired `build_gpu_coordinator`, live `GpuCoordinator::status()`, `query_vram_nvidia_smi()`, and graceful `gpu.shutdown()` into `crates/sovereign` `/api/status`.
+- Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline` (all passing; 7 daemon tests in `sovereign` including `daemon_status_reflects_live_gpu_coordinator_residency_and_role`, 7 mock/unit tests in `sovereign-llm`).
+
 ## 12:00 C4-skel — DONE (awaiting C1 & bots/*.toml merge for int-3)
 - Implemented `crates/sovereign` daemon & CLI skeleton on `dev/core` (synced with `main` @ `db16a81`):
   - `src/config.rs`: config precedence (`--config` > `SOVEREIGN_CONFIG` > `./sovereign.toml` > defaults), canonical absolute `data_dir`, `--data-dir` / `MAOS_DATA_DIR`, and `kb_mode` (`fts_only` when no ONNX embedder is present).

@@ -7,7 +7,7 @@ use sovereign::audit::AuditStore;
 use sovereign::bots::load_bots;
 use sovereign::config::SovereignConfig;
 use sovereign::server::{format_ingest_summary, run_daemon, AppServices};
-use sovereign::services::{build_ingest_pipeline, open_kb_store};
+use sovereign::services::{build_gpu_coordinator, build_ingest_pipeline, open_kb_store};
 use sovereign_types::KbStore;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -153,6 +153,7 @@ async fn cmd_daemon(
     let pipeline = Arc::new(build_ingest_pipeline(&cfg));
     let audit = Arc::new(AuditStore::open(&cfg.data_dir)?);
     let bots = load_bots(&cfg.bots_dir)?;
+    let gpu = build_gpu_coordinator(&cfg);
     run_daemon(
         cfg,
         lan,
@@ -162,6 +163,7 @@ async fn cmd_daemon(
             pipeline,
             audit,
             bots,
+            gpu,
         },
     )
     .await
