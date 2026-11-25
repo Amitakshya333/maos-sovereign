@@ -843,8 +843,10 @@ async fn post_chat(State(state): State<AppState>, Json(body): Json<ChatRequestBo
     let mut run_cfg = AgentRunConfig::new(persona, message);
     run_cfg.attachments = body.attachments;
     run_cfg.approval_timeout = state.approval_timeout;
-    run_cfg.context_token_budget = (state.config.runtime_context_size as usize)
-        .saturating_sub(2048)
+    run_cfg.context_size = state.config.runtime_context_size as usize;
+    run_cfg.context_token_budget = run_cfg
+        .context_size
+        .saturating_sub(run_cfg.max_response_tokens as usize)
         .max(1024);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();

@@ -130,19 +130,37 @@ pub fn build_app_services(
         && tokio::runtime::Handle::try_current().is_ok()
     {
         let kb_backfill = Arc::clone(&kb);
-        tokio::task::spawn_blocking(move || match kb_backfill.backfill_missing_vectors(256) {
-            Ok(n) if n > 0 => {
-                tracing::info!(backfilled = n, "completed background KB vector backfill");
+        tokio::task::spawn_blocking(move || {
+            let mut total_backfilled = 0usize;
+            loop {
+                match kb_backfill.backfill_missing_vectors(256) {
+                    Ok(0) => break,
+                    Ok(n) => total_backfilled += n,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "background KB vector backfill failed");
+                        break;
+                    }
+                }
             }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "background KB vector backfill failed");
+            if total_backfilled > 0 {
+                tracing::info!(
+                    backfilled = total_backfilled,
+                    "completed background KB vector backfill"
+                );
             }
         });
     }
+
+    let mut deny_roots = vec![cfg.data_dir.clone()];
+    if let Some(key_parent) = audit.key_path().parent() {
+        deny_roots.push(key_parent.to_path_buf());
+    }
+
     let llm_runtime = build_gpu_coordinator(cfg);
     let vision = vision_client_from_llm(llm_runtime.as_ref());
-    let pipeline = Arc::new(build_ingest_pipeline_with_vision(cfg, vision));
+    let pipeline = Arc::new(
+        build_ingest_pipeline_with_vision(cfg, vision).with_deny_roots(deny_roots.clone()),
+    );
     let personas = load_agent_personas(&cfg.bots_dir)?;
     let bots: Vec<BotPublic> = personas
         .iter()
@@ -174,11 +192,6 @@ pub fn build_app_services(
         Err(err) => {
             tracing::warn!(error = %err, "startup sandbox sweep encountered an error");
         }
-    }
-
-    let mut deny_roots = vec![cfg.data_dir.clone()];
-    if let Some(key_parent) = audit.key_path().parent() {
-        deny_roots.push(key_parent.to_path_buf());
     }
 
     let artifacts = Arc::new(ArtifactRegistry::open(&cfg.data_dir)?);

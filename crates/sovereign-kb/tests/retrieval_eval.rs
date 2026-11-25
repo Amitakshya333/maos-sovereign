@@ -446,3 +446,217 @@ fn industrial_30_question_retrieval_recall_at_5_meets_gate() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn held_out_retrieval_eval_reports_unseen_query_recall_separately() {
+    // Independent held-out evaluation on realistic operator questions phrased naturally
+    // without tuning `SYNONYM_GROUPS` to match these phrasings; metric reported separately.
+    let kb = SqliteKbStore::open_in_memory().expect("open held-out kb");
+    ingest_industrial_eval_corpus(&kb);
+
+    let held_out_cases = [
+        EvalCase {
+            question: "Which centrifugal unit suffered scale debris obstruction on its inlet?",
+            expected_sources: &[
+                "industrial/maintenance_report_p12.txt",
+                "industrial/sop_pump_p12_monitoring.md",
+            ],
+        },
+        EvalCase {
+            question: "What stainless nameplate serial code belongs to P-12?",
+            expected_sources: &["industrial/pump_p12_inspection_scan.png"],
+        },
+        EvalCase {
+            question: "ISO 10816 zone guidance for rotary steam equipment",
+            expected_sources: &["industrial/sop_turbine_vibration_monitoring.md"],
+        },
+        EvalCase {
+            question: "When did the 24-hour rolling peak excursion happen on P-12?",
+            expected_sources: &["industrial/ground_truth.json"],
+        },
+        EvalCase {
+            question: "Axial laser check offset across generator coupling",
+            expected_sources: &["industrial/maintenance_report.txt"],
+        },
+        EvalCase {
+            question: "Minimum seal flush flow rate lpm_min threshold",
+            expected_sources: &["industrial/safety_thresholds.json"],
+        },
+        EvalCase {
+            question: "Redundant standby booster train operating status",
+            expected_sources: &["industrial/expected_findings.json"],
+        },
+        EvalCase {
+            question: "Tube-side exchanger fouling causing reduced oil cooling",
+            expected_sources: &[
+                "industrial/maintenance_report.txt",
+                "industrial/turbine_inspection_scan.pdf",
+            ],
+        },
+        EvalCase {
+            question: "Q3 valve bench pop certification due date",
+            expected_sources: &["industrial/ground_truth.json"],
+        },
+        EvalCase {
+            question: "Rated discharge head meters and 215 mm impeller diameter",
+            expected_sources: &["industrial/pump_p12_inspection_scan.png"],
+        },
+        EvalCase {
+            question: "LOTO lockout requirement after high bearing temperature",
+            expected_sources: &["industrial/sop_pump_p12_monitoring.md"],
+        },
+        EvalCase {
+            question: "Diagnostic difference between 1X radial amplitude and axial phase shift",
+            expected_sources: &["industrial/sop_turbine_vibration_monitoring.md"],
+        },
+    ];
+
+    let mut hits = 0usize;
+    for (idx, case) in held_out_cases.iter().enumerate() {
+        let res = kb.search(case.question, 5).expect("held-out search");
+        let top_sources: BTreeSet<&str> = res.iter().map(|h| h.source_path.as_str()).collect();
+        if case
+            .expected_sources
+            .iter()
+            .any(|e| top_sources.contains(*e))
+        {
+            hits += 1;
+        } else {
+            eprintln!(
+                "[held_out_fts] MISS Q{} '{}' -> expected {:?}, got {:?}",
+                idx + 1,
+                case.question,
+                case.expected_sources,
+                top_sources
+            );
+        }
+    }
+    let recall = hits as f64 / held_out_cases.len() as f64;
+    eprintln!(
+        "[held_out_fts_unseen] recall@5 = {hits}/{} ({:.1}%)",
+        held_out_cases.len(),
+        recall * 100.0
+    );
+    assert!(
+        recall >= 0.70,
+        "held_out_fts_unseen recall@5 ({recall:.3}) dropped unexpectedly below 0.70"
+    );
+}
+
+#[test]
+#[ignore = "requires local C:\\maos\\demo\\industrial corpus on host"]
+fn stage0_held_out_eval_against_real_demo_industrial_corpus() {
+    use std::path::Path;
+    let corpus_dir = Path::new(r"C:\maos\demo\industrial");
+    assert!(corpus_dir.is_dir(), "missing C:\\maos\\demo\\industrial");
+
+    let kb = SqliteKbStore::open_in_memory().expect("open kb");
+    for entry in std::fs::read_dir(corpus_dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "md" | "txt" | "json" | "csv") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let title = path.file_name().unwrap().to_string_lossy().into_owned();
+            let source_path = format!("industrial/{title}");
+            kb.ingest_text(&KbDocInput {
+                title,
+                source_path,
+                text,
+                page: None,
+                requires_review: false,
+            })
+            .unwrap();
+        }
+    }
+
+    let real_held_out = [
+        (
+            "Pump P-12 warning vibration threshold mm/s",
+            &[
+                "industrial/sop_pump_p12_monitoring.md",
+                "industrial/safety_thresholds.json",
+            ][..],
+        ),
+        (
+            "MR-P12-2026-0910 drive-end seal weep wiped recheck",
+            &["industrial/maintenance_report_p12.txt"][..],
+        ),
+        (
+            "Coupling guard in place and external fasteners secure",
+            &["industrial/maintenance_report_p12.txt"][..],
+        ),
+        (
+            "LOTO lockout verify against site procedure disclaimer",
+            &[
+                "industrial/sop_pump_p12_monitoring.md",
+                "industrial/DEMO_PACK_PROVENANCE.json",
+            ][..],
+        ),
+        (
+            "T-07 vibration log baseline sensor comparison",
+            &[
+                "industrial/turbine_vibration_log.csv",
+                "industrial/sop_turbine_vibration_monitoring.md",
+                "industrial/maintenance_report.txt",
+            ][..],
+        ),
+        (
+            "Sensor export rows anomalous bearing temp values",
+            &[
+                "industrial/pump_p12_vibration_log.csv",
+                "industrial/expected_findings.json",
+                "industrial/ground_truth.json",
+            ][..],
+        ),
+        (
+            "Regulatory disclaimer not a certified standard",
+            &[
+                "industrial/sop_pump_p12_monitoring.md",
+                "industrial/sop_turbine_vibration_monitoring.md",
+            ][..],
+        ),
+        (
+            "Expected anomalies count critical rows summary",
+            &[
+                "industrial/expected_findings.json",
+                "industrial/ground_truth.json",
+            ][..],
+        ),
+        (
+            "Turbine maintenance report heat exchanger findings",
+            &["industrial/maintenance_report.txt"][..],
+        ),
+        (
+            "Safety thresholds warning and critical bounds JSON",
+            &["industrial/safety_thresholds.json"][..],
+        ),
+    ];
+
+    let mut hits = 0usize;
+    for (idx, (q, expected)) in real_held_out.iter().enumerate() {
+        let res = kb.search(q, 5).unwrap();
+        let top: BTreeSet<&str> = res.iter().map(|h| h.source_path.as_str()).collect();
+        if expected.iter().any(|e| top.contains(*e)) {
+            hits += 1;
+        } else {
+            eprintln!(
+                "[real_industrial_held_out] MISS Q{} '{q}': got {top:?}",
+                idx + 1
+            );
+        }
+    }
+    let recall = hits as f64 / real_held_out.len() as f64;
+    eprintln!(
+        "[real_industrial_held_out] recall@5 = {hits}/{} ({:.1}%)",
+        real_held_out.len(),
+        recall * 100.0
+    );
+}

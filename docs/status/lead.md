@@ -1,5 +1,19 @@
 # LEAD Status
 
+## 18:16 demo-rc2 (Claude Review A1–A12 Hardening & Desktop Smoke) — DONE
+- Completed all local/offline A1–A12 hardening items from `claude_demo_rc1_review.md` (`dev/core` -> `main`):
+  - **Fail-closed safety & host hardening (`R1`–`R4`, `#11`):** Fail-closed `record_audit_or_emit_error!` across `loop_runner.rs`; removed external `icacls` mutation and constrained sandbox binaries to `.exe`/`.com` under scratch/`%SystemRoot%`; HMAC-keyed `audit.head` (`v2` `head_mac`) + external `AuditAnchor` rollback detection; symlink/junction/cycle/`deny_roots`-safe `ingest_dir`; full startup KB vector backfill loop; `LOCALAPPDATA`-first desktop token resolution; friendly GUI 403/409 ingest errors.
+  - **Grounding, context bounds & 7B tool reliability (`R5`, `R6`, `R9`):** Post-budget `RunEvidence` citations + `[UNVERIFIED CITATION]` markers + relative `source_path` + 8-item PPTX sources pagination; full-request token budgeting (`messages + tool_defs + max_tokens <= context_size`) & bounded `read_file`; fenced-only Pass 2 inference; duplicate consequential call guard; single-shot `kb_search`/deliverable nudge + `fill_title_fallback`.
+  - **Honest held-out eval, hardened rehearsal & GUI smoke (`R7`, `R8`, `#12`):** Hardened `scripts/demo-rehearsal.ps1` with free-form `.docx` citation subset check, `.pptx` check, tool allowlists, `MAOS_AUDIT_KEY_DIR` isolation cleanup, and `-LiveBattery` 20-prompt RTX 4060 battery; completed Edge CDP + Tauri desktop live smoke test across Chat/Approval/Download/Knowledge/Monitor (`AIR-GAP CLEAN`, `VERIFIED`, `KEY MISSING`).
+- Final observed verification after last code edit:
+  - `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets --offline -- -D warnings`: **0 warnings/errors**.
+  - `desktop/src-tauri` (`cargo fmt --check`, `cargo clippy --offline -- -D warnings`, `cargo test --offline`): **10 passed, 0 failed**.
+  - `npm --prefix web-gui run build`: passed (`946ms`).
+  - `crates/sovereign-kb/tests/retrieval_eval.rs` (`--offline`): **`12/12` (`100.0%`)** unseen queries, **`30/30` (`100.0%`)** offline benchmark (`fts_cascaded` & `hybrid_backfilled`); `--ignored` on `C:\maos\demo\industrial`: **`7/10` (`70.0%`)** held-out recall@5 (misses Q8/Q9/Q10 due to meta runbooks outranking domain files).
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e.ps1 -WithGpuChat`: **17 PASS, 0 FAIL, 0 SKIP** (`cargo test --workspace` **181 passed, 0 failed, 4 ignored**; live RTX 4060 SSE `.xlsx` `art_xlsx_77cd65fb44` 7441 B, `5321/8188MB`, `audit_seq=13`).
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-rehearsal.ps1 -Runs 3 -SkipBuild -LiveBattery`: **3/3 PASS** (`total=320.54s / 57.92s / 56.32s`, `ingest=3.15–4.49s`, `boot=0.57–0.82s`, free-form `.docx` `art_docx_c3ed40cbcb`/`1bf079a646`/`edf062b95f` `grounded=5`, `.xlsx` `art_xlsx_c3debe813e`/`b029ed4ddc`/`3d36c8be46`, `.pptx` `art_pptx_fbea9a775a`/`8c501294a6`/`915d25e3fb`, `vram=5296->416MB`, `audit=126/26/26`); **`LiveBattery = 18/20` passed** (`03_ocr_scan_flags` & `12_pptx_brief` failed).
+  - Section 2B items remain blocked externally (ONNX MiniLM download/export, standalone Reasoning GGUF download, Linux host test, GitHub push approval).
+
 ## 16:45 demo-rc1 (M3 Answer Quality, Grounded Citations & Cold-Boot Rehearsal) — DONE
 - Landed offline M3 improvements from `claude_stage1_review.md` (`dev/core` -> `main`):
   - **M3-3 (Grounded Citations & `REQUIRES REVIEW`):** Added `SourceCitation` & automatic `"Sources & Verification"` rendering in `sovereign-office` (`docx.rs`/`pptx.rs`), wired per-run `RunEvidence` from `kb_search` -> `make_docx`/`make_pptx` in `sovereign-agent`, and verified XML output in `office_tests` and `agent_tests`.

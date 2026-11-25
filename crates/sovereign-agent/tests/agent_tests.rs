@@ -50,6 +50,7 @@ impl Drop for TempDirGuard {
         let _ = fs::remove_dir_all(&self.dir);
         if let Some(ref f) = self.extra_file {
             let _ = fs::remove_file(f);
+            let _ = fs::remove_file(sovereign_safety::anchor_path_for_key(f));
         }
     }
 }
@@ -1322,4 +1323,484 @@ async fn make_docx_and_pptx_auto_ground_sources_from_kb_search_hits() {
             "{label} missing REQUIRES REVIEW badge"
         );
     }
+}
+
+#[tokio::test]
+async fn audit_failure_aborts_consequential_tool_execution_fail_closed() {
+    struct FailingAuditSink;
+    impl AgentAuditSink for FailingAuditSink {
+        fn record_event(&self, payload: serde_json::Value) -> Result<u64> {
+            // Allow initial run_started so we specifically test tool_call / approval fail-closed,
+            // or fail immediately on tool call.
+            if payload.get("kind").and_then(|v| v.as_str()) == Some("agent_run_started") {
+                Ok(0)
+            } else {
+                Err(SovereignError::PolicyDenied(
+                    "simulated compromised audit ledger".into(),
+                ))
+            }
+        }
+    }
+
+    let mut tmp = TempDirGuard::new("audit_fail_closed");
+    let (deps, _, _) = setup_deps(&mut tmp);
+    let llm = ScriptedLlm::from_responses(vec![CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_write_blocked".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": "should_never_exist.txt",
+                "content": "unaudited write"
+            }),
+        }],
+        model: "mock-coder".into(),
+        finish_reason: Some("tool_calls".into()),
+    }]);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Write a file when audit fails"),
+        llm,
+        Arc::clone(&deps),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(FailingAuditSink),
+        tx,
+        CancelSignal::new(),
+    )
+    .await;
+
+    let mut got_error = None;
+    let mut saw_approval = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::Error { code, message } => got_error = Some((code, message)),
+            AgentEvent::ApprovalRequired(_) => saw_approval = true,
+            _ => {}
+        }
+    }
+
+    let (code, msg) = got_error.expect("expected fail-closed audit error");
+    assert_eq!(code, "audit_unavailable");
+    assert!(msg.contains("simulated compromised audit ledger"));
+    assert!(!saw_approval, "must halt before soliciting approval");
+    assert!(
+        !deps.workspace_root.join("should_never_exist.txt").exists(),
+        "write_file must never execute when audit append fails"
+    );
+}
+
+#[tokio::test]
+async fn r5_citations_exclude_dropped_hits_mark_unverified_and_sanitize_host_paths() {
+    use sovereign_agent::execute_tool_call_with_evidence;
+    use sovereign_agent::RunEvidence;
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
+
+    let mut tmp = TempDirGuard::new("r5_citations");
+    let (deps, _audit, artifacts) = setup_deps(&mut tmp);
+
+    // Clear initial doc influence by inserting distinct query docs:
+    // 5 large docs so MAX_KB_TOOL_OUTPUT_BYTES (4096) keeps the top hits and drops tail hits.
+    for idx in 1..=6usize {
+        deps.kb
+            .ingest_text(&KbDocInput {
+                title: format!("HostDoc {idx}"),
+                source_path: format!(r"C:\Users\alice\maos\demo\industrial\turbine_doc_{idx}.md"),
+                text: format!(
+                    "OVERFLOW_GROUNDING_TAG section {idx}: {}",
+                    "metric_detail ".repeat(40)
+                ),
+                page: Some(idx as u32),
+                requires_review: idx == 1,
+            })
+            .unwrap();
+    }
+
+    let ev = RunEvidence::default();
+    let kb_res = execute_tool_call_with_evidence(
+        &deps,
+        &ToolCall {
+            id: "tc_r5_kb".into(),
+            name: "kb_search".into(),
+            arguments: serde_json::json!({ "query": "OVERFLOW_GROUNDING_TAG", "limit": 8 }),
+        },
+        Some(&ev),
+    )
+    .await
+    .unwrap();
+    assert!(kb_res.ok);
+    let recorded = ev.snapshot();
+    assert!(
+        recorded.len() < 6,
+        "expected budget loop to drop excess hits before recording evidence (got {})",
+        recorded.len()
+    );
+    for cite in &recorded {
+        assert!(!cite.source_path.contains(r":\Users\"));
+        assert!(!cite.source_path.contains("alice"));
+    }
+
+    let docx_res = execute_tool_call_with_evidence(
+        &deps,
+        &ToolCall {
+            id: "tc_r5_docx".into(),
+            name: "make_docx".into(),
+            arguments: serde_json::json!({
+                "title": "Grounded Evidence Check",
+                "sections": [{"heading": "Summary", "paragraphs": ["Checked citations."]}],
+                "sources": [{"source_path": "invented/fake_sop.md", "page": 9}]
+            }),
+        },
+        Some(&ev),
+    )
+    .await
+    .unwrap();
+    let art_id = &docx_res.artifacts[0].id;
+    let bytes = artifacts.get_bytes(art_id).unwrap().unwrap().bytes;
+    let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut doc_xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+
+    assert!(!doc_xml.contains(r":\Users\"));
+    assert!(!doc_xml.contains("alice"));
+    assert!(
+        doc_xml.contains("[UNVERIFIED CITATION] invented/fake_sop.md"),
+        "expected unverified model citation marker in docx XML: {doc_xml}"
+    );
+    // Ensure a dropped hit wasn't recorded in Sources & Verification.
+    let emitted_paths: std::collections::HashSet<&str> =
+        recorded.iter().map(|s| s.source_path.as_str()).collect();
+    for idx in 1..=6usize {
+        let candidate = format!("maos/demo/industrial/turbine_doc_{idx}.md");
+        if !emitted_paths.contains(candidate.as_str()) {
+            assert!(
+                !doc_xml.contains(&candidate),
+                "dropped hit '{candidate}' leaked into Sources & Verification"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn r6_r9_full_request_budget_with_schemas_and_duplicate_deliverable_guard() {
+    use sovereign_agent::{
+        estimate_conversation_tokens, estimate_tool_definitions_tokens, AgentRunConfig,
+    };
+
+    struct CapturingLlm {
+        steps: Mutex<VecDeque<CompletionResponse>>,
+        seen: Mutex<Vec<(Vec<ChatMessage>, CompletionOptions)>>,
+    }
+
+    #[async_trait]
+    impl AgentLlm for CapturingLlm {
+        async fn stream_completion(
+            &self,
+            _role: ModelRole,
+            messages: Vec<ChatMessage>,
+            opts: CompletionOptions,
+            delta_tx: mpsc::UnboundedSender<String>,
+        ) -> Result<CompletionResponse> {
+            self.seen.lock().unwrap().push((messages, opts));
+            let next = self.steps.lock().unwrap().pop_front().unwrap();
+            if !next.content.is_empty() {
+                let _ = delta_tx.send(next.content.clone());
+            }
+            Ok(next)
+        }
+    }
+
+    let mut tmp = TempDirGuard::new("r6_r9");
+    let (deps, audit, _artifacts) = setup_deps(&mut tmp);
+    let large_body = format!("HEAD_LINE\n{}", "sensor_row_payload_padding\n".repeat(400));
+    fs::write(deps.workspace_root.join("big_sensor.log"), &large_body).unwrap();
+
+    // 7 heavy read_file/kb steps + 1 deliverable + duplicate-echo step check.
+    let mut responses = Vec::new();
+    for step_idx in 0..6usize {
+        responses.push(CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("tc_read_big_{step_idx}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": "big_sensor.log", "max_bytes": 4096 }),
+            }],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        });
+    }
+    let docx_args = serde_json::json!({
+        "filename": "budget_memo",
+        "title": "Budget Memo",
+        "sections": [{"heading": "Findings", "paragraphs": ["Pump P-12 checked."]}]
+    });
+    responses.push(CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_docx_1".into(),
+            name: "make_docx".into(),
+            arguments: docx_args.clone(),
+        }],
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("tool_calls".into()),
+    });
+    // Step 8 echoes the identical deliverable tool call again alongside final prose -> must be dropped!
+    responses.push(CompletionResponse {
+        content: "Final summary: created budget_memo cleanly.".into(),
+        tool_calls: vec![ToolCall {
+            id: "tc_docx_dup".into(),
+            name: "make_docx".into(),
+            arguments: docx_args,
+        }],
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("stop".into()),
+    });
+
+    let llm = Arc::new(CapturingLlm {
+        steps: Mutex::new(responses.into()),
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut cfg = AgentRunConfig::new(
+        AgentPersona::default(),
+        "Inspect big_sensor.log and write memo",
+    );
+    cfg.context_size = 4096;
+    cfg.context_token_budget = 4096;
+    cfg.max_response_tokens = 1024;
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        cfg,
+        llm.clone(),
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(audit)),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut artifact_count = 0usize;
+    let mut done_summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(_) => artifact_count += 1,
+            AgentEvent::Done { summary, .. } => done_summary = Some(summary),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    assert_eq!(
+        artifact_count, 1,
+        "duplicate echoed make_docx must not create a second artifact"
+    );
+    assert_eq!(
+        done_summary.as_deref(),
+        Some("Final summary: created budget_memo cleanly.")
+    );
+
+    let seen = llm.seen.lock().unwrap();
+    assert_eq!(seen.len(), 8);
+    for (idx, (msgs, opts)) in seen.iter().enumerate() {
+        let total = estimate_conversation_tokens(msgs)
+            + estimate_tool_definitions_tokens(&opts.tools)
+            + opts.max_tokens.unwrap() as usize;
+        assert!(
+            total <= 4096,
+            "step {idx}: total request tokens ({total}) exceeded context_size 4096"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deliverable_nudge_prompts_once_when_prose_skips_requested_tool() {
+    let mut tmp = TempDirGuard::new("deliverable_nudge");
+    let (deps, audit, _artifacts) = setup_deps(&mut tmp);
+    let persona = AgentPersona {
+        tools: vec!["kb_search".into(), "make_docx".into()],
+        ..AgentPersona::default()
+    };
+
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: "Here is a plain markdown memo draft instead of a tool call.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_docx_nudged".into(),
+                name: "make_docx".into(),
+                arguments: serde_json::json!({
+                    "filename": "nudged_memo",
+                    "title": "Nudged Memo",
+                    "sections": [{"heading": "Overview", "paragraphs": ["Threshold check."]}]
+                }),
+            }],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Generated nudged_memo.docx.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(persona.clone(), "Write an inspection memo using make_docx."),
+        llm.clone(),
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut approval_tools = Vec::new();
+    let mut artifact_ids = Vec::new();
+    let mut summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approval_tools.push(req.tool.clone());
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Artifact(art) => artifact_ids.push(art.id),
+            AgentEvent::Done { summary: s, .. } => summary = Some(s),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    assert_eq!(approval_tools, vec!["make_docx"]);
+    assert_eq!(artifact_ids.len(), 1);
+    assert!(artifact_ids[0].starts_with("art_docx_"));
+    assert_eq!(summary.as_deref(), Some("Generated nudged_memo.docx."));
+    assert_eq!(llm.seen_messages.lock().unwrap().len(), 3);
+
+    // Confirm a stubborn prose-only model is nudged at most once, never loops.
+    let stubborn_llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: "Plain prose turn 1.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: "Plain prose turn 2.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    run_agent_loop(
+        AgentRunConfig::new(persona, "Create a .docx memo please."),
+        stubborn_llm.clone(),
+        deps,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(SafetyAuditSink(audit)),
+        tx2,
+        CancelSignal::new(),
+    )
+    .await;
+    let mut done2 = None;
+    while let Some(ev) = rx2.recv().await {
+        if let AgentEvent::Done { summary: s, .. } = ev {
+            done2 = Some(s);
+        }
+    }
+    assert_eq!(done2.as_deref(), Some("Plain prose turn 2."));
+    assert_eq!(stubborn_llm.seen_messages.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn kb_search_nudge_prompts_once_when_explicitly_requested_tool_skipped() {
+    let mut tmp = TempDirGuard::new("kb_nudge");
+    let (deps, audit, _artifacts) = setup_deps(&mut tmp);
+    deps.kb
+        .ingest_text(&KbDocInput {
+            title: "pump_p12_inspection_scan.png".into(),
+            source_path: "industrial/pump_p12_inspection_scan.png".into(),
+            text: "OCR observation: Seal weep requires_review.".into(),
+            page: Some(1),
+            requires_review: true,
+        })
+        .unwrap();
+    let persona = AgentPersona {
+        model_role: ModelRole::Vision,
+        tools: vec!["kb_search".into(), "read_file".into()],
+        ..AgentPersona::default()
+    };
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: "EVIDENCE DATA not available in provided context.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-vl-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_kb_nudged".into(),
+                name: "kb_search".into(),
+                arguments: serde_json::json!({"query": "pump_p12_inspection_scan", "limit": 5}),
+            }],
+            model: "qwen2.5-vl-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Confirmed requires_review is true on pump_p12_inspection_scan.png.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-vl-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run_agent_loop(
+        AgentRunConfig::new(
+            persona,
+            "Use kb_search for 'pump_p12_inspection_scan' and note requires_review.",
+        ),
+        llm.clone(),
+        deps,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(SafetyAuditSink(audit)),
+        tx,
+        CancelSignal::new(),
+    )
+    .await;
+
+    let mut tools_seen = Vec::new();
+    let mut summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ToolCall(tc) => tools_seen.push(tc.name),
+            AgentEvent::Done { summary: s, .. } => summary = Some(s),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(tools_seen, vec!["kb_search"]);
+    assert!(summary.unwrap().contains("requires_review"));
+    assert_eq!(llm.seen_messages.lock().unwrap().len(), 3);
 }

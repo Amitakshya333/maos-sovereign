@@ -795,7 +795,29 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
     assert_eq!(array_only.tool_calls.len(), 2);
     assert!(array_only.content.is_empty());
 
-    // 4. Bare deliverable JSON argument object when wrapped `{name, arguments}` is omitted.
+    // 4. Bare deliverable JSON argument object requires ```json fence; un-fenced prose JSON is ignored.
+    let mut bare_prose = CompletionResponse {
+        content: concat!(
+            "Example schema shape: ",
+            r#"{"title": "Sample", "sections": [{"heading": "Summary", "paragraphs": ["ok"]}]}"#
+        )
+        .to_owned(),
+        tool_calls: Vec::new(),
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("stop".into()),
+    };
+    let mut with_docx = allowed.clone();
+    with_docx.push(sovereign_llm::ToolDefinition::function(
+        "make_docx",
+        "docx",
+        serde_json::json!({"type": "object"}),
+    ));
+    extract_fallback_tool_calls(&mut bare_prose, &with_docx);
+    assert!(
+        bare_prose.tool_calls.is_empty(),
+        "un-fenced JSON in final prose must not trigger Pass 2 tool extraction"
+    );
+
     let mut bare_docx = CompletionResponse {
         content: concat!(
             "Here is the memo via `make_docx`:\n```json\n",
@@ -811,12 +833,6 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
     extract_fallback_tool_calls(&mut bare_docx, &allowed);
     assert!(bare_docx.tool_calls.is_empty());
 
-    let mut with_docx = allowed.clone();
-    with_docx.push(sovereign_llm::ToolDefinition::function(
-        "make_docx",
-        "docx",
-        serde_json::json!({"type": "object"}),
-    ));
     extract_fallback_tool_calls(&mut bare_docx, &with_docx);
     assert_eq!(bare_docx.tool_calls.len(), 1);
     assert_eq!(bare_docx.tool_calls[0].name, "make_docx");

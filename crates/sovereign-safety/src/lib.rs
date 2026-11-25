@@ -23,9 +23,9 @@ pub mod redaction;
 pub mod threshold;
 
 pub use audit::{
-    hash_audit_event_keyed, hmac_sha256, verify_audit_dir, verify_audit_files,
-    verify_audit_files_with_key, AuditChain, AuditHead, AuditLog, AuditVerifyReport,
-    AuditVerifyStatus, GENESIS_PREV_HASH,
+    anchor_path_for_key, compute_head_mac, hash_audit_event_keyed, hmac_sha256, verify_audit_dir,
+    verify_audit_files, verify_audit_files_with_key, AuditAnchor, AuditChain, AuditHead, AuditLog,
+    AuditVerifyReport, AuditVerifyStatus, GENESIS_PREV_HASH,
 };
 pub use calculation::{
     verify_calculation, CalculationVerificationResult, VerifyCalculationRequest,

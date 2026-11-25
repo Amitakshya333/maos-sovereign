@@ -8,29 +8,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_ACCESS_DENIED,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, FALSE, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, STILL_ACTIVE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_ACCESS_DENIED, ERROR_SUCCESS,
+    FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, S_OK, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
+#[cfg(test)]
+use windows_sys::Win32::Security::Authorization::TRUSTEE_IS_WELL_KNOWN_GROUP;
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W,
     GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, CopySid, CreateWellKnownSid, FreeSid, GetAce, GetAclInformation,
-    GetLengthSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
-    IsValidSid, WinBuiltinAnyPackageSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_APP_PACKAGE_AUTHORITY,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+    AclSizeInformation, CopySid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_APP_PACKAGE_AUTHORITY, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-};
+#[cfg(test)]
+use windows_sys::Win32::Security::{CreateWellKnownSid, WinBuiltinAnyPackageSid};
+use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+#[cfg(test)]
+use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -390,9 +394,6 @@ fn check_candidate_exe(candidate: &Path, already_has_exe_ext: bool) -> Result<Op
     if with_exe.is_file() {
         return Ok(Some(normalize_path(&with_exe)?));
     }
-    if candidate.is_file() {
-        return Ok(Some(normalize_path(candidate)?));
-    }
     Ok(None)
 }
 
@@ -406,11 +407,28 @@ fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
             workdir.join(p)
         };
         let norm = normalize_path(&joined)?;
-        return check_candidate_exe(&norm, has_exe_ext);
+        if let Some(found) = check_candidate_exe(&norm, has_exe_ext)? {
+            return Ok(Some(found));
+        }
+        // Reject explicit non-.exe/.com file targets (e.g. `.txt` or key files) fail-closed.
+        if norm.exists() && !has_exe_ext {
+            return Err(SovereignError::PolicyDenied(format!(
+                "sandbox command '{}' must reference a .exe/.com binary inside workdir or %SystemRoot%",
+                norm.display()
+            )));
+        }
+        return Ok(None);
     }
 
-    if let Some(found) = check_candidate_exe(&workdir.join(cmd), has_exe_ext)? {
+    let in_workdir = workdir.join(cmd);
+    if let Some(found) = check_candidate_exe(&in_workdir, has_exe_ext)? {
         return Ok(Some(found));
+    }
+    if in_workdir.exists() && !has_exe_ext {
+        return Err(SovereignError::PolicyDenied(format!(
+            "sandbox command '{}' must reference a .exe/.com binary",
+            cmd
+        )));
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -424,6 +442,7 @@ fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+#[cfg(test)]
 fn grant_all_app_packages_rx(path: &Path) -> Result<()> {
     let mut sid_buf =
         [0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(std::mem::size_of::<usize>())];
@@ -560,20 +579,32 @@ pub(crate) fn run_blocking(
 
     let resolved_exe = resolve_executable(cmd, &workdir_norm)?;
     if let Some(ref exe_path) = resolved_exe {
-        if !exe_path.starts_with(&workdir_norm) && !is_under_system_root(exe_path) {
-            if let Err(err) = grant_all_app_packages_rx(exe_path) {
-                let msg = err.to_string();
-                let is_perm_err = msg.contains(&format!("Win32 error {ERROR_ACCESS_DENIED}"))
-                    || msg.contains(&format!("Win32 error {ERROR_PRIVILEGE_NOT_HELD}"));
-                if is_perm_err {
-                    tracing::warn!(
-                        path = %exe_path.display(),
-                        error = %msg,
-                        "could not update ALL APPLICATION PACKAGES ACL on external binary; proceeding in case ACL is already present"
-                    );
-                } else {
-                    return Err(err);
-                }
+        if !has_windows_exe_ext(&exe_path.to_string_lossy())
+            || (!exe_path.starts_with(&workdir_norm) && !is_under_system_root(exe_path))
+        {
+            return Err(SovereignError::PolicyDenied(format!(
+                "sandbox command '{}' is outside scratch workdir '{}' and %SystemRoot% (stage workspace executables via inputs)",
+                exe_path.display(),
+                workdir_norm.display()
+            )));
+        }
+    } else {
+        let p = Path::new(cmd);
+        if p.is_absolute() || cmd.contains('\\') || cmd.contains('/') {
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workdir_norm.join(p)
+            };
+            let norm = normalize_path(&joined)?;
+            if !has_windows_exe_ext(&norm.to_string_lossy())
+                || (!norm.starts_with(&workdir_norm) && !is_under_system_root(&norm))
+            {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "sandbox command '{}' is outside scratch workdir '{}' and %SystemRoot%",
+                    norm.display(),
+                    workdir_norm.display()
+                )));
             }
         }
     }

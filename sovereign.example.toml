@@ -8,6 +8,8 @@ port = 7341
 # data_dir = ""
 web_gui_dist = "./web-gui/dist"
 workspace_root = "."
+# Optional extra read-only paths/folders allowed for KB ingestion via GUI/HTTP (keep outside data_dir):
+# ingest_roots = ["C:\\maos\\demo\\industrial"]
 bots_dir = "./bots"
 templates_dir = "./assets/templates"
 

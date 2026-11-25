@@ -669,5 +669,38 @@ fn write_docx_and_pptx_render_grounded_sources_and_requires_review_notices() {
     assert!(slide2.contains("sop_pump_p12_monitoring.md (p. 1)"));
     assert!(slide2.contains("pump_p12_inspection_scan.png [REQUIRES REVIEW"));
 
+    // Verify PPTX sources paginate cleanly at 8 entries per slide.
+    let many_sources: Vec<sovereign_types::SourceCitation> = (1..=10)
+        .map(|i| sovereign_types::SourceCitation {
+            source_path: format!("industrial/doc_{i:02}.md"),
+            page: Some(i),
+            requires_review: i == 10,
+        })
+        .collect();
+    let paged_pptx = dir.join("paged_sources.pptx");
+    writer
+        .write_pptx(
+            &PptxSpec {
+                deck_title: "Paged Sources".into(),
+                slides: vec![PptxSlideSpec {
+                    title: "Summary".into(),
+                    bullets: vec!["Item 1".into()],
+                    image_path: None,
+                }],
+                sources: many_sources,
+            },
+            &paged_pptx,
+        )
+        .unwrap();
+    validate_ooxml(&paged_pptx).unwrap();
+    let p_slide2 = read_zip_text(&paged_pptx, "ppt/slides/slide2.xml");
+    let p_slide3 = read_zip_text(&paged_pptx, "ppt/slides/slide3.xml");
+    assert!(p_slide2.contains("Sources &amp; Verification"));
+    assert!(p_slide2.contains("industrial/doc_08.md"));
+    assert!(!p_slide2.contains("industrial/doc_09.md"));
+    assert!(p_slide3.contains("Sources &amp; Verification (2)"));
+    assert!(p_slide3.contains("industrial/doc_09.md"));
+    assert!(p_slide3.contains("industrial/doc_10.md (p. 10) [REQUIRES REVIEW"));
+
     let _ = fs::remove_dir_all(&dir);
 }

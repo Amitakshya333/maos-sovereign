@@ -20,6 +20,11 @@ impl AuditStore {
         self.0.key_path()
     }
 
+    /// Path to external high-water anchor checkpoint paired with the HMAC key.
+    pub fn anchor_path(&self) -> std::path::PathBuf {
+        self.0.anchor_path()
+    }
+
     /// Redact credentials, HMAC-chain, and persist `event` through the single-writer ledger.
     pub fn append(&self, event: serde_json::Value) -> Result<AuditEvent> {
         self.0.append(event)

@@ -47,7 +47,28 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`HTTP ${res.status}: ${body || res.statusText}`);
+    let serverDetail = body || res.statusText;
+    try {
+      const parsed = JSON.parse(body) as { error?: string; message?: string };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        serverDetail = parsed.error.trim();
+      } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        serverDetail = parsed.message.trim();
+      }
+    } catch {
+      // Plain text body fallback
+    }
+    if (res.status === 403 && path === '/api/kb/ingest') {
+      throw new Error(
+        `Ingestion blocked (403 Forbidden): target path must sit inside workspace_root or configured [server].ingest_roots (${serverDetail})`,
+      );
+    }
+    if (res.status === 409 && path === '/api/kb/ingest') {
+      throw new Error(
+        'Another knowledge-base ingestion is already running (409 Busy); please wait for it to finish and retry.',
+      );
+    }
+    throw new Error(`HTTP ${res.status}: ${serverDetail}`);
   }
   return res.json() as Promise<T>;
 }
