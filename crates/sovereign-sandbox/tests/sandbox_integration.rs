@@ -263,3 +263,51 @@ async fn sandbox_can_launch_system_root_cmd_without_acl_mutation() {
     assert!(out.stdout.contains("APPCONTAINER_SYS_OK"));
     assert_eq!(out.isolation_tier, "windows_appcontainer");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sandbox_concurrent_runs_on_shared_workdir_and_dotted_stem_exe() {
+    let sandbox = SovereignSandbox::new();
+    let root = TempDirGuard::new("concurrent_workdir");
+    let workdir = root.path().join("shared_workdir");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // Place both an extensionless dummy file AND a dotted-stem `.exe` inside workdir
+    // to verify `resolve_executable` resolves `probe.v1` -> `probe.v1.exe` without mangling.
+    std::fs::write(workdir.join("probe.v1"), b"not an exe").unwrap();
+    let dotted_exe = workdir.join("probe.v1.exe");
+    std::fs::copy(probe_bin_path(), &dotted_exe).unwrap();
+
+    let limits = SandboxLimits::default();
+    let args1 = vec!["--echo".to_string(), "run1".to_string()];
+    let args2 = vec!["/C".to_string(), "echo".to_string(), "run2".to_string()];
+    let args3 = vec!["/C".to_string(), "echo".to_string(), "run3".to_string()];
+
+    let (r1, r2, r3) = tokio::join!(
+        sandbox.run("probe.v1", &args1, &workdir, &limits),
+        sandbox.run("cmd", &args2, &workdir, &limits),
+        sandbox.run("cmd.exe", &args3, &workdir, &limits),
+    );
+
+    let o1 = r1.expect("dotted-stem exe should resolve and run");
+    let o2 = r2.expect("concurrent cmd run 2 should succeed");
+    let o3 = r3.expect("concurrent cmd run 3 should succeed");
+    assert_eq!(o1.exit_code, 0, "stderr: {}", o1.stderr);
+    assert!(o1.stdout.contains("ECHO:run1"));
+    assert_eq!(o2.exit_code, 0, "stderr: {}", o2.stderr);
+    assert!(o2.stdout.contains("run2"));
+    assert_eq!(o3.exit_code, 0, "stderr: {}", o3.stderr);
+    assert!(o3.stdout.contains("run3"));
+
+    // Verify WorkdirAclGuard revoked all temporary AppContainer SIDs from shared_workdir.
+    let icacls = std::process::Command::new("icacls")
+        .arg(&workdir)
+        .output()
+        .expect("run icacls");
+    assert!(icacls.status.success());
+    let acl_text = String::from_utf8_lossy(&icacls.stdout);
+    assert!(
+        !acl_text.contains("S-1-15-2-"),
+        "expected temporary AppContainer SID ACEs to be revoked from workdir, got:\n{acl_text}"
+    );
+}

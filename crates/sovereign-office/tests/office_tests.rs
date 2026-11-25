@@ -444,5 +444,155 @@ fn rejects_corrupt_png_crc_and_empty_chart_series_and_is_send_sync() {
         sovereign_types::SovereignError::InvalidInput(_)
     ));
 
+    // Truncated PNG (valid IHDR only, missing IDAT/IEND) must be rejected.
+    let valid_png = make_test_png_bytes();
+    let truncated_path = dir.join("truncated.png");
+    fs::write(&truncated_path, &valid_png[..33]).unwrap();
+    let trunc_err = writer
+        .write_docx(
+            &DocxSpec {
+                title: "Truncated".into(),
+                subtitle: None,
+                sections: vec![DocxSectionSpec {
+                    heading: "S1".into(),
+                    paragraphs: vec![],
+                    tables: vec![],
+                    image_paths: vec![truncated_path.to_string_lossy().into_owned()],
+                }],
+            },
+            &dir.join("trunc.docx"),
+        )
+        .expect_err("truncated PNG without IDAT/IEND must be rejected");
+    assert!(trunc_err.to_string().contains("incomplete"));
+
+    // Corrupt IDAT CRC (with valid IHDR CRC) must be rejected.
+    let mut bad_idat = valid_png.clone();
+    let last_idat_crc_idx = bad_idat.len() - 16; // right before 12-byte IEND
+    bad_idat[last_idat_crc_idx] ^= 0xFF;
+    let bad_idat_path = dir.join("bad_idat.png");
+    fs::write(&bad_idat_path, &bad_idat).unwrap();
+    let idat_err = writer
+        .write_pptx(
+            &PptxSpec {
+                deck_title: "Bad IDAT".into(),
+                slides: vec![PptxSlideSpec {
+                    title: "S1".into(),
+                    bullets: vec![],
+                    image_path: Some(bad_idat_path.to_string_lossy().into_owned()),
+                }],
+            },
+            &dir.join("bad_idat.pptx"),
+        )
+        .expect_err("corrupt IDAT CRC must be rejected");
+    assert!(idat_err.to_string().contains("IDAT CRC"));
+
+    // Empty TableSpec must not produce invalid zero-row <w:tbl> in WordprocessingML.
+    let empty_tbl_docx = dir.join("empty_table.docx");
+    writer
+        .write_docx(
+            &DocxSpec {
+                title: "Empty Table".into(),
+                subtitle: None,
+                sections: vec![DocxSectionSpec {
+                    heading: "S1".into(),
+                    paragraphs: vec!["Paragraph text".into()],
+                    tables: vec![TableSpec {
+                        headers: vec![],
+                        rows: vec![],
+                    }],
+                    image_paths: vec![],
+                }],
+            },
+            &empty_tbl_docx,
+        )
+        .expect("empty TableSpec should produce valid docx");
+    validate_ooxml(&empty_tbl_docx).unwrap();
+    assert!(!read_zip_text(&empty_tbl_docx, "word/document.xml").contains("<w:tbl>"));
+
+    // Sheet name with spaces + apostrophe and chart must produce valid OOXML.
+    let quoted_sheet_xlsx = dir.join("quoted_sheet.xlsx");
+    writer
+        .write_xlsx(
+            &XlsxSpec {
+                sheet_name: "Pump 'P-12' Log".into(),
+                headers: vec!["Sample".into(), "RMS".into()],
+                rows: vec![vec![json!(1), json!(5.2)], vec![json!(2), json!(7.4)]],
+                chart: Some(XlsxChartSpec {
+                    title: "RMS".into(),
+                    chart_type: "column".into(),
+                    x_axis: "Sample".into(),
+                    y_axis: "mm/s".into(),
+                    series: vec![XlsxSeriesSpec {
+                        name: "RMS".into(),
+                        category_col: 0,
+                        value_col: 1,
+                    }],
+                }),
+            },
+            &quoted_sheet_xlsx,
+        )
+        .expect("xlsx with apostrophe sheet name + chart should succeed");
+    validate_ooxml(&quoted_sheet_xlsx).unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_pptx_supports_single_line_minified_xml_template() {
+    let dir = temp_test_dir("pptx_minified");
+    let custom_templates = dir.join("templates");
+    fs::create_dir_all(&custom_templates).unwrap();
+
+    let src_bytes = fs::read(workspace_templates_dir().join("base.pptx")).unwrap();
+    let mut src_zip = ZipArchive::new(Cursor::new(src_bytes)).unwrap();
+    let mut out_buf = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut out_buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for i in 0..src_zip.len() {
+            let mut entry = src_zip.by_index(i).unwrap();
+            let name = entry.name().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name == "ppt/_rels/presentation.xml.rels" || name == "[Content_Types].xml" {
+                let s = String::from_utf8(data).unwrap();
+                let minified: String = s.lines().map(str::trim).collect();
+                data = minified.into_bytes();
+            }
+            zw.start_file(&name, opts).unwrap();
+            zw.write_all(&data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    fs::write(custom_templates.join("base.pptx"), out_buf.into_inner()).unwrap();
+
+    let writer = SovereignOfficeWriter::new(&custom_templates);
+    let out_pptx = dir.join("minified_out.pptx");
+    writer
+        .write_pptx(
+            &PptxSpec {
+                deck_title: "Minified Template Deck".into(),
+                slides: vec![
+                    PptxSlideSpec {
+                        title: "Slide One".into(),
+                        bullets: vec!["First bullet".into()],
+                        image_path: None,
+                    },
+                    PptxSlideSpec {
+                        title: "Slide Two".into(),
+                        bullets: vec!["Second bullet".into()],
+                        image_path: None,
+                    },
+                ],
+            },
+            &out_pptx,
+        )
+        .expect("write_pptx must handle single-line minified XML templates");
+    validate_ooxml(&out_pptx).unwrap();
+    let pres_rels = read_zip_text(&out_pptx, "ppt/_rels/presentation.xml.rels");
+    assert!(pres_rels.contains("slideMaster1.xml"));
+    assert!(pres_rels.contains("slides/slide1.xml"));
+    assert!(pres_rels.contains("slides/slide2.xml"));
+
     let _ = fs::remove_dir_all(&dir);
 }

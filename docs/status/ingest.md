@@ -2,30 +2,31 @@
 
 Owned by INGEST (Tab 2) in `C:\maos-sovereign-wt\ingest` on `dev/ingest`.
 
-## 10:26 C4 Readiness & Hardening — DONE
-Verified real Stage 0 CPU assets and hardened all five INGEST crates for C3/C4 wiring and §8 Definition of Done (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: 53 passed, 0 failed, 2 ignored; `cargo test -p sovereign-ingest -- --ignored`: 2 passed, 0 failed).
+## 10:42 C4 Readiness & Hardening Review Fixes — DONE
+Verified real Stage 0 CPU assets and hardened additional edge cases across all five INGEST crates (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: 57 passed, 0 failed, 2 ignored; `cargo test -p sovereign-ingest -- --ignored`: 2 passed, 0 failed).
 
 - **Real Stage 0 CPU + full `C:\maos\demo\industrial` verification (`sovereign-ingest`):**
-  - Ran `cargo test -p sovereign-ingest -- --ignored --nocapture` using Stage 0 `pdfium.dll` + PP-OCRv5 ONNX (`2 passed; 0 failed` in ~5.0s, zero GPU usage).
+  - Ran `cargo test -p sovereign-ingest -- --ignored --nocapture` using Stage 0 `pdfium.dll` + PP-OCRv5 ONNX (`2 passed; 0 failed`, zero GPU usage).
   - Against full `C:\maos\demo\industrial` (`VisionClient = None`, read-only): **27 healthy docs indexed** (24 UTF-8 `.txt/.md/.csv/.json`, `turbine_inspection_scan.pdf` page 1 via PDFium+PP-OCRv5, `pump_p12_inspection_scan.png`, `images\pump_p12_photo.png`), and **3 corrupt zero-CRC PNGs** (`images\pid_drawing.png`, `images\pressure_gauge.png`, `images\turbine_nameplate.png`) cleanly isolated into `IngestReport.failed_files` with exact IHDR CRC decode reasons (`oar_ocr` error source chain surfaced via `format_error_chain`).
   - `SqliteKbStore::search("P-12 vibration", 10)` returns 6 hits including `pump_p12_vibration_log.csv`, `pump_p12_inspection_scan.png`, `sop_pump_p12_monitoring.md`, `maintenance_report_p12.txt`, and `DEMO_PACK_PROVENANCE.json`.
 - **Ingest batch resilience & VLM degradation (`crates/sovereign-ingest`):**
   - `ingest_dir` records per-file outcomes (`file_outcomes: Vec<FileIngestRecord>`, `failed_files: Vec<FailedFile>`) and continues remaining files on single-file errors, returning `Err(...)` **only** when `ingested_docs == 0`. `ingest_file` remains strict (`Err(...)` bubbles).
   - Drawings when `vision` is `None` or returns `SovereignError::Unavailable` degrade to OCR text with `requires_review = true`, emit `IngestWarning` with `code = "vision_unavailable"` in `IngestReport.warnings`, and explicitly label the chunk as OCR-only fallback (never claiming VLM-verified tags).
   - `ingest_pdf_file` prepares all pages before writing to `KbStore` (no partial page 1 commit if page 2 fails).
-  - Added `with_optional_ocr` / `with_optional_pdf` / `with_optional_vision`, `OarOcrConfig::with_det_limit_side_len` / `with_det_unclip_ratio`, and `PdfiumExtractor` DLL-or-dir path support.
+  - Added `with_optional_ocr` / `with_optional_pdf` / `with_optional_vision`, `OarOcrConfig::with_det_limit_side_len` / `with_det_unclip_ratio`, and `PdfiumExtractor` direct shared-library path support (including missing `.dll`/`.so`/`.dylib` paths).
+  - Added mixed-batch integration test (`valid .txt + valid drawing with VisionClient=None + non-UTF-8 .txt + corrupt PNG + corrupt PDF`).
 - **KB, Office, Sandbox, Netmon audit & hardening:**
-  - `sovereign-kb`: `SqliteKbStore::open(impl AsRef<Path>)`, 5s `busy_timeout` for concurrent daemon + CLI `sovereign search`, plus `doc_count()` and `requires_review_count()`.
-  - `sovereign-office`: `load_png_with_dimensions` now verifies PNG IHDR length (`13`) and CRC-32 checksum (rejecting zero-CRC PNGs like `pid_drawing.png`); `write_xlsx` rejects empty chart `series` and runs `validate_ooxml`; `write_docx`/`write_pptx` run `validate_ooxml_bytes` before persisting.
-  - `sovereign-sandbox`: Fixed `is_under_system_root` to use path-component prefix matching; added `PATH` lookup in `resolve_executable`; best-effort external binary ACL grant with clear `PolicyDenied` message if `CreateProcessW` hits `ERROR_ACCESS_DENIED (5)` (e.g. `ALL APPLICATION PACKAGES` RX missing on external runtime folders like `C:\Python314`); empty `workdir` validation; `TerminateProcess` cleanup if `JobObject` assignment fails while suspended; retry `CreateAppContainerProfile` on `ERROR_ALREADY_EXISTS`.
-  - `sovereign-netmon`: `canary()` and `is_canary_blocked()` now recognize both `CANARY_NET:*` and `sandbox_probe`'s `NET:BLOCKED` / `NET:LEAKED` output markers.
+  - `sovereign-kb`: `SqliteKbStore::open(impl AsRef<Path>)` now sets 5s `busy_timeout` **before** `PRAGMA journal_mode = WAL;` (and tested under concurrent write-lock contention), plus `doc_count()` and `requires_review_count()`.
+  - `sovereign-office`: `load_png_with_dimensions` now validates full PNG chunk framing, CRCs across every chunk through `IEND`, and `IDAT` presence; `write_docx` skips empty `TableSpec` (avoiding invalid zero-row `<w:tbl>`); `write_pptx` strips slide rels/content-type entries by XML element (handling single-line minified `base.pptx` templates); `write_xlsx` rejects empty chart `series` and runs `validate_ooxml`; `write_docx`/`write_pptx` run `validate_ooxml_bytes` before persisting.
+  - `sovereign-sandbox`: Added `ACL_MUTEX` + RAII `WorkdirAclGuard` (`REVOKE_ACCESS`) so concurrent sandbox runs on a shared `workdir` do not race on DACL edits or leak temporary AppContainer SID ACEs; fixed `resolve_executable` to prioritize `.exe` without mangling dotted stems (e.g. `probe.v1` -> `probe.v1.exe`); fixed `is_under_system_root`; added `PATH` lookup; best-effort external binary ACL grant with clear `PolicyDenied` message if `CreateProcessW` hits `ERROR_ACCESS_DENIED (5)`; empty `workdir` validation; `TerminateProcess` cleanup if `JobObject` assignment fails while suspended; retry `CreateAppContainerProfile` on `ERROR_ALREADY_EXISTS`.
+  - `sovereign-netmon`: `canary()` and `is_canary_blocked()` recognize both `CANARY_NET:*` and `sandbox_probe`'s `NET:BLOCKED` / `NET:LEAKED` markers, and `is_canary_blocked` returns `false` on `timed_out == true`.
 
 ### Requests
 - [to CORE] Updated C4 wiring surface (backwards-compatible with `int-1`):
   - `IngestPipeline::new().with_optional_pdf(...).with_optional_ocr(...).with_optional_vision(...)`; check `report.ingested_docs`, `report.requires_review_count`, `report.failed_files`, and `report.warnings` (`code == "vision_unavailable"`).
   - `OarOcrConfig::new(det, rec, dict).with_det_limit_side_len(...).with_det_unclip_ratio(...)`.
   - `SqliteKbStore::open(path)` accepts `&Path`, `PathBuf`, `&str`; `doc_count()` / `requires_review_count()` available for status/ingest reporting.
-  - Note on `run_sandbox` (Windows AppContainer): `SystemRoot` binaries (`cmd.exe`) and user-owned binaries/workdir run directly; external admin-installed runtimes without `ALL APPLICATION PACKAGES` RX ACL (observed on host `C:\Python314`, `C:\Program Files\nodejs`) return `SovereignError::PolicyDenied` unless an admin grants RX on the runtime directory or a user-owned runtime is used.
+  - Note on `run_sandbox` (Windows AppContainer): `SystemRoot` binaries (`cmd.exe`) and user-owned binaries/workdir run directly; per `icacls` inspection, external admin-installed runtimes lacking `ALL APPLICATION PACKAGES` RX ACL (such as host `C:\Python314` / `C:\Program Files\nodejs`) will fail `CreateProcessW` (`GetLastError=5` -> `SovereignError::PolicyDenied`) unless an admin grants RX on the runtime directory or a user-owned runtime is used.
 
 ### Decisions
 - **Corrupt PNGs in `C:\maos\demo\industrial\images\`:** Confirmed all three small PNGs (`pid_drawing.png`, `pressure_gauge.png`, `turbine_nameplate.png`) have `0x00000000` chunk CRCs on disk; kept `C:\maos\demo\industrial` unmodified per §1 rule 1 and verified batch isolation + clear CRC error reporting.

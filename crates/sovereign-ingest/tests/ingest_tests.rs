@@ -532,6 +532,14 @@ fn missing_ocr_models_and_missing_pdfium_return_unavailable() {
         )
         .expect_err("expected Unavailable when pdfium library is missing");
     assert!(matches!(pdf_err, SovereignError::Unavailable(_)));
+
+    let direct_missing_dll = temp.path().join("missing_dir").join("pdfium.dll");
+    let pdfium_direct = PdfiumExtractor::new(&direct_missing_dll);
+    assert_eq!(pdfium_direct.library_path(), direct_missing_dll);
+    assert!(matches!(
+        pdfium_direct.check_available(),
+        Err(SovereignError::Unavailable(_))
+    ));
 }
 
 #[test]
@@ -767,6 +775,68 @@ async fn pdf_with_failing_second_page_does_not_partially_ingest_page_one() {
     );
 }
 
+struct RejectingPdfExtractor;
+
+impl PdfExtractor for RejectingPdfExtractor {
+    fn extract_pages(
+        &self,
+        pdf_path: &Path,
+        _sparse_threshold: usize,
+        _render_dir: &Path,
+    ) -> Result<Vec<PdfPageContent>> {
+        Err(SovereignError::Io(format!(
+            "failed to load PDF {}: corrupt header",
+            pdf_path.display()
+        )))
+    }
+}
+
+#[tokio::test]
+async fn ingest_dir_mixed_batch_combines_drawing_fallback_and_multi_format_failures() {
+    let temp = TestTempDir::new("mixed_batch_isolation");
+    let bad_pdf = temp.path().join("01_corrupt.pdf");
+    let bad_png = temp.path().join("02_corrupt.png");
+    let bad_txt = temp.path().join("03_non_utf8.txt");
+    let valid_drawing = temp.path().join("04_pid_drawing.png");
+    let valid_txt = temp.path().join("05_pump_p12.txt");
+
+    std::fs::write(&bad_pdf, b"%PDF-1.4\n%%BROKEN").unwrap();
+    std::fs::write(&bad_png, corrupt_png_invalid_ihdr_crc()).unwrap();
+    std::fs::write(&bad_txt, [0xFFu8, 0xFE, 0x80, 0x81]).unwrap();
+    std::fs::copy(fixture_path("pid_drawing.png"), &valid_drawing).unwrap();
+    std::fs::copy(fixture_path("maintenance_report_p12.txt"), &valid_txt).unwrap();
+
+    let ocr = Arc::new(FakeOcrEngine::with_default("P-12 HX-201 PT-301"));
+    let kb = SqliteKbStore::open_in_memory().expect("open in-memory SqliteKbStore");
+    let pipeline = IngestPipeline::new()
+        .with_pdf(Arc::new(RejectingPdfExtractor))
+        .with_ocr(ocr);
+
+    let report = pipeline
+        .ingest_dir(temp.path(), &kb)
+        .await
+        .expect("mixed batch with healthy docs must succeed");
+
+    assert_eq!(report.ingested_docs, 2);
+    assert_eq!(report.requires_review_count, 1);
+    assert_eq!(report.failed_files.len(), 3);
+    assert_eq!(report.file_outcomes.len(), 5);
+    assert!(report.has_warning(WARNING_VISION_UNAVAILABLE));
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].path, valid_drawing);
+
+    assert_eq!(kb.doc_count().unwrap(), 2);
+    assert_eq!(kb.requires_review_count().unwrap(), 1);
+    let hits = kb.search("P-12", 10).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .iter()
+        .any(|h| h.requires_review && h.text.contains("vision_unavailable")));
+    assert!(hits
+        .iter()
+        .any(|h| !h.requires_review && h.source_path.ends_with("05_pump_p12.txt")));
+}
+
 #[tokio::test]
 #[ignore = "requires local Stage 0 pdfium.dll and PP-OCRv5 ONNX assets"]
 async fn stage0_real_pdfium_and_oar_ocr_integration() {
@@ -845,6 +915,7 @@ async fn stage0_real_full_demo_industrial_ingest_and_p12_search() {
         report.ingested_docs, report.requires_review_count, report.failed_files, report.warnings
     );
 
+    assert_eq!(report.doc_ids.len(), report.ingested_docs);
     assert!(
         report.ingested_docs >= 26,
         "expected >=26 healthy docs from C:\\maos\\demo\\industrial, got {}",

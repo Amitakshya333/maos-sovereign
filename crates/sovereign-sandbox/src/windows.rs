@@ -5,6 +5,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_ACCESS_DENIED,
@@ -12,9 +13,9 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, STILL_ACTIVE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
-    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W,
+    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -43,6 +44,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACL_MUTEX: Mutex<()> = Mutex::new(());
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -236,13 +238,15 @@ impl Drop for ProcThreadAttrList {
     }
 }
 
-fn grant_sid_acl(
+fn apply_sid_acl(
     path: &Path,
     sid: PSID,
     trustee_type: i32,
+    access_mode: ACCESS_MODE,
     access_mask: u32,
     inheritance: u32,
 ) -> Result<()> {
+    let _acl_guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let mut path_w = wide(&path.to_string_lossy());
     let mut old_dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -268,7 +272,7 @@ fn grant_sid_acl(
 
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: access_mask,
-        grfAccessMode: GRANT_ACCESS,
+        grfAccessMode: access_mode,
         grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: ptr::null_mut(),
@@ -322,19 +326,75 @@ fn grant_sid_acl(
     Ok(())
 }
 
+struct WorkdirAclGuard<'a> {
+    path: &'a Path,
+    sid: PSID,
+}
+
+impl Drop for WorkdirAclGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = apply_sid_acl(
+            self.path,
+            self.sid,
+            TRUSTEE_IS_USER,
+            REVOKE_ACCESS,
+            0,
+            NO_INHERITANCE,
+        ) {
+            tracing::debug!(
+                path = %self.path.display(),
+                error = %err,
+                "failed to revoke temporary AppContainer SID ACE from workdir"
+            );
+        }
+    }
+}
+
 fn is_under_system_root(path: &Path) -> bool {
     let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))
     else {
         return false;
     };
-    let sys_norm = PathBuf::from(sys_root)
+    let sys_norm = normalize_path(Path::new(&sys_root))
+        .unwrap_or_else(|_| PathBuf::from(sys_root))
         .to_string_lossy()
         .to_ascii_lowercase();
     let path_norm = path.to_string_lossy().to_ascii_lowercase();
     Path::new(&path_norm).starts_with(Path::new(&sys_norm))
 }
 
+fn append_exe(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".exe");
+    PathBuf::from(os)
+}
+
+fn has_windows_exe_ext(cmd: &str) -> bool {
+    Path::new(cmd)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com"))
+}
+
+fn check_candidate_exe(candidate: &Path, already_has_exe_ext: bool) -> Result<Option<PathBuf>> {
+    if already_has_exe_ext {
+        if candidate.is_file() {
+            return Ok(Some(normalize_path(candidate)?));
+        }
+        return Ok(None);
+    }
+
+    let with_exe = append_exe(candidate);
+    if with_exe.is_file() {
+        return Ok(Some(normalize_path(&with_exe)?));
+    }
+    if candidate.is_file() {
+        return Ok(Some(normalize_path(candidate)?));
+    }
+    Ok(None)
+}
+
 fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
+    let has_exe_ext = has_windows_exe_ext(cmd);
     let p = Path::new(cmd);
     if p.is_absolute() || cmd.contains('\\') || cmd.contains('/') {
         let joined = if p.is_absolute() {
@@ -343,41 +403,17 @@ fn resolve_executable(cmd: &str, workdir: &Path) -> Result<Option<PathBuf>> {
             workdir.join(p)
         };
         let norm = normalize_path(&joined)?;
-        if norm.is_file() {
-            return Ok(Some(norm));
-        }
-        if norm.extension().is_none() {
-            let with_exe = norm.with_extension("exe");
-            if with_exe.is_file() {
-                return Ok(Some(with_exe));
-            }
-        }
-        return Ok(None);
+        return check_candidate_exe(&norm, has_exe_ext);
     }
 
-    let in_workdir = workdir.join(cmd);
-    if in_workdir.is_file() {
-        return Ok(Some(in_workdir));
-    }
-    if Path::new(cmd).extension().is_none() {
-        let in_workdir_exe = in_workdir.with_extension("exe");
-        if in_workdir_exe.is_file() {
-            return Ok(Some(in_workdir_exe));
-        }
+    if let Some(found) = check_candidate_exe(&workdir.join(cmd), has_exe_ext)? {
+        return Ok(Some(found));
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
-        let has_ext = Path::new(cmd).extension().is_some();
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(cmd);
-            if candidate.is_file() {
-                return Ok(Some(normalize_path(&candidate)?));
-            }
-            if !has_ext {
-                let candidate_exe = candidate.with_extension("exe");
-                if candidate_exe.is_file() {
-                    return Ok(Some(normalize_path(&candidate_exe)?));
-                }
+            if let Some(found) = check_candidate_exe(&dir.join(cmd), has_exe_ext)? {
+                return Ok(Some(found));
             }
         }
     }
@@ -404,10 +440,11 @@ fn grant_all_app_packages_rx(path: &Path) -> Result<()> {
             "CreateWellKnownSid(WinBuiltinAnyPackageSid) failed: GetLastError={err}"
         )));
     }
-    grant_sid_acl(
+    apply_sid_acl(
         path,
         sid_ptr,
         TRUSTEE_IS_WELL_KNOWN_GROUP,
+        GRANT_ACCESS,
         FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
         NO_INHERITANCE,
     )
@@ -505,13 +542,18 @@ pub(crate) fn run_blocking(
 
     let profile = AppContainerProfile::create_unique()?;
 
-    grant_sid_acl(
+    apply_sid_acl(
         &workdir_norm,
         profile.sid,
         TRUSTEE_IS_USER,
+        GRANT_ACCESS,
         FILE_ALL_ACCESS,
         OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
     )?;
+    let _workdir_acl_guard = WorkdirAclGuard {
+        path: &workdir_norm,
+        sid: profile.sid,
+    };
 
     let resolved_exe = resolve_executable(cmd, &workdir_norm)?;
     if let Some(ref exe_path) = resolved_exe {

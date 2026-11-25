@@ -94,7 +94,7 @@ pub async fn canary(
 /// network access was blocked.
 #[must_use]
 pub fn is_canary_blocked(output: &SandboxOutput) -> bool {
-    if output_has_marker(output, &["CANARY_NET:LEAKED", "NET:LEAKED"]) {
+    if output.timed_out || output_has_marker(output, &["CANARY_NET:LEAKED", "NET:LEAKED"]) {
         return false;
     }
     output_has_marker(output, &["CANARY_NET:BLOCKED", "NET:BLOCKED"]) || output.exit_code != 0
@@ -347,5 +347,15 @@ mod tests {
         .await
         .expect_err("leaked sandbox_probe must fail closed");
         assert!(matches!(err3, SovereignError::PolicyDenied(_)));
+
+        // Timed-out probe with exit_code = -1 must NOT be treated as verified blocked.
+        let timed_out_probe = SandboxOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            isolation_tier: "windows_appcontainer".into(),
+        };
+        assert!(!is_canary_blocked(&timed_out_probe));
     }
 }

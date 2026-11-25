@@ -121,6 +121,8 @@ impl SqliteKbStore {
             }
         }
         let conn = Connection::open(path).map_err(sqlite_err)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(sqlite_err)?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")
             .map_err(sqlite_err)?;
         Self::from_connection(conn)

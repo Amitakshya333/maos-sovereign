@@ -166,6 +166,9 @@ fn render_paragraph(text: &str, style: Option<&str>) -> String {
 }
 
 fn render_table(table: &TableSpec) -> String {
+    if table.headers.is_empty() && table.rows.is_empty() {
+        return String::new();
+    }
     let col_count = table
         .headers
         .len()
