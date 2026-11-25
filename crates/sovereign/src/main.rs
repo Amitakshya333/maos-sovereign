@@ -7,7 +7,10 @@ use sovereign::audit::AuditStore;
 use sovereign::bots::load_bots;
 use sovereign::config::SovereignConfig;
 use sovereign::server::{format_ingest_summary, run_daemon, AppServices};
-use sovereign::services::{build_gpu_coordinator, build_ingest_pipeline, open_kb_store};
+use sovereign::services::{
+    build_gpu_coordinator, build_ingest_pipeline, build_ingest_pipeline_with_vision, open_kb_store,
+    vision_client_from_llm,
+};
 use sovereign_types::KbStore;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,6 +51,9 @@ enum Commands {
     Ingest {
         /// File or directory path to ingest.
         path: PathBuf,
+        /// Force OCR-only fallback without loading the local VLM for drawings/scans.
+        #[arg(long)]
+        no_vision: bool,
     },
     /// Search the local knowledge base.
     Search {
@@ -111,7 +117,7 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Ingest { path } => match cmd_ingest(&cfg, &path).await {
+        Commands::Ingest { path, no_vision } => match cmd_ingest(&cfg, &path, no_vision).await {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("Ingest error: {err}");
@@ -150,10 +156,12 @@ async fn cmd_daemon(
     port: Option<u16>,
 ) -> sovereign_types::Result<()> {
     let kb = open_kb_store(&cfg)?;
-    let pipeline = Arc::new(build_ingest_pipeline(&cfg));
+    let llm = build_gpu_coordinator(&cfg);
+    let vision = vision_client_from_llm(llm.as_ref());
+    let pipeline = Arc::new(build_ingest_pipeline_with_vision(&cfg, vision));
     let audit = Arc::new(AuditStore::open(&cfg.data_dir)?);
     let bots = load_bots(&cfg.bots_dir)?;
-    let gpu = build_gpu_coordinator(&cfg);
+    let gpu = llm.map(|l| l.coordinator);
     run_daemon(
         cfg,
         lan,
@@ -169,19 +177,38 @@ async fn cmd_daemon(
     .await
 }
 
-async fn cmd_ingest(cfg: &SovereignConfig, path: &Path) -> sovereign_types::Result<ExitCode> {
+async fn cmd_ingest(
+    cfg: &SovereignConfig,
+    path: &Path,
+    no_vision: bool,
+) -> sovereign_types::Result<ExitCode> {
     let kb = open_kb_store(cfg)?;
-    let pipeline = Arc::new(build_ingest_pipeline(cfg));
+    let llm = if no_vision {
+        None
+    } else {
+        build_gpu_coordinator(cfg)
+    };
+    let vision = vision_client_from_llm(llm.as_ref());
+    let pipeline = Arc::new(if vision.is_some() {
+        build_ingest_pipeline_with_vision(cfg, vision)
+    } else {
+        build_ingest_pipeline(cfg)
+    });
     let audit = AuditStore::open(&cfg.data_dir)?;
 
     let target = path.to_path_buf();
     let handle = tokio::runtime::Handle::current();
     let kb_for_task = kb.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let report_res = tokio::task::spawn_blocking(move || {
         handle.block_on(pipeline.ingest_path(&target, kb_for_task.as_ref()))
     })
     .await
-    .map_err(|e| sovereign_types::SovereignError::Internal(format!("ingest task failed: {e}")))??;
+    .map_err(|e| sovereign_types::SovereignError::Internal(format!("ingest task failed: {e}")))?;
+
+    if let Some(svc) = llm {
+        svc.coordinator.shutdown().await;
+    }
+    let report = report_res?;
 
     let _ = audit.append(serde_json::json!({
         "kind": "cli_ingest",

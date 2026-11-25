@@ -1,9 +1,17 @@
 use crate::config::SovereignConfig;
 use sovereign_ingest::{IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor, PdfiumExtractor};
 use sovereign_kb::SqliteKbStore;
-use sovereign_llm::{GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig};
-use sovereign_types::{OcrEngine, Result};
+use sovereign_llm::{
+    GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig, SovereignVisionClient,
+};
+use sovereign_types::{OcrEngine, Result, VisionClient};
 use std::sync::Arc;
+
+/// Bundled local GPU coordinator plus capability flags parsed from `sovereign.toml`.
+pub struct LlmServices {
+    pub coordinator: Arc<GpuCoordinator>,
+    pub has_vision: bool,
+}
 
 /// Open `<data_dir>/kb.sqlite` with `SqliteKbStore`.
 pub fn open_kb_store(cfg: &SovereignConfig) -> Result<Arc<SqliteKbStore>> {
@@ -11,24 +19,33 @@ pub fn open_kb_store(cfg: &SovereignConfig) -> Result<Arc<SqliteKbStore>> {
     Ok(Arc::new(store))
 }
 
-/// Build an [`IngestPipeline`] from configured PDFium and PP-OCRv5 asset paths.
+/// Build an [`IngestPipeline`] from configured PDFium and PP-OCRv5 asset paths (no VLM).
+pub fn build_ingest_pipeline(cfg: &SovereignConfig) -> IngestPipeline {
+    build_ingest_pipeline_with_vision(cfg, None)
+}
+
+/// Build an [`IngestPipeline`] with optional PDFium, PP-OCRv5 ONNX, and VLM [`VisionClient`].
 ///
 /// Missing or unloadable external binaries degrade cleanly to `None` with a warning log,
 /// preserving UTF-8 text ingestion while failing closed (`Unavailable`) only for PDF/image
 /// files requiring the missing extractor.
-pub fn build_ingest_pipeline(cfg: &SovereignConfig) -> IngestPipeline {
+pub fn build_ingest_pipeline_with_vision(
+    cfg: &SovereignConfig,
+    vision: Option<Arc<dyn VisionClient>>,
+) -> IngestPipeline {
     let pdf = build_optional_pdf(cfg);
     let ocr = build_optional_ocr(cfg);
     IngestPipeline::new()
         .with_optional_pdf(pdf)
         .with_optional_ocr(ocr)
+        .with_optional_vision(vision)
 }
 
 /// Build an optional [`GpuCoordinator`] from `sovereign.toml` `[runtime]` and `[models]`.
 ///
 /// Returns `None` without error when no `sovereign.toml` was loaded, `[runtime]` omits
 /// `llama_server_bin`, the binary path is missing, or no GGUF models are registered.
-pub fn build_gpu_coordinator(cfg: &SovereignConfig) -> Option<Arc<GpuCoordinator>> {
+pub fn build_gpu_coordinator(cfg: &SovereignConfig) -> Option<LlmServices> {
     let config_path = cfg.config_path.as_ref()?;
     let llm_cfg = match LlmRuntimeConfig::from_toml_file(config_path, Some(&cfg.data_dir)) {
         Ok(c) => c,
@@ -54,9 +71,9 @@ pub fn build_gpu_coordinator(cfg: &SovereignConfig) -> Option<Arc<GpuCoordinator
         return None;
     }
 
-    let has_any_model = llm_cfg.registry.code.is_some()
-        || llm_cfg.registry.reasoning.is_some()
-        || llm_cfg.registry.vision.is_some();
+    let has_vision = llm_cfg.registry.vision.is_some();
+    let has_any_model =
+        llm_cfg.registry.code.is_some() || llm_cfg.registry.reasoning.is_some() || has_vision;
     if !has_any_model {
         tracing::info!("no [models.*] configured; GPU coordinator disabled");
         return None;
@@ -64,7 +81,21 @@ pub fn build_gpu_coordinator(cfg: &SovereignConfig) -> Option<Arc<GpuCoordinator
 
     let registry = llm_cfg.registry.clone();
     let supervisor = Arc::new(LlamaServerSupervisor::new(llm_cfg));
-    Some(GpuCoordinator::new(registry, supervisor))
+    Some(LlmServices {
+        coordinator: GpuCoordinator::new(registry, supervisor),
+        has_vision,
+    })
+}
+
+/// Attach [`SovereignVisionClient`] to [`IngestPipeline`] when a vision model is registered.
+pub fn vision_client_from_llm(llm: Option<&LlmServices>) -> Option<Arc<dyn VisionClient>> {
+    let svc = llm?;
+    if !svc.has_vision {
+        return None;
+    }
+    Some(Arc::new(SovereignVisionClient::new(Arc::clone(
+        &svc.coordinator,
+    ))))
 }
 
 fn build_optional_pdf(cfg: &SovereignConfig) -> Option<Arc<dyn PdfExtractor>> {

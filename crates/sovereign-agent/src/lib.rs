@@ -1,5 +1,28 @@
-//! Multi-step Ring agent loop, bot personas, tool registry, and approvals.
-//! CORE implements C3 in this crate.
+#![forbid(unsafe_code)]
+
+//! Multi-step Ring agent loop, bot personas, confined tools, artifact index, and approvals.
+
+pub mod approval;
+pub mod artifacts;
+pub mod loop_runner;
+pub mod paths;
+pub mod persona;
+pub mod tools;
+
+pub use approval::{ApprovalHub, ApprovalOutcome, CancelSignal, DEFAULT_APPROVAL_TIMEOUT};
+pub use artifacts::{content_type_for_kind, ArtifactRegistry, LoadedArtifact};
+pub use loop_runner::{
+    run_agent_loop, AgentAuditSink, AgentEvent, AgentLlm, AgentRunConfig, CoordinatorAgentLlm,
+    MAX_AGENT_STEPS,
+};
+pub use paths::{
+    canonical_root, relative_display_path, resolve_confined_read, resolve_confined_write,
+};
+pub use persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
+pub use tools::{
+    consequential_risk, execute_tool_call, is_known_tool, is_tool_allowed,
+    tool_definitions_for_persona, ToolDependencies, ALL_TOOL_NAMES,
+};
 
 pub fn agent_stub_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

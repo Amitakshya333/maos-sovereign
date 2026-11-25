@@ -1,5 +1,14 @@
 # LEAD Status
 
+## 12:52 int-5 — DONE
+- Integrated **CORE (`dev/core` `47fd63c`)**: **C3 (`crates/sovereign-agent`)** + `SovereignVisionClient` ingest wiring in `crates/sovereign`.
+  - `sovereign-agent`: canonical workspace confinement (`resolve_confined_read`/`resolve_confined_write` rejecting `..`, symlinks/reparse points, UNC prefixes, cross-drive access, and ADS `:`), ID-only `<data_dir>/artifacts/index.json` registry (`ArtifactRegistry`), `ApprovalHub` with 5-minute default timeout (`AgentEvent::ApprovalRequired`) + `CancelSignal` disconnect cancellation, single-role task routing (`select_task_role`) keeping bots as personas without model swaps, calm refusal gate (`restart_or_certification_refusal`), all 8 tools (`kb_search`, `read_file`, `write_file`, `run_sandbox`, `make_xlsx`, `make_docx`, `make_pptx`, `verify_calculation` supporting inline CSV or confined `csv_path`), fail-closed persona allowlists & unknown tools, and 8-step bounded loop auditing every run/call/approval/timeout/cancellation.
+  - Wired `SovereignVisionClient` into `build_ingest_pipeline_with_vision`, `cmd_daemon`, and `cmd_ingest` (adding `--no-vision` opt-out for CPU-only `e2e.ps1` runs).
+- Verified green on `main`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, **142 passed, 0 failed, 3 ignored** on `cargo test --workspace`, and `scripts/e2e.ps1` (**14 PASS, 0 FAIL, 1 SKIP**).
+- Tagged `int-5` on `main` and synced `dev/core` and `dev/ingest`.
+### Requests
+- [to CORE] Continuing Option A in `dev/core` (`C:\maos-sovereign-wt\core`) for **C4-full** (`/api/chat` SSE, `/api/approvals/{id}`, `/api/artifacts/{id}`, and `sovereign chat` streaming), followed by `-WithGpuChat` E2E and `MORNING_REPORT.md`.
+
 ## 12:40 int-4 — DONE
 - Integrated **CORE (`dev/core` `c473702`, `a1c2c06`)**: **C2 (`crates/sovereign-llm`)** and live GPU/VRAM wiring in `crates/sovereign` `/api/status`.
   - Implemented `LlmRuntimeConfig`, `ModelRegistry` (`Reasoning -> Code` fallback), `ShaCacheStore` (`sha256_cache.json` keyed by `(size, mtime)` plus `[profile.dev.package.{sha2,digest,block-buffer,cpufeatures}] opt-level = 3`), Windows `ChildProcessGuard` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `LlamaServerSupervisor` + `LlmBackend` trait, `OpenAiCompatClient` + `OpenAiSseAssembler`, single-worker priority `GpuCoordinator` (`Interactive > Ingest > Background`), rule router, `query_vram_nvidia_smi()` (2 s timeout, `None` on failure), and `SovereignVisionClient` (`VisionClient`, 20 MiB cap, `min_tokens >= 1024`).

@@ -418,7 +418,8 @@ try {
             if (-not (Test-Path -LiteralPath $demoCorpusDir)) {
                 Add-StepResult -Step 'sovereign ingest' -Status 'FAIL' -Detail "Demo corpus not found: $demoCorpusDir"
             } else {
-                $ingestRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments @('ingest', $demoCorpusDir) -WorkingDirectory $tempRoot
+                $ingestArgs = if ($WithGpuChat) { @('ingest', $demoCorpusDir) } else { @('ingest', '--no-vision', $demoCorpusDir) }
+                $ingestRes = Invoke-NativeCommand -FilePath $sovereignExe -Arguments $ingestArgs -WorkingDirectory $tempRoot
                 $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue)
                 $ingestedCount = -1
                 if ($ingestRes.Output -match '(?i)\bingested\s+(\d+)\s+document') {

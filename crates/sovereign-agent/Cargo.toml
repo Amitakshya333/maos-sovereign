@@ -5,8 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 sovereign-types.workspace = true
+sovereign-llm = { path = "../sovereign-llm" }
+sovereign-safety = { path = "../sovereign-safety" }
+
+[dev-dependencies]
+sha2.workspace = true
+sovereign-kb = { path = "../sovereign-kb" }
+sovereign-office = { path = "../sovereign-office" }
+sovereign-sandbox = { path = "../sovereign-sandbox" }
