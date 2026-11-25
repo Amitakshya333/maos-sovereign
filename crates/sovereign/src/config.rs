@@ -104,6 +104,7 @@ pub struct SovereignConfig {
     pub ocr_det_limit_side_len: u32,
     pub ocr_det_unclip_ratio: f32,
     pub embeddings_onnx_path: Option<PathBuf>,
+    pub runtime_context_size: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -111,11 +112,18 @@ struct RawConfig {
     #[serde(default)]
     server: RawServer,
     #[serde(default)]
+    runtime: RawRuntime,
+    #[serde(default)]
     pdf: RawPdf,
     #[serde(default)]
     ocr: RawOcr,
     #[serde(default)]
     embeddings: RawEmbeddings,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRuntime {
+    context_size: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -156,17 +164,36 @@ impl SovereignConfig {
     /// Load configuration using precedence:
     /// `--config` -> `SOVEREIGN_CONFIG` -> `./sovereign.toml` -> built-in defaults.
     pub fn load(cli_config: Option<&Path>, cli_data_dir: Option<&Path>) -> Result<Self> {
+        let env_cfg = std::env::var("SOVEREIGN_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let env_data = std::env::var("MAOS_DATA_DIR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self::load_with_env(
+            cli_config,
+            cli_data_dir,
+            env_cfg.as_deref(),
+            env_data.as_deref(),
+        )
+    }
+
+    fn load_with_env(
+        cli_config: Option<&Path>,
+        cli_data_dir: Option<&Path>,
+        env_config: Option<&Path>,
+        env_data_dir: Option<&str>,
+    ) -> Result<Self> {
         let cwd = std::env::current_dir().map_err(|e| {
             SovereignError::Io(format!("failed to determine current directory: {e}"))
         })?;
 
-        let explicit_cfg = cli_config.map(Path::to_path_buf).or_else(|| {
-            std::env::var("SOVEREIGN_CONFIG")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        });
+        let explicit_cfg = cli_config
+            .map(Path::to_path_buf)
+            .or_else(|| env_config.map(Path::to_path_buf));
 
         let (config_path, raw) = match explicit_cfg {
             Some(path) => {
@@ -210,17 +237,20 @@ impl SovereignConfig {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cwd.clone());
 
-        let env_data_dir = std::env::var("MAOS_DATA_DIR")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
         let data_dir = if let Some(cli_dir) = cli_data_dir {
             make_absolute(&cwd, cli_dir)
-        } else if let Some(env_dir) = env_data_dir {
-            make_absolute(&cwd, Path::new(&env_dir))
+        } else if let Some(env_dir) = env_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            make_absolute(&cwd, Path::new(env_dir))
+        } else if let Some(cfg_dir) = raw
+            .server
+            .data_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            make_absolute(&base_dir, Path::new(cfg_dir))
         } else {
-            resolve_or_default(&base_dir, raw.server.data_dir.as_deref(), "./data")
+            normalize_lexical(&default_data_dir())
         };
 
         let bind_host = non_empty_or(raw.server.bind_host, "127.0.0.1");
@@ -232,6 +262,15 @@ impl SovereignConfig {
         );
         let workspace_root =
             resolve_or_default(&base_dir, raw.server.workspace_root.as_deref(), ".");
+
+        if sovereign_agent::paths_overlap(&data_dir, &workspace_root) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "configuration rejected: data_dir '{}' and workspace_root '{}' must not overlap (keep data_dir outside workspace_root)",
+                data_dir.display(),
+                workspace_root.display()
+            )));
+        }
+
         let ingest_roots = raw
             .server
             .ingest_roots
@@ -286,6 +325,7 @@ impl SovereignConfig {
                 .det_unclip_ratio
                 .unwrap_or(sovereign_ingest::DEFAULT_DET_UNCLIP_RATIO),
             embeddings_onnx_path,
+            runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
         })
     }
 
@@ -303,6 +343,75 @@ impl SovereignConfig {
             _ => "fts_only",
         }
     }
+}
+
+/// Resolve the default OS per-user application data directory outside `workspace_root`:
+/// `%LOCALAPPDATA%\MAOS-Sovereign` on Windows, `$XDG_DATA_HOME/maos-sovereign` (or
+/// `~/.local/share/maos-sovereign`) on Linux, and `~/Library/Application Support/maos-sovereign`
+/// on macOS.
+pub fn default_data_dir() -> PathBuf {
+    let env_opt = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    resolve_default_data_dir_for(
+        cfg!(windows),
+        cfg!(target_os = "macos"),
+        env_opt("LOCALAPPDATA").as_deref(),
+        env_opt("USERPROFILE").as_deref(),
+        env_opt("XDG_DATA_HOME").as_deref(),
+        env_opt("HOME").as_deref(),
+        &std::env::temp_dir(),
+    )
+}
+
+fn resolve_default_data_dir_for(
+    is_windows: bool,
+    is_macos: bool,
+    local_appdata: Option<&str>,
+    userprofile: Option<&str>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if is_windows {
+        if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(local).join("MAOS-Sovereign");
+        }
+        if let Some(profile) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("MAOS-Sovereign");
+        }
+        return temp_dir.join("MAOS-Sovereign");
+    }
+
+    if is_macos {
+        if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(xdg).join("maos-sovereign");
+        }
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("maos-sovereign");
+        }
+        return temp_dir.join("maos-sovereign");
+    }
+
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("maos-sovereign");
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h)
+            .join(".local")
+            .join("share")
+            .join("maos-sovereign");
+    }
+    temp_dir.join("maos-sovereign")
 }
 
 fn non_empty_or(opt: Option<String>, fallback: &str) -> String {
@@ -351,4 +460,74 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_data_dir_resolves_per_platform_outside_repo() {
+        let tmp = Path::new("/tmp/fallback");
+        assert_eq!(
+            resolve_default_data_dir_for(
+                true,
+                false,
+                Some(r"C:\Users\Alice\AppData\Local"),
+                Some(r"C:\Users\Alice"),
+                None,
+                None,
+                tmp
+            ),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local").join("MAOS-Sovereign")
+        );
+        assert_eq!(
+            resolve_default_data_dir_for(
+                false,
+                false,
+                None,
+                None,
+                Some("/home/alice/.xdg-data"),
+                Some("/home/alice"),
+                tmp
+            ),
+            PathBuf::from("/home/alice/.xdg-data").join("maos-sovereign")
+        );
+        assert_eq!(
+            resolve_default_data_dir_for(false, false, None, None, None, Some("/home/alice"), tmp),
+            PathBuf::from("/home/alice")
+                .join(".local")
+                .join("share")
+                .join("maos-sovereign")
+        );
+        assert_eq!(
+            resolve_default_data_dir_for(false, true, None, None, None, Some("/Users/alice"), tmp),
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("maos-sovereign")
+        );
+    }
+
+    #[test]
+    fn load_omitted_data_dir_uses_platform_default_outside_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_default_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("sovereign.toml");
+        std::fs::write(&cfg_path, "[server]\nworkspace_root = \"./workspace\"\n").unwrap();
+
+        let loaded = SovereignConfig::load_with_env(Some(&cfg_path), None, None, None).unwrap();
+        assert_eq!(loaded.data_dir, normalize_lexical(&default_data_dir()));
+        assert!(!sovereign_agent::paths_overlap(
+            &loaded.data_dir,
+            &loaded.workspace_root
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -25,7 +25,7 @@ pub use vision::{
     encode_image_as_data_url, image_mime_for_path, SovereignVisionClient, MAX_VISION_IMAGE_BYTES,
     MIN_VLM_OUTPUT_TOKENS,
 };
-pub use vram::{parse_nvidia_smi_csv, query_vram_nvidia_smi, VramSnapshot};
+pub use vram::{parse_nvidia_smi_csv, query_vram_nvidia_smi, VramCache, VramSnapshot};
 
 /// Crate version helper kept for workspace binary link checks.
 pub fn llm_stub_version() -> &'static str {

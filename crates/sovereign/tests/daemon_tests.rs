@@ -546,6 +546,7 @@ async fn daemon_status_reflects_live_gpu_coordinator_residency_and_role() {
                 role: ChatRole::User,
                 content: "hi".to_owned(),
                 tool_call_id: None,
+                tool_calls: Vec::new(),
                 images: Vec::new(),
             }],
             CompletionOptions::default(),
@@ -1024,4 +1025,155 @@ async fn lan_mode_requires_cidrs_and_enforces_client_ip_allowlist() {
         .unwrap();
     assert_eq!(allowed.status(), reqwest::StatusCode::OK);
     h2.abort();
+}
+
+#[test]
+fn config_rejects_overlapping_data_dir_and_workspace_root() {
+    let tmp = TempDirGuard::new("cfg_overlap");
+    let ws = tmp.path().join("workspace");
+    let inside_ws = ws.join("data");
+    let inside_data = tmp.path().join("data_parent").join("nested_ws");
+    fs::create_dir_all(&inside_ws).unwrap();
+    fs::create_dir_all(&inside_data).unwrap();
+
+    // 1. data_dir inside workspace_root -> PolicyDenied
+    let cfg1 = tmp.path().join("inside_ws.toml");
+    fs::write(
+        &cfg1,
+        "[server]\ndata_dir = \"./workspace/data\"\nworkspace_root = \"./workspace\"\n",
+    )
+    .unwrap();
+    let err1 = SovereignConfig::load(Some(&cfg1), None).unwrap_err();
+    assert!(matches!(
+        err1,
+        sovereign_types::SovereignError::PolicyDenied(_)
+    ));
+
+    // 2. workspace_root inside data_dir -> PolicyDenied
+    let cfg2 = tmp.path().join("inside_data.toml");
+    fs::write(
+        &cfg2,
+        "[server]\ndata_dir = \"./data_parent\"\nworkspace_root = \"./data_parent/nested_ws\"\n",
+    )
+    .unwrap();
+    let err2 = SovereignConfig::load(Some(&cfg2), None).unwrap_err();
+    assert!(matches!(
+        err2,
+        sovereign_types::SovereignError::PolicyDenied(_)
+    ));
+
+    // 3. data_dir == workspace_root -> PolicyDenied
+    let cfg3 = tmp.path().join("same_dir.toml");
+    fs::write(
+        &cfg3,
+        "[server]\ndata_dir = \"./workspace\"\nworkspace_root = \"./workspace\"\n",
+    )
+    .unwrap();
+    let err3 = SovereignConfig::load(Some(&cfg3), None).unwrap_err();
+    assert!(matches!(
+        err3,
+        sovereign_types::SovereignError::PolicyDenied(_)
+    ));
+
+    // 4. Sibling directories succeed
+    let cfg4 = tmp.path().join("sibling.toml");
+    fs::write(
+        &cfg4,
+        "[server]\ndata_dir = \"./separate_data\"\nworkspace_root = \"./workspace\"\n",
+    )
+    .unwrap();
+    let ok_cfg =
+        SovereignConfig::load(Some(&cfg4), Some(&tmp.path().join("separate_data"))).unwrap();
+    assert!(!sovereign_agent::paths_overlap(
+        &ok_cfg.data_dir,
+        &ok_cfg.workspace_root
+    ));
+
+    // 5. Repo sovereign.example.toml does not overlap workspace_root
+    let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("sovereign.example.toml");
+    let example_cfg =
+        SovereignConfig::load(Some(&example_path), Some(&tmp.path().join("explicit_data")))
+            .unwrap();
+    assert!(!sovereign_agent::paths_overlap(
+        &example_cfg.data_dir,
+        &example_cfg.workspace_root
+    ));
+}
+
+#[tokio::test]
+async fn status_endpoint_p95_under_50ms_with_10k_audit_events() {
+    use std::time::Instant;
+
+    let mut tmp = TempDirGuard::new("status_10k");
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+    )
+    .unwrap();
+
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
+    tmp.track_cleanup(audit.key_path().to_path_buf());
+
+    let batch: Vec<serde_json::Value> = (0..10_000u64)
+        .map(|seq| serde_json::json!({ "kind": "bench_event", "idx": seq }))
+        .collect();
+    audit.append_batch(batch).unwrap();
+    assert_eq!(audit.verify().checked_events, 10_000);
+
+    let services = build_app_services(&cfg, audit, None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = generate_session_token();
+    let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
+    let app = build_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Warm VRAM TTL cache and audit watermark on first request, then measure 25 polls.
+    let warmup = client
+        .get(format!("{base}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(warmup.status(), reqwest::StatusCode::OK);
+
+    let mut samples_ms = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let t0 = Instant::now();
+        let resp = client
+            .get(format!("{base}/api/status"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["audit_ok"], true);
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((samples_ms.len() as f64) * 0.95).ceil() as usize - 1;
+    let p95_ms = samples_ms[p95_idx];
+    assert!(
+        p95_ms < 50.0,
+        "GET /api/status p95 with 10k audit events must be < 50 ms, got {p95_ms:.2} ms (samples={samples_ms:?})"
+    );
+
+    handle.abort();
 }

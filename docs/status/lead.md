@@ -1,5 +1,18 @@
 # LEAD Status
 
+## 16:04 stage1.2 (M1+M2 Trust & Robustness) — DONE
+- Completed all M1 + M2 Trust & Robustness items from `claude_stage1_review.md` across `dev/ingest` (`1baec64`, M1-2/3/4) and `dev/core` (M1-1, M2-5/6/7):
+  - **M1-1 (`data_dir` separation & `deny_roots`):** Default `data_dir` moved to `%LOCALAPPDATA%\MAOS-Sovereign` (Windows) / `$XDG_DATA_HOME/maos-sovereign` (Unix); `SovereignConfig::load` refuses overlapping `data_dir` & `workspace_root`; `sovereign.example.toml`, `sovereign-llm`, and `desktop/src-tauri` updated; negative tests added for `read_file`/`write_file` against protected `data_dir` & tokens and `POST /api/kb/ingest` `403` rejections in `scripts/e2e.ps1`.
+  - **M2-5 (Context budget):** `kb_search` capped at `8` hits (`<= 400` chars/hit, `<= 4096` B), `read_file`/`run_sandbox`/generic tool outputs capped at `2048` B with UTF-8-safe truncation markers, and `fit_messages_to_budget` compacts/drops oldest tool outputs first across an 8-step large-output stress test.
+  - **M2-6 (Cheap `/api/status`):** Wired `audit.verify_incremental()` + 2s TTL `VramCache` into `GET /api/status` + `AuditLog::append_batch`, verified `< 50 ms` HTTP p95 across 10,000 HMAC-chained events.
+  - **M2-7 (Tool-call reliability & 20-prompt battery):** Added `--jinja` in `LlamaServerSupervisor`, structured `ChatMessage.tool_calls` for multi-turn OpenAI requests, nested `make_xlsx`/`make_docx`/`make_pptx` tool schemas, captured-output fixture tests, and `twenty_prompt_demo_battery_succeeds_without_context_overflow` (`20/20` passing).
+- Final observed verification:
+  - `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets --offline -- -D warnings`: **0 warnings/errors**.
+  - `desktop/src-tauri` (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --offline`): **10 passed, 0 failed**.
+  - `npm --prefix web-gui run build`: passed (`tsc -b && vite build`).
+  - `cargo test -p sovereign-llm --offline -- --ignored --nocapture`: `stage0_real_llama_server_coder_vlm_swap_and_vision` **1 passed, 0 failed** in 45.42s (`--jinja` active).
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e.ps1 -WithGpuChat`: **17 PASS, 0 FAIL, 0 SKIP** (`cargo test --workspace` **167 passed, 0 failed, 3 ignored**; `POST /api/chat` live RTX 4060 SSE + approval + `.xlsx` chart artifact `art_xlsx_94cd316851` 7444 B at `5212/8188MB`, `audit_seq=13`; clean exit).
+
 ## 13:20 stage1-night — DONE
 - Completed Stage 1 end-to-end delivery and wrote [MORNING_REPORT.md](MORNING_REPORT.md).
 - Resolved live GPU tool-calling behavior (`a960bc1`, `ed02df5`): added `extract_fallback_tool_calls` and `tool_calls: null` resilience in `crates/sovereign-llm/src/client.rs` after probing `qwen2.5-coder-7b-instruct-q4_k_m.gguf` streaming embedded `{{"name": ..., "arguments": ...}}` responses on RTX 4060.

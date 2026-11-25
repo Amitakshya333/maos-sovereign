@@ -21,6 +21,11 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const MAX_AGENT_STEPS: usize = 8;
+pub const DEFAULT_CONTEXT_TOKEN_BUDGET: usize = 6144;
+const OMITTED_TOOL_STUB: &str =
+    r#"{"ok":true,"omitted":true,"note":"[earlier tool output omitted to fit context budget]"}"#;
+const OMITTED_TURN_NOTE: &str =
+    "\n\n[Note: earlier tool steps were omitted to stay within the context budget.]";
 
 /// Wire events aligned one-to-one with `docs/API.md` `POST /api/chat` SSE contract.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -104,6 +109,7 @@ pub struct AgentRunConfig {
     pub attachments: Vec<String>,
     pub approval_timeout: Duration,
     pub max_steps: usize,
+    pub context_token_budget: usize,
 }
 
 impl AgentRunConfig {
@@ -114,8 +120,143 @@ impl AgentRunConfig {
             attachments: Vec::new(),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             max_steps: MAX_AGENT_STEPS,
+            context_token_budget: DEFAULT_CONTEXT_TOKEN_BUDGET,
         }
     }
+}
+
+/// Conservative token estimator (~3 bytes per token + framing overhead) used to guard against
+/// overflowing local `llama-server` context windows (`-c 8192`).
+pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
+    let content_tokens = msg.content.len().div_ceil(3);
+    let call_id_tokens = msg
+        .tool_call_id
+        .as_ref()
+        .map_or(0, |s| s.len().div_ceil(3) + 2);
+    let tool_calls_tokens: usize = msg
+        .tool_calls
+        .iter()
+        .map(|tc| (tc.name.len() + tc.arguments.to_string().len() + 12).div_ceil(3))
+        .sum();
+    let image_tokens = msg.images.len() * 256;
+    6 + content_tokens + call_id_tokens + tool_calls_tokens + image_tokens
+}
+
+pub fn estimate_conversation_tokens(messages: &[ChatMessage]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
+}
+
+/// Enforce `budget_tokens` across `messages`, preserving `System` and initial `User` messages,
+/// compacting/dropping the oldest tool outputs first with visible truncation markers, and
+/// keeping `(Assistant, Tool...)` turn pairing valid for Jinja tool templates.
+pub fn fit_messages_to_budget(messages: &[ChatMessage], budget_tokens: usize) -> Vec<ChatMessage> {
+    let mut kept = messages.to_vec();
+    if estimate_conversation_tokens(&kept) <= budget_tokens {
+        return kept;
+    }
+
+    // Phase 1: Compact oldest Tool outputs in earlier turns before dropping turn groups.
+    let mut groups = turn_groups(&kept);
+    if groups.len() > 1 {
+        for &(start, end) in &groups[..groups.len() - 1] {
+            for idx in start..end {
+                if kept[idx].role == ChatRole::Tool
+                    && kept[idx].content.len() > OMITTED_TOOL_STUB.len()
+                {
+                    kept[idx].content = OMITTED_TOOL_STUB.to_owned();
+                    if estimate_conversation_tokens(&kept) <= budget_tokens {
+                        return kept;
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: Drop oldest completed `(Assistant, Tool...)` turn groups first.
+    let mut added_omitted_note = false;
+    while estimate_conversation_tokens(&kept) > budget_tokens {
+        groups = turn_groups(&kept);
+        if groups.len() <= 1 {
+            break;
+        }
+        let (start, end) = groups[0];
+        kept.drain(start..end);
+        if !added_omitted_note && kept.len() > 1 && !kept[1].content.contains(OMITTED_TURN_NOTE) {
+            kept[1].content.push_str(OMITTED_TURN_NOTE);
+            added_omitted_note = true;
+        }
+    }
+
+    // Phase 3: Clip oversized messages in the remaining/latest turn (or User prompt as last resort).
+    while estimate_conversation_tokens(&kept) > budget_tokens {
+        let mut longest_idx = None;
+        let mut longest_len = 96usize;
+        for (idx, msg) in kept.iter().enumerate().skip(2) {
+            if msg.role == ChatRole::Tool && msg.content.len() > longest_len {
+                longest_len = msg.content.len();
+                longest_idx = Some(idx);
+            }
+        }
+        let Some(idx) = longest_idx else {
+            break;
+        };
+        let excess_tokens = estimate_conversation_tokens(&kept).saturating_sub(budget_tokens);
+        let trim_bytes = (excess_tokens * 3).max(96);
+        let next_cap = kept[idx].content.len().saturating_sub(trim_bytes).max(64);
+        kept[idx].content = clip_utf8_marker(
+            &kept[idx].content,
+            next_cap,
+            "\n... [clipped to fit context budget]",
+        );
+    }
+
+    if estimate_conversation_tokens(&kept) > budget_tokens
+        && kept.len() > 1
+        && kept[1].content.len() > 128
+    {
+        let excess_tokens = estimate_conversation_tokens(&kept).saturating_sub(budget_tokens);
+        let next_cap = kept[1]
+            .content
+            .len()
+            .saturating_sub((excess_tokens * 3).max(64))
+            .max(128);
+        kept[1].content = clip_utf8_marker(
+            &kept[1].content,
+            next_cap,
+            "\n... [prompt clipped to fit context budget]",
+        );
+    }
+
+    kept
+}
+
+fn turn_groups(messages: &[ChatMessage]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut idx = 2usize;
+    while idx < messages.len() {
+        let start = idx;
+        idx += 1;
+        while idx < messages.len() && messages[idx].role != ChatRole::Assistant {
+            idx += 1;
+        }
+        groups.push((start, idx));
+    }
+    groups
+}
+
+fn clip_utf8_marker(s: &str, max_bytes: usize, marker: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let budget = max_bytes.saturating_sub(marker.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + marker.len());
+    out.push_str(&s[..end]);
+    out.push_str(marker);
+    out
 }
 
 /// Execute one bounded multi-step Ring agent run, streaming [`AgentEvent`] values.
@@ -233,18 +374,21 @@ pub async fn run_agent_loop(
             role: ChatRole::System,
             content: build_system_prompt(&config.persona),
             tool_call_id: None,
+            tool_calls: Vec::new(),
             images: Vec::new(),
         },
         ChatMessage {
             role: ChatRole::User,
             content: user_text,
             tool_call_id: None,
+            tool_calls: Vec::new(),
             images: image_urls,
         },
     ];
 
     let tool_defs = tool_definitions_for_persona(&config.persona);
     let max_steps = config.max_steps.clamp(1, MAX_AGENT_STEPS);
+    let token_budget = config.context_token_budget.max(256);
     let mut last_model_used = String::new();
 
     for step in 1..=max_steps {
@@ -267,6 +411,7 @@ pub async fn run_agent_loop(
             tools: tool_defs.clone(),
             ..CompletionOptions::default()
         };
+        let budgeted_messages = fit_messages_to_budget(&messages, token_budget);
         let llm_res = tokio::select! {
             biased;
             _ = cancel.wait_cancelled() => {
@@ -274,7 +419,7 @@ pub async fn run_agent_loop(
                 emit_cancelled(&audit, &run_id).await;
                 return;
             }
-            res = llm.stream_completion(role, messages.clone(), opts, delta_tx) => res,
+            res = llm.stream_completion(role, budgeted_messages, opts, delta_tx) => res,
         };
         let _ = forwarder.await;
 
@@ -341,35 +486,39 @@ pub async fn run_agent_loop(
             return;
         }
 
-        // Preserve assistant text turn before tool outputs for multi-turn coherence.
-        let mut assistant_turn = resp.content.clone();
-        if assistant_turn.trim().is_empty() {
-            let names: Vec<&str> = resp.tool_calls.iter().map(|tc| tc.name.as_str()).collect();
-            assistant_turn = format!("[tool_calls: {}]", names.join(", "));
-        }
+        // Preserve structured assistant tool calls before tool outputs for multi-turn `--jinja` coherence.
+        let normalized_calls: Vec<ToolCall> = resp
+            .tool_calls
+            .into_iter()
+            .map(|tc| {
+                let id = if tc.id.trim().is_empty() {
+                    format!("tc_{}", &Uuid::new_v4().simple().to_string()[..8])
+                } else {
+                    tc.id
+                };
+                ToolCall {
+                    id,
+                    name: tc.name,
+                    arguments: tc.arguments,
+                }
+            })
+            .collect();
+
         messages.push(ChatMessage {
             role: ChatRole::Assistant,
-            content: assistant_turn,
+            content: resp.content.clone(),
             tool_call_id: None,
+            tool_calls: normalized_calls.clone(),
             images: Vec::new(),
         });
 
-        for tc in resp.tool_calls {
+        for normalized_call in normalized_calls {
             if cancel.is_cancelled() {
                 emit_cancelled(&audit, &run_id).await;
                 return;
             }
 
-            let call_id = if tc.id.trim().is_empty() {
-                format!("tc_{}", &Uuid::new_v4().simple().to_string()[..8])
-            } else {
-                tc.id.clone()
-            };
-            let normalized_call = ToolCall {
-                id: call_id.clone(),
-                name: tc.name.clone(),
-                arguments: tc.arguments.clone(),
-            };
+            let call_id = normalized_call.id.clone();
 
             let _ = event_tx.send(AgentEvent::ToolCall(normalized_call.clone()));
             let _ = record_audit(
@@ -412,6 +561,7 @@ pub async fn run_agent_loop(
                     })
                     .to_string(),
                     tool_call_id: Some(call_id),
+                    tool_calls: Vec::new(),
                     images: Vec::new(),
                 });
                 continue;
@@ -535,6 +685,7 @@ pub async fn run_agent_loop(
                         role: ChatRole::Tool,
                         content: res.output,
                         tool_call_id: Some(res.tool_call_id),
+                        tool_calls: Vec::new(),
                         images: Vec::new(),
                     });
                 }
@@ -561,6 +712,7 @@ pub async fn run_agent_loop(
                         })
                         .to_string(),
                         tool_call_id: Some(call_id),
+                        tool_calls: Vec::new(),
                         images: Vec::new(),
                     });
                 }

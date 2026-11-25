@@ -1,12 +1,56 @@
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VramSnapshot {
     pub used_mb: u64,
     pub total_mb: u64,
+}
+
+/// TTL cache around `nvidia-smi` VRAM polling so frequent `/api/status` calls do not spawn a
+/// subprocess on every poll.
+pub struct VramCache {
+    ttl: Duration,
+    state: Mutex<Option<(Instant, Option<VramSnapshot>)>>,
+}
+
+impl Default for VramCache {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(2))
+    }
+}
+
+impl VramCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            state: Mutex::new(None),
+        }
+    }
+
+    pub async fn get(&self) -> Option<VramSnapshot> {
+        self.get_with(query_vram_nvidia_smi).await
+    }
+
+    pub async fn get_with<F, Fut>(&self, fetcher: F) -> Option<VramSnapshot>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<VramSnapshot>>,
+    {
+        let mut guard = self.state.lock().await;
+        if let Some((fetched_at, cached)) = *guard {
+            if fetched_at.elapsed() < self.ttl {
+                return cached;
+            }
+        }
+        let fresh = fetcher().await;
+        *guard = Some((Instant::now(), fresh));
+        fresh
+    }
 }
 
 /// Query real GPU VRAM usage via `nvidia-smi` with a 2-second timeout.

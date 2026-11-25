@@ -134,10 +134,16 @@ impl LlmRuntimeConfig {
 
         let data_dir = match data_dir_override {
             Some(p) => p.to_path_buf(),
-            None => resolve_path(
-                base_dir,
-                parsed.server.data_dir.as_deref().unwrap_or("./data"),
-            ),
+            None => match parsed
+                .server
+                .data_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_dir) => resolve_path(base_dir, raw_dir),
+                None => default_app_data_dir(),
+            },
         };
 
         let llama_server_bin = parsed
@@ -185,6 +191,66 @@ impl LlmRuntimeConfig {
                 vision: to_entry(parsed.models.vision, ModelRole::Vision),
             },
         })
+    }
+}
+
+fn default_app_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("MAOS-Sovereign");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Local")
+                    .join("MAOS-Sovereign");
+            }
+        }
+        std::env::temp_dir().join("MAOS-Sovereign")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("maos-sovereign");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("maos-sovereign");
+            }
+        }
+        std::env::temp_dir().join("maos-sovereign")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("maos-sovereign");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("maos-sovereign");
+            }
+        }
+        std::env::temp_dir().join("maos-sovereign")
     }
 }
 

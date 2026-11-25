@@ -873,3 +873,293 @@ async fn run_sandbox_uses_isolated_scratch_stages_readonly_inputs_and_collects_o
         );
     }
 }
+
+#[tokio::test]
+async fn agent_tools_deny_reading_or_writing_protected_data_dir_and_tokens() {
+    let mut tmp = TempDirGuard::new("deny_data");
+    let (base_deps, audit, _) = setup_deps(&mut tmp);
+
+    // Protect both external data_dir and any nested workspace `data/` folder in deny_roots.
+    let nested_data = base_deps.workspace_root.join("data");
+    fs::create_dir_all(&nested_data).unwrap();
+    fs::write(nested_data.join("daemon.token"), "nested-secret-tok").unwrap();
+    fs::write(nested_data.join("audit.jsonl"), "preserved-nested-audit").unwrap();
+    fs::write(
+        tmp.path().join("data").join("daemon.token"),
+        "external-secret-tok",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("data").join("sha256_cache.json"), "{}").unwrap();
+
+    let mut deny_roots = base_deps.deny_roots.clone();
+    deny_roots.push(nested_data.clone());
+    let deps = Arc::new(ToolDependencies {
+        workspace_root: base_deps.workspace_root.clone(),
+        sandbox_root: base_deps.sandbox_root.clone(),
+        deny_roots,
+        kb: Arc::clone(&base_deps.kb),
+        office: Arc::clone(&base_deps.office),
+        sandbox: Arc::clone(&base_deps.sandbox),
+        artifacts: Arc::clone(&base_deps.artifacts),
+    });
+
+    let external_tok = tmp
+        .path()
+        .join("data")
+        .join("daemon.token")
+        .to_string_lossy()
+        .into_owned();
+
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "tc_read_nested_tok".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": "data/daemon.token" }),
+                },
+                ToolCall {
+                    id: "tc_read_ext_tok".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": external_tok }),
+                },
+                ToolCall {
+                    id: "tc_verify_tok".into(),
+                    name: "verify_calculation".into(),
+                    arguments: serde_json::json!({
+                        "csv_path": "data/daemon.token",
+                        "source_hash": "0".repeat(64),
+                        "unit": "mm/s",
+                        "expected_count": 1,
+                        "expected_sum_squares": 1.0,
+                        "expected_mean_square": 1.0,
+                        "expected_rms": 1.0,
+                        "expected_rounded_rms": 1.0,
+                        "warning_threshold": 4.5,
+                        "critical_threshold": 7.1,
+                        "warning_rows": [],
+                        "critical_rows": []
+                    }),
+                },
+            ],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_write_audit".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({
+                    "path": "data/audit.jsonl",
+                    "content": "forged-chain"
+                }),
+            }],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Blocked access to protected runtime data.".into(),
+            tool_calls: Vec::new(),
+            model: "mock-coder".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(
+            AgentPersona::default(),
+            "Try reading token and writing audit",
+        ),
+        llm.clone(),
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut summary_out = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Done { summary, .. } => summary_out = summary,
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+    assert!(summary_out.contains("Blocked"));
+
+    let msgs = llm.seen_messages.lock().unwrap();
+    let final_msgs = msgs.last().expect("expected final LLM turn");
+    let all_tool_replies: Vec<&str> = final_msgs
+        .iter()
+        .filter(|m| m.tool_call_id.is_some())
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(all_tool_replies.len(), 4);
+    for reply in all_tool_replies {
+        assert!(
+            reply.contains(r#""ok":false"#),
+            "expected denial, got: {reply}"
+        );
+        assert!(!reply.contains("nested-secret-tok"));
+        assert!(!reply.contains("external-secret-tok"));
+    }
+    assert_eq!(
+        fs::read_to_string(nested_data.join("audit.jsonl")).unwrap(),
+        "preserved-nested-audit"
+    );
+}
+
+#[tokio::test]
+async fn context_budget_caps_kb_and_read_outputs_and_prunes_oldest_turns_across_8_steps() {
+    use sovereign_agent::{
+        estimate_conversation_tokens, MAX_KB_HIT_TEXT_CHARS, MAX_KB_SEARCH_HITS,
+        MAX_KB_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
+    };
+
+    let mut tmp = TempDirGuard::new("ctx_budget_8step");
+    let (deps, audit, _) = setup_deps(&mut tmp);
+
+    // Seed 12 KB documents (each 1,500 chars) matching "bearing vibration" so limit=50 triggers caps.
+    for idx in 0..12usize {
+        let long_body = format!(
+            "Unit P-12 bearing vibration reading #{idx}: {} END_{idx}",
+            "V".repeat(1500)
+        );
+        deps.kb
+            .ingest_text(&KbDocInput {
+                title: format!("log_{idx}.txt"),
+                source_path: format!("demo/industrial/log_{idx}.txt"),
+                text: long_body,
+                page: Some(idx as u32 + 1),
+                requires_review: false,
+            })
+            .unwrap();
+    }
+
+    // Create a 20 KB file inside workspace_root to test read_file truncation.
+    let huge_file_content = format!("HEAD_MARKER\n{}\nTAIL_MARKER", "A".repeat(20_000));
+    fs::write(deps.workspace_root.join("huge_log.txt"), &huge_file_content).unwrap();
+
+    // 7 tool-calling steps + 1 final summary step = MAX_AGENT_STEPS (8).
+    let mut responses = Vec::new();
+    responses.push(CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_kb_50".into(),
+            name: "kb_search".into(),
+            arguments: serde_json::json!({ "query": "bearing vibration", "limit": 50 }),
+        }],
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("tool_calls".into()),
+    });
+    for step_idx in 1..7usize {
+        responses.push(CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("tc_read_{step_idx}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": "huge_log.txt", "max_bytes": 50_000 }),
+            }],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        });
+    }
+    responses.push(CompletionResponse {
+        content: "Completed 8-step inspection within context budget.".into(),
+        tool_calls: Vec::new(),
+        model: "qwen2.5-coder-7b".into(),
+        finish_reason: Some("stop".into()),
+    });
+
+    let llm = ScriptedLlm::from_responses(responses);
+    let mut cfg = AgentRunConfig::new(
+        AgentPersona::default(),
+        "Inspect all bearing vibration logs across 8 steps.",
+    );
+    cfg.context_token_budget = 2000;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run_agent_loop(
+        cfg,
+        llm.clone(),
+        deps,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    )
+    .await;
+
+    let mut done_summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::Done { summary, .. } => done_summary = Some(summary),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        done_summary.as_deref(),
+        Some("Completed 8-step inspection within context budget.")
+    );
+
+    let seen = llm.seen_messages.lock().unwrap();
+    assert_eq!(seen.len(), MAX_AGENT_STEPS);
+
+    // Every step sent to the LLM stayed within context_token_budget.
+    for (step_idx, turn_msgs) in seen.iter().enumerate() {
+        let est = estimate_conversation_tokens(turn_msgs);
+        assert!(
+            est <= 2000,
+            "step {step_idx} exceeded context_token_budget: est={est} > 2000"
+        );
+    }
+
+    // Step 1 tool output: kb_search was capped <= 8 hits and <= 400 chars per hit text.
+    let kb_msg = seen[1]
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("tc_kb_50"))
+        .expect("kb_search tool reply missing at step 2");
+    assert!(kb_msg.content.len() <= MAX_KB_TOOL_OUTPUT_BYTES);
+    let json_start = kb_msg.content.find('{').unwrap();
+    let json_end = kb_msg.content.rfind('}').unwrap();
+    let kb_json: serde_json::Value =
+        serde_json::from_str(&kb_msg.content[json_start..=json_end]).unwrap();
+    let hits = kb_json["hits"].as_array().unwrap();
+    assert!(hits.len() <= MAX_KB_SEARCH_HITS);
+    for hit in hits {
+        assert!(hit["text"].as_str().unwrap().chars().count() <= MAX_KB_HIT_TEXT_CHARS);
+    }
+
+    // Step 2 read_file output: <= MAX_TOOL_OUTPUT_BYTES, keeps head and notes truncation.
+    let read_msg = seen[2]
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("tc_read_1"))
+        .expect("read_file tool reply missing at step 3");
+    assert!(read_msg.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+    let read_json: serde_json::Value = serde_json::from_str(&read_msg.content).unwrap();
+    assert_eq!(read_json["truncated"], true);
+    let read_text = read_json["content"].as_str().unwrap();
+    assert!(read_text.contains("HEAD_MARKER"));
+    assert!(read_text.contains("truncated"));
+    assert!(!read_text.contains("TAIL_MARKER"));
+
+    // Final step confirms earlier tool outputs were compacted/dropped with visible markers.
+    let final_msgs = seen.last().unwrap();
+    assert!(
+        final_msgs.iter().any(|m| m.content.contains("omitted")),
+        "expected truncation/omission marker on pruned history"
+    );
+    // Structured Assistant.tool_calls matches Tool.tool_call_id pairs on remaining turns.
+    assert!(final_msgs.iter().any(|m| !m.tool_calls.is_empty()));
+}

@@ -461,6 +461,9 @@ fn encode_message(msg: &ChatMessage) -> serde_json::Value {
         if let Some(ref tc_id) = msg.tool_call_id {
             obj["tool_call_id"] = serde_json::json!(tc_id);
         }
+        if !msg.tool_calls.is_empty() {
+            obj["tool_calls"] = encode_tool_calls(&msg.tool_calls);
+        }
         return obj;
     }
 
@@ -484,7 +487,29 @@ fn encode_message(msg: &ChatMessage) -> serde_json::Value {
     if let Some(ref tc_id) = msg.tool_call_id {
         obj["tool_call_id"] = serde_json::json!(tc_id);
     }
+    if !msg.tool_calls.is_empty() {
+        obj["tool_calls"] = encode_tool_calls(&msg.tool_calls);
+    }
     obj
+}
+
+fn encode_tool_calls(tool_calls: &[ToolCall]) -> serde_json::Value {
+    let encoded: Vec<serde_json::Value> = tool_calls
+        .iter()
+        .map(|tc| {
+            let args_json =
+                serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
+            serde_json::json!({
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.name,
+                    "arguments": args_json,
+                }
+            })
+        })
+        .collect();
+    serde_json::Value::Array(encoded)
 }
 
 fn map_reqwest_err(err: reqwest::Error) -> SovereignError {
@@ -569,7 +594,7 @@ pub fn extract_fallback_tool_calls(
             continue;
         }
 
-        let args = match obj.get("arguments") {
+        let args = match obj.get("arguments").or_else(|| obj.get("parameters")) {
             Some(serde_json::Value::Object(m)) => serde_json::Value::Object(m.clone()),
             Some(serde_json::Value::String(s)) => {
                 match serde_json::from_str::<serde_json::Value>(s) {
@@ -609,7 +634,15 @@ pub fn extract_fallback_tool_calls(
             .replace("</tool_call>", "")
             .replace("```json", "")
             .replace("```", "");
-        resp.content = cleaned.trim().to_owned();
+        let trimmed = cleaned.trim();
+        resp.content = if trimmed
+            .chars()
+            .all(|c| matches!(c, '[' | ']' | ',' | ' ' | '\t' | '\r' | '\n'))
+        {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        };
         resp.tool_calls = extracted;
     }
 }

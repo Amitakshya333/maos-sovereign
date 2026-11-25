@@ -25,6 +25,11 @@ impl AuditStore {
         self.0.append(event)
     }
 
+    /// Redact credentials, HMAC-chain, and persist a batch of events under one checkpoint.
+    pub fn append_batch(&self, events: Vec<serde_json::Value>) -> Result<Vec<AuditEvent>> {
+        self.0.append_batch(events)
+    }
+
     /// Return recorded events with `seq >= since_seq`.
     pub fn events_since(&self, since_seq: u64) -> Result<Vec<AuditEvent>> {
         self.0.events_since(since_seq)

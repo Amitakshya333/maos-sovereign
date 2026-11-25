@@ -2,6 +2,19 @@
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
+## 16:04 M1+M2 Trust & Robustness (`stage1.2`) — DONE
+- **M1-1 `data_dir` separation & `deny_roots` (`crates/sovereign/src/config.rs`, `sovereign.example.toml`, `crates/sovereign-llm/src/config.rs`, `desktop/src-tauri/src/main.rs`):**
+  - Moved default `data_dir` out of `./data` to `%LOCALAPPDATA%\MAOS-Sovereign` on Windows, `$XDG_DATA_HOME/maos-sovereign` (`~/.local/share/maos-sovereign`) on Linux, and `~/Library/Application Support/maos-sovereign` on macOS.
+  - Rejected overlapping `data_dir` / `workspace_root` at config load (`sovereign_agent::paths_overlap` -> `PolicyDenied`), parsed `[runtime].context_size`, and updated Tauri desktop token lookup paths.
+  - Added negative tests (`agent_tools_deny_reading_or_writing_protected_data_dir_and_tokens`, `config_rejects_overlapping_data_dir_and_workspace_root`, and `scripts/e2e.ps1` `403` ingest confinement checks).
+- **M2-5 Context budget (`crates/sovereign-agent/src/tools.rs`, `loop_runner.rs`):**
+  - Capped `kb_search` at `8` hits (`MAX_KB_SEARCH_HITS`), `400` chars per hit (`MAX_KB_HIT_TEXT_CHARS`), and `4096` bytes total (`MAX_KB_TOOL_OUTPUT_BYTES`), and capped `read_file` / `run_sandbox` / generic tool outputs at `2048` bytes (`MAX_TOOL_OUTPUT_BYTES`) with UTF-8-safe truncation markers.
+  - Added conservative `estimate_conversation_tokens` + `fit_messages_to_budget` pruning oldest tool outputs / `(Assistant, Tool...)` turn groups first while preserving valid turn pairing, verified in an 8-step large-output stress test (`context_budget_caps_kb_and_read_outputs_and_prunes_oldest_turns_across_8_steps`).
+- **M2-6 Cheap `/api/status` (`crates/sovereign-llm/src/vram.rs`, `crates/sovereign/src/server.rs`, `crates/sovereign-safety/src/audit.rs`):**
+  - Switched `/api/status` to `audit.verify_incremental()` + 2s TTL `VramCache`, and added single-fsync `AuditLog::append_batch`; verified `status_endpoint_p95_under_50ms_with_10k_audit_events` (`p95 < 50 ms` over HTTP with 10,000 HMAC-chained events).
+- **M2-7 Tool-call reliability & 20-prompt battery (`crates/sovereign-types/src/lib.rs`, `crates/sovereign-llm/src/supervisor.rs`, `client.rs`, `crates/sovereign-agent/tests/demo_battery.rs`):**
+  - Added `--jinja` to `LlamaServerSupervisor::build_llama_args`, structured `tool_calls` on `ChatMessage` for multi-turn OpenAI serialization, explicit `make_xlsx`/`make_docx`/`make_pptx` nested JSON schemas, captured-output fixture tests (`captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants`), and `twenty_prompt_demo_battery_succeeds_without_context_overflow` (`20/20` passing).
+
 ## 13:01 C4-full (streaming `/api/chat`, `/api/approvals/{id}`, `/api/artifacts/{id}`, `sovereign chat`, Windows PID-reuse netmon fix) — DONE
 - Updated `crates/sovereign`:
   - `src/bots.rs` & `src/audit.rs` & `src/services.rs`: added `load_agent_personas`, `AgentAuditSink` impl for `AuditStore`, and `build_app_services` unifying `SqliteKbStore`, `IngestPipeline` (+ `SovereignVisionClient`), `GpuCoordinator`, `CoordinatorAgentLlm`, `ApprovalHub`, `ArtifactRegistry`, `ToolDependencies`, `SovereignOfficeWriter`, and `SovereignSandbox`.

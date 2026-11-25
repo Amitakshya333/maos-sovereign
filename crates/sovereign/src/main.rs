@@ -207,6 +207,9 @@ async fn cmd_chat(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     run_cfg.approval_timeout = services.approval_timeout;
+    run_cfg.context_token_budget = (cfg.runtime_context_size as usize)
+        .saturating_sub(2048)
+        .max(1024);
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancelSignal::new();
