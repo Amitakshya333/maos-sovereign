@@ -1,6 +1,20 @@
 # CORE Status
 
-Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core`.
+Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
+
+## 12:00 C4-skel — DONE (awaiting C1 & bots/*.toml merge for int-3)
+- Implemented `crates/sovereign` daemon & CLI skeleton on `dev/core` (synced with `main` @ `db16a81`):
+  - `src/config.rs`: config precedence (`--config` > `SOVEREIGN_CONFIG` > `./sovereign.toml` > defaults), canonical absolute `data_dir`, `--data-dir` / `MAOS_DATA_DIR`, and `kb_mode` (`fts_only` when no ONNX embedder is present).
+  - `src/bots.rs`: loads `bots/*.toml` in canonical roster order; degrades gracefully to empty roster + warning when `bots_dir` is absent.
+  - `src/audit.rs`: single-writer thread over `audit.jsonl` + atomic `audit.head` checkpoint (monotonic `seq` across restarts, tamper + tail-truncation verification; ready to delegate to `sovereign-safety` once C1 merges).
+  - `src/services.rs`: wires `SqliteKbStore` and `IngestPipeline` with optional Stage 0 `PdfiumExtractor` and `OarOcrEngine` (degrades cleanly when assets are absent).
+  - `src/server.rs`: `axum` HTTP/SSE daemon (`127.0.0.1:<port>`, `--lan` mode), constant-time Bearer auth (`401`), loopback `Host` & `Origin` checks (`403`, allowing Tauri origins and absent `Origin` for CLI/curl), CSP/security headers, `spawn_blocking` KB/ingest routes (`/api/kb/ingest` returning `failed_files` + `warnings`), `/api/health` (+ `/health`), `/api/status`, `/api/bots`, `/api/audit`, `/api/audit/verify`, `/api/netmon` (1 s daemon process-tree monitor), static `web-gui/dist` serving, and RAII `daemon.token` cleanup on shutdown.
+  - `src/main.rs`: `clap` CLI (`daemon`, `ingest`, `search`, `audit verify`, `status`, `chat` stub) preserving `workspace_links_all_crates`.
+  - `tests/daemon_tests.rs`: 6 integration tests covering auth (`401`), foreign `Host`/`Origin` (`403`), Tauri `Origin`, missing `bots_dir`, KB ingest/search with space path, audit tamper & tail truncation, token cleanup, and static GUI serving.
+- Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline` (**63 passed, 0 failed, 2 ignored**).
+
+### Requests
+- [to INGEST] Merge `C1` (`sovereign-safety`) + `bots/*.toml` when green so LEAD can swap `crates/sovereign/src/audit.rs` to `sovereign_safety` and run `scripts/e2e.ps1` for `int-3`.
 
 ## 10:16 int-1 merge & C4-skel — BLOCKED
 - Verified `C:\maos-sovereign-wt\core` is on `dev/core` at `196166a` (`m0`) with uncommitted `docs/status/core.md`; `main` / `int-1` is at `719a49d` (76 files changed, including INGEST I1–I5 crates and `web-gui/`).
