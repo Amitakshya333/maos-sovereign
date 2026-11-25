@@ -3,7 +3,7 @@ use crate::bots::BotPublic;
 use crate::config::SovereignConfig;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -13,6 +13,10 @@ use axum::{Json, Router};
 use futures_util::stream;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sovereign_agent::{
+    content_type_for_kind, run_agent_loop, AgentEvent, AgentLlm, AgentPersona, AgentRunConfig,
+    ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies,
+};
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
 use sovereign_kb::SqliteKbStore;
 use sovereign_llm::{query_vram_nvidia_smi, GpuCoordinator};
@@ -37,7 +41,13 @@ pub struct AppState {
     pub pipeline: Arc<IngestPipeline>,
     pub audit: Arc<AuditStore>,
     pub bots: Arc<Vec<BotPublic>>,
+    pub personas: Arc<Vec<AgentPersona>>,
     pub gpu: Option<Arc<GpuCoordinator>>,
+    pub agent_llm: Option<Arc<dyn AgentLlm>>,
+    pub approvals: Arc<ApprovalHub>,
+    pub artifacts: Arc<ArtifactRegistry>,
+    pub tool_deps: Arc<ToolDependencies>,
+    pub approval_timeout: Duration,
     pub netmon_snapshot: Arc<RwLock<NetmonSnapshot>>,
 }
 
@@ -152,7 +162,13 @@ pub struct AppServices {
     pub pipeline: Arc<IngestPipeline>,
     pub audit: Arc<AuditStore>,
     pub bots: Vec<BotPublic>,
+    pub personas: Vec<AgentPersona>,
     pub gpu: Option<Arc<GpuCoordinator>>,
+    pub agent_llm: Option<Arc<dyn AgentLlm>>,
+    pub approvals: Arc<ApprovalHub>,
+    pub artifacts: Arc<ArtifactRegistry>,
+    pub tool_deps: Arc<ToolDependencies>,
+    pub approval_timeout: Duration,
 }
 
 pub fn build_app_state(
@@ -174,7 +190,13 @@ pub fn build_app_state(
         pipeline: services.pipeline,
         audit: services.audit,
         bots: Arc::new(services.bots),
+        personas: Arc::new(services.personas),
         gpu: services.gpu,
+        agent_llm: services.agent_llm,
+        approvals: services.approvals,
+        artifacts: services.artifacts,
+        tool_deps: services.tool_deps,
+        approval_timeout: services.approval_timeout,
         netmon_snapshot: Arc::new(RwLock::new(NetmonSnapshot {
             root_pid,
             net_status: initial_net,
@@ -642,23 +664,193 @@ async fn get_netmon(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn post_chat() -> Sse<impl futures_util::Stream<Item = std::result::Result<Event, Infallible>>>
-{
+#[derive(Debug, Deserialize)]
+struct ChatRequestBody {
+    #[serde(default)]
+    bot: Option<String>,
+    message: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalDecisionBody {
+    allow: bool,
+}
+
+struct CancelOnDrop(CancelSignal);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn single_error_sse(code: &str, message: &str) -> Response {
     let payload = serde_json::json!({
-        "code": "unavailable",
-        "message": "LLM runtime and agent loop (C2/C3) are not yet enabled in C4-skel"
+        "code": code,
+        "message": message,
     });
     let ev = Event::default().event("error").data(payload.to_string());
-    let stream = stream::iter(vec![Ok(ev)]);
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let s = futures_util::StreamExt::boxed(stream::iter(vec![Ok::<_, Infallible>(ev)]));
+    Sse::new(s).keep_alive(KeepAlive::default()).into_response()
 }
 
-async fn post_approval(AxumPath(id): AxumPath<String>) -> Response {
-    api_error(StatusCode::NOT_FOUND, format!("approval_not_found: {id}"))
+fn agent_event_to_sse(ev: AgentEvent) -> Event {
+    match ev {
+        AgentEvent::Token { delta } => Event::default()
+            .event("token")
+            .data(serde_json::json!({ "delta": delta }).to_string()),
+        AgentEvent::ToolCall(tc) => Event::default()
+            .event("tool_call")
+            .data(serde_json::to_string(&tc).unwrap_or_else(|_| "{}".to_owned())),
+        AgentEvent::ApprovalRequired(req) => Event::default()
+            .event("approval_required")
+            .data(serde_json::to_string(&req).unwrap_or_else(|_| "{}".to_owned())),
+        AgentEvent::Artifact(art) => Event::default()
+            .event("artifact")
+            .data(serde_json::to_string(&art).unwrap_or_else(|_| "{}".to_owned())),
+        AgentEvent::Done {
+            summary,
+            model_used,
+            audit_seq,
+        } => Event::default().event("done").data(
+            serde_json::json!({
+                "summary": summary,
+                "model_used": model_used,
+                "audit_seq": audit_seq,
+            })
+            .to_string(),
+        ),
+        AgentEvent::Error { code, message } => Event::default().event("error").data(
+            serde_json::json!({
+                "code": code,
+                "message": message,
+            })
+            .to_string(),
+        ),
+    }
 }
 
-async fn get_artifact(AxumPath(id): AxumPath<String>) -> Response {
-    api_error(StatusCode::NOT_FOUND, format!("artifact_not_found: {id}"))
+async fn post_chat(State(state): State<AppState>, Json(body): Json<ChatRequestBody>) -> Response {
+    let message = body.message.trim().to_owned();
+    if message.is_empty() {
+        return single_error_sse("invalid_input", "chat message must not be empty");
+    }
+
+    let bot_id = body
+        .bot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lead");
+
+    let persona = if let Some(found) = state.personas.iter().find(|p| p.id == bot_id) {
+        found.clone()
+    } else if bot_id == "lead" && state.personas.is_empty() {
+        AgentPersona::default()
+    } else {
+        return single_error_sse("unknown_bot", &format!("unknown bot persona '{bot_id}'"));
+    };
+
+    let Some(llm) = state.agent_llm.clone() else {
+        return single_error_sse(
+            "unavailable",
+            "Local LLM runtime is not configured in sovereign.toml",
+        );
+    };
+
+    let mut run_cfg = AgentRunConfig::new(persona, message);
+    run_cfg.attachments = body.attachments;
+    run_cfg.approval_timeout = state.approval_timeout;
+
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancelSignal::new();
+    let cancel_guard = CancelOnDrop(cancel.clone());
+
+    tokio::spawn(run_agent_loop(
+        run_cfg,
+        llm,
+        Arc::clone(&state.tool_deps),
+        Arc::clone(&state.approvals),
+        state.audit.clone(),
+        event_tx,
+        cancel,
+    ));
+
+    let sse_stream = futures_util::StreamExt::boxed(stream::unfold(
+        (event_rx, Some(cancel_guard)),
+        |(mut rx, guard)| async move {
+            match rx.recv().await {
+                Some(ev) => Some((Ok::<_, Infallible>(agent_event_to_sse(ev)), (rx, guard))),
+                None => {
+                    drop(guard);
+                    None
+                }
+            }
+        },
+    ));
+    Sse::new(sse_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn post_approval(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ApprovalDecisionBody>,
+) -> Response {
+    match state.approvals.resolve(&id, body.allow) {
+        Ok(true) => Json(serde_json::json!({
+            "ok": true,
+            "id": id,
+            "decision": if body.allow { "allowed" } else { "denied" },
+        }))
+        .into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, format!("approval_not_found: {id}")),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn get_artifact(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    let artifacts = Arc::clone(&state.artifacts);
+    let id_clone = id.clone();
+    match tokio::task::spawn_blocking(move || artifacts.get_bytes(&id_clone)).await {
+        Ok(Ok(Some(loaded))) => {
+            let raw_name = Path::new(&loaded.metadata.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("artifact.bin");
+            let safe_name: String = raw_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .collect();
+            let filename = if safe_name.is_empty() {
+                "artifact.bin".to_owned()
+            } else {
+                safe_name
+            };
+            let content_type = content_type_for_kind(&loaded.metadata.kind);
+            let disp = format!("attachment; filename=\"{filename}\"");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(CONTENT_DISPOSITION, disp)
+                .body(Body::from(loaded.bytes))
+                .unwrap_or_else(|e| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("artifact response build failed: {e}"),
+                    )
+                })
+        }
+        Ok(Ok(None)) => api_error(StatusCode::NOT_FOUND, format!("artifact_not_found: {id}")),
+        Ok(Err(err)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("artifact read join failed: {err}"),
+        ),
+    }
 }
 
 async fn missing_gui_fallback() -> Response {
