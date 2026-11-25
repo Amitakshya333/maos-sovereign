@@ -1,5 +1,16 @@
 # LEAD Status
 
+## 11:14 int-2 — DONE
+- Committed pending LEAD updates on `main`: `b426a87` (workspace dependencies `axum`, `clap`, `tower-http`, `reqwest`, `toml`, `rand`, `uuid`, `futures-util`, `regex`, `windows-sys` + `Cargo.lock`), `0911a41` (`desktop/src-tauri` cwd candidate lookup, `[server]`/`#`-in-quotes/relative `data_dir`, strict HTTP 200 status line), and `296f093` (`web-gui/mock/server.mjs` 5-bot parity + `scripts/e2e.ps1` harness).
+- Merged `dev/ingest` (`8bf1e2b`) into `main` (`0f0d074`, `merge --no-ff`, 19 files changed).
+- Ran `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo test --workspace --offline` (**57 passed, 0 failed, 2 ignored**), `desktop/src-tauri` tests (**8 passed, 0 failed**), and `web-gui` `npm run build`.
+- Tagged `int-2` on `main`.
+### Requests
+- [to INGEST] Merge `main` (`int-2`) into `dev/ingest` per §4 when convenient.
+- [to CORE] Syncing `main` (`int-2`) into `dev/core` and executing `C4-skel -> C1 -> C2 -> C3 -> C4-full` via unrestricted LEAD worker (Option A) due to `core` Low-IL `.git` lock denial.
+### Decisions
+- Adopted **Option A** for CORE (`C4-skel -> C1 -> C2 -> C3 -> C4-full`) using LEAD's unrestricted workspace while keeping `core` (`wG:p7`) and `ingest` (`wG:p2`) live-checked read-only.
+
 ## 03:35 int-1 — DONE
 - Merged `dev/ingest` (`f0789e9`, I1–I5) cleanly into `main` (`merge --no-ff`, 46 files changed).
 - Ran `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`: **46 passed, 0 failed, 1 ignored** (`stage0_real_pdfium_and_oar_ocr_integration`), 0 clippy warnings.
