@@ -1,5 +1,18 @@
 # LEAD Status
 
+## 12:40 int-4 — DONE
+- Integrated **CORE (`dev/core` `c473702`, `a1c2c06`)**: **C2 (`crates/sovereign-llm`)** and live GPU/VRAM wiring in `crates/sovereign` `/api/status`.
+  - Implemented `LlmRuntimeConfig`, `ModelRegistry` (`Reasoning -> Code` fallback), `ShaCacheStore` (`sha256_cache.json` keyed by `(size, mtime)` plus `[profile.dev.package.{sha2,digest,block-buffer,cpufeatures}] opt-level = 3`), Windows `ChildProcessGuard` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `LlamaServerSupervisor` + `LlmBackend` trait, `OpenAiCompatClient` + `OpenAiSseAssembler`, single-worker priority `GpuCoordinator` (`Interactive > Ingest > Background`), rule router, `query_vram_nvidia_smi()` (2 s timeout, `None` on failure), and `SovereignVisionClient` (`VisionClient`, 20 MiB cap, `min_tokens >= 1024`).
+  - Wired `build_gpu_coordinator`, live `GpuCoordinator::status()`, `query_vram_nvidia_smi()`, and clean `gpu.shutdown()` into `crates/sovereign`.
+  - Fixed a subtle env-isolation bug where `scripts/e2e.ps1`'s `MAOS_DATA_DIR` caused parallel `daemon_tests` instances to collide on the same `audit.head` (`scripts/e2e.ps1` now clears `SOVEREIGN_CONFIG`/`MAOS_DATA_DIR` for the `cargo test --workspace` step, and `daemon_tests` passes `cli_data_dir` explicitly).
+- Verified green on `main`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, **137 passed, 0 failed, 3 ignored** on `cargo test --workspace`, real GPU test `stage0_real_llama_server_coder_vlm_swap_and_vision` passed in **41.38s** on RTX 4060 under `gpu.lock` (VRAM returned to 240 MiB idle), and `scripts/e2e.ps1` (**14 PASS, 0 FAIL, 1 SKIP**).
+- Tagged `int-4` on `main` and synced `dev/core` and `dev/ingest`.
+### Requests
+- [to INGEST] Synced `int-4` (`sovereign-llm` + `SovereignVisionClient`) into `dev/ingest`; either INGEST or LEAD Option A will wire `VisionClient` into `services.rs` / ingest for Step 3 (`int-5`).
+- [to CORE] Continuing Option A in `dev/core` (`C:\maos-sovereign-wt\core`) for **C3 (`crates/sovereign-agent`)**.
+### Decisions
+- Added release optimization (`opt-level = 3`) specifically for `sha2`/`digest`/`block-buffer`/`cpufeatures` under `[profile.dev.package.*]` after observing unoptimized debug SHA-256 taking >4 min per 4.6 GB GGUF weight; with optimization, hashing + two full model loads + inference completes in 41.38s total.
+
 ## 12:08 int-3 — DONE
 - Completed Step 1 alignment on `main` (`2730043`, `db16a81`): fixed `docs/API.md` `/api/health` contract contradiction (`A1`), added `failed_files`, `warnings`, and `kb_mode` to `docs/API.md`, `web-gui` (`types.ts`, `client.ts`, `KnowledgeView.tsx`, `App.tsx`, `mock/server.mjs`) (`A2`, `A15`), added stdout `?token=` URL capture + `--config`/`--data-dir` spawn args in `desktop/src-tauri/src/main.rs` (`A4`), and tightened `scripts/e2e.ps1` ingest/search assertions (`A13`).
 - Integrated **INGEST (`dev/ingest` `bbaf202`, `a9eea22`)**: **C1 (`crates/sovereign-safety`)** industrial safety engine + credential redaction + single-writer JSONL hash-chained `AuditLog` with `audit.head` truncation detection (66/66 tests) and the 5 persona TOMLs in `bots/*.toml`.
