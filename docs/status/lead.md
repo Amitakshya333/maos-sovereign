@@ -1,10 +1,16 @@
 # LEAD Status
 
-## M4 ONNX Hybrid KB, Reasoning GGUF & GitHub CI Alignment (`demo-rc3`) — DONE
-- Pushed `main` to `https://github.com/Amitakshya333/maos-sovereign.git`, passed `Web GUI` (Linux/macOS/Windows) and `Rust (windows-latest)` in CI run `45636150839`, and fixed remaining Ubuntu/macOS Rust 1.100 Clippy findings (`needless-bool` in `sovereign-ingest/src/pipeline.rs:628`, `dead_code` allowances on non-Windows/Linux helpers in `sovereign-netmon/src/lib.rs` & `sovereign-sandbox/src/lib.rs`).
-- Folded in `dev/ingest` (`7dd1932`: Linux IPv6 `/proc/net` `remote_address` + hardened `bwrap` confinement) and `claude` M4.1 quality improvements (`MAX_DELIVERABLE_NUDGES = 2` in `loop_runner.rs`, `DEFAULT_FTS_WEIGHT = 1.5` & `[embeddings].fts_weight` in `sovereign-kb`/`SovereignConfig`).
-- Post-final-edit gates passed: `cargo +1.100.0 fmt --all -- --check`, `cargo +1.100.0 clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo test --workspace --offline` (`187` pass, `0` fail, `6` ignored) + `desktop/src-tauri` (`10/10`), and `retrieval_eval --ignored` (`3/3` pass: `30/30` benchmark across `w=1.0..=5.0`, `top21/rec24` `setA` `8/10` vs `7/10` FTS-only).
-- Note on Linux SSH test host: existing `instabox-vm` (`ssh.instabox.sh:2222`) returned `Permission denied (publickey)`; awaiting user's Linux SSH host/key details for live Linux verification.
+## M4 ONNX Hybrid KB, Reasoning GGUF, GitHub CI & `demo-rc3` Sign-Off — DONE
+- Merged `dev/core` (`f4b7395` -> `ff73c22`, `2bb95ba` -> `84fe936`) to `main`: macOS `sovereign-sandbox` & `sovereign-netmon` test alignment (`84fe936`) and held-out `retrieval_eval` update (`30/30` ONNX MiniLM, `7/10` `real_industrial_held_out`, `5/10` vs `4/10` FTS-only on `real_onnx_minilm_held_out`, `2/2` ignored tests pass).
+- GitHub Actions 3-OS CI (`main @ 84fe936`, run `45655276639`): **6/6 green** (`Rust` + `Web GUI` across `windows-latest`, `ubuntu-latest`, `macos-latest`).
+- Live Linux verification on `box-23a059` (`/data/workspace/maos-sovereign` @ `84fe936`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` passed (**182 passed, 0 failed, 5 ignored**).
+- Windows local post-M4 verification:
+  - `cargo test --workspace --offline` (`main @ 84fe936`): **187 passed, 0 failed, 5 ignored**; `desktop/src-tauri` (`ff73c22`): **10 passed, 0 failed**; `web-gui/dist` built (`165.07 kB` JS, `6.24 kB` CSS).
+  - `stage0_real_llama_server_coder_vlm_swap_and_vision --offline -- --ignored`: **1/1 passed** (`63.27s`, `ff73c22`).
+  - `scripts/e2e.ps1 -WithGpuChat` (`ff73c22`): **17/17 PASS** (`qwen2.5-7b-instruct`, `art_xlsx_9a3b1d6cac` 7438 B, VRAM `5426/8188MB`, `audit_seq=13`).
+  - `scripts/demo-rehearsal.ps1 -Runs 3 -LiveBattery` (`84fe936`): `-LiveBattery` **19/20 passed** (`01_p12_kb` failed with unexpected `make_xlsx` approval); rehearsal **3/3 PASS** (`327.05s`, `64.95s`, `66.77s`; VRAM `5400->519MB` clean unload; grounded `.docx`/`.xlsx`/`.pptx` on all 3 runs).
+  - Live Tauri desktop smoke (`maos-sovereign-desktop.exe` auto-spawning `sovereign.exe` in isolated temp config): `MainWindowTitle='MAOS Sovereign'`, `/api/health` 200, `/api/status` (`kb_mode=hybrid`, `audit_ok=true`, `net=clean`), `/api/bots` 200, `/` serving `web-gui/dist/index.html`, clean process & temp teardown.
+- Tagged `demo-rc3` (feature freeze: bug fixes & M7 installer/packaging integration only after `demo-rc3`).
 
 ## 18:16 demo-rc2 (Claude Review A1–A12 Hardening & Desktop Smoke) — DONE
 - Completed all local/offline A1–A12 hardening items from `claude_demo_rc1_review.md` (`dev/core` -> `main`):
