@@ -1,10 +1,15 @@
 import type {
+  ApprovalItem,
+  ArtifactItem,
   AuditEvent,
   AuditVerifyResult,
   BotPersona,
   DaemonStatus,
+  HealthResponse,
   IngestResponse,
   KbHit,
+  KbStatus,
+  ModelsResponse,
   NetmonSnapshot,
 } from '../types';
 
@@ -73,6 +78,10 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export async function fetchHealth(): Promise<HealthResponse> {
+  return apiJson<HealthResponse>('/api/health');
+}
+
 export async function fetchStatus(): Promise<DaemonStatus> {
   return apiJson<DaemonStatus>('/api/status');
 }
@@ -82,12 +91,48 @@ export async function fetchBots(): Promise<BotPersona[]> {
   return data.bots;
 }
 
+export async function fetchApprovals(): Promise<ApprovalItem[]> {
+  const data = await apiJson<{ pending: ApprovalItem[] }>('/api/approvals');
+  return data.pending ?? [];
+}
+
 export async function submitApproval(id: string, allow: boolean): Promise<void> {
   await apiJson(`/api/approvals/${encodeURIComponent(id)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ allow }),
   });
+}
+
+export async function fetchArtifacts(): Promise<ArtifactItem[]> {
+  const data = await apiJson<{ artifacts: ArtifactItem[] }>('/api/artifacts');
+  return data.artifacts ?? [];
+}
+
+export async function downloadArtifact(id: string, filename: string): Promise<void> {
+  const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(`Artifact download failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function fetchModels(): Promise<ModelsResponse> {
+  return apiJson<ModelsResponse>('/api/models');
+}
+
+export async function fetchKbStatus(): Promise<KbStatus> {
+  return apiJson<KbStatus>('/api/kb/status');
 }
 
 export async function searchKb(query: string, limit = 20): Promise<KbHit[]> {
@@ -118,24 +163,6 @@ export async function verifyAudit(): Promise<AuditVerifyResult> {
   return apiJson<AuditVerifyResult>('/api/audit/verify');
 }
 
-export async function downloadArtifact(id: string, filename: string): Promise<void> {
-  const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, {
-    headers: authHeaders(),
-  });
-  if (!res.ok) {
-    throw new Error(`Artifact download failed (${res.status})`);
-  }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-}
-
 export interface StreamHandlers {
   onToken: (delta: string) => void;
   onToolCall: (tc: { id: string; name: string; arguments: Record<string, unknown> }) => void;
@@ -145,12 +172,7 @@ export interface StreamHandlers {
     args: Record<string, unknown>;
     risk: string;
   }) => void;
-  onArtifact: (art: {
-    id: string;
-    kind: 'xlsx' | 'docx' | 'pptx' | 'png' | 'text';
-    path: string;
-    sha256: string;
-  }) => void;
+  onArtifact: (art: ArtifactItem) => void;
   onDone: (meta: { summary?: string; model_used?: string; audit_seq?: number }) => void;
   onError: (err: { code?: string; message: string }) => void;
 }
@@ -160,11 +182,13 @@ export async function streamChat(
   message: string,
   attachments: string[],
   handlers: StreamHandlers,
+  signal?: AbortSignal,
 ): Promise<void> {
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ bot, message, attachments }),
+    signal,
   });
 
   if (!res.ok || !res.body) {
@@ -217,7 +241,7 @@ export async function streamChat(
       case 'artifact':
         handlers.onArtifact({
           id: String(payload.id ?? ''),
-          kind: (payload.kind as 'xlsx' | 'docx' | 'pptx' | 'png' | 'text') ?? 'text',
+          kind: (payload.kind as ArtifactItem['kind']) ?? 'text',
           path: String(payload.path ?? ''),
           sha256: String(payload.sha256 ?? ''),
         });

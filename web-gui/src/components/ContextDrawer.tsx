@@ -1,0 +1,196 @@
+import React, { useState } from 'react';
+import { useSession } from '../api/sessionStore';
+import { CloseIcon, TerminalIcon } from './icons';
+
+interface ContextDrawerProps {
+  isOpen: boolean;
+  onToggle: () => void;
+}
+
+export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }) => {
+  const [activeTab, setActiveTab] = useState<'events' | 'models' | 'network'>('events');
+  const { auditEvents, sseEvents, modelsData, status, netmon, pendingApprovals } = useSession();
+
+  const combinedEvents = [
+    ...sseEvents.map((ev) => ({
+      id: ev.id,
+      seqLabel: 'SSE',
+      type: ev.kind,
+      detail: ev.detail,
+    })),
+    ...[...auditEvents]
+      .reverse()
+      .slice(0, 40)
+      .map((ev) => ({
+        id: `audit-${ev.seq}`,
+        seqLabel: `#${String(ev.seq).padStart(4, '0')}`,
+        type: String(ev.event.kind ?? 'audit_event'),
+        detail: JSON.stringify(ev.event),
+      })),
+  ].slice(0, 60);
+
+  return (
+    <section
+      className={`app-context-drawer ${isOpen ? '' : 'collapsed'}`}
+      aria-label="Telemetry and Audit Drawer"
+      role="region"
+      data-testid="context-drawer"
+    >
+      <div className="drawer-header">
+        <div className="drawer-tabs">
+          <button
+            type="button"
+            className={`drawer-tab ${activeTab === 'events' ? 'active' : ''}`}
+            onClick={() => setActiveTab('events')}
+            data-testid="drawer-tab-events"
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <TerminalIcon size={12} />
+              Audit &amp; SSE Events ({combinedEvents.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`drawer-tab ${activeTab === 'models' ? 'active' : ''}`}
+            onClick={() => setActiveTab('models')}
+            data-testid="drawer-tab-models"
+          >
+            Models &amp; VRAM ({modelsData?.models.length ?? 0})
+          </button>
+          <button
+            type="button"
+            className={`drawer-tab ${activeTab === 'network' ? 'active' : ''}`}
+            onClick={() => setActiveTab('network')}
+            data-testid="drawer-tab-network"
+          >
+            Network &amp; Approvals ({pendingApprovals.length})
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onToggle}
+          title="Close Context Drawer (Ctrl+J or Alt+C)"
+          aria-label="Close Context Drawer"
+          style={{ width: 24, height: 24 }}
+        >
+          <CloseIcon size={14} />
+        </button>
+      </div>
+
+      <div className="drawer-content">
+        {activeTab === 'events' && (
+          <div>
+            {combinedEvents.length === 0 ? (
+              <div className="text-muted" style={{ padding: '10px 4px' }}>
+                No audit or SSE session events recorded yet.
+              </div>
+            ) : (
+              combinedEvents.map((row) => (
+                <div key={row.id} className="event-row">
+                  <span className="event-seq">{row.seqLabel}</span>
+                  <span className="event-type">{row.type}</span>
+                  <span className="event-detail" title={row.detail}>
+                    {row.detail}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {activeTab === 'models' && (
+          <div className="table-responsive">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Model ID</th>
+                  <th>Role</th>
+                  <th>MMProj</th>
+                  <th>Residency</th>
+                  <th>VRAM Usage</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!modelsData || modelsData.models.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="text-muted">
+                      No LLM roles configured in sovereign.toml yet.
+                    </td>
+                  </tr>
+                ) : (
+                  modelsData.models.map((m) => (
+                    <tr key={`${m.role}-${m.id}`}>
+                      <td className="font-mono">{m.id}</td>
+                      <td>{m.role}</td>
+                      <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
+                      <td>
+                        <span className={`status-tag ${m.resident ? 'status-active' : ''}`}>
+                          {m.resident ? 'RESIDENT' : 'UNLOADED'}
+                        </span>
+                      </td>
+                      <td className="font-mono">
+                        {status?.vram_used_mb != null && status?.vram_total_mb != null
+                          ? `${status.vram_used_mb} / ${status.vram_total_mb} MiB`
+                          : 'N/A'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {activeTab === 'network' && (
+          <div className="table-responsive">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th>Status</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td className="font-mono">netmon</td>
+                  <td>
+                    <span
+                      className={`status-tag ${
+                        netmon?.net_status.status === 'clean'
+                          ? 'status-done'
+                          : netmon?.net_status.status === 'violation'
+                            ? 'status-failed'
+                            : 'status-pending'
+                      }`}
+                    >
+                      {netmon ? netmon.net_status.status.toUpperCase() : 'UNAVAILABLE'}
+                    </span>
+                  </td>
+                  <td className="font-mono">
+                    {netmon
+                      ? `root_pid=${netmon.root_pid}, observations=${netmon.observations.length}`
+                      : 'Waiting for daemon netmon snapshot'}
+                  </td>
+                </tr>
+                {pendingApprovals.map((apr) => (
+                  <tr key={apr.id}>
+                    <td className="font-mono">{apr.id}</td>
+                    <td>
+                      <span className="status-tag status-pending">APPROVAL</span>
+                    </td>
+                    <td className="font-mono">
+                      {apr.tool} (risk: {apr.risk})
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};

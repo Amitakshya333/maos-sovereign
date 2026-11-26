@@ -1,4 +1,13 @@
-export type ActiveTab = 'chat' | 'knowledge' | 'monitor';
+export type ActiveView =
+  | 'chat'
+  | 'cockpit'
+  | 'evidence'
+  | 'knowledge'
+  | 'approvals'
+  | 'artifacts'
+  | 'models'
+  | 'audit'
+  | 'monitor';
 
 export type ModelRole = 'reasoning' | 'code' | 'vision';
 
@@ -12,6 +21,12 @@ export interface SocketObservation {
   protocol: string;
   local_addr: string;
   remote_addr: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  mode: string;
 }
 
 export interface DaemonStatus {
@@ -68,6 +83,37 @@ export interface ChatThreadMessage {
   meta?: string;
 }
 
+export interface LiveSessionRun {
+  id: string;
+  botId: string;
+  prompt: string;
+  startedAt: string;
+  finishedAt?: string;
+  status: 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled';
+  toolCalls: ToolCallItem[];
+  approvals: ApprovalItem[];
+  artifacts: ArtifactItem[];
+  modelUsed?: string;
+  auditSeq?: number;
+  error?: string;
+}
+
+export interface SessionEventEntry {
+  id: string;
+  ts: string;
+  source: 'sse' | 'audit' | 'ui';
+  kind: string;
+  detail: string;
+}
+
+export interface KbStatus {
+  kb_mode: string;
+  doc_count: number;
+  chunk_count: number;
+  vector_count: number;
+  requires_review_count: number;
+}
+
 export interface KbHit {
   doc_id: string;
   chunk_id: string;
@@ -119,4 +165,21 @@ export interface NetmonSnapshot {
   root_pid: number;
   net_status: NetStatus;
   observations: SocketObservation[];
+}
+
+export interface ConfiguredModelInfo {
+  id: string;
+  role: ModelRole;
+  has_mmproj: boolean;
+  resident: boolean;
+  size_bytes: number | null;
+}
+
+export interface ModelsResponse {
+  models: ConfiguredModelInfo[];
+  model_resident: string | null;
+  model_role: ModelRole | null;
+  gpu_queue_depth: number;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
 }
