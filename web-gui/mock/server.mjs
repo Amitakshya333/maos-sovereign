@@ -234,6 +234,57 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { bots: BOTS });
   }
 
+  if (req.method === 'GET' && path === '/api/models') {
+    return sendJson(res, 200, {
+      models: [
+        {
+          id: 'qwen3.5-27b (mock)',
+          role: 'reasoning',
+          has_mmproj: false,
+          resident: false,
+          size_bytes: 18500000000,
+        },
+        {
+          id: 'qwen2.5-coder-7b (mock)',
+          role: 'code',
+          has_mmproj: false,
+          resident: true,
+          size_bytes: 4700000000,
+        },
+      ],
+      model_resident: 'qwen2.5-coder-7b (mock)',
+      model_role: 'code',
+      gpu_queue_depth: 0,
+      vram_used_mb: 5824,
+      vram_total_mb: 8188,
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/kb/status') {
+    return sendJson(res, 200, {
+      kb_mode: 'fts_only',
+      doc_count: KB_DOCS.length,
+      chunk_count: KB_DOCS.length,
+      vector_count: 0,
+      requires_review_count: KB_DOCS.filter((d) => d.requires_review).length,
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/approvals') {
+    const pending = Array.from(PENDING_APPROVALS.values()).map((entry) => entry.req);
+    return sendJson(res, 200, { pending });
+  }
+
+  if (req.method === 'GET' && path === '/api/artifacts') {
+    const artifacts = Array.from(ARTIFACTS.values()).map((art) => ({
+      id: art.id,
+      kind: art.kind,
+      path: art.path,
+      sha256: crypto.createHash('sha256').update(art.body).digest('hex'),
+    }));
+    return sendJson(res, 200, { artifacts });
+  }
+
   if (req.method === 'GET' && path === '/api/kb/search') {
     const q = (url.searchParams.get('q') ?? '').toLowerCase();
     const limit = Number(url.searchParams.get('limit') ?? 10);
@@ -299,10 +350,10 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req).catch(() => ({ allow: false }));
     const allow = Boolean(body.allow);
     appendAudit({ kind: 'approval_decision', id, allow });
-    const resolver = PENDING_APPROVALS.get(id);
-    if (resolver) {
+    const pending = PENDING_APPROVALS.get(id);
+    if (pending) {
       PENDING_APPROVALS.delete(id);
-      resolver(allow);
+      pending.resolve(allow);
     }
     return sendJson(res, 200, {
       ok: true,
@@ -334,21 +385,25 @@ const server = http.createServer(async (req, res) => {
 
     if (needApproval && url.searchParams.get('no_wait') !== '1') {
       const aprId = `apr_${Date.now()}`;
-      writeSse(res, 'approval_required', {
+      const aprReq = {
         id: aprId,
         tool: 'write_file',
         args: { path: 'artifacts/p12_vibration_summary.txt' },
         risk: 'medium',
-      });
+      };
+      writeSse(res, 'approval_required', aprReq);
 
       const decision = await new Promise((resolve) => {
         const timer = setTimeout(() => {
           PENDING_APPROVALS.delete(aprId);
           resolve(false);
         }, 12000);
-        PENDING_APPROVALS.set(aprId, (allow) => {
-          clearTimeout(timer);
-          resolve(allow);
+        PENDING_APPROVALS.set(aprId, {
+          req: aprReq,
+          resolve: (allow) => {
+            clearTimeout(timer);
+            resolve(allow);
+          },
         });
       });
 

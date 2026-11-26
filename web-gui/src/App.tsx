@@ -7,9 +7,14 @@ import { NavigationSidebar } from './components/NavigationSidebar';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
+import { ApprovalsView } from './views/ApprovalsView';
+import { ArtifactsView } from './views/ArtifactsView';
 import { AuditView } from './views/AuditView';
 import { ChatView } from './views/ChatView';
+import { CockpitView } from './views/CockpitView';
+import { EvidenceView } from './views/EvidenceView';
 import { KnowledgeView } from './views/KnowledgeView';
+import { ModelsView } from './views/ModelsView';
 import { MonitorView } from './views/MonitorView';
 
 const VALID_VIEWS: readonly ActiveView[] = VIEW_NAV_ITEMS.map((v) => v.id);
@@ -130,22 +135,14 @@ export function App() {
         <div className="app-center">
           <main className="app-workspace" role="main">
             {activeView === 'chat' && <ChatView />}
+            {activeView === 'cockpit' && <CockpitView />}
             {activeView === 'knowledge' && <KnowledgeView />}
             {activeView === 'monitor' && <MonitorView />}
             {activeView === 'audit' && <AuditView />}
-            {activeView !== 'chat' &&
-              activeView !== 'knowledge' &&
-              activeView !== 'monitor' &&
-              activeView !== 'audit' && (
-              <div className="view-container">
-                <div className="state-box">
-                  <div className="state-title">{activeView.toUpperCase()} View Staging</div>
-                  <p className="state-message">
-                    Porting in next stage against real daemon endpoints.
-                  </p>
-                </div>
-              </div>
-            )}
+            {activeView === 'evidence' && <EvidenceView />}
+            {activeView === 'approvals' && <ApprovalsView />}
+            {activeView === 'artifacts' && <ArtifactsView />}
+            {activeView === 'models' && <ModelsView />}
           </main>
 
           <ContextDrawer

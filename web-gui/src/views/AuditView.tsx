@@ -249,10 +249,10 @@ export const AuditView: React.FC = () => {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 64 }}>Seq</th>
-                  <th style={{ width: 170 }}>Kind</th>
-                  <th style={{ width: 190 }}>Timestamp</th>
-                  <th style={{ width: 140 }}>Hash</th>
+                  <th>Seq</th>
+                  <th>Kind</th>
+                  <th>Timestamp</th>
+                  <th>Hash</th>
                   <th>Payload (Redacted)</th>
                 </tr>
               </thead>
@@ -266,12 +266,12 @@ export const AuditView: React.FC = () => {
                       style={{ cursor: 'pointer' }}
                       data-testid={`audit-row-${ev.seq}`}
                     >
-                      <td className="font-mono">#{ev.seq}</td>
-                      <td>
+                      <td className="font-mono" style={{ whiteSpace: 'nowrap' }}>#{ev.seq}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <span className="badge">{kind}</span>
                       </td>
-                      <td className="font-mono text-muted">{ev.ts}</td>
-                      <td className="font-mono text-dim" title={ev.hash}>
+                      <td className="font-mono text-muted" style={{ whiteSpace: 'nowrap' }}>{ev.ts}</td>
+                      <td className="font-mono text-dim" style={{ whiteSpace: 'nowrap' }} title={ev.hash}>
                         {truncateHash(ev.hash, 14)}
                       </td>
                       <td className="font-mono text-muted" style={{ maxWidth: 420, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
