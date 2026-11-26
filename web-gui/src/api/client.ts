@@ -114,7 +114,15 @@ export async function downloadArtifact(id: string, filename: string): Promise<vo
     headers: authHeaders(),
   });
   if (!res.ok) {
-    throw new Error(`Artifact download failed (${res.status})`);
+    const body = await res.text().catch(() => '');
+    let detail = body || res.statusText;
+    try {
+      const parsed = JSON.parse(body) as { error?: string; message?: string };
+      detail = parsed.error?.trim() || parsed.message?.trim() || detail;
+    } catch {
+      // plain text fallback
+    }
+    throw new Error(`HTTP ${res.status}: ${detail}`);
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -200,6 +208,7 @@ export async function streamChat(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawTerminal = false;
 
   const dispatchFrame = (frame: string) => {
     let eventName = 'message';
@@ -247,6 +256,7 @@ export async function streamChat(
         });
         break;
       case 'done':
+        sawTerminal = true;
         handlers.onDone({
           summary: payload.summary ? String(payload.summary) : undefined,
           model_used: payload.model_used ? String(payload.model_used) : undefined,
@@ -254,6 +264,7 @@ export async function streamChat(
         });
         break;
       case 'error':
+        sawTerminal = true;
         handlers.onError({
           code: payload.code ? String(payload.code) : undefined,
           message: String(payload.message ?? 'Unknown error'),
@@ -264,7 +275,10 @@ export async function streamChat(
 
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
     const parts = buffer.split(/\r?\n\r?\n/);
     buffer = parts.pop() ?? '';
@@ -274,5 +288,11 @@ export async function streamChat(
   }
   if (buffer.trim()) {
     dispatchFrame(buffer);
+  }
+  if (!sawTerminal && !signal?.aborted) {
+    handlers.onError({
+      code: 'stream_closed',
+      message: 'Chat SSE stream ended unexpectedly before completion.',
+    });
   }
 }

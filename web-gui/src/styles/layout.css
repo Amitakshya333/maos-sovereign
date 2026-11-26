@@ -150,11 +150,17 @@
   background-color: var(--surface-hover);
 }
 
+.icon-btn.active {
+  color: var(--text);
+  background-color: var(--surface-elevated);
+}
+
 /* Auth Token Bar */
 .token-banner {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 8px 14px;
   background: var(--surface-elevated);
   border-bottom: 1px solid var(--status-amber);
@@ -262,6 +268,8 @@
 
 .app-sidebar.collapsed {
   margin-left: calc(-1 * var(--sidebar-width));
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .sidebar-header {
@@ -711,6 +719,8 @@
   height: 0;
   min-height: 0;
   border-top: none;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .drawer-header {
@@ -1163,22 +1173,116 @@
   color: var(--text-muted);
 }
 
+.cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) 1fr;
+  gap: 16px;
+  min-width: 0;
+}
+
+.evidence-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 12px;
+  min-width: 0;
+}
+
+.form-row-responsive {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
 @media (max-width: 1150px) {
   .kbd-hint {
     display: none;
   }
 }
 
+@media (max-width: 960px) {
+  .cockpit-grid,
+  .evidence-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 900px) {
+  .app-header {
+    height: auto;
+    min-height: var(--header-height);
+    flex-wrap: wrap;
+    white-space: normal;
+    padding: 6px 10px;
+    gap: 6px 8px;
+  }
+  .header-brand {
+    flex: 1 1 auto;
+  }
+  .header-actions {
+    order: 2;
+  }
+  .header-status-group {
+    order: 3;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .status-badge {
+    max-width: 100%;
+  }
   .app-sidebar {
+    position: absolute;
+    left: var(--activity-bar-width);
+    top: 0;
+    bottom: 0;
+    z-index: 20;
+    margin-left: 0;
+    box-shadow: 6px 0 24px rgba(0, 0, 0, 0.7);
+  }
+  .app-sidebar.collapsed {
+    display: none;
+    margin-left: 0;
+  }
+  .app-status-bar {
+    height: auto;
+    min-height: var(--status-bar-height);
+    flex-wrap: wrap;
+    white-space: normal;
+    padding: 4px 10px;
+    gap: 4px 10px;
+  }
+  .status-section {
+    flex-wrap: wrap;
+    white-space: normal;
+    gap: 4px 10px;
+  }
+  .status-section-mid {
+    justify-content: flex-start;
+  }
+  .status-divider {
     display: none;
   }
   .chat-layout {
     grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(260px, 1fr);
+    overflow-y: auto;
   }
   .bot-roster {
-    max-height: 180px;
+    max-height: 170px;
     border-right: none;
     border-bottom: 1px solid var(--border);
+  }
+  .view-container {
+    padding: 14px 12px;
+  }
+}
+
+@media (max-width: 720px) {
+  .form-row-responsive {
+    flex-wrap: wrap;
+  }
+  .form-row-responsive .input {
+    min-width: 180px;
   }
 }

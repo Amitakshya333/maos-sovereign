@@ -61,7 +61,7 @@ export interface ApprovalItem {
   tool: string;
   args: Record<string, unknown>;
   risk: string;
-  decision?: 'allowed' | 'denied';
+  decision?: 'allowed' | 'denied' | 'expired';
   submitting?: boolean;
 }
 

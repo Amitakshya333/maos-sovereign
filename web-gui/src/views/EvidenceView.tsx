@@ -138,7 +138,7 @@ export const EvidenceView: React.FC = () => {
       {tab !== 'artifacts' && (
         <section className="mc-card">
           <form
-            className="row"
+            className="form-row-responsive"
             onSubmit={(e) => {
               e.preventDefault();
               void runSearch(query);
@@ -196,7 +196,7 @@ export const EvidenceView: React.FC = () => {
               );
             }
             return (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginTop: 12 }}>
+              <div className="evidence-grid">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                   {list.map((h) => (
                     <button
@@ -308,9 +308,11 @@ export const EvidenceView: React.FC = () => {
                             className="btn-secondary"
                             onClick={() => {
                               setDownloadError(null);
-                              downloadArtifact(art.id, fname).catch((e) =>
-                                setDownloadError(e instanceof Error ? e.message : String(e)),
-                              );
+                              downloadArtifact(art.id, fname).catch((e) => {
+                                const msg = e instanceof Error ? e.message : String(e);
+                                if (msg.includes('HTTP 401')) markAuthRequired(msg);
+                                setDownloadError(msg);
+                              });
                             }}
                           >
                             Download

@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { fetchAudit } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, CockpitIcon, RefreshIcon } from '../components/icons';
-import type { AuditEvent } from '../types';
+import type { AuditEvent, LiveSessionRun } from '../types';
 
 interface ReconstructedStep {
   seq: number;
@@ -168,35 +167,101 @@ function formatRunsFromAudit(auditEvents: AuditEvent[]): ReconstructedRun[] {
   return Array.from(map.values()).reverse();
 }
 
+function liveRunToReconstructed(lr: LiveSessionRun, canAbort: boolean): ReconstructedRun {
+  const steps: ReconstructedStep[] = [];
+  let seq = 1;
+  for (const tc of lr.toolCalls) {
+    steps.push({
+      seq: seq++,
+      ts: lr.startedAt,
+      kind: 'sse_tool_call',
+      label: `Tool call: ${tc.name}`,
+      detail: JSON.stringify(tc.arguments),
+      statusClass: 'status-active',
+    });
+  }
+  for (const apr of lr.approvals) {
+    const decision = apr.decision ?? 'pending';
+    steps.push({
+      seq: seq++,
+      ts: lr.startedAt,
+      kind: 'sse_approval',
+      label: `Approval (${decision}): ${apr.tool}`,
+      detail: `id=${apr.id} risk=${apr.risk}`,
+      statusClass:
+        decision === 'allowed'
+          ? 'status-done'
+          : decision === 'denied'
+            ? 'status-failed'
+            : 'status-pending',
+    });
+  }
+  for (const art of lr.artifacts) {
+    steps.push({
+      seq: seq++,
+      ts: lr.finishedAt ?? lr.startedAt,
+      kind: 'sse_artifact',
+      label: `Artifact (${art.kind}): ${art.id}`,
+      detail: art.path,
+      statusClass: 'status-done',
+    });
+  }
+  if (lr.status === 'failed' && lr.error) {
+    steps.push({
+      seq: seq++,
+      ts: lr.finishedAt ?? lr.startedAt,
+      kind: 'sse_error',
+      label: 'Run failed',
+      detail: lr.error,
+      statusClass: 'status-failed',
+    });
+  }
+
+  return {
+    runId: lr.id,
+    bot: lr.botId,
+    role: 'sse',
+    prompt: lr.prompt,
+    status: lr.status,
+    startedAt: lr.startedAt,
+    finishedAt: lr.finishedAt,
+    modelUsed: lr.modelUsed,
+    error: lr.error,
+    artifactIds: lr.artifacts.map((a) => a.id),
+    steps,
+    liveAbortable:
+      canAbort && (lr.status === 'running' || lr.status === 'waiting_approval'),
+  };
+}
+
 export const CockpitView: React.FC = () => {
   const {
-    auditEvents: cachedAudit,
+    auditEvents,
+    auditError,
+    telemetryLoaded,
     runs: liveRuns,
     status,
     pendingApprovals,
-    abortControllerRef,
-    markAuthRequired,
+    chatSending,
+    stopChatRun,
+    refreshAudit,
   } = useSession();
 
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>(cachedAudit);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
 
   const loadRuns = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setRefreshing(true);
+    setLocalError(null);
     try {
-      const evs = await fetchAudit(0);
-      setAuditEvents(evs);
+      await refreshAudit();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
-      setError(msg);
+      setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  }, [markAuthRequired]);
+  }, [refreshAudit]);
 
   useEffect(() => {
     void loadRuns();
@@ -204,32 +269,48 @@ export const CockpitView: React.FC = () => {
 
   const combinedRuns = useMemo<ReconstructedRun[]>(() => {
     const audited = formatRunsFromAudit(auditEvents);
-    const activeLive = liveRuns
-      .filter((lr) => lr.status === 'running' || lr.status === 'waiting_approval')
-      .map<ReconstructedRun>((lr) => ({
-        runId: lr.id,
-        bot: lr.botId,
-        role: 'live',
-        prompt: lr.prompt,
-        status: lr.status,
-        startedAt: lr.startedAt,
-        finishedAt: lr.finishedAt,
-        modelUsed: lr.modelUsed,
-        error: lr.error,
-        artifactIds: lr.artifacts.map((a) => a.id),
-        steps: lr.toolCalls.map((tc, i) => ({
-          seq: i + 1,
-          ts: lr.startedAt,
-          kind: 'sse_tool_call',
-          label: `Tool call: ${tc.name}`,
-          detail: JSON.stringify(tc.arguments),
-          statusClass: 'status-active',
-        })),
-        liveAbortable: Boolean(abortControllerRef.current),
-      }));
+    const matchedAuditIndices = new Set<number>();
+    const unmatchedLive: ReconstructedRun[] = [];
 
-    return [...activeLive, ...audited];
-  }, [auditEvents, liveRuns, abortControllerRef]);
+    for (const lr of liveRuns) {
+      let matchIdx = -1;
+      if (typeof lr.auditSeq === 'number' && lr.auditSeq > 0) {
+        matchIdx = audited.findIndex(
+          (ar, idx) =>
+            !matchedAuditIndices.has(idx) &&
+            ar.steps.some((s) => s.seq === lr.auditSeq),
+        );
+      }
+      if (matchIdx === -1) {
+        const lrMs = Date.parse(lr.startedAt);
+        matchIdx = audited.findIndex((ar, idx) => {
+          if (matchedAuditIndices.has(idx)) return false;
+          if (ar.bot !== lr.botId || ar.prompt !== lr.prompt) return false;
+          const arMs = Date.parse(ar.startedAt);
+          if (Number.isNaN(lrMs) || Number.isNaN(arMs)) return true;
+          return Math.abs(arMs - lrMs) < 30_000;
+        });
+      }
+
+      if (matchIdx !== -1) {
+        matchedAuditIndices.add(matchIdx);
+        if (
+          chatSending &&
+          (lr.status === 'running' || lr.status === 'waiting_approval') &&
+          (audited[matchIdx].status === 'running' ||
+            audited[matchIdx].status === 'waiting_approval')
+        ) {
+          audited[matchIdx] = { ...audited[matchIdx], liveAbortable: true };
+        }
+      } else {
+        unmatchedLive.push(liveRunToReconstructed(lr, chatSending));
+      }
+    }
+
+    return [...unmatchedLive, ...audited].sort((a, b) =>
+      b.startedAt.localeCompare(a.startedAt),
+    );
+  }, [auditEvents, liveRuns, chatSending]);
 
   useEffect(() => {
     if (combinedRuns.length > 0 && !combinedRuns.some((r) => r.runId === selectedRunId)) {
@@ -238,6 +319,8 @@ export const CockpitView: React.FC = () => {
   }, [combinedRuns, selectedRunId]);
 
   const activeRun = combinedRuns.find((r) => r.runId === selectedRunId) ?? combinedRuns[0] ?? null;
+  const error = localError ?? auditError;
+  const loading = refreshing || (!telemetryLoaded && auditEvents.length === 0);
 
   const badgeClass = (st: ReconstructedRun['status']) => {
     if (st === 'completed') return 'status-done';
@@ -259,12 +342,12 @@ export const CockpitView: React.FC = () => {
           type="button"
           className="btn-secondary"
           onClick={() => void loadRuns()}
-          disabled={loading}
+          disabled={refreshing}
           data-testid="cockpit-refresh-btn"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <RefreshIcon size={14} />
-            {loading ? 'Refreshing…' : 'Refresh'}
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </span>
         </button>
       </div>
@@ -282,7 +365,7 @@ export const CockpitView: React.FC = () => {
         </div>
         <div className="metric-card">
           <span className="metric-label">GPU Queue Depth</span>
-          <span className="metric-value">{status?.gpu_queue_depth ?? 0}</span>
+          <span className="metric-value">{status ? status.gpu_queue_depth : '--'}</span>
           <span className="metric-sub">Single-worker GPU slot</span>
         </div>
         <div className="metric-card">
@@ -338,7 +421,7 @@ export const CockpitView: React.FC = () => {
       )}
 
       {combinedRuns.length > 0 && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 340px) 1fr', gap: 16, minWidth: 0 }}>
+        <div className="cockpit-grid">
           <section className="mc-card">
             <div className="mc-card-header">
               <h2 className="mc-card-title">Runs ({combinedRuns.length})</h2>
@@ -391,7 +474,7 @@ export const CockpitView: React.FC = () => {
                       <button
                         type="button"
                         className="btn-deny"
-                        onClick={() => abortControllerRef.current?.abort()}
+                        onClick={stopChatRun}
                       >
                         Cancel Run
                       </button>

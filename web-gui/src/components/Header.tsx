@@ -1,9 +1,14 @@
 import React from 'react';
 import { useSession } from '../api/sessionStore';
 import { useTheme } from './ThemeContext';
-import { MoonIcon, ServerIcon, ShieldIcon, SunIcon } from './icons';
+import { MoonIcon, ServerIcon, ShieldIcon, SidebarIcon, SunIcon } from './icons';
 
-export const Header: React.FC = () => {
+interface HeaderProps {
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+}
+
+export const Header: React.FC<HeaderProps> = ({ sidebarCollapsed, onToggleSidebar }) => {
   const { theme, toggleTheme } = useTheme();
   const { health, apiOnline, status, token, authNeeded } = useSession();
 
@@ -39,13 +44,24 @@ export const Header: React.FC = () => {
   const auditDot =
     status == null ? 'muted' : status.audit_ok ? '' : 'red';
 
-  const modeTag = health?.mode ? health.mode.toUpperCase() : 'LOOPBACK';
+  const modeTag = health?.mode ? health.mode.toUpperCase() : '--';
   const tokenLabel = !token || authNeeded ? 'TOKEN: REQUIRED' : 'TOKEN: READY';
   const tokenDot = !token || authNeeded ? 'amber' : '';
 
   return (
     <header className="app-header" role="banner">
       <div className="header-brand">
+        <button
+          type="button"
+          className={`icon-btn ${!sidebarCollapsed ? 'active' : ''}`}
+          onClick={onToggleSidebar}
+          title={`${sidebarCollapsed ? 'Show' : 'Hide'} Mission Explorer (Alt+B)`}
+          aria-label={sidebarCollapsed ? 'Show Mission Explorer' : 'Hide Mission Explorer'}
+          aria-expanded={!sidebarCollapsed}
+          data-testid="toggle-sidebar-btn"
+        >
+          <SidebarIcon size={15} />
+        </button>
         <div className="brand-icon" aria-label="MAOS Logo">
           M
         </div>
@@ -91,6 +107,7 @@ export const Header: React.FC = () => {
           onClick={toggleTheme}
           title={`Switch to ${theme === 'dark' ? 'High-Contrast' : 'Dark'} mode (Alt+T)`}
           aria-label="Toggle Theme"
+          data-testid="toggle-theme-btn"
         >
           {theme === 'dark' ? <MoonIcon size={16} /> : <SunIcon size={16} />}
         </button>

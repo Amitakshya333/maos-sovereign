@@ -26,12 +26,12 @@ export const StatusBar: React.FC = () => {
         <span className="status-divider" aria-hidden="true" />
         <span className="status-item" data-testid="status-mode">
           <strong>MODE:</strong>
-          <span>{(health?.mode ?? 'loopback').toUpperCase()}</span>
+          <span>{(health?.mode ?? '--').toUpperCase()}</span>
         </span>
         <span className="status-divider" aria-hidden="true" />
         <span className="status-item" data-testid="status-kb">
           <strong>KB:</strong>
-          <span>{(status?.kb_mode ?? 'unknown').toUpperCase()}</span>
+          <span>{(status?.kb_mode ?? '--').toUpperCase()}</span>
         </span>
       </div>
 
@@ -43,7 +43,7 @@ export const StatusBar: React.FC = () => {
         <span className="status-divider" aria-hidden="true" />
         <span className="status-item" data-testid="status-queue">
           <strong>QUEUE:</strong>
-          <span>{status?.gpu_queue_depth ?? 0}</span>
+          <span>{status ? status.gpu_queue_depth : '--'}</span>
         </span>
         <span className="status-divider" aria-hidden="true" />
         <span className="status-item" data-testid="status-approvals">

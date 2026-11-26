@@ -1,48 +1,54 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { fetchNetmon } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, MonitorIcon, RefreshIcon, ShieldIcon } from '../components/icons';
-import type { NetmonSnapshot } from '../types';
 
 export const MonitorView: React.FC = () => {
-  const { netmon: sharedNetmon, status, refreshCore, markAuthRequired } = useSession();
-  const [netmon, setNetmon] = useState<NetmonSnapshot | null>(sharedNetmon);
-  const [loading, setLoading] = useState<boolean>(sharedNetmon === null);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    netmon,
+    netmonError,
+    telemetryLoaded,
+    status,
+    refreshCore,
+    refreshNetmon,
+  } = useSession();
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [localError, setLocalError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setRefreshing(true);
+    setLocalError(null);
     try {
-      const [nm] = await Promise.all([fetchNetmon(), refreshCore()]);
-      setNetmon(nm);
+      await Promise.all([refreshNetmon(), refreshCore()]);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
-      setError(msg);
+      setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  }, [markAuthRequired, refreshCore]);
+  }, [refreshCore, refreshNetmon]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  const current = netmon ?? sharedNetmon;
+  const error = localError ?? netmonError;
+  const loading = refreshing || (!telemetryLoaded && netmon === null && !error);
+  const monitorErrored = netmon?.net_status.status === 'monitor_error';
+
   const netStatusLabel =
-    current?.net_status.status === 'clean'
+    netmon?.net_status.status === 'clean'
       ? 'AIR-GAP CLEAN'
-      : current?.net_status.status === 'violation'
+      : netmon?.net_status.status === 'violation'
         ? 'VIOLATION DETECTED'
-        : current?.net_status.status === 'monitor_error'
+        : monitorErrored
           ? 'MONITOR ERROR'
-          : 'CHECKING';
+          : error
+            ? 'UNAVAILABLE'
+            : 'CHECKING';
 
   const netStatusClass =
-    current?.net_status.status === 'clean'
+    netmon?.net_status.status === 'clean'
       ? 'status-done'
-      : current?.net_status.status === 'violation'
+      : netmon?.net_status.status === 'violation'
         ? 'status-failed'
         : 'status-pending';
 
@@ -59,18 +65,18 @@ export const MonitorView: React.FC = () => {
           type="button"
           className="btn-secondary"
           onClick={() => void refresh()}
-          disabled={loading}
+          disabled={refreshing}
           data-testid="monitor-refresh-btn"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <RefreshIcon size={14} />
-            {loading ? 'Refreshing…' : 'Refresh'}
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </span>
         </button>
       </div>
 
       {error && (
-        <div className="state-box" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box" data-testid="monitor-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Monitor Fetch Error
@@ -93,17 +99,21 @@ export const MonitorView: React.FC = () => {
         <div className="metric-card">
           <span className="metric-label">Daemon Root PID</span>
           <span className="metric-value">
-            {current ? current.root_pid : '--'}
+            {netmon ? netmon.root_pid : '--'}
           </span>
           <span className="metric-sub">Active monitored root process</span>
         </div>
 
         <div className="metric-card">
           <span className="metric-label">Observed Sockets</span>
-          <span className="metric-value">
-            {current ? current.observations.length : '--'}
+          <span className="metric-value" data-testid="monitor-socket-count">
+            {!netmon || error || monitorErrored ? '--' : netmon.observations.length}
           </span>
-          <span className="metric-sub">Non-loopback or flagged endpoints</span>
+          <span className="metric-sub">
+            {monitorErrored
+              ? 'Socket monitor failed on this host'
+              : 'Non-loopback or flagged endpoints'}
+          </span>
         </div>
 
         <div className="metric-card">
@@ -125,9 +135,9 @@ export const MonitorView: React.FC = () => {
         <p className="bot-desc">
           Measured fact: MAOS monitors sockets owned by the daemon process tree and child workers (`llama-server`, sandbox subprocesses). This check verifies process isolation rather than claiming total host-wide OS network silence.
         </p>
-        {current?.net_status.status === 'monitor_error' && (
+        {netmon?.net_status.status === 'monitor_error' && (
           <div className="inline-card approval" style={{ marginTop: 10 }}>
-            <strong>Monitor error detail:</strong> {current.net_status.detail}
+            <strong>Monitor error detail:</strong> {netmon.net_status.detail}
           </div>
         )}
       </div>
@@ -140,7 +150,33 @@ export const MonitorView: React.FC = () => {
           </h2>
         </div>
 
-        {current && current.observations.length > 0 ? (
+        {error ? (
+          <div className="state-box" data-testid="monitor-observations-unavailable">
+            <AlertCircleIcon size={24} className="state-icon" />
+            <div className="state-title">Socket Observations Unavailable</div>
+            <p className="state-message">
+              Could not read `/api/netmon` from the daemon. Network isolation status is unmeasured until the monitor responds.
+            </p>
+          </div>
+        ) : loading ? (
+          <div className="state-box" data-testid="monitor-observations-loading">
+            <MonitorIcon size={24} className="state-icon" />
+            <div className="state-title">Inspecting Daemon Process Tree…</div>
+            <p className="state-message">
+              Querying live socket observations from `/api/netmon`.
+            </p>
+          </div>
+        ) : monitorErrored ? (
+          <div className="state-box" data-testid="monitor-observations-error" style={{ borderColor: 'var(--status-amber)' }}>
+            <AlertCircleIcon size={24} className="state-icon" />
+            <div className="state-title" style={{ color: 'var(--status-amber)' }}>
+              Socket Monitor Failed Closed
+            </div>
+            <p className="state-message">
+              Process socket inspection failed on this host (`monitor_error`). Non-loopback socket silence cannot be confirmed from an unmeasured state.
+            </p>
+          </div>
+        ) : netmon && netmon.observations.length > 0 ? (
           <div className="table-responsive">
             <table className="data-table">
               <thead>
@@ -152,7 +188,7 @@ export const MonitorView: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {current.observations.map((obs, idx) => (
+                {netmon.observations.map((obs, idx) => (
                   <tr key={`${obs.pid}-${obs.local_addr}-${obs.remote_addr}-${idx}`}>
                     <td className="font-mono">{obs.pid}</td>
                     <td className="font-mono">{obs.protocol}</td>
@@ -164,7 +200,7 @@ export const MonitorView: React.FC = () => {
             </table>
           </div>
         ) : (
-          <div className="state-box">
+          <div className="state-box" data-testid="monitor-observations-clean">
             <ShieldIcon size={24} className="state-icon" />
             <div className="state-title">Zero Non-Loopback Sockets Observed</div>
             <p className="state-message">

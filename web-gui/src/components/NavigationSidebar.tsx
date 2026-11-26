@@ -18,6 +18,13 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
   onToggleCollapse,
 }) => {
   const { status, kbStatus, pendingApprovals, artifacts, auditEvents, runs } = useSession();
+  const navRef = React.useRef<HTMLElement | null>(null);
+
+  React.useEffect(() => {
+    if (navRef.current) {
+      navRef.current.inert = collapsed;
+    }
+  }, [collapsed]);
 
   const vramDisplay =
     status?.vram_used_mb != null && status?.vram_total_mb != null
@@ -26,9 +33,11 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
 
   return (
     <nav
+      ref={navRef}
       className={`app-sidebar ${collapsed ? 'collapsed' : ''}`}
       aria-label="Workspace Explorer"
       aria-hidden={collapsed}
+      data-testid="navigation-sidebar"
     >
       <div className="sidebar-header">
         <span>Mission Explorer</span>

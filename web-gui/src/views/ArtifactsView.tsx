@@ -1,37 +1,42 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { downloadArtifact, fetchArtifacts } from '../api/client';
+import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, ArtifactsIcon, RefreshIcon } from '../components/icons';
 import type { ArtifactItem } from '../types';
 
 export const ArtifactsView: React.FC = () => {
-  const { artifacts: sharedArtifacts, markAuthRequired } = useSession();
+  const {
+    artifacts,
+    artifactsError,
+    telemetryLoaded,
+    refreshArtifacts,
+    markAuthRequired,
+  } = useSession();
 
-  const [artifacts, setArtifacts] = useState<ArtifactItem[]>(sharedArtifacts);
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setRefreshing(true);
+    setLocalError(null);
     try {
-      const list = await fetchArtifacts();
-      setArtifacts(list);
+      await refreshArtifacts();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
-      setError(msg);
+      setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  }, [markAuthRequired]);
+  }, [refreshArtifacts]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const error = localError ?? artifactsError;
+  const loading = refreshing || (!telemetryLoaded && artifacts.length === 0 && !error);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -60,7 +65,9 @@ export const ArtifactsView: React.FC = () => {
     try {
       await downloadArtifact(art.id, fname);
     } catch (err) {
-      setDownloadError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('HTTP 401')) markAuthRequired(msg);
+      setDownloadError(msg);
     }
   };
 
@@ -77,12 +84,12 @@ export const ArtifactsView: React.FC = () => {
           type="button"
           className="btn-secondary"
           onClick={() => void load()}
-          disabled={loading}
+          disabled={refreshing}
           data-testid="artifacts-refresh-btn"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <RefreshIcon size={14} />
-            {loading ? 'Refreshing…' : 'Refresh'}
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </span>
         </button>
       </div>
@@ -111,7 +118,7 @@ export const ArtifactsView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box" data-testid="artifacts-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Artifact Registry Error
@@ -128,7 +135,7 @@ export const ArtifactsView: React.FC = () => {
 
       <section className="mc-card">
         <div className="mc-card-header">
-          <div className="row" style={{ flex: '1 1 auto' }}>
+          <div className="form-row-responsive" style={{ flex: '1 1 auto' }}>
             <select
               value={kindFilter}
               onChange={(e) => setKindFilter(e.target.value)}
@@ -154,7 +161,16 @@ export const ArtifactsView: React.FC = () => {
           </span>
         </div>
 
-        {filtered.length === 0 ? (
+        {error && artifacts.length === 0 ? (
+          <div className="text-muted" style={{ fontSize: 12 }}>
+            Artifact list unavailable while `/api/artifacts` is failing.
+          </div>
+        ) : loading ? (
+          <div className="state-box" data-testid="artifacts-loading">
+            <ArtifactsIcon size={24} className="state-icon" />
+            <div className="state-title">Loading Artifacts Registry…</div>
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="state-box" data-testid="artifacts-empty">
             <ArtifactsIcon size={28} className="state-icon" />
             <div className="state-title">No Artifacts Registered</div>

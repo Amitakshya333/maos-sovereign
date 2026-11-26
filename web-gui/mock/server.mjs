@@ -347,14 +347,12 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && path.startsWith('/api/approvals/')) {
     const id = safeDecodeParam(path.slice('/api/approvals/'.length));
     if (id === null) return sendJson(res, 400, { error: 'invalid_encoding' });
+    const pending = PENDING_APPROVALS.get(id);
+    if (!pending) return sendJson(res, 404, { error: `approval_not_found: ${id}` });
     const body = await readJsonBody(req).catch(() => ({ allow: false }));
     const allow = Boolean(body.allow);
-    appendAudit({ kind: 'approval_decision', id, allow });
-    const pending = PENDING_APPROVALS.get(id);
-    if (pending) {
-      PENDING_APPROVALS.delete(id);
-      pending.resolve(allow);
-    }
+    PENDING_APPROVALS.delete(id);
+    pending.resolve(allow);
     return sendJson(res, 200, {
       ok: true,
       id,
@@ -367,6 +365,18 @@ const server = http.createServer(async (req, res) => {
     const bot = String(body.bot ?? 'lead');
     const message = String(body.message ?? '');
     const needApproval = /\b(write|approve|export|spreadsheet|xlsx)\b/i.test(message);
+    const runId = `run_${Date.now().toString(16)}`;
+    const botMeta = BOTS.find((b) => b.id === bot) ?? BOTS[0];
+    let closed = false;
+
+    appendAudit({
+      kind: 'agent_run_started',
+      run_id: runId,
+      bot,
+      role: botMeta?.model_role ?? 'reasoning',
+      prompt: message,
+      attachments: Array.isArray(body.attachments) ? body.attachments : [],
+    });
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -374,10 +384,25 @@ const server = http.createServer(async (req, res) => {
       Connection: 'keep-alive',
     });
 
-    writeSse(res, 'tool_call', {
-      id: `tc_${Date.now()}`,
-      name: 'kb_search',
-      arguments: { query: message.slice(0, 64) || 'P-12' },
+    const tcId = `tc_${Date.now()}`;
+    const kbArgs = { query: message.slice(0, 64) || 'P-12' };
+    appendAudit({
+      kind: 'agent_tool_call',
+      run_id: runId,
+      step: 1,
+      tool_call_id: tcId,
+      tool: 'kb_search',
+      args: kbArgs,
+    });
+    writeSse(res, 'tool_call', { id: tcId, name: 'kb_search', arguments: kbArgs });
+    appendAudit({
+      kind: 'agent_tool_result',
+      run_id: runId,
+      step: 1,
+      tool_call_id: tcId,
+      tool: 'kb_search',
+      ok: true,
+      artifact_ids: [],
     });
     writeSse(res, 'token', {
       delta: `[${bot}] Checked local knowledge base for "${message}".\n`,
@@ -391,25 +416,60 @@ const server = http.createServer(async (req, res) => {
         args: { path: 'artifacts/p12_vibration_summary.txt' },
         risk: 'medium',
       };
+      appendAudit({
+        kind: 'agent_approval_requested',
+        run_id: runId,
+        approval_id: aprId,
+        tool: 'write_file',
+        risk: 'medium',
+      });
       writeSse(res, 'approval_required', aprReq);
 
       const decision = await new Promise((resolve) => {
         const timer = setTimeout(() => {
           PENDING_APPROVALS.delete(aprId);
-          resolve(false);
+          resolve('timeout');
         }, 12000);
+        const onClose = () => {
+          if (res.writableFinished) return;
+          closed = true;
+          clearTimeout(timer);
+          PENDING_APPROVALS.delete(aprId);
+          resolve('cancelled');
+        };
+        res.on('close', onClose);
         PENDING_APPROVALS.set(aprId, {
           req: aprReq,
           resolve: (allow) => {
+            res.off('close', onClose);
             clearTimeout(timer);
-            resolve(allow);
+            resolve(allow ? 'allowed' : 'denied');
           },
         });
       });
 
-      if (!decision) {
+      if (decision === 'cancelled' || closed) {
+        appendAudit({ kind: 'agent_run_cancelled', run_id: runId });
+        return res.end();
+      }
+
+      appendAudit({
+        kind: decision === 'timeout' ? 'agent_approval_timeout' : 'agent_approval_resolved',
+        run_id: runId,
+        approval_id: aprId,
+        tool: 'write_file',
+        decision: decision === 'allowed' ? 'allowed' : 'denied',
+      });
+
+      if (decision !== 'allowed') {
         writeSse(res, 'token', { delta: 'Write action was denied or timed out.\n' });
-        const audit = appendAudit({ kind: 'chat_done', bot, approved: false });
+        const audit = appendAudit({
+          kind: 'agent_run_finished',
+          run_id: runId,
+          bot,
+          model_used: 'qwen2.5-coder-7b (mock)',
+          steps: 1,
+        });
         writeSse(res, 'done', {
           summary: 'Action skipped after approval gate.',
           model_used: 'qwen2.5-coder-7b (mock)',
@@ -421,6 +481,15 @@ const server = http.createServer(async (req, res) => {
 
     const art = ARTIFACTS.get('art_p12_mock');
     const sha256 = crypto.createHash('sha256').update(art.body).digest('hex');
+    appendAudit({
+      kind: 'agent_tool_result',
+      run_id: runId,
+      step: 2,
+      tool_call_id: `tc_write_${Date.now()}`,
+      tool: 'write_file',
+      ok: true,
+      artifact_ids: [art.id],
+    });
     writeSse(res, 'artifact', {
       id: art.id,
       kind: art.kind,
@@ -430,7 +499,13 @@ const server = http.createServer(async (req, res) => {
     writeSse(res, 'token', {
       delta: 'Finding: Pump P-12 scan reports 8.4 mm/s vs SOP alarm threshold 7.1 mm/s.',
     });
-    const audit = appendAudit({ kind: 'chat_done', bot, approved: true });
+    const audit = appendAudit({
+      kind: 'agent_run_finished',
+      run_id: runId,
+      bot,
+      model_used: 'qwen2.5-coder-7b (mock)',
+      steps: 2,
+    });
     writeSse(res, 'done', {
       summary: 'Completed mock grounded run.',
       model_used: 'qwen2.5-coder-7b (mock)',

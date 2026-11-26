@@ -1,352 +1,66 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { downloadArtifact, streamChat, submitApproval } from '../api/client';
+import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
-import { CheckCircleIcon, ChatIcon, CloseIcon } from '../components/icons';
-import type { ChatThreadMessage } from '../types';
+import { AlertCircleIcon, CheckCircleIcon, ChatIcon, CloseIcon } from '../components/icons';
 
 export const ChatView: React.FC = () => {
   const {
     bots,
     botsError,
+    selectedBotId,
+    setSelectedBotId,
     status,
     threads,
-    setThreads,
-    upsertRun,
-    abortControllerRef,
-    pushSseEvent,
-    refreshCore,
-    refreshTelemetry,
+    chatSending,
+    chatDraft,
+    setChatDraft,
+    chatAttachments,
+    setChatAttachments,
+    sendChatMessage,
+    stopChatRun,
+    decideApproval,
     markAuthRequired,
   } = useSession();
 
-  const [selectedBotId, setSelectedBotId] = useState<string>('lead');
-  const [draft, setDraft] = useState('');
   const [attachInput, setAttachInput] = useState('');
-  const [attachments, setAttachments] = useState<string[]>([]);
-  const [sending, setSending] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (bots.length > 0 && !bots.some((b) => b.id === selectedBotId)) {
-      setSelectedBotId(bots[0].id);
-    }
-  }, [bots, selectedBotId]);
-
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
-  const messages = threads[selectedBotId] ?? [];
+  const effectiveBotId = activeBot?.id ?? selectedBotId;
+  const messages = threads[effectiveBotId] ?? [];
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [messages.length, selectedBotId]);
-
-  const updateBotMessage = (
-    botId: string,
-    msgId: string,
-    updater: (msg: ChatThreadMessage) => ChatThreadMessage,
-  ) => {
-    setThreads((prev) => {
-      const list = prev[botId] ?? [];
-      return {
-        ...prev,
-        [botId]: list.map((m) => (m.id === msgId ? updater(m) : m)),
-      };
-    });
-  };
+  }, [messages.length, effectiveBotId]);
 
   const addAttachment = () => {
     const cleaned = attachInput.trim().replace(/^["']|["']$/g, '');
-    if (!cleaned || attachments.includes(cleaned)) return;
-    setAttachments((prev) => [...prev, cleaned]);
+    if (!cleaned || chatAttachments.includes(cleaned)) return;
+    setChatAttachments((prev) => [...prev, cleaned]);
     setAttachInput('');
   };
 
   const removeAttachment = (target: string) => {
-    setAttachments((prev) => prev.filter((item) => item !== target));
-  };
-
-  const handleStop = () => {
-    abortControllerRef.current?.abort();
+    setChatAttachments((prev) => prev.filter((item) => item !== target));
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    const prompt = draft.trim();
-    if (!prompt || sending) return;
-
-    const botId = activeBot?.id ?? selectedBotId;
-    const now = Date.now();
-    const runId = `run_${now}`;
-    const userMsgId = `u_${now}`;
-    const botMsgId = `b_${now}`;
-    const attached = [...attachments];
-
-    const userMsg: ChatThreadMessage = {
-      id: userMsgId,
-      sender: 'user',
-      botId,
-      text: attached.length > 0 ? `${prompt}\n\n[Attachments: ${attached.join(', ')}]` : prompt,
-      toolCalls: [],
-      approvals: [],
-      artifacts: [],
-    };
-
-    const botMsg: ChatThreadMessage = {
-      id: botMsgId,
-      sender: 'bot',
-      botId,
-      text: '',
-      toolCalls: [],
-      approvals: [],
-      artifacts: [],
-      streaming: true,
-    };
-
-    setThreads((prev) => ({
-      ...prev,
-      [botId]: [...(prev[botId] ?? []), userMsg, botMsg],
-    }));
-
-    upsertRun(runId, () => ({
-      id: runId,
-      botId,
-      prompt,
-      startedAt: new Date(now).toISOString(),
-      status: 'running',
-      toolCalls: [],
-      approvals: [],
-      artifacts: [],
-    }));
-    pushSseEvent('chat_started', `${botId}: ${prompt.slice(0, 80)}`);
-
-    setDraft('');
-    setAttachments([]);
+    const prompt = chatDraft.trim();
+    if (!prompt || chatSending) return;
+    const attached = [...chatAttachments];
+    setChatDraft('');
+    setChatAttachments([]);
     setDownloadError(null);
-    setSending(true);
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    try {
-      await streamChat(
-        botId,
-        prompt,
-        attached,
-        {
-          onToken: (delta) => {
-            updateBotMessage(botId, botMsgId, (m) => ({
-              ...m,
-              text: m.text + delta,
-            }));
-          },
-          onToolCall: (tc) => {
-            pushSseEvent('tool_call', `${tc.name} (${tc.id})`);
-            updateBotMessage(botId, botMsgId, (m) => ({
-              ...m,
-              toolCalls: [...m.toolCalls, tc],
-            }));
-            upsertRun(runId, (r) =>
-              r
-                ? { ...r, toolCalls: [...r.toolCalls, tc] }
-                : {
-                    id: runId,
-                    botId,
-                    prompt,
-                    startedAt: new Date(now).toISOString(),
-                    status: 'running',
-                    toolCalls: [tc],
-                    approvals: [],
-                    artifacts: [],
-                  },
-            );
-          },
-          onApprovalRequired: (req) => {
-            pushSseEvent('approval_required', `${req.tool} (risk:${req.risk})`);
-            updateBotMessage(botId, botMsgId, (m) => ({
-              ...m,
-              approvals: [...m.approvals, { ...req }],
-            }));
-            upsertRun(runId, (r) =>
-              r
-                ? {
-                    ...r,
-                    status: 'waiting_approval',
-                    approvals: [...r.approvals, { ...req }],
-                  }
-                : {
-                    id: runId,
-                    botId,
-                    prompt,
-                    startedAt: new Date(now).toISOString(),
-                    status: 'waiting_approval',
-                    toolCalls: [],
-                    approvals: [{ ...req }],
-                    artifacts: [],
-                  },
-            );
-            void refreshCore();
-          },
-          onArtifact: (art) => {
-            pushSseEvent('artifact', `${art.id} (${art.path})`);
-            updateBotMessage(botId, botMsgId, (m) => ({
-              ...m,
-              artifacts: [...m.artifacts, art],
-            }));
-            upsertRun(runId, (r) =>
-              r
-                ? { ...r, artifacts: [...r.artifacts, art] }
-                : {
-                    id: runId,
-                    botId,
-                    prompt,
-                    startedAt: new Date(now).toISOString(),
-                    status: 'running',
-                    toolCalls: [],
-                    approvals: [],
-                    artifacts: [art],
-                  },
-            );
-            void refreshTelemetry();
-          },
-          onDone: (meta) => {
-            const parts: string[] = [];
-            if (meta.model_used) parts.push(`model:${meta.model_used}`);
-            if (typeof meta.audit_seq === 'number') parts.push(`audit:#${meta.audit_seq}`);
-            pushSseEvent('chat_done', parts.join(' ') || 'completed');
-            updateBotMessage(botId, botMsgId, (m) => ({
-              ...m,
-              streaming: false,
-              text: m.text || meta.summary || '(completed)',
-              meta: parts.join(' · ') || undefined,
-            }));
-            upsertRun(runId, (r) =>
-              r
-                ? {
-                    ...r,
-                    status: 'completed',
-                    finishedAt: new Date().toISOString(),
-                    modelUsed: meta.model_used,
-                    auditSeq: meta.audit_seq,
-                  }
-                : {
-                    id: runId,
-                    botId,
-                    prompt,
-                    startedAt: new Date(now).toISOString(),
-                    finishedAt: new Date().toISOString(),
-                    status: 'completed',
-                    toolCalls: [],
-                    approvals: [],
-                    artifacts: [],
-                    modelUsed: meta.model_used,
-                    auditSeq: meta.audit_seq,
-                  },
-            );
-          },
-          onError: (err) => {
-            if (err.code === 'http_401') {
-              markAuthRequired();
-            }
-            pushSseEvent('chat_error', `${err.code ?? 'error'}: ${err.message}`);
-            updateBotMessage(botId, botMsgId, (m) => ({
-              ...m,
-              sender: 'error',
-              streaming: false,
-              text: err.message,
-              meta: err.code ? `error:${err.code}` : 'error',
-            }));
-            upsertRun(runId, (r) =>
-              r
-                ? {
-                    ...r,
-                    status: 'failed',
-                    finishedAt: new Date().toISOString(),
-                    error: err.message,
-                  }
-                : {
-                    id: runId,
-                    botId,
-                    prompt,
-                    startedAt: new Date(now).toISOString(),
-                    finishedAt: new Date().toISOString(),
-                    status: 'failed',
-                    toolCalls: [],
-                    approvals: [],
-                    artifacts: [],
-                    error: err.message,
-                  },
-            );
-          },
-        },
-        controller.signal,
-      );
-    } catch (err) {
-      const aborted = err instanceof DOMException && err.name === 'AbortError';
-      const msg = aborted
-        ? 'Cancelled by operator.'
-        : err instanceof Error
-          ? err.message
-          : String(err);
-      pushSseEvent(aborted ? 'chat_cancelled' : 'chat_error', msg);
-      updateBotMessage(botId, botMsgId, (m) => ({
-        ...m,
-        sender: aborted ? 'bot' : 'error',
-        streaming: false,
-        text: m.text ? `${m.text}\n\n[${msg}]` : msg,
-        meta: aborted ? 'cancelled' : 'error',
-      }));
-      upsertRun(runId, (r) =>
-        r
-          ? {
-              ...r,
-              status: aborted ? 'cancelled' : 'failed',
-              finishedAt: new Date().toISOString(),
-              error: aborted ? undefined : msg,
-            }
-          : {
-              id: runId,
-              botId,
-              prompt,
-              startedAt: new Date(now).toISOString(),
-              finishedAt: new Date().toISOString(),
-              status: aborted ? 'cancelled' : 'failed',
-              toolCalls: [],
-              approvals: [],
-              artifacts: [],
-              error: aborted ? undefined : msg,
-            },
-      );
-    } finally {
-      abortControllerRef.current = null;
-      setSending(false);
-      void refreshCore();
-      void refreshTelemetry();
-    }
+    await sendChatMessage(effectiveBotId, prompt, attached);
   };
 
-  const handleApproval = async (botId: string, msgId: string, aprId: string, allow: boolean) => {
-    updateBotMessage(botId, msgId, (m) => ({
-      ...m,
-      approvals: m.approvals.map((a) => (a.id === aprId ? { ...a, submitting: true } : a)),
-    }));
+  const handleApproval = async (aprId: string, allow: boolean) => {
     try {
-      await submitApproval(aprId, allow);
-      pushSseEvent('approval_decision', `${aprId} -> ${allow ? 'ALLOWED' : 'DENIED'}`);
-      updateBotMessage(botId, msgId, (m) => ({
-        ...m,
-        approvals: m.approvals.map((a) =>
-          a.id === aprId
-            ? { ...a, submitting: false, decision: allow ? 'allowed' : 'denied' }
-            : a,
-        ),
-      }));
-      void refreshCore();
-    } catch (err) {
-      updateBotMessage(botId, msgId, (m) => ({
-        ...m,
-        approvals: m.approvals.map((a) => (a.id === aprId ? { ...a, submitting: false } : a)),
-        text: `${m.text}\n[Approval error: ${err instanceof Error ? err.message : String(err)}]`,
-      }));
+      await decideApproval(aprId, allow);
+    } catch {
+      // error text is already recorded onto the thread message by decideApproval
     }
   };
 
@@ -355,7 +69,9 @@ export const ChatView: React.FC = () => {
     try {
       await downloadArtifact(id, filename);
     } catch (err) {
-      setDownloadError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('HTTP 401')) markAuthRequired(msg);
+      setDownloadError(msg);
     }
   };
 
@@ -372,7 +88,7 @@ export const ChatView: React.FC = () => {
             <button
               key={bot.id}
               type="button"
-              className={`bot-card ${bot.id === (activeBot?.id ?? selectedBotId) ? 'active' : ''}`}
+              className={`bot-card ${bot.id === effectiveBotId ? 'active' : ''}`}
               onClick={() => setSelectedBotId(bot.id)}
               data-testid={`bot-card-${bot.id}`}
             >
@@ -389,9 +105,9 @@ export const ChatView: React.FC = () => {
       <section className="chat-pane">
         <div className="chat-header">
           <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <ChatIcon size={15} />
-              <strong>{activeBot ? activeBot.name : selectedBotId}</strong>
+              <strong>{activeBot ? activeBot.name : effectiveBotId}</strong>
               {status?.model_resident && (
                 <span className="badge" title="Currently resident model in daemon">
                   {status.model_resident}
@@ -406,17 +122,17 @@ export const ChatView: React.FC = () => {
           </div>
 
           <div className="row" style={{ flexShrink: 0 }}>
-            {sending && (
+            {chatSending && (
               <button
                 type="button"
                 className="btn-deny"
-                onClick={handleStop}
+                onClick={stopChatRun}
                 data-testid="chat-stop-btn"
               >
                 Stop Run
               </button>
             )}
-            <span className="pill">{sending ? 'streaming…' : `${messages.length} msgs`}</span>
+            <span className="pill">{chatSending ? 'streaming…' : `${messages.length} msgs`}</span>
           </div>
         </div>
 
@@ -432,9 +148,9 @@ export const ChatView: React.FC = () => {
               <ChatIcon size={28} className="state-icon" />
               <div className="state-title">Sovereign Mission Chat Ready</div>
               <p className="state-message">
-                Select an on-device agent persona on the left, attach confined workspace or KB
-                document paths if needed, and issue a task. Document generation, file writes, and
-                sandbox runs pause inline for Allow / Deny confirmation.
+                Select an on-device agent persona on the left, attach confined workspace file paths
+                if needed, and issue a task. Document generation, file writes, and sandbox runs
+                pause inline for Allow / Deny confirmation.
               </p>
               <span className="state-badge">
                 POST /api/chat · SSE streaming · GET /api/artifacts/&#123;id&#125;
@@ -471,10 +187,20 @@ export const ChatView: React.FC = () => {
                       <div className="btn-row">
                         <span
                           className={`status-tag ${
-                            apr.decision === 'allowed' ? 'status-done' : 'status-failed'
+                            apr.decision === 'allowed'
+                              ? 'status-done'
+                              : apr.decision === 'expired'
+                                ? 'status-pending'
+                                : 'status-failed'
                           }`}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                         >
-                          <CheckCircleIcon size={11} /> Decision: {apr.decision.toUpperCase()}
+                          {apr.decision === 'allowed' ? (
+                            <CheckCircleIcon size={11} />
+                          ) : (
+                            <AlertCircleIcon size={11} />
+                          )}
+                          Decision: {apr.decision.toUpperCase()}
                         </span>
                       </div>
                     ) : (
@@ -483,7 +209,7 @@ export const ChatView: React.FC = () => {
                           type="button"
                           className="btn-allow"
                           disabled={apr.submitting}
-                          onClick={() => void handleApproval(msg.botId, msg.id, apr.id, true)}
+                          onClick={() => void handleApproval(apr.id, true)}
                           data-testid={`approve-allow-${apr.id}`}
                         >
                           Allow
@@ -492,7 +218,7 @@ export const ChatView: React.FC = () => {
                           type="button"
                           className="btn-deny"
                           disabled={apr.submitting}
-                          onClick={() => void handleApproval(msg.botId, msg.id, apr.id, false)}
+                          onClick={() => void handleApproval(apr.id, false)}
                           data-testid={`approve-deny-${apr.id}`}
                         >
                           Deny
@@ -533,12 +259,12 @@ export const ChatView: React.FC = () => {
         </div>
 
         <div className="composer">
-          <div className="row">
+          <div className="form-row-responsive">
             <input
               type="text"
               className="input"
               style={{ padding: '6px 10px', fontSize: 12 }}
-              placeholder="Optional confined file path to attach (e.g. C:\maos\demo\industrial\...)"
+              placeholder="Optional workspace-confined file path (relative to workspace_root, e.g. notes.md)"
               value={attachInput}
               onChange={(e) => setAttachInput(e.target.value)}
               onKeyDown={(e) => {
@@ -553,9 +279,9 @@ export const ChatView: React.FC = () => {
             </button>
           </div>
 
-          {attachments.length > 0 && (
+          {chatAttachments.length > 0 && (
             <div className="row" style={{ flexWrap: 'wrap' }}>
-              {attachments.map((p) => (
+              {chatAttachments.map((p) => (
                 <span key={p} className="pill">
                   <span>{p}</span>
                   <button
@@ -575,19 +301,19 @@ export const ChatView: React.FC = () => {
             <input
               type="text"
               className="input"
-              placeholder={`Message ${activeBot?.name ?? selectedBotId}…`}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              disabled={sending}
+              placeholder={`Message ${activeBot?.name ?? effectiveBotId}…`}
+              value={chatDraft}
+              onChange={(e) => setChatDraft(e.target.value)}
+              disabled={chatSending}
               data-testid="chat-prompt-input"
             />
             <button
               type="submit"
               className="btn-primary"
-              disabled={sending || !draft.trim()}
+              disabled={chatSending || !chatDraft.trim()}
               data-testid="chat-send-btn"
             >
-              {sending ? 'Running…' : 'Send'}
+              {chatSending ? 'Running…' : 'Send'}
             </button>
           </form>
         </div>

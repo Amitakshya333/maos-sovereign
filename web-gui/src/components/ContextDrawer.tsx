@@ -10,6 +10,13 @@ interface ContextDrawerProps {
 export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }) => {
   const [activeTab, setActiveTab] = useState<'events' | 'models' | 'network'>('events');
   const { auditEvents, sseEvents, modelsData, status, netmon, pendingApprovals } = useSession();
+  const drawerRef = React.useRef<HTMLElement | null>(null);
+
+  React.useEffect(() => {
+    if (drawerRef.current) {
+      drawerRef.current.inert = !isOpen;
+    }
+  }, [isOpen]);
 
   const combinedEvents = [
     ...sseEvents.map((ev) => ({
@@ -31,8 +38,10 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
 
   return (
     <section
+      ref={drawerRef}
       className={`app-context-drawer ${isOpen ? '' : 'collapsed'}`}
       aria-label="Telemetry and Audit Drawer"
+      aria-hidden={!isOpen}
       role="region"
       data-testid="context-drawer"
     >
@@ -108,35 +117,47 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
                   <th>Model ID</th>
                   <th>Role</th>
                   <th>MMProj</th>
+                  <th>Size</th>
                   <th>Residency</th>
-                  <th>VRAM Usage</th>
+                  <th>GPU VRAM</th>
                 </tr>
               </thead>
               <tbody>
                 {!modelsData || modelsData.models.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="text-muted">
+                    <td colSpan={6} className="text-muted">
                       No LLM roles configured in sovereign.toml yet.
                     </td>
                   </tr>
                 ) : (
-                  modelsData.models.map((m) => (
-                    <tr key={`${m.role}-${m.id}`}>
-                      <td className="font-mono">{m.id}</td>
-                      <td>{m.role}</td>
-                      <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
-                      <td>
-                        <span className={`status-tag ${m.resident ? 'status-active' : ''}`}>
-                          {m.resident ? 'RESIDENT' : 'UNLOADED'}
-                        </span>
-                      </td>
-                      <td className="font-mono">
-                        {status?.vram_used_mb != null && status?.vram_total_mb != null
-                          ? `${status.vram_used_mb} / ${status.vram_total_mb} MiB`
-                          : 'N/A'}
-                      </td>
-                    </tr>
-                  ))
+                  modelsData.models.map((m) => {
+                    const vramUsed = modelsData.vram_used_mb ?? status?.vram_used_mb;
+                    const vramTotal = modelsData.vram_total_mb ?? status?.vram_total_mb;
+                    const sizeLabel =
+                      m.size_bytes == null
+                        ? '--'
+                        : m.size_bytes >= 1024 ** 3
+                          ? `${(m.size_bytes / 1024 ** 3).toFixed(2)} GiB`
+                          : `${(m.size_bytes / 1024 ** 2).toFixed(1)} MiB`;
+                    return (
+                      <tr key={`${m.role}-${m.id}`}>
+                        <td className="font-mono">{m.id}</td>
+                        <td>{m.role}</td>
+                        <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
+                        <td className="font-mono">{sizeLabel}</td>
+                        <td>
+                          <span className={`status-tag ${m.resident ? 'status-active' : ''}`}>
+                            {m.resident ? 'RESIDENT' : 'UNLOADED'}
+                          </span>
+                        </td>
+                        <td className="font-mono">
+                          {m.resident && vramUsed != null && vramTotal != null
+                            ? `${vramUsed} / ${vramTotal} MiB`
+                            : '--'}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

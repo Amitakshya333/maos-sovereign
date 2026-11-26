@@ -169,7 +169,7 @@ export const KnowledgeView: React.FC = () => {
         <div className="mc-card-header">
           <h2 className="mc-card-title">Ingest Confined Path (POST /api/kb/ingest)</h2>
         </div>
-        <form className="row" onSubmit={(e) => void handleIngest(e)}>
+        <form className="form-row-responsive" onSubmit={(e) => void handleIngest(e)}>
           <input
             type="text"
             className="input font-mono"
@@ -232,7 +232,7 @@ export const KnowledgeView: React.FC = () => {
         <div className="mc-card-header">
           <h2 className="mc-card-title">Search Indexed Knowledge (GET /api/kb/search)</h2>
         </div>
-        <form className="row" onSubmit={(e) => void handleSearch(e)}>
+        <form className="form-row-responsive" onSubmit={(e) => void handleSearch(e)}>
           <input
             type="text"
             className="input"

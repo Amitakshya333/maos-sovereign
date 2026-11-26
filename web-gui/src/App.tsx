@@ -29,12 +29,15 @@ function readViewFromHash(): ActiveView {
 
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>(() => readViewFromHash());
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
+  );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [tokenDraft, setTokenDraft] = useState<string>('');
   const { toggleTheme } = useTheme();
   const {
     authNeeded,
+    authError,
     saveToken,
     pendingApprovals,
   } = useSession();
@@ -44,6 +47,9 @@ export function App() {
     const nextHash = `#/${view}`;
     if (window.location.hash !== nextHash) {
       window.location.hash = nextHash;
+    }
+    if (typeof window !== 'undefined' && window.innerWidth <= 900) {
+      setSidebarCollapsed(true);
     }
   }, []);
 
@@ -97,11 +103,16 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <Header />
+      <Header
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+      />
 
       {authNeeded && (
-        <form className="token-banner" onSubmit={handleSaveToken}>
-          <span>Session token required (from data_dir/daemon.token):</span>
+        <form className="token-banner" onSubmit={handleSaveToken} data-testid="token-banner">
+          <span>
+            {authError ?? 'Session token required (from data_dir/daemon.token):'}
+          </span>
           <input
             type="password"
             className="input"
@@ -109,8 +120,9 @@ export function App() {
             placeholder="Paste daemon session token…"
             value={tokenDraft}
             onChange={(e) => setTokenDraft(e.target.value)}
+            data-testid="token-input"
           />
-          <button type="submit" className="btn-primary">
+          <button type="submit" className="btn-primary" data-testid="token-connect-btn">
             Connect
           </button>
         </form>

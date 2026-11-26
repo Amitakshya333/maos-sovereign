@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { fetchAudit, verifyAudit } from '../api/client';
+import { verifyAudit } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import {
   AlertCircleIcon,
@@ -15,30 +15,34 @@ function truncateHash(hash: string, chars = 14): string {
 }
 
 export const AuditView: React.FC = () => {
-  const { auditEvents: cachedEvents, markAuthRequired } = useSession();
-  const [events, setEvents] = useState<AuditEvent[]>(cachedEvents);
+  const {
+    auditEvents,
+    auditError,
+    telemetryLoaded,
+    refreshAudit,
+    markAuthRequired,
+  } = useSession();
   const [verification, setVerification] = useState<AuditVerifyResult | null>(null);
   const [kindFilter, setKindFilter] = useState<string>('ALL');
-  const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [verifying, setVerifying] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<AuditEvent | null>(null);
 
   const loadAudit = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setRefreshing(true);
+    setLocalError(null);
     try {
-      const [evRes, verRes] = await Promise.all([fetchAudit(0), verifyAudit()]);
-      setEvents(evRes);
+      const [, verRes] = await Promise.all([refreshAudit(), verifyAudit()]);
       setVerification(verRes);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
-      setError(msg);
+      if (msg.includes('HTTP 401')) markAuthRequired(msg);
+      setLocalError(msg);
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  }, [markAuthRequired]);
+  }, [markAuthRequired, refreshAudit]);
 
   useEffect(() => {
     void loadAudit();
@@ -51,7 +55,7 @@ export const AuditView: React.FC = () => {
       setVerification(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
+      if (msg.includes('HTTP 401')) markAuthRequired(msg);
       setVerification({ ok: false, checked_events: 0, error: msg });
     } finally {
       setVerifying(false);
@@ -63,7 +67,7 @@ export const AuditView: React.FC = () => {
       {
         exported_at: new Date().toISOString(),
         verification,
-        events,
+        events: auditEvents,
       },
       null,
       2,
@@ -81,24 +85,26 @@ export const AuditView: React.FC = () => {
 
   const kinds = useMemo(() => {
     const uniq = new Set<string>();
-    for (const item of events) {
+    for (const item of auditEvents) {
       const kind = item.event?.kind;
       if (typeof kind === 'string' && kind.trim()) {
         uniq.add(kind);
       }
     }
     return ['ALL', ...Array.from(uniq).sort()];
-  }, [events]);
+  }, [auditEvents]);
 
   const filteredEvents = useMemo(() => {
     const list =
       kindFilter === 'ALL'
-        ? events
-        : events.filter((e) => String(e.event?.kind ?? '') === kindFilter);
+        ? auditEvents
+        : auditEvents.filter((e) => String(e.event?.kind ?? '') === kindFilter);
     return [...list].reverse();
-  }, [events, kindFilter]);
+  }, [auditEvents, kindFilter]);
 
-  const latestHash = events.length > 0 ? events[events.length - 1].hash : null;
+  const latestHash = auditEvents.length > 0 ? auditEvents[auditEvents.length - 1].hash : null;
+  const error = localError ?? auditError;
+  const loading = refreshing || (!telemetryLoaded && auditEvents.length === 0 && !error);
 
   return (
     <div className="view-container" role="tabpanel" aria-label="Audit Trail View" data-testid="audit-view">
@@ -114,7 +120,7 @@ export const AuditView: React.FC = () => {
             type="button"
             className="btn-secondary"
             onClick={handleExport}
-            disabled={events.length === 0}
+            disabled={auditEvents.length === 0}
             data-testid="btn-export-audit"
           >
             Export JSON
@@ -132,7 +138,7 @@ export const AuditView: React.FC = () => {
             type="button"
             className="btn-secondary"
             onClick={() => void loadAudit()}
-            disabled={loading}
+            disabled={refreshing}
             aria-label="Refresh audit trail"
           >
             <RefreshIcon size={14} />
@@ -166,7 +172,7 @@ export const AuditView: React.FC = () => {
         <div className="metric-card">
           <span className="metric-label">Verified Events</span>
           <span className="metric-value" data-testid="audit-record-count">
-            {verification ? verification.checked_events : events.length}
+            {verification ? verification.checked_events : auditEvents.length}
           </span>
           <span className="metric-sub">Sequential ledger entries</span>
         </div>
@@ -174,7 +180,7 @@ export const AuditView: React.FC = () => {
         <div className="metric-card">
           <span className="metric-label">Latest Sequence</span>
           <span className="metric-value">
-            {events.length > 0 ? `#${events[events.length - 1].seq}` : '0'}
+            {auditEvents.length > 0 ? `#${auditEvents[auditEvents.length - 1].seq}` : '0'}
           </span>
           <span className="metric-sub">Monotonic append counter</span>
         </div>
@@ -227,11 +233,11 @@ export const AuditView: React.FC = () => {
             </select>
           </div>
           <span className="text-muted font-mono" style={{ fontSize: 11 }}>
-            Showing {filteredEvents.length} of {events.length} event(s)
+            Showing {filteredEvents.length} of {auditEvents.length} event(s)
           </span>
         </div>
 
-        {loading && events.length === 0 ? (
+        {loading ? (
           <div className="state-box">
             <AuditIcon size={24} className="state-icon" />
             <div className="state-title">Loading Audit Ledger…</div>

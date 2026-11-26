@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { fetchApprovals, fetchAudit, submitApproval } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, ApprovalsIcon, CheckCircleIcon, RefreshIcon } from '../components/icons';
 import type { ApprovalItem, AuditEvent } from '../types';
@@ -13,8 +12,19 @@ interface ApprovalHistoryRow {
   ts: string;
 }
 
-function buildApprovalHistory(events: AuditEvent[]): ApprovalHistoryRow[] {
+function buildApprovalHistory(
+  events: AuditEvent[],
+  pendingItems: ApprovalItem[],
+): ApprovalHistoryRow[] {
   const byId = new Map<string, ApprovalHistoryRow>();
+  const cancelledRuns = new Set<string>();
+  const pendingIds = new Set(pendingItems.map((p) => p.id));
+
+  for (const entry of events) {
+    if (entry.event?.kind === 'agent_run_cancelled' && typeof entry.event.run_id === 'string') {
+      cancelledRuns.add(entry.event.run_id);
+    }
+  }
 
   for (const entry of events) {
     const ev = entry.event;
@@ -23,12 +33,18 @@ function buildApprovalHistory(events: AuditEvent[]): ApprovalHistoryRow[] {
     if (!id) continue;
 
     if (kind === 'agent_approval_requested') {
+      const runId = String(ev.run_id ?? '');
+      const status = pendingIds.has(id)
+        ? 'pending'
+        : cancelledRuns.has(runId)
+          ? 'cancelled'
+          : 'aborted';
       byId.set(id, {
         approvalId: id,
-        runId: String(ev.run_id ?? ''),
+        runId,
         tool: String(ev.tool ?? ''),
         risk: String(ev.risk ?? ''),
-        decision: 'pending_or_aborted',
+        decision: status,
         ts: entry.ts,
       });
     } else if (kind === 'agent_approval_resolved' || kind === 'agent_approval_timeout') {
@@ -52,53 +68,56 @@ function buildApprovalHistory(events: AuditEvent[]): ApprovalHistoryRow[] {
 }
 
 export const ApprovalsView: React.FC = () => {
-  const { pendingApprovals: sharedPending, refreshCore, markAuthRequired } = useSession();
+  const {
+    pendingApprovals,
+    approvalsError,
+    auditEvents,
+    auditError,
+    decideApproval,
+    refreshApprovals,
+    refreshAudit,
+  } = useSession();
 
-  const [pending, setPending] = useState<ApprovalItem[]>(sharedPending);
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setRefreshing(true);
+    setLocalError(null);
     try {
-      const [pend, evs] = await Promise.all([fetchApprovals(), fetchAudit(0)]);
-      setPending(pend);
-      setAuditEvents(evs);
+      await Promise.all([refreshApprovals(), refreshAudit()]);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
-      setError(msg);
+      setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  }, [markAuthRequired]);
+  }, [refreshApprovals, refreshAudit]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    setPending(sharedPending);
-  }, [sharedPending]);
-
-  const history = useMemo(() => buildApprovalHistory(auditEvents), [auditEvents]);
+  const history = useMemo(
+    () => buildApprovalHistory(auditEvents, pendingApprovals),
+    [auditEvents, pendingApprovals],
+  );
 
   const handleDecision = async (id: string, allow: boolean) => {
     setSubmittingId(id);
     setActionError(null);
     try {
-      await submitApproval(id, allow);
-      await Promise.all([refresh(), refreshCore()]);
+      await decideApproval(id, allow);
+      await refresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmittingId(null);
     }
   };
+
+  const error = localError ?? approvalsError ?? auditError;
 
   return (
     <div className="view-container" role="tabpanel" aria-label="Approvals Queue View" data-testid="approvals-view">
@@ -113,12 +132,12 @@ export const ApprovalsView: React.FC = () => {
           type="button"
           className="btn-secondary"
           onClick={() => void refresh()}
-          disabled={loading}
+          disabled={refreshing}
           data-testid="approvals-refresh-btn"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <RefreshIcon size={14} />
-            {loading ? 'Refreshing…' : 'Refresh'}
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </span>
         </button>
       </div>
@@ -142,10 +161,10 @@ export const ApprovalsView: React.FC = () => {
       {/* Active Pending Queue */}
       <section className="mc-card">
         <div className="mc-card-header">
-          <h2 className="mc-card-title">Pending Approvals ({pending.length})</h2>
+          <h2 className="mc-card-title">Pending Approvals ({pendingApprovals.length})</h2>
         </div>
 
-        {pending.length === 0 ? (
+        {pendingApprovals.length === 0 ? (
           <div className="state-box" data-testid="approvals-empty">
             <CheckCircleIcon size={24} className="state-icon" />
             <div className="state-title">No Pending Consequential Approvals</div>
@@ -155,7 +174,7 @@ export const ApprovalsView: React.FC = () => {
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {pending.map((apr) => (
+            {pendingApprovals.map((apr) => (
               <div key={apr.id} className="inline-card approval" data-testid={`queue-approval-${apr.id}`}>
                 <div className="hit-head">
                   <span>

@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { fetchModels } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, ModelsIcon, RefreshIcon } from '../components/icons';
-import type { ModelsResponse } from '../types';
 
 function formatBytes(bytes: number | null): string {
   if (bytes == null) return 'N/A';
@@ -13,33 +11,31 @@ function formatBytes(bytes: number | null): string {
 }
 
 export const ModelsView: React.FC = () => {
-  const { modelsData: cachedModels, markAuthRequired } = useSession();
+  const { modelsData, modelsError, telemetryLoaded, refreshModels } = useSession();
 
-  const [data, setData] = useState<ModelsResponse | null>(cachedModels);
-  const [loading, setLoading] = useState<boolean>(cachedModels === null);
-  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [localError, setLocalError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    setRefreshing(true);
+    setLocalError(null);
     try {
-      const res = await fetchModels();
-      setData(res);
+      await refreshModels();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) markAuthRequired();
-      setError(msg);
+      setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  }, [markAuthRequired]);
+  }, [refreshModels]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const used = data?.vram_used_mb ?? null;
-  const total = data?.vram_total_mb ?? null;
+  const error = localError ?? modelsError;
+  const loading = refreshing || (!telemetryLoaded && modelsData === null && !error);
+  const used = modelsData?.vram_used_mb ?? null;
+  const total = modelsData?.vram_total_mb ?? null;
   const pct = used != null && total != null && total > 0 ? Math.min(100, (used / total) * 100) : null;
   const barTone = pct != null && pct > 92 ? 'red' : pct != null && pct > 78 ? 'amber' : '';
 
@@ -56,18 +52,18 @@ export const ModelsView: React.FC = () => {
           type="button"
           className="btn-secondary"
           onClick={() => void load()}
-          disabled={loading}
+          disabled={refreshing}
           data-testid="models-refresh-btn"
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <RefreshIcon size={14} />
-            {loading ? 'Refreshing…' : 'Refresh'}
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </span>
         </button>
       </div>
 
       {error && (
-        <div className="state-box" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box" data-testid="models-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Model Telemetry Error
@@ -80,16 +76,16 @@ export const ModelsView: React.FC = () => {
         <div className="metric-card">
           <span className="metric-label">Resident Model</span>
           <span className="metric-value" data-testid="models-resident">
-            {data?.model_resident ?? 'IDLE'}
+            {modelsData ? (modelsData.model_resident ?? 'IDLE') : '--'}
           </span>
           <span className="metric-sub">
-            {data?.model_role ? `Active role: ${data.model_role}` : 'No model currently loaded'}
+            {modelsData?.model_role ? `Active role: ${modelsData.model_role}` : 'No model currently loaded'}
           </span>
         </div>
 
         <div className="metric-card">
           <span className="metric-label">GPU Queue Depth</span>
-          <span className="metric-value">{data?.gpu_queue_depth ?? 0}</span>
+          <span className="metric-value">{modelsData ? modelsData.gpu_queue_depth : '--'}</span>
           <span className="metric-sub">Single-worker priority queue</span>
         </div>
 
@@ -105,7 +101,7 @@ export const ModelsView: React.FC = () => {
 
         <div className="metric-card">
           <span className="metric-label">Configured Roles</span>
-          <span className="metric-value">{data ? data.models.length : '--'}</span>
+          <span className="metric-value">{modelsData ? modelsData.models.length : '--'}</span>
           <span className="metric-sub">Declared in sovereign.toml</span>
         </div>
       </div>
@@ -132,7 +128,16 @@ export const ModelsView: React.FC = () => {
           </h2>
         </div>
 
-        {!data || data.models.length === 0 ? (
+        {error && !modelsData ? (
+          <div className="text-muted" style={{ fontSize: 12 }}>
+            Unable to inspect configured models until `/api/models` succeeds.
+          </div>
+        ) : loading && !modelsData ? (
+          <div className="state-box" data-testid="models-loading">
+            <ModelsIcon size={24} className="state-icon" />
+            <div className="state-title">Loading Configured Models…</div>
+          </div>
+        ) : !modelsData || modelsData.models.length === 0 ? (
           <div className="state-box" data-testid="models-empty">
             <ModelsIcon size={24} className="state-icon" />
             <div className="state-title">No Local GGUF Models Configured</div>
@@ -153,7 +158,7 @@ export const ModelsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {data.models.map((m) => (
+                {modelsData.models.map((m) => (
                   <tr key={`${m.role}-${m.id}`}>
                     <td className="font-mono">{m.id}</td>
                     <td>
