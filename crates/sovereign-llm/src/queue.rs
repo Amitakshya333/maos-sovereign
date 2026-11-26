@@ -23,6 +23,15 @@ pub struct GpuStatusSnapshot {
     pub queue_depth: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfiguredModelInfo {
+    pub id: String,
+    pub role: ModelRole,
+    pub has_mmproj: bool,
+    pub resident: bool,
+    pub size_bytes: Option<u64>,
+}
+
 struct QueuedJob {
     priority: JobPriority,
     seq: u64,
@@ -70,6 +79,7 @@ struct QueueState {
 /// Ensures only one model/inference job accesses VRAM at any time, swaps models
 /// cleanly via `LlmBackend`, and exposes live residency + depth for `/api/status`.
 pub struct GpuCoordinator {
+    registry: ModelRegistry,
     state: Arc<StdMutex<QueueState>>,
     notify: Arc<Notify>,
     worker: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -82,16 +92,41 @@ impl GpuCoordinator {
         let worker_state = Arc::clone(&state);
         let worker_notify = Arc::clone(&notify);
         let worker_backend = Arc::clone(&backend);
+        let worker_registry = registry.clone();
 
         let handle = tokio::spawn(async move {
-            run_worker_loop(registry, worker_backend, worker_state, worker_notify).await;
+            run_worker_loop(worker_registry, worker_backend, worker_state, worker_notify).await;
         });
 
         Arc::new(Self {
+            registry,
             state,
             notify,
             worker: StdMutex::new(Some(handle)),
         })
+    }
+
+    pub fn configured_models(&self) -> Vec<ConfiguredModelInfo> {
+        let (resident_model, resident_role) = match self.state.lock() {
+            Ok(guard) => (guard.resident_model.clone(), guard.resident_role),
+            Err(_) => (None, None),
+        };
+        [
+            &self.registry.reasoning,
+            &self.registry.code,
+            &self.registry.vision,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|entry| ConfiguredModelInfo {
+            id: entry.id.clone(),
+            role: entry.role,
+            has_mmproj: entry.mmproj_path.is_some(),
+            resident: resident_role == Some(entry.role)
+                && resident_model.as_deref() == Some(entry.id.as_str()),
+            size_bytes: entry.size_bytes,
+        })
+        .collect()
     }
 
     pub fn status(&self) -> GpuStatusSnapshot {

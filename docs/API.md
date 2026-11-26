@@ -104,8 +104,71 @@ Response:
 }
 ```
 
+### `GET /api/approvals`
+Returns pending consequential-tool approvals currently waiting for human Allow/Deny:
+```json
+{
+  "pending": [
+    {
+      "id": "apr_0123456789",
+      "tool": "make_xlsx",
+      "args": { "sheet_name": "Findings" },
+      "risk": "Generate deliverable spreadsheet"
+    }
+  ]
+}
+```
+
+### `GET /api/artifacts`
+Returns all registered generated artifacts (`Artifact` records ordered by ID):
+```json
+{
+  "artifacts": [
+    {
+      "id": "art_xlsx_01234567",
+      "kind": "xlsx",
+      "path": "artifacts/report.xlsx",
+      "sha256": "..."
+    }
+  ]
+}
+```
+
 ### `GET /api/artifacts/{id}`
 Downloads artifact bytes cleanly with safe `Content-Disposition` (path verified inside workspace artifact dir).
+
+### `GET /api/models`
+Returns configured model roles (omitting filesystem paths), current residency state, GPU queue depth, and VRAM readings:
+```json
+{
+  "models": [
+    {
+      "id": "qwen3.5-27b",
+      "role": "reasoning",
+      "has_mmproj": false,
+      "resident": true,
+      "size_bytes": 18500000000
+    }
+  ],
+  "model_resident": "qwen3.5-27b",
+  "model_role": "reasoning",
+  "gpu_queue_depth": 0,
+  "vram_used_mb": 4200,
+  "vram_total_mb": 32607
+}
+```
+
+### `GET /api/kb/status`
+Returns read-only counts from the local SQLite KB store (`kb_mode`, `doc_count`, `chunk_count`, `vector_count`, `requires_review_count`):
+```json
+{
+  "kb_mode": "hybrid",
+  "doc_count": 12,
+  "chunk_count": 48,
+  "vector_count": 48,
+  "requires_review_count": 1
+}
+```
 
 ### `GET /api/audit?since=0`
 Returns `{ "events": [ AuditEvent ] }`.

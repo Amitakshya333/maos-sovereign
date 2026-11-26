@@ -24,8 +24,9 @@ pub use paths::{
 };
 pub use persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 pub use tools::{
-    consequential_risk, execute_tool_call, execute_tool_call_with_evidence, is_known_tool,
-    is_tool_allowed, sanitize_citation_path, tool_definitions_for_persona, RunEvidence,
+    consequential_risk, execute_tool_call, execute_tool_call_with_evidence,
+    is_deliverable_doc_tool, is_known_tool, is_tool_allowed, prompt_requests_deliverable_tool,
+    sanitize_citation_path, tool_definitions_for_persona, tool_definitions_for_prompt, RunEvidence,
     ToolDependencies, ALL_TOOL_NAMES, MAX_KB_HIT_TEXT_CHARS, MAX_KB_SEARCH_HITS,
     MAX_KB_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
 };

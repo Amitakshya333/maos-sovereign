@@ -9,12 +9,14 @@ use sovereign::server::{
     TokenFileGuard,
 };
 use sovereign::services::build_app_services;
-use sovereign_agent::AgentLlm;
+use sovereign_agent::{AgentLlm, CoordinatorAgentLlm};
 use sovereign_llm::{
     CompletionOptions, CompletionResponse, GpuCoordinator, JobPriority, LlmBackend, ModelEntry,
     ModelRegistry, ResidentModelInfo, StreamChunk,
 };
-use sovereign_types::{ChatMessage, ChatRole, ModelRole, ToolCall};
+use sovereign_types::{
+    Artifact, ArtifactKind, ChatMessage, ChatRole, KbDocInput, KbStore, ModelRole, ToolCall,
+};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
@@ -1175,6 +1177,244 @@ async fn status_endpoint_p95_under_50ms_with_10k_audit_events() {
         p95_ms < 50.0,
         "GET /api/status p95 with 10k audit events must be < 50 ms, got {p95_ms:.2} ms (samples={samples_ms:?})"
     );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
+    struct StaticModelBackend;
+
+    #[async_trait]
+    impl LlmBackend for StaticModelBackend {
+        async fn ensure_loaded(&self, _entry: &ModelEntry) -> sovereign_types::Result<()> {
+            Ok(())
+        }
+
+        async fn complete(
+            &self,
+            entry: &ModelEntry,
+            _messages: &[ChatMessage],
+            _opts: &CompletionOptions,
+        ) -> sovereign_types::Result<CompletionResponse> {
+            Ok(CompletionResponse {
+                content: format!("ok from {}", entry.id),
+                tool_calls: Vec::new(),
+                model: entry.id.clone(),
+                finish_reason: Some("stop".to_owned()),
+            })
+        }
+
+        async fn stream_complete(
+            &self,
+            entry: &ModelEntry,
+            messages: &[ChatMessage],
+            opts: &CompletionOptions,
+            _tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+        ) -> sovereign_types::Result<CompletionResponse> {
+            self.complete(entry, messages, opts).await
+        }
+
+        async fn resident_info(&self) -> Option<ResidentModelInfo> {
+            None
+        }
+
+        async fn unload(&self) -> sovereign_types::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut tmp = TempDirGuard::new("gui_endpoints");
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+    )
+    .unwrap();
+
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
+    tmp.track_cleanup(audit.key_path().to_path_buf());
+
+    let registry = ModelRegistry {
+        reasoning: Some(ModelEntry {
+            id: "test-reasoning-27b".into(),
+            role: ModelRole::Reasoning,
+            model_path: tmp.path().join("secret_models").join("reasoning.gguf"),
+            size_bytes: Some(12_345_678),
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+        }),
+        code: Some(ModelEntry {
+            id: "test-coder-7b".into(),
+            role: ModelRole::Code,
+            model_path: tmp.path().join("secret_models").join("coder.gguf"),
+            size_bytes: Some(4_567_890),
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+        }),
+        vision: None,
+    };
+    let gpu = GpuCoordinator::new(registry, Arc::new(StaticModelBackend));
+
+    let llm: Arc<dyn AgentLlm> = Arc::new(CoordinatorAgentLlm::new(Arc::clone(&gpu)));
+    let services = build_app_services(&cfg, audit, Some(llm)).unwrap();
+    services
+        .kb
+        .ingest_text(&KbDocInput {
+            title: "Pump SOP".into(),
+            source_path: "demo/pump_sop.md".into(),
+            text: "Pump P-12 warning 4.5 mm/s critical 7.1 mm/s.".into(),
+            page: None,
+            requires_review: false,
+        })
+        .unwrap();
+    services
+        .kb
+        .ingest_text(&KbDocInput {
+            title: "Scan Plate".into(),
+            source_path: "demo/scan.png".into(),
+            text: "Handwritten seal log requires operator review.".into(),
+            page: Some(1),
+            requires_review: true,
+        })
+        .unwrap();
+
+    let (_alloc_id, art_path) = services
+        .artifacts
+        .allocate_output_path("p12_notes", "txt")
+        .unwrap();
+    fs::write(&art_path, b"shift report body").unwrap();
+    services
+        .artifacts
+        .register(
+            Artifact {
+                id: "art_text_demo01".into(),
+                kind: ArtifactKind::Text,
+                path: art_path.to_string_lossy().into_owned(),
+                sha256: "abc123".into(),
+            },
+            Some("art_text_demo01".into()),
+        )
+        .unwrap();
+
+    let approval_rx = services
+        .approvals
+        .register_request(sovereign_types::ApprovalRequest {
+            id: "apr_test_01".into(),
+            tool: "write_file".into(),
+            args: serde_json::json!({"path": "shift_note.md"}),
+            risk: "medium".into(),
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = generate_session_token();
+    let mut state = build_app_state(cfg, token.clone(), false, addr.port(), services);
+    state.gpu = Some(Arc::clone(&gpu));
+    let app = build_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/api/approvals",
+        "/api/artifacts",
+        "/api/models",
+        "/api/kb/status",
+    ] {
+        let unauth = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            unauth.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} must require auth"
+        );
+    }
+
+    let kb_status: serde_json::Value = client
+        .get(format!("{base}/api/kb/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(kb_status["doc_count"], 2);
+    assert_eq!(kb_status["requires_review_count"], 1);
+    assert!(kb_status["chunk_count"].as_u64().unwrap() >= 2);
+
+    let arts_json: serde_json::Value = client
+        .get(format!("{base}/api/artifacts"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(arts_json["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(arts_json["artifacts"][0]["id"], "art_text_demo01");
+
+    let models_text = client
+        .get(format!("{base}/api/models"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!models_text.contains("secret_models"));
+    let models_json: serde_json::Value = serde_json::from_str(&models_text).unwrap();
+    assert_eq!(models_json["models"].as_array().unwrap().len(), 2);
+    assert_eq!(models_json["models"][0]["id"], "test-reasoning-27b");
+
+    let pending_json: serde_json::Value = client
+        .get(format!("{base}/api/approvals"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending_json["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(pending_json["pending"][0]["id"], "apr_test_01");
+
+    let decision = client
+        .post(format!("{base}/api/approvals/apr_test_01"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "allow": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decision.status(), reqwest::StatusCode::OK);
+    assert!(approval_rx.await.unwrap());
+
+    let after_json: serde_json::Value = client
+        .get(format!("{base}/api/approvals"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_json["pending"].as_array().unwrap().len(), 0);
 
     handle.abort();
 }

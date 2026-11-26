@@ -18,7 +18,7 @@ pub use config::{
     ShaCacheStore,
 };
 pub use job::ChildProcessGuard;
-pub use queue::{GpuCoordinator, GpuStatusSnapshot, JobPriority};
+pub use queue::{ConfiguredModelInfo, GpuCoordinator, GpuStatusSnapshot, JobPriority};
 pub use router::{route_task, select_model_for_task};
 pub use supervisor::{LlamaServerSupervisor, LlmBackend, ResidentModelInfo};
 pub use vision::{

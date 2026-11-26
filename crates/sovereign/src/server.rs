@@ -19,7 +19,7 @@ use sovereign_agent::{
 };
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
 use sovereign_kb::SqliteKbStore;
-use sovereign_llm::{GpuCoordinator, VramCache};
+use sovereign_llm::{ConfiguredModelInfo, GpuCoordinator, VramCache};
 use sovereign_netmon::SovereignNetMonitor;
 use sovereign_types::{
     KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
@@ -82,6 +82,25 @@ struct StatusResponse {
     audit_ok: bool,
     sandbox_tier: &'static str,
     kb_mode: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct ModelsResponse {
+    models: Vec<ConfiguredModelInfo>,
+    model_resident: Option<String>,
+    model_role: Option<String>,
+    gpu_queue_depth: usize,
+    vram_used_mb: Option<u64>,
+    vram_total_mb: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct KbStatusResponse {
+    kb_mode: &'static str,
+    doc_count: usize,
+    chunk_count: usize,
+    vector_count: usize,
+    requires_review_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,14 +238,18 @@ pub fn build_router(state: AppState) -> Router {
     let web_dist = state.config.web_gui_dist.clone();
     let api_protected = Router::new()
         .route("/status", get(get_status))
+        .route("/models", get(get_models))
         .route("/bots", get(get_bots))
+        .route("/kb/status", get(get_kb_status))
         .route("/kb/search", get(get_kb_search))
         .route("/kb/ingest", post(post_kb_ingest))
         .route("/audit", get(get_audit))
         .route("/audit/verify", get(get_audit_verify))
         .route("/netmon", get(get_netmon))
         .route("/chat", post(post_chat))
+        .route("/approvals", get(get_approvals))
         .route("/approvals/{id}", post(post_approval))
+        .route("/artifacts", get(get_artifacts))
         .route("/artifacts/{id}", get(get_artifact))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -606,6 +629,53 @@ async fn get_bots(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "bots": state.bots.as_ref() }))
 }
 
+async fn get_models(State(state): State<AppState>) -> Json<ModelsResponse> {
+    let vram = state.vram_cache.get().await;
+    let models = state
+        .gpu
+        .as_ref()
+        .map(|g| g.configured_models())
+        .unwrap_or_default();
+    let gpu_snapshot = state.gpu.as_ref().map(|g| g.status());
+    let model_resident = gpu_snapshot.as_ref().and_then(|s| s.model_resident.clone());
+    let model_role = gpu_snapshot
+        .as_ref()
+        .and_then(|s| s.model_role.map(model_role_label));
+    let gpu_queue_depth = gpu_snapshot.map(|s| s.queue_depth).unwrap_or(0);
+
+    Json(ModelsResponse {
+        models,
+        model_resident,
+        model_role,
+        gpu_queue_depth,
+        vram_used_mb: vram.map(|v| v.used_mb),
+        vram_total_mb: vram.map(|v| v.total_mb),
+    })
+}
+
+async fn get_kb_status(State(state): State<AppState>) -> Response {
+    let kb = Arc::clone(&state.kb);
+    let kb_mode = state.config.kb_mode();
+    let res = tokio::task::spawn_blocking(move || -> sovereign_types::Result<_> {
+        Ok(KbStatusResponse {
+            kb_mode,
+            doc_count: kb.doc_count()?,
+            chunk_count: kb.chunk_count()?,
+            vector_count: kb.vector_count()?,
+            requires_review_count: kb.requires_review_count()?,
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(err)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("kb status task failed: {err}"),
+        ),
+    }
+}
+
 async fn get_kb_search(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
@@ -880,6 +950,10 @@ async fn post_chat(State(state): State<AppState>, Json(body): Json<ChatRequestBo
         .into_response()
 }
 
+async fn get_approvals(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "pending": state.approvals.list_pending() }))
+}
+
 async fn post_approval(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -894,6 +968,23 @@ async fn post_approval(
         .into_response(),
         Ok(false) => api_error(StatusCode::NOT_FOUND, format!("approval_not_found: {id}")),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn get_artifacts(State(state): State<AppState>) -> Response {
+    let artifacts = Arc::clone(&state.artifacts);
+    match tokio::task::spawn_blocking(move || {
+        let mut list = artifacts.list();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    })
+    .await
+    {
+        Ok(list) => Json(serde_json::json!({ "artifacts": list })).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("artifact list task failed: {err}"),
+        ),
     }
 }
 

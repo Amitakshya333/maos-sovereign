@@ -1,4 +1,4 @@
-use sovereign_types::{Result, SovereignError};
+use sovereign_types::{ApprovalRequest, Result, SovereignError};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -54,6 +54,7 @@ impl CancelSignal {
 
 struct PendingApproval {
     tx: oneshot::Sender<bool>,
+    request: Option<ApprovalRequest>,
 }
 
 /// Tracks pending tool approvals across active chat runs and enforces timeouts.
@@ -73,8 +74,37 @@ impl ApprovalHub {
             .pending
             .lock()
             .map_err(|_| SovereignError::Internal("approval hub mutex poisoned".into()))?;
-        guard.insert(approval_id.to_owned(), PendingApproval { tx });
+        guard.insert(
+            approval_id.to_owned(),
+            PendingApproval { tx, request: None },
+        );
         Ok(rx)
+    }
+
+    pub fn register_request(&self, request: ApprovalRequest) -> Result<oneshot::Receiver<bool>> {
+        let (tx, rx) = oneshot::channel();
+        let mut guard = self
+            .pending
+            .lock()
+            .map_err(|_| SovereignError::Internal("approval hub mutex poisoned".into()))?;
+        guard.insert(
+            request.id.clone(),
+            PendingApproval {
+                tx,
+                request: Some(request),
+            },
+        );
+        Ok(rx)
+    }
+
+    pub fn list_pending(&self) -> Vec<ApprovalRequest> {
+        let Ok(guard) = self.pending.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<ApprovalRequest> =
+            guard.values().filter_map(|p| p.request.clone()).collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        items
     }
 
     pub async fn wait_for_decision(

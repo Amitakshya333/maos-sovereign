@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use sovereign_agent::{
-    run_agent_loop, select_task_role, AgentAuditSink, AgentEvent, AgentLlm, AgentPersona,
-    AgentRunConfig, ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies, MAX_AGENT_STEPS,
+    run_agent_loop, select_task_role, tool_definitions_for_prompt, AgentAuditSink, AgentEvent,
+    AgentLlm, AgentPersona, AgentRunConfig, ApprovalHub, ArtifactRegistry, CancelSignal,
+    ToolDependencies, MAX_AGENT_STEPS,
 };
 use sovereign_kb::SqliteKbStore;
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -74,6 +75,7 @@ struct ScriptedLlm {
     steps: Mutex<VecDeque<ScriptStep>>,
     seen_roles: Mutex<Vec<ModelRole>>,
     seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+    seen_tools: Mutex<Vec<Vec<String>>>,
 }
 
 impl ScriptedLlm {
@@ -82,6 +84,7 @@ impl ScriptedLlm {
             steps: Mutex::new(responses.into_iter().map(ScriptStep::Respond).collect()),
             seen_roles: Mutex::new(Vec::new()),
             seen_messages: Mutex::new(Vec::new()),
+            seen_tools: Mutex::new(Vec::new()),
         })
     }
 
@@ -90,6 +93,7 @@ impl ScriptedLlm {
             steps: Mutex::new(steps.into()),
             seen_roles: Mutex::new(Vec::new()),
             seen_messages: Mutex::new(Vec::new()),
+            seen_tools: Mutex::new(Vec::new()),
         })
     }
 }
@@ -100,11 +104,15 @@ impl AgentLlm for ScriptedLlm {
         &self,
         role: ModelRole,
         messages: Vec<ChatMessage>,
-        _opts: CompletionOptions,
+        opts: CompletionOptions,
         delta_tx: mpsc::UnboundedSender<String>,
     ) -> Result<CompletionResponse> {
         self.seen_roles.lock().unwrap().push(role);
         self.seen_messages.lock().unwrap().push(messages);
+        self.seen_tools
+            .lock()
+            .unwrap()
+            .push(opts.tools.iter().map(|t| t.function.name.clone()).collect());
 
         let next = self.steps.lock().unwrap().pop_front().ok_or_else(|| {
             SovereignError::Internal("scripted LLM ran out of prepared steps".into())
@@ -2142,4 +2150,163 @@ async fn loop_recovers_after_failed_docx_schema_and_malformed_streamed_pptx_json
     h2.await.unwrap();
     assert_eq!(docx_ids.len(), 1);
     assert!(docx_ids[0].starts_with("art_docx_"));
+}
+
+#[test]
+fn prompt_deliverable_tool_gating_omits_doc_tools_on_kb_queries() {
+    let full_persona = AgentPersona {
+        id: "analyst".into(),
+        tools: vec![
+            "kb_search".into(),
+            "read_file".into(),
+            "write_file".into(),
+            "verify_calculation".into(),
+            "make_xlsx".into(),
+            "make_docx".into(),
+            "make_pptx".into(),
+        ],
+        ..AgentPersona::default()
+    };
+
+    let names = |prompt: &str| -> Vec<String> {
+        tool_definitions_for_prompt(&full_persona, prompt)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect()
+    };
+
+    for non_doc_prompt in [
+        "Search KB via kb_search for 'P-12 vibration' and list the warning and critical thresholds.",
+        "Search the KB with kb_search for 'maintenance_report_p12' and summarize observations.",
+        "Search the KB with kb_search for 'safety_thresholds bearing_temperature_c' and report exact numbers.",
+        "Write a brief shift handover file 'shift_note.md' with write_file noting Pump P-12 stays tagged out pending seal inspection.",
+    ] {
+        let offered = names(non_doc_prompt);
+        assert!(
+            !offered.iter().any(|n| n == "make_xlsx" || n == "make_docx" || n == "make_pptx"),
+            "did not expect doc tools for '{non_doc_prompt}', got {offered:?}"
+        );
+        assert!(offered.iter().any(|n| n == "kb_search"));
+    }
+
+    let xlsx_only = names("Create an Excel workbook comparing P-12 vibration values.");
+    assert!(xlsx_only.iter().any(|n| n == "make_xlsx"));
+    assert!(!xlsx_only
+        .iter()
+        .any(|n| n == "make_docx" || n == "make_pptx"));
+
+    let docx_only = names(
+        "Use kb_search for 'Pump P-12 vibration' and produce a Word memo using make_docx summarizing thresholds and findings.",
+    );
+    assert!(docx_only.iter().any(|n| n == "make_docx"));
+    assert!(!docx_only
+        .iter()
+        .any(|n| n == "make_xlsx" || n == "make_pptx"));
+
+    let pptx_only =
+        names("Build a 2-slide PowerPoint brief using make_pptx for plant supervisors.");
+    assert!(pptx_only.iter().any(|n| n == "make_pptx"));
+    assert!(!pptx_only
+        .iter()
+        .any(|n| n == "make_docx" || n == "make_xlsx"));
+
+    let generic_doc = names("Create a formal document summarizing P-12 anomalies.");
+    assert!(generic_doc.iter().any(|n| n == "make_xlsx"));
+    assert!(generic_doc.iter().any(|n| n == "make_docx"));
+    assert!(generic_doc.iter().any(|n| n == "make_pptx"));
+}
+
+#[tokio::test]
+async fn agent_loop_never_offers_or_approves_unrequested_doc_tool_on_01_p12_kb() {
+    let mut tmp = TempDirGuard::new("01_p12_kb_no_doc_tool");
+    let (deps, audit, _artifacts) = setup_deps(&mut tmp);
+    let persona = AgentPersona {
+        id: "analyst".into(),
+        tools: vec![
+            "kb_search".into(),
+            "verify_calculation".into(),
+            "make_xlsx".into(),
+            "make_docx".into(),
+            "make_pptx".into(),
+        ],
+        ..AgentPersona::default()
+    };
+
+    // Even if a stubborn model hallucinates make_xlsx alongside kb_search on 01_p12_kb,
+    // make_xlsx is never offered in schemas/system prompt AND is rejected before ApprovalRequired.
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "tc_kb".into(),
+                    name: "kb_search".into(),
+                    arguments: serde_json::json!({ "query": "P-12 vibration" }),
+                },
+                ToolCall {
+                    id: "tc_unexpected_xlsx".into(),
+                    name: "make_xlsx".into(),
+                    arguments: serde_json::json!({
+                        "sheet_name": "P12",
+                        "headers": ["Metric", "Value"],
+                        "rows": [["Warning", 4.5]]
+                    }),
+                },
+            ],
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "Pump P-12 warning threshold is 4.5 mm/s and critical is 7.1 mm/s.".into(),
+            tool_calls: Vec::new(),
+            model: "qwen2.5-coder-7b".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(
+            persona,
+            "Search KB via kb_search for 'P-12 vibration' and list the warning and critical thresholds.",
+        ),
+        llm.clone(),
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(audit)),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut approval_cards = 0usize;
+    let mut done_summary = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(_) => approval_cards += 1,
+            AgentEvent::Done { summary, .. } => done_summary = Some(summary),
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    assert_eq!(
+        approval_cards, 0,
+        "01_p12_kb must never emit an approval card"
+    );
+    assert!(done_summary
+        .as_deref()
+        .is_some_and(|s| s.contains("4.5 mm/s")));
+    let seen_tools = llm.seen_tools.lock().unwrap();
+    assert!(!seen_tools.is_empty());
+    for step_tools in seen_tools.iter() {
+        assert!(!step_tools
+            .iter()
+            .any(|t| t == "make_xlsx" || t == "make_docx" || t == "make_pptx"));
+    }
+    let sys_prompt = &llm.seen_messages.lock().unwrap()[0][0].content;
+    assert!(!sys_prompt.contains("make_xlsx"));
+    assert!(!sys_prompt.contains("make_docx"));
+    assert!(!sys_prompt.contains("make_pptx"));
 }

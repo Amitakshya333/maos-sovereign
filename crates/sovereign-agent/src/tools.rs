@@ -177,12 +177,137 @@ pub fn is_tool_allowed(persona: &AgentPersona, tool_name: &str) -> bool {
     is_known_tool(tool_name) && persona.tools.iter().any(|t| t == tool_name)
 }
 
+const DELIVERABLE_DOC_TOOLS: [&str; 3] = ["make_xlsx", "make_docx", "make_pptx"];
+const CREATION_VERBS: &[&str] = &[
+    "make", "create", "generate", "produce", "write", "draft", "build", "prepare", "compile",
+    "export",
+];
+
+pub fn is_deliverable_doc_tool(tool_name: &str) -> bool {
+    DELIVERABLE_DOC_TOOLS.contains(&tool_name)
+}
+
+fn prompt_tokens(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .map(|tok| tok.trim_matches('.'))
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn strip_quoted_spans(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len());
+    let mut quote: Option<char> = None;
+    for ch in lower.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                out.push(' ');
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn has_creation_verb(tokens: &[&str]) -> bool {
+    tokens.iter().any(|tok| CREATION_VERBS.contains(tok))
+}
+
+/// Determine whether a prompt asks for a generated document tool (`make_docx`, `make_pptx`, `make_xlsx`).
+/// Non-deliverable tools always return `true` so callers can filter `tool_definitions_for_prompt`.
+pub fn prompt_requests_deliverable_tool(prompt: &str, tool_name: &str) -> bool {
+    if !is_deliverable_doc_tool(tool_name) {
+        return true;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    let tokens = prompt_tokens(&lower);
+    let has_word = |w: &str| tokens.contains(&w);
+
+    let wants_docx = lower.contains("make_docx")
+        || lower.contains(".docx")
+        || has_word("docx")
+        || has_word("memo")
+        || [
+            "word memo",
+            "word document",
+            "word doc",
+            "word report",
+            "docx memo",
+        ]
+        .iter()
+        .any(|p| lower.contains(p));
+
+    let wants_pptx = lower.contains("make_pptx")
+        || lower.contains(".pptx")
+        || has_word("pptx")
+        || has_word("powerpoint")
+        || has_word("presentation")
+        || has_word("slides")
+        || ["slide deck", "briefing deck", "pitch deck", "pptx brief"]
+            .iter()
+            .any(|p| lower.contains(p))
+        || (has_word("deck") && has_creation_verb(&tokens));
+
+    let wants_xlsx = lower.contains("make_xlsx")
+        || lower.contains(".xlsx")
+        || has_word("xlsx")
+        || has_word("excel")
+        || has_word("spreadsheet")
+        || has_word("workbook");
+
+    let specific_any = wants_docx || wants_pptx || wants_xlsx;
+    if specific_any {
+        return match tool_name {
+            "make_docx" => wants_docx,
+            "make_pptx" => wants_pptx,
+            "make_xlsx" => wants_xlsx,
+            _ => false,
+        };
+    }
+
+    let unquoted = strip_quoted_spans(&lower);
+    let unquoted_tokens = prompt_tokens(&unquoted);
+    let targets_plain_file = unquoted.contains("write_file")
+        || unquoted.contains(".md")
+        || unquoted.contains(".txt")
+        || unquoted.contains(".csv")
+        || unquoted.contains(".json");
+    if targets_plain_file {
+        return false;
+    }
+
+    let doc_noun = ["document", "deliverable", "briefing", "report"]
+        .iter()
+        .any(|n| unquoted_tokens.contains(n));
+
+    doc_noun && has_creation_verb(&unquoted_tokens)
+}
+
 /// Build OpenAI function-calling tool definitions restricted to the persona's allowlist.
 pub fn tool_definitions_for_persona(persona: &AgentPersona) -> Vec<ToolDefinition> {
     ALL_TOOL_NAMES
         .iter()
         .copied()
         .filter(|name| persona.tools.iter().any(|t| t == name))
+        .map(schema_for_tool)
+        .collect()
+}
+
+/// Build tool definitions for a turn, omitting deliverable doc schemas (`make_docx`, `make_pptx`, `make_xlsx`)
+/// unless the user prompt actually asks for a document deliverable.
+pub fn tool_definitions_for_prompt(persona: &AgentPersona, prompt: &str) -> Vec<ToolDefinition> {
+    ALL_TOOL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            persona.tools.iter().any(|t| t == name)
+                && prompt_requests_deliverable_tool(prompt, name)
+        })
         .map(schema_for_tool)
         .collect()
 }
