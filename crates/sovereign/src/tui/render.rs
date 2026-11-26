@@ -973,7 +973,7 @@ fn render_transcript_entry(
                     "      {}  {}  (or [4] Artifacts -> Enter)",
                     p.muted(&format!(
                         "sha256:{}",
-                        &art.sha256.chars().take(12).collect::<String>()
+                        art.sha256.chars().take(12).collect::<String>()
                     )),
                     p.cyan(&format!("/save {art_id}"))
                 );

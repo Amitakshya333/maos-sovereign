@@ -50,6 +50,9 @@ enum AsyncEvent {
 
 struct TerminalGuard {
     term: Term,
+    alt_left: bool,
+    #[cfg(unix)]
+    saved_stty: Option<String>,
 }
 
 impl TerminalGuard {
@@ -60,31 +63,92 @@ impl TerminalGuard {
                 "sovereign tui requires an interactive terminal (TTY)".to_owned(),
             ));
         }
+        #[cfg(unix)]
+        let saved_stty = capture_unix_stty();
         let _ = term.features().colors_supported();
         let _ = term.write_str("\x1b[?1049h\x1b[?25l");
         let _ = term.flush();
-        Ok(Self { term })
+        Ok(Self {
+            term,
+            alt_left: false,
+            #[cfg(unix)]
+            saved_stty,
+        })
+    }
+
+    fn leave_alt_screen(&mut self) {
+        if !self.alt_left {
+            self.alt_left = true;
+            let _ = self.term.write_str("\x1b[?25h\x1b[?1049l");
+            let _ = self.term.flush();
+        }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = self.term.write_str("\x1b[?25h\x1b[?1049l");
-        let _ = self.term.flush();
+        self.leave_alt_screen();
+        #[cfg(unix)]
+        if let Some(ref saved) = self.saved_stty {
+            restore_unix_stty(saved);
+        }
     }
+}
+
+#[cfg(unix)]
+fn tty_stdio_input() -> std::process::Stdio {
+    match std::fs::OpenOptions::new().read(true).open("/dev/tty") {
+        Ok(file) => std::process::Stdio::from(file),
+        Err(_) => std::process::Stdio::inherit(),
+    }
+}
+
+#[cfg(unix)]
+fn capture_unix_stty() -> Option<String> {
+    let output = std::process::Command::new("stty")
+        .arg("-g")
+        .stdin(tty_stdio_input())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let saved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if saved.is_empty() {
+        None
+    } else {
+        Some(saved)
+    }
+}
+
+#[cfg(unix)]
+fn restore_unix_stty(saved: &str) {
+    let _ = std::process::Command::new("stty")
+        .arg(saved)
+        .stdin(tty_stdio_input())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 pub async fn run_tui(cfg: SovereignConfig, opts: TuiOptions) -> Result<()> {
     let (client, embedded) = connect_or_start_daemon(&cfg, &opts).await?;
-    let guard = TerminalGuard::enter()?;
+    let mut guard = TerminalGuard::enter()?;
     let color_supported = guard.term.features().colors_supported();
 
-    let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Key>();
+    let (key_tx, key_rx) = mpsc::unbounded_channel::<Key>();
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<bool>();
     let reader_term = guard.term.clone();
     std::thread::spawn(move || {
         while let Ok(key) = reader_term.read_key_raw() {
             if key_tx.send(key).is_err() {
                 break;
+            }
+            match ack_rx.recv() {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
             }
         }
     });
@@ -97,7 +161,8 @@ pub async fn run_tui(cfg: SovereignConfig, opts: TuiOptions) -> Result<()> {
     );
 
     // Register and hold the OS Ctrl+C listener across both the event loop and daemon shutdown
-    // so Windows does not exit with STATUS_CONTROL_C_EXIT (0xC000013A) before cleanup.
+    // so Windows does not exit with STATUS_CONTROL_C_EXIT (0xC000013A) before cleanup and
+    // Unix finishes TerminalGuard termios restoration before exiting.
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<()>();
     #[cfg(windows)]
     let sig_task = {
@@ -112,28 +177,48 @@ pub async fn run_tui(cfg: SovereignConfig, opts: TuiOptions) -> Result<()> {
             }
         })
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let sig_task = {
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .map_err(|e| {
+                SovereignError::Internal(format!("failed installing SIGINT handler: {e}"))
+            })?;
+        tokio::spawn(async move {
+            while sigint.recv().await.is_some() {
+                if sig_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    #[cfg(not(any(windows, unix)))]
     let sig_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             let _ = sig_tx.send(());
         }
     });
 
+    let mut key_ch = KeyChannel {
+        rx: key_rx,
+        ack: ack_tx,
+    };
     let result = run_tui_loop(
         &cfg,
         client,
         &mut state,
         &guard.term,
         color_supported,
-        &mut key_rx,
+        &mut key_ch,
         &mut sig_rx,
     )
     .await;
 
-    drop(guard);
+    key_ch.stop();
+    guard.leave_alt_screen();
     if let Some(daemon) = embedded {
         daemon.shutdown().await;
     }
+    drop(guard);
     sig_task.abort();
     result
 }
@@ -195,13 +280,24 @@ async fn connect_or_start_daemon(
     Ok((client, Some(daemon)))
 }
 
+struct KeyChannel {
+    rx: mpsc::UnboundedReceiver<Key>,
+    ack: std::sync::mpsc::Sender<bool>,
+}
+
+impl KeyChannel {
+    fn stop(&self) {
+        let _ = self.ack.send(false);
+    }
+}
+
 async fn run_tui_loop(
     cfg: &SovereignConfig,
     mut client: TuiDaemonClient,
     state: &mut TuiState,
     term: &Term,
     color_supported: bool,
-    key_rx: &mut mpsc::UnboundedReceiver<Key>,
+    keys: &mut KeyChannel,
     sig_rx: &mut mpsc::UnboundedReceiver<()>,
 ) -> Result<()> {
     let (async_tx, mut async_rx) = mpsc::unbounded_channel::<AsyncEvent>();
@@ -246,13 +342,13 @@ async fn run_tui_loop(
             Some(()) = sig_rx.recv() => {
                 break;
             }
-            maybe_key = key_rx.recv() => {
+            maybe_key = keys.rx.recv() => {
                 let Some(key) = maybe_key else {
                     break;
                 };
                 let actions = state.handle_key(key);
                 dirty = true;
-                if dispatch_actions(
+                let should_quit = dispatch_actions(
                     actions,
                     cfg,
                     &mut client,
@@ -263,7 +359,9 @@ async fn run_tui_loop(
                     &mut active_chat_run_id,
                     &mut next_chat_run_id,
                     &mut snapshot_in_flight,
-                ) {
+                );
+                let _ = keys.ack.send(!should_quit);
+                if should_quit {
                     break;
                 }
             }
