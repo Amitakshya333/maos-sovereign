@@ -7,6 +7,7 @@ import { NavigationSidebar } from './components/NavigationSidebar';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
+import { AuditView } from './views/AuditView';
 import { ChatView } from './views/ChatView';
 import { KnowledgeView } from './views/KnowledgeView';
 import { MonitorView } from './views/MonitorView';
@@ -30,7 +31,6 @@ export function App() {
   const {
     authNeeded,
     saveToken,
-    markAuthRequired,
     pendingApprovals,
   } = useSession();
 
@@ -130,9 +130,13 @@ export function App() {
         <div className="app-center">
           <main className="app-workspace" role="main">
             {activeView === 'chat' && <ChatView />}
-            {activeView === 'knowledge' && <KnowledgeView onAuthError={markAuthRequired} />}
-            {activeView === 'monitor' && <MonitorView onAuthError={markAuthRequired} />}
-            {activeView !== 'chat' && activeView !== 'knowledge' && activeView !== 'monitor' && (
+            {activeView === 'knowledge' && <KnowledgeView />}
+            {activeView === 'monitor' && <MonitorView />}
+            {activeView === 'audit' && <AuditView />}
+            {activeView !== 'chat' &&
+              activeView !== 'knowledge' &&
+              activeView !== 'monitor' &&
+              activeView !== 'audit' && (
               <div className="view-container">
                 <div className="state-box">
                   <div className="state-title">{activeView.toUpperCase()} View Staging</div>

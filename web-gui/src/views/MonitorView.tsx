@@ -1,171 +1,178 @@
-import { useCallback, useEffect, useState } from 'react';
-import { fetchAudit, fetchNetmon, verifyAudit } from '../api/client';
-import type { AuditEvent, AuditVerifyResult, NetmonSnapshot } from '../types';
+import React, { useCallback, useEffect, useState } from 'react';
+import { fetchNetmon } from '../api/client';
+import { useSession } from '../api/sessionStore';
+import { AlertCircleIcon, MonitorIcon, RefreshIcon, ShieldIcon } from '../components/icons';
+import type { NetmonSnapshot } from '../types';
 
-interface Props {
-  onAuthError: () => void;
-}
-
-export function MonitorView({ onAuthError }: Props) {
-  const [netmon, setNetmon] = useState<NetmonSnapshot | null>(null);
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [verifyResult, setVerifyResult] = useState<AuditVerifyResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [verifying, setVerifying] = useState(false);
+export const MonitorView: React.FC = () => {
+  const { netmon: sharedNetmon, status, refreshCore, markAuthRequired } = useSession();
+  const [netmon, setNetmon] = useState<NetmonSnapshot | null>(sharedNetmon);
+  const [loading, setLoading] = useState<boolean>(sharedNetmon === null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [nm, events] = await Promise.all([fetchNetmon(), fetchAudit(0)]);
+      const [nm] = await Promise.all([fetchNetmon(), refreshCore()]);
       setNetmon(nm);
-      setAuditEvents(events);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) onAuthError();
+      if (msg.includes('HTTP 401')) markAuthRequired();
       setError(msg);
     } finally {
       setLoading(false);
     }
-  }, [onAuthError]);
+  }, [markAuthRequired, refreshCore]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  const handleVerify = async () => {
-    setVerifying(true);
-    try {
-      const res = await verifyAudit();
-      setVerifyResult(res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) onAuthError();
-      setVerifyResult({ ok: false, checked_events: 0, error: msg });
-    } finally {
-      setVerifying(false);
-    }
-  };
-
+  const current = netmon ?? sharedNetmon;
   const netStatusLabel =
-    netmon?.net_status.status === 'clean'
+    current?.net_status.status === 'clean'
       ? 'AIR-GAP CLEAN'
-      : netmon?.net_status.status === 'violation'
+      : current?.net_status.status === 'violation'
         ? 'VIOLATION DETECTED'
-        : netmon?.net_status.status === 'monitor_error'
+        : current?.net_status.status === 'monitor_error'
           ? 'MONITOR ERROR'
-          : 'UNKNOWN';
+          : 'CHECKING';
 
   const netStatusClass =
-    netmon?.net_status.status === 'clean'
-      ? 'green'
-      : netmon?.net_status.status === 'violation'
-        ? 'red'
-        : 'amber';
+    current?.net_status.status === 'clean'
+      ? 'status-done'
+      : current?.net_status.status === 'violation'
+        ? 'status-failed'
+        : 'status-pending';
 
   return (
-    <div className="page-scroll">
-      <section className="panel">
-        <div className="hit-head" style={{ marginBottom: 12 }}>
-          <h2 style={{ marginBottom: 0, color: 'var(--text)' }}>
-            Live Air-Gap Process Network Monitor
+    <div className="view-container" role="tabpanel" aria-label="Network Monitor View" data-testid="monitor-view">
+      <div className="view-header">
+        <div>
+          <h1 className="view-title">Process Network &amp; Sandbox Monitor</h1>
+          <p className="view-desc">
+            Inspects live socket observations across the sovereign daemon PID and spawned child processes (GET /api/netmon).
+          </p>
+        </div>
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={() => void refresh()}
+          disabled={loading}
+          data-testid="monitor-refresh-btn"
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <RefreshIcon size={14} />
+            {loading ? 'Refreshing…' : 'Refresh'}
+          </span>
+        </button>
+      </div>
+
+      {error && (
+        <div className="state-box" style={{ borderColor: 'var(--status-red)' }}>
+          <AlertCircleIcon size={20} className="state-icon" />
+          <div className="state-title" style={{ color: 'var(--status-red)' }}>
+            Monitor Fetch Error
+          </div>
+          <p className="state-message">{error}</p>
+        </div>
+      )}
+
+      <div className="metrics-grid">
+        <div className="metric-card">
+          <span className="metric-label">Air-Gap Boundary</span>
+          <div>
+            <span className={`status-tag ${netStatusClass}`} data-testid="monitor-status-tag">
+              {netStatusLabel}
+            </span>
+          </div>
+          <span className="metric-sub">Daemon process-tree socket inspection</span>
+        </div>
+
+        <div className="metric-card">
+          <span className="metric-label">Daemon Root PID</span>
+          <span className="metric-value">
+            {current ? current.root_pid : '--'}
+          </span>
+          <span className="metric-sub">Active monitored root process</span>
+        </div>
+
+        <div className="metric-card">
+          <span className="metric-label">Observed Sockets</span>
+          <span className="metric-value">
+            {current ? current.observations.length : '--'}
+          </span>
+          <span className="metric-sub">Non-loopback or flagged endpoints</span>
+        </div>
+
+        <div className="metric-card">
+          <span className="metric-label">Sandbox Isolation Tier</span>
+          <span className="metric-value">
+            {status?.sandbox_tier ? status.sandbox_tier.toUpperCase() : '--'}
+          </span>
+          <span className="metric-sub">Command execution confinement</span>
+        </div>
+      </div>
+
+      <div className="mc-card">
+        <div className="mc-card-header">
+          <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <ShieldIcon size={15} />
+            Measurement Boundary Notice
           </h2>
-          <div className="row">
-            <span className={`pill ${netStatusClass}`}>{netStatusLabel}</span>
-            <button type="button" className="btn" onClick={() => void refresh()} disabled={loading}>
-              {loading ? 'Refreshing…' : 'Refresh'}
-            </button>
-          </div>
         </div>
-
-        {error && <div className="inline-card approval">{error}</div>}
-
-        {netmon && (
-          <div className="bot-desc" style={{ marginBottom: 10 }}>
-            Monitored daemon root PID: <code>{netmon.root_pid}</code> · Active/observed sockets:{' '}
-            {netmon.observations.length}
-            {netmon.net_status.status === 'monitor_error' && ` · ${netmon.net_status.detail}`}
+        <p className="bot-desc">
+          Measured fact: MAOS monitors sockets owned by the daemon process tree and child workers (`llama-server`, sandbox subprocesses). This check verifies process isolation rather than claiming total host-wide OS network silence.
+        </p>
+        {current?.net_status.status === 'monitor_error' && (
+          <div className="inline-card approval" style={{ marginTop: 10 }}>
+            <strong>Monitor error detail:</strong> {current.net_status.detail}
           </div>
         )}
+      </div>
 
-        {netmon && netmon.observations.length > 0 ? (
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>PID</th>
-                <th>Proto</th>
-                <th>Local Address</th>
-                <th>Remote Address</th>
-              </tr>
-            </thead>
-            <tbody>
-              {netmon.observations.map((obs, idx) => (
-                <tr key={`${obs.pid}-${obs.local_addr}-${obs.remote_addr}-${idx}`}>
-                  <td>{obs.pid}</td>
-                  <td>{obs.protocol}</td>
-                  <td>{obs.local_addr}</td>
-                  <td>{obs.remote_addr}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <div className="bot-desc">
-            Zero non-loopback sockets observed across the daemon and child process tree.
-          </div>
-        )}
-      </section>
-
-      <section className="panel">
-        <div className="hit-head" style={{ marginBottom: 12 }}>
-          <h2 style={{ marginBottom: 0, color: 'var(--text)' }}>Tamper-Evident Audit Chain</h2>
-          <div className="row">
-            {verifyResult && (
-              <span className={`pill ${verifyResult.ok ? 'green' : 'red'}`}>
-                {verifyResult.ok
-                  ? `VERIFIED (${verifyResult.checked_events} events)`
-                  : verifyResult.status === 'key_missing'
-                    ? `KEY MISSING: ${verifyResult.error ?? 'external HMAC key not found'}`
-                    : `FAILED: ${verifyResult.error ?? 'corrupt chain'}`}
-              </span>
-            )}
-            <button
-              type="button"
-              className="btn primary"
-              onClick={() => void handleVerify()}
-              disabled={verifying}
-            >
-              {verifying ? 'Verifying…' : 'Verify Chain'}
-            </button>
-          </div>
+      <section className="mc-card">
+        <div className="mc-card-header">
+          <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <MonitorIcon size={15} />
+            Socket Observations
+          </h2>
         </div>
 
-        {auditEvents.length === 0 ? (
-          <div className="bot-desc">No audit events recorded yet.</div>
-        ) : (
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Seq</th>
-                <th>Timestamp</th>
-                <th>Event</th>
-                <th>Hash Prefix</th>
-              </tr>
-            </thead>
-            <tbody>
-              {auditEvents.map((ev) => (
-                <tr key={ev.seq}>
-                  <td>#{ev.seq}</td>
-                  <td>{ev.ts}</td>
-                  <td>{JSON.stringify(ev.event)}</td>
-                  <td>{ev.hash.slice(0, 14)}…</td>
+        {current && current.observations.length > 0 ? (
+          <div className="table-responsive">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>PID</th>
+                  <th>Protocol</th>
+                  <th>Local Address</th>
+                  <th>Remote Address</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {current.observations.map((obs, idx) => (
+                  <tr key={`${obs.pid}-${obs.local_addr}-${obs.remote_addr}-${idx}`}>
+                    <td className="font-mono">{obs.pid}</td>
+                    <td className="font-mono">{obs.protocol}</td>
+                    <td className="font-mono">{obs.local_addr}</td>
+                    <td className="font-mono">{obs.remote_addr}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="state-box">
+            <ShieldIcon size={24} className="state-icon" />
+            <div className="state-title">Zero Non-Loopback Sockets Observed</div>
+            <p className="state-message">
+              No outbound or non-loopback sockets detected within the monitored daemon process tree.
+            </p>
+          </div>
         )}
       </section>
     </div>
   );
-}
+};

@@ -1,23 +1,46 @@
-import { useState } from 'react';
+import React, { useState } from 'react';
 import { ingestPath, searchKb } from '../api/client';
+import { useSession } from '../api/sessionStore';
+import { AlertCircleIcon, CloseIcon, KnowledgeIcon, RefreshIcon } from '../components/icons';
 import type { FailedIngestFile, IngestWarning, KbHit } from '../types';
 
-interface Props {
-  onAuthError: () => void;
+function scoreColor(score: number): string {
+  if (score >= 0.03) return 'var(--status-green)';
+  if (score >= 0.015) return 'var(--status-amber)';
+  return 'var(--text-muted)';
 }
 
-export function KnowledgeView({ onAuthError }: Props) {
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+export const KnowledgeView: React.FC = () => {
+  const { kbStatus, refreshTelemetry, markAuthRequired } = useSession();
+
   const [ingestInput, setIngestInput] = useState('');
   const [ingesting, setIngesting] = useState(false);
   const [ingestStatus, setIngestStatus] = useState<string | null>(null);
+  const [ingestError, setIngestError] = useState<string | null>(null);
   const [ingestFailures, setIngestFailures] = useState<FailedIngestFile[]>([]);
   const [ingestWarnings, setIngestWarnings] = useState<IngestWarning[]>([]);
 
   const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(20);
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<KbHit[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
+  const [selectedHit, setSelectedHit] = useState<KbHit | null>(null);
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
+
+  const handleRefreshStatus = async () => {
+    setRefreshingStatus(true);
+    try {
+      await refreshTelemetry();
+    } finally {
+      setRefreshingStatus(false);
+    }
+  };
 
   const handleIngest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,8 +49,10 @@ export function KnowledgeView({ onAuthError }: Props) {
 
     setIngesting(true);
     setIngestStatus(null);
+    setIngestError(null);
     setIngestFailures([]);
     setIngestWarnings([]);
+
     try {
       const res = await ingestPath(target);
       const failures = res.failed_files ?? [];
@@ -40,11 +65,14 @@ export function KnowledgeView({ onAuthError }: Props) {
           : '';
       const failedNote = failures.length > 0 ? `, ${failures.length} failed` : '';
       const warningNote = warnings.length > 0 ? `, ${warnings.length} warning(s)` : '';
-      setIngestStatus(`Ingested ${res.ingested_docs} document(s)${reviewNote}${failedNote}${warningNote}.`);
+      setIngestStatus(
+        `Ingested ${res.ingested_docs} document(s)${reviewNote}${failedNote}${warningNote}.`,
+      );
+      await refreshTelemetry();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) onAuthError();
-      setIngestStatus(`Ingest error: ${msg}`);
+      if (msg.includes('HTTP 401')) markAuthRequired();
+      setIngestError(msg);
     } finally {
       setIngesting(false);
     }
@@ -58,12 +86,14 @@ export function KnowledgeView({ onAuthError }: Props) {
     setSearching(true);
     setSearchError(null);
     setHasSearched(true);
+    setSelectedHit(null);
+
     try {
-      const data = await searchKb(q, 20);
+      const data = await searchKb(q, limit);
       setHits(data);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 401')) onAuthError();
+      if (msg.includes('HTTP 401')) markAuthRequired();
       setSearchError(msg);
       setHits([]);
     } finally {
@@ -72,41 +102,110 @@ export function KnowledgeView({ onAuthError }: Props) {
   };
 
   return (
-    <div className="page-scroll">
-      <section className="panel">
-        <h2>Ingest Local Documents</h2>
-        <p className="bot-desc" style={{ marginBottom: 10 }}>
-          Index Markdown, PDF, scanned inspection images (ONNX PP-OCRv5), or spreadsheets on-device.
-        </p>
+    <div className="view-container" role="tabpanel" aria-label="Knowledge Search View" data-testid="knowledge-view">
+      <div className="view-header">
+        <div>
+          <h1 className="view-title">Knowledge Search &amp; On-Device Ingestion</h1>
+          <p className="view-desc">
+            SQLite FTS5 + vector hybrid index built locally from workspace and configured ingest roots. All citations link directly to local indexed chunks.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={() => void handleRefreshStatus()}
+          disabled={refreshingStatus}
+          title="Refresh KB counts"
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <RefreshIcon size={14} />
+            {refreshingStatus ? 'Refreshing…' : 'Refresh Index'}
+          </span>
+        </button>
+      </div>
+
+      {/* Live KB Metrics from GET /api/kb/status */}
+      <div className="metrics-grid" data-testid="kb-status-box">
+        <div className="metric-card">
+          <span className="metric-label">KB Mode</span>
+          <span className="metric-value" data-testid="kb-mode-value">
+            {kbStatus ? kbStatus.kb_mode.toUpperCase() : '--'}
+          </span>
+          <span className="metric-sub">Configured search engine</span>
+        </div>
+        <div className="metric-card">
+          <span className="metric-label">Indexed Documents</span>
+          <span className="metric-value" data-testid="kb-doc-count">
+            {kbStatus ? kbStatus.doc_count : '--'}
+          </span>
+          <span className="metric-sub">Distinct docs in sqlite</span>
+        </div>
+        <div className="metric-card">
+          <span className="metric-label">Chunks / Vectors</span>
+          <span className="metric-value">
+            {kbStatus ? `${kbStatus.chunk_count} / ${kbStatus.vector_count}` : '--'}
+          </span>
+          <span className="metric-sub">Indexed segments vs embeddings</span>
+        </div>
+        <div className="metric-card">
+          <span className="metric-label">Requires Review</span>
+          <span
+            className="metric-value"
+            style={{
+              color:
+                kbStatus && kbStatus.requires_review_count > 0
+                  ? 'var(--status-amber)'
+                  : 'var(--text)',
+            }}
+          >
+            {kbStatus ? kbStatus.requires_review_count : '--'}
+          </span>
+          <span className="metric-sub">Flagged OCR / low-confidence items</span>
+        </div>
+      </div>
+
+      {/* Local Ingestion Form */}
+      <section className="mc-card">
+        <div className="mc-card-header">
+          <h2 className="mc-card-title">Ingest Confined Path (POST /api/kb/ingest)</h2>
+        </div>
         <form className="row" onSubmit={(e) => void handleIngest(e)}>
           <input
             type="text"
-            className="input"
-            placeholder="Local file or folder path (e.g. C:\maos\demo\industrial)"
+            className="input font-mono"
+            placeholder="Local file or folder inside workspace_root or [server].ingest_roots"
             value={ingestInput}
             onChange={(e) => setIngestInput(e.target.value)}
             disabled={ingesting}
+            data-testid="kb-ingest-input"
           />
           <button
             type="submit"
-            className="btn primary"
+            className="btn-primary"
             disabled={ingesting || !ingestInput.trim()}
+            data-testid="kb-ingest-btn"
           >
             {ingesting ? 'Ingesting…' : 'Ingest Path'}
           </button>
         </form>
+
         {ingestStatus && (
-          <div style={{ marginTop: 10 }} className="bot-desc">
+          <div className="inline-card" style={{ marginTop: 10 }}>
             {ingestStatus}
+          </div>
+        )}
+        {ingestError && (
+          <div className="inline-card approval" style={{ marginTop: 10 }} role="alert">
+            <strong>Ingest error:</strong> {ingestError}
           </div>
         )}
         {ingestFailures.length > 0 && (
           <div className="inline-card approval" style={{ marginTop: 10 }}>
             <strong>Failed files ({ingestFailures.length}):</strong>
-            <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+            <ul style={{ margin: '4px 0 0 18px' }}>
               {ingestFailures.map((f) => (
-                <li key={`${f.path}:${f.reason}`}>
-                  <code>{f.path}</code>: {f.reason}
+                <li key={`${f.path}:${f.reason}`} className="font-mono" style={{ fontSize: 11 }}>
+                  {f.path}: {f.reason}
                 </li>
               ))}
             </ul>
@@ -115,10 +214,11 @@ export function KnowledgeView({ onAuthError }: Props) {
         {ingestWarnings.length > 0 && (
           <div className="inline-card" style={{ marginTop: 10 }}>
             <strong>Warnings ({ingestWarnings.length}):</strong>
-            <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+            <ul style={{ margin: '4px 0 0 18px' }}>
               {ingestWarnings.map((w, idx) => (
-                <li key={`${w.path}:${w.code}:${idx}`}>
-                  <span className="pill amber">{w.code}</span> <code>{w.path}</code>
+                <li key={`${w.path}:${w.code}:${idx}`} style={{ fontSize: 11 }}>
+                  <span className="status-tag status-pending">{w.code}</span>{' '}
+                  <span className="font-mono">{w.path}</span>
                   {w.page !== null ? ` (p.${w.page})` : ''}: {w.message}
                 </li>
               ))}
@@ -127,8 +227,11 @@ export function KnowledgeView({ onAuthError }: Props) {
         )}
       </section>
 
-      <section className="panel">
-        <h2>Search Knowledge Base (BM25 + Tag Graph)</h2>
+      {/* Search Form */}
+      <section className="mc-card">
+        <div className="mc-card-header">
+          <h2 className="mc-card-title">Search Indexed Knowledge (GET /api/kb/search)</h2>
+        </div>
         <form className="row" onSubmit={(e) => void handleSearch(e)}>
           <input
             type="text"
@@ -137,40 +240,148 @@ export function KnowledgeView({ onAuthError }: Props) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             disabled={searching}
+            data-testid="kb-query-input"
           />
-          <button type="submit" className="btn primary" disabled={searching || !query.trim()}>
+          <select
+            value={limit}
+            onChange={(e) => setLimit(Number(e.target.value))}
+            aria-label="Result limit"
+            style={{ width: 92 }}
+          >
+            <option value={5}>Top 5</option>
+            <option value={10}>Top 10</option>
+            <option value={20}>Top 20</option>
+            <option value={50}>Top 50</option>
+          </select>
+          <button
+            type="submit"
+            className="btn-primary"
+            disabled={searching || !query.trim()}
+            data-testid="kb-search-btn"
+          >
             {searching ? 'Searching…' : 'Search'}
           </button>
         </form>
 
         {searchError && (
-          <div className="inline-card approval" style={{ marginTop: 12 }}>
-            {searchError}
+          <div className="state-box" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
+            <AlertCircleIcon size={20} className="state-icon" />
+            <div className="state-title" style={{ color: 'var(--status-red)' }}>
+              Search Failed
+            </div>
+            <p className="state-message">{searchError}</p>
           </div>
         )}
 
-        <div className="hit-list">
-          {hasSearched && hits.length === 0 && !searching && !searchError && (
-            <div className="bot-desc">No matching grounded chunks found.</div>
-          )}
+        {hasSearched && hits.length === 0 && !searching && !searchError && (
+          <div className="state-box" style={{ marginTop: 12 }}>
+            <KnowledgeIcon size={24} className="state-icon" />
+            <div className="state-title">No Matching Chunks</div>
+            <p className="state-message">
+              No grounded evidence matched &ldquo;{query.trim()}&rdquo; in the local KB index.
+            </p>
+          </div>
+        )}
 
-          {hits.map((hit) => (
-            <article key={hit.chunk_id} className="hit-card">
-              <div className="hit-head">
-                <span>
-                  {hit.source_path}
-                  {hit.page !== null ? ` · p.${hit.page}` : ''}
-                </span>
-                <span className="row">
-                  {hit.requires_review && <span className="pill amber">NEEDS REVIEW</span>}
-                  <span className="pill">score {hit.score.toFixed(3)}</span>
-                </span>
-              </div>
-              <div>{hit.text}</div>
-            </article>
-          ))}
-        </div>
+        {hits.length > 0 && (
+          <div className="hit-list" data-testid="kb-citations-list">
+            {hits.map((hit, idx) => {
+              const selected = selectedHit?.chunk_id === hit.chunk_id;
+              return (
+                <button
+                  key={hit.chunk_id}
+                  type="button"
+                  className="hit-card"
+                  onClick={() => setSelectedHit(hit)}
+                  data-testid={`kb-citation-${idx}`}
+                  style={{
+                    textAlign: 'left',
+                    borderColor: selected ? 'var(--primary)' : undefined,
+                    background: selected ? 'var(--surface-active)' : undefined,
+                  }}
+                >
+                  <div className="hit-head">
+                    <span>
+                      {idx + 1}. {hit.source_path}
+                      {hit.page !== null ? ` · p.${hit.page}` : ''}
+                    </span>
+                    <span className="row">
+                      {hit.requires_review && (
+                        <span className="status-tag status-pending">NEEDS REVIEW</span>
+                      )}
+                      <span
+                        className="badge"
+                        style={{ color: scoreColor(hit.score) }}
+                      >
+                        score {hit.score.toFixed(4)}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="selectable" style={{ fontSize: 12, color: 'var(--text)' }}>
+                    {truncate(hit.text, 320)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {selectedHit && (
+          <div className="mc-card" style={{ marginTop: 14, background: 'var(--surface-elevated)' }} data-testid="kb-citation-detail">
+            <div className="mc-card-header">
+              <div className="mc-card-title">Citation Detail</div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSelectedHit(null)}
+                aria-label="Close citation detail"
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+            <div className="table-responsive" style={{ marginBottom: 10 }}>
+              <table className="data-table">
+                <tbody>
+                  <tr>
+                    <th style={{ width: 150 }}>Document ID</th>
+                    <td className="font-mono">{selectedHit.doc_id}</td>
+                  </tr>
+                  <tr>
+                    <th>Chunk ID</th>
+                    <td className="font-mono">{selectedHit.chunk_id}</td>
+                  </tr>
+                  <tr>
+                    <th>Source Path</th>
+                    <td className="font-mono">{selectedHit.source_path}</td>
+                  </tr>
+                  <tr>
+                    <th>Page</th>
+                    <td className="font-mono">{selectedHit.page ?? 'N/A'}</td>
+                  </tr>
+                  <tr>
+                    <th>Score</th>
+                    <td className="font-mono">{selectedHit.score.toFixed(6)}</td>
+                  </tr>
+                  <tr>
+                    <th>Human Review</th>
+                    <td>
+                      {selectedHit.requires_review ? (
+                        <span className="status-tag status-pending">REQUIRES REVIEW</span>
+                      ) : (
+                        <span className="status-tag status-done">CLEAR</span>
+                      )}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div className="metric-label" style={{ marginBottom: 4 }}>
+              Indexed Snippet (DATA only)
+            </div>
+            <pre className="code-block">{selectedHit.text}</pre>
+          </div>
+        )}
       </section>
     </div>
   );
-}
+};
