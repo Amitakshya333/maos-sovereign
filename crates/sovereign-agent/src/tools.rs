@@ -218,6 +218,39 @@ fn has_creation_verb(tokens: &[&str]) -> bool {
     tokens.iter().any(|tok| CREATION_VERBS.contains(tok))
 }
 
+fn has_plain_file_ext(tok: &str) -> bool {
+    [".md", ".txt", ".csv", ".json"]
+        .iter()
+        .any(|ext| tok.ends_with(ext))
+}
+
+fn targets_plain_file(unquoted: &str, unquoted_tokens: &[&str]) -> bool {
+    if unquoted.contains("write_file") || unquoted_tokens.contains(&"markdown") {
+        return true;
+    }
+    for (idx, tok) in unquoted_tokens.iter().enumerate() {
+        if !has_plain_file_ext(tok) {
+            continue;
+        }
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|i| unquoted_tokens.get(i))
+            .copied();
+        let prev2 = idx
+            .checked_sub(2)
+            .and_then(|i| unquoted_tokens.get(i))
+            .copied();
+        let is_output_target = prev.is_some_and(|w| {
+            CREATION_VERBS.contains(&w) || matches!(w, "to" | "into" | "as" | "named" | "file")
+        }) || (prev == Some("a")
+            && prev2.is_some_and(|w| CREATION_VERBS.contains(&w)));
+        if is_output_target {
+            return true;
+        }
+    }
+    false
+}
+
 /// Determine whether a prompt asks for a generated document tool (`make_docx`, `make_pptx`, `make_xlsx`).
 /// Non-deliverable tools always return `true` so callers can filter `tool_definitions_for_prompt`.
 pub fn prompt_requests_deliverable_tool(prompt: &str, tool_name: &str) -> bool {
@@ -225,11 +258,14 @@ pub fn prompt_requests_deliverable_tool(prompt: &str, tool_name: &str) -> bool {
         return true;
     }
     let lower = prompt.to_ascii_lowercase();
-    let tokens = prompt_tokens(&lower);
-    let has_word = |w: &str| tokens.contains(&w);
+    let unquoted = strip_quoted_spans(&lower);
+    let unquoted_tokens = prompt_tokens(&unquoted);
+    let has_word = |w: &str| unquoted_tokens.contains(&w);
+    let creation = has_creation_verb(&unquoted_tokens);
 
     let wants_docx = lower.contains("make_docx")
-        || lower.contains(".docx")
+        || unquoted.contains(".docx")
+        || (lower.contains(".docx") && creation)
         || has_word("docx")
         || has_word("memo")
         || [
@@ -240,21 +276,23 @@ pub fn prompt_requests_deliverable_tool(prompt: &str, tool_name: &str) -> bool {
             "docx memo",
         ]
         .iter()
-        .any(|p| lower.contains(p));
+        .any(|p| unquoted.contains(p));
 
     let wants_pptx = lower.contains("make_pptx")
-        || lower.contains(".pptx")
+        || unquoted.contains(".pptx")
+        || (lower.contains(".pptx") && creation)
         || has_word("pptx")
         || has_word("powerpoint")
         || has_word("presentation")
         || has_word("slides")
         || ["slide deck", "briefing deck", "pitch deck", "pptx brief"]
             .iter()
-            .any(|p| lower.contains(p))
-        || (has_word("deck") && has_creation_verb(&tokens));
+            .any(|p| unquoted.contains(p))
+        || (has_word("deck") && creation);
 
     let wants_xlsx = lower.contains("make_xlsx")
-        || lower.contains(".xlsx")
+        || unquoted.contains(".xlsx")
+        || (lower.contains(".xlsx") && creation)
         || has_word("xlsx")
         || has_word("excel")
         || has_word("spreadsheet")
@@ -270,14 +308,7 @@ pub fn prompt_requests_deliverable_tool(prompt: &str, tool_name: &str) -> bool {
         };
     }
 
-    let unquoted = strip_quoted_spans(&lower);
-    let unquoted_tokens = prompt_tokens(&unquoted);
-    let targets_plain_file = unquoted.contains("write_file")
-        || unquoted.contains(".md")
-        || unquoted.contains(".txt")
-        || unquoted.contains(".csv")
-        || unquoted.contains(".json");
-    if targets_plain_file {
+    if targets_plain_file(&unquoted, &unquoted_tokens) {
         return false;
     }
 
@@ -285,7 +316,7 @@ pub fn prompt_requests_deliverable_tool(prompt: &str, tool_name: &str) -> bool {
         .iter()
         .any(|n| unquoted_tokens.contains(n));
 
-    doc_noun && has_creation_verb(&unquoted_tokens)
+    doc_noun && creation
 }
 
 /// Build OpenAI function-calling tool definitions restricted to the persona's allowlist.

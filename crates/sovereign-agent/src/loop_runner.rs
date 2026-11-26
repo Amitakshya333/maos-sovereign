@@ -780,6 +780,16 @@ pub async fn run_agent_loop(
 
             // Consequential tools pause for explicit operator approval with timeout & cancellation.
             if let Some(risk) = consequential_risk(&normalized_call.name) {
+                struct PendingApprovalCleanup<'a> {
+                    hub: &'a ApprovalHub,
+                    id: &'a str,
+                }
+                impl Drop for PendingApprovalCleanup<'_> {
+                    fn drop(&mut self) {
+                        self.hub.remove(self.id);
+                    }
+                }
+
                 let approval_id = format!("apr_{}", &Uuid::new_v4().simple().to_string()[..10]);
                 let req = ApprovalRequest {
                     id: approval_id.clone(),
@@ -796,6 +806,10 @@ pub async fn run_agent_loop(
                         });
                         return;
                     }
+                };
+                let _cleanup_guard = PendingApprovalCleanup {
+                    hub: &approvals,
+                    id: &approval_id,
                 };
                 record_audit_or_emit_error!(
                     &audit,

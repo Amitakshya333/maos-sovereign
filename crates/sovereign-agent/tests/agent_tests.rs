@@ -2179,7 +2179,10 @@ fn prompt_deliverable_tool_gating_omits_doc_tools_on_kb_queries() {
         "Search KB via kb_search for 'P-12 vibration' and list the warning and critical thresholds.",
         "Search the KB with kb_search for 'maintenance_report_p12' and summarize observations.",
         "Search the KB with kb_search for 'safety_thresholds bearing_temperature_c' and report exact numbers.",
+        "Search the KB for 'pump memo' or 'vibration spreadsheet' or 'incident presentation' and summarize findings.",
+        "Read 'old_report.docx' and summarize the vibration observations.",
         "Write a brief shift handover file 'shift_note.md' with write_file noting Pump P-12 stays tagged out pending seal inspection.",
+        "Write a brief summary report to shift_note.md noting Pump P-12 stays tagged out.",
     ] {
         let offered = names(non_doc_prompt);
         assert!(
@@ -2189,9 +2192,21 @@ fn prompt_deliverable_tool_gating_omits_doc_tools_on_kb_queries() {
         assert!(offered.iter().any(|n| n == "kb_search"));
     }
 
+    let csv_to_report =
+        names("Read sensor_log.csv and create a formal report summarizing P-12 anomalies.");
+    assert!(csv_to_report.iter().any(|n| n == "make_xlsx"));
+    assert!(csv_to_report.iter().any(|n| n == "make_docx"));
+    assert!(csv_to_report.iter().any(|n| n == "make_pptx"));
+
     let xlsx_only = names("Create an Excel workbook comparing P-12 vibration values.");
     assert!(xlsx_only.iter().any(|n| n == "make_xlsx"));
     assert!(!xlsx_only
+        .iter()
+        .any(|n| n == "make_docx" || n == "make_pptx"));
+
+    let need_xlsx_only = names("I need an Excel spreadsheet comparing P-12 vibration thresholds.");
+    assert!(need_xlsx_only.iter().any(|n| n == "make_xlsx"));
+    assert!(!need_xlsx_only
         .iter()
         .any(|n| n == "make_docx" || n == "make_pptx"));
 
@@ -2309,4 +2324,64 @@ async fn agent_loop_never_offers_or_approves_unrequested_doc_tool_on_01_p12_kb()
     assert!(!sys_prompt.contains("make_xlsx"));
     assert!(!sys_prompt.contains("make_docx"));
     assert!(!sys_prompt.contains("make_pptx"));
+}
+
+#[tokio::test]
+async fn approval_hub_cleans_up_pending_if_audit_fails_at_approval_request() {
+    struct FailAtApprovalAudit;
+    impl AgentAuditSink for FailAtApprovalAudit {
+        fn record_event(&self, payload: serde_json::Value) -> Result<u64> {
+            if payload.get("kind").and_then(|v| v.as_str()) == Some("agent_approval_requested") {
+                Err(SovereignError::PolicyDenied(
+                    "simulated audit failure at approval checkpoint".into(),
+                ))
+            } else {
+                Ok(1)
+            }
+        }
+    }
+
+    let mut tmp = TempDirGuard::new("approval_cleanup_on_audit_err");
+    let (deps, _, _) = setup_deps(&mut tmp);
+    let llm = ScriptedLlm::from_responses(vec![CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "tc_write".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": "never.txt",
+                "content": "hello"
+            }),
+        }],
+        model: "mock-coder".into(),
+        finish_reason: Some("tool_calls".into()),
+    }]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Write never.txt using write_file"),
+        llm,
+        deps,
+        Arc::clone(&approvals),
+        Arc::new(FailAtApprovalAudit),
+        tx,
+        CancelSignal::new(),
+    )
+    .await;
+
+    let mut saw_error = false;
+    while let Some(ev) = rx.recv().await {
+        if let AgentEvent::Error { code, .. } = ev {
+            assert_eq!(code, "audit_unavailable");
+            saw_error = true;
+        }
+    }
+    assert!(saw_error);
+    assert_eq!(
+        approvals.pending_count(),
+        0,
+        "pending approval must be cleaned up on audit failure"
+    );
+    assert!(approvals.list_pending().is_empty());
 }
