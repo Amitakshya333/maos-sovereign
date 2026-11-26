@@ -275,6 +275,106 @@ pub fn build_router(state: AppState) -> Router {
         ))
 }
 
+fn spawn_netmon_task(net_state: Arc<RwLock<NetmonSnapshot>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let monitor = SovereignNetMonitor::new();
+        let pid = std::process::id();
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let status = monitor.snapshot(pid);
+            let observations = extract_observations(&status);
+            if let Ok(mut guard) = net_state.write() {
+                guard.net_status = status;
+                guard.observations = observations;
+            }
+        }
+    })
+}
+
+pub struct EmbeddedDaemon {
+    pub base_url: String,
+    pub token: String,
+    pub port: u16,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EmbeddedDaemon {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Start a silent loopback daemon in the background (for `sovereign tui`) and return a handle
+/// that shuts down `axum`, `netmon`, `GpuCoordinator`, and cleans up `daemon.token`.
+pub async fn start_embedded_daemon(
+    config: SovereignConfig,
+    port_override: Option<u16>,
+    services: AppServices,
+) -> sovereign_types::Result<EmbeddedDaemon> {
+    let port = port_override.unwrap_or(config.port);
+    let addr: SocketAddr = format!("{}:{port}", config.bind_host)
+        .parse()
+        .map_err(|e| {
+            SovereignError::InvalidInput(format!(
+                "invalid bind address '{}:{port}': {e}",
+                config.bind_host
+            ))
+        })?;
+    let listener = TcpListener::bind(addr).await.map_err(|e| {
+        sovereign_types::SovereignError::Io(format!("failed binding daemon on {addr}: {e}"))
+    })?;
+    let actual_addr = listener.local_addr().map_err(|e| {
+        sovereign_types::SovereignError::Io(format!("failed reading local bind addr: {e}"))
+    })?;
+
+    let token = generate_session_token();
+    let token_guard = TokenFileGuard::write_new(config.token_path(), &token)?;
+
+    let _ = services.audit.append(serde_json::json!({
+        "kind": "daemon_started",
+        "mode": "loopback_tui",
+        "bind": actual_addr.to_string(),
+        "kb_mode": config.kb_mode(),
+    }))?;
+
+    let state = build_app_state(config, token.clone(), false, actual_addr.port(), services);
+    let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
+
+    let shutdown_gpu = state.gpu.clone();
+    let app = build_router(state);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _token_guard = token_guard;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+        netmon_task.abort();
+        if let Some(gpu) = shutdown_gpu {
+            gpu.shutdown().await;
+        }
+    });
+
+    Ok(EmbeddedDaemon {
+        base_url: format!("http://{}:{}", actual_addr.ip(), actual_addr.port()),
+        token,
+        port: actual_addr.port(),
+        shutdown_tx: Some(shutdown_tx),
+        handle: Some(handle),
+    })
+}
+
 pub async fn run_daemon(
     config: SovereignConfig,
     lan_mode: bool,
@@ -333,21 +433,7 @@ pub async fn run_daemon(
         services,
     );
 
-    let net_state = state.netmon_snapshot.clone();
-    let netmon_task = tokio::spawn(async move {
-        let monitor = SovereignNetMonitor::new();
-        let pid = std::process::id();
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            interval.tick().await;
-            let status = monitor.snapshot(pid);
-            let observations = extract_observations(&status);
-            if let Ok(mut guard) = net_state.write() {
-                guard.net_status = status;
-                guard.observations = observations;
-            }
-        }
-    });
+    let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
 
     let display_host = if lan_mode {
         "127.0.0.1".to_owned()
