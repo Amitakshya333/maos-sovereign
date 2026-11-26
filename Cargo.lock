@@ -3190,6 +3190,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
+ "console",
  "futures-util",
  "hex",
  "rand 0.9.5",
@@ -3210,6 +3211,7 @@ dependencies = [
  "toml",
  "tower-http",
  "tracing",
+ "unicode-width",
  "uuid",
  "windows-sys 0.59.0",
 ]

@@ -12,6 +12,7 @@ use sovereign::services::{
     build_app_services, build_gpu_coordinator, build_ingest_pipeline,
     build_ingest_pipeline_with_vision, open_kb_store, vision_client_from_llm,
 };
+use sovereign::tui::{run_tui, TuiOptions};
 use sovereign_agent::{run_agent_loop, AgentEvent, AgentPersona, AgentRunConfig, CancelSignal};
 use sovereign_types::KbStore;
 use std::io::{BufRead, Write};
@@ -91,6 +92,27 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Launch the interactive Mission Control Terminal UI (auto-attaches or runs embedded daemon).
+    Tui {
+        /// Attach to an existing daemon URL (e.g. http://127.0.0.1:7341).
+        #[arg(long)]
+        url: Option<String>,
+        /// Override daemon Bearer token (defaults to MAOS_SOVEREIGN_TOKEN or <data_dir>/daemon.token).
+        #[arg(long)]
+        token: Option<String>,
+        /// Override listening/target port.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Connect only; do not auto-start an embedded daemon if offline.
+        #[arg(long)]
+        connect_only: bool,
+        /// Initial persona ID from bots/*.toml.
+        #[arg(long, default_value = "lead")]
+        bot: String,
+        /// Automatically approve consequential tools during this TUI session.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Verify model pack or configured asset integrity (size + SHA-256) via ShaCacheStore.
     VerifyPack {
         /// Path to a model pack directory containing pack-manifest.json or SHA256SUMS.txt.
@@ -125,7 +147,7 @@ async fn main() -> ExitCode {
             }
         };
         println!(
-            "sovereign {} (use `sovereign daemon`, `ingest`, `search`, `audit verify`, `verify-pack`, `status`, or `--help`)",
+            "sovereign {} (use `sovereign tui`, `daemon`, `ingest`, `search`, `audit verify`, `verify-pack`, `status`, or `--help`)",
             env!("CARGO_PKG_VERSION")
         );
         return ExitCode::SUCCESS;
@@ -231,6 +253,30 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Tui {
+            url,
+            token,
+            port,
+            connect_only,
+            bot,
+            yes,
+        } => {
+            let opts = TuiOptions {
+                url,
+                token,
+                port,
+                connect_only,
+                bot,
+                auto_approve: yes,
+            };
+            match run_tui(cfg, opts).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("TUI error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::VerifyPack { .. } => unreachable!("handled above"),
     }
 }
