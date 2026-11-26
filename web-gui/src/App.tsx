@@ -7,9 +7,9 @@ import { NavigationSidebar } from './components/NavigationSidebar';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
+import { ChatView } from './views/ChatView';
 import { KnowledgeView } from './views/KnowledgeView';
 import { MonitorView } from './views/MonitorView';
-import { TeamChatView } from './views/TeamChatView';
 
 const VALID_VIEWS: readonly ActiveView[] = VIEW_NAV_ITEMS.map((v) => v.id);
 
@@ -31,10 +31,7 @@ export function App() {
     authNeeded,
     saveToken,
     markAuthRequired,
-    bots,
-    botsError,
     pendingApprovals,
-    refreshCore,
   } = useSession();
 
   const selectView = useCallback((view: ActiveView) => {
@@ -132,14 +129,7 @@ export function App() {
 
         <div className="app-center">
           <main className="app-workspace" role="main">
-            {activeView === 'chat' && (
-              <TeamChatView
-                bots={bots}
-                botsError={botsError}
-                onRefreshStatus={() => void refreshCore()}
-                onAuthError={markAuthRequired}
-              />
-            )}
+            {activeView === 'chat' && <ChatView />}
             {activeView === 'knowledge' && <KnowledgeView onAuthError={markAuthRequired} />}
             {activeView === 'monitor' && <MonitorView onAuthError={markAuthRequired} />}
             {activeView !== 'chat' && activeView !== 'knowledge' && activeView !== 'monitor' && (
