@@ -39,14 +39,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
   return (
     <section
       ref={drawerRef}
-      className={`app-context-drawer ${isOpen ? '' : 'collapsed'}`}
+      className={`app-context-drawer glass-panel ${isOpen ? '' : 'collapsed'}`}
       aria-label="Telemetry and Audit Drawer"
       aria-hidden={!isOpen}
       role="region"
       data-testid="context-drawer"
     >
       <div className="drawer-header">
-        <div className="drawer-tabs">
+        <div className="drawer-tabs lg-segmented">
           <button
             type="button"
             className={`drawer-tab ${activeTab === 'events' ? 'active' : ''}`}
@@ -78,11 +78,11 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
 
         <button
           type="button"
-          className="icon-btn"
+          className="icon-btn glass-control"
           onClick={onToggle}
-          title="Close Context Drawer (Ctrl+J or Alt+C)"
-          aria-label="Close Context Drawer"
-          style={{ width: 24, height: 24 }}
+          title="Close Telemetry Drawer (Ctrl+J or Alt+C)"
+          aria-label="Close Telemetry Drawer"
+          style={{ width: 26, height: 26 }}
         >
           <CloseIcon size={14} />
         </button>
@@ -98,9 +98,9 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
             ) : (
               combinedEvents.map((row) => (
                 <div key={row.id} className="event-row">
-                  <span className="event-seq">{row.seqLabel}</span>
-                  <span className="event-type">{row.type}</span>
-                  <span className="event-detail" title={row.detail}>
+                  <span className="event-seq font-mono tabular">{row.seqLabel}</span>
+                  <span className="event-type font-mono">{row.type}</span>
+                  <span className="event-detail font-mono" title={row.detail}>
                     {row.detail}
                   </span>
                 </div>
@@ -116,10 +116,10 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
                 <tr>
                   <th>Model ID</th>
                   <th>Role</th>
-                  <th>MMProj</th>
-                  <th>Size</th>
+                  <th>Multimodal</th>
+                  <th className="num">Size</th>
                   <th>Residency</th>
-                  <th>GPU VRAM</th>
+                  <th className="num">GPU VRAM</th>
                 </tr>
               </thead>
               <tbody>
@@ -144,13 +144,13 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
                         <td className="font-mono">{m.id}</td>
                         <td>{m.role}</td>
                         <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
-                        <td className="font-mono">{sizeLabel}</td>
+                        <td className="num tabular">{sizeLabel}</td>
                         <td>
                           <span className={`status-tag ${m.resident ? 'status-active' : ''}`}>
-                            {m.resident ? 'RESIDENT' : 'UNLOADED'}
+                            {m.resident ? 'Resident' : 'Unloaded'}
                           </span>
                         </td>
-                        <td className="font-mono">
+                        <td className="num tabular">
                           {m.resident && vramUsed != null && vramTotal != null
                             ? `${vramUsed} / ${vramTotal} MiB`
                             : '--'}

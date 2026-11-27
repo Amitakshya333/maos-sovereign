@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
+import { SegmentedAllocationBar, type AllocationSegment } from '../components/TelemetryCharts';
 import { AlertCircleIcon, ArtifactsIcon, RefreshIcon } from '../components/icons';
 import type { ArtifactItem } from '../types';
 
@@ -59,6 +60,15 @@ export const ArtifactsView: React.FC = () => {
     return counts;
   }, [artifacts]);
 
+  const kindSegments = useMemo<AllocationSegment[]>(() => {
+    return [
+      { id: 'xlsx', label: 'XLSX', value: countByKind.xlsx, tone: 'emerald' },
+      { id: 'docx', label: 'DOCX', value: countByKind.docx, tone: 'chrome' },
+      { id: 'pptx', label: 'PPTX', value: countByKind.pptx, tone: 'amber' },
+      { id: 'other', label: 'PNG / Text', value: countByKind.png + countByKind.text, tone: 'chrome' },
+    ];
+  }, [countByKind]);
+
   const handleDownload = async (art: ArtifactItem) => {
     const fname = art.path.split(/[\\/]/).pop() || `${art.id}.${art.kind}`;
     setDownloadError(null);
@@ -77,7 +87,7 @@ export const ArtifactsView: React.FC = () => {
         <div>
           <h1 className="view-title">Safe Artifact Store</h1>
           <p className="view-desc">
-            Registered deliverables inside confined workspace artifacts directory with SHA-256 checksums and safe ID-only downloads (GET /api/artifacts, GET /api/artifacts/&#123;id&#125;).
+            Registered deliverables inside confined workspace storage with SHA-256 checksums and ID-indexed downloads.
           </p>
         </div>
         <button
@@ -94,31 +104,40 @@ export const ArtifactsView: React.FC = () => {
         </button>
       </div>
 
-      <div className="metrics-grid">
-        <div className="metric-card">
+      <div className="kpi-strip glass-panel">
+        <div className="kpi-cell">
           <span className="metric-label">Total Artifacts</span>
-          <span className="metric-value">{artifacts.length}</span>
+          <span className="metric-value tabular">{artifacts.length}</span>
           <span className="metric-sub">Registered outputs</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Spreadsheets (XLSX)</span>
-          <span className="metric-value">{countByKind.xlsx}</span>
+          <span className="metric-value tabular">{countByKind.xlsx}</span>
           <span className="metric-sub">Workbooks &amp; charts</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Memos (DOCX)</span>
-          <span className="metric-value">{countByKind.docx}</span>
+          <span className="metric-value tabular">{countByKind.docx}</span>
           <span className="metric-sub">Grounded Word reports</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Decks (PPTX)</span>
-          <span className="metric-value">{countByKind.pptx}</span>
+          <span className="metric-value tabular">{countByKind.pptx}</span>
           <span className="metric-sub">Briefing presentations</span>
         </div>
       </div>
 
+      {artifacts.length > 0 && (
+        <section className="mc-card glass-panel">
+          <div className="mc-card-header">
+            <h2 className="mc-card-title">Deliverable Breakdown</h2>
+          </div>
+          <SegmentedAllocationBar segments={kindSegments} />
+        </section>
+      )}
+
       {error && (
-        <div className="state-box" data-testid="artifacts-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box glass-panel" data-testid="artifacts-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Artifact Registry Error
@@ -133,7 +152,7 @@ export const ArtifactsView: React.FC = () => {
         </div>
       )}
 
-      <section className="mc-card">
+      <section className="mc-card glass-panel">
         <div className="mc-card-header">
           <div className="form-row-responsive" style={{ flex: '1 1 auto' }}>
             <select
@@ -156,7 +175,7 @@ export const ArtifactsView: React.FC = () => {
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
-          <span className="font-mono text-muted" style={{ fontSize: 11 }}>
+          <span className="text-muted tabular" style={{ fontSize: 12 }}>
             Showing {filtered.length} artifact(s)
           </span>
         </div>
@@ -166,13 +185,13 @@ export const ArtifactsView: React.FC = () => {
             Artifact list unavailable while `/api/artifacts` is failing.
           </div>
         ) : loading ? (
-          <div className="state-box" data-testid="artifacts-loading">
+          <div className="state-box glass-inset" data-testid="artifacts-loading">
             <ArtifactsIcon size={24} className="state-icon" />
             <div className="state-title">Loading Artifacts Registry…</div>
           </div>
         ) : filtered.length === 0 ? (
-          <div className="state-box" data-testid="artifacts-empty">
-            <ArtifactsIcon size={28} className="state-icon" />
+          <div className="state-box glass-inset" data-testid="artifacts-empty">
+            <ArtifactsIcon size={26} className="state-icon" />
             <div className="state-title">No Artifacts Registered</div>
             <p className="state-message">
               No deliverables match the current filter. Approved `make_xlsx`, `make_docx`, `make_pptx`, and sandbox outputs appear here automatically.
@@ -197,7 +216,7 @@ export const ArtifactsView: React.FC = () => {
                     <td>
                       <span className="badge">{art.kind}</span>
                     </td>
-                    <td className="font-mono">{art.path}</td>
+                    <td className="font-mono" style={{ whiteSpace: 'nowrap' }}>{art.path}</td>
                     <td className="font-mono text-muted" style={{ wordBreak: 'break-all' }}>
                       {art.sha256}
                     </td>

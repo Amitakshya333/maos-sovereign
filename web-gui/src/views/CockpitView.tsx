@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import {
+  AuditActivityMatrix,
+  SegmentedAllocationBar,
+  VramChromeGauge,
+  type AllocationSegment,
+  type MatrixBucket,
+} from '../components/TelemetryCharts';
 import { AlertCircleIcon, CockpitIcon, RefreshIcon } from '../components/icons';
 import type { AuditEvent, LiveSessionRun } from '../types';
 
@@ -322,6 +329,48 @@ export const CockpitView: React.FC = () => {
   const error = localError ?? auditError;
   const loading = refreshing || (!telemetryLoaded && auditEvents.length === 0);
 
+  const matrixBuckets = useMemo<MatrixBucket[]>(() => {
+    let starts = 0;
+    let tools = 0;
+    let approvals = 0;
+    let finished = 0;
+    let errors = 0;
+    for (const ev of auditEvents) {
+      const k = String(ev.event?.kind ?? '');
+      if (k === 'agent_run_started') starts++;
+      else if (k === 'agent_tool_call' || k === 'agent_tool_result') tools++;
+      else if (k.startsWith('agent_approval_')) approvals++;
+      else if (k === 'agent_run_finished') finished++;
+      else if (k === 'agent_run_failed' || k === 'agent_run_cancelled') errors++;
+    }
+    return [
+      { label: 'Starts', count: starts, tone: 'chrome' },
+      { label: 'Tools', count: tools, tone: 'chrome' },
+      { label: 'Gates', count: approvals, tone: 'amber' },
+      { label: 'Done', count: finished, tone: 'emerald' },
+      { label: 'Alerts', count: errors, tone: 'crimson' },
+    ];
+  }, [auditEvents]);
+
+  const outcomeSegments = useMemo<AllocationSegment[]>(() => {
+    let completed = 0;
+    let running = 0;
+    let waiting = 0;
+    let failed = 0;
+    for (const r of combinedRuns) {
+      if (r.status === 'completed') completed++;
+      else if (r.status === 'running') running++;
+      else if (r.status === 'waiting_approval') waiting++;
+      else failed++;
+    }
+    return [
+      { id: 'completed', label: 'Completed', value: completed, tone: 'emerald' },
+      { id: 'running', label: 'Active', value: running, tone: 'chrome' },
+      { id: 'waiting', label: 'Approval Hold', value: waiting, tone: 'amber' },
+      { id: 'failed', label: 'Stopped / Failed', value: failed, tone: 'muted' },
+    ];
+  }, [combinedRuns]);
+
   const badgeClass = (st: ReconstructedRun['status']) => {
     if (st === 'completed') return 'status-done';
     if (st === 'failed') return 'status-failed';
@@ -333,9 +382,9 @@ export const CockpitView: React.FC = () => {
     <div className="view-container" role="tabpanel" aria-label="Agent Cockpit View" data-testid="cockpit-view">
       <div className="view-header">
         <div>
-          <h1 className="view-title">Authoritative Agent Cockpit</h1>
+          <h1 className="view-title">Agent Cockpit</h1>
           <p className="view-desc">
-            Read-only operational timeline reconstructed from /api/audit and live SSE chat sessions. Shows real runs and tool steps without simulated telemetry.
+            Authoritative operational timeline reconstructed from local audit ledger events and live SSE sessions.
           </p>
         </div>
         <button
@@ -352,36 +401,72 @@ export const CockpitView: React.FC = () => {
         </button>
       </div>
 
-      {/* Live Daemon Status Strip */}
-      <div className="metrics-grid">
-        <div className="metric-card">
+      {/* Unified Divided KPI Strip */}
+      <div className="kpi-strip kpi-strip-wide-first glass-panel">
+        <div className="kpi-cell">
           <span className="metric-label">Resident Model</span>
-          <span className="metric-value">
-            {status?.model_resident ?? 'IDLE'}
+          <span
+            className="metric-value metric-value-text tabular"
+            title={status?.model_resident ?? 'Idle'}
+          >
+            {status?.model_resident ?? 'Idle'}
           </span>
           <span className="metric-sub">
-            {status?.model_role ? `Role: ${status.model_role}` : 'No model currently loaded'}
+            {status?.model_role ? `Active role: ${status.model_role}` : 'No model loaded in VRAM'}
           </span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">GPU Queue Depth</span>
-          <span className="metric-value">{status ? status.gpu_queue_depth : '--'}</span>
+          <span className="metric-value tabular">{status ? status.gpu_queue_depth : '--'}</span>
           <span className="metric-sub">Single-worker GPU slot</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Pending Approvals</span>
-          <span className="metric-value">{pendingApprovals.length}</span>
-          <span className="metric-sub">Consequential actions paused</span>
+          <span className="metric-value tabular">{pendingApprovals.length}</span>
+          <span className="metric-sub">Paused consequential actions</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Recorded Runs</span>
-          <span className="metric-value">{combinedRuns.length}</span>
-          <span className="metric-sub">Audit + current browser runs</span>
+          <span className="metric-value tabular">{combinedRuns.length}</span>
+          <span className="metric-sub">Verified audit + browser runs</span>
         </div>
       </div>
 
+      {/* Real-Data Telemetry Overview Pair */}
+      <div className="cockpit-overview-grid">
+        <section className="mc-card chrome-anchor-card">
+          <div className="mc-card-header">
+            <h2 className="mc-card-title">Ledger Activity Matrix</h2>
+            <span className="text-muted tabular" style={{ fontSize: 12 }}>
+              {auditEvents.length} recorded events
+            </span>
+          </div>
+          <AuditActivityMatrix buckets={matrixBuckets} title="Audit event activity matrix" />
+        </section>
+
+        <section className="mc-card glass-panel">
+          <div className="mc-card-header">
+            <h2 className="mc-card-title">GPU Residency &amp; Run Distribution</h2>
+            <span className="text-muted tabular" style={{ fontSize: 12 }}>
+              {combinedRuns.length} total runs
+            </span>
+          </div>
+          <VramChromeGauge
+            usedMb={status?.vram_used_mb ?? null}
+            totalMb={status?.vram_total_mb ?? null}
+            residentModel={status?.model_resident ?? null}
+          />
+          <div style={{ marginTop: 14 }}>
+            <SegmentedAllocationBar
+              segments={outcomeSegments}
+              emptyLabel="No recorded runs yet. Send a task in Team Chat"
+            />
+          </div>
+        </section>
+      </div>
+
       {error && (
-        <div className="state-box" data-testid="cockpit-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box glass-panel" data-testid="cockpit-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={22} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Unable to Load Cockpit Runs
@@ -394,16 +479,16 @@ export const CockpitView: React.FC = () => {
       )}
 
       {!error && loading && combinedRuns.length === 0 && (
-        <div className="state-box" data-testid="cockpit-loading">
+        <div className="state-box glass-panel" data-testid="cockpit-loading">
           <CockpitIcon size={24} className="state-icon" />
           <div className="state-title">Loading Run History…</div>
-          <p className="state-message">Reading /api/audit from local sovereign daemon.</p>
+          <p className="state-message">Reading verified ledger entries from the local sovereign daemon.</p>
         </div>
       )}
 
       {!error && !loading && combinedRuns.length === 0 && (
-        <div className="state-box" data-testid="cockpit-empty">
-          <CockpitIcon size={28} className="state-icon" />
+        <div className="state-box glass-panel" data-testid="cockpit-empty">
+          <CockpitIcon size={26} className="state-icon" />
           <div className="state-title">No Agent Runs Recorded Yet</div>
           <p className="state-message">
             The local audit ledger contains zero chat runs right now. Issue a prompt in Team Chat to observe tool invocations, approval checkpoints, and artifact outputs here.
@@ -422,7 +507,7 @@ export const CockpitView: React.FC = () => {
 
       {combinedRuns.length > 0 && (
         <div className="cockpit-grid">
-          <section className="mc-card">
+          <section className="mc-card glass-panel">
             <div className="mc-card-header">
               <h2 className="mc-card-title">Runs ({combinedRuns.length})</h2>
             </div>
@@ -444,7 +529,7 @@ export const CockpitView: React.FC = () => {
                       </span>
                     </div>
                     <div className="bot-desc">
-                      bot: <strong>{run.bot}</strong>
+                      Bot: <strong>{run.bot}</strong>
                       {run.modelUsed ? ` · ${run.modelUsed}` : ''}
                     </div>
                     {run.prompt && (
@@ -458,13 +543,13 @@ export const CockpitView: React.FC = () => {
             </div>
           </section>
 
-          <section className="mc-card">
+          <section className="mc-card glass-panel">
             {activeRun && (
               <>
                 <div className="mc-card-header">
                   <div>
                     <h2 className="mc-card-title font-mono">{activeRun.runId}</h2>
-                    <div className="bot-desc">
+                    <div className="bot-desc tabular">
                       Bot: {activeRun.bot} · Started: {activeRun.startedAt}
                       {activeRun.modelUsed ? ` · Model: ${activeRun.modelUsed}` : ''}
                     </div>
@@ -486,9 +571,9 @@ export const CockpitView: React.FC = () => {
                 </div>
 
                 {activeRun.prompt && (
-                  <div className="inline-card" style={{ marginBottom: 12 }}>
-                    <span className="metric-label">Prompt</span>
-                    <div className="selectable" style={{ fontSize: 12 }}>{activeRun.prompt}</div>
+                  <div className="inline-card glass-inset" style={{ marginBottom: 12 }}>
+                    <span className="metric-label">Operator Prompt</span>
+                    <div className="selectable" style={{ fontSize: 13 }}>{activeRun.prompt}</div>
                   </div>
                 )}
 
@@ -499,10 +584,12 @@ export const CockpitView: React.FC = () => {
                 )}
 
                 {activeRun.artifactIds.length > 0 && (
-                  <div className="inline-card" style={{ marginBottom: 12, borderColor: 'var(--status-green)' }}>
-                    <span className="metric-label">Generated Artifacts</span>
-                    <div className="font-mono" style={{ fontSize: 11 }}>
-                      {activeRun.artifactIds.join(', ')}
+                  <div className="inline-card artifact" style={{ marginBottom: 12 }}>
+                    <div>
+                      <span className="metric-label">Generated Deliverables</span>
+                      <div className="font-mono" style={{ fontSize: 12, marginTop: 2 }}>
+                        {activeRun.artifactIds.join(', ')}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -511,7 +598,7 @@ export const CockpitView: React.FC = () => {
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th style={{ width: 60 }}>Seq</th>
+                        <th style={{ width: 64 }}>Seq</th>
                         <th style={{ width: 220 }}>Stage / Event</th>
                         <th>Detail</th>
                       </tr>
@@ -526,7 +613,7 @@ export const CockpitView: React.FC = () => {
                       ) : (
                         activeRun.steps.map((step) => (
                           <tr key={`${step.seq}-${step.kind}`}>
-                            <td className="font-mono">#{step.seq}</td>
+                            <td className="tabular">#{step.seq}</td>
                             <td>
                               <span className={`status-tag ${step.statusClass}`}>
                                 {step.label}

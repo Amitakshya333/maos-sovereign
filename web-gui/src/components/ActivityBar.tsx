@@ -1,10 +1,11 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ActiveView } from '../types';
 import {
   ApprovalsIcon,
   ArtifactsIcon,
   AuditIcon,
   ChatIcon,
+  ChevronRightIcon,
   CockpitIcon,
   EvidenceIcon,
   KnowledgeIcon,
@@ -16,20 +17,22 @@ import {
 export interface ViewNavItem {
   id: ActiveView;
   label: string;
+  shortLabel: string;
+  group: 'Operations' | 'Intelligence' | 'Governance';
   shortcut: string;
   icon: React.ReactNode;
 }
 
 export const VIEW_NAV_ITEMS: readonly ViewNavItem[] = [
-  { id: 'chat', label: 'Team Chat', shortcut: 'Alt+1', icon: <ChatIcon size={19} /> },
-  { id: 'cockpit', label: 'Agent Cockpit', shortcut: 'Alt+2', icon: <CockpitIcon size={19} /> },
-  { id: 'knowledge', label: 'Knowledge Search', shortcut: 'Alt+3', icon: <KnowledgeIcon size={19} /> },
-  { id: 'monitor', label: 'Network Monitor', shortcut: 'Alt+4', icon: <MonitorIcon size={19} /> },
-  { id: 'audit', label: 'Audit Trail', shortcut: 'Alt+5', icon: <AuditIcon size={19} /> },
-  { id: 'evidence', label: 'Evidence Workbench', shortcut: 'Alt+6', icon: <EvidenceIcon size={19} /> },
-  { id: 'approvals', label: 'Approvals Queue', shortcut: 'Alt+7', icon: <ApprovalsIcon size={19} /> },
-  { id: 'artifacts', label: 'Artifacts Store', shortcut: 'Alt+8', icon: <ArtifactsIcon size={19} /> },
-  { id: 'models', label: 'Models & VRAM', shortcut: 'Alt+9', icon: <ModelsIcon size={19} /> },
+  { id: 'chat', label: 'Team Chat', shortLabel: 'Chat', group: 'Operations', shortcut: 'Alt+1', icon: <ChatIcon size={17} /> },
+  { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: 'Alt+2', icon: <CockpitIcon size={17} /> },
+  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+6', icon: <EvidenceIcon size={17} /> },
+  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: 'Alt+3', icon: <KnowledgeIcon size={17} /> },
+  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: 'Alt+9', icon: <ModelsIcon size={17} /> },
+  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: 'Alt+7', icon: <ApprovalsIcon size={17} /> },
+  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: 'Alt+8', icon: <ArtifactsIcon size={17} /> },
+  { id: 'audit', label: 'Audit Trail', shortLabel: 'Audit', group: 'Governance', shortcut: 'Alt+5', icon: <AuditIcon size={17} /> },
+  { id: 'monitor', label: 'Network Monitor', shortLabel: 'Monitor', group: 'Governance', shortcut: 'Alt+4', icon: <MonitorIcon size={17} /> },
 ];
 
 interface ActivityBarProps {
@@ -47,46 +50,150 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   isDrawerOpen,
   onToggleDrawer,
 }) => {
-  return (
-    <aside className="app-activity-bar" aria-label="Module Navigation">
-      <div className="activity-group">
-        {VIEW_NAV_ITEMS.map((item) => {
-          const isActive = activeView === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              className={`activity-btn ${isActive ? 'active' : ''}`}
-              onClick={() => onSelectView(item.id)}
-              title={`${item.label} (${item.shortcut})`}
-              aria-label={item.label}
-              aria-current={isActive ? 'page' : undefined}
-              data-testid={`activity-btn-${item.id}`}
-            >
-              {item.icon}
-              {item.id === 'approvals' && pendingApprovalCount > 0 && (
-                <span className="activity-badge" title={`${pendingApprovalCount} pending approval(s)`}>
-                  {pendingApprovalCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef<boolean>(false);
+  const [scrollState, setScrollState] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
 
-      <div className="activity-group">
+  const updateScrollState = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 4) {
+      setScrollState((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
+      return;
+    }
+    const left = el.scrollLeft > 4;
+    const right = el.scrollLeft < maxScroll - 4;
+    setScrollState((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    updateScrollState();
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollState) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', updateScrollState);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateScrollState);
+    };
+  }, [updateScrollState]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const isHorizontal = el.scrollWidth > el.clientWidth + 4;
+    if (!isHorizontal) {
+      mountedRef.current = true;
+      return;
+    }
+    const activeBtn = el.querySelector<HTMLElement>(`[data-testid="activity-btn-${activeView}"]`);
+    if (activeBtn) {
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const smooth = mountedRef.current && !reduced;
+      activeBtn.scrollIntoView({
+        behavior: smooth ? 'smooth' : 'auto',
+        inline: 'center',
+        block: 'nearest',
+      });
+      updateScrollState();
+      if (smooth) {
+        window.setTimeout(updateScrollState, 220);
+      }
+    }
+    mountedRef.current = true;
+  }, [activeView, updateScrollState]);
+
+  const nudgeDock = (dir: -1 | 1) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollBy({
+      left: dir * 180,
+      behavior: reduced ? 'auto' : 'smooth',
+    });
+  };
+
+  return (
+    <aside className="app-activity-bar glass-dock" aria-label="Compact Module Navigation">
+      {scrollState.left && (
         <button
           type="button"
-          className={`activity-btn ${isDrawerOpen ? 'active' : ''}`}
-          onClick={onToggleDrawer}
-          title="Toggle Context Drawer (Ctrl+J or Alt+C)"
-          aria-label="Toggle Context Drawer"
-          aria-expanded={isDrawerOpen}
-          data-testid="toggle-drawer-btn"
+          className="dock-scroll-cue dock-scroll-left glass-control"
+          onClick={() => nudgeDock(-1)}
+          aria-label="Scroll earlier workspaces"
+          title="Previous workspaces"
         >
-          <TerminalIcon size={19} />
+          <span style={{ display: 'inline-flex', transform: 'rotate(180deg)' }}>
+            <ChevronRightIcon size={13} />
+          </span>
         </button>
+      )}
+
+      <div
+        ref={scrollRef}
+        className="activity-scroll"
+        data-fade-left={scrollState.left ? 'true' : 'false'}
+        data-fade-right={scrollState.right ? 'true' : 'false'}
+        onScroll={updateScrollState}
+      >
+        <div className="activity-group">
+          {VIEW_NAV_ITEMS.map((item) => {
+            const isActive = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`activity-btn ${isActive ? 'active' : ''}`}
+                onClick={() => onSelectView(item.id)}
+                title={`${item.label} (${item.shortcut})`}
+                aria-label={item.label}
+                aria-current={isActive ? 'page' : undefined}
+                data-testid={`activity-btn-${item.id}`}
+              >
+                {item.icon}
+                <span className="activity-mobile-label">{item.shortLabel}</span>
+                {item.id === 'approvals' && pendingApprovalCount > 0 && (
+                  <span className="activity-badge tabular" title={`${pendingApprovalCount} pending approval(s)`}>
+                    {pendingApprovalCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="activity-group activity-group-end">
+          <button
+            type="button"
+            className={`activity-btn ${isDrawerOpen ? 'active' : ''}`}
+            onClick={onToggleDrawer}
+            title="Toggle Context Drawer (Ctrl+J or Alt+C)"
+            aria-label="Toggle Context Drawer"
+            aria-expanded={isDrawerOpen}
+            data-testid="toggle-drawer-btn"
+          >
+            <TerminalIcon size={17} />
+            <span className="activity-mobile-label">Logs</span>
+          </button>
+        </div>
       </div>
+
+      {scrollState.right && (
+        <button
+          type="button"
+          className="dock-scroll-cue dock-scroll-right glass-control"
+          onClick={() => nudgeDock(1)}
+          aria-label="Scroll more workspaces"
+          title="More workspaces (Artifacts, Audit, Monitor)"
+        >
+          <ChevronRightIcon size={13} />
+        </button>
+      )}
     </aside>
   );
 };

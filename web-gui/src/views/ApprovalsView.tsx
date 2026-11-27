@@ -125,7 +125,7 @@ export const ApprovalsView: React.FC = () => {
         <div>
           <h1 className="view-title">Operator Approval Queue</h1>
           <p className="view-desc">
-            Live queue of consequential tool executions paused awaiting explicit human Allow / Deny (GET /api/approvals, POST /api/approvals/&#123;id&#125;) plus historical decisions from /api/audit.
+            Live queue of consequential tool executions paused for explicit human Allow or Deny confirmation, backed by historical audit decisions.
           </p>
         </div>
         <button
@@ -143,7 +143,7 @@ export const ApprovalsView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box glass-panel" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Failed to Query Approvals
@@ -159,17 +159,17 @@ export const ApprovalsView: React.FC = () => {
       )}
 
       {/* Active Pending Queue */}
-      <section className="mc-card">
+      <section className="mc-card glass-panel">
         <div className="mc-card-header">
-          <h2 className="mc-card-title">Pending Approvals ({pendingApprovals.length})</h2>
+          <h2 className="mc-card-title tabular">Pending Approvals ({pendingApprovals.length})</h2>
         </div>
 
         {pendingApprovals.length === 0 ? (
-          <div className="state-box" data-testid="approvals-empty">
+          <div className="state-box glass-inset" data-testid="approvals-empty">
             <CheckCircleIcon size={24} className="state-icon" />
             <div className="state-title">No Pending Consequential Approvals</div>
             <p className="state-message">
-              When an agent requests `write_file`, `run_sandbox`, `make_docx`, `make_pptx`, or `make_xlsx`, the pending checkpoint appears both inline in Chat and in this queue.
+              When an agent requests `write_file`, `run_sandbox`, `make_docx`, `make_pptx`, or `make_xlsx`, the pending checkpoint appears both inline in Team Chat and in this queue.
             </p>
           </div>
         ) : (
@@ -208,16 +208,16 @@ export const ApprovalsView: React.FC = () => {
       </section>
 
       {/* Audit History of Approvals */}
-      <section className="mc-card">
+      <section className="mc-card glass-panel">
         <div className="mc-card-header">
-          <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <h2 className="mc-card-title tabular" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <ApprovalsIcon size={15} />
             Historical Approval Decisions ({history.length})
           </h2>
         </div>
 
         {history.length === 0 ? (
-          <div className="text-muted" style={{ fontSize: 12 }}>
+          <div className="text-muted" style={{ fontSize: 13 }}>
             No prior approval requests recorded in the audit ledger yet.
           </div>
         ) : (
@@ -253,7 +253,7 @@ export const ApprovalsView: React.FC = () => {
                         {row.decision.toUpperCase()}
                       </span>
                     </td>
-                    <td className="font-mono text-muted">{row.ts}</td>
+                    <td className="text-muted tabular">{row.ts}</td>
                   </tr>
                 ))}
               </tbody>

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { verifyAudit } from '../api/client';
 import { useSession } from '../api/sessionStore';
+import { AuditActivityMatrix, type MatrixBucket } from '../components/TelemetryCharts';
 import {
   AlertCircleIcon,
   AuditIcon,
@@ -102,6 +103,30 @@ export const AuditView: React.FC = () => {
     return [...list].reverse();
   }, [auditEvents, kindFilter]);
 
+  const matrixBuckets = useMemo<MatrixBucket[]>(() => {
+    const counts = new Map<string, number>();
+    for (const ev of auditEvents) {
+      const k = String(ev.event?.kind ?? 'other');
+      const group = k.startsWith('kb_')
+        ? 'KB'
+        : k.startsWith('agent_tool')
+          ? 'Tools'
+          : k.startsWith('agent_approval')
+            ? 'Approvals'
+            : k.startsWith('agent_run')
+              ? 'Runs'
+              : 'System';
+      counts.set(group, (counts.get(group) ?? 0) + 1);
+    }
+    return [
+      { label: 'System', count: counts.get('System') ?? 0, tone: 'chrome' },
+      { label: 'KB', count: counts.get('KB') ?? 0, tone: 'chrome' },
+      { label: 'Runs', count: counts.get('Runs') ?? 0, tone: 'emerald' },
+      { label: 'Tools', count: counts.get('Tools') ?? 0, tone: 'emerald' },
+      { label: 'Approvals', count: counts.get('Approvals') ?? 0, tone: 'amber' },
+    ];
+  }, [auditEvents]);
+
   const latestHash = auditEvents.length > 0 ? auditEvents[auditEvents.length - 1].hash : null;
   const error = localError ?? auditError;
   const loading = refreshing || (!telemetryLoaded && auditEvents.length === 0 && !error);
@@ -112,7 +137,7 @@ export const AuditView: React.FC = () => {
         <div>
           <h1 className="view-title">Tamper-Evident Audit Trail</h1>
           <p className="view-desc">
-            Append-only HMAC/SHA-256 hash-chained log persisted in data_dir with secret redaction enforced before hashing (GET /api/audit, GET /api/audit/verify).
+            Append-only HMAC/SHA-256 hash-chained log persisted in data_dir with automatic credential redaction prior to hashing.
           </p>
         </div>
         <div className="row">
@@ -147,10 +172,10 @@ export const AuditView: React.FC = () => {
       </div>
 
       {/* Verification Metrics */}
-      <div className="metrics-grid">
-        <div className="metric-card">
+      <div className="kpi-strip glass-panel">
+        <div className="kpi-cell">
           <span className="metric-label">Chain Verification</span>
-          <div>
+          <div style={{ marginTop: 4 }}>
             {verification ? (
               <span
                 className={`status-tag ${verification.ok ? 'status-done' : 'status-failed'}`}
@@ -169,33 +194,45 @@ export const AuditView: React.FC = () => {
           </span>
         </div>
 
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Verified Events</span>
-          <span className="metric-value" data-testid="audit-record-count">
+          <span className="metric-value tabular" data-testid="audit-record-count">
             {verification ? verification.checked_events : auditEvents.length}
           </span>
           <span className="metric-sub">Sequential ledger entries</span>
         </div>
 
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Latest Sequence</span>
-          <span className="metric-value">
+          <span className="metric-value tabular">
             {auditEvents.length > 0 ? `#${auditEvents[auditEvents.length - 1].seq}` : '0'}
           </span>
           <span className="metric-sub">Monotonic append counter</span>
         </div>
 
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Head Hash</span>
-          <span className="metric-value font-mono" data-testid="audit-latest-hash" title={latestHash ?? undefined}>
+          <span className="metric-value metric-value-text font-mono tabular" data-testid="audit-latest-hash" title={latestHash ?? undefined}>
             {latestHash ? truncateHash(latestHash, 16) : '--'}
           </span>
           <span className="metric-sub">Tip of cryptographic chain</span>
         </div>
       </div>
 
+      {auditEvents.length > 0 && (
+        <section className="mc-card chrome-anchor-card">
+          <div className="mc-card-header">
+            <h2 className="mc-card-title">Ledger Category Density</h2>
+            <span className="text-muted tabular" style={{ fontSize: 12 }}>
+              {auditEvents.length} chained blocks
+            </span>
+          </div>
+          <AuditActivityMatrix buckets={matrixBuckets} title="Audit event category density" />
+        </section>
+      )}
+
       {error && (
-        <div className="state-box" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box glass-panel" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Audit Read Error
@@ -205,15 +242,15 @@ export const AuditView: React.FC = () => {
       )}
 
       {verification?.ok && (
-        <div className="inline-card" style={{ borderColor: 'var(--status-green)', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <div className="inline-card artifact" style={{ justifyContent: 'flex-start' }}>
           <CheckCircleIcon size={15} />
-          <span>
+          <span className="tabular">
             Cryptographic audit chain verified across {verification.checked_events} sequential event(s).
           </span>
         </div>
       )}
 
-      <section className="mc-card">
+      <section className="mc-card glass-panel">
         <div className="mc-card-header">
           <div className="row">
             <label htmlFor="audit-kind-filter" className="text-muted" style={{ fontSize: 12 }}>
@@ -232,18 +269,18 @@ export const AuditView: React.FC = () => {
               ))}
             </select>
           </div>
-          <span className="text-muted font-mono" style={{ fontSize: 11 }}>
+          <span className="text-muted tabular" style={{ fontSize: 12 }}>
             Showing {filteredEvents.length} of {auditEvents.length} event(s)
           </span>
         </div>
 
         {loading ? (
-          <div className="state-box">
+          <div className="state-box glass-inset">
             <AuditIcon size={24} className="state-icon" />
             <div className="state-title">Loading Audit Ledger…</div>
           </div>
         ) : filteredEvents.length === 0 ? (
-          <div className="state-box" data-testid="audit-empty">
+          <div className="state-box glass-inset" data-testid="audit-empty">
             <AuditIcon size={24} className="state-icon" />
             <div className="state-title">No Audit Events Recorded</div>
             <p className="state-message">
@@ -255,7 +292,7 @@ export const AuditView: React.FC = () => {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Seq</th>
+                  <th className="num">Seq</th>
                   <th>Kind</th>
                   <th>Timestamp</th>
                   <th>Hash</th>
@@ -270,13 +307,14 @@ export const AuditView: React.FC = () => {
                       key={ev.seq}
                       onClick={() => setSelectedEvent(ev)}
                       style={{ cursor: 'pointer' }}
+                      aria-selected={selectedEvent?.seq === ev.seq}
                       data-testid={`audit-row-${ev.seq}`}
                     >
-                      <td className="font-mono" style={{ whiteSpace: 'nowrap' }}>#{ev.seq}</td>
+                      <td className="font-mono num tabular" style={{ whiteSpace: 'nowrap' }}>#{ev.seq}</td>
                       <td style={{ whiteSpace: 'nowrap' }}>
                         <span className="badge">{kind}</span>
                       </td>
-                      <td className="font-mono text-muted" style={{ whiteSpace: 'nowrap' }}>{ev.ts}</td>
+                      <td className="text-muted tabular" style={{ whiteSpace: 'nowrap' }}>{ev.ts}</td>
                       <td className="font-mono text-dim" style={{ whiteSpace: 'nowrap' }} title={ev.hash}>
                         {truncateHash(ev.hash, 14)}
                       </td>
@@ -292,14 +330,14 @@ export const AuditView: React.FC = () => {
         )}
 
         {selectedEvent && (
-          <div className="mc-card" style={{ marginTop: 14, background: 'var(--surface-elevated)' }}>
+          <div className="mc-card glass-inset" style={{ marginTop: 14 }}>
             <div className="mc-card-header">
-              <div className="mc-card-title font-mono">
+              <div className="mc-card-title tabular">
                 Audit Entry #{selectedEvent.seq}
               </div>
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn glass-control"
                 onClick={() => setSelectedEvent(null)}
                 aria-label="Close audit detail"
               >

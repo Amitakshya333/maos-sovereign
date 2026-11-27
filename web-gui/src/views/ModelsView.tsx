@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import { VramChromeGauge } from '../components/TelemetryCharts';
 import { AlertCircleIcon, ModelsIcon, RefreshIcon } from '../components/icons';
 
 function formatBytes(bytes: number | null): string {
@@ -37,7 +38,6 @@ export const ModelsView: React.FC = () => {
   const used = modelsData?.vram_used_mb ?? null;
   const total = modelsData?.vram_total_mb ?? null;
   const pct = used != null && total != null && total > 0 ? Math.min(100, (used / total) * 100) : null;
-  const barTone = pct != null && pct > 92 ? 'red' : pct != null && pct > 78 ? 'amber' : '';
 
   return (
     <div className="view-container" role="tabpanel" aria-label="Models and VRAM View" data-testid="models-view">
@@ -45,7 +45,7 @@ export const ModelsView: React.FC = () => {
         <div>
           <h1 className="view-title">Models &amp; VRAM Runtime</h1>
           <p className="view-desc">
-            Configured local GGUF slots, active `llama-server` residency, priority GPU queue depth, and live nvidia-smi VRAM readings (GET /api/models).
+            Configured local GGUF slots, active `llama-server` residency, priority GPU queue depth, and live nvidia-smi readings.
           </p>
         </div>
         <button
@@ -63,7 +63,7 @@ export const ModelsView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box" data-testid="models-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box glass-panel" data-testid="models-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Model Telemetry Error
@@ -72,10 +72,14 @@ export const ModelsView: React.FC = () => {
         </div>
       )}
 
-      <div className="metrics-grid">
-        <div className="metric-card">
+      <div className="kpi-strip kpi-strip-wide-first glass-panel">
+        <div className="kpi-cell">
           <span className="metric-label">Resident Model</span>
-          <span className="metric-value" data-testid="models-resident">
+          <span
+            className="metric-value metric-value-text tabular"
+            data-testid="models-resident"
+            title={modelsData ? (modelsData.model_resident ?? 'IDLE') : undefined}
+          >
             {modelsData ? (modelsData.model_resident ?? 'IDLE') : '--'}
           </span>
           <span className="metric-sub">
@@ -83,15 +87,15 @@ export const ModelsView: React.FC = () => {
           </span>
         </div>
 
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">GPU Queue Depth</span>
-          <span className="metric-value">{modelsData ? modelsData.gpu_queue_depth : '--'}</span>
+          <span className="metric-value tabular">{modelsData ? modelsData.gpu_queue_depth : '--'}</span>
           <span className="metric-sub">Single-worker priority queue</span>
         </div>
 
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">VRAM Usage</span>
-          <span className="metric-value">
+          <span className="metric-value tabular">
             {used != null && total != null ? `${used} / ${total} MiB` : 'N/A'}
           </span>
           <span className="metric-sub">
@@ -99,28 +103,30 @@ export const ModelsView: React.FC = () => {
           </span>
         </div>
 
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Configured Roles</span>
-          <span className="metric-value">{modelsData ? modelsData.models.length : '--'}</span>
+          <span className="metric-value tabular">{modelsData ? modelsData.models.length : '--'}</span>
           <span className="metric-sub">Declared in sovereign.toml</span>
         </div>
       </div>
 
-      {pct != null && (
-        <section className="mc-card">
-          <div className="mc-card-header">
-            <h2 className="mc-card-title">Live VRAM Allocation</h2>
-            <span className="font-mono text-muted" style={{ fontSize: 12 }}>
-              {used} MiB / {total} MiB ({pct.toFixed(1)}%)
-            </span>
-          </div>
-          <div className="vram-bar-track" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
-            <div className={`vram-bar-fill ${barTone}`} style={{ width: `${pct}%` }} />
-          </div>
-        </section>
-      )}
+      <section className="mc-card glass-panel">
+        <div className="mc-card-header">
+          <h2 className="mc-card-title">Live VRAM Allocation</h2>
+          <span className="text-muted tabular" style={{ fontSize: 12 }}>
+            {used != null && total != null && pct != null
+              ? `${used} MiB / ${total} MiB (${pct.toFixed(1)}%)`
+              : 'Waiting for GPU telemetry'}
+          </span>
+        </div>
+        <VramChromeGauge
+          usedMb={used}
+          totalMb={total}
+          residentModel={modelsData?.model_resident ?? null}
+        />
+      </section>
 
-      <section className="mc-card">
+      <section className="mc-card glass-panel">
         <div className="mc-card-header">
           <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <ModelsIcon size={15} />
@@ -133,12 +139,12 @@ export const ModelsView: React.FC = () => {
             Unable to inspect configured models until `/api/models` succeeds.
           </div>
         ) : loading && !modelsData ? (
-          <div className="state-box" data-testid="models-loading">
+          <div className="state-box glass-inset" data-testid="models-loading">
             <ModelsIcon size={24} className="state-icon" />
             <div className="state-title">Loading Configured Models…</div>
           </div>
         ) : !modelsData || modelsData.models.length === 0 ? (
-          <div className="state-box" data-testid="models-empty">
+          <div className="state-box glass-inset" data-testid="models-empty">
             <ModelsIcon size={24} className="state-icon" />
             <div className="state-title">No Local GGUF Models Configured</div>
             <p className="state-message">
@@ -153,7 +159,7 @@ export const ModelsView: React.FC = () => {
                   <th>Model ID</th>
                   <th>Role</th>
                   <th>Multimodal (mmproj)</th>
-                  <th>Verified Size</th>
+                  <th className="num">Verified Size</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -165,7 +171,7 @@ export const ModelsView: React.FC = () => {
                       <span className="badge">{m.role}</span>
                     </td>
                     <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
-                    <td className="font-mono">{formatBytes(m.size_bytes)}</td>
+                    <td className="num tabular">{formatBytes(m.size_bytes)}</td>
                     <td>
                       <span className={`status-tag ${m.resident ? 'status-done' : ''}`}>
                         {m.resident ? 'RESIDENT' : 'UNLOADED'}

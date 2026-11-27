@@ -286,14 +286,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && path === '/api/kb/search') {
-    const q = (url.searchParams.get('q') ?? '').toLowerCase();
+    const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
     const limit = Number(url.searchParams.get('limit') ?? 10);
-    const hits = KB_DOCS.filter(
-      (d) =>
-        !q ||
-        d.text.toLowerCase().includes(q) ||
-        d.source_path.toLowerCase().includes(q),
-    ).slice(0, limit);
+    const hits = KB_DOCS.filter((d) => {
+      if (terms.length === 0) return true;
+      const haystack = `${d.text} ${d.source_path} ${d.doc_id}`.toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    }).slice(0, limit);
     return sendJson(res, 200, { hits });
   }
 

@@ -56,7 +56,7 @@ export const EvidenceView: React.FC = () => {
         <div>
           <h1 className="view-title">Evidence Workbench</h1>
           <p className="view-desc">
-            Inspect indexed source evidence, OCR/VLM human-review flags (`requires_review`), and SHA-256 verified output deliverables from the real daemon.
+            Inspect indexed source evidence, OCR and VLM human-review flags, and SHA-256 verified output deliverables.
           </p>
         </div>
         <button
@@ -75,16 +75,16 @@ export const EvidenceView: React.FC = () => {
       </div>
 
       {/* Real KB & Artifact Metrics */}
-      <div className="metrics-grid">
-        <div className="metric-card">
+      <div className="kpi-strip glass-panel">
+        <div className="kpi-cell">
           <span className="metric-label">Indexed Evidence Docs</span>
-          <span className="metric-value">{kbStatus ? kbStatus.doc_count : '--'}</span>
+          <span className="metric-value tabular">{kbStatus ? kbStatus.doc_count : '--'}</span>
           <span className="metric-sub">Mode: {kbStatus?.kb_mode ?? '--'}</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Requires Operator Review</span>
           <span
-            className="metric-value"
+            className="metric-value tabular"
             style={{
               color:
                 kbStatus && kbStatus.requires_review_count > 0
@@ -96,39 +96,45 @@ export const EvidenceView: React.FC = () => {
           </span>
           <span className="metric-sub">Scans flagged for visual inspection</span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Query Matches</span>
-          <span className="metric-value">{hits.length}</span>
+          <span className="metric-value tabular">{hits.length}</span>
           <span className="metric-sub">
             {reviewHits.length} require human review in set
           </span>
         </div>
-        <div className="metric-card">
+        <div className="kpi-cell">
           <span className="metric-label">Registered Deliverables</span>
-          <span className="metric-value">{artifacts.length}</span>
+          <span className="metric-value tabular">{artifacts.length}</span>
           <span className="metric-sub">SHA-256 tracked artifacts</span>
         </div>
       </div>
 
-      {/* Sub-navigation Tabs */}
-      <div className="row">
+      {/* Sub-navigation Segmented Tabs */}
+      <div className="lg-segmented glass-capsule" role="tablist" aria-label="Evidence sections">
         <button
           type="button"
-          className={tab === 'search' ? 'btn-primary' : 'btn-secondary'}
+          role="tab"
+          aria-selected={tab === 'search'}
+          className={`lg-seg-btn ${tab === 'search' ? 'active' : ''}`}
           onClick={() => setTab('search')}
         >
           Evidence Index ({visibleHits.length})
         </button>
         <button
           type="button"
-          className={tab === 'review' ? 'btn-primary' : 'btn-secondary'}
+          role="tab"
+          aria-selected={tab === 'review'}
+          className={`lg-seg-btn ${tab === 'review' ? 'active' : ''}`}
           onClick={() => setTab('review')}
         >
           Review Triage ({kbStatus?.requires_review_count ?? 0})
         </button>
         <button
           type="button"
-          className={tab === 'artifacts' ? 'btn-primary' : 'btn-secondary'}
+          role="tab"
+          aria-selected={tab === 'artifacts'}
+          className={`lg-seg-btn ${tab === 'artifacts' ? 'active' : ''}`}
           onClick={() => setTab('artifacts')}
         >
           Deliverables Cross-Check ({artifacts.length})
@@ -136,7 +142,7 @@ export const EvidenceView: React.FC = () => {
       </div>
 
       {tab !== 'artifacts' && (
-        <section className="mc-card">
+        <section className="mc-card glass-panel">
           <form
             className="form-row-responsive"
             onSubmit={(e) => {
@@ -167,7 +173,7 @@ export const EvidenceView: React.FC = () => {
           </form>
 
           {searchError && (
-            <div className="state-box" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
+            <div className="state-box glass-inset" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
               <AlertCircleIcon size={20} className="state-icon" />
               <div className="state-title" style={{ color: 'var(--status-red)' }}>
                 Evidence Query Error
@@ -180,7 +186,7 @@ export const EvidenceView: React.FC = () => {
             const list = tab === 'review' ? reviewHits : visibleHits;
             if (list.length === 0) {
               return (
-                <div className="state-box" style={{ marginTop: 12 }}>
+                <div className="state-box glass-inset" style={{ marginTop: 12 }}>
                   <EvidenceIcon size={24} className="state-icon" />
                   <div className="state-title">
                     {tab === 'review'
@@ -202,13 +208,8 @@ export const EvidenceView: React.FC = () => {
                     <button
                       key={h.chunk_id}
                       type="button"
-                      className="hit-card"
+                      className={`hit-card ${selectedHit?.chunk_id === h.chunk_id ? 'active' : ''}`}
                       onClick={() => setSelectedHit(h)}
-                      style={{
-                        textAlign: 'left',
-                        borderColor: selectedHit?.chunk_id === h.chunk_id ? 'var(--primary)' : undefined,
-                        background: selectedHit?.chunk_id === h.chunk_id ? 'var(--surface-active)' : undefined,
-                      }}
                     >
                       <div className="hit-head">
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -229,7 +230,7 @@ export const EvidenceView: React.FC = () => {
                   ))}
                 </div>
 
-                <div className="mc-card" style={{ background: 'var(--surface-elevated)' }}>
+                <div className="mc-card glass-inset">
                   {selectedHit ? (
                     <>
                       <div className="mc-card-header">
@@ -239,18 +240,19 @@ export const EvidenceView: React.FC = () => {
                         {selectedHit.requires_review ? (
                           <span className="status-tag status-pending">NEEDS OPERATOR REVIEW</span>
                         ) : (
-                          <span className="status-tag status-done">
+                          <span className="status-tag status-done" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                             <CheckCircleIcon size={11} /> INDEXED
                           </span>
                         )}
                       </div>
-                      <div className="bot-desc font-mono" style={{ marginBottom: 8 }}>
-                        doc: {selectedHit.doc_id} · chunk: {selectedHit.chunk_id} · score:{' '}
+                      <div className="bot-desc tabular" style={{ marginBottom: 8 }}>
+                        doc: <span className="font-mono">{selectedHit.doc_id}</span> · chunk:{' '}
+                        <span className="font-mono">{selectedHit.chunk_id}</span> · score:{' '}
                         {selectedHit.score.toFixed(5)}
                         {selectedHit.page !== null ? ` · page: ${selectedHit.page}` : ''}
                       </div>
                       <div className="metric-label" style={{ marginBottom: 4 }}>
-                        Extracted Chunk (DATA only)
+                        Extracted Chunk (Data Only)
                       </div>
                       <pre className="code-block">{selectedHit.text}</pre>
                     </>
@@ -265,14 +267,14 @@ export const EvidenceView: React.FC = () => {
       )}
 
       {tab === 'artifacts' && (
-        <section className="mc-card">
+        <section className="mc-card glass-panel">
           {downloadError && (
             <div className="inline-card approval" style={{ marginBottom: 10 }}>
               {downloadError}
             </div>
           )}
           {artifacts.length === 0 ? (
-            <div className="state-box">
+            <div className="state-box glass-inset">
               <EvidenceIcon size={24} className="state-icon" />
               <div className="state-title">No Generated Artifacts Yet</div>
               <p className="state-message">

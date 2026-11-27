@@ -3,7 +3,9 @@ import { useSession } from './api/sessionStore';
 import { ActivityBar, VIEW_NAV_ITEMS } from './components/ActivityBar';
 import { ContextDrawer } from './components/ContextDrawer';
 import { Header } from './components/Header';
+import { LiquidGlassFilters } from './components/LiquidGlassFilters';
 import { NavigationSidebar } from './components/NavigationSidebar';
+import { OpticalBackdrop } from './components/OpticalBackdrop';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
@@ -29,6 +31,9 @@ function readViewFromHash(): ActiveView {
 
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>(() => readViewFromHash());
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
   );
@@ -42,16 +47,33 @@ export function App() {
     pendingApprovals,
   } = useSession();
 
-  const selectView = useCallback((view: ActiveView) => {
-    setActiveView(view);
-    const nextHash = `#/${view}`;
-    if (window.location.hash !== nextHash) {
-      window.location.hash = nextHash;
-    }
-    if (typeof window !== 'undefined' && window.innerWidth <= 900) {
-      setSidebarCollapsed(true);
-    }
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 900px)');
+    const onChange = () => {
+      const mobile = mq.matches;
+      setIsMobile(mobile);
+      if (mobile) {
+        setSidebarCollapsed(true);
+      }
+    };
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
   }, []);
+
+  const selectView = useCallback(
+    (view: ActiveView) => {
+      setActiveView(view);
+      const nextHash = `#/${view}`;
+      if (window.location.hash !== nextHash) {
+        window.location.hash = nextHash;
+      }
+      if (isMobile) {
+        setSidebarCollapsed(true);
+      }
+    },
+    [isMobile],
+  );
 
   useEffect(() => {
     const onHash = () => setActiveView(readViewFromHash());
@@ -101,70 +123,86 @@ export function App() {
     setTokenDraft('');
   };
 
+  const showCompactDock = sidebarCollapsed || isMobile;
+
   return (
-    <div className="app-shell">
-      <Header
-        sidebarCollapsed={sidebarCollapsed}
-        onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
-      />
+    <div className="app-root">
+      <LiquidGlassFilters />
+      <OpticalBackdrop />
 
-      {authNeeded && (
-        <form className="token-banner" onSubmit={handleSaveToken} data-testid="token-banner">
-          <span>
-            {authError ?? 'Session token required (from data_dir/daemon.token):'}
-          </span>
-          <input
-            type="password"
-            className="input"
-            style={{ maxWidth: 320, padding: '5px 8px' }}
-            placeholder="Paste daemon session token…"
-            value={tokenDraft}
-            onChange={(e) => setTokenDraft(e.target.value)}
-            data-testid="token-input"
-          />
-          <button type="submit" className="btn-primary" data-testid="token-connect-btn">
-            Connect
-          </button>
-        </form>
-      )}
-
-      <div className="app-body">
-        <ActivityBar
+      <div className="app-shell">
+        <Header
           activeView={activeView}
           onSelectView={selectView}
-          pendingApprovalCount={pendingApprovals.length}
-          isDrawerOpen={drawerOpen}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+          drawerOpen={drawerOpen}
           onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
         />
 
-        <NavigationSidebar
-          activeView={activeView}
-          collapsed={sidebarCollapsed}
-          onSelectView={selectView}
-          onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
-        />
+        {authNeeded && (
+          <form className="token-banner glass-panel" onSubmit={handleSaveToken} data-testid="token-banner">
+            <span className="token-banner-text">
+              {authError ?? 'Session token required (from data_dir/daemon.token):'}
+            </span>
+            <input
+              type="password"
+              className="input"
+              style={{ maxWidth: 320 }}
+              placeholder="Paste daemon session token…"
+              value={tokenDraft}
+              onChange={(e) => setTokenDraft(e.target.value)}
+              data-testid="token-input"
+            />
+            <button type="submit" className="btn-primary" data-testid="token-connect-btn">
+              Connect
+            </button>
+          </form>
+        )}
 
-        <div className="app-center">
-          <main className="app-workspace" role="main">
-            {activeView === 'chat' && <ChatView />}
-            {activeView === 'cockpit' && <CockpitView />}
-            {activeView === 'knowledge' && <KnowledgeView />}
-            {activeView === 'monitor' && <MonitorView />}
-            {activeView === 'audit' && <AuditView />}
-            {activeView === 'evidence' && <EvidenceView />}
-            {activeView === 'approvals' && <ApprovalsView />}
-            {activeView === 'artifacts' && <ArtifactsView />}
-            {activeView === 'models' && <ModelsView />}
-          </main>
+        <div className="app-body">
+          {showCompactDock && (
+            <ActivityBar
+              activeView={activeView}
+              onSelectView={selectView}
+              pendingApprovalCount={pendingApprovals.length}
+              isDrawerOpen={drawerOpen}
+              onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+            />
+          )}
 
-          <ContextDrawer
-            isOpen={drawerOpen}
-            onToggle={() => setDrawerOpen((prev) => !prev)}
+          <NavigationSidebar
+            activeView={activeView}
+            collapsed={sidebarCollapsed}
+            isMobile={isMobile}
+            isDrawerOpen={drawerOpen}
+            onSelectView={selectView}
+            onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+            onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
           />
-        </div>
-      </div>
 
-      <StatusBar />
+          <div className="app-center">
+            <main className="app-workspace" role="main">
+              {activeView === 'chat' && <ChatView />}
+              {activeView === 'cockpit' && <CockpitView />}
+              {activeView === 'knowledge' && <KnowledgeView />}
+              {activeView === 'monitor' && <MonitorView />}
+              {activeView === 'audit' && <AuditView />}
+              {activeView === 'evidence' && <EvidenceView />}
+              {activeView === 'approvals' && <ApprovalsView />}
+              {activeView === 'artifacts' && <ArtifactsView />}
+              {activeView === 'models' && <ModelsView />}
+            </main>
+
+            <ContextDrawer
+              isOpen={drawerOpen}
+              onToggle={() => setDrawerOpen((prev) => !prev)}
+            />
+          </div>
+        </div>
+
+        <StatusBar />
+      </div>
     </div>
   );
 }

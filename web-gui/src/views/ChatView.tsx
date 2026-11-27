@@ -3,6 +3,29 @@ import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, CheckCircleIcon, ChatIcon, CloseIcon } from '../components/icons';
 
+const STARTER_PROMPTS: Record<string, readonly string[]> = {
+  lead: [
+    'Search the knowledge base for Pump P-12 vibration thresholds and summarize current plant anomalies.',
+    'Check expected_findings and list items requiring operator inspection.',
+  ],
+  analyst: [
+    'Use kb_search for P-12 vibration thresholds and compare against recent inspection logs.',
+    'Search bearing overheating temperature limits and report exact thresholds.',
+  ],
+  engineer: [
+    'Search maintenance_report_p12 and summarize mechanical observations.',
+    'Check HX-201 maintenance findings and diagnostic steps.',
+  ],
+  'doc-writer': [
+    'Search P-12 vibration thresholds and draft a concise engineering inspection memo.',
+    'Build an XLSX threshold table comparing Pump P-12 Warning (4.5 mm/s) and Critical (7.1 mm/s) limits.',
+  ],
+  inspector: [
+    'Search pump_p12_inspection_scan and highlight findings flagged for visual review.',
+    'Review HX-201 inspection notes and list any low-confidence OCR observations.',
+  ],
+};
+
 export const ChatView: React.FC = () => {
   const {
     bots,
@@ -24,15 +47,57 @@ export const ChatView: React.FC = () => {
 
   const [attachInput, setAttachInput] = useState('');
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef<boolean>(true);
+  const prevClientHeightRef = useRef<number>(0);
 
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
   const effectiveBotId = activeBot?.id ?? selectedBotId;
   const messages = threads[effectiveBotId] ?? [];
+  const starters = STARTER_PROMPTS[effectiveBotId] ?? STARTER_PROMPTS.lead;
+  const lastMsg = messages[messages.length - 1];
+  const scrollSignature = lastMsg
+    ? `${lastMsg.id}:${lastMsg.text.length}:${lastMsg.toolCalls.length}:${lastMsg.approvals.length}:${lastMsg.artifacts.length}:${lastMsg.streaming ? 1 : 0}`
+    : 'empty';
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [messages.length, effectiveBotId]);
+    pinnedToBottomRef.current = true;
+  }, [effectiveBotId]);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const el = messagesScrollRef.current;
+      if (el && (pinnedToBottomRef.current || chatSending)) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [messages.length, effectiveBotId, scrollSignature, chatSending]);
+
+  useEffect(() => {
+    const container = messagesScrollRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    prevClientHeightRef.current = container.clientHeight;
+    const ro = new ResizeObserver(() => {
+      prevClientHeightRef.current = container.clientHeight;
+      if (pinnedToBottomRef.current) {
+        container.scrollTop = container.scrollHeight;
+      }
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, []);
+
+  const handleMessagesScroll = () => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    if (Math.abs(el.clientHeight - prevClientHeightRef.current) > 2) {
+      prevClientHeightRef.current = el.clientHeight;
+      return;
+    }
+    pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+  };
 
   const addAttachment = () => {
     const cleaned = attachInput.trim().replace(/^["']|["']$/g, '');
@@ -77,47 +142,55 @@ export const ChatView: React.FC = () => {
 
   return (
     <div className="chat-layout" data-testid="chat-view">
-      <aside className="bot-roster" aria-label="Agent Roster">
-        <div className="roster-label">Agent Personas</div>
+      <aside className="bot-roster glass-panel" aria-label="Agent Roster">
+        <div className="roster-header">
+          <span className="roster-label">Agent Personas</span>
+          <span className="roster-count tabular">{bots.length}</span>
+        </div>
+
         {bots.length === 0 ? (
-          <div className="bot-desc" style={{ padding: '6px' }}>
+          <div className="bot-desc" style={{ padding: '8px 6px' }}>
             {botsError ?? 'Loading configured personas…'}
           </div>
         ) : (
-          bots.map((bot) => (
-            <button
-              key={bot.id}
-              type="button"
-              className={`bot-card ${bot.id === effectiveBotId ? 'active' : ''}`}
-              onClick={() => setSelectedBotId(bot.id)}
-              data-testid={`bot-card-${bot.id}`}
-            >
-              <div className="bot-head">
-                <span>{bot.name}</span>
-                <span className="role-tag">{bot.model_role}</span>
-              </div>
-              <span className="bot-desc">{bot.description}</span>
-            </button>
-          ))
+          <div className="bot-roster-list">
+            {bots.map((bot) => (
+              <button
+                key={bot.id}
+                type="button"
+                className={`bot-card ${bot.id === effectiveBotId ? 'active' : ''}`}
+                onClick={() => setSelectedBotId(bot.id)}
+                data-testid={`bot-card-${bot.id}`}
+              >
+                <div className="bot-head">
+                  <span>{bot.name}</span>
+                  <span className="role-tag">{bot.model_role}</span>
+                </div>
+                <span className="bot-desc">{bot.description}</span>
+              </button>
+            ))}
+          </div>
         )}
       </aside>
 
-      <section className="chat-pane">
+      <section className="chat-pane glass-panel">
         <div className="chat-header">
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <ChatIcon size={15} />
-              <strong>{activeBot ? activeBot.name : effectiveBotId}</strong>
+          <div className="chat-header-info">
+            <div className="chat-header-title-row">
+              <ChatIcon size={16} />
+              <h1 className="view-title" style={{ fontSize: 17 }}>
+                {activeBot ? activeBot.name : effectiveBotId}
+              </h1>
               {status?.model_resident && (
                 <span className="badge" title="Currently resident model in daemon">
                   {status.model_resident}
                 </span>
               )}
             </div>
-            <div className="bot-desc" style={{ marginTop: 2 }}>
+            <div className="bot-desc" title={activeBot ? activeBot.tools.join(', ') : undefined}>
               {activeBot
-                ? `Allowed tools: ${activeBot.tools.join(', ') || 'none'}`
-                : 'Select a bot persona from the roster'}
+                ? `${activeBot.tools.length} authorized tools: ${activeBot.tools.join(', ') || 'none'}`
+                : 'Select a specialist persona from the roster'}
             </div>
           </div>
 
@@ -132,11 +205,15 @@ export const ChatView: React.FC = () => {
                 Stop Run
               </button>
             )}
-            <span className="pill">{chatSending ? 'streaming…' : `${messages.length} msgs`}</span>
+            <span className="pill tabular">{chatSending ? 'Streaming…' : `${messages.length} msgs`}</span>
           </div>
         </div>
 
-        <div className="messages-scroll">
+        <div
+          ref={messagesScrollRef}
+          className="messages-scroll"
+          onScroll={handleMessagesScroll}
+        >
           {downloadError && (
             <div className="inline-card approval" role="alert">
               Download error: {downloadError}
@@ -144,33 +221,46 @@ export const ChatView: React.FC = () => {
           )}
 
           {messages.length === 0 ? (
-            <div className="state-box" style={{ maxWidth: 640, alignSelf: 'center', marginTop: 24 }}>
-              <ChatIcon size={28} className="state-icon" />
-              <div className="state-title">Sovereign Mission Chat Ready</div>
-              <p className="state-message">
-                Select an on-device agent persona on the left, attach confined workspace file paths
-                if needed, and issue a task. Document generation, file writes, and sandbox runs
-                pause inline for Allow / Deny confirmation.
-              </p>
-              <span className="state-badge">
-                POST /api/chat · SSE streaming · GET /api/artifacts/&#123;id&#125;
-              </span>
+            <div className="chat-welcome-stage">
+              <div className="state-box glass-inset chat-welcome-box">
+                <ChatIcon size={26} className="state-icon" />
+                <div className="state-title">
+                  {activeBot ? `${activeBot.name} Ready` : 'Sovereign Mission Chat Ready'}
+                </div>
+                <p className="state-message">
+                  Run grounded on-device diagnostics, search local SOPs, or produce verifiable deliverables.
+                  Consequential file writes and sandbox executions pause inline for explicit operator approval.
+                </p>
+
+                <div className="starter-grid">
+                  {starters.map((promptText, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      className="starter-chip glass-control"
+                      onClick={() => setChatDraft(promptText)}
+                    >
+                      {promptText}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           ) : (
             messages.map((msg) => (
               <div key={msg.id} className={`msg ${msg.sender}`}>
                 <div className="msg-meta">
-                  {msg.sender === 'user' ? 'Operator' : activeBot?.name ?? msg.botId}
-                  {msg.meta ? ` · ${msg.meta}` : ''}
-                  {msg.streaming ? ' · generating…' : ''}
+                  <span>{msg.sender === 'user' ? 'Operator' : activeBot?.name ?? msg.botId}</span>
+                  {msg.meta && <span className="tabular"> · {msg.meta}</span>}
+                  {msg.streaming && <span> · generating…</span>}
                 </div>
 
-                <div>{msg.text || (msg.streaming ? '…' : '')}</div>
+                <div className="msg-body">{msg.text || (msg.streaming ? '…' : '')}</div>
 
                 {msg.toolCalls.map((tc) => (
-                  <div key={tc.id} className="inline-card">
+                  <div key={tc.id} className="inline-card glass-inset">
                     <div className="msg-meta">
-                      TOOL CALL · <strong>{tc.name}</strong> ({tc.id})
+                      Tool Call · <strong>{tc.name}</strong> ({tc.id})
                     </div>
                     <pre className="code-block">{JSON.stringify(tc.arguments, null, 2)}</pre>
                   </div>
@@ -179,7 +269,7 @@ export const ChatView: React.FC = () => {
                 {msg.approvals.map((apr) => (
                   <div key={apr.id} className="inline-card approval" data-testid={`approval-card-${apr.id}`}>
                     <div className="hit-head">
-                      <span>APPROVAL REQUIRED · {apr.tool}</span>
+                      <span>Approval Required · {apr.tool}</span>
                       <span className="status-tag status-pending">risk: {apr.risk}</span>
                     </div>
                     <pre className="code-block">{JSON.stringify(apr.args, null, 2)}</pre>
@@ -230,14 +320,24 @@ export const ChatView: React.FC = () => {
 
                 {msg.artifacts.map((art) => {
                   const filename = art.path.split(/[\\/]/).pop() || `${art.id}.${art.kind}`;
+                  const dotIdx = filename.lastIndexOf('.');
+                  const hasExt = dotIdx > 0 && dotIdx < filename.length - 1;
+                  const stem = hasExt ? filename.slice(0, dotIdx) : filename;
+                  const ext = hasExt ? filename.slice(dotIdx) : '';
                   return (
                     <div key={art.id} className="inline-card artifact" data-testid={`artifact-card-${art.id}`}>
-                      <div style={{ minWidth: 0 }}>
-                        <div>
-                          <strong className="font-mono">{filename}</strong>{' '}
+                      <div className="artifact-card-meta">
+                        <div className="artifact-filename-row">
+                          <strong className="artifact-filename font-mono" title={filename}>
+                            <span className="artifact-stem">{stem}</span>
+                            {ext && <span className="artifact-ext">{ext}</span>}
+                          </strong>
                           <span className="role-tag">{art.kind}</span>
                         </div>
-                        <div className="bot-desc font-mono">
+                        <div
+                          className="bot-desc font-mono artifact-subpath"
+                          title={`${art.path} · sha256: ${art.sha256}`}
+                        >
                           {art.path} · sha256: {art.sha256.slice(0, 12)}…
                         </div>
                       </div>
@@ -255,16 +355,15 @@ export const ChatView: React.FC = () => {
               </div>
             ))
           )}
-          <div ref={bottomRef} />
+          <div ref={bottomRef} className="chat-scroll-anchor" aria-hidden="true" />
         </div>
 
-        <div className="composer">
+        <div className="composer glass-inset">
           <div className="form-row-responsive">
             <input
               type="text"
               className="input"
-              style={{ padding: '6px 10px', fontSize: 12 }}
-              placeholder="Optional workspace-confined file path (relative to workspace_root, e.g. notes.md)"
+              placeholder="Attach confined workspace file path (relative to workspace_root, e.g. notes.md)"
               value={attachInput}
               onChange={(e) => setAttachInput(e.target.value)}
               onKeyDown={(e) => {
