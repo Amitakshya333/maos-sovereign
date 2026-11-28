@@ -603,8 +603,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             },
             onDone: (meta) => {
               const parts: string[] = [];
-              if (meta.model_used) parts.push(`model:${meta.model_used}`);
-              if (typeof meta.audit_seq === 'number') parts.push(`audit:#${meta.audit_seq}`);
+              if (meta.model_used) parts.push(meta.model_used);
+              if (typeof meta.audit_seq === 'number') parts.push(`Audit #${meta.audit_seq}`);
               pushSseEvent('chat_done', parts.join(' ') || 'completed');
               updateBotMessage(botId, botMsgId, (m) => ({
                 ...m,

@@ -39,14 +39,14 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
   return (
     <section
       ref={drawerRef}
-      className={`app-context-drawer glass-panel ${isOpen ? '' : 'collapsed'}`}
+      className={`app-context-drawer surface-card ${isOpen ? '' : 'collapsed'}`}
       aria-label="Telemetry and Audit Drawer"
       aria-hidden={!isOpen}
       role="region"
       data-testid="context-drawer"
     >
       <div className="drawer-header">
-        <div className="drawer-tabs lg-segmented">
+        <div className="drawer-tabs">
           <button
             type="button"
             className={`drawer-tab ${activeTab === 'events' ? 'active' : ''}`}
@@ -78,11 +78,10 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
 
         <button
           type="button"
-          className="icon-btn glass-control"
+          className="icon-btn icon-btn-sm"
           onClick={onToggle}
           title="Close Telemetry Drawer (Ctrl+J or Alt+C)"
           aria-label="Close Telemetry Drawer"
-          style={{ width: 26, height: 26 }}
         >
           <CloseIcon size={14} />
         </button>

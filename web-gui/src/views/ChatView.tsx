@@ -1,28 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
-import { AlertCircleIcon, CheckCircleIcon, ChatIcon, CloseIcon } from '../components/icons';
+import { BrandMark } from '../components/BrandMark';
+import { AlertCircleIcon, ChatIcon, CheckCircleIcon, ChevronRightIcon, CloseIcon } from '../components/icons';
 
 const STARTER_PROMPTS: Record<string, readonly string[]> = {
   lead: [
-    'Search the knowledge base for Pump P-12 vibration thresholds and summarize current plant anomalies.',
-    'Check expected_findings and list items requiring operator inspection.',
+    'Summarize Pump P-12 vibration thresholds and highlight current plant anomalies.',
+    'Review indexed inspection findings and list items requiring operator attention.',
   ],
   analyst: [
-    'Use kb_search for P-12 vibration thresholds and compare against recent inspection logs.',
-    'Search bearing overheating temperature limits and report exact thresholds.',
+    'Compare Pump P-12 vibration thresholds against recent bearing inspection readings.',
+    'Report exact bearing overheating temperature limits from plant SOPs.',
   ],
   engineer: [
-    'Search maintenance_report_p12 and summarize mechanical observations.',
-    'Check HX-201 maintenance findings and diagnostic steps.',
+    'Summarize mechanical observations from the Pump P-12 maintenance report.',
+    'Check HX-201 heat exchanger maintenance findings and diagnostic steps.',
   ],
   'doc-writer': [
-    'Search P-12 vibration thresholds and draft a concise engineering inspection memo.',
+    'Draft a concise engineering inspection memo for Pump P-12 vibration thresholds.',
     'Build an XLSX threshold table comparing Pump P-12 Warning (4.5 mm/s) and Critical (7.1 mm/s) limits.',
   ],
   inspector: [
-    'Search pump_p12_inspection_scan and highlight findings flagged for visual review.',
-    'Review HX-201 inspection notes and list any low-confidence OCR observations.',
+    'Highlight findings flagged for visual review in the Pump P-12 inspection scan.',
+    'Review HX-201 inspection logs and list any low-confidence OCR readings.',
   ],
 };
 
@@ -46,6 +47,9 @@ export const ChatView: React.FC = () => {
   } = useSession();
 
   const [attachInput, setAttachInput] = useState('');
+  const [contextOpen, setContextOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -63,6 +67,7 @@ export const ChatView: React.FC = () => {
 
   useEffect(() => {
     pinnedToBottomRef.current = true;
+    setToolsOpen(false);
   }, [effectiveBotId]);
 
   useEffect(() => {
@@ -142,7 +147,7 @@ export const ChatView: React.FC = () => {
 
   return (
     <div className="chat-layout" data-testid="chat-view">
-      <aside className="bot-roster glass-panel" aria-label="Agent Roster">
+      <aside className="bot-roster surface-card" aria-label="Agent Roster">
         <div className="roster-header">
           <span className="roster-label">Agent Personas</span>
           <span className="roster-count tabular">{bots.length}</span>
@@ -173,12 +178,12 @@ export const ChatView: React.FC = () => {
         )}
       </aside>
 
-      <section className="chat-pane glass-panel">
+      <section className="chat-pane surface-card">
         <div className="chat-header">
           <div className="chat-header-info">
             <div className="chat-header-title-row">
-              <ChatIcon size={16} />
-              <h1 className="view-title" style={{ fontSize: 17 }}>
+              <ChatIcon size={16} className="chat-header-icon" />
+              <h1 className="chat-header-title">
                 {activeBot ? activeBot.name : effectiveBotId}
               </h1>
               {status?.model_resident && (
@@ -187,14 +192,23 @@ export const ChatView: React.FC = () => {
                 </span>
               )}
             </div>
-            <div className="bot-desc" title={activeBot ? activeBot.tools.join(', ') : undefined}>
-              {activeBot
-                ? `${activeBot.tools.length} authorized tools: ${activeBot.tools.join(', ') || 'none'}`
-                : 'Select a specialist persona from the roster'}
+            <div className="bot-desc">
+              {activeBot?.description ?? 'Select a specialist persona from the roster'}
             </div>
           </div>
 
           <div className="row" style={{ flexShrink: 0 }}>
+            {activeBot && activeBot.tools.length > 0 && (
+              <button
+                type="button"
+                className={`pill pill-interactive tabular ${toolsOpen ? 'active' : ''}`}
+                onClick={() => setToolsOpen((prev) => !prev)}
+                aria-expanded={toolsOpen}
+                title={activeBot.tools.join(', ')}
+              >
+                {activeBot.tools.length} tools
+              </button>
+            )}
             {chatSending && (
               <button
                 type="button"
@@ -205,9 +219,26 @@ export const ChatView: React.FC = () => {
                 Stop Run
               </button>
             )}
-            <span className="pill tabular">{chatSending ? 'Streaming…' : `${messages.length} msgs`}</span>
+            {(chatSending || messages.length > 0) && (
+              <span className="pill tabular">
+                {chatSending ? 'Streaming…' : `${messages.length} msgs`}
+              </span>
+            )}
           </div>
         </div>
+
+        {toolsOpen && activeBot && (
+          <div className="chat-tools-drawer">
+            <span className="chat-tools-label">Authorized tools</span>
+            <div className="chat-tools-list">
+              {activeBot.tools.map((tool) => (
+                <code key={tool} className="inline-code">
+                  {tool}
+                </code>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div
           ref={messagesScrollRef}
@@ -222,14 +253,18 @@ export const ChatView: React.FC = () => {
 
           {messages.length === 0 ? (
             <div className="chat-welcome-stage">
-              <div className="state-box glass-inset chat-welcome-box">
-                <ChatIcon size={26} className="state-icon" />
-                <div className="state-title">
-                  {activeBot ? `${activeBot.name} Ready` : 'Sovereign Mission Chat Ready'}
+              <div className="chat-welcome-inner">
+                <div className="chat-welcome-emblem">
+                  <BrandMark size={24} />
                 </div>
-                <p className="state-message">
-                  Run grounded on-device diagnostics, search local SOPs, or produce verifiable deliverables.
-                  Consequential file writes and sandbox executions pause inline for explicit operator approval.
+                <span className="chat-welcome-eyebrow font-mono">
+                  {activeBot ? `${activeBot.model_role.toUpperCase()} AGENT` : 'SOVEREIGN WORKBENCH'}
+                </span>
+                <h2 className="chat-welcome-title">
+                  {activeBot ? activeBot.name : 'Sovereign Mission Chat'}
+                </h2>
+                <p className="chat-welcome-sub">
+                  Grounded diagnostics, local SOP retrieval, and approval-gated deliverables.
                 </p>
 
                 <div className="starter-grid">
@@ -237,10 +272,14 @@ export const ChatView: React.FC = () => {
                     <button
                       key={idx}
                       type="button"
-                      className="starter-chip glass-control"
+                      className="starter-chip"
                       onClick={() => setChatDraft(promptText)}
                     >
-                      {promptText}
+                      <span className="starter-chip-body">
+                        <span className="starter-chip-idx font-mono">0{idx + 1}</span>
+                        <span className="starter-chip-text">{promptText}</span>
+                      </span>
+                      <span className="starter-chip-cue" aria-hidden="true">↗</span>
                     </button>
                   ))}
                 </div>
@@ -257,14 +296,39 @@ export const ChatView: React.FC = () => {
 
                 <div className="msg-body">{msg.text || (msg.streaming ? '…' : '')}</div>
 
-                {msg.toolCalls.map((tc) => (
-                  <div key={tc.id} className="inline-card glass-inset">
-                    <div className="msg-meta">
-                      Tool Call · <strong>{tc.name}</strong> ({tc.id})
+                {msg.toolCalls.map((tc) => {
+                  const isExpanded = Boolean(expandedTools[tc.id]);
+                  const argPairs = Object.entries(tc.arguments ?? {});
+                  const argSummary = argPairs
+                    .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+                    .join(' · ');
+                  return (
+                    <div key={tc.id} className="inline-card tool-call-card surface-inset">
+                      <button
+                        type="button"
+                        className="tool-call-toggle"
+                        onClick={() =>
+                          setExpandedTools((prev) => ({ ...prev, [tc.id]: !prev[tc.id] }))
+                        }
+                        aria-expanded={isExpanded}
+                      >
+                        <span className="tool-call-summary">
+                          <span className="tool-call-badge">{tc.name}</span>
+                          {argSummary && <span className="tool-call-arg font-mono">{argSummary}</span>}
+                        </span>
+                        <span
+                          className={`tool-call-chevron ${isExpanded ? 'open' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <ChevronRightIcon size={13} />
+                        </span>
+                      </button>
+                      {isExpanded && (
+                        <pre className="code-block">{JSON.stringify(tc.arguments, null, 2)}</pre>
+                      )}
                     </div>
-                    <pre className="code-block">{JSON.stringify(tc.arguments, null, 2)}</pre>
-                  </div>
-                ))}
+                  );
+                })}
 
                 {msg.approvals.map((apr) => (
                   <div key={apr.id} className="inline-card approval" data-testid={`approval-card-${apr.id}`}>
@@ -343,7 +407,7 @@ export const ChatView: React.FC = () => {
                       </div>
                       <button
                         type="button"
-                        className="btn-primary"
+                        className="btn-secondary"
                         onClick={() => void handleDownload(art.id, filename)}
                         data-testid={`download-artifact-${art.id}`}
                       >
@@ -358,31 +422,12 @@ export const ChatView: React.FC = () => {
           <div ref={bottomRef} className="chat-scroll-anchor" aria-hidden="true" />
         </div>
 
-        <div className="composer glass-inset">
-          <div className="form-row-responsive">
-            <input
-              type="text"
-              className="input"
-              placeholder="Attach confined workspace file path (relative to workspace_root, e.g. notes.md)"
-              value={attachInput}
-              onChange={(e) => setAttachInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addAttachment();
-                }
-              }}
-            />
-            <button type="button" className="btn-secondary" onClick={addAttachment}>
-              Attach Path
-            </button>
-          </div>
-
+        <div className="composer-shell">
           {chatAttachments.length > 0 && (
-            <div className="row" style={{ flexWrap: 'wrap' }}>
+            <div className="composer-chips">
               {chatAttachments.map((p) => (
                 <span key={p} className="pill">
-                  <span>{p}</span>
+                  <span className="font-mono">{p}</span>
                   <button
                     type="button"
                     aria-label={`Remove ${p}`}
@@ -396,16 +441,25 @@ export const ChatView: React.FC = () => {
             </div>
           )}
 
-          <form className="row" onSubmit={(e) => void handleSend(e)}>
+          <form className="composer-main-row" onSubmit={(e) => void handleSend(e)}>
             <input
               type="text"
-              className="input"
+              className="composer-input"
               placeholder={`Message ${activeBot?.name ?? effectiveBotId}…`}
               value={chatDraft}
               onChange={(e) => setChatDraft(e.target.value)}
               disabled={chatSending}
               data-testid="chat-prompt-input"
             />
+            <button
+              type="button"
+              className={`composer-context-toggle ${contextOpen || chatAttachments.length > 0 ? 'active' : ''}`}
+              onClick={() => setContextOpen((prev) => !prev)}
+              aria-expanded={contextOpen || chatAttachments.length > 0}
+              title="Attach relative workspace file path"
+            >
+              + Context
+            </button>
             <button
               type="submit"
               className="btn-primary"
@@ -415,6 +469,33 @@ export const ChatView: React.FC = () => {
               {chatSending ? 'Running…' : 'Send'}
             </button>
           </form>
+
+          {(contextOpen || chatAttachments.length > 0) && (
+            <div className="composer-attach-row">
+              <span className="composer-attach-label">Context Path</span>
+              <input
+                type="text"
+                className="composer-attach-input font-mono"
+                placeholder="Relative workspace path (e.g. notes.md)"
+                value={attachInput}
+                onChange={(e) => setAttachInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addAttachment();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="composer-attach-btn"
+                onClick={addAttachment}
+                disabled={!attachInput.trim()}
+              >
+                Attach
+              </button>
+            </div>
+          )}
         </div>
       </section>
     </div>

@@ -5,7 +5,6 @@ import { ContextDrawer } from './components/ContextDrawer';
 import { Header } from './components/Header';
 import { LiquidGlassFilters } from './components/LiquidGlassFilters';
 import { NavigationSidebar } from './components/NavigationSidebar';
-import { OpticalBackdrop } from './components/OpticalBackdrop';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
@@ -83,6 +82,10 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isMobile && !sidebarCollapsed) {
+        setSidebarCollapsed(true);
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -114,7 +117,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectView, toggleTheme]);
+  }, [isMobile, sidebarCollapsed, selectView, toggleTheme]);
 
   const handleSaveToken = (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,9 +129,8 @@ export function App() {
   const showCompactDock = sidebarCollapsed || isMobile;
 
   return (
-    <div className="app-root">
+    <div className="app-root" data-rail={showCompactDock ? 'compact' : 'expanded'}>
       <LiquidGlassFilters />
-      <OpticalBackdrop />
 
       <div className="app-shell">
         <Header
@@ -141,14 +143,15 @@ export function App() {
         />
 
         {authNeeded && (
-          <form className="token-banner glass-panel" onSubmit={handleSaveToken} data-testid="token-banner">
+          <form className="token-banner surface-card" onSubmit={handleSaveToken} data-testid="token-banner">
+            <span className="token-banner-badge">Auth Required</span>
             <span className="token-banner-text">
-              {authError ?? 'Session token required (from data_dir/daemon.token):'}
+              {authError ?? 'Enter daemon session token from data_dir/daemon.token:'}
             </span>
             <input
               type="password"
               className="input"
-              style={{ maxWidth: 320 }}
+              style={{ maxWidth: 300 }}
               placeholder="Paste daemon session token…"
               value={tokenDraft}
               onChange={(e) => setTokenDraft(e.target.value)}
@@ -161,6 +164,20 @@ export function App() {
         )}
 
         <div className="app-body">
+          <div className="side-glass-ambience" aria-hidden="true">
+            <span className="side-glass-ribbon side-glass-ribbon-a" />
+            <span className="side-glass-ribbon side-glass-ribbon-b" />
+            <span className="side-glass-ribbon side-glass-ribbon-c" />
+          </div>
+
+          {isMobile && !sidebarCollapsed && (
+            <div
+              className="mobile-sidebar-scrim"
+              onClick={() => setSidebarCollapsed(true)}
+              aria-hidden="true"
+            />
+          )}
+
           {showCompactDock && (
             <ActivityBar
               activeView={activeView}

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
-import { VramChromeGauge } from '../components/TelemetryCharts';
+import { VramGauge } from '../components/TelemetryCharts';
 import { AlertCircleIcon, ModelsIcon, RefreshIcon } from '../components/icons';
 
 function formatBytes(bytes: number | null): string {
@@ -45,7 +45,7 @@ export const ModelsView: React.FC = () => {
         <div>
           <h1 className="view-title">Models &amp; VRAM Runtime</h1>
           <p className="view-desc">
-            Configured local GGUF slots, active `llama-server` residency, priority GPU queue depth, and live nvidia-smi readings.
+            Configured local GGUF slots, active <code className="inline-code">llama-server</code> residency, priority GPU queue depth, and live nvidia-smi readings.
           </p>
         </div>
         <button
@@ -63,7 +63,7 @@ export const ModelsView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box glass-panel" data-testid="models-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box surface-card" data-testid="models-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Model Telemetry Error
@@ -72,7 +72,7 @@ export const ModelsView: React.FC = () => {
         </div>
       )}
 
-      <div className="kpi-strip kpi-strip-wide-first glass-panel">
+      <div className="kpi-strip kpi-strip-wide-first surface-card">
         <div className="kpi-cell">
           <span className="metric-label">Resident Model</span>
           <span
@@ -110,7 +110,7 @@ export const ModelsView: React.FC = () => {
         </div>
       </div>
 
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title">Live VRAM Allocation</h2>
           <span className="text-muted tabular" style={{ fontSize: 12 }}>
@@ -119,14 +119,14 @@ export const ModelsView: React.FC = () => {
               : 'Waiting for GPU telemetry'}
           </span>
         </div>
-        <VramChromeGauge
+        <VramGauge
           usedMb={used}
           totalMb={total}
           residentModel={modelsData?.model_resident ?? null}
         />
       </section>
 
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <ModelsIcon size={15} />
@@ -136,19 +136,22 @@ export const ModelsView: React.FC = () => {
 
         {error && !modelsData ? (
           <div className="text-muted" style={{ fontSize: 12 }}>
-            Unable to inspect configured models until `/api/models` succeeds.
+            Unable to inspect configured models until <code className="inline-code">/api/models</code> succeeds.
           </div>
         ) : loading && !modelsData ? (
-          <div className="state-box glass-inset" data-testid="models-loading">
+          <div className="state-box surface-inset" data-testid="models-loading">
             <ModelsIcon size={24} className="state-icon" />
             <div className="state-title">Loading Configured Models…</div>
           </div>
         ) : !modelsData || modelsData.models.length === 0 ? (
-          <div className="state-box glass-inset" data-testid="models-empty">
+          <div className="state-box surface-inset" data-testid="models-empty">
             <ModelsIcon size={24} className="state-icon" />
             <div className="state-title">No Local GGUF Models Configured</div>
             <p className="state-message">
-              The daemon started without `[models.reasoning]`, `[models.code]`, or `[models.vision]` entries in `sovereign.toml`. KB search and audit verification remain active; configure local GGUF paths to enable agent chat.
+              The daemon started without <code className="inline-code">[models.reasoning]</code>,{' '}
+              <code className="inline-code">[models.code]</code>, or{' '}
+              <code className="inline-code">[models.vision]</code> entries in{' '}
+              <code className="inline-code">sovereign.toml</code>. KB search and audit verification remain active; configure local GGUF paths to enable agent chat.
             </p>
           </div>
         ) : (

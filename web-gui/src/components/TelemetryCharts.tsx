@@ -4,7 +4,7 @@ export interface AllocationSegment {
   id: string;
   label: string;
   value: number;
-  tone: 'chrome' | 'emerald' | 'amber' | 'cyan' | 'muted';
+  tone: 'neutral' | 'emerald' | 'amber' | 'cyan' | 'muted';
 }
 
 export const SegmentedAllocationBar: React.FC<{
@@ -61,12 +61,11 @@ export const SegmentedAllocationBar: React.FC<{
 export interface MatrixBucket {
   label: string;
   count: number;
-  tone: 'chrome' | 'emerald' | 'amber' | 'crimson';
+  tone: 'neutral' | 'emerald' | 'amber' | 'crimson';
 }
 
 /**
- * Real-data dot-matrix telemetry grid inspired by precision industrial dashboards.
- * Every filled dot represents real recorded events from /api/audit (zero fake data).
+ * Real-data dot-matrix telemetry grid bound directly to recorded /api/audit events.
  */
 export const AuditActivityMatrix: React.FC<{
   buckets: MatrixBucket[];
@@ -107,14 +106,15 @@ export const AuditActivityMatrix: React.FC<{
   );
 };
 
-export const VramChromeGauge: React.FC<{
+export const VramGauge: React.FC<{
   usedMb: number | null;
   totalMb: number | null;
   residentModel: string | null;
 }> = ({ usedMb, totalMb, residentModel }) => {
   const valid = usedMb != null && totalMb != null && totalMb > 0;
   const pct = valid ? Math.min(100, Math.max(0, (usedMb / totalMb) * 100)) : 0;
-  const radius = 44;
+  const freeMb = valid ? Math.max(0, totalMb - usedMb) : null;
+  const radius = 40;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - pct / 100);
   const statusTone =
@@ -123,33 +123,41 @@ export const VramChromeGauge: React.FC<{
   return (
     <div className="vram-gauge-card">
       <div className="vram-ring-wrap">
-        <svg viewBox="0 0 112 112" width="112" height="112" className="vram-ring-svg" role="img" aria-label={`VRAM utilization ${valid ? pct.toFixed(1) + '%' : 'unavailable'}`}>
-          <defs>
-            <linearGradient id="vram-chrome-arc" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--chrome-arc-start)" />
-              <stop offset="50%" stopColor="var(--chrome-arc-mid)" />
-              <stop offset="100%" stopColor="var(--chrome-arc-end)" />
-            </linearGradient>
-          </defs>
+        <svg
+          viewBox="0 0 100 100"
+          width="100"
+          height="100"
+          className="vram-ring-svg"
+          role="img"
+          aria-label={`VRAM utilization ${valid ? pct.toFixed(1) + '%' : 'unavailable'}`}
+        >
           <circle
-            cx="56"
-            cy="56"
+            cx="50"
+            cy="50"
             r={radius}
             fill="none"
-            stroke="var(--glass-border)"
-            strokeWidth="8"
+            stroke="var(--border)"
+            strokeWidth="7"
           />
           <circle
-            cx="56"
-            cy="56"
+            cx="50"
+            cy="50"
             r={radius}
             fill="none"
-            stroke={statusTone === 'crimson' ? 'var(--status-red)' : statusTone === 'amber' ? 'var(--status-amber)' : 'url(#vram-chrome-arc)'}
-            strokeWidth="8"
+            stroke={
+              statusTone === 'crimson'
+                ? 'var(--status-red)'
+                : statusTone === 'amber'
+                  ? 'var(--status-amber)'
+                  : statusTone === 'emerald'
+                    ? 'var(--status-green)'
+                    : 'var(--text-dim)'
+            }
+            strokeWidth="7"
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={valid ? dashOffset : circumference}
-            transform="rotate(-90 56 56)"
+            transform="rotate(-90 50 50)"
             className="vram-ring-arc"
           />
         </svg>
@@ -165,11 +173,17 @@ export const VramChromeGauge: React.FC<{
         <div className="vram-gauge-model" title={residentModel ?? undefined}>
           {residentModel ?? 'Idle (No model resident)'}
         </div>
-        <div className="vram-gauge-reading tabular">
-          {valid ? `${usedMb} / ${totalMb} MiB allocated` : 'GPU telemetry unavailable'}
-        </div>
-        <div className="vram-chrome-track" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
-          <div className={`vram-chrome-fill tone-${statusTone}`} style={{ width: `${pct}%` }} />
+        <div className="vram-gauge-specs tabular">
+          <div className="vram-spec-row">
+            <span className="text-dim">Allocated</span>
+            <span>{valid ? `${usedMb} / ${totalMb} MiB` : 'Unavailable'}</span>
+          </div>
+          {freeMb != null && (
+            <div className="vram-spec-row">
+              <span className="text-dim">Headroom</span>
+              <span>{freeMb} MiB free</span>
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -78,7 +78,7 @@ export const MonitorView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box glass-panel" data-testid="monitor-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box surface-card" data-testid="monitor-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Monitor Fetch Error
@@ -87,7 +87,7 @@ export const MonitorView: React.FC = () => {
         </div>
       )}
 
-      <div className="kpi-strip glass-panel">
+      <div className="kpi-strip surface-card">
         <div className="kpi-cell">
           <span className="metric-label">Air-Gap Boundary</span>
           <div style={{ marginTop: 4 }}>
@@ -130,7 +130,7 @@ export const MonitorView: React.FC = () => {
         </div>
       </div>
 
-      <div className="mc-card glass-panel">
+      <div className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <ShieldIcon size={15} />
@@ -139,17 +139,17 @@ export const MonitorView: React.FC = () => {
           <span className={`status-tag ${netStatusClass}`}>{netStatusLabel}</span>
         </div>
 
-        <div className="topology-strip glass-inset">
+        <div className="topology-strip surface-inset">
           <div className="topology-node">
             <span className="topology-meta">Host Process</span>
             <strong className="font-mono tabular">PID {netmon ? netmon.root_pid : '--'}</strong>
           </div>
-          <span className="topology-connector" aria-hidden="true" />
+          <span className="topology-connector" aria-hidden="true">→</span>
           <div className="topology-node">
             <span className="topology-meta">Worker Confinement</span>
             <strong>{status?.sandbox_tier ? status.sandbox_tier.toUpperCase() : 'UNMEASURED'}</strong>
           </div>
-          <span className="topology-connector" aria-hidden="true" />
+          <span className="topology-connector" aria-hidden="true">→</span>
           <div className="topology-node">
             <span className="topology-meta">Outbound Egress</span>
             <strong className="tabular">{obsCount} external socket(s)</strong>
@@ -157,7 +157,7 @@ export const MonitorView: React.FC = () => {
         </div>
 
         <p className="bot-desc" style={{ marginTop: 10 }}>
-          Measured scope: MAOS inspects sockets owned by the daemon process tree and child workers (`llama-server`, sandbox subprocesses), verifying process isolation rather than claiming total host-wide OS silence.
+          Measured scope: MAOS inspects sockets owned by the daemon process tree and child workers (<code className="inline-code">llama-server</code>, sandbox subprocesses), verifying process isolation rather than claiming total host-wide OS silence.
         </p>
         {netmon?.net_status.status === 'monitor_error' && (
           <div className="inline-card approval" style={{ marginTop: 10 }}>
@@ -166,7 +166,7 @@ export const MonitorView: React.FC = () => {
         )}
       </div>
 
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <MonitorIcon size={15} />
@@ -175,15 +175,15 @@ export const MonitorView: React.FC = () => {
         </div>
 
         {error ? (
-          <div className="state-box glass-inset" data-testid="monitor-observations-unavailable">
+          <div className="state-box surface-inset" data-testid="monitor-observations-unavailable">
             <AlertCircleIcon size={24} className="state-icon" />
             <div className="state-title">Socket Observations Unavailable</div>
             <p className="state-message">
-              Could not read `/api/netmon` from the daemon. Network isolation status is unmeasured until the monitor responds.
+              Could not read <code className="inline-code">/api/netmon</code> from the daemon. Network isolation status is unmeasured until the monitor responds.
             </p>
           </div>
         ) : loading ? (
-          <div className="state-box glass-inset" data-testid="monitor-observations-loading">
+          <div className="state-box surface-inset" data-testid="monitor-observations-loading">
             <MonitorIcon size={24} className="state-icon" />
             <div className="state-title">Inspecting Daemon Process Tree…</div>
             <p className="state-message">
@@ -191,13 +191,13 @@ export const MonitorView: React.FC = () => {
             </p>
           </div>
         ) : monitorErrored ? (
-          <div className="state-box glass-inset" data-testid="monitor-observations-error" style={{ borderColor: 'var(--status-amber)' }}>
+          <div className="state-box surface-inset" data-testid="monitor-observations-error" style={{ borderColor: 'var(--status-amber)' }}>
             <AlertCircleIcon size={24} className="state-icon" />
             <div className="state-title" style={{ color: 'var(--status-amber)' }}>
               Socket Monitor Failed Closed
             </div>
             <p className="state-message">
-              Process socket inspection failed on this host (`monitor_error`). Non-loopback socket silence cannot be confirmed from an unmeasured state.
+              Process socket inspection failed on this host (<code className="inline-code">monitor_error</code>). Non-loopback socket silence cannot be confirmed from an unmeasured state.
             </p>
           </div>
         ) : netmon && netmon.observations.length > 0 ? (
@@ -224,7 +224,7 @@ export const MonitorView: React.FC = () => {
             </table>
           </div>
         ) : (
-          <div className="state-box glass-inset" data-testid="monitor-observations-clean">
+          <div className="state-box surface-inset" data-testid="monitor-observations-clean">
             <ShieldIcon size={24} className="state-icon" />
             <div className="state-title">Zero Non-Loopback Sockets Observed</div>
             <p className="state-message">

@@ -17,7 +17,7 @@ export const StatusBar: React.FC = () => {
   const targetHost = typeof window !== 'undefined' ? window.location.host || '127.0.0.1' : '127.0.0.1';
 
   return (
-    <footer className="app-status-bar glass-dock" role="contentinfo" data-testid="app-status-bar">
+    <footer className="app-status-bar" role="contentinfo" data-testid="app-status-bar">
       <div className="status-section status-section-left">
         <span className="status-item tabular" data-testid="status-api">
           <span className={`status-dot ${apiOnline === true ? 'green' : apiOnline === false ? 'red' : 'amber'}`} />
@@ -58,8 +58,8 @@ export const StatusBar: React.FC = () => {
           <strong>Host</strong>
           <span>{targetHost}</span>
         </span>
-        <span className="kbd-hint">Alt+1..9 Views</span>
-        <span className="kbd-hint">Ctrl+J Drawer</span>
+        <span className="status-hint">Alt+1..9 Views</span>
+        <span className="status-hint">Ctrl+J Drawer</span>
       </div>
     </footer>
   );

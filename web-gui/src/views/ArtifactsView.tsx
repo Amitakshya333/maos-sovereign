@@ -63,9 +63,9 @@ export const ArtifactsView: React.FC = () => {
   const kindSegments = useMemo<AllocationSegment[]>(() => {
     return [
       { id: 'xlsx', label: 'XLSX', value: countByKind.xlsx, tone: 'emerald' },
-      { id: 'docx', label: 'DOCX', value: countByKind.docx, tone: 'chrome' },
+      { id: 'docx', label: 'DOCX', value: countByKind.docx, tone: 'cyan' },
       { id: 'pptx', label: 'PPTX', value: countByKind.pptx, tone: 'amber' },
-      { id: 'other', label: 'PNG / Text', value: countByKind.png + countByKind.text, tone: 'chrome' },
+      { id: 'other', label: 'PNG / Text', value: countByKind.png + countByKind.text, tone: 'neutral' },
     ];
   }, [countByKind]);
 
@@ -104,7 +104,7 @@ export const ArtifactsView: React.FC = () => {
         </button>
       </div>
 
-      <div className="kpi-strip glass-panel">
+      <div className="kpi-strip surface-card">
         <div className="kpi-cell">
           <span className="metric-label">Total Artifacts</span>
           <span className="metric-value tabular">{artifacts.length}</span>
@@ -127,17 +127,20 @@ export const ArtifactsView: React.FC = () => {
         </div>
       </div>
 
-      {artifacts.length > 0 && (
-        <section className="mc-card glass-panel">
+      {artifacts.length > 1 && (
+        <section className="mc-card surface-card">
           <div className="mc-card-header">
             <h2 className="mc-card-title">Deliverable Breakdown</h2>
+            <span className="text-muted tabular" style={{ fontSize: 12 }}>
+              {artifacts.length} registered outputs
+            </span>
           </div>
           <SegmentedAllocationBar segments={kindSegments} />
         </section>
       )}
 
       {error && (
-        <div className="state-box glass-panel" data-testid="artifacts-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box surface-card" data-testid="artifacts-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Artifact Registry Error
@@ -152,7 +155,7 @@ export const ArtifactsView: React.FC = () => {
         </div>
       )}
 
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <div className="form-row-responsive" style={{ flex: '1 1 auto' }}>
             <select
@@ -182,19 +185,21 @@ export const ArtifactsView: React.FC = () => {
 
         {error && artifacts.length === 0 ? (
           <div className="text-muted" style={{ fontSize: 12 }}>
-            Artifact list unavailable while `/api/artifacts` is failing.
+            Artifact list unavailable while <code className="inline-code">/api/artifacts</code> is failing.
           </div>
         ) : loading ? (
-          <div className="state-box glass-inset" data-testid="artifacts-loading">
+          <div className="state-box surface-inset" data-testid="artifacts-loading">
             <ArtifactsIcon size={24} className="state-icon" />
             <div className="state-title">Loading Artifacts Registry…</div>
           </div>
         ) : filtered.length === 0 ? (
-          <div className="state-box glass-inset" data-testid="artifacts-empty">
-            <ArtifactsIcon size={26} className="state-icon" />
+          <div className="state-box surface-inset" data-testid="artifacts-empty">
+            <ArtifactsIcon size={24} className="state-icon" />
             <div className="state-title">No Artifacts Registered</div>
             <p className="state-message">
-              No deliverables match the current filter. Approved `make_xlsx`, `make_docx`, `make_pptx`, and sandbox outputs appear here automatically.
+              No deliverables match the current filter. Approved <code className="inline-code">make_xlsx</code>,{' '}
+              <code className="inline-code">make_docx</code>,{' '}
+              <code className="inline-code">make_pptx</code>, and sandbox outputs appear here automatically.
             </p>
           </div>
         ) : (

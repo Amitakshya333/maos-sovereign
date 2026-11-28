@@ -1,11 +1,14 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 
 /**
- * Generates an optical Snell's Law superellipse bevel displacement map as a Data URL.
+ * Generates optical Snell's Law superellipse bevel displacement maps strictly for
+ * the side navigation Clear Liquid Glass rails (sidebar and compact side dock).
  *
- * Inside the flat center lens, R=128 and G=128 (zero displacement so text/UI stays razor sharp).
- * Along the curved rim bevel, rays bend via Snell-Descartes refraction (n1=1.0 -> n2=1.48)
- * mapped across a smooth squircle signed distance field (SDF).
+ * Inside the center optical aperture, R=128 and G=128 (zero displacement so
+ * navigation labels and telemetry stay 100% razor sharp). Along the outer
+ * curved bezel, rays bend smoothly inward via a C2-continuous quintic bevel
+ * profile and Snell-Descartes refraction (n1=1.0 -> n2=1.48) with zero
+ * chromatic RGB splitting and zero outward corner sampling.
  */
 function buildSnellDisplacementMap(
   width: number,
@@ -14,7 +17,7 @@ function buildSnellDisplacementMap(
   bevelPx: number,
   strength: number,
 ): string {
-  if (typeof document === 'undefined') return '';
+  if (typeof document === 'undefined' || width < 4 || height < 4) return '';
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -26,39 +29,50 @@ function buildSnellDisplacementMap(
   const halfW = width * 0.5;
   const halfH = height * 0.5;
   const r = Math.min(radiusPx, halfW - 1, halfH - 1);
-  const ior = 1.48; // Optical crown glass index of refraction
-  // Peak Snell deflection tan(0.92 - asin(sin(0.92)/1.48)) so outer bevel uses full 8-bit displacement range
-  const maxBend = Math.tan(0.92 - Math.asin(Math.min(0.99, Math.sin(0.92) / ior)));
+  const innerLimitX = Math.max(0, halfW - Math.max(r, bevelPx) - 1);
+  const innerLimitY = Math.max(0, halfH - Math.max(r, bevelPx) - 1);
+  const ior = 1.48;
+  const maxBend = Math.tan(0.85 - Math.asin(Math.min(0.99, Math.sin(0.85) / ior)));
 
   for (let y = 0; y < height; y++) {
     const py = y + 0.5 - halfH;
-    const ay = Math.abs(py) - (halfH - r);
+    const absPy = Math.abs(py);
+    const ay = absPy - (halfH - r);
     const sy = py >= 0 ? 1 : -1;
 
     for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
       const px = x + 0.5 - halfW;
-      const ax = Math.abs(px) - (halfW - r);
+      const absPx = Math.abs(px);
+
+      if (absPx < innerLimitX && absPy < innerLimitY) {
+        data[idx] = 128;
+        data[idx + 1] = 128;
+        data[idx + 2] = 128;
+        data[idx + 3] = 255;
+        continue;
+      }
+
+      const ax = absPx - (halfW - r);
       const sx = px >= 0 ? 1 : -1;
 
       const qx = Math.max(ax, 0);
       const qy = Math.max(ay, 0);
       const outLen = Math.hypot(qx, qy);
       const inDist = Math.min(Math.max(ax, ay), 0);
-      const sdf = outLen + inDist - r; // <= 0 inside rounded rect
+      const sdf = outLen + inDist - r;
 
       let dx = 0;
       let dy = 0;
 
       if (sdf <= 0 && sdf > -bevelPx) {
-        // Normalized rim coordinate u in [0, 1] from inner flat edge (0) to outer rim (1)
         const u = 1 + sdf / bevelPx;
-        // Smooth Apple Liquid Glass meniscus curve (zero center warp, crisp convex perimeter lens)
-        const slope = Math.pow(Math.sin(u * Math.PI * 0.5), 1.35);
-        const incidentAngle = slope * 0.92;
+        // C2-continuous quintic smoothstep so both bevel entry and rim exit stay crease-free
+        const smooth = u * u * u * (u * (u * 6 - 15) + 10);
+        const incidentAngle = smooth * 0.85;
         const refractedAngle = Math.asin(Math.min(0.99, Math.sin(incidentAngle) / ior));
         const normalizedBend = (Math.tan(incidentAngle - refractedAngle) / maxBend) * strength;
 
-        // Compute outward unit normal of rounded-rect SDF
         let nx = 0;
         let ny = 0;
         if (outLen > 0.0001) {
@@ -70,11 +84,12 @@ function buildSnellDisplacementMap(
           ny = sy;
         }
 
-        dx = -nx * normalizedBend;
-        dy = -ny * normalizedBend;
+        // Positive outward normal in R/G channels makes Chromium feDisplacementMap
+        // sample strictly inward inside the glass boundary, preventing corner star pinches.
+        dx = nx * normalizedBend;
+        dy = ny * normalizedBend;
       }
 
-      const idx = (y * width + x) * 4;
       data[idx] = Math.max(0, Math.min(255, Math.round(128 + dx * 127)));
       data[idx + 1] = Math.max(0, Math.min(255, Math.round(128 + dy * 127)));
       data[idx + 2] = 128;
@@ -86,15 +101,43 @@ function buildSnellDisplacementMap(
   return canvas.toDataURL('image/png');
 }
 
+function getInitialRailHeight(): number {
+  if (typeof window === 'undefined') return 798;
+  return Math.max(320, Math.round((window.innerHeight - 94) / 4) * 4);
+}
+
 export const LiquidGlassFilters: React.FC = () => {
-  const { panelMap, capsuleMap } = useMemo(() => {
-    return {
-      panelMap: buildSnellDisplacementMap(256, 192, 22, 13, 0.96),
-      capsuleMap: buildSnellDisplacementMap(224, 72, 34, 12, 1.0),
+  const [railHeight, setRailHeight] = useState<number>(getInitialRailHeight);
+
+  useEffect(() => {
+    const bodyEl = document.querySelector<HTMLElement>('.app-body');
+    if (!bodyEl) return;
+
+    const measure = () => {
+      const rawH = bodyEl.clientHeight;
+      if (rawH < 120) return;
+      const quantized = Math.round(rawH / 4) * 4;
+      setRailHeight((prev) => (Math.abs(prev - quantized) >= 4 ? quantized : prev));
+    };
+
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(bodyEl);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
     };
   }, []);
 
-  if (!panelMap || !capsuleMap) return null;
+  const { sidebarMap, railMap } = useMemo(() => {
+    return {
+      sidebarMap: buildSnellDisplacementMap(242, railHeight, 18, 13, 0.62),
+      railMap: buildSnellDisplacementMap(58, railHeight, 18, 10, 0.56),
+    };
+  }, [railHeight]);
+
+  if (!sidebarMap || !railMap) return null;
 
   return (
     <svg
@@ -104,9 +147,8 @@ export const LiquidGlassFilters: React.FC = () => {
       style={{ position: 'absolute', width: 0, height: 0, pointerEvents: 'none' }}
     >
       <defs>
-        {/* Crisp Snell's Law Clear Liquid Glass rim refraction for workspace panels */}
         <filter
-          id="lg-refract-panel"
+          id="lg-refract-sidebar"
           x="0%"
           y="0%"
           width="100%"
@@ -114,26 +156,25 @@ export const LiquidGlassFilters: React.FC = () => {
           colorInterpolationFilters="sRGB"
         >
           <feImage
-            href={panelMap}
+            href={sidebarMap}
             x="0%"
             y="0%"
             width="100%"
             height="100%"
             preserveAspectRatio="none"
-            result="snellMap"
+            result="snellSidebar"
           />
           <feDisplacementMap
             in="SourceGraphic"
-            in2="snellMap"
-            scale="36"
+            in2="snellSidebar"
+            scale="10"
             xChannelSelector="R"
             yChannelSelector="G"
           />
         </filter>
 
-        {/* Prismatic RGB Dispersion + Snell refraction for Liquid Chrome capsules & dock */}
         <filter
-          id="lg-refract-chrome"
+          id="lg-refract-rail"
           x="0%"
           y="0%"
           width="100%"
@@ -141,58 +182,21 @@ export const LiquidGlassFilters: React.FC = () => {
           colorInterpolationFilters="sRGB"
         >
           <feImage
-            href={capsuleMap}
+            href={railMap}
             x="0%"
             y="0%"
             width="100%"
             height="100%"
             preserveAspectRatio="none"
-            result="snellCapsule"
+            result="snellRail"
           />
           <feDisplacementMap
             in="SourceGraphic"
-            in2="snellCapsule"
-            scale="40"
+            in2="snellRail"
+            scale="8"
             xChannelSelector="R"
             yChannelSelector="G"
-            result="dispR"
           />
-          <feColorMatrix
-            in="dispR"
-            type="matrix"
-            values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0"
-            result="chanR"
-          />
-          <feDisplacementMap
-            in="SourceGraphic"
-            in2="snellCapsule"
-            scale="29"
-            xChannelSelector="R"
-            yChannelSelector="G"
-            result="dispG"
-          />
-          <feColorMatrix
-            in="dispG"
-            type="matrix"
-            values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0"
-            result="chanG"
-          />
-          <feDisplacementMap
-            in="SourceGraphic"
-            in2="snellCapsule"
-            scale="18"
-            xChannelSelector="R"
-            yChannelSelector="G"
-            result="dispB"
-          />
-          <feColorMatrix
-            in="dispB"
-            type="matrix"
-            values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0"
-            result="chanB"
-          />
-          <feBlend mode="screen" in="chanR" in2="chanG" result="rg" />
-          <feBlend mode="screen" in="rg" in2="chanB" />
         </filter>
       </defs>
     </svg>

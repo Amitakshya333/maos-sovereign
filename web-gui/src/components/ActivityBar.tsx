@@ -26,13 +26,13 @@ export interface ViewNavItem {
 export const VIEW_NAV_ITEMS: readonly ViewNavItem[] = [
   { id: 'chat', label: 'Team Chat', shortLabel: 'Chat', group: 'Operations', shortcut: 'Alt+1', icon: <ChatIcon size={17} /> },
   { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: 'Alt+2', icon: <CockpitIcon size={17} /> },
-  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+6', icon: <EvidenceIcon size={17} /> },
-  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: 'Alt+3', icon: <KnowledgeIcon size={17} /> },
-  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: 'Alt+9', icon: <ModelsIcon size={17} /> },
-  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: 'Alt+7', icon: <ApprovalsIcon size={17} /> },
-  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: 'Alt+8', icon: <ArtifactsIcon size={17} /> },
-  { id: 'audit', label: 'Audit Trail', shortLabel: 'Audit', group: 'Governance', shortcut: 'Alt+5', icon: <AuditIcon size={17} /> },
-  { id: 'monitor', label: 'Network Monitor', shortLabel: 'Monitor', group: 'Governance', shortcut: 'Alt+4', icon: <MonitorIcon size={17} /> },
+  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+3', icon: <EvidenceIcon size={17} /> },
+  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: 'Alt+4', icon: <KnowledgeIcon size={17} /> },
+  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: 'Alt+5', icon: <ModelsIcon size={17} /> },
+  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: 'Alt+6', icon: <ApprovalsIcon size={17} /> },
+  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: 'Alt+7', icon: <ArtifactsIcon size={17} /> },
+  { id: 'audit', label: 'Audit Trail', shortLabel: 'Audit', group: 'Governance', shortcut: 'Alt+8', icon: <AuditIcon size={17} /> },
+  { id: 'monitor', label: 'Network Monitor', shortLabel: 'Monitor', group: 'Governance', shortcut: 'Alt+9', icon: <MonitorIcon size={17} /> },
 ];
 
 interface ActivityBarProps {
@@ -119,11 +119,11 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   };
 
   return (
-    <aside className="app-activity-bar glass-dock" aria-label="Compact Module Navigation">
+    <aside className="app-activity-bar side-liquid-glass" aria-label="Compact Module Navigation">
       {scrollState.left && (
         <button
           type="button"
-          className="dock-scroll-cue dock-scroll-left glass-control"
+          className="dock-scroll-cue dock-scroll-left"
           onClick={() => nudgeDock(-1)}
           aria-label="Scroll earlier workspaces"
           title="Previous workspaces"
@@ -186,10 +186,10 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
       {scrollState.right && (
         <button
           type="button"
-          className="dock-scroll-cue dock-scroll-right glass-control"
+          className="dock-scroll-cue dock-scroll-right"
           onClick={() => nudgeDock(1)}
           aria-label="Scroll more workspaces"
-          title="More workspaces (Artifacts, Audit, Monitor)"
+          title="More workspaces"
         >
           <ChevronRightIcon size={13} />
         </button>

@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSession } from '../api/sessionStore';
 import type { ActiveView } from '../types';
 import { VIEW_NAV_ITEMS } from './ActivityBar';
-import { LiquidChromeMark } from './LiquidChromeMark';
+import { BrandMark } from './BrandMark';
 import { useTheme } from './ThemeContext';
-import { MoonIcon, ServerIcon, ShieldIcon, SidebarIcon, SunIcon, TerminalIcon } from './icons';
+import { MoonIcon, SidebarIcon, SunIcon, TerminalIcon } from './icons';
 
 interface HeaderProps {
   activeView: ActiveView;
@@ -95,11 +95,11 @@ export const Header: React.FC<HeaderProps> = ({
   const tokenTone = !token || authNeeded ? 'amber' : 'green';
 
   return (
-    <header className="app-header glass-dock" role="banner">
+    <header className="app-header" role="banner">
       <div className="header-brand">
         <button
           type="button"
-          className={`icon-btn glass-control ${!sidebarCollapsed ? 'active' : ''}`}
+          className={`icon-btn ${!sidebarCollapsed ? 'active' : ''}`}
           onClick={onToggleSidebar}
           title={`${sidebarCollapsed ? 'Expand' : 'Collapse'} workspace sidebar (Alt+B)`}
           aria-label={sidebarCollapsed ? 'Show Workspace Sidebar' : 'Hide Workspace Sidebar'}
@@ -110,7 +110,7 @@ export const Header: React.FC<HeaderProps> = ({
         </button>
 
         <div className="brand-lockup">
-          <LiquidChromeMark size={26} />
+          <BrandMark size={24} />
           <div className="brand-copy">
             <span className="brand-name">MAOS Sovereign</span>
             <span className="brand-crumb" aria-label="Active workspace breadcrumb">
@@ -136,56 +136,62 @@ export const Header: React.FC<HeaderProps> = ({
       >
         <button
           type="button"
-          className="status-badge glass-capsule"
+          className="status-chip"
           onClick={() => onSelectView('monitor')}
           title="Daemon /api/health status: open Network Monitor"
         >
           <span className={`status-dot ${apiTone}`} />
-          <ShieldIcon size={12} />
-          <span className="status-badge-label">{apiLabel}</span>
+          <span className="status-chip-label">{apiLabel}</span>
         </button>
 
-        <div className="status-badge glass-capsule" title="Bearer session token state">
+        <span className="status-sep" aria-hidden="true" />
+
+        <div className="status-chip" title="Bearer session token state">
           <span className={`status-dot ${tokenTone}`} />
-          <span className="status-badge-label">{tokenLabel}</span>
+          <span className="status-chip-label">{tokenLabel}</span>
         </div>
+
+        <span className="status-sep" aria-hidden="true" />
 
         <button
           type="button"
-          className="status-badge glass-capsule"
+          className="status-chip status-chip-model"
           onClick={() => onSelectView('models')}
           title={modelTitle}
         >
           <span className={`status-dot ${modelTone}`} />
-          <ServerIcon size={12} />
-          <span className="status-badge-label">{modelLabel}</span>
+          <span className="status-chip-label">{modelLabel}</span>
         </button>
+
+        <span className="status-sep" aria-hidden="true" />
 
         <button
           type="button"
-          className="status-badge glass-capsule"
+          className="status-chip"
           onClick={() => onSelectView('monitor')}
           title="Process network egress monitor: open Network Monitor"
         >
           <span className={`status-dot ${netTone}`} />
-          <span className="status-badge-label">{netLabel}</span>
+          <span className="status-chip-label">{netLabel}</span>
         </button>
+
+        <span className="status-sep" aria-hidden="true" />
 
         <button
           type="button"
-          className="status-badge glass-capsule"
+          className="status-chip"
           onClick={() => onSelectView('audit')}
           title="Hash-chained audit ledger: open Audit Trail"
         >
           <span className={`status-dot ${auditTone}`} />
-          <span className="status-badge-label">{auditLabel}</span>
+          <span className="status-chip-label">{auditLabel}</span>
         </button>
       </div>
 
       <div className="header-actions">
         <button
           type="button"
-          className={`icon-btn glass-control ${drawerOpen ? 'active' : ''}`}
+          className={`icon-btn ${drawerOpen ? 'active' : ''}`}
           onClick={onToggleDrawer}
           title="Toggle Telemetry Drawer (Ctrl+J or Alt+C)"
           aria-label="Toggle Telemetry Drawer"
@@ -194,27 +200,27 @@ export const Header: React.FC<HeaderProps> = ({
           <TerminalIcon size={15} />
         </button>
 
-        <div className="theme-segmented glass-capsule" role="group" aria-label="Appearance mode">
+        <div className="theme-segmented" role="group" aria-label="Appearance mode">
           <button
             type="button"
             className={`theme-seg-btn ${theme === 'light' ? 'active' : ''}`}
             onClick={() => setTheme('light')}
-            title="Switch to Clear Light Glass & Chrome (Alt+T)"
+            title="Switch to Light appearance (Alt+T)"
             aria-pressed={theme === 'light'}
             data-testid={theme === 'dark' ? 'toggle-theme-btn' : undefined}
           >
-            <SunIcon size={14} />
+            <SunIcon size={13} />
             <span className="theme-seg-label">Light</span>
           </button>
           <button
             type="button"
             className={`theme-seg-btn ${theme === 'dark' ? 'active' : ''}`}
             onClick={() => setTheme('dark')}
-            title="Switch to Clear Obsidian Glass & Chrome (Alt+T)"
+            title="Switch to Dark appearance (Alt+T)"
             aria-pressed={theme === 'dark'}
             data-testid={theme !== 'dark' ? 'toggle-theme-btn' : undefined}
           >
-            <MoonIcon size={14} />
+            <MoonIcon size={13} />
             <span className="theme-seg-label">Dark</span>
           </button>
           <button

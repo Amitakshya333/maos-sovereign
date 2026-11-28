@@ -74,8 +74,7 @@ export const EvidenceView: React.FC = () => {
         </button>
       </div>
 
-      {/* Real KB & Artifact Metrics */}
-      <div className="kpi-strip glass-panel">
+      <div className="kpi-strip surface-card">
         <div className="kpi-cell">
           <span className="metric-label">Indexed Evidence Docs</span>
           <span className="metric-value tabular">{kbStatus ? kbStatus.doc_count : '--'}</span>
@@ -110,13 +109,12 @@ export const EvidenceView: React.FC = () => {
         </div>
       </div>
 
-      {/* Sub-navigation Segmented Tabs */}
-      <div className="lg-segmented glass-capsule" role="tablist" aria-label="Evidence sections">
+      <div className="segmented-tabs" role="tablist" aria-label="Evidence sections">
         <button
           type="button"
           role="tab"
           aria-selected={tab === 'search'}
-          className={`lg-seg-btn ${tab === 'search' ? 'active' : ''}`}
+          className={`seg-tab-btn ${tab === 'search' ? 'active' : ''}`}
           onClick={() => setTab('search')}
         >
           Evidence Index ({visibleHits.length})
@@ -125,7 +123,7 @@ export const EvidenceView: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={tab === 'review'}
-          className={`lg-seg-btn ${tab === 'review' ? 'active' : ''}`}
+          className={`seg-tab-btn ${tab === 'review' ? 'active' : ''}`}
           onClick={() => setTab('review')}
         >
           Review Triage ({kbStatus?.requires_review_count ?? 0})
@@ -134,7 +132,7 @@ export const EvidenceView: React.FC = () => {
           type="button"
           role="tab"
           aria-selected={tab === 'artifacts'}
-          className={`lg-seg-btn ${tab === 'artifacts' ? 'active' : ''}`}
+          className={`seg-tab-btn ${tab === 'artifacts' ? 'active' : ''}`}
           onClick={() => setTab('artifacts')}
         >
           Deliverables Cross-Check ({artifacts.length})
@@ -142,7 +140,7 @@ export const EvidenceView: React.FC = () => {
       </div>
 
       {tab !== 'artifacts' && (
-        <section className="mc-card glass-panel">
+        <section className="mc-card surface-card">
           <form
             className="form-row-responsive"
             onSubmit={(e) => {
@@ -173,7 +171,7 @@ export const EvidenceView: React.FC = () => {
           </form>
 
           {searchError && (
-            <div className="state-box glass-inset" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
+            <div className="state-box surface-inset" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
               <AlertCircleIcon size={20} className="state-icon" />
               <div className="state-title" style={{ color: 'var(--status-red)' }}>
                 Evidence Query Error
@@ -186,7 +184,7 @@ export const EvidenceView: React.FC = () => {
             const list = tab === 'review' ? reviewHits : visibleHits;
             if (list.length === 0) {
               return (
-                <div className="state-box glass-inset" style={{ marginTop: 12 }}>
+                <div className="state-box surface-inset" style={{ marginTop: 12 }}>
                   <EvidenceIcon size={24} className="state-icon" />
                   <div className="state-title">
                     {tab === 'review'
@@ -230,7 +228,7 @@ export const EvidenceView: React.FC = () => {
                   ))}
                 </div>
 
-                <div className="mc-card glass-inset">
+                <div className="mc-card surface-inset">
                   {selectedHit ? (
                     <>
                       <div className="mc-card-header">
@@ -267,18 +265,20 @@ export const EvidenceView: React.FC = () => {
       )}
 
       {tab === 'artifacts' && (
-        <section className="mc-card glass-panel">
+        <section className="mc-card surface-card">
           {downloadError && (
             <div className="inline-card approval" style={{ marginBottom: 10 }}>
               {downloadError}
             </div>
           )}
           {artifacts.length === 0 ? (
-            <div className="state-box glass-inset">
+            <div className="state-box surface-inset">
               <EvidenceIcon size={24} className="state-icon" />
               <div className="state-title">No Generated Artifacts Yet</div>
               <p className="state-message">
-                Ask Team Chat to produce a `.docx`, `.pptx`, `.xlsx`, or workspace deliverable to cross-check grounded outputs here.
+                Ask Team Chat to produce a <code className="inline-code">.docx</code>,{' '}
+                <code className="inline-code">.pptx</code>,{' '}
+                <code className="inline-code">.xlsx</code>, or workspace deliverable to cross-check grounded outputs here.
               </p>
             </div>
           ) : (

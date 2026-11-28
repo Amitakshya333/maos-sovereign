@@ -143,7 +143,7 @@ export const ApprovalsView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box glass-panel" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box surface-card" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Failed to Query Approvals
@@ -158,18 +158,21 @@ export const ApprovalsView: React.FC = () => {
         </div>
       )}
 
-      {/* Active Pending Queue */}
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title tabular">Pending Approvals ({pendingApprovals.length})</h2>
         </div>
 
         {pendingApprovals.length === 0 ? (
-          <div className="state-box glass-inset" data-testid="approvals-empty">
-            <CheckCircleIcon size={24} className="state-icon" />
+          <div className="state-box surface-inset" data-testid="approvals-empty">
+            <CheckCircleIcon size={22} className="state-icon" />
             <div className="state-title">No Pending Consequential Approvals</div>
             <p className="state-message">
-              When an agent requests `write_file`, `run_sandbox`, `make_docx`, `make_pptx`, or `make_xlsx`, the pending checkpoint appears both inline in Team Chat and in this queue.
+              When an agent requests <code className="inline-code">write_file</code>,{' '}
+              <code className="inline-code">run_sandbox</code>,{' '}
+              <code className="inline-code">make_docx</code>,{' '}
+              <code className="inline-code">make_pptx</code>, or{' '}
+              <code className="inline-code">make_xlsx</code>, the pending checkpoint appears both inline in Team Chat and in this queue.
             </p>
           </div>
         ) : (
@@ -207,8 +210,7 @@ export const ApprovalsView: React.FC = () => {
         )}
       </section>
 
-      {/* Audit History of Approvals */}
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title tabular" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <ApprovalsIcon size={15} />

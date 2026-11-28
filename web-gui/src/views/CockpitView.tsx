@@ -3,7 +3,7 @@ import { useSession } from '../api/sessionStore';
 import {
   AuditActivityMatrix,
   SegmentedAllocationBar,
-  VramChromeGauge,
+  VramGauge,
   type AllocationSegment,
   type MatrixBucket,
 } from '../components/TelemetryCharts';
@@ -344,8 +344,8 @@ export const CockpitView: React.FC = () => {
       else if (k === 'agent_run_failed' || k === 'agent_run_cancelled') errors++;
     }
     return [
-      { label: 'Starts', count: starts, tone: 'chrome' },
-      { label: 'Tools', count: tools, tone: 'chrome' },
+      { label: 'Starts', count: starts, tone: 'neutral' },
+      { label: 'Tools', count: tools, tone: 'neutral' },
       { label: 'Gates', count: approvals, tone: 'amber' },
       { label: 'Done', count: finished, tone: 'emerald' },
       { label: 'Alerts', count: errors, tone: 'crimson' },
@@ -365,7 +365,7 @@ export const CockpitView: React.FC = () => {
     }
     return [
       { id: 'completed', label: 'Completed', value: completed, tone: 'emerald' },
-      { id: 'running', label: 'Active', value: running, tone: 'chrome' },
+      { id: 'running', label: 'Active', value: running, tone: 'neutral' },
       { id: 'waiting', label: 'Approval Hold', value: waiting, tone: 'amber' },
       { id: 'failed', label: 'Stopped / Failed', value: failed, tone: 'muted' },
     ];
@@ -401,8 +401,7 @@ export const CockpitView: React.FC = () => {
         </button>
       </div>
 
-      {/* Unified Divided KPI Strip */}
-      <div className="kpi-strip kpi-strip-wide-first glass-panel">
+      <div className="kpi-strip kpi-strip-wide-first surface-card">
         <div className="kpi-cell">
           <span className="metric-label">Resident Model</span>
           <span
@@ -432,9 +431,8 @@ export const CockpitView: React.FC = () => {
         </div>
       </div>
 
-      {/* Real-Data Telemetry Overview Pair */}
       <div className="cockpit-overview-grid">
-        <section className="mc-card chrome-anchor-card">
+        <section className="mc-card surface-card">
           <div className="mc-card-header">
             <h2 className="mc-card-title">Ledger Activity Matrix</h2>
             <span className="text-muted tabular" style={{ fontSize: 12 }}>
@@ -444,14 +442,14 @@ export const CockpitView: React.FC = () => {
           <AuditActivityMatrix buckets={matrixBuckets} title="Audit event activity matrix" />
         </section>
 
-        <section className="mc-card glass-panel">
+        <section className="mc-card surface-card">
           <div className="mc-card-header">
             <h2 className="mc-card-title">GPU Residency &amp; Run Distribution</h2>
             <span className="text-muted tabular" style={{ fontSize: 12 }}>
               {combinedRuns.length} total runs
             </span>
           </div>
-          <VramChromeGauge
+          <VramGauge
             usedMb={status?.vram_used_mb ?? null}
             totalMb={status?.vram_total_mb ?? null}
             residentModel={status?.model_resident ?? null}
@@ -466,7 +464,7 @@ export const CockpitView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="state-box glass-panel" data-testid="cockpit-error" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box surface-card" data-testid="cockpit-error" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={22} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Unable to Load Cockpit Runs
@@ -479,7 +477,7 @@ export const CockpitView: React.FC = () => {
       )}
 
       {!error && loading && combinedRuns.length === 0 && (
-        <div className="state-box glass-panel" data-testid="cockpit-loading">
+        <div className="state-box surface-card" data-testid="cockpit-loading">
           <CockpitIcon size={24} className="state-icon" />
           <div className="state-title">Loading Run History…</div>
           <p className="state-message">Reading verified ledger entries from the local sovereign daemon.</p>
@@ -487,8 +485,8 @@ export const CockpitView: React.FC = () => {
       )}
 
       {!error && !loading && combinedRuns.length === 0 && (
-        <div className="state-box glass-panel" data-testid="cockpit-empty">
-          <CockpitIcon size={26} className="state-icon" />
+        <div className="state-box surface-card" data-testid="cockpit-empty">
+          <CockpitIcon size={24} className="state-icon" />
           <div className="state-title">No Agent Runs Recorded Yet</div>
           <p className="state-message">
             The local audit ledger contains zero chat runs right now. Issue a prompt in Team Chat to observe tool invocations, approval checkpoints, and artifact outputs here.
@@ -507,7 +505,7 @@ export const CockpitView: React.FC = () => {
 
       {combinedRuns.length > 0 && (
         <div className="cockpit-grid">
-          <section className="mc-card glass-panel">
+          <section className="mc-card surface-card">
             <div className="mc-card-header">
               <h2 className="mc-card-title">Runs ({combinedRuns.length})</h2>
             </div>
@@ -543,7 +541,7 @@ export const CockpitView: React.FC = () => {
             </div>
           </section>
 
-          <section className="mc-card glass-panel">
+          <section className="mc-card surface-card">
             {activeRun && (
               <>
                 <div className="mc-card-header">
@@ -571,7 +569,7 @@ export const CockpitView: React.FC = () => {
                 </div>
 
                 {activeRun.prompt && (
-                  <div className="inline-card glass-inset" style={{ marginBottom: 12 }}>
+                  <div className="inline-card surface-inset" style={{ marginBottom: 12 }}>
                     <span className="metric-label">Operator Prompt</span>
                     <div className="selectable" style={{ fontSize: 13 }}>{activeRun.prompt}</div>
                   </div>

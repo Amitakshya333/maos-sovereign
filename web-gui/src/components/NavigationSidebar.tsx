@@ -29,7 +29,7 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
   onToggleCollapse,
   onToggleDrawer,
 }) => {
-  const { status, kbStatus, pendingApprovals, artifacts, auditEvents, runs } = useSession();
+  const { status, kbStatus, pendingApprovals, runs } = useSession();
   const navRef = React.useRef<HTMLElement | null>(null);
 
   React.useEffect(() => {
@@ -44,6 +44,8 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
     vramUsed != null && vramTotal != null && vramTotal > 0
       ? Math.min(100, Math.round((vramUsed / vramTotal) * 100))
       : null;
+  const vramTone =
+    vramPct == null ? 'muted' : vramPct > 92 ? 'red' : vramPct > 78 ? 'amber' : 'green';
 
   const vramDisplay =
     vramUsed != null && vramTotal != null ? `${vramUsed} / ${vramTotal} MiB` : 'Unavailable';
@@ -53,7 +55,7 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
   return (
     <nav
       ref={navRef}
-      className={`app-sidebar glass-panel ${collapsed ? 'collapsed' : ''}`}
+      className={`app-sidebar side-liquid-glass ${collapsed ? 'collapsed' : ''}`}
       aria-label="Workspace Explorer"
       aria-hidden={collapsed}
       data-testid="navigation-sidebar"
@@ -62,11 +64,10 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
         <span className="sidebar-title">Workspaces</span>
         <button
           type="button"
-          className="icon-btn glass-control"
+          className="icon-btn icon-btn-sm"
           onClick={onToggleCollapse}
           title="Collapse Sidebar (Alt+B)"
           aria-label="Collapse Sidebar"
-          style={{ width: 26, height: 26 }}
         >
           <CloseIcon size={13} />
         </button>
@@ -86,6 +87,7 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
                     type="button"
                     className={`sidebar-item ${isActive ? 'active' : ''}`}
                     onClick={() => onSelectView(item.id)}
+                    title={`${item.label} (${item.shortcut})`}
                     aria-current={isActive ? 'page' : undefined}
                     data-testid={ownsPrimaryTestIds ? `activity-btn-${item.id}` : `sidebar-nav-${item.id}`}
                   >
@@ -104,59 +106,47 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
             </div>
           );
         })}
+      </div>
 
-        <div className="sidebar-group-title">Node Telemetry</div>
-        <div className="sidebar-meta-card glass-inset">
+      <div className="sidebar-footer">
+        <div className="sidebar-pulse">
           <div className="sidebar-kv">
             <span>VRAM</span>
             <strong className="tabular">{vramDisplay}</strong>
           </div>
           {vramPct != null && (
             <div className="sidebar-vram-track" aria-hidden="true">
-              <div className="sidebar-vram-fill" style={{ width: `${vramPct}%` }} />
+              <div
+                className={`sidebar-vram-fill tone-${vramTone}`}
+                style={{ width: `${vramPct}%` }}
+              />
             </div>
           )}
-          <div className="sidebar-kv">
-            <span>GPU Queue</span>
-            <strong className="tabular">{status?.gpu_queue_depth ?? 0}</strong>
-          </div>
-          <div className="sidebar-kv">
-            <span>Indexed Docs</span>
-            <strong className="tabular">{kbStatus ? kbStatus.doc_count : '--'}</strong>
-          </div>
-          <div className="sidebar-kv">
-            <span>Needs Review</span>
-            <strong className="tabular">{kbStatus ? kbStatus.requires_review_count : '--'}</strong>
-          </div>
-          <div className="sidebar-kv">
-            <span>Pending Approvals</span>
-            <strong className="tabular">{pendingApprovals.length}</strong>
-          </div>
-          <div className="sidebar-kv">
-            <span>Artifacts</span>
-            <strong className="tabular">{artifacts.length}</strong>
-          </div>
-          <div className="sidebar-kv">
-            <span>Audit Entries</span>
-            <strong className="tabular">{auditEvents.length}</strong>
-          </div>
-          <div className="sidebar-kv">
-            <span>Active Runs</span>
-            <strong className="tabular">{runs.length}</strong>
+          <div className="sidebar-pulse-grid tabular">
+            <div className="sidebar-pulse-cell">
+              <span className="sidebar-pulse-label">Docs</span>
+              <strong>{kbStatus ? kbStatus.doc_count : '--'}</strong>
+            </div>
+            <div className="sidebar-pulse-cell">
+              <span className="sidebar-pulse-label">Queue</span>
+              <strong>{status?.gpu_queue_depth ?? 0}</strong>
+            </div>
+            <div className="sidebar-pulse-cell">
+              <span className="sidebar-pulse-label">Runs</span>
+              <strong>{runs.length}</strong>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div className="sidebar-footer">
         <button
           type="button"
-          className={`sidebar-drawer-btn glass-control ${isDrawerOpen ? 'active' : ''}`}
+          className={`sidebar-drawer-btn ${isDrawerOpen ? 'active' : ''}`}
           onClick={onToggleDrawer}
           aria-expanded={isDrawerOpen}
           data-testid={ownsPrimaryTestIds ? 'toggle-drawer-btn' : undefined}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <TerminalIcon size={15} />
+            <TerminalIcon size={14} />
             <span>Telemetry Drawer</span>
           </span>
           <span className="kbd-hint">Ctrl+J</span>

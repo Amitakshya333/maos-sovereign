@@ -108,7 +108,6 @@ export const KnowledgeView: React.FC = () => {
     return [
       { id: 'clear', label: 'Verified Docs', value: clearDocs, tone: 'emerald' },
       { id: 'review', label: 'Needs Review', value: kbStatus.requires_review_count, tone: 'amber' },
-      { id: 'vectors', label: 'Vector Embeddings', value: kbStatus.vector_count, tone: 'chrome' },
     ];
   }, [kbStatus]);
 
@@ -135,8 +134,7 @@ export const KnowledgeView: React.FC = () => {
         </button>
       </div>
 
-      {/* Live KB Metrics from GET /api/kb/status */}
-      <div className="kpi-strip glass-panel" data-testid="kb-status-box">
+      <div className="kpi-strip surface-card" data-testid="kb-status-box">
         <div className="kpi-cell">
           <span className="metric-label">KB Mode</span>
           <span className="metric-value tabular" data-testid="kb-mode-value">
@@ -149,7 +147,7 @@ export const KnowledgeView: React.FC = () => {
           <span className="metric-value tabular" data-testid="kb-doc-count">
             {kbStatus ? kbStatus.doc_count : '--'}
           </span>
-          <span className="metric-sub">Distinct docs in sqlite</span>
+          <span className="metric-sub">Distinct docs in SQLite</span>
         </div>
         <div className="kpi-cell">
           <span className="metric-label">Chunks / Vectors</span>
@@ -176,30 +174,30 @@ export const KnowledgeView: React.FC = () => {
       </div>
 
       {kbStatus && kbStatus.doc_count > 0 && (
-        <section className="mc-card glass-panel">
+        <section className="mc-card surface-card">
           <div className="mc-card-header">
-            <h2 className="mc-card-title">Index Composition &amp; Review Balance</h2>
+            <h2 className="mc-card-title">Document Review Balance</h2>
             <span className="text-muted tabular" style={{ fontSize: 12 }}>
-              {kbStatus.chunk_count} indexed chunks
+              {kbStatus.doc_count} indexed doc(s) · {kbStatus.chunk_count} chunks
             </span>
           </div>
           <SegmentedAllocationBar segments={indexSegments} />
         </section>
       )}
 
-      {/* Local Ingestion Form */}
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title">Ingest Confined Path</h2>
           <span className="text-muted" style={{ fontSize: 12 }}>
-            Confined to workspace_root or configured ingest_roots
+            Confined to <code className="inline-code">workspace_root</code> or configured{' '}
+            <code className="inline-code">ingest_roots</code>
           </span>
         </div>
         <form className="form-row-responsive" onSubmit={(e) => void handleIngest(e)}>
           <input
             type="text"
             className="input font-mono"
-            placeholder="Local file or folder inside workspace_root or [server].ingest_roots"
+            placeholder="Local file or folder path inside workspace or ingest roots…"
             value={ingestInput}
             onChange={(e) => setIngestInput(e.target.value)}
             disabled={ingesting}
@@ -216,7 +214,7 @@ export const KnowledgeView: React.FC = () => {
         </form>
 
         {ingestStatus && (
-          <div className="inline-card glass-inset" style={{ marginTop: 10 }}>
+          <div className="inline-card surface-inset" style={{ marginTop: 10 }}>
             {ingestStatus}
           </div>
         )}
@@ -238,7 +236,7 @@ export const KnowledgeView: React.FC = () => {
           </div>
         )}
         {ingestWarnings.length > 0 && (
-          <div className="inline-card glass-inset" style={{ marginTop: 10 }}>
+          <div className="inline-card surface-inset" style={{ marginTop: 10 }}>
             <strong>Warnings ({ingestWarnings.length}):</strong>
             <ul style={{ margin: '4px 0 0 18px' }}>
               {ingestWarnings.map((w, idx) => (
@@ -253,8 +251,7 @@ export const KnowledgeView: React.FC = () => {
         )}
       </section>
 
-      {/* Search Form */}
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title">Search Indexed Knowledge</h2>
         </div>
@@ -290,7 +287,7 @@ export const KnowledgeView: React.FC = () => {
         </form>
 
         {searchError && (
-          <div className="state-box glass-inset" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
+          <div className="state-box surface-inset" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
             <AlertCircleIcon size={20} className="state-icon" />
             <div className="state-title" style={{ color: 'var(--status-red)' }}>
               Search Failed
@@ -300,7 +297,7 @@ export const KnowledgeView: React.FC = () => {
         )}
 
         {hasSearched && hits.length === 0 && !searching && !searchError && (
-          <div className="state-box glass-inset" style={{ marginTop: 12 }}>
+          <div className="state-box surface-inset" style={{ marginTop: 12 }}>
             <KnowledgeIcon size={24} className="state-icon" />
             <div className="state-title">No Matching Chunks</div>
             <p className="state-message">
@@ -348,12 +345,12 @@ export const KnowledgeView: React.FC = () => {
         )}
 
         {selectedHit && (
-          <div className="mc-card glass-inset" style={{ marginTop: 14 }} data-testid="kb-citation-detail">
+          <div className="mc-card surface-inset" style={{ marginTop: 14 }} data-testid="kb-citation-detail">
             <div className="mc-card-header">
               <div className="mc-card-title">Citation Detail</div>
               <button
                 type="button"
-                className="icon-btn glass-control"
+                className="icon-btn icon-btn-sm"
                 onClick={() => setSelectedHit(null)}
                 aria-label="Close citation detail"
               >

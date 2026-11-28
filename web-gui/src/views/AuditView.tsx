@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { verifyAudit } from '../api/client';
 import { useSession } from '../api/sessionStore';
-import { AuditActivityMatrix, type MatrixBucket } from '../components/TelemetryCharts';
+import {
+  AuditActivityMatrix,
+  SegmentedAllocationBar,
+  type AllocationSegment,
+  type MatrixBucket,
+} from '../components/TelemetryCharts';
 import {
   AlertCircleIcon,
   AuditIcon,
-  CheckCircleIcon,
   CloseIcon,
   RefreshIcon,
 } from '../components/icons';
@@ -119,13 +123,29 @@ export const AuditView: React.FC = () => {
       counts.set(group, (counts.get(group) ?? 0) + 1);
     }
     return [
-      { label: 'System', count: counts.get('System') ?? 0, tone: 'chrome' },
-      { label: 'KB', count: counts.get('KB') ?? 0, tone: 'chrome' },
+      { label: 'System', count: counts.get('System') ?? 0, tone: 'neutral' },
+      { label: 'KB', count: counts.get('KB') ?? 0, tone: 'neutral' },
       { label: 'Runs', count: counts.get('Runs') ?? 0, tone: 'emerald' },
       { label: 'Tools', count: counts.get('Tools') ?? 0, tone: 'emerald' },
       { label: 'Approvals', count: counts.get('Approvals') ?? 0, tone: 'amber' },
     ];
   }, [auditEvents]);
+
+  const categorySegments = useMemo<AllocationSegment[]>(() => {
+    const toneMap: Record<string, AllocationSegment['tone']> = {
+      System: 'neutral',
+      KB: 'cyan',
+      Runs: 'emerald',
+      Tools: 'emerald',
+      Approvals: 'amber',
+    };
+    return matrixBuckets.map((b) => ({
+      id: b.label.toLowerCase(),
+      label: b.label,
+      value: b.count,
+      tone: toneMap[b.label] ?? 'neutral',
+    }));
+  }, [matrixBuckets]);
 
   const latestHash = auditEvents.length > 0 ? auditEvents[auditEvents.length - 1].hash : null;
   const error = localError ?? auditError;
@@ -137,7 +157,7 @@ export const AuditView: React.FC = () => {
         <div>
           <h1 className="view-title">Tamper-Evident Audit Trail</h1>
           <p className="view-desc">
-            Append-only HMAC/SHA-256 hash-chained log persisted in data_dir with automatic credential redaction prior to hashing.
+            Append-only HMAC/SHA-256 hash-chained log persisted in data directory with automatic credential redaction prior to hashing.
           </p>
         </div>
         <div className="row">
@@ -171,8 +191,7 @@ export const AuditView: React.FC = () => {
         </div>
       </div>
 
-      {/* Verification Metrics */}
-      <div className="kpi-strip glass-panel">
+      <div className="kpi-strip surface-card">
         <div className="kpi-cell">
           <span className="metric-label">Chain Verification</span>
           <div style={{ marginTop: 4 }}>
@@ -212,27 +231,39 @@ export const AuditView: React.FC = () => {
 
         <div className="kpi-cell">
           <span className="metric-label">Head Hash</span>
-          <span className="metric-value metric-value-text font-mono tabular" data-testid="audit-latest-hash" title={latestHash ?? undefined}>
-            {latestHash ? truncateHash(latestHash, 16) : '--'}
+          <span className="metric-value metric-value-hash font-mono tabular" data-testid="audit-latest-hash" title={latestHash ?? undefined}>
+            {latestHash ? truncateHash(latestHash, 14) : '--'}
           </span>
           <span className="metric-sub">Tip of cryptographic chain</span>
         </div>
       </div>
 
       {auditEvents.length > 0 && (
-        <section className="mc-card chrome-anchor-card">
-          <div className="mc-card-header">
-            <h2 className="mc-card-title">Ledger Category Density</h2>
-            <span className="text-muted tabular" style={{ fontSize: 12 }}>
-              {auditEvents.length} chained blocks
-            </span>
-          </div>
-          <AuditActivityMatrix buckets={matrixBuckets} title="Audit event category density" />
-        </section>
+        <div className="cockpit-overview-grid">
+          <section className="mc-card surface-card">
+            <div className="mc-card-header">
+              <h2 className="mc-card-title">Ledger Category Density</h2>
+              <span className="text-muted tabular" style={{ fontSize: 12 }}>
+                {auditEvents.length} chained blocks
+              </span>
+            </div>
+            <AuditActivityMatrix buckets={matrixBuckets} title="Audit event category density" />
+          </section>
+
+          <section className="mc-card surface-card">
+            <div className="mc-card-header">
+              <h2 className="mc-card-title">Event Composition</h2>
+              <span className="text-muted tabular" style={{ fontSize: 12 }}>
+                {verification?.ok ? 'HMAC chain intact' : 'Pending verification'}
+              </span>
+            </div>
+            <SegmentedAllocationBar segments={categorySegments} />
+          </section>
+        </div>
       )}
 
       {error && (
-        <div className="state-box glass-panel" style={{ borderColor: 'var(--status-red)' }}>
+        <div className="state-box surface-card" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
             Audit Read Error
@@ -241,16 +272,16 @@ export const AuditView: React.FC = () => {
         </div>
       )}
 
-      {verification?.ok && (
-        <div className="inline-card artifact" style={{ justifyContent: 'flex-start' }}>
-          <CheckCircleIcon size={15} />
-          <span className="tabular">
-            Cryptographic audit chain verified across {verification.checked_events} sequential event(s).
+      {verification && !verification.ok && (
+        <div className="inline-card approval" role="alert">
+          <AlertCircleIcon size={15} />
+          <span>
+            Audit verification alert: {verification.error ?? verification.status ?? 'verification failed'}.
           </span>
         </div>
       )}
 
-      <section className="mc-card glass-panel">
+      <section className="mc-card surface-card">
         <div className="mc-card-header">
           <div className="row">
             <label htmlFor="audit-kind-filter" className="text-muted" style={{ fontSize: 12 }}>
@@ -275,12 +306,12 @@ export const AuditView: React.FC = () => {
         </div>
 
         {loading ? (
-          <div className="state-box glass-inset">
+          <div className="state-box surface-inset">
             <AuditIcon size={24} className="state-icon" />
             <div className="state-title">Loading Audit Ledger…</div>
           </div>
         ) : filteredEvents.length === 0 ? (
-          <div className="state-box glass-inset" data-testid="audit-empty">
+          <div className="state-box surface-inset" data-testid="audit-empty">
             <AuditIcon size={24} className="state-icon" />
             <div className="state-title">No Audit Events Recorded</div>
             <p className="state-message">
@@ -330,14 +361,14 @@ export const AuditView: React.FC = () => {
         )}
 
         {selectedEvent && (
-          <div className="mc-card glass-inset" style={{ marginTop: 14 }}>
+          <div className="mc-card surface-inset" style={{ marginTop: 14 }}>
             <div className="mc-card-header">
               <div className="mc-card-title tabular">
                 Audit Entry #{selectedEvent.seq}
               </div>
               <button
                 type="button"
-                className="icon-btn glass-control"
+                className="icon-btn icon-btn-sm"
                 onClick={() => setSelectedEvent(null)}
                 aria-label="Close audit detail"
               >
