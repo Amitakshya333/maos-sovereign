@@ -8,7 +8,7 @@
 | RING-03 | `core` | `ring/03-daemon-api` | merged | `cd7c3fc` | 2026-12-03 | ring_api_tests 13/13 (269 total); e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-04 | `core` | `ring/04-cli` | todo | — | — | — |
 | RING-05 | `ingest` | `ring/05-overlay` | merged | `dc8dce4` | 2026-12-03 | selfCheckRingReducer + G9 smoke 1-9 PASS; web-gui build ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
-| RING-06 | `ingest` | `ring/06-shell` | todo | — | — | — |
+| RING-06 | `ingest` | `ring/06-shell` | merged | `06b69c2` | 2026-12-04 | desktop 21/21; smoke-10 PASS vs real daemon; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-07 | `lead` | `ring/07-eval-slice` | todo | — | — | — |
 | RING-08 | `core` | `ring/08-mail` | todo | — | — | — |
 | RING-09 | `ingest` | `ring/09-mail-pack-gui` | todo | — | — | — |
