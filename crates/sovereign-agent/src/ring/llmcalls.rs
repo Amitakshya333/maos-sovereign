@@ -1,0 +1,650 @@
+use crate::loop_runner::AgentLlm;
+use crate::ring::recipe::{Recipe, RecipeStepDef, SlotDef};
+use crate::ring::tools::{find_tool, SchemaCtx};
+use crate::ring::types::{RingError, RingResult, VPath};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sovereign_llm::{CompletionOptions, JsonSchemaResponseFormat};
+use sovereign_types::{ChatMessage, ChatRole, ModelRole};
+use std::collections::BTreeMap;
+use tokio::sync::mpsc;
+
+const SLOTS_MAX_TOKENS: u32 = 300;
+const ARGS_MAX_TOKENS: u32 = 700;
+const ARGS_LONG_MAX_TOKENS: u32 = 1200;
+const PROSE_MAX_TOKENS: u32 = 500;
+const RETRY_MAX_TOKENS_CAP: u32 = 2048;
+const MAX_HANDLES_PER_CALL: usize = 120;
+
+const SYSTEM_SLOTS_PINNED: &str = "Extract only the requested pinned slot values directly from the user's prompt. Use null when the user did not specify a value. Return JSON matching the schema.";
+const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from the user's prompt and run context. Use null when unspecified. Return JSON matching the schema.";
+const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
+const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
+
+struct ConstrainedSpec<'a> {
+    schema_name: &'a str,
+    system_prompt: &'a str,
+    user_prompt: &'a str,
+    schema: Value,
+    initial_max_tokens: u32,
+}
+
+async fn call_constrained_json<T, F>(
+    llm: &dyn AgentLlm,
+    spec: ConstrainedSpec<'_>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+    validate: F,
+) -> RingResult<T>
+where
+    F: Fn(&Value) -> RingResult<T>,
+{
+    let mut messages = vec![
+        ChatMessage::new(ChatRole::System, spec.system_prompt),
+        ChatMessage::new(ChatRole::User, spec.user_prompt),
+    ];
+    let mut max_tokens = spec.initial_max_tokens;
+    let mut last_err = String::new();
+
+    for attempt in 0..2 {
+        let opts = CompletionOptions {
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
+            tools: Vec::new(),
+            json_schema: Some(JsonSchemaResponseFormat {
+                name: spec.schema_name.to_owned(),
+                strict: true,
+                schema: spec.schema.clone(),
+            }),
+            timeout_ms: None,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let resp = llm
+            .stream_completion(ModelRole::Reasoning, messages.clone(), opts, tx)
+            .await
+            .map_err(RingError::from)?;
+        *model_calls += 1;
+        if !resp.model.is_empty() {
+            *model_used = resp.model.clone();
+        }
+
+        match serde_json::from_str::<Value>(resp.content.trim()) {
+            Ok(val) => match validate(&val) {
+                Ok(parsed) => return Ok(parsed),
+                Err(e) => last_err = e.message,
+            },
+            Err(e) => last_err = format!("invalid JSON: {e}"),
+        }
+
+        if attempt == 0 {
+            messages.push(ChatMessage::new(ChatRole::Assistant, resp.content));
+            messages.push(ChatMessage::new(
+                ChatRole::User,
+                format!("Validation error: {last_err}. Return valid JSON matching the schema."),
+            ));
+            max_tokens = (max_tokens * 2).min(RETRY_MAX_TOKENS_CAP);
+        }
+    }
+
+    Err(RingError::new("model_output_invalid", last_err))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_slots(
+    llm: &dyn AgentLlm,
+    recipe: &Recipe,
+    prompt: &str,
+    available_roots: &[String],
+    pinned_only: bool,
+    state_summary: Option<&str>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<BTreeMap<String, Value>> {
+    let target_slots: Vec<(&String, &SlotDef)> = recipe
+        .slots
+        .iter()
+        .filter(|(_, def)| def.pin.is_some() == pinned_only)
+        .collect();
+
+    if target_slots.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    let mut slot_descriptions = String::new();
+
+    for (name, def) in &target_slots {
+        required.push(Value::String((*name).clone()));
+        properties.insert((*name).clone(), schema_for_slot(def, available_roots));
+        slot_descriptions.push_str(&format!(
+            "- {name} ({}): {}\n",
+            def.slot_type, def.description
+        ));
+    }
+
+    let schema = json!({
+        "type": "object",
+        "required": required,
+        "additionalProperties": false,
+        "properties": properties,
+    });
+
+    let mut user_msg = format!(
+        "Recipe: {} ({})\nSlots:\n{}\nUser prompt: {}",
+        recipe.id, recipe.description, slot_descriptions, prompt
+    );
+    if !pinned_only {
+        if let Some(summary) = state_summary {
+            if !summary.is_empty() {
+                user_msg.push_str("\nRun state:\n");
+                user_msg.push_str(summary);
+            }
+        }
+    }
+
+    let system = if pinned_only {
+        SYSTEM_SLOTS_PINNED
+    } else {
+        SYSTEM_SLOTS_OTHER
+    };
+
+    call_constrained_json(
+        llm,
+        ConstrainedSpec {
+            schema_name: if pinned_only { "pinned_slots" } else { "slots" },
+            system_prompt: system,
+            user_prompt: &user_msg,
+            schema,
+            initial_max_tokens: SLOTS_MAX_TOKENS,
+        },
+        model_calls,
+        model_used,
+        |val| validate_slot_response(val, &target_slots, available_roots),
+    )
+    .await
+}
+
+fn schema_for_slot(def: &SlotDef, available_roots: &[String]) -> Value {
+    match def.slot_type.as_str() {
+        "vpath_dir" | "vpath_file" => {
+            let roots_enum: Vec<Value> =
+                available_roots.iter().cloned().map(Value::String).collect();
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "required": ["root", "rel"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "root": { "enum": roots_enum },
+                            "rel": { "type": "string", "maxLength": 200 }
+                        }
+                    },
+                    { "type": "null" }
+                ]
+            })
+        }
+        "enum" => {
+            let mut vals: Vec<Value> = def.values.iter().cloned().map(Value::String).collect();
+            vals.push(Value::Null);
+            json!({ "enum": vals })
+        }
+        "date" => json!({
+            "type": ["string", "null"],
+            "pattern": "^(-\\d{1,3}d|\\d{4}-\\d{2}-\\d{2})$"
+        }),
+        "int" => json!({ "type": ["integer", "null"] }),
+        "bool" => json!({ "type": ["boolean", "null"] }),
+        "string_list" => json!({
+            "type": ["array", "null"],
+            "items": { "type": "string", "maxLength": 200 }
+        }),
+        "contact" => json!({ "type": ["string", "null"], "maxLength": 120 }),
+        "contact_list" => json!({
+            "type": ["array", "null"],
+            "items": { "type": "string", "maxLength": 120 }
+        }),
+        _ => json!({ "type": ["string", "null"], "maxLength": 200 }),
+    }
+}
+
+fn validate_slot_response(
+    val: &Value,
+    target_slots: &[(&String, &SlotDef)],
+    available_roots: &[String],
+) -> RingResult<BTreeMap<String, Value>> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| RingError::invalid_input("slots output must be an object"))?;
+
+    for k in obj.keys() {
+        if !target_slots.iter().any(|(name, _)| *name == k) {
+            return Err(RingError::invalid_input(format!("unexpected slot '{k}'")));
+        }
+    }
+
+    let date_re = Regex::new(r"^(-\d{1,3}d|\d{4}-\d{2}-\d{2})$").expect("valid date regex");
+    let mut out = BTreeMap::new();
+
+    for (name, def) in target_slots {
+        let raw_val = obj.get(*name).unwrap_or(&Value::Null);
+        if raw_val.is_null() {
+            out.insert((*name).clone(), Value::Null);
+            continue;
+        }
+        let converted = match def.slot_type.as_str() {
+            "vpath_dir" | "vpath_file" => {
+                if let Some(m) = raw_val.as_object() {
+                    let root = m.get("root").and_then(|v| v.as_str()).ok_or_else(|| {
+                        RingError::invalid_input(format!("slot '{name}.root' must be string"))
+                    })?;
+                    let rel = m.get("rel").and_then(|v| v.as_str()).ok_or_else(|| {
+                        RingError::invalid_input(format!("slot '{name}.rel' must be string"))
+                    })?;
+                    if !available_roots.iter().any(|r| r == root) {
+                        return Err(RingError::invalid_input(format!(
+                            "slot '{name}' root '{root}' is unavailable"
+                        )));
+                    }
+                    let vp = VPath::from_parts(root, rel)?;
+                    Value::String(vp.as_str().to_owned())
+                } else {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' must be {{root, rel}} or null"
+                    )));
+                }
+            }
+            "enum" => {
+                let s = raw_val.as_str().ok_or_else(|| {
+                    RingError::invalid_input(format!("slot '{name}' must be string or null"))
+                })?;
+                if !def.values.iter().any(|v| v == s) {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' value '{s}' not in enum"
+                    )));
+                }
+                Value::String(s.to_owned())
+            }
+            "date" => {
+                let s = raw_val.as_str().ok_or_else(|| {
+                    RingError::invalid_input(format!("slot '{name}' must be date string or null"))
+                })?;
+                if !date_re.is_match(s) {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' date '{s}' must match YYYY-MM-DD or -<n>d"
+                    )));
+                }
+                Value::String(s.to_owned())
+            }
+            "int" => {
+                if !raw_val.is_i64() {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' must be integer or null"
+                    )));
+                }
+                raw_val.clone()
+            }
+            "bool" => {
+                if !raw_val.is_boolean() {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' must be boolean or null"
+                    )));
+                }
+                raw_val.clone()
+            }
+            "string_list" | "contact_list" => {
+                let arr = raw_val.as_array().ok_or_else(|| {
+                    RingError::invalid_input(format!("slot '{name}' must be array or null"))
+                })?;
+                if !arr.iter().all(|v| v.is_string()) {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' items must be strings"
+                    )));
+                }
+                raw_val.clone()
+            }
+            _ => {
+                let s = raw_val.as_str().ok_or_else(|| {
+                    RingError::invalid_input(format!("slot '{name}' must be string or null"))
+                })?;
+                if s.chars().count() > 200 {
+                    return Err(RingError::invalid_input(format!(
+                        "slot '{name}' exceeds 200 chars"
+                    )));
+                }
+                Value::String(s.to_owned())
+            }
+        };
+        out.insert((*name).clone(), converted);
+    }
+
+    Ok(out)
+}
+
+pub async fn fill_args(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<Value> {
+    if step.fill.is_empty() {
+        return Ok(json!({}));
+    }
+
+    if schema_ctx.handles.len() > MAX_HANDLES_PER_CALL
+        && matches!(step.tool.as_str(), "move_files" | "copy_files")
+        && step.fill == ["groups"]
+    {
+        return fill_args_chunked_groups(
+            llm,
+            step,
+            schema_ctx,
+            prompt,
+            context_summary,
+            model_calls,
+            model_used,
+        )
+        .await;
+    }
+
+    fill_args_single(
+        llm,
+        step,
+        schema_ctx,
+        prompt,
+        context_summary,
+        model_calls,
+        model_used,
+    )
+    .await
+}
+
+async fn fill_args_chunked_groups(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<Value> {
+    let all_keys: Vec<String> = schema_ctx.handles.keys().cloned().collect();
+    let mut merged_groups: Vec<Value> = Vec::new();
+    let mut prior_folders: Vec<String> = Vec::new();
+
+    for chunk in all_keys.chunks(MAX_HANDLES_PER_CALL) {
+        let mut sub_ctx = SchemaCtx::new();
+        for k in chunk {
+            if let Some(rec) = schema_ctx.handles.get(k) {
+                sub_ctx.handles.insert(k.clone(), rec.clone());
+            }
+        }
+        let mut chunk_summary = context_summary.to_owned();
+        if !prior_folders.is_empty() {
+            chunk_summary.push_str("\nExisting folders from earlier batches: ");
+            chunk_summary.push_str(&prior_folders.join(", "));
+        }
+        let part = fill_args_single(
+            llm,
+            step,
+            &sub_ctx,
+            prompt,
+            &chunk_summary,
+            model_calls,
+            model_used,
+        )
+        .await?;
+        if let Some(arr) = part.get("groups").and_then(|v| v.as_array()) {
+            for g in arr {
+                if let Some(folder) = g.get("folder").and_then(|v| v.as_str()) {
+                    if !prior_folders.iter().any(|f| f == folder) {
+                        prior_folders.push(folder.to_owned());
+                    }
+                }
+                merged_groups.push(g.clone());
+            }
+        }
+    }
+
+    Ok(json!({ "groups": merged_groups }))
+}
+
+async fn fill_args_single(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<Value> {
+    let spec = find_tool(&step.tool).ok_or_else(|| {
+        RingError::internal(format!("tool '{}' missing from catalogue", step.tool))
+    })?;
+    let full_schema = (spec.schema)(schema_ctx);
+    let full_props = full_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| RingError::internal("tool schema missing properties"))?;
+
+    let mut sub_props = Map::new();
+    let mut sub_required = Vec::new();
+    for key in &step.fill {
+        let prop = full_props.get(key).ok_or_else(|| {
+            RingError::invalid_input(format!(
+                "fill key '{key}' not in tool '{}' schema",
+                step.tool
+            ))
+        })?;
+        sub_props.insert(key.clone(), prop.clone());
+        sub_required.push(Value::String(key.clone()));
+    }
+
+    let schema = json!({
+        "type": "object",
+        "required": sub_required,
+        "additionalProperties": false,
+        "properties": sub_props,
+    });
+
+    let hint = step.hint.as_deref().unwrap_or("");
+    let user_msg = format!(
+        "Tool: {}\nStep: {}\nHint: {}\nContext:\n{}\nUser prompt: {}",
+        step.tool, step.title, hint, context_summary, prompt
+    );
+
+    let max_tokens = match step.tool.as_str() {
+        "make_docx" | "email_draft" => ARGS_LONG_MAX_TOKENS,
+        _ => ARGS_MAX_TOKENS,
+    };
+
+    call_constrained_json(
+        llm,
+        ConstrainedSpec {
+            schema_name: "args",
+            system_prompt: SYSTEM_ARGS,
+            user_prompt: &user_msg,
+            schema,
+            initial_max_tokens: max_tokens,
+        },
+        model_calls,
+        model_used,
+        |val| validate_args_response(val, step, schema_ctx),
+    )
+    .await
+}
+
+fn validate_args_response(
+    val: &Value,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+) -> RingResult<Value> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| RingError::invalid_input("args output must be an object"))?;
+
+    for k in obj.keys() {
+        if !step.fill.iter().any(|fk| fk == k) {
+            return Err(RingError::invalid_input(format!(
+                "unexpected argument '{k}'"
+            )));
+        }
+    }
+    for req in &step.fill {
+        if !obj.contains_key(req) {
+            return Err(RingError::invalid_input(format!(
+                "missing required argument '{req}'"
+            )));
+        }
+    }
+
+    let valid_handles = schema_ctx.file_handle_enum().unwrap_or_default();
+    let check_handle = |h: &str| -> RingResult<()> {
+        if valid_handles.is_empty() {
+            return Err(RingError::invalid_input("no file handles exist in run"));
+        }
+        if !valid_handles.iter().any(|vh| vh == h) {
+            return Err(RingError::invalid_input(format!(
+                "invalid file handle '{h}'"
+            )));
+        }
+        Ok(())
+    };
+
+    match step.tool.as_str() {
+        "move_files" | "copy_files" => {
+            if let Some(groups) = obj.get("groups") {
+                let arr = groups
+                    .as_array()
+                    .ok_or_else(|| RingError::invalid_input("'groups' must be an array"))?;
+                if arr.is_empty() || arr.len() > 40 {
+                    return Err(RingError::invalid_input("'groups' must have 1..=40 items"));
+                }
+                for g in arr {
+                    let gm = g
+                        .as_object()
+                        .ok_or_else(|| RingError::invalid_input("group must be an object"))?;
+                    let folder = gm
+                        .get("folder")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RingError::invalid_input("group missing 'folder'"))?;
+                    if folder.chars().count() > 80 {
+                        return Err(RingError::invalid_input("group folder exceeds 80 chars"));
+                    }
+                    let files = gm
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| RingError::invalid_input("group missing 'files'"))?;
+                    if files.is_empty() || files.len() > 200 {
+                        return Err(RingError::invalid_input(
+                            "group files must have 1..=200 items",
+                        ));
+                    }
+                    for f in files {
+                        let s = f.as_str().ok_or_else(|| {
+                            RingError::invalid_input("file handle must be string")
+                        })?;
+                        check_handle(s)?;
+                    }
+                }
+            }
+        }
+        "rename_files" => {
+            if let Some(renames) = obj.get("renames") {
+                let arr = renames
+                    .as_array()
+                    .ok_or_else(|| RingError::invalid_input("'renames' must be an array"))?;
+                if arr.is_empty() || arr.len() > 100 {
+                    return Err(RingError::invalid_input(
+                        "'renames' must have 1..=100 items",
+                    ));
+                }
+                for item in arr {
+                    let m = item
+                        .as_object()
+                        .ok_or_else(|| RingError::invalid_input("rename item must be object"))?;
+                    let file = m
+                        .get("file")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RingError::invalid_input("rename item missing 'file'"))?;
+                    check_handle(file)?;
+                    let new_name = m.get("new_name").and_then(|v| v.as_str()).ok_or_else(|| {
+                        RingError::invalid_input("rename item missing 'new_name'")
+                    })?;
+                    if new_name.is_empty() || new_name.chars().count() > 120 {
+                        return Err(RingError::invalid_input("new_name must be 1..=120 chars"));
+                    }
+                }
+            }
+        }
+        "trash_files" => {
+            if let Some(files) = obj.get("files") {
+                let arr = files
+                    .as_array()
+                    .ok_or_else(|| RingError::invalid_input("'files' must be an array"))?;
+                if arr.is_empty() || arr.len() > 200 {
+                    return Err(RingError::invalid_input("'files' must have 1..=200 items"));
+                }
+                for f in arr {
+                    let s = f
+                        .as_str()
+                        .ok_or_else(|| RingError::invalid_input("file handle must be string"))?;
+                    check_handle(s)?;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(val.clone())
+}
+
+pub async fn call_prose(
+    llm: &dyn AgentLlm,
+    user_prompt: &str,
+    facts: &BTreeMap<String, String>,
+    context_text: &str,
+    delta_tx: mpsc::UnboundedSender<String>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<String> {
+    let mut sys = SYSTEM_PROSE.to_owned();
+    if !facts.is_empty() {
+        sys.push_str("\nAvailable facts (write {{name}} wherever you state one of these values; never type a number yourself):\n");
+        for (k, v) in facts {
+            sys.push_str(&format!("{k} = {v}\n"));
+        }
+    }
+
+    let user_msg = if context_text.trim().is_empty() {
+        user_prompt.to_owned()
+    } else {
+        format!("{context_text}\n\nUser prompt: {user_prompt}")
+    };
+
+    let messages = vec![
+        ChatMessage::new(ChatRole::System, sys),
+        ChatMessage::new(ChatRole::User, user_msg),
+    ];
+    let opts = CompletionOptions {
+        max_tokens: Some(PROSE_MAX_TOKENS),
+        temperature: Some(0.0),
+        tools: Vec::new(),
+        json_schema: None,
+        timeout_ms: None,
+    };
+
+    let resp = llm
+        .stream_completion(ModelRole::Reasoning, messages, opts, delta_tx)
+        .await
+        .map_err(RingError::from)?;
+    *model_calls += 1;
+    if !resp.model.is_empty() {
+        *model_used = resp.model;
+    }
+    Ok(resp.content)
+}

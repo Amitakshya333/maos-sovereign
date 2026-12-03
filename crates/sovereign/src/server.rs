@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sovereign_agent::ring::{DecisionExtras, EmailEdits, RingRuntime};
 use sovereign_agent::{
     content_type_for_kind, resolve_confined_existing_path, run_agent_loop, AgentEvent, AgentLlm,
     AgentPersona, AgentRunConfig, ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies,
@@ -55,6 +56,7 @@ pub struct AppState {
     pub approval_timeout: Duration,
     pub netmon_snapshot: Arc<RwLock<NetmonSnapshot>>,
     pub vram_cache: Arc<VramCache>,
+    pub ring: Option<Arc<RingRuntime>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,6 +221,7 @@ pub struct AppServices {
     pub artifacts: Arc<ArtifactRegistry>,
     pub tool_deps: Arc<ToolDependencies>,
     pub approval_timeout: Duration,
+    pub ring: Option<Arc<RingRuntime>>,
 }
 
 pub fn build_app_state(
@@ -256,6 +259,7 @@ pub fn build_app_state(
             observations,
         })),
         vram_cache: Arc::new(VramCache::default()),
+        ring: services.ring,
     }
 }
 
@@ -276,6 +280,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/approvals/{id}", post(post_approval))
         .route("/artifacts", get(get_artifacts))
         .route("/artifacts/{id}", get(get_artifact))
+        .nest("/ring", crate::ring_api::router(state.clone()))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mut router = Router::new()
@@ -369,6 +374,10 @@ pub async fn start_embedded_daemon(
         "kb_mode": config.kb_mode(),
     }))?;
 
+    if let Some(ref ring) = services.ring {
+        ring.startup().await.map_err(|e| e.to_sovereign_error())?;
+    }
+
     let state = build_app_state(config, token.clone(), false, actual_addr.port(), services);
     let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
 
@@ -449,6 +458,10 @@ pub async fn run_daemon(
         "bind": actual_addr.to_string(),
         "kb_mode": config.kb_mode(),
     }))?;
+
+    if let Some(ref ring) = services.ring {
+        ring.startup().await.map_err(|e| e.to_sovereign_error())?;
+    }
 
     let state = build_app_state(
         config,
@@ -1006,6 +1019,10 @@ struct ChatRequestBody {
 #[derive(Debug, Deserialize)]
 struct ApprovalDecisionBody {
     allow: bool,
+    #[serde(default)]
+    edits: Option<serde_json::Value>,
+    #[serde(default)]
+    exclude_ops: Vec<u32>,
 }
 
 struct CancelOnDrop(CancelSignal);
@@ -1139,6 +1156,24 @@ async fn post_approval(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ApprovalDecisionBody>,
 ) -> Response {
+    if let Some(ref ring) = state.ring {
+        let is_ring_approval = state.approvals.list_pending().into_iter().any(|req| {
+            req.id == id
+                && req
+                    .args
+                    .get("ring")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+        });
+        if is_ring_approval {
+            let edits = body
+                .edits
+                .and_then(|v| serde_json::from_value::<EmailEdits>(v).ok());
+            let exclude_ops = body.exclude_ops.into_iter().map(|i| i as usize).collect();
+            ring.set_decision_extras(&id, DecisionExtras { edits, exclude_ops });
+        }
+    }
+
     match state.approvals.resolve(&id, body.allow) {
         Ok(true) => Json(serde_json::json!({
             "ok": true,

@@ -70,3 +70,40 @@ sha256 = "d16776dcd9a28d42758c2958ed3a752aabf20a305252cd64ff2be72b4a78c503"
 mmproj_path = "./gguf/mmproj-F16.gguf"
 mmproj_size_bytes = 1354163040
 mmproj_sha256 = "987dd0733033fb5dd9b124d1ca926ae865572e432384eee7618b2eec3e735e17"
+
+
+[ring]
+enabled = false
+# mode = "workstation"
+# hotkey = "Ctrl+Shift+Space"
+# recipes_dir = "./recipes"
+# max_plan_steps = 8
+# max_delegation_depth = 2
+# delegation_max_tokens = 3000
+# approval_timeout_secs = 300
+# undo_retention_days = 14
+
+# [ring.roots]
+# desktop = "auto"
+# downloads = "auto"
+# documents = "auto"
+
+# [ring.mail]
+# enabled = false
+# smtp_host = "127.0.0.1"
+# smtp_port = 1025
+# smtp_tls = "none"
+# smtp_username = ""
+# from_address = "ring@plant.local"
+# allowed_recipient_domains = ["plant.local"]
+# allowed_host_cidrs = ["127.0.0.0/8", "::1/128"]
+# max_recipients = 5
+# max_attachments = 5
+# max_attachment_mb = 10
+# send_delay_secs = 10
+# reader = "mailpit"
+# mailpit_api = "http://127.0.0.1:8025"
+
+# [ring.mail.demo_server]
+# bin = "./mail/mailpit.exe"
+# sha256 = ""

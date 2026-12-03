@@ -4,8 +4,8 @@
 |---|---|---|---|---|---|---|
 | RING-00 | `lead` | `ring/00-baseline` | merged | `6c79feb` | 2026-12-03 | e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-01 | `core` | `ring/01-fs-core` | merged | `753d57b` | 2026-12-03 | ring_fs_tests 18/18 (235 total); e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
-| RING-02 | `core` | `ring/02-harness` | todo | — | — | — |
-| RING-03 | `core` | `ring/03-daemon-api` | todo | — | — | — |
+| RING-02 | `core` | `ring/02-harness` | merged | `3dafb8e` | 2026-12-03 | ring_harness_tests 21/21 (256 total); e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
+| RING-03 | `core` | `ring/03-daemon-api` | merged | `cd7c3fc` | 2026-12-03 | ring_api_tests 13/13 (269 total); e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-04 | `core` | `ring/04-cli` | todo | — | — | — |
 | RING-05 | `ingest` | `ring/05-overlay` | merged | `dc8dce4` | 2026-12-03 | selfCheckRingReducer + G9 smoke 1-9 PASS; web-gui build ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-06 | `ingest` | `ring/06-shell` | todo | — | — | — |

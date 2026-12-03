@@ -1,0 +1,556 @@
+use crate::server::AppState;
+use crate::services::workstation_user_id;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sovereign_agent::ring::{
+    AutoApprove, Plan, RingError, RingEvent, RingRuntime, RunMode, RunRow, RunStatus, StartRun,
+};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/config", get(get_config))
+        .route("/runs", post(post_runs).get(get_runs))
+        .route("/runs/{run_id}", get(get_run))
+        .route("/runs/{run_id}/events", get(get_run_events))
+        .route("/runs/{run_id}/cancel", post(post_cancel))
+        .route("/runs/{run_id}/resume", post(post_resume))
+        .route("/undo", get(get_undo_list))
+        .route("/undo/{journal_id}", post(post_undo))
+        .route("/recipes", get(get_recipes))
+        .fallback(fallback_not_found)
+        .layer(middleware::from_fn_with_state(state, require_ring_enabled))
+}
+
+async fn require_ring_enabled(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if state.ring.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "ring_disabled" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn fallback_not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+}
+
+fn ring_err_response(err: RingError) -> Response {
+    let status = match err.code {
+        "ring_disabled" | "run_not_found" | "journal_not_found" => StatusCode::NOT_FOUND,
+        "run_active" | "not_resumable" | "run_finished" | "step_not_pending" | "not_undoable" => {
+            StatusCode::CONFLICT
+        }
+        "invalid_input" | "root_unavailable" => StatusCode::BAD_REQUEST,
+        "policy_denied" | "pin_violation" => StatusCode::FORBIDDEN,
+        "unavailable" | "mail_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "error".into(),
+        Value::String(format!("{}: {}", err.code, err.message)),
+    );
+    if err.code == "run_active" {
+        if let Some(id) = extract_active_run_id(&err.message) {
+            body.insert("run_id".into(), Value::String(id.to_owned()));
+        }
+    }
+    (status, Json(Value::Object(body))).into_response()
+}
+
+fn extract_active_run_id(msg: &str) -> Option<&str> {
+    let start = msg.find("rr_")?;
+    let rest = &msg[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+fn require_ring(state: &AppState) -> Result<Arc<RingRuntime>, Box<Response>> {
+    state.ring.clone().ok_or_else(|| {
+        Box::new(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "ring_disabled" })),
+            )
+                .into_response(),
+        )
+    })
+}
+
+async fn get_config(State(state): State<AppState>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let cfg = &state.config.ring;
+    let user = workstation_user_id();
+    let roots = ring.roots.root_infos();
+    let missing_roots = ring.roots.missing().to_vec();
+
+    let inbox_url = if cfg.mail.reader == "mailpit" {
+        Some(cfg.mail.mailpit_api.clone())
+    } else {
+        None
+    };
+
+    let agents: Vec<Value> = state
+        .bots
+        .iter()
+        .filter(|b| b.id != "lead")
+        .map(|b| json!({ "id": b.id, "name": b.name }))
+        .collect();
+
+    Json(json!({
+        "enabled": cfg.enabled,
+        "mode": cfg.mode,
+        "hotkey": cfg.hotkey,
+        "user": user,
+        "roots": roots,
+        "missing_roots": missing_roots,
+        "mail": {
+            "enabled": cfg.mail.enabled,
+            "from_address": cfg.mail.from_address,
+            "allowed_recipient_domains": cfg.mail.allowed_recipient_domains,
+            "send_delay_secs": cfg.mail.send_delay_secs,
+            "reader": cfg.mail.reader,
+            "inbox_url": inbox_url,
+        },
+        "agents": agents,
+        "limits": {
+            "max_plan_steps": cfg.max_plan_steps,
+            "max_delegation_depth": cfg.max_delegation_depth,
+        },
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PostRunBody {
+    prompt: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    mode: RunMode,
+    #[serde(default)]
+    auto_approve: AutoApprove,
+    #[serde(default = "default_client")]
+    client: String,
+}
+
+fn default_client() -> String {
+    "api".to_owned()
+}
+
+async fn post_runs(State(state): State<AppState>, Json(body): Json<PostRunBody>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    if state.agent_llm.is_none() {
+        return ring_err_response(RingError::new(
+            "unavailable",
+            "Local LLM runtime is not configured in sovereign.toml",
+        ));
+    }
+
+    if body.attachments.len() > 10 {
+        return ring_err_response(RingError::invalid_input(
+            "attachments must have at most 10 entries",
+        ));
+    }
+    if !matches!(
+        body.client.as_str(),
+        "overlay" | "gui" | "cli" | "tui" | "api"
+    ) {
+        return ring_err_response(RingError::invalid_input(format!(
+            "invalid client '{}'",
+            body.client
+        )));
+    }
+    for att in &body.attachments {
+        let vp = match ring.roots.parse(att) {
+            Ok(v) => v,
+            Err(e) => return ring_err_response(e),
+        };
+        match ring.host.stat(&vp).await {
+            Ok(Some(m)) if !m.is_dir => {}
+            Ok(_) => {
+                return ring_err_response(RingError::invalid_input(format!(
+                    "attachment '{att}' not found or is a directory"
+                )));
+            }
+            Err(e) => return ring_err_response(e),
+        }
+    }
+
+    let user_id = workstation_user_id();
+    match ring.start_run(StartRun {
+        prompt: body.prompt,
+        attachments: body.attachments,
+        mode: body.mode,
+        auto_approve: body.auto_approve,
+        user_id,
+        client: body.client,
+    }) {
+        Ok(run_id) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "run_id": run_id,
+                "events_url": format!("/api/ring/runs/{run_id}/events"),
+            })),
+        )
+            .into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListRunsQuery {
+    limit: Option<usize>,
+    status: Option<String>,
+}
+
+async fn get_runs(State(state): State<AppState>, Query(query): Query<ListRunsQuery>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let status = match query.status.as_deref() {
+        Some(s) if !s.trim().is_empty() => match RunStatus::from_db(s.trim()) {
+            Ok(st) => Some(st),
+            Err(e) => return ring_err_response(RingError::invalid_input(e.message)),
+        },
+        _ => None,
+    };
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let user_id = workstation_user_id();
+    match ring.list_runs(&user_id, status, limit) {
+        Ok(rows) => {
+            let summaries: Vec<Value> = rows
+                .into_iter()
+                .map(|r| run_row_to_summary(&ring, &r))
+                .collect();
+            Json(json!({ "runs": summaries })).into_response()
+        }
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn get_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    let row = match ring.get_run(&run_id) {
+        Ok(Some(r)) if r.user_id == user_id => r,
+        Ok(Some(_)) => {
+            return ring_err_response(RingError::policy_denied("run belongs to another user"))
+        }
+        Ok(None) => {
+            return ring_err_response(RingError::not_found(
+                "run_not_found",
+                format!("run '{run_id}' not found"),
+            ));
+        }
+        Err(e) => return ring_err_response(e),
+    };
+
+    let summary = run_row_to_summary(&ring, &row);
+    let plan: Option<Plan> = row
+        .plan_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+
+    let events = ring.store.list_events_after(&run_id, 0).unwrap_or_default();
+    let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+
+    let pending_approval = if row.status == RunStatus::WaitingApproval {
+        find_pending_approval_event(&events)
+    } else {
+        None
+    };
+
+    let delegations: Vec<Value> = events
+        .iter()
+        .filter(|e| e.event == "delegation")
+        .map(|e| e.data.clone())
+        .collect();
+    let artifacts: Vec<Value> = events
+        .iter()
+        .filter(|e| e.event == "artifact")
+        .map(|e| e.data.clone())
+        .collect();
+
+    Json(json!({
+        "run": summary,
+        "plan": plan,
+        "pending_approval": pending_approval,
+        "delegations": delegations,
+        "artifacts": artifacts,
+        "last_seq": last_seq,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    after: Option<i64>,
+}
+
+async fn get_run_events(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+
+    let after_seq = query.after.unwrap_or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    });
+
+    let rx = match ring.subscribe(&run_id, after_seq) {
+        Ok(rx) => rx,
+        Err(e) => return ring_err_response(e),
+    };
+
+    let sse_stream = futures_util::StreamExt::boxed(stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|ev| {
+            let sse_ev = ring_event_to_sse(ev);
+            (Ok::<_, Infallible>(sse_ev), rx)
+        })
+    }));
+
+    Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+fn ring_event_to_sse(ev: RingEvent) -> Event {
+    let data = ev.data.to_string();
+    if ev.seq == 0 && ev.event == "token" {
+        Event::default().event("token").data(data)
+    } else {
+        Event::default()
+            .id(ev.seq.to_string())
+            .event(ev.event)
+            .data(data)
+    }
+}
+
+async fn post_cancel(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.cancel(&run_id, &user_id) {
+        Ok(()) => Json(json!({ "ok": true, "status": "cancelled" })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_resume(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.resume(&run_id, &user_id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn get_undo_list(State(state): State<AppState>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.list_undo(&user_id) {
+        Ok(journals) => {
+            let items: Vec<Value> = journals
+                .into_iter()
+                .map(|j| {
+                    let op_count = ring
+                        .store
+                        .load_journal(&j.journal_id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, ops)| {
+                            ops.into_iter()
+                                .filter(|o| o.status == sovereign_agent::ring::OpStatus::Done)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let expires_at =
+                        add_days_to_rfc3339(&j.created_at, state.config.ring.undo_retention_days);
+                    json!({
+                        "journal_id": j.journal_id,
+                        "run_id": j.run_id,
+                        "kind": j.kind,
+                        "label": j.label,
+                        "op_count": op_count,
+                        "created_at": j.created_at,
+                        "expires_at": expires_at,
+                    })
+                })
+                .collect();
+            Json(json!({ "journals": items })).into_response()
+        }
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_undo(
+    State(state): State<AppState>,
+    AxumPath(journal_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.undo(&journal_id, &user_id).await {
+        Ok(res) => Json(json!({
+            "ok": true,
+            "undone": res.undone,
+            "failed": res.failed,
+        }))
+        .into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn get_recipes(State(state): State<AppState>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let list: Vec<Value> = ring
+        .recipes
+        .iter()
+        .filter(|r| r.valid)
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "title": r.title,
+                "description": r.description,
+                "family": r.family,
+                "examples": r.matcher.examples,
+            })
+        })
+        .collect();
+    Json(json!({ "recipes": list })).into_response()
+}
+
+fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
+    let undoable = ring
+        .store
+        .list_undoable_journals_for_run(&row.run_id)
+        .unwrap_or_default();
+    json!({
+        "run_id": row.run_id,
+        "prompt": row.prompt,
+        "status": row.status,
+        "route": row.route_kind,
+        "recipe_id": row.recipe_id,
+        "created_at": row.created_at,
+        "finished_at": row.finished_at,
+        "summary": row.summary,
+        "undoable": undoable,
+    })
+}
+
+fn find_pending_approval_event(events: &[RingEvent]) -> Option<Value> {
+    let mut last_req: Option<&Value> = None;
+    let mut resolved_ids = std::collections::HashSet::new();
+    for ev in events {
+        if ev.event == "approval_required" {
+            last_req = Some(&ev.data);
+        } else if ev.event == "approval_resolved" {
+            if let Some(id) = ev.data.get("id").and_then(|v| v.as_str()) {
+                resolved_ids.insert(id.to_owned());
+            }
+        }
+    }
+    let req = last_req?;
+    let id = req.get("id").and_then(|v| v.as_str())?;
+    if resolved_ids.contains(id) {
+        None
+    } else {
+        Some(req.clone())
+    }
+}
+
+fn add_days_to_rfc3339(ts: &str, days: u32) -> String {
+    let Some((date_part, time_part)) = ts.split_once('T') else {
+        return ts.to_owned();
+    };
+    let mut parts = date_part.split('-');
+    let (Some(y), Some(m), Some(d)) = (
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+    ) else {
+        return ts.to_owned();
+    };
+    // Howard Hinnant civil-from-days / days-from-civil (UTC).
+    let y0 = y - if m <= 2 { 1 } else { 0 };
+    let era = y0.div_euclid(400);
+    let yoe = y0.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let z = era * 146097 + doe - 719468 + i64::from(days);
+
+    let z2 = z + 719468;
+    let era2 = z2.div_euclid(146097);
+    let doe2 = z2.rem_euclid(146097);
+    let yoe2 = (doe2 - doe2 / 1460 + doe2 / 36524 - doe2 / 146096) / 365;
+    let y2 = yoe2 + era2 * 400;
+    let doy2 = doe2 - (365 * yoe2 + yoe2 / 4 - yoe2 / 100);
+    let mp = (5 * doy2 + 2) / 153;
+    let d2 = doy2 - (153 * mp + 2) / 5 + 1;
+    let m2 = mp + if mp < 10 { 3 } else { -9 };
+    let y_out = y2 + if m2 <= 2 { 1 } else { 0 };
+    format!("{y_out:04}-{m2:02}-{d2:02}T{time_part}")
+}

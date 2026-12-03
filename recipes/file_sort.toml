@@ -1,0 +1,52 @@
+id = "file_sort"
+title = "Sort files by type or month"
+description = "Sort files from a folder into fixed folders by file type or modified month."
+family = "files"
+priority = 55
+
+[match]
+any = ['\b(sort|categorize|categorise)\b', '\bgroup\s+by\s+(type|month)\b']
+all = ['\b(files?|folders?|downloads|desktop|documents)\b']
+none = []
+verbs = ["sort", "categorize", "categorise"]
+examples = [
+  "Sort my Downloads by type into Desktop",
+  "Categorize the files in Documents by month",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder whose files should be sorted"
+pin = "source_root"
+
+[slots.dest]
+type = "vpath_dir"
+required = true
+default = "desktop:/Sorted"
+description = "Destination folder for sorted sub-folders"
+pin = "dest_root"
+
+[slots.by]
+type = "enum"
+values = ["type", "month"]
+required = true
+default = "type"
+description = "Sort files by file type or by modified month"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find files in {{slots.source}}"
+args = { root = "{{slots.source}}", recursive = false, limit = 200 }
+
+[[steps]]
+id = "move"
+tool = "move_files"
+title = "Sort files under {{slots.dest}} by {{slots.by}}"
+args = { dest = "{{slots.dest}}", files = "{{steps.scan.files}}", auto_group = "{{slots.by}}", on_conflict = "rename" }
+
+[finish]
+summary = "Sorted {{steps.move.applied}} files under {{slots.dest}} by {{slots.by}}."
+notify = true

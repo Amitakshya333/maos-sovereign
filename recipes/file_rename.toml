@@ -1,0 +1,46 @@
+id = "file_rename"
+title = "Rename files"
+description = "Rename selected files in a folder without changing extensions."
+family = "files"
+priority = 50
+
+[match]
+any = ['\brename\b']
+all = ['\b(files?|downloads|desktop|documents)\b']
+none = []
+verbs = ["rename"]
+examples = [
+  "Rename the invoice files in Downloads",
+  "Rename report files on the Desktop",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder containing files to rename"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Only rename files whose name contains this text"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find files to rename in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = false, limit = 100 }
+
+[[steps]]
+id = "rename"
+tool = "rename_files"
+title = "Rename matching files in {{slots.source}}"
+args = { on_conflict = "rename" }
+fill = ["renames"]
+hint = "Propose clean new names for the matching files, keeping each file extension unchanged."
+context = ["scan.files"]
+
+[finish]
+summary = "Renamed {{steps.rename.applied}} file(s) in {{slots.source}}."
+notify = true

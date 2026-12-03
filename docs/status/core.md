@@ -146,3 +146,40 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
   - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`248.77s`, `85.95s`, `108.55s`).
 - **Gaps / notes:** None for RING-01 scope (`archive`/`restore` ops and pdf/docx/xlsx `content_query` belong to RING-15/16 per `WORKPACKAGES.md`). No `CONTRACTS.md` conflicts encountered.
+
+
+## RING-02 (`ring/02-harness`) — DONE
+- **Harness built (`crates/sovereign-agent/src/ring/` + `recipes/`):**
+  - `types.rs`, `store.rs`: added `Plan`, `PlanStep`, `RingEvent`, `RunState`, `RunMode`, `AutoApprove`, `DoneStatus`, `DecisionExtras`, `RunRow`, plus run/event/atomic-checkpoint/startup-interruption/memory queries.
+  - `recipe.rs`: TOML loader + strict validation (naming file and field; future C6.3 tools warned and marked `valid=false`, bogus tools rejected) and C7 template engine (`slots`, `steps`, `run.user`, `run.date`, `facts`).
+  - `router.rs`: deterministic router (safety refusal -> regex match -> conjunction-with-verb check -> `Recipe` / `Planner` / `Chat`).
+  - `llmcalls.rs`: schema-constrained `fill_slots` (phase 1 pinned-only before tools, phase 2 other slots), `fill_args` (dynamic handle enums, 120-handle chunking, 1 retry on validation failure -> `model_output_invalid`), and `call_prose`.
+  - `executor.rs`: `RingRuntime` with `start_run`, `subscribe` (SQLite replay + live broadcast tail), `cancel`, `resume`, `undo`, `list_undo`, `get_run`, `list_runs`, `startup` crash recovery, `ApprovalHub` + `set_decision_extras`, dry-run (`skipped_dry_run`), fail-closed audit intents (`ring_journal_applied` before disk side effects).
+  - `tools.rs`: `preview_list_dir` returns empty `entries` when destination folder does not exist yet so `file_organize`'s `existing` step succeeds before `move_files` creates sub-folders.
+  - `recipes/*.toml`: shipped all 7 Wave-1 recipes (`file_organize`, `file_sort`, `file_find`, `file_rename`, `file_trash`, `undo`, `what_changed`).
+- **Tests added (`tests/common/scripted_llm.rs`, `tests/ring_harness_tests.rs`):** 21 tests (`21 passed, 0 failed` in `1.34s`).
+- **Acceptance measured:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (`18.16s`, exit 0)
+  - `cargo test --workspace`: pass (`256 passed, 0 failed, 5 ignored` reported by `e2e.ps1`)
+  - `npm --prefix web-gui run build`: pass (`1.61s`, 49 modules)
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`254.49s`, `61.75s`, `62.96s`).
+- **Gaps / notes:** `Planner` route returns the RING-02 `partial` stub until RING-12 lands; `call_prose` verifier checks are deferred to RING-08 per spec. No `CONTRACTS.md` conflicts encountered.
+
+
+## RING-03 (`ring/03-daemon-api`) — DONE
+- **Daemon config, wiring & Ring HTTP/SSE API (`crates/sovereign`, `sovereign.example.toml`):**
+  - `config.rs`: added `RingConfig`, `RingMailConfig`, `RingMailDemoServerConfig` parsed under `[ring]` (`enabled = false` default); clamped `max_plan_steps <= 12`, `max_delegation_depth <= 2`, `send_delay_secs <= 60` with `tracing::warn!`; resolved `[ring.roots]` paths relative to config directory and enforced all 6 C1 startup validation rules.
+  - `services.rs` & `server.rs`: initialized `Option<Arc<RingRuntime>>` only when `cfg.ring.enabled`, added `workstation_user_id()`, wired `ring.startup().await` in both `start_embedded_daemon` and `run_daemon`, nested `/api/ring` behind `require_auth`, and extended `ApprovalDecisionBody` (`edits`, `exclude_ops`) + `post_approval` to forward `DecisionExtras` on Ring approvals while preserving legacy `{"allow": true}`.
+  - `ring_api.rs` & `lib.rs`: added `require_ring_enabled` middleware (`404 {"error":"ring_disabled"}` on all `/api/ring/*` routes when disabled) and endpoints `GET /config` (relative/labelled roots only, no absolute paths), `POST /runs` (`201` / `409 run_active` with `run_id`), `GET /runs`, `GET /runs/{run_id}`, `GET /runs/{run_id}/events` (SSE with `id: <seq>`, `after` / `Last-Event-ID` replay, 15s keep-alive, non-cancelling disconnect), `POST /runs/{run_id}/cancel`, `POST /runs/{run_id}/resume`, `GET /undo`, `POST /undo/{journal_id}`, `GET /recipes`.
+  - `sovereign.example.toml`: added documented `[ring]` section with `enabled = false`.
+- **Tests added (`crates/sovereign/tests/ring_api_tests.rs`):** 13 tests (`13 passed, 0 failed` in `0.90s`).
+- **Acceptance measured:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (`2.23s`, exit 0)
+  - `cargo test --workspace`: pass (`269 passed, 0 failed, 5 ignored` reported by `e2e.ps1`)
+  - `npm --prefix web-gui run build`: pass (`1.74s`, 61 modules)
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`244.69s`, `60.35s`, `60.86s`).
+- **Gaps / notes:** None for RING-03 scope. No `CONTRACTS.md` conflicts encountered.

@@ -1,0 +1,46 @@
+id = "file_trash"
+title = "Move files to quarantine"
+description = "Safely move unwanted files to Ring quarantine instead of permanent deletion."
+family = "files"
+priority = 50
+
+[match]
+any = ['\b(trash|delete|remove|discard|quarantine)\b']
+all = ['\b(files?|downloads|desktop|documents|duplicates?)\b']
+none = ['\bundo\b']
+verbs = ["trash", "delete", "remove", "discard", "quarantine"]
+examples = [
+  "Trash old log files in Downloads",
+  "Delete temporary files from Desktop",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder containing files to quarantine"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Only target files whose name contains this text"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find files to quarantine in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = false, limit = 200 }
+
+[[steps]]
+id = "trash"
+tool = "trash_files"
+title = "Move selected files to quarantine"
+args = { reason = "user requested cleanup" }
+fill = ["files"]
+hint = "Select only the file handles that match what the user asked to trash."
+context = ["scan.files"]
+
+[finish]
+summary = "Moved {{steps.trash.applied}} file(s) to quarantine."
+notify = true

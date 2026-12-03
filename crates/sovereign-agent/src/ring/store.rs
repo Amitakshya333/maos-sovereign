@@ -1,6 +1,6 @@
 use crate::ring::types::{
-    JournalKind, JournalOpRow, JournalRow, JournalStatus, OpKind, OpStatus, RingError, RingResult,
-    VPath,
+    now_utc_rfc3339, AutoApprove, JournalKind, JournalOpRow, JournalRow, JournalStatus, OpKind,
+    OpStatus, RingError, RingEvent, RingResult, RunMode, RunRow, RunStatus, VPath,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -348,6 +348,346 @@ impl RingStore {
         self.finalize_journal_status(journal_id, JournalStatus::Expired, None)
     }
 
+    pub fn insert_run(&self, run: &RunRow) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_runs (run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                run.run_id,
+                run.user_id,
+                run.client,
+                run.prompt,
+                run.mode.as_str(),
+                run.auto_approve.as_str(),
+                run.status.as_str(),
+                run.route_kind,
+                run.recipe_id,
+                run.parent_run_id,
+                run.depth as i64,
+                run.plan_json,
+                run.state_json,
+                run.summary,
+                run.created_at,
+                run.updated_at,
+                run.finished_at,
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn get_run(&self, run_id: &str) -> RingResult<Option<RunRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+             FROM ring_runs WHERE run_id = ?1",
+            params![run_id],
+            row_to_run,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn list_runs(
+        &self,
+        user_id: &str,
+        status: Option<RunStatus>,
+        limit: usize,
+    ) -> RingResult<Vec<RunRow>> {
+        let conn = self.lock()?;
+        let cap = limit.clamp(1, 100) as i64;
+        if let Some(st) = status {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+                     FROM ring_runs WHERE user_id = ?1 AND status = ?2
+                     ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+                )
+                .map_err(sql_err)?;
+            collect_runs(&mut stmt, params![user_id, st.as_str(), cap])
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+                     FROM ring_runs WHERE user_id = ?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+                )
+                .map_err(sql_err)?;
+            collect_runs(&mut stmt, params![user_id, cap])
+        }
+    }
+
+    pub fn find_active_run_for_user(&self, user_id: &str) -> RingResult<Option<RunRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+             FROM ring_runs
+             WHERE user_id = ?1 AND status IN ('running', 'waiting_approval')
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![user_id],
+            row_to_run,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn update_run_route(
+        &self,
+        run_id: &str,
+        route_kind: &str,
+        recipe_id: Option<&str>,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        conn.execute(
+            "UPDATE ring_runs SET route_kind = ?1, recipe_id = ?2, updated_at = ?3 WHERE run_id = ?4",
+            params![route_kind, recipe_id, now, run_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn update_run_status(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        summary: Option<&str>,
+        finished_at: Option<&str>,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        conn.execute(
+            "UPDATE ring_runs
+             SET status = ?1,
+                 summary = COALESCE(?2, summary),
+                 finished_at = COALESCE(?3, finished_at),
+                 updated_at = ?4
+             WHERE run_id = ?5",
+            params![status.as_str(), summary, finished_at, now, run_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn update_run_plan_and_state(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        plan_json: Option<&str>,
+        state_json: &str,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        conn.execute(
+            "UPDATE ring_runs
+             SET status = ?1,
+                 plan_json = COALESCE(?2, plan_json),
+                 state_json = ?3,
+                 updated_at = ?4
+             WHERE run_id = ?5",
+            params![status.as_str(), plan_json, state_json, now, run_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn append_event(
+        &self,
+        run_id: &str,
+        name: &str,
+        data: &serde_json::Value,
+    ) -> RingResult<RingEvent> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let ts = now_utc_rfc3339();
+        let next_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM ring_events WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        let data_json = serde_json::to_string(data)
+            .map_err(|e| RingError::internal(format!("failed serializing event: {e}")))?;
+        tx.execute(
+            "INSERT INTO ring_events (run_id, seq, ts, name, data_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![run_id, next_seq, ts, name, data_json],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(RingEvent {
+            seq: next_seq,
+            ts,
+            run_id: run_id.to_owned(),
+            event: name.to_owned(),
+            data: data.clone(),
+        })
+    }
+
+    /// Atomically persist run state + plan + `checkpoint` event in one transaction (CONTRACTS C9).
+    pub fn commit_checkpoint(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        plan_json: &str,
+        state_json: &str,
+        step_id: &str,
+    ) -> RingResult<RingEvent> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let ts = now_utc_rfc3339();
+
+        tx.execute(
+            "UPDATE ring_runs
+             SET status = ?1, plan_json = ?2, state_json = ?3, updated_at = ?4
+             WHERE run_id = ?5",
+            params![status.as_str(), plan_json, state_json, ts, run_id],
+        )
+        .map_err(sql_err)?;
+
+        let next_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM ring_events WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        let data = serde_json::json!({
+            "run_id": run_id,
+            "step_id": step_id,
+            "seq": next_seq,
+        });
+        let data_json = serde_json::to_string(&data)
+            .map_err(|e| RingError::internal(format!("failed serializing checkpoint: {e}")))?;
+        tx.execute(
+            "INSERT INTO ring_events (run_id, seq, ts, name, data_json) VALUES (?1, ?2, ?3, 'checkpoint', ?4)",
+            params![run_id, next_seq, ts, data_json],
+        )
+        .map_err(sql_err)?;
+
+        tx.commit().map_err(sql_err)?;
+        Ok(RingEvent {
+            seq: next_seq,
+            ts,
+            run_id: run_id.to_owned(),
+            event: "checkpoint".to_owned(),
+            data,
+        })
+    }
+
+    pub fn list_events_after(&self, run_id: &str, after_seq: i64) -> RingResult<Vec<RingEvent>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, ts, run_id, name, data_json
+                 FROM ring_events
+                 WHERE run_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![run_id, after_seq], |row| {
+                let seq: i64 = row.get(0)?;
+                let ts: String = row.get(1)?;
+                let run_id: String = row.get(2)?;
+                let event: String = row.get(3)?;
+                let data_json: String = row.get(4)?;
+                let data: serde_json::Value = serde_json::from_str(&data_json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok(RingEvent {
+                    seq,
+                    ts,
+                    run_id,
+                    event,
+                    data,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_interrupted_on_startup(&self) -> RingResult<Vec<String>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut stmt = tx
+            .prepare("SELECT run_id FROM ring_runs WHERE status IN ('running', 'waiting_approval')")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r.map_err(sql_err)?);
+        }
+        drop(stmt);
+        if !ids.is_empty() {
+            let now = now_utc_rfc3339();
+            tx.execute(
+                "UPDATE ring_runs SET status = 'interrupted', updated_at = ?1
+                 WHERE status IN ('running', 'waiting_approval')",
+                params![now],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(ids)
+    }
+
+    pub fn list_memory_rows(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> RingResult<Vec<(String, String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, key, value FROM ring_memory
+                 WHERE user_id = ?1
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_undoable_journals_for_run(&self, run_id: &str) -> RingResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT journal_id FROM ring_journal
+                 WHERE run_id = ?1 AND status IN ('applied', 'partial')
+                 ORDER BY created_at DESC, rowid DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![run_id], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
     fn lock(&self) -> RingResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
@@ -446,6 +786,55 @@ fn row_to_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalOpRow> {
         sha256: row.get(8)?,
         status,
         error: row.get(10)?,
+    })
+}
+
+fn collect_runs<P: rusqlite::Params>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: P,
+) -> RingResult<Vec<RunRow>> {
+    let rows = stmt.query_map(params, row_to_run).map_err(sql_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(sql_err)?);
+    }
+    Ok(out)
+}
+
+fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
+    let mode_str: String = row.get(4)?;
+    let auto_str: String = row.get(5)?;
+    let status_str: String = row.get(6)?;
+    let depth_raw: i64 = row.get(10)?;
+
+    let mode = RunMode::from_db(&mode_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let auto_approve = AutoApprove::from_db(&auto_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let status = RunStatus::from_db(&status_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(RunRow {
+        run_id: row.get(0)?,
+        user_id: row.get(1)?,
+        client: row.get(2)?,
+        prompt: row.get(3)?,
+        mode,
+        auto_approve,
+        status,
+        route_kind: row.get(7)?,
+        recipe_id: row.get(8)?,
+        parent_run_id: row.get(9)?,
+        depth: depth_raw.max(0) as u32,
+        plan_json: row.get(11)?,
+        state_json: row.get(12)?,
+        summary: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+        finished_at: row.get(16)?,
     })
 }
 
