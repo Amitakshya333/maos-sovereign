@@ -1291,3 +1291,80 @@ async fn fill_context_lists_20_files_one_per_line_without_1500_char_truncation()
         "missing 20th file in fill context:\n{fill_user_msg}"
     );
 }
+
+#[tokio::test]
+async fn file_find_filters_by_file_type_and_summarizes_with_call_prose() {
+    let env = HarnessEnv::new();
+    fs::write(env.downloads.join("report.pdf"), b"pdf").unwrap();
+    fs::write(env.downloads.join("notes.txt"), b"txt").unwrap();
+
+    // Case 1: file_type = "pdf" -> search_files receives types=["pdf"] and call_prose runs.
+    let llm_pdf = Arc::new(ScriptedLlm::new(vec![
+        json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_contains": null, "file_type": "pdf" }).to_string(),
+        "Found report.pdf in downloads:/.".to_owned(),
+    ]));
+    let rt1 = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        llm_pdf.clone(),
+        Arc::new(MemAuditSink::new()),
+        30,
+    );
+    let run1 = rt1
+        .start_run(default_start_run("Find all PDF files in Downloads."))
+        .unwrap();
+    let ev1 = collect_events_auto_approve(&rt1, &run1, None).await;
+    let done1 = ev1.last().unwrap();
+    assert_eq!(done1.data["status"], json!("completed"));
+    assert_eq!(
+        done1.data["summary"],
+        json!("Found report.pdf in downloads:/.")
+    );
+    assert!(ev1.iter().any(|e| e.event == "token"));
+    let tc1 = ev1
+        .iter()
+        .find(|e| e.event == "tool_call" && e.data["name"] == json!("search_files"))
+        .unwrap();
+    assert_eq!(tc1.data["arguments"]["types"], json!(["pdf"]));
+    let sr1 = ev1
+        .iter()
+        .find(|e| e.event == "step_result" && e.data["step_id"] == json!("a.scan"))
+        .unwrap();
+    assert_eq!(sr1.data["output_preview"]["count"], json!(1));
+    assert_eq!(
+        sr1.data["output_preview"]["files"][0]["name"],
+        json!("report.pdf")
+    );
+    assert_eq!(llm_pdf.requests().len(), 3);
+
+    // Case 2: file_type = null -> search_files receives types=[] and matches both files.
+    let llm_all = Arc::new(ScriptedLlm::new(vec![
+        json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_contains": null, "file_type": null }).to_string(),
+        "Found notes.txt and report.pdf in downloads:/.".to_owned(),
+    ]));
+    let rt2 = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        llm_all.clone(),
+        Arc::new(MemAuditSink::new()),
+        30,
+    );
+    let run2 = rt2
+        .start_run(default_start_run("Find all files in Downloads."))
+        .unwrap();
+    let ev2 = collect_events_auto_approve(&rt2, &run2, None).await;
+    assert_eq!(ev2.last().unwrap().data["status"], json!("completed"));
+    let tc2 = ev2
+        .iter()
+        .find(|e| e.event == "tool_call" && e.data["name"] == json!("search_files"))
+        .unwrap();
+    assert_eq!(tc2.data["arguments"]["types"], json!([]));
+    let sr2 = ev2
+        .iter()
+        .find(|e| e.event == "step_result" && e.data["step_id"] == json!("a.scan"))
+        .unwrap();
+    assert_eq!(sr2.data["output_preview"]["count"], json!(2));
+    assert_eq!(llm_all.requests().len(), 3);
+}
