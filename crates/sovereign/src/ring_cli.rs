@@ -1,0 +1,2116 @@
+use crate::config::SovereignConfig;
+use crate::server::EmbeddedDaemon;
+use crate::tui::app::connect_or_start_daemon;
+use crate::tui::client::{encode_query_component, NetmonInfo, SseFrameDecoder};
+use crate::tui::TuiOptions;
+use clap::{Args, Subcommand};
+use console::{style, Term};
+use futures_util::StreamExt;
+use reqwest::StatusCode;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sovereign_agent::ring::{
+    FileOpPreviewItem, FileOpsPreview, OpKind, Plan, PlanStep, PreviewConflict, StepStatus, Tier,
+};
+use sovereign_types::NetStatus;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct RingArgs {
+    /// The task, in plain words. Omit to start interactive mode.
+    pub prompt: Option<String>,
+    /// Dry-run mode: execute reads and print action previews without changing files or sending mail.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Auto-allow approvals of tier `safe` only (never covers `confirm` or `strict`).
+    #[arg(long)]
+    pub yes_safe: bool,
+    /// Emit NDJSON events on stdout and read JSON approval decisions from stdin.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Attach virtual path(s) to the prompt (repeatable, e.g. downloads:/notes.txt).
+    #[arg(long = "attach")]
+    pub attachments: Vec<String>,
+    /// Start the run and exit 0 immediately (requires a separately running daemon to outlive the CLI).
+    #[arg(long)]
+    pub no_wait: bool,
+    /// Attach to an existing daemon URL (e.g. http://127.0.0.1:7341).
+    #[arg(long, global = true)]
+    pub url: Option<String>,
+    /// Override daemon Bearer token (defaults to MAOS_SOVEREIGN_TOKEN or <data_dir>/daemon.token).
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+    /// Override listening/target port.
+    #[arg(long, global = true)]
+    pub port: Option<u16>,
+    /// Connect only; do not auto-start an embedded daemon if offline.
+    #[arg(long, global = true)]
+    pub connect_only: bool,
+    #[command(subcommand)]
+    pub action: Option<RingAction>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RingAction {
+    /// List recent Ring runs.
+    Runs {
+        /// Maximum number of runs to return (1..100).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show the status, plan, and summary of a run (and optionally download artifacts).
+    Show {
+        /// Run identifier (e.g. rr_...).
+        run_id: String,
+        /// Directory in which to save run artifacts without overwriting existing files.
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
+    /// Attach to a running or finished Ring run's event stream.
+    Attach {
+        /// Run identifier (e.g. rr_...).
+        run_id: String,
+    },
+    /// Resume an interrupted Ring run.
+    Resume {
+        /// Run identifier (e.g. rr_...).
+        run_id: String,
+    },
+    /// Cancel an active Ring run.
+    Cancel {
+        /// Run identifier (e.g. rr_...).
+        run_id: String,
+    },
+    /// Undo a file journal (defaults to the newest undoable journal).
+    Undo {
+        /// Optional journal identifier (e.g. jr_...).
+        journal_id: Option<String>,
+    },
+    /// List loaded Ring recipes.
+    Recipes,
+}
+
+#[derive(Clone)]
+struct RingHttp {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+    stream_http: reqwest::Client,
+}
+
+impl RingHttp {
+    fn new(base_url: String, token: String) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("failed to build SSE HTTP client: {e}"))?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            token,
+            http,
+            stream_http,
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    async fn get_value(&self, path: &str, auth: bool) -> Result<(StatusCode, Value), HttpErr> {
+        let mut req = self.http.get(self.url(path));
+        if auth && !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HttpErr::Transport(e.to_string()))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        Ok((status, val))
+    }
+
+    async fn post_json(&self, path: &str, body: Value) -> Result<(StatusCode, Value), HttpErr> {
+        let mut req = self.http.post(self.url(path)).json(&body);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HttpErr::Transport(e.to_string()))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        Ok((status, val))
+    }
+
+    async fn open_sse(&self, run_id: &str, after: i64) -> Result<reqwest::Response, HttpErr> {
+        let path = format!(
+            "/api/ring/runs/{}/events?after={after}",
+            encode_query_component(run_id)
+        );
+        let mut req = self.stream_http.get(self.url(&path));
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HttpErr::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let val =
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            return Err(HttpErr::Status(status, val));
+        }
+        Ok(resp)
+    }
+
+    async fn fetch_netmon(&self) -> Option<NetmonInfo> {
+        let (status, val) = self.get_value("/api/netmon", true).await.ok()?;
+        if !status.is_success() {
+            return None;
+        }
+        serde_json::from_value(val).ok()
+    }
+
+    async fn download_artifact(&self, id: &str) -> Result<(String, Vec<u8>), String> {
+        let path = format!("/api/artifacts/{}", encode_query_component(id));
+        let mut req = self.http.get(self.url(&path));
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("artifact download failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("HTTP {}: {text}", status.as_u16()));
+        }
+        let filename = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(parse_content_disposition_filename)
+            .unwrap_or_else(|| format!("{id}.bin"));
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("artifact read failed: {e}"))?
+            .to_vec();
+        Ok((filename, bytes))
+    }
+}
+
+enum HttpErr {
+    Transport(String),
+    Status(StatusCode, Value),
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("filename=") {
+            let unquoted = rest.trim_matches('"').trim();
+            if let Some(name) = Path::new(unquoted).file_name().and_then(|s| s.to_str()) {
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+struct RingSseDecoder {
+    inner: SseFrameDecoder,
+    line_buf: Vec<u8>,
+    cur_id: Option<i64>,
+    saw_data: bool,
+    id_queue: VecDeque<Option<i64>>,
+}
+
+impl RingSseDecoder {
+    fn new() -> Self {
+        Self {
+            inner: SseFrameDecoder::default(),
+            line_buf: Vec::new(),
+            cur_id: None,
+            saw_data: false,
+            id_queue: VecDeque::new(),
+        }
+    }
+
+    fn scan_line(&mut self, line: &str) {
+        if line.is_empty() {
+            if self.saw_data {
+                self.id_queue.push_back(self.cur_id.take());
+                self.saw_data = false;
+            } else {
+                self.cur_id = None;
+            }
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("id:") {
+            self.cur_id = rest.trim().parse::<i64>().ok();
+        } else if line.starts_with("data:") {
+            self.saw_data = true;
+        }
+    }
+
+    fn push_chunk(&mut self, bytes: &[u8]) -> Vec<(Option<i64>, String, Value)> {
+        self.line_buf.extend_from_slice(bytes);
+        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.line_buf.drain(..=pos).collect();
+            if line_bytes.ends_with(b"\n") {
+                line_bytes.pop();
+            }
+            if line_bytes.ends_with(b"\r") {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes).into_owned();
+            self.scan_line(&line);
+        }
+
+        let frames = self.inner.push_chunk(bytes);
+        self.pair_frames(frames)
+    }
+
+    fn finish(&mut self) -> Vec<(Option<i64>, String, Value)> {
+        if !self.line_buf.is_empty() {
+            let mut rem = std::mem::take(&mut self.line_buf);
+            if rem.ends_with(b"\r") {
+                rem.pop();
+            }
+            let line = String::from_utf8_lossy(&rem).into_owned();
+            self.scan_line(&line);
+        }
+        if self.saw_data {
+            self.id_queue.push_back(self.cur_id.take());
+            self.saw_data = false;
+        }
+        let frames = self.inner.finish();
+        self.pair_frames(frames)
+    }
+
+    fn pair_frames(&mut self, frames: Vec<(String, String)>) -> Vec<(Option<i64>, String, Value)> {
+        let mut out = Vec::with_capacity(frames.len());
+        for (ev, data) in frames {
+            let seq = self.id_queue.pop_front().flatten();
+            let val =
+                serde_json::from_str::<Value>(&data).unwrap_or_else(|_| json!({ "raw": data }));
+            out.push((seq, ev, val));
+        }
+        out
+    }
+}
+
+fn resolve_cli_token(cfg: &SovereignConfig, explicit: Option<&str>) -> String {
+    let from_env = std::env::var("MAOS_SOVEREIGN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let from_file = std::fs::read_to_string(cfg.token_path())
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(from_env)
+        .or(from_file)
+        .unwrap_or_default()
+}
+
+pub async fn run_ring_cli(cfg: SovereignConfig, args: RingArgs) -> ExitCode {
+    let tui_opts = TuiOptions {
+        url: args.url.clone(),
+        token: args.token.clone(),
+        port: args.port,
+        connect_only: args.connect_only,
+        bot: "lead".to_owned(),
+        auto_approve: false,
+    };
+
+    let (client, embedded) = match connect_or_start_daemon(&cfg, &tui_opts).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("Connection error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (base_url, token) = if let Some(ref d) = embedded {
+        (d.base_url.clone(), d.token.clone())
+    } else {
+        (
+            client.base_url().to_owned(),
+            resolve_cli_token(&cfg, args.token.as_deref()),
+        )
+    };
+
+    let http = match RingHttp::new(base_url, token) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("Client error: {err}");
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+    };
+
+    match http.get_value("/api/health", false).await {
+        Ok((st, _)) if st.is_success() => {}
+        Ok((st, val)) => {
+            eprintln!("Daemon health check failed (HTTP {}): {}", st.as_u16(), val);
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+        Err(HttpErr::Transport(e)) => {
+            eprintln!("Daemon unreachable: {e}");
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+        Err(HttpErr::Status(st, val)) => {
+            eprintln!("Daemon error (HTTP {}): {}", st.as_u16(), val);
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+    }
+
+    let ring_cfg = match http.get_value("/api/ring/config", true).await {
+        Ok((StatusCode::OK, val)) => val,
+        Ok((StatusCode::NOT_FOUND, val))
+            if val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(|s| s.contains("ring_disabled"))
+                .unwrap_or(false) =>
+        {
+            eprintln!(
+                "MAOS Ring is switched off. Set [ring] enabled = true in sovereign.toml and restart the daemon."
+            );
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+        Ok((StatusCode::UNAUTHORIZED, _)) => {
+            eprintln!("Unauthorized: missing or invalid daemon Bearer token.");
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+        Ok((st, val)) => {
+            eprintln!(
+                "Failed to load Ring config (HTTP {}): {}",
+                st.as_u16(),
+                extract_error_msg(&val)
+            );
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+        Err(HttpErr::Transport(e)) => {
+            eprintln!("Daemon unreachable: {e}");
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+        Err(HttpErr::Status(st, val)) => {
+            eprintln!("Ring config error (HTTP {}): {}", st.as_u16(), val);
+            shutdown_embedded(embedded).await;
+            return ExitCode::from(2);
+        }
+    };
+
+    let user = ring_cfg
+        .get("user")
+        .and_then(|v| v.as_str())
+        .unwrap_or("local:unknown")
+        .to_owned();
+
+    let (code, wait_run_id) = match args.action.clone() {
+        Some(action) => dispatch_subcommand(&http, action, args.json, &user).await,
+        None => {
+            let stdin_tty = io::stdin().is_terminal();
+            if args.prompt.is_none() && stdin_tty {
+                run_interactive_loop(&http, &args, &user).await
+            } else {
+                let prompt = match resolve_one_shot_prompt(args.prompt.clone(), stdin_tty) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        shutdown_embedded(embedded).await;
+                        return ExitCode::from(2);
+                    }
+                };
+                let pre_eof = args.prompt.is_none() && !stdin_tty;
+                run_prompt(&http, &prompt, &args, &user, pre_eof).await
+            }
+        }
+    };
+
+    if let Some(ref run_id) = wait_run_id {
+        if embedded.is_some() {
+            eprintln!("the run needs a running daemon; keeping it alive until the run ends");
+            wait_for_run_terminal(&http, run_id).await;
+        }
+    }
+
+    shutdown_embedded(embedded).await;
+    code
+}
+
+async fn shutdown_embedded(embedded: Option<EmbeddedDaemon>) {
+    if let Some(d) = embedded {
+        d.shutdown().await;
+    }
+}
+
+async fn wait_for_run_terminal(http: &RingHttp, run_id: &str) {
+    loop {
+        match http
+            .get_value(
+                &format!("/api/ring/runs/{}", encode_query_component(run_id)),
+                true,
+            )
+            .await
+        {
+            Ok((StatusCode::OK, val)) => {
+                let st = val["run"]["status"].as_str().unwrap_or("");
+                if !matches!(st, "running" | "waiting_approval") {
+                    break;
+                }
+            }
+            _ => break,
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn resolve_one_shot_prompt(explicit: Option<String>, stdin_tty: bool) -> Result<String, String> {
+    let raw = match explicit {
+        Some(p) => p,
+        None => {
+            if stdin_tty {
+                return Err("usage error: missing prompt".to_owned());
+            }
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("failed to read stdin prompt: {e}"))?;
+            buf
+        }
+    };
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("usage error: prompt is empty".to_owned());
+    }
+    if trimmed.chars().count() > 4000 {
+        return Err("usage error: prompt exceeds 4000 characters".to_owned());
+    }
+    Ok(trimmed)
+}
+
+async fn dispatch_subcommand(
+    http: &RingHttp,
+    action: RingAction,
+    json_mode: bool,
+    user: &str,
+) -> (ExitCode, Option<String>) {
+    match action {
+        RingAction::Runs { limit } => {
+            let clamped = limit.clamp(1, 100);
+            match http
+                .get_value(&format!("/api/ring/runs?limit={clamped}"), true)
+                .await
+            {
+                Ok((StatusCode::OK, val)) => {
+                    if json_mode {
+                        println!("{val}");
+                    } else if let Some(runs) = val["runs"].as_array() {
+                        if runs.is_empty() {
+                            println!("No runs.");
+                        } else {
+                            for r in runs {
+                                let id = r["run_id"].as_str().unwrap_or("");
+                                let st = r["status"].as_str().unwrap_or("");
+                                let p: String = r["prompt"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(60)
+                                    .collect();
+                                println!("{id}  {st:<16}  {p}");
+                            }
+                        }
+                    }
+                    (ExitCode::SUCCESS, None)
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("runs", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
+        RingAction::Show { run_id, save } => {
+            let path = format!("/api/ring/runs/{}", encode_query_component(&run_id));
+            match http.get_value(&path, true).await {
+                Ok((StatusCode::OK, val)) => {
+                    if let Some(ref dir) = save {
+                        if !dir.is_dir() {
+                            eprintln!("--save directory does not exist: {}", dir.display());
+                            return (ExitCode::from(2), None);
+                        }
+                        if let Some(arts) = val["artifacts"].as_array() {
+                            for art in arts {
+                                if let Some(id) = art["id"].as_str() {
+                                    match http.download_artifact(id).await {
+                                        Ok((fname, bytes)) => {
+                                            let dest = unique_save_path(dir, &fname);
+                                            if let Err(err) = std::fs::write(&dest, bytes) {
+                                                eprintln!(
+                                                    "Failed writing {}: {err}",
+                                                    dest.display()
+                                                );
+                                                return (ExitCode::from(1), None);
+                                            }
+                                            if !json_mode {
+                                                println!("saved: {}", dest.display());
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!("Failed downloading {id}: {err}");
+                                            return (ExitCode::from(1), None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if json_mode {
+                        println!("{val}");
+                    } else {
+                        print_run_snapshot(&val, user);
+                    }
+                    (ExitCode::SUCCESS, None)
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("show", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
+        RingAction::Attach { run_id } => {
+            let path = format!("/api/ring/runs/{}", encode_query_component(&run_id));
+            let is_dry = match http.get_value(&path, true).await {
+                Ok((StatusCode::OK, val)) => {
+                    let st = val["run"]["status"].as_str().unwrap_or("");
+                    if st == "running" || st == "waiting_approval" {
+                        false
+                    } else {
+                        val["plan"]["mode"].as_str() == Some("dry_run")
+                    }
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    return (ExitCode::from(1), None);
+                }
+                Err(e) => {
+                    report_http_err("attach", e);
+                    return (ExitCode::from(1), None);
+                }
+            };
+            follow_run(http, &run_id, user, json_mode, false, is_dry, false).await
+        }
+        RingAction::Resume { run_id } => {
+            let path = format!("/api/ring/runs/{}/resume", encode_query_component(&run_id));
+            match http.post_json(&path, json!({})).await {
+                Ok((StatusCode::OK, _)) => {
+                    follow_run(http, &run_id, user, json_mode, false, false, false).await
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("resume", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
+        RingAction::Cancel { run_id } => {
+            let path = format!("/api/ring/runs/{}/cancel", encode_query_component(&run_id));
+            match http.post_json(&path, json!({})).await {
+                Ok((StatusCode::OK, val)) => {
+                    if json_mode {
+                        println!("{val}");
+                    } else {
+                        println!("cancelled {run_id}");
+                    }
+                    (ExitCode::SUCCESS, None)
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("cancel", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
+        RingAction::Undo { journal_id } => {
+            let target_id = match journal_id {
+                Some(id) => id,
+                None => match http.get_value("/api/ring/undo", true).await {
+                    Ok((StatusCode::OK, val)) => {
+                        match val["journals"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|j| j["journal_id"].as_str())
+                        {
+                            Some(id) => id.to_owned(),
+                            None => {
+                                if json_mode {
+                                    println!(
+                                        "{}",
+                                        json!({ "ok": true, "undone": 0, "failed": [] })
+                                    );
+                                } else {
+                                    println!("Nothing to undo.");
+                                }
+                                return (ExitCode::SUCCESS, None);
+                            }
+                        }
+                    }
+                    Ok((st, val)) => {
+                        eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                        return (ExitCode::from(1), None);
+                    }
+                    Err(e) => {
+                        report_http_err("undo", e);
+                        return (ExitCode::from(1), None);
+                    }
+                },
+            };
+
+            let path = format!("/api/ring/undo/{}", encode_query_component(&target_id));
+            match http.post_json(&path, json!({})).await {
+                Ok((StatusCode::OK, val)) => {
+                    if json_mode {
+                        println!("{val}");
+                    } else {
+                        let undone = val["undone"].as_u64().unwrap_or(0);
+                        let failed = val["failed"].as_array().map(|a| a.len()).unwrap_or(0);
+                        if failed > 0 {
+                            println!("Undone: {undone} item(s) restored, {failed} failed.");
+                        } else {
+                            println!("Undone: {undone} item(s) restored.");
+                        }
+                    }
+                    (ExitCode::SUCCESS, None)
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("undo", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
+        RingAction::Recipes => match http.get_value("/api/ring/recipes", true).await {
+            Ok((StatusCode::OK, val)) => {
+                if json_mode {
+                    println!("{val}");
+                } else if let Some(list) = val["recipes"].as_array() {
+                    for r in list {
+                        let id = r["id"].as_str().unwrap_or("");
+                        let desc = r["description"].as_str().unwrap_or("");
+                        let ex = r["examples"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if ex.is_empty() {
+                            println!("{id:<16}  {desc}");
+                        } else {
+                            println!("{id:<16}  {desc}  (e.g. \"{ex}\")");
+                        }
+                    }
+                }
+                (ExitCode::SUCCESS, None)
+            }
+            Ok((st, val)) => {
+                eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                (ExitCode::from(1), None)
+            }
+            Err(e) => {
+                report_http_err("recipes", e);
+                (ExitCode::from(1), None)
+            }
+        },
+    }
+}
+
+async fn run_prompt(
+    http: &RingHttp,
+    prompt: &str,
+    args: &RingArgs,
+    user: &str,
+    stdin_already_consumed: bool,
+) -> (ExitCode, Option<String>) {
+    let mode = if args.dry_run { "dry_run" } else { "run" };
+    let auto_approve = if args.yes_safe { "safe" } else { "none" };
+    let body = json!({
+        "prompt": prompt,
+        "attachments": args.attachments,
+        "mode": mode,
+        "auto_approve": auto_approve,
+        "client": "cli",
+    });
+
+    let run_id = match http.post_json("/api/ring/runs", body).await {
+        Ok((StatusCode::CREATED, val)) => match val["run_id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => {
+                eprintln!("Daemon returned malformed run response: {val}");
+                return (ExitCode::from(1), None);
+            }
+        },
+        Ok((StatusCode::SERVICE_UNAVAILABLE, val)) => {
+            eprintln!("Unavailable: {}", extract_error_msg(&val));
+            return (ExitCode::from(2), None);
+        }
+        Ok((StatusCode::BAD_REQUEST, val)) => {
+            eprintln!("Invalid input: {}", extract_error_msg(&val));
+            return (ExitCode::from(2), None);
+        }
+        Ok((StatusCode::CONFLICT, val)) => {
+            let active_id = val["run_id"].as_str().unwrap_or("unknown");
+            eprintln!(
+                "Another run is active ({active_id}): {}. Use `sovereign ring attach {active_id}` or `sovereign ring cancel {active_id}`.",
+                extract_error_msg(&val)
+            );
+            return (ExitCode::from(1), None);
+        }
+        Ok((st, val)) => {
+            eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+            return (ExitCode::from(1), None);
+        }
+        Err(e) => {
+            report_http_err("start run", e);
+            return (ExitCode::from(2), None);
+        }
+    };
+
+    if args.no_wait {
+        if args.json {
+            println!("{}", json!({ "run_id": run_id }));
+        } else {
+            println!("ring {run_id} · {user} · air-gapped");
+        }
+        return (ExitCode::SUCCESS, Some(run_id));
+    }
+
+    follow_run(
+        http,
+        &run_id,
+        user,
+        args.json,
+        args.yes_safe,
+        args.dry_run,
+        stdin_already_consumed,
+    )
+    .await
+}
+
+async fn run_interactive_loop(
+    http: &RingHttp,
+    args: &RingArgs,
+    user: &str,
+) -> (ExitCode, Option<String>) {
+    let mut dry_run = args.dry_run;
+    println!("MAOS Ring · {user} · air-gapped · type /help");
+
+    if let Ok((StatusCode::OK, val)) = http.get_value("/api/ring/runs?limit=1", true).await {
+        if let Some(first) = val["runs"].as_array().and_then(|a| a.first()) {
+            if first["status"].as_str() == Some("interrupted") {
+                let id = first["run_id"].as_str().unwrap_or("");
+                let clipped: String = first["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect();
+                println!("1 interrupted run: {id} \"{clipped}\" — /resume {id} to continue");
+            }
+        }
+    }
+
+    let term = Term::stdout();
+    loop {
+        let prompt_str = if dry_run { "ring(dry)> " } else { "ring> " };
+        print!("{prompt_str}");
+        let _ = io::stdout().flush();
+
+        let line = match term.read_line() {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            "/quit" | "/exit" => break,
+            "/help" => {
+                println!(
+                    "Commands: /help  /runs  /show <run_id>  /undo [journal_id]  /resume <run_id>  /recipes  /dry on|off  /quit"
+                );
+            }
+            "/dry on" => {
+                dry_run = true;
+                println!("dry-run enabled");
+            }
+            "/dry off" => {
+                dry_run = false;
+                println!("dry-run disabled");
+            }
+            "/runs" => {
+                let _ =
+                    dispatch_subcommand(http, RingAction::Runs { limit: 10 }, false, user).await;
+            }
+            "/recipes" => {
+                let _ = dispatch_subcommand(http, RingAction::Recipes, false, user).await;
+            }
+            _ if trimmed == "/undo" || trimmed.starts_with("/undo ") => {
+                let jid = trimmed
+                    .strip_prefix("/undo")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let _ =
+                    dispatch_subcommand(http, RingAction::Undo { journal_id: jid }, false, user)
+                        .await;
+            }
+            _ if trimmed.starts_with("/show ") => {
+                let id = trimmed["/show ".len()..].trim().to_owned();
+                if !id.is_empty() {
+                    let _ = dispatch_subcommand(
+                        http,
+                        RingAction::Show {
+                            run_id: id,
+                            save: None,
+                        },
+                        false,
+                        user,
+                    )
+                    .await;
+                }
+            }
+            _ if trimmed.starts_with("/resume ") => {
+                let id = trimmed["/resume ".len()..].trim().to_owned();
+                if !id.is_empty() {
+                    let _ =
+                        dispatch_subcommand(http, RingAction::Resume { run_id: id }, false, user)
+                            .await;
+                }
+            }
+            text => {
+                let mut turn_args = args.clone();
+                turn_args.dry_run = dry_run;
+                turn_args.no_wait = false;
+                let _ = run_prompt(http, text, &turn_args, user, false).await;
+            }
+        }
+    }
+    (ExitCode::SUCCESS, None)
+}
+
+#[derive(Debug, Deserialize)]
+struct StdinApprovalCmd {
+    approve: String,
+    allow: bool,
+    #[serde(default)]
+    exclude_ops: Vec<usize>,
+    #[serde(default)]
+    edits: Option<Value>,
+}
+
+struct ApprovalTaskResult {
+    approval_id: String,
+    allow: bool,
+    exclude_ops: Vec<usize>,
+    edits: Option<Value>,
+    send_delay_secs: Option<u64>,
+}
+
+async fn follow_run(
+    http: &RingHttp,
+    run_id: &str,
+    user: &str,
+    json_mode: bool,
+    yes_safe: bool,
+    dry_run: bool,
+    stdin_already_consumed: bool,
+) -> (ExitCode, Option<String>) {
+    let stdin_is_tty = io::stdin().is_terminal();
+    let stdout_is_tty = Term::stdout().is_term();
+
+    let mut json_stdin_rx: Option<mpsc::UnboundedReceiver<Option<Result<String, String>>>> = None;
+    let mut json_stdin_eof = stdin_already_consumed;
+    if json_mode && !stdin_already_consumed {
+        let (tx, rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(Some(Ok(l))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Some(Err(e.to_string())));
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(None);
+        });
+        json_stdin_rx = Some(rx);
+    }
+
+    let mut last_seq: i64 = 0;
+    let mut reconnect_attempts = 0u8;
+    let mut decoder = RingSseDecoder::new();
+    let mut saw_terminal = false;
+    let mut final_exit = ExitCode::SUCCESS;
+
+    let mut step_index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut step_title_by_id: HashMap<String, String> = HashMap::new();
+    let mut step_tool_by_id: HashMap<String, String> = HashMap::new();
+    let mut header_printed = false;
+    let mut answer_started = false;
+    let mut pending_approvals: HashSet<String> = HashSet::new();
+    let mut ctrl_c_count = 0u8;
+    let mut pending_strict_delay: Option<u64> = None;
+
+    let (apr_done_tx, mut apr_done_rx) = mpsc::unbounded_channel::<ApprovalTaskResult>();
+    let mut active_prompt_abort: Option<tokio::task::AbortHandle> = None;
+
+    'reconnect: loop {
+        let resp = match http.open_sse(run_id, last_seq).await {
+            Ok(r) => {
+                reconnect_attempts = 0;
+                r
+            }
+            Err(HttpErr::Status(st, val)) => {
+                eprintln!(
+                    "Stream error ({}): {}",
+                    st.as_u16(),
+                    extract_error_msg(&val)
+                );
+                return (ExitCode::from(1), None);
+            }
+            Err(HttpErr::Transport(_)) => {
+                reconnect_attempts += 1;
+                if reconnect_attempts > 3 {
+                    eprintln!("lost the daemon");
+                    return (ExitCode::from(1), None);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue 'reconnect;
+            }
+        };
+
+        let mut byte_stream = resp.bytes_stream();
+
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    ctrl_c_count = ctrl_c_count.saturating_add(1);
+                    if ctrl_c_count == 1 {
+                        if !json_mode {
+                            println!("\ncancelling…");
+                        }
+                        let cancel_path = format!("/api/ring/runs/{}/cancel", encode_query_component(run_id));
+                        let _ = http.post_json(&cancel_path, json!({})).await;
+                    } else {
+                        return (ExitCode::from(130), None);
+                    }
+                }
+                Some(res) = apr_done_rx.recv() => {
+                    active_prompt_abort = None;
+                    if pending_approvals.remove(&res.approval_id) {
+                        if res.allow {
+                            pending_strict_delay = res.send_delay_secs;
+                        }
+                        let mut body = json!({ "allow": res.allow });
+                        if !res.exclude_ops.is_empty() {
+                            body["exclude_ops"] = json!(res.exclude_ops);
+                        }
+                        if let Some(edits) = res.edits {
+                            body["edits"] = edits;
+                        }
+                        let path = format!("/api/approvals/{}", encode_query_component(&res.approval_id));
+                        if let Err(e) = http.post_json(&path, body).await {
+                            report_http_err("approval", e);
+                        }
+                    }
+                }
+                stdin_msg = async {
+                    match json_stdin_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match stdin_msg {
+                        Some(Some(Ok(line))) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match serde_json::from_str::<StdinApprovalCmd>(trimmed) {
+                                Ok(cmd) => {
+                                    if !pending_approvals.contains(&cmd.approve) {
+                                        eprintln!("Unknown or non-pending approval id: {}", cmd.approve);
+                                        continue;
+                                    }
+                                    pending_approvals.remove(&cmd.approve);
+                                    let mut body = json!({ "allow": cmd.allow });
+                                    if !cmd.exclude_ops.is_empty() {
+                                        body["exclude_ops"] = json!(cmd.exclude_ops);
+                                    }
+                                    if let Some(edits) = cmd.edits {
+                                        body["edits"] = edits;
+                                    }
+                                    let path = format!("/api/approvals/{}", encode_query_component(&cmd.approve));
+                                    if let Err(e) = http.post_json(&path, body).await {
+                                        report_http_err("approval", e);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("Invalid JSON approval on stdin: {e}");
+                                }
+                            }
+                        }
+                        Some(Some(Err(e))) => {
+                            eprintln!("Stdin read error: {e}");
+                            json_stdin_eof = true;
+                            json_stdin_rx = None;
+                        }
+                        Some(None) | None => {
+                            json_stdin_eof = true;
+                            json_stdin_rx = None;
+                            let to_deny: Vec<String> = pending_approvals.drain().collect();
+                            for id in to_deny {
+                                let path = format!("/api/approvals/{}", encode_query_component(&id));
+                                let _ = http.post_json(&path, json!({ "allow": false })).await;
+                            }
+                        }
+                    }
+                }
+                maybe_chunk = byte_stream.next() => {
+                    match maybe_chunk {
+                        Some(Ok(bytes)) => {
+                            let frames = decoder.push_chunk(&bytes);
+                            for (seq, ev, data) in frames {
+                                if let Some(s) = seq {
+                                    last_seq = last_seq.max(s);
+                                }
+                                if json_mode {
+                                    println!("{}", json!({ "seq": seq, "event": ev, "data": data }));
+                                    let _ = io::stdout().flush();
+                                } else {
+                                    handle_human_event(
+                                        &ev,
+                                        &data,
+                                        user,
+                                        stdout_is_tty,
+                                        dry_run,
+                                        http,
+                                        &mut header_printed,
+                                        &mut answer_started,
+                                        &mut step_index_by_id,
+                                        &mut step_title_by_id,
+                                        &mut step_tool_by_id,
+                                        &mut pending_strict_delay,
+                                    ).await;
+                                }
+
+                                match ev.as_str() {
+                                    "approval_required" => {
+                                        if let Some(apr_id) = data["id"].as_str().map(str::to_owned) {
+                                            pending_approvals.insert(apr_id.clone());
+                                            if json_mode {
+                                                if json_stdin_eof {
+                                                    pending_approvals.remove(&apr_id);
+                                                    let path = format!("/api/approvals/{}", encode_query_component(&apr_id));
+                                                    let _ = http.post_json(&path, json!({ "allow": false })).await;
+                                                }
+                                            } else if !stdin_is_tty {
+                                                let tool = data["tool"].as_str().unwrap_or("");
+                                                pending_approvals.remove(&apr_id);
+                                                println!("denied (no terminal): {tool}");
+                                                let path = format!("/api/approvals/{}", encode_query_component(&apr_id));
+                                                let _ = http.post_json(&path, json!({ "allow": false })).await;
+                                            } else {
+                                                let data_clone = data.clone();
+                                                let tx = apr_done_tx.clone();
+                                                let handle = tokio::task::spawn_blocking(move || {
+                                                    let res = prompt_user_for_approval(&data_clone, stdout_is_tty);
+                                                    let _ = tx.send(res);
+                                                });
+                                                active_prompt_abort = Some(handle.abort_handle());
+                                            }
+                                        }
+                                    }
+                                    "approval_resolved" => {
+                                        if let Some(apr_id) = data["id"].as_str() {
+                                            if pending_approvals.remove(apr_id) {
+                                                if let Some(ah) = active_prompt_abort.take() {
+                                                    ah.abort();
+                                                }
+                                            }
+                                        }
+                                        if !json_mode
+                                            && yes_safe
+                                            && data["decision"].as_str() == Some("auto_allowed")
+                                        {
+                                            println!("auto-allowed (safe)  {}", data["id"].as_str().unwrap_or(""));
+                                        }
+                                    }
+                                    "done" => {
+                                        saw_terminal = true;
+                                        let st = data["status"].as_str().unwrap_or("failed");
+                                        final_exit = match st {
+                                            "completed" => ExitCode::SUCCESS,
+                                            "partial" if dry_run => ExitCode::SUCCESS,
+                                            "partial" => ExitCode::from(3),
+                                            "cancelled" => ExitCode::from(130),
+                                            _ => ExitCode::from(1),
+                                        };
+                                        break;
+                                    }
+                                    "error" => {
+                                        saw_terminal = true;
+                                        final_exit = ExitCode::from(1);
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if saw_terminal {
+                                break 'reconnect;
+                            }
+                        }
+                        Some(Err(_)) => {
+                            reconnect_attempts += 1;
+                            if reconnect_attempts > 3 {
+                                eprintln!("lost the daemon");
+                                return (ExitCode::from(1), None);
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue 'reconnect;
+                        }
+                        None => {
+                            for (seq, ev, data) in decoder.finish() {
+                                if let Some(s) = seq {
+                                    last_seq = last_seq.max(s);
+                                }
+                                if json_mode {
+                                    println!("{}", json!({ "seq": seq, "event": ev, "data": data }));
+                                }
+                                if ev == "done" {
+                                    saw_terminal = true;
+                                    let st = data["status"].as_str().unwrap_or("failed");
+                                    final_exit = match st {
+                                        "completed" => ExitCode::SUCCESS,
+                                        "partial" if dry_run => ExitCode::SUCCESS,
+                                        "partial" => ExitCode::from(3),
+                                        "cancelled" => ExitCode::from(130),
+                                        _ => ExitCode::from(1),
+                                    };
+                                } else if ev == "error" {
+                                    saw_terminal = true;
+                                    final_exit = ExitCode::from(1);
+                                }
+                            }
+                            if saw_terminal {
+                                break 'reconnect;
+                            }
+                            reconnect_attempts += 1;
+                            if reconnect_attempts > 3 {
+                                eprintln!("lost the daemon");
+                                return (ExitCode::from(1), None);
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue 'reconnect;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (final_exit, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_human_event(
+    ev: &str,
+    data: &Value,
+    default_user: &str,
+    stdout_is_tty: bool,
+    dry_run: bool,
+    http: &RingHttp,
+    header_printed: &mut bool,
+    answer_started: &mut bool,
+    step_index_by_id: &mut HashMap<String, usize>,
+    step_title_by_id: &mut HashMap<String, String>,
+    step_tool_by_id: &mut HashMap<String, String>,
+    pending_strict_delay: &mut Option<u64>,
+) {
+    let paint_cyan = |s: String| {
+        if stdout_is_tty {
+            style(s).cyan().bold().to_string()
+        } else {
+            s
+        }
+    };
+    let paint_green = |s: String| {
+        if stdout_is_tty {
+            style(s).green().to_string()
+        } else {
+            s
+        }
+    };
+    let paint_yellow = |s: String| {
+        if stdout_is_tty {
+            style(s).yellow().to_string()
+        } else {
+            s
+        }
+    };
+    let paint_red = |s: String| {
+        if stdout_is_tty {
+            style(s).red().to_string()
+        } else {
+            s
+        }
+    };
+
+    match ev {
+        "run_started" if !*header_printed => {
+            *header_printed = true;
+            let rid = data["run_id"].as_str().unwrap_or("");
+            let usr = data["user"].as_str().unwrap_or(default_user);
+            println!("{}", paint_cyan(format!("ring {rid} · {usr} · air-gapped")));
+        }
+        "route" => {
+            let kind = data["kind"].as_str().unwrap_or("chat");
+            let recipes: Vec<&str> = data["recipes"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let line = match kind {
+                "recipe" => format!("route  recipe {}", recipes.join(", ")),
+                "planner" => format!("route  planner {}", recipes.join(", ")),
+                _ => "route  chat".to_owned(),
+            };
+            println!("{line}");
+        }
+        "plan" => {
+            if let Ok(plan) = serde_json::from_value::<Plan>(data["plan"].clone()) {
+                step_index_by_id.clear();
+                step_title_by_id.clear();
+                step_tool_by_id.clear();
+                println!("\nPLAN");
+                for (i, step) in plan.steps.iter().enumerate() {
+                    let idx = i + 1;
+                    step_index_by_id.insert(step.id.clone(), idx);
+                    step_title_by_id.insert(step.id.clone(), step.title.clone());
+                    step_tool_by_id.insert(step.id.clone(), step.tool.clone());
+                    println!("{}", format_plan_line(idx, step));
+                }
+                println!();
+            }
+        }
+        "step_started" => {
+            let sid = data["step_id"].as_str().unwrap_or("");
+            let title = data["title"].as_str().unwrap_or(sid);
+            let tool = data["tool"].as_str().unwrap_or("");
+            let idx = *step_index_by_id.get(sid).unwrap_or(&1);
+            step_title_by_id
+                .entry(sid.to_owned())
+                .or_insert_with(|| title.to_owned());
+            step_tool_by_id
+                .entry(sid.to_owned())
+                .or_insert_with(|| tool.to_owned());
+            println!("  {idx} … {title}");
+        }
+        "step_result" => {
+            let sid = data["step_id"].as_str().unwrap_or("");
+            let st_str = data["status"].as_str().unwrap_or("done");
+            let summary = data["summary"].as_str().unwrap_or("");
+            let dur = data["duration_ms"].as_u64().unwrap_or(0);
+            let idx = *step_index_by_id.get(sid).unwrap_or(&1);
+            let title = step_title_by_id.get(sid).map(String::as_str).unwrap_or(sid);
+            let tool = step_tool_by_id.get(sid).map(String::as_str).unwrap_or("");
+
+            if st_str == "skipped_dry_run" {
+                println!("{}", paint_yellow(format!("DRY RUN  {tool}")));
+                let preview = &data["output_preview"];
+                if let Some(kind) = preview.get("kind").and_then(|v| v.as_str()) {
+                    match kind {
+                        "file_ops" => {
+                            if let Ok(fp) =
+                                serde_json::from_value::<FileOpsPreview>(preview.clone())
+                            {
+                                println!(
+                                    "{}",
+                                    format_file_ops_preview(&fp, false, &HashSet::new())
+                                );
+                            }
+                        }
+                        "email" => println!("{}", format_email_preview(preview)),
+                        _ => {}
+                    }
+                }
+            }
+
+            let status = match st_str {
+                "done" => StepStatus::Done,
+                "failed" => StepStatus::Failed,
+                "skipped" => StepStatus::Skipped,
+                "skipped_dry_run" => StepStatus::SkippedDryRun,
+                "denied" => StepStatus::Denied,
+                _ => StepStatus::Done,
+            };
+            let line = format_step_result(idx, status, title, summary, dur);
+            let styled = match status {
+                StepStatus::Done => paint_green(line),
+                StepStatus::Failed => paint_red(line),
+                StepStatus::Denied | StepStatus::SkippedDryRun | StepStatus::Skipped => {
+                    paint_yellow(line)
+                }
+                _ => line,
+            };
+            println!("{styled}");
+        }
+        "delegation" => {
+            let bot = data["bot_id"].as_str().unwrap_or("");
+            let st = data["status"].as_str().unwrap_or("");
+            let task = data["task"].as_str().unwrap_or("");
+            println!("    ↳ {bot}  {st}  {task}");
+        }
+        "artifact" => {
+            let kind = data["kind"].as_str().unwrap_or("file");
+            let id = data["id"].as_str().unwrap_or("");
+            let rid = data["run_id"].as_str().unwrap_or("");
+            println!("  artifact {kind} {id}   save: sovereign ring show {rid} --save <dir>");
+        }
+        "verifier" if data["ok"].as_bool() == Some(false) => {
+            if let Some(items) = data["unsupported"].as_array() {
+                for u in items {
+                    let txt = u["text"].as_str().unwrap_or("");
+                    let reason = u["reason"].as_str().unwrap_or("");
+                    println!(
+                        "{}",
+                        paint_yellow(format!("  ! unsupported: {txt} ({reason})"))
+                    );
+                }
+            }
+        }
+        "undo_available" => {
+            if let Some(secs) = pending_strict_delay.take() {
+                if let Some(jid) = data["journal_id"].as_str() {
+                    run_send_countdown(http, jid, secs).await;
+                }
+            }
+        }
+        "token" => {
+            if !*answer_started {
+                *answer_started = true;
+                println!("\nANSWER");
+            }
+            if let Some(delta) = data["delta"].as_str() {
+                print!("{delta}");
+                let _ = io::stdout().flush();
+            }
+        }
+        "done" => {
+            if *answer_started {
+                println!();
+            }
+            let raw_status = data["status"].as_str().unwrap_or("completed");
+            let status_label = if dry_run && raw_status == "partial" {
+                "partial (dry run)"
+            } else {
+                raw_status
+            };
+            let dur_s = (data["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0).round() as u64;
+            let net_str = match http.fetch_netmon().await {
+                Some(info) => match info.net_status {
+                    NetStatus::Clean => "0 external connections".to_owned(),
+                    NetStatus::Violation(_) => {
+                        format!("{} external connections", info.observations.len())
+                    }
+                    NetStatus::MonitorError(_) => "netmon unavailable".to_owned(),
+                },
+                None => "netmon unavailable".to_owned(),
+            };
+            let head = format!("\nDONE  {status_label} · {dur_s}s · {net_str}");
+            println!(
+                "{}",
+                if raw_status == "failed" {
+                    paint_red(head)
+                } else {
+                    paint_cyan(head)
+                }
+            );
+            if let Some(sum) = data["summary"].as_str() {
+                if !sum.is_empty() {
+                    println!("  {sum}");
+                }
+            }
+            if let Some(rem) = data["remaining"].as_array() {
+                for r in rem {
+                    if let Some(s) = r.as_str() {
+                        println!("  not done: {s}");
+                    }
+                }
+            }
+            if let Some(undos) = data["undo"].as_array() {
+                for u in undos {
+                    if let Some(jid) = u.as_str() {
+                        println!("  undo: sovereign ring undo {jid}");
+                    }
+                }
+            }
+        }
+        "error" => {
+            if *answer_started {
+                println!();
+            }
+            let code = data["code"].as_str().unwrap_or("error");
+            let msg = data["message"].as_str().unwrap_or("unknown error");
+            eprintln!("{}", paint_red(format!("ERROR {code}: {msg}")));
+        }
+        _ => {}
+    }
+}
+
+async fn run_send_countdown(http: &RingHttp, journal_id: &str, secs: u64) {
+    if secs == 0 {
+        return;
+    }
+    print!("sending in ");
+    let _ = io::stdout().flush();
+    for rem in (1..=secs).rev() {
+        print!("{rem}… ");
+        let _ = io::stdout().flush();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let path = format!("/api/ring/undo/{}", encode_query_component(journal_id));
+                let _ = http.post_json(&path, json!({})).await;
+                println!("\nsend cancelled");
+                return;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+    println!("sent");
+}
+
+fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskResult {
+    let approval_id = data["id"].as_str().unwrap_or("").to_owned();
+    let tool = data["tool"].as_str().unwrap_or("");
+    let tier = data["tier"].as_str().unwrap_or("confirm");
+    let risk = data["risk"].as_str().unwrap_or("medium");
+    let summary = data["summary"].as_str().unwrap_or("");
+    let preview = &data["preview"];
+
+    let mut out: Box<dyn Write> = if stdout_is_tty {
+        Box::new(io::stdout())
+    } else {
+        Box::new(io::stderr())
+    };
+    let stdin = io::stdin();
+
+    match tier {
+        "safe" => {
+            let reason = preview["reason"]
+                .as_str()
+                .unwrap_or("added after untrusted content was read");
+            let _ = writeln!(out, "\nAPPROVE  {tool}  ({tier})");
+            let _ = writeln!(out, "  {summary}");
+            let _ = writeln!(out, "  reason: {reason}");
+            let _ = write!(out, "[a]llow  [d]eny  > ");
+            let _ = out.flush();
+            let mut line = String::new();
+            let allow =
+                stdin.lock().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("a");
+            ApprovalTaskResult {
+                approval_id,
+                allow,
+                exclude_ops: Vec::new(),
+                edits: None,
+                send_delay_secs: None,
+            }
+        }
+        "strict" => {
+            let _ = writeln!(
+                out,
+                "\nSEND EMAIL  {tool}  ({risk}) — this leaves the computer"
+            );
+            let _ = writeln!(out, "{}", format_email_preview(preview));
+            let policy_ok = preview["policy"]["ok"].as_bool().unwrap_or(true);
+            if !policy_ok {
+                if let Some(vs) = preview["policy"]["violations"].as_array() {
+                    for v in vs {
+                        let _ = writeln!(
+                            out,
+                            "  violation: {}",
+                            v.as_str().unwrap_or("policy violation")
+                        );
+                    }
+                }
+                let _ = write!(out, "[d]eny  > ");
+                let _ = out.flush();
+                let mut line = String::new();
+                let _ = stdin.lock().read_line(&mut line);
+                return ApprovalTaskResult {
+                    approval_id,
+                    allow: false,
+                    exclude_ops: Vec::new(),
+                    edits: None,
+                    send_delay_secs: None,
+                };
+            }
+
+            let _ = write!(out, "type \"send\" to send, [e]dit, or [d]eny  > ");
+            let _ = out.flush();
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).is_err() {
+                return ApprovalTaskResult {
+                    approval_id,
+                    allow: false,
+                    exclude_ops: Vec::new(),
+                    edits: None,
+                    send_delay_secs: None,
+                };
+            }
+            let resp = line.trim();
+            if resp == "send" {
+                let delay = preview["send_delay_secs"].as_u64();
+                return ApprovalTaskResult {
+                    approval_id,
+                    allow: true,
+                    exclude_ops: Vec::new(),
+                    edits: None,
+                    send_delay_secs: delay,
+                };
+            }
+            if resp.eq_ignore_ascii_case("e") {
+                if let Some(edits) = edit_email_in_editor(preview) {
+                    let delay = preview["send_delay_secs"].as_u64();
+                    return ApprovalTaskResult {
+                        approval_id,
+                        allow: true,
+                        exclude_ops: Vec::new(),
+                        edits: Some(edits),
+                        send_delay_secs: delay,
+                    };
+                }
+            }
+            ApprovalTaskResult {
+                approval_id,
+                allow: false,
+                exclude_ops: Vec::new(),
+                edits: None,
+                send_delay_secs: None,
+            }
+        }
+        _ => {
+            let parsed_fp = serde_json::from_value::<FileOpsPreview>(preview.clone()).ok();
+            let mut excluded: HashSet<usize> = HashSet::new();
+            let mut view_all = false;
+            loop {
+                let _ = writeln!(out, "\nAPPROVE  {tool}  ({risk})");
+                if !summary.is_empty() {
+                    let _ = writeln!(out, "  {summary}");
+                }
+                if let Some(ref fp) = parsed_fp {
+                    let _ = writeln!(out, "{}", format_file_ops_preview(fp, view_all, &excluded));
+                } else {
+                    let _ = writeln!(out, "  You can undo this afterwards.");
+                }
+                let _ = write!(out, "[a]llow  [d]eny  [v]iew all  [x] exclude…  > ");
+                let _ = out.flush();
+
+                let mut line = String::new();
+                if stdin.lock().read_line(&mut line).is_err() {
+                    return ApprovalTaskResult {
+                        approval_id,
+                        allow: false,
+                        exclude_ops: Vec::new(),
+                        edits: None,
+                        send_delay_secs: None,
+                    };
+                }
+                match line.trim().to_ascii_lowercase().as_str() {
+                    "a" => {
+                        let mut sorted_ex: Vec<usize> = excluded.into_iter().collect();
+                        sorted_ex.sort_unstable();
+                        return ApprovalTaskResult {
+                            approval_id,
+                            allow: true,
+                            exclude_ops: sorted_ex,
+                            edits: None,
+                            send_delay_secs: None,
+                        };
+                    }
+                    "v" => {
+                        view_all = true;
+                    }
+                    "x" => {
+                        let _ = write!(out, "exclude which? (numbers, e.g. 3 7-9) > ");
+                        let _ = out.flush();
+                        let mut spec = String::new();
+                        if stdin.lock().read_line(&mut spec).is_ok() {
+                            for idx in parse_exclude_numbers(&spec) {
+                                excluded.insert(idx);
+                            }
+                        }
+                    }
+                    _ => {
+                        return ApprovalTaskResult {
+                            approval_id,
+                            allow: false,
+                            exclude_ops: Vec::new(),
+                            edits: None,
+                            send_delay_secs: None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_exclude_numbers(spec: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for tok in spec.split(|c: char| c.is_whitespace() || c == ',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = t.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                if start <= end {
+                    out.extend(start..=end);
+                }
+            }
+        } else if let Ok(n) = t.parse::<usize>() {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn edit_email_in_editor(preview: &Value) -> Option<Value> {
+    let subj = preview["subject"].as_str().unwrap_or("");
+    let body = preview["body"].as_str().unwrap_or("");
+    let tmp_path =
+        std::env::temp_dir().join(format!("maos_ring_edit_{}.txt", uuid::Uuid::new_v4()));
+    let initial = format!("Subject: {subj}\n\n{body}");
+    std::fs::write(&tmp_path, initial).ok()?;
+
+    let editor = std::env::var("EDITOR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_owned()
+            } else {
+                "vi".to_owned()
+            }
+        });
+    let status = std::process::Command::new(editor).arg(&tmp_path).status();
+    let edited_text = std::fs::read_to_string(&tmp_path).ok();
+    let _ = std::fs::remove_file(&tmp_path);
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        return None;
+    }
+    let text = edited_text?;
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let new_subj = first
+        .strip_prefix("Subject:")
+        .map(str::trim)
+        .unwrap_or(subj)
+        .to_owned();
+    let rest: Vec<&str> = lines.collect();
+    let new_body = rest.join("\n").trim_start_matches('\n').to_owned();
+    Some(json!({ "subject": new_subj, "body": new_body }))
+}
+
+fn print_run_snapshot(val: &Value, default_user: &str) {
+    let run = &val["run"];
+    let rid = run["run_id"].as_str().unwrap_or("");
+    let st = run["status"].as_str().unwrap_or("");
+    let summary = run["summary"].as_str().unwrap_or("");
+    println!("ring {rid} · {default_user} · status: {st}");
+    if let Ok(plan) = serde_json::from_value::<Plan>(val["plan"].clone()) {
+        println!("\nPLAN");
+        for (i, step) in plan.steps.iter().enumerate() {
+            println!("{}", format_plan_line(i + 1, step));
+        }
+    }
+    if !summary.is_empty() {
+        println!("\n{summary}");
+    }
+    if let Some(undos) = run["undoable"].as_array() {
+        for u in undos {
+            if let Some(jid) = u.as_str() {
+                println!("  undo: sovereign ring undo {jid}");
+            }
+        }
+    }
+}
+
+fn unique_save_path(dir: &Path, raw_name: &str) -> PathBuf {
+    let safe_name = Path::new(raw_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("artifact.bin");
+    let direct = dir.join(safe_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let stem = Path::new(safe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let ext = Path::new(safe_name).extension().and_then(|s| s.to_str());
+    let mut n = 2usize;
+    loop {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let cand = dir.join(candidate_name);
+        if !cand.exists() {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn extract_error_msg(val: &Value) -> String {
+    val.get("error")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("message").and_then(|v| v.as_str()))
+        .or_else(|| val.get("raw").and_then(|v| v.as_str()))
+        .unwrap_or("unknown error")
+        .to_owned()
+}
+
+fn report_http_err(context: &str, err: HttpErr) {
+    match err {
+        HttpErr::Transport(e) => eprintln!("{context}: connection error: {e}"),
+        HttpErr::Status(st, val) => {
+            eprintln!("{context} ({}): {}", st.as_u16(), extract_error_msg(&val))
+        }
+    }
+}
+
+fn status_glyph(status: StepStatus) -> &'static str {
+    match status {
+        StepStatus::Pending => "○",
+        StepStatus::Running | StepStatus::WaitingApproval => "…",
+        StepStatus::Done => "✓",
+        StepStatus::Failed => "✗",
+        StepStatus::Skipped | StepStatus::SkippedDryRun => "–",
+        StepStatus::Denied => "⊘",
+    }
+}
+
+pub fn format_plan_line(index: usize, step: &PlanStep) -> String {
+    let glyph = status_glyph(step.status);
+    let needs_you = matches!(step.tier, Tier::Confirm | Tier::Strict);
+    if needs_you {
+        format!("  {index} {glyph} {:<52} needs you", step.title)
+    } else {
+        format!("  {index} {glyph} {}", step.title)
+    }
+}
+
+pub fn format_step_result(
+    index: usize,
+    status: StepStatus,
+    title: &str,
+    summary: &str,
+    duration_ms: u64,
+) -> String {
+    let glyph = status_glyph(status);
+    let secs = duration_ms as f64 / 1000.0;
+    format!("  {index} {glyph} {:<52} {summary}   {secs:.1}s", title)
+}
+
+fn folder_label_for_op(item: &FileOpPreviewItem) -> String {
+    let vpath = item.to.as_ref().or(item.from.as_ref());
+    match vpath {
+        Some(vp) => {
+            let trimmed = vp.rel().trim_matches('/');
+            let mut parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+            if parts.len() >= 2 {
+                parts.pop();
+                format!("{}/", parts.last().unwrap_or(&""))
+            } else {
+                format!("{}:/", vp.root())
+            }
+        }
+        None => "./".to_owned(),
+    }
+}
+
+fn file_name_from_vpath(vpath: &Option<sovereign_agent::ring::VPath>) -> String {
+    match vpath {
+        Some(vp) => vp
+            .rel()
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(vp.rel())
+            .to_owned(),
+        None => String::new(),
+    }
+}
+
+pub fn format_file_ops_preview(
+    preview: &FileOpsPreview,
+    view_all: bool,
+    excluded: &HashSet<usize>,
+) -> String {
+    let mut lines = Vec::new();
+    let mut mkdirs = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<&FileOpPreviewItem>> = BTreeMap::new();
+    let mut stay_count = preview.counts.skipped;
+    let mut stay_root: Option<String> = None;
+
+    for item in &preview.ops {
+        let is_excluded = excluded.contains(&item.idx);
+        let is_skipped = item.conflict == Some(PreviewConflict::Skipped);
+        if item.op == OpKind::Mkdir {
+            if !is_excluded && !is_skipped {
+                if let Some(ref to) = item.to {
+                    let seg = to
+                        .rel()
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(to.rel());
+                    mkdirs.push(format!("+ {seg}/"));
+                }
+            }
+            continue;
+        }
+        if is_excluded || is_skipped {
+            stay_count += 1;
+            if stay_root.is_none() {
+                stay_root = item.from.as_ref().map(|f| format!("{}:/", f.root()));
+            }
+            continue;
+        }
+        let folder = folder_label_for_op(item);
+        grouped.entry(folder).or_default().push(item);
+    }
+
+    if !mkdirs.is_empty() {
+        lines.push(format!("  {}", mkdirs.join("  ")));
+    }
+
+    let ordered: Vec<(String, &FileOpPreviewItem)> = grouped
+        .into_iter()
+        .flat_map(|(folder, items)| items.into_iter().map(move |it| (folder.clone(), it)))
+        .collect();
+
+    let total = ordered.len();
+    let show_limit = if view_all { total } else { 5.min(total) };
+
+    for (folder, item) in ordered.iter().take(show_limit) {
+        let from_name = file_name_from_vpath(&item.from);
+        let to_name = file_name_from_vpath(&item.to);
+        let entry = match item.conflict {
+            Some(PreviewConflict::Renamed) if !from_name.is_empty() && !to_name.is_empty() => {
+                format!("{from_name} → {to_name}     (name taken)")
+            }
+            _ if !to_name.is_empty() => to_name,
+            _ => from_name,
+        };
+        if view_all {
+            lines.push(format!("  [{}] {:<10} {entry}", item.idx, folder));
+        } else {
+            lines.push(format!("  {:<10} {entry}", folder));
+        }
+    }
+
+    if !view_all && total > 5 {
+        lines.push(format!("  … {} more   (v = view all)", total - 5));
+    } else if preview.truncated {
+        lines.push("  … preview truncated by daemon".to_owned());
+    }
+
+    if stay_count > 0 {
+        let root_label = stay_root.unwrap_or_else(|| "source".to_owned());
+        lines.push(format!("  {stay_count} files stay in {root_label}"));
+    }
+
+    lines.push("  You can undo this afterwards.".to_owned());
+    lines.join("\n")
+}
+
+pub fn format_email_preview(preview: &Value) -> String {
+    let from = preview["from"].as_str().unwrap_or("");
+    let to = preview["to"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let cc = preview["cc"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let subject = preview["subject"].as_str().unwrap_or("");
+    let body = preview["body"].as_str().unwrap_or("");
+    let delay = preview["send_delay_secs"].as_u64().unwrap_or(10);
+
+    let mut lines = Vec::new();
+    lines.push(format!("  From     {from}"));
+    lines.push(format!("  To       {to}"));
+    if !cc.is_empty() {
+        lines.push(format!("  Cc       {cc}"));
+    }
+    lines.push(format!("  Subject  {subject}"));
+    let border = "─".repeat(61);
+    lines.push(format!("  ┌{border}"));
+    for bline in body.lines() {
+        lines.push(format!("  │ {bline}"));
+    }
+    if body.is_empty() {
+        lines.push("  │".to_owned());
+    }
+    lines.push(format!("  └{border}"));
+
+    if let Some(atts) = preview["attachments"].as_array() {
+        for att in atts {
+            let name = att["name"].as_str().unwrap_or("");
+            let size = att["size"].as_u64().unwrap_or(0);
+            let sha: String = att["sha256"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(6)
+                .collect();
+            lines.push(format!("  Attach   {name} · {size} B · sha256 {sha}…"));
+        }
+    }
+
+    let policy_ok = preview["policy"]["ok"].as_bool().unwrap_or(true);
+    let verif_ok = preview["verifier"]["ok"].as_bool().unwrap_or(true);
+    lines.push(format!(
+        "  Checks   recipients {} · numbers {}",
+        if policy_ok { "allowed" } else { "blocked" },
+        if verif_ok { "verified" } else { "unverified" }
+    ));
+    lines.push(format!(
+        "  Sends after {delay} s; press Ctrl+C in that time to cancel the send."
+    ));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sovereign_agent::ring::Effect;
+
+    #[test]
+    fn formatters_return_plain_strings_without_ansi() {
+        let step_pending = PlanStep {
+            id: "a.move".to_owned(),
+            recipe: Some("file_organize".to_owned()),
+            tool: "move_files".to_owned(),
+            title: "Move files".to_owned(),
+            agent: "lead".to_owned(),
+            effect: Effect::LocalWrite,
+            tier: Tier::Confirm,
+            args: json!({}),
+            fill: Vec::new(),
+            status: StepStatus::Pending,
+        };
+        let plan_line = format_plan_line(3, &step_pending);
+        assert!(plan_line.contains("3 ○ Move files"));
+        assert!(plan_line.contains("needs you"));
+        assert!(!plan_line.contains('\x1b'));
+
+        let res_line = format_step_result(1, StepStatus::Done, "Scan", "14 files", 300);
+        assert!(res_line.contains("1 ✓ Scan"));
+        assert!(res_line.contains("14 files"));
+        assert!(res_line.contains("0.3s"));
+        assert!(!res_line.contains('\x1b'));
+
+        let email = format_email_preview(&json!({
+            "from": "ring@plant.local",
+            "to": ["priya@plant.local"],
+            "cc": [],
+            "subject": "Totals",
+            "body": "Total is 42.",
+            "attachments": [],
+            "policy": { "ok": true },
+            "verifier": { "ok": true },
+            "send_delay_secs": 10
+        }));
+        assert!(email.contains("From     ring@plant.local"));
+        assert!(email.contains("Subject  Totals"));
+        assert!(email.contains("Sends after 10 s"));
+        assert!(!email.contains('\x1b'));
+    }
+}
