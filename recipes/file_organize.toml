@@ -1,0 +1,61 @@
+id = "file_organize"
+title = "Organize files into folders"
+description = "Group the files of one folder into sub-folders by project or topic."
+family = "files"
+priority = 50
+
+[match]
+any = ['\b(organi[sz]e|tidy|clean up|group)\b']
+all = ['\b(files?|folders?|downloads|desktop|documents)\b']
+none = ['\bby\s+(type|month)\b']
+verbs = ["organize", "organise", "tidy", "clean", "group"]
+examples = [
+  "Organize my Downloads into project folders on the Desktop",
+  "Tidy up the files in Documents into folders by topic",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder whose files should be organized"
+pin = "source_root"
+
+[slots.dest]
+type = "vpath_dir"
+required = true
+default = "desktop:/Projects"
+description = "Folder that will receive the new sub-folders"
+pin = "dest_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Only files whose name contains this text"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find files in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = false, limit = 200 }
+
+[[steps]]
+id = "existing"
+tool = "list_dir"
+title = "Look at existing folders in {{slots.dest}}"
+args = { path = "{{slots.dest}}", depth = 1 }
+on_error = "continue"
+
+[[steps]]
+id = "move"
+tool = "move_files"
+title = "Move files into folders under {{slots.dest}}"
+args = { dest = "{{slots.dest}}", on_conflict = "rename" }
+fill = ["groups"]
+hint = "Put each file into one folder named after its project or topic. Reuse an existing folder name when it fits. Leave a file out when it belongs to no group."
+context = ["scan.files", "existing.entries", "memory.project_folder"]
+
+[finish]
+summary = "Moved {{steps.move.applied}} files into folders under {{slots.dest}}."
+notify = true
+learn = "project_folders"
