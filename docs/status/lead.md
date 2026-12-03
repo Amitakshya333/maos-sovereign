@@ -181,9 +181,8 @@
 - Added `KbDocInput`, `OcrOutput`/`OcrRegion`, `XlsxSpec`/`DocxSpec`/`PptxSpec`/`TableSpec`, `SandboxLimits`/`SandboxOutput`, and `requires_review: bool` (`#[serde(default)]`) on `KbHit` in `sovereign-types` so CORE and INGEST can build directly against typed trait contracts without needing immediate type edits.
 - Cached `all-MiniLM-L6-v2` snapshot on disk is `model.safetensors` (`fa97f6e7...`), not ONNX; `sovereign.example.toml` leaves `model_onnx_path = ""` so KB starts cleanly in FTS5+TagGraph mode with vector path returning `Unavailable` until ONNX embeddings are configured.
 
-## 2026-12-04 RING-07 — Merged-main acceptance — NOT READY FOR MERGE
-- Merged `main @ f51f257` into `ring/07-eval-slice` (`49c75f2`). Replaced F01/F02 scripted outputs with the exact live `-KeepData` captures.
-- Live F01: **0/1**, failed Beta quote placement (`Beta_vendor_quote.pdf` grouped under Gamma; 14.29s). Live F02: **1/1**, passed (12.51s).
-- `cargo fmt --all --check`: pass. `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: **4 passed, 1 failed, 1 ignored**; scripted F01 failed. `npm --prefix web-gui run build`: pass (JS 305.88 kB, CSS 59.17 kB; 1.48s; installed dependencies with `npm ci`).
-- `ring-eval.ps1 -Scripted`: failed on F01. `ring-eval.ps1 -Filter "F01,F02,F05,F10,F11"`: failed on F01 before the other tasks ran, so the required 5/5 gate was not met. `e2e.ps1`: **14 PASS, 1 FAIL, 1 SKIP** (workspace test failure).
-- `demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery **19/20**; rehearsal **3/3 PASS** (242.99s, 58.96s, 58.61s). GPU lock released.
+## 2026-12-04 RING-07 — RING-02 fix acceptance — NOT READY FOR MERGE
+- Merged `main @ 80a0c70` into `ring/07-eval-slice` (`d9814f6`). Restored F01/F02 scripted tables to the successful deterministic Beta grouping; `ring-eval.ps1 -Scripted` passes. The live outputs were not copied into scripted tables because the slice did not pass 5/5.
+- Live slice with `-KeepData`: F01 **PASS** (14.73s), F02 **PASS** (14.15s), F05 **FAIL** (9.55s). F05 summary was only “Found 22 matching file(s) in downloads:/” and omitted the required PDF names; F10/F11 were not reached. Kept F05 capture: `C:\Users\AMITAKSHYA SUTAR\AppData\Local\Temp\ring_eval_d54ba3c6-9a4e-405f-9df3-2238693f7747`.
+- `cargo fmt --all --check`: pass. `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: pass. `npm --prefix web-gui run build`: pass (JS 305.88 kB, CSS 59.17 kB; 1.63s).
+- `e2e.ps1`: **15 PASS, 0 FAIL, 1 SKIP**. `demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery **19/20**; rehearsal **3/3 PASS** (248.94s, 60.28s, 59.73s). GPU lock released.

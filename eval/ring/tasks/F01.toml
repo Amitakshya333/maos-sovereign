@@ -41,8 +41,10 @@ status = "applied"
 
 [scripted]
 outputs = [
-  '''{ "dest": null, "source": null }''',
-  '''{ "name_filter": null }''',
+  '{"source":null,"dest":null}',
+  '''{
+  "name_filter": null
+}''',
   '''{
   "groups": [
     {
@@ -50,11 +52,11 @@ outputs = [
       "folder": "Alpha"
     },
     {
-      "files": ["f4", "f5", "f6"],
+      "files": ["f4", "f5", "f6", "f7"],
       "folder": "Beta"
     },
     {
-      "files": ["f7", "f8", "f9", "f10"],
+      "files": ["f8", "f9", "f10"],
       "folder": "Gamma"
     }
   ]
