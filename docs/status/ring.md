@@ -7,7 +7,7 @@
 | RING-02 | `core` | `ring/02-harness` | todo | — | — | — |
 | RING-03 | `core` | `ring/03-daemon-api` | todo | — | — | — |
 | RING-04 | `core` | `ring/04-cli` | todo | — | — | — |
-| RING-05 | `ingest` | `ring/05-overlay` | todo | — | — | — |
+| RING-05 | `ingest` | `ring/05-overlay` | merged | `dc8dce4` | 2026-12-03 | selfCheckRingReducer + G9 smoke 1-9 PASS; web-gui build ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-06 | `ingest` | `ring/06-shell` | todo | — | — | — |
 | RING-07 | `lead` | `ring/07-eval-slice` | todo | — | — | — |
 | RING-08 | `core` | `ring/08-mail` | todo | — | — | — |
