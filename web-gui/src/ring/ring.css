@@ -1,0 +1,521 @@
+/* All Ring styles. Existing tokens only (GUI.md G6): --surface,
+   --surface-elevated, --border, --text, --text-muted,
+   --status-green/amber/red/blue, --focus-ring, --radius-panel,
+   --radius-control. No colour values. */
+
+.ring-overlay {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100vh;
+  padding: 12px;
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.ring-overlay-opaque {
+  background: var(--surface);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .ring-overlay {
+    background: var(--surface);
+  }
+}
+
+.ring-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  user-select: none;
+}
+
+.ring-title-block {
+  flex: 1;
+  min-width: 0;
+}
+
+.ring-title {
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.ring-subtitle {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ring-transcript {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  user-select: text;
+}
+
+.ring-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  padding: 8px 12px;
+  font-size: 12px;
+  user-select: text;
+}
+
+.ring-card-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.ring-muted {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.ring-plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ring-plan-step {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  border-radius: var(--radius-control);
+}
+
+.ring-plan-glyph {
+  flex-shrink: 0;
+}
+
+.ring-plan-title {
+  flex: 1;
+}
+
+.ring-needs-you {
+  color: var(--status-amber);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ring-plan-agent {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ring-needs-you-banner {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--status-amber);
+  border: 1px solid var(--status-amber);
+  border-radius: var(--radius-control);
+  padding: 6px 10px;
+}
+
+.ring-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  user-select: text;
+}
+
+.ring-tool-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ring-tool-result-inline {
+  color: var(--text-muted);
+}
+
+.ring-tool-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ring-feed-line {
+  font-size: 12px;
+}
+
+.ring-feed-warning {
+  color: var(--status-amber);
+}
+
+.ring-feed-success {
+  color: var(--status-green);
+}
+
+.ring-live-text {
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ring-caret {
+  opacity: 0.6;
+}
+
+.ring-approval {
+  border: 2px solid var(--status-amber);
+}
+
+.ring-approval-email {
+  border: 2px solid var(--status-amber);
+}
+
+.ring-approval-summary {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.ring-approval-btns {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+  justify-content: flex-end;
+}
+
+.ring-btn {
+  padding: 6px 14px;
+  min-height: 28px;
+  min-width: 28px;
+  font-size: 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.ring-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ring-btn-primary {
+  background: var(--text);
+  color: var(--surface);
+  border-color: var(--text);
+}
+
+.ring-link-btn {
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+  font-size: inherit;
+}
+
+.ring-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.ring-diff-group-title {
+  color: var(--text-muted);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.ring-diff-mkdir {
+  margin-right: 12px;
+  color: var(--status-green);
+}
+
+.ring-diff-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.ring-taint {
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ring-taint-list {
+  margin: 4px 0 0 16px;
+  padding: 0;
+  font-size: 11px;
+}
+
+.ring-email {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.ring-email-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.ring-email-label {
+  flex-shrink: 0;
+  width: 44px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.ring-email-body-label {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.ring-ok-line {
+  color: var(--status-green);
+  font-size: 12px;
+}
+
+.ring-violation {
+  color: var(--status-red);
+  font-size: 12px;
+}
+
+.ring-mem-list {
+  margin: 8px 0 8px 16px;
+  padding: 0;
+}
+
+.ring-result {
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ring-remaining {
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.ring-artifact-row,
+.ring-undo-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.ring-undo {
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.ring-countdown {
+  color: var(--status-amber);
+  font-weight: 600;
+}
+
+.ring-user-msg {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ring-user-msg-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.ring-suggest {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+.ring-suggest-btn {
+  text-align: left;
+  padding: 6px 10px;
+  min-height: 28px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.ring-last-run {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ring-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ring-input-row input {
+  flex: 1;
+}
+
+.ring-error {
+  font-size: 12px;
+  color: var(--status-red);
+}
+
+.ring-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ring-agents {
+  font-size: 12px;
+}
+
+.ring-agent-conn-live {
+  text-decoration: underline dashed;
+  animation: ring-conn-dash 1.2s linear infinite;
+}
+
+@keyframes ring-conn-dash {
+  to {
+    text-decoration-color: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ring-agent-conn-live {
+    animation: none;
+    text-decoration: underline;
+  }
+  .ring-mark-pulse {
+    animation: none !important;
+    opacity: 0.2 !important;
+  }
+}
+
+.ring-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.ring-mark-svg {
+  display: block;
+}
+
+.ring-mark[data-state='idle'] .ring-mark-base,
+.ring-mark[data-state='disabled'] .ring-mark-base {
+  stroke: var(--text-muted);
+}
+
+.ring-mark[data-state='thinking'] .ring-mark-base,
+.ring-mark[data-state='plan'] .ring-mark-base {
+  stroke: var(--status-blue);
+}
+
+.ring-mark[data-state='running'] .ring-mark-base,
+.ring-mark[data-state='done'] .ring-mark-base {
+  stroke: var(--status-green);
+}
+
+.ring-mark[data-state='approval'] .ring-mark-base,
+.ring-mark[data-state='partial'] .ring-mark-base,
+.ring-mark[data-state='interrupted'] .ring-mark-base {
+  stroke: var(--status-amber);
+}
+
+.ring-mark[data-state='error'] .ring-mark-base {
+  stroke: var(--status-red);
+}
+
+.ring-mark[data-state='idle'],
+.ring-mark[data-state='disabled'] {
+  color: var(--text-muted);
+}
+
+.ring-mark[data-state='thinking'],
+.ring-mark[data-state='plan'] {
+  color: var(--status-blue);
+}
+
+.ring-mark[data-state='running'],
+.ring-mark[data-state='done'] {
+  color: var(--status-green);
+}
+
+.ring-mark[data-state='approval'],
+.ring-mark[data-state='partial'],
+.ring-mark[data-state='interrupted'] {
+  color: var(--status-amber);
+}
+
+.ring-mark[data-state='error'] {
+  color: var(--status-red);
+}
+
+.ring-mark-dot {
+  fill: currentColor;
+  opacity: 0.85;
+}
+
+.ring-mark-pulse {
+  stroke: currentColor;
+  opacity: 0.4;
+  transform-origin: 22px 22px;
+  animation: ring-pulse 1.8s ease-in-out infinite;
+}
+
+.ring-mark[data-state='thinking'] .ring-mark-pulse {
+  stroke: var(--status-blue);
+}
+
+.ring-mark[data-state='running'] .ring-mark-pulse {
+  stroke: var(--status-green);
+}
+
+@keyframes ring-pulse {
+  0%,
+  100% {
+    transform: scale(0.78);
+    opacity: 0.5;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.1;
+  }
+}

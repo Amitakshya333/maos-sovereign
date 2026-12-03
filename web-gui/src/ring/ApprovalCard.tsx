@@ -1,0 +1,336 @@
+// Approval dialog. Switches on preview.kind: file_ops, email, memory,
+// undo, step. Focus trap; Esc moves focus to Deny (never denies/hides).
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ApprovalRequiredPayload,
+  EmailPreview,
+  FileOpPreview,
+  FileOpsPreview,
+  Taint,
+} from './ringTypes';
+
+function baseName(vpath: string): string {
+  const i = vpath.lastIndexOf('/');
+  return i >= 0 ? vpath.slice(i + 1) : vpath;
+}
+
+function dirName(vpath: string): string {
+  const i = vpath.lastIndexOf('/');
+  return i >= 0 ? vpath.slice(0, i + 1) : vpath;
+}
+
+function TaintBanner({ taint }: { taint: Taint[] }) {
+  const [open, setOpen] = useState(false);
+  const content = taint.filter((t) => t.level === 'content');
+  if (content.length === 0) return null;
+  return (
+    <div className="ring-taint">
+      <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="ring-link-btn">
+        This run read untrusted content: {content.length} source{content.length === 1 ? '' : 's'}
+      </button>
+      {open && (
+        <ul className="ring-taint-list">
+          {content.map((t, i) => (
+            <li key={i}>
+              {t.source}: {t.ref}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function FileOpsDiff({
+  preview,
+  excluded,
+  onToggle,
+}: {
+  preview: FileOpsPreview;
+  excluded: Set<number>;
+  onToggle: (idx: number) => void;
+}) {
+  const groups = useMemo(() => {
+    const mkdirs: FileOpPreview[] = [];
+    const byDir = new Map<string, FileOpPreview[]>();
+    for (const op of preview.ops) {
+      if (op.op === 'mkdir') {
+        mkdirs.push(op);
+        continue;
+      }
+      const dir = dirName(op.to);
+      const list = byDir.get(dir) ?? [];
+      list.push(op);
+      byDir.set(dir, list);
+    }
+    return { mkdirs, byDir: [...byDir.entries()] };
+  }, [preview]);
+
+  return (
+    <div className="ring-diff">
+      {groups.mkdirs.length > 0 && (
+        <div className="ring-diff-newdirs">
+          <div className="ring-diff-group-title">─ new folders ─</div>
+          {groups.mkdirs.map((op) => (
+            <span key={op.idx} className="ring-diff-mkdir">
+              + {baseName(op.to)}/
+            </span>
+          ))}
+        </div>
+      )}
+      {groups.byDir.map(([dir, ops]) => (
+        <div key={dir} className="ring-diff-group">
+          <div className="ring-diff-group-title">
+            ─ {dir} ({ops.length}) ─
+          </div>
+          {ops.map((op) => {
+            const fromName = op.from ? baseName(op.from) : '';
+            const toName = baseName(op.to);
+            const renamed = op.conflict === 'renamed' || (fromName !== toName && op.op === 'move');
+            const label = op.from ? `Move ${fromName} to ${dir}` : `${op.op} ${toName}`;
+            return (
+              <label key={op.idx} className="ring-diff-row">
+                <input
+                  type="checkbox"
+                  checked={!excluded.has(op.idx)}
+                  onChange={() => onToggle(op.idx)}
+                  aria-label={label}
+                />
+                <span>{fromName || op.op}</span>
+                {renamed && <span> → {toName} ⚠</span>}
+              </label>
+            );
+          })}
+        </div>
+      ))}
+      {preview.truncated && (
+        <div className="ring-muted">More ops exist; counts above are authoritative.</div>
+      )}
+    </div>
+  );
+}
+
+function EmailPreviewView({
+  preview,
+  subject,
+  body,
+  onSubject,
+  onBody,
+}: {
+  preview: EmailPreview;
+  subject: string;
+  body: string;
+  onSubject: (v: string) => void;
+  onBody: (v: string) => void;
+}) {
+  return (
+    <div className="ring-email">
+      <div className="ring-email-row">
+        <span className="ring-email-label">From</span> {preview.from}
+      </div>
+      <div className="ring-email-row">
+        <span className="ring-email-label">To</span> {preview.to.join(', ')}
+      </div>
+      {preview.cc.length > 0 && (
+        <div className="ring-email-row">
+          <span className="ring-email-label">Cc</span> {preview.cc.join(', ')}
+        </div>
+      )}
+      <label className="ring-email-row">
+        <span className="ring-email-label">Subj</span>
+        <input type="text" value={subject} onChange={(e) => onSubject(e.target.value)} aria-label="Email subject" />
+      </label>
+      <label className="ring-email-body-label" htmlFor="ring-email-body">
+        Body
+      </label>
+      <textarea
+        id="ring-email-body"
+        value={body}
+        onChange={(e) => onBody(e.target.value)}
+        rows={6}
+        aria-label="Email body"
+      />
+      {preview.attachments.map((a) => (
+        <div key={a.sha256} className="ring-muted">
+          📎 {a.name} · {(a.size / 1024).toFixed(1)} KB · sha256 {a.sha256.slice(0, 8)}…
+        </div>
+      ))}
+      {preview.policy.ok && preview.verifier.ok && (
+        <div className="ring-ok-line">✓ recipients allowed ✓ numbers verified</div>
+      )}
+      {!preview.policy.ok &&
+        preview.policy.violations.map((v, i) => (
+          <div key={i} role="alert" className="ring-violation">
+            ✗ {v}
+          </div>
+        ))}
+      {preview.verifier.unsupported.map((u, i) => (
+        <div key={i} role="alert" className="ring-violation">
+          ✗ unsupported number “{u.text}”: {u.reason}
+        </div>
+      ))}
+      <div className="ring-muted">Sends after {preview.send_delay_secs} s. You can cancel in that time.</div>
+    </div>
+  );
+}
+
+export function ApprovalCard({
+  approval,
+  busy,
+  onAllow,
+  onDeny,
+}: {
+  approval: ApprovalRequiredPayload;
+  busy: boolean;
+  onAllow: (edits?: { subject?: string; body?: string }, exclude_ops?: number[]) => void;
+  onDeny: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const allowRef = useRef<HTMLButtonElement>(null);
+  const denyRef = useRef<HTMLButtonElement>(null);
+  const [excluded, setExcluded] = useState<Set<number>>(new Set());
+  const email = approval.preview.kind === 'email' ? approval.preview : null;
+  const [subject, setSubject] = useState(email?.subject ?? '');
+  const [body, setBody] = useState(email?.body ?? '');
+
+  const isEmail = approval.preview.kind === 'email';
+  const titleId = `ring-approval-title-${approval.id}`;
+
+  useEffect(() => {
+    setExcluded(new Set());
+    setSubject(email?.subject ?? '');
+    setBody(email?.body ?? '');
+    // Focus Allow, except email approvals focus Deny.
+    const t = setTimeout(() => {
+      (isEmail ? denyRef.current : allowRef.current)?.focus();
+    }, 0);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [approval.id]);
+
+  const toggleOp = (idx: number) => {
+    setExcluded((prev) => {
+      const n = new Set(prev);
+      if (n.has(idx)) n.delete(idx);
+      else n.add(idx);
+      return n;
+    });
+  };
+
+  const fileOps = approval.preview.kind === 'file_ops' ? approval.preview : null;
+  const includedMoves = fileOps
+    ? fileOps.ops.filter((o) => o.op !== 'mkdir' && !excluded.has(o.idx)).length
+    : 0;
+
+  const sendBlocked =
+    email !== null && (!email.policy.ok || email.verifier.unsupported.length > 0);
+
+  const handleAllow = () => {
+    if (busy) return;
+    if (email) {
+      const edits: { subject?: string; body?: string } = {};
+      if (subject !== email.subject) edits.subject = subject;
+      if (body !== email.body) edits.body = body;
+      onAllow(Object.keys(edits).length ? edits : undefined, undefined);
+    } else if (fileOps) {
+      onAllow(undefined, [...excluded]);
+    } else {
+      onAllow(undefined, undefined);
+    }
+  };
+
+  return (
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      className={isEmail ? 'ring-card ring-approval ring-approval-email' : 'ring-card ring-approval'}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          // Esc never denies or hides here: it moves focus to Deny.
+          e.preventDefault();
+          e.stopPropagation();
+          denyRef.current?.focus();
+          return;
+        }
+        if (!isEmail && e.altKey && (e.key === 'a' || e.key === 'A')) {
+          e.preventDefault();
+          handleAllow();
+          return;
+        }
+        if (!isEmail && e.altKey && (e.key === 'd' || e.key === 'D')) {
+          e.preventDefault();
+          onDeny();
+          return;
+        }
+        // Minimal focus trap.
+        if (e.key === 'Tab' && dialogRef.current) {
+          const items = [...dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          )].filter((el) => el.offsetParent !== null);
+          if (items.length === 0) return;
+          const first = items[0];
+          const last = items[items.length - 1];
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }}
+    >
+      <div id={titleId} className="ring-card-title">
+        {isEmail ? 'SEND EMAIL ─ leaves this computer' : `APPROVE · ${approval.tool.replace(/_/g, ' ')}`}
+      </div>
+      <div className="ring-approval-summary">{approval.summary}</div>
+
+      {fileOps && <FileOpsDiff preview={fileOps} excluded={excluded} onToggle={toggleOp} />}
+      {email && (
+        <EmailPreviewView preview={email} subject={subject} body={body} onSubject={setSubject} onBody={setBody} />
+      )}
+      {approval.preview.kind === 'memory' && (
+        <ul className="ring-mem-list">
+          {approval.preview.items.map((it, i) => (
+            <li key={i}>
+              {it.kind} · {it.key} = {it.value}
+            </li>
+          ))}
+        </ul>
+      )}
+      {approval.preview.kind === 'undo' && (
+        <div>
+          Undo “{approval.preview.label}” ({approval.preview.op_count} ops)
+        </div>
+      )}
+      {approval.preview.kind === 'step' && (
+        <div>
+          <div>
+            {approval.preview.tool} {JSON.stringify(approval.preview.args)}
+          </div>
+          <div className="ring-muted">{approval.preview.reason}</div>
+        </div>
+      )}
+
+      <TaintBanner taint={approval.taint} />
+      {fileOps && <div className="ring-muted">You can undo this afterwards.</div>}
+
+      <div className="ring-approval-btns">
+        <button ref={denyRef} type="button" disabled={busy} onClick={onDeny} className="ring-btn">
+          Deny
+        </button>
+        <button
+          ref={allowRef}
+          type="button"
+          disabled={busy || sendBlocked}
+          onClick={handleAllow}
+          className="ring-btn ring-btn-primary"
+        >
+          {isEmail ? 'Send' : fileOps ? `Allow ${includedMoves} move${includedMoves === 1 ? '' : 's'}` : 'Allow'}
+        </button>
+      </div>
+    </div>
+  );
+}
