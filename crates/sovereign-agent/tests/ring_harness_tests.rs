@@ -1229,3 +1229,65 @@ async fn what_changed_lists_only_files_modified_inside_the_window() {
     let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["recent.txt"]);
 }
+
+#[tokio::test]
+async fn fill_context_lists_20_files_one_per_line_without_1500_char_truncation() {
+    let env = HarnessEnv::new();
+    for i in 1..=20 {
+        let name = if i == 7 {
+            "Beta_vendor_quote.pdf".to_owned()
+        } else {
+            format!("document_archive_item_{i:02}_invoice_summary.pdf")
+        };
+        fs::write(env.downloads.join(name), b"payload").unwrap();
+    }
+
+    let handles: Vec<String> = (1..=20).map(|i| format!("f{i}")).collect();
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "source": { "root": "downloads", "rel": "" },
+            "dest": { "root": "desktop", "rel": "Projects" }
+        })
+        .to_string(),
+        json!({ "name_filter": null }).to_string(),
+        json!({ "groups": [{ "folder": "Beta", "files": handles }] }).to_string(),
+    ]));
+
+    let rt = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        llm.clone(),
+        Arc::new(MemAuditSink::new()),
+        30,
+    );
+    let run_id = rt
+        .start_run(default_start_run(
+            "Organize my Downloads into project folders on the Desktop",
+        ))
+        .unwrap();
+    let events = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    assert_eq!(events.last().unwrap().data["status"], json!("completed"));
+
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 3);
+    let fill_user_msg = &reqs[2].messages[1].content;
+    assert!(
+        fill_user_msg.len() > 1500,
+        "expected formatted 20-file context > 1500 chars, got {}",
+        fill_user_msg.len()
+    );
+    for i in 1..=20 {
+        assert!(
+            fill_user_msg.contains(&format!("  f{i}: ")),
+            "missing handle f{i} in fill context:\n{fill_user_msg}"
+        );
+    }
+    assert!(
+        fill_user_msg.contains("Beta_vendor_quote.pdf (downloads:/Beta_vendor_quote.pdf)"),
+        "missing formatted Beta_vendor_quote.pdf line:\n{fill_user_msg}"
+    );
+    assert!(
+        fill_user_msg.contains("document_archive_item_20_invoice_summary.pdf"),
+        "missing 20th file in fill context:\n{fill_user_msg}"
+    );
+}
