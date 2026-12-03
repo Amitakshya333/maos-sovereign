@@ -128,3 +128,15 @@ Branch `ring/06-shell` from `main` @ `37ef03a`. Shell-only: 3 plugins (global-sh
 - **Disabled path (live):** shell vs current daemon logs exactly `[ring] disabled: no overlay window, tray item or hotkey`, main window titled "MAOS Sovereign", no hotkey/tray lines; no orphans after close.
 - **Conflicts resolved for the lead:** (1) window position: WORKPACKAGES bottom-right wins over GUI G2.1 right-edge-centred (package tests pin 24px right+bottom). (2) hotkey failure: WORKPACKAGES balloon-only wins over GUI/P1 Ctrl+Alt+R retry. (3) macOS uses transparent(false)+opaque fallback (P2's own fallback); macOSPrivateApi + cargo feature deferred to RING-21 (unverifiable from Windows). (4) tauri.bundle.conf.json untouched per must-not-touch list. (5) `gen/` + `permissions/` build outputs left uncommitted (not in file lists; clean-tree rebuild proven to regenerate them, tests green).
 - **Holding:** smoke item 10 vs real daemon needs RING-03 on main (GET /api/ring/config). Branch pushed; NOT ready to merge until smoke-10 passes.
+
+## RING-06 -- smoke-10 vs real daemon (RING-03) -- DONE, READY FOR MERGE
+Merged `origin/main` @ `bf3b11a` (RING-02 + RING-03) into `ring/06-shell` cleanly (6fc3288, no conflicts). Smoke-10 vs real daemon with `[ring] enabled = true`:
+- Daemon `GET /api/ring/config` -> enabled True, hotkey Ctrl+Shift+Space, mode workstation.
+- Shell logs: overlay window created (hidden), tray icon created, hotkey registered, enabled. All 4 lines present.
+- Real Ctrl+Shift+Space keypress toggles overlay shown/hidden (log + window title flip Ring <-> MAOS Sovereign).
+- Second launch `--ring`: forwarded, second process exited, overlay shown. Second launch without args: forwarded, main focused.
+- Esc inside the loaded overlay hides it (title flips to MAOS Sovereign): full page -> invoke -> capability -> ring_hide round-trip proven live.
+- `[ring] enabled = false`: API 404 `ring_disabled`, shell logs exactly `[ring] disabled...`, main window normal.
+- Manual remainder (not drivable headless): tray-icon click, Expand button click, ring_notify on done (needs run execution from later packages).
+- Re-ran full gate on merged state: desktop fmt/test(21/21)/clippy exit 0; workspace fmt/clippy/test exit 0; npm build exit 0; e2e **15 PASS, 0 FAIL, 1 SKIP** (269 workspace tests); rehearsal **battery 20/20, 3/3** (queued behind core's rehearsal per gpu.lock).
+- Lead approved all 5 RING-06 conflict resolutions. No orphans left (shell, daemon, ports all clean).
