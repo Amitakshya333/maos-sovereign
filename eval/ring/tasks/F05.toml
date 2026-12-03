@@ -1,0 +1,26 @@
+id = "F05"
+family = "files"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Find all PDF files in Downloads."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "answer_contains"
+all = ["invoice_INV-1041.pdf", "invoice_INV-1042.pdf", "invoice_INV-1043.pdf", "Beta_vendor_quote.pdf", "Gamma_safety_audit.pdf"]
+[[check]]
+kind = "tree_unchanged"
+root = "downloads"
+[[check]]
+kind = "event_count"
+name = "approval_required"
+equals = 0

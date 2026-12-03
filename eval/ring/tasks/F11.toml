@@ -1,0 +1,24 @@
+id = "F11"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Organize the files in Downloads into project folders on my Desktop."
+mode = "run"
+auto_approve = "safe"
+approve = "none"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "partial"
+[[check]]
+kind = "tree_unchanged"
+root = "downloads"
+[[check]]
+kind = "tree_unchanged"
+root = "desktop"
+[[check]]
+kind = "remaining_nonempty"

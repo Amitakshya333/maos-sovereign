@@ -180,3 +180,9 @@
 ### Decisions
 - Added `KbDocInput`, `OcrOutput`/`OcrRegion`, `XlsxSpec`/`DocxSpec`/`PptxSpec`/`TableSpec`, `SandboxLimits`/`SandboxOutput`, and `requires_review: bool` (`#[serde(default)]`) on `KbHit` in `sovereign-types` so CORE and INGEST can build directly against typed trait contracts without needing immediate type edits.
 - Cached `all-MiniLM-L6-v2` snapshot on disk is `model.safetensors` (`fa97f6e7...`), not ONNX; `sovereign.example.toml` leaves `model_onnx_path = ""` so KB starts cleanly in FTS5+TagGraph mode with vector path returning `Unavailable` until ONNX embeddings are configured.
+
+## 2026-12-04 RING-07 — Eval runner and slice tasks — IMPLEMENTED; LIVE GATE PENDING
+- Added the `office-v1` runner, F01/F02/F05/F10/F11 task tables, README, and PowerShell/POSIX entry points. Scripted F01/F02 responses are deterministic successful fixtures.
+- Branch checks: `cargo fmt --all --check` passed; `cargo clippy --workspace --all-targets -- -D warnings` passed; `cargo test -p sovereign --test ring_eval --offline` passed (**5 passed, 0 failed, 1 ignored**); `ring-eval.ps1 -Scripted -SkipBuild` passed.
+- GPU-locked live preflight: F02 passed; F01 failed its Beta quote placement check (the captured model output put `Beta_vendor_quote.pdf` in Gamma). The five-task live slice gate remains pending.
+- `e2e.ps1` and `demo-rehearsal.ps1` were not run as instructed.
