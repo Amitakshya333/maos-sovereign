@@ -2153,6 +2153,36 @@ fn render_best_effort_title(
     render_string(tmpl, &tctx).unwrap_or_else(|_| tmpl.to_owned())
 }
 
+fn format_file_context_lines(items: &[Value]) -> Option<String> {
+    let mut lines = Vec::new();
+    for item in items {
+        let h = item.get("h").and_then(|v| v.as_str())?;
+        let name = item.get("name").and_then(|v| v.as_str())?;
+        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let date = item
+            .get("modified")
+            .and_then(|v| v.as_str())
+            .and_then(|m| m.get(..10))
+            .filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-');
+        let line = match date {
+            Some(d) => format!("  {h}: {name} ({path}) [{d}]\n"),
+            None => format!("  {h}: {name} ({path})\n"),
+        };
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut block = String::new();
+    for line in lines {
+        if block.chars().count() + line.chars().count() > 8000 {
+            break;
+        }
+        block.push_str(&line);
+    }
+    Some(block)
+}
+
 fn build_fill_context_summary(
     step: &crate::ring::recipe::RecipeStepDef,
     schema_ctx: &SchemaCtx,
@@ -2163,8 +2193,14 @@ fn build_fill_context_summary(
         if let Some((step_id, key)) = ctx_item.split_once('.') {
             if let Some(step_val) = state.step_outputs.get(step_id) {
                 if let Some(sub) = step_val.get(key) {
+                    if let Some(arr) = sub.as_array() {
+                        if let Some(formatted) = format_file_context_lines(arr) {
+                            out.push_str(&format!("{ctx_item}:\n{formatted}"));
+                            continue;
+                        }
+                    }
                     let s = serde_json::to_string(sub).unwrap_or_default();
-                    let clipped: String = s.chars().take(1500).collect();
+                    let clipped: String = s.chars().take(3000).collect();
                     out.push_str(&format!("{ctx_item}: {clipped}\n"));
                 }
             }
@@ -2172,7 +2208,11 @@ fn build_fill_context_summary(
     }
     if out.is_empty() && !schema_ctx.handles.is_empty() {
         for (h, rec) in &schema_ctx.handles {
-            out.push_str(&format!("{h}: {} ({})\n", rec.name, rec.path));
+            let line = format!("  {h}: {} ({})\n", rec.name, rec.path);
+            if out.chars().count() + line.chars().count() > 8000 {
+                break;
+            }
+            out.push_str(&line);
         }
     }
     out
