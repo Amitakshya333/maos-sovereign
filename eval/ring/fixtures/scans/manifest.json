@@ -1,0 +1,19 @@
+{
+  "files": {
+    "scan_INV-1044.png": {
+      "date": "2026-11-21",
+      "invoice_no": "INV-1044",
+      "total": "5,120.00",
+      "vendor": "Delta Seals"
+    },
+    "scan_INV-1045.png": {
+      "date": "2026-11-27",
+      "invoice_no": "INV-1045",
+      "total": "9,875.25",
+      "vendor": "Eastern Valves"
+    }
+  },
+  "generator": "gen_ring_fixtures",
+  "noise": "uniform+-6",
+  "rotation_deg": 1.5
+}
