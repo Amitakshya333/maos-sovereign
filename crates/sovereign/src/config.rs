@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use sovereign_types::{Result, SovereignError};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 
 /// Parsed IPv4 or IPv6 CIDR block used to enforce `--lan` client allow-listing.
@@ -115,6 +116,47 @@ pub struct SovereignConfig {
     pub embeddings_tokenizer_size_bytes: Option<u64>,
     pub embeddings_fts_weight: f64,
     pub runtime_context_size: u32,
+    pub ring: RingConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct RingConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub hotkey: String,
+    pub recipes_dir: PathBuf,
+    pub max_plan_steps: usize,
+    pub max_delegation_depth: usize,
+    pub delegation_max_tokens: u32,
+    pub approval_timeout_secs: u64,
+    pub undo_retention_days: u32,
+    pub roots: BTreeMap<String, String>,
+    pub mail: RingMailConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct RingMailConfig {
+    pub enabled: bool,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: String,
+    pub smtp_username: String,
+    pub from_address: String,
+    pub allowed_recipient_domains: Vec<String>,
+    pub allowed_host_cidrs: Vec<IpCidr>,
+    pub max_recipients: usize,
+    pub max_attachments: usize,
+    pub max_attachment_mb: usize,
+    pub send_delay_secs: u64,
+    pub reader: String,
+    pub mailpit_api: String,
+    pub demo_server: Option<RingMailDemoServerConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RingMailDemoServerConfig {
+    pub bin: PathBuf,
+    pub sha256: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -129,6 +171,51 @@ struct RawConfig {
     ocr: RawOcr,
     #[serde(default)]
     embeddings: RawEmbeddings,
+    #[serde(default)]
+    ring: RawRing,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRing {
+    enabled: Option<bool>,
+    mode: Option<String>,
+    hotkey: Option<String>,
+    recipes_dir: Option<String>,
+    max_plan_steps: Option<usize>,
+    max_delegation_depth: Option<usize>,
+    delegation_max_tokens: Option<u32>,
+    approval_timeout_secs: Option<u64>,
+    undo_retention_days: Option<u32>,
+    #[serde(default)]
+    roots: BTreeMap<String, String>,
+    #[serde(default)]
+    mail: RawRingMail,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRingMail {
+    enabled: Option<bool>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    smtp_tls: Option<String>,
+    smtp_username: Option<String>,
+    from_address: Option<String>,
+    allowed_recipient_domains: Option<Vec<String>>,
+    allowed_host_cidrs: Option<Vec<String>>,
+    max_recipients: Option<usize>,
+    max_attachments: Option<usize>,
+    max_attachment_mb: Option<usize>,
+    send_delay_secs: Option<u64>,
+    reader: Option<String>,
+    mailpit_api: Option<String>,
+    #[serde(default)]
+    demo_server: RawRingMailDemoServer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRingMailDemoServer {
+    bin: Option<String>,
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -428,6 +515,8 @@ impl SovereignConfig {
             None => sovereign_kb::DEFAULT_FTS_WEIGHT,
         };
 
+        let ring = parse_and_validate_ring(&raw.ring, &base_dir, exe_dir, &data_dir)?;
+
         Ok(Self {
             config_path,
             bind_host,
@@ -463,6 +552,7 @@ impl SovereignConfig {
             embeddings_tokenizer_size_bytes,
             embeddings_fts_weight,
             runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
+            ring,
         })
     }
 
@@ -639,6 +729,279 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn parse_and_validate_ring(
+    raw: &RawRing,
+    base_dir: &Path,
+    exe_dir: Option<&Path>,
+    data_dir: &Path,
+) -> Result<RingConfig> {
+    let enabled = raw.enabled.unwrap_or(false);
+    let mode = non_empty_or(raw.mode.clone(), "workstation");
+    if mode == "organisation" {
+        return Err(SovereignError::InvalidInput(
+            "ring.mode \"organisation\" is not implemented yet (post-SIH); use \"workstation\""
+                .to_owned(),
+        ));
+    }
+    if mode != "workstation" {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid ring.mode '{mode}'; expected \"workstation\""
+        )));
+    }
+
+    let hotkey = non_empty_or(raw.hotkey.clone(), "Ctrl+Shift+Space");
+    let recipes_dir = resolve_resource_dir(
+        base_dir,
+        raw.recipes_dir.as_deref(),
+        "./recipes",
+        exe_dir,
+        "recipes",
+    );
+
+    let mut max_plan_steps = raw.max_plan_steps.unwrap_or(8);
+    if max_plan_steps > 12 {
+        tracing::warn!(
+            configured = max_plan_steps,
+            clamped = 12,
+            "ring.max_plan_steps exceeds hard cap 12; clamping"
+        );
+        max_plan_steps = 12;
+    }
+    max_plan_steps = max_plan_steps.max(1);
+
+    let mut max_delegation_depth = raw.max_delegation_depth.unwrap_or(2);
+    if max_delegation_depth > 2 {
+        tracing::warn!(
+            configured = max_delegation_depth,
+            clamped = 2,
+            "ring.max_delegation_depth exceeds hard cap 2; clamping"
+        );
+        max_delegation_depth = 2;
+    }
+
+    let delegation_max_tokens = raw.delegation_max_tokens.unwrap_or(3000);
+    let approval_timeout_secs = raw.approval_timeout_secs.unwrap_or(300);
+    let undo_retention_days = raw.undo_retention_days.unwrap_or(14);
+
+    let mut roots = BTreeMap::new();
+    roots.insert("desktop".to_owned(), "auto".to_owned());
+    roots.insert("downloads".to_owned(), "auto".to_owned());
+    roots.insert("documents".to_owned(), "auto".to_owned());
+    for (k, v) in &raw.roots {
+        let trimmed = v.trim();
+        let resolved = if trimmed == "auto" {
+            "auto".to_owned()
+        } else {
+            make_absolute(base_dir, Path::new(trimmed))
+                .to_string_lossy()
+                .into_owned()
+        };
+        roots.insert(k.clone(), resolved);
+    }
+    for (name, val) in &roots {
+        let trimmed = val.trim();
+        if trimmed != "auto" {
+            let p = Path::new(trimmed);
+            if sovereign_agent::paths_overlap(p, data_dir) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "ring root '{name}' overlaps a protected directory"
+                )));
+            }
+        }
+    }
+
+    let mail = parse_and_validate_ring_mail(&raw.mail, base_dir)?;
+
+    Ok(RingConfig {
+        enabled,
+        mode,
+        hotkey,
+        recipes_dir,
+        max_plan_steps,
+        max_delegation_depth,
+        delegation_max_tokens,
+        approval_timeout_secs,
+        undo_retention_days,
+        roots,
+        mail,
+    })
+}
+
+fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<RingMailConfig> {
+    let enabled = raw.enabled.unwrap_or(false);
+    let smtp_host = non_empty_or(raw.smtp_host.clone(), "127.0.0.1");
+    let smtp_port = raw.smtp_port.unwrap_or(1025);
+    let smtp_tls = non_empty_or(raw.smtp_tls.clone(), "none");
+    if !matches!(smtp_tls.as_str(), "none" | "starttls" | "tls") {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid ring.mail.smtp_tls '{smtp_tls}'"
+        )));
+    }
+    if smtp_tls == "none" && !is_loopback_host_name(&smtp_host) {
+        return Err(SovereignError::PolicyDenied(
+            "ring.mail.smtp_tls \"none\" is only allowed for a loopback smtp_host".to_owned(),
+        ));
+    }
+
+    let smtp_username = raw.smtp_username.clone().unwrap_or_default();
+    let from_address = non_empty_or(raw.from_address.clone(), "ring@plant.local");
+    let allowed_recipient_domains = raw
+        .allowed_recipient_domains
+        .clone()
+        .unwrap_or_else(|| vec!["plant.local".to_owned()])
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let raw_cidrs = raw
+        .allowed_host_cidrs
+        .clone()
+        .unwrap_or_else(|| vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()]);
+    let allowed_host_cidrs = raw_cidrs
+        .iter()
+        .map(|s| IpCidr::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+
+    if !host_matches_cidrs(&smtp_host, &allowed_host_cidrs) {
+        return Err(SovereignError::PolicyDenied(format!(
+            "ring.mail host '{smtp_host}' is outside allowed_host_cidrs"
+        )));
+    }
+
+    let reader = non_empty_or(raw.reader.clone(), "mailpit");
+    if reader == "imap" {
+        return Err(SovereignError::InvalidInput(
+            "ring.mail.reader \"imap\" is not implemented yet (post-SIH); use \"mailpit\" or \"none\""
+                .to_owned(),
+        ));
+    }
+    if !matches!(reader.as_str(), "mailpit" | "none") {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid ring.mail.reader '{reader}'"
+        )));
+    }
+
+    let mailpit_api = non_empty_or(raw.mailpit_api.clone(), "http://127.0.0.1:8025");
+    if reader == "mailpit" {
+        let api_host = extract_url_host(&mailpit_api).ok_or_else(|| {
+            SovereignError::InvalidInput(format!(
+                "invalid ring.mail.mailpit_api URL '{mailpit_api}'"
+            ))
+        })?;
+        if !host_matches_cidrs(&api_host, &allowed_host_cidrs) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "ring.mail host '{api_host}' is outside allowed_host_cidrs"
+            )));
+        }
+    }
+
+    let mut send_delay_secs = raw.send_delay_secs.unwrap_or(10);
+    if send_delay_secs > 60 {
+        tracing::warn!(
+            configured = send_delay_secs,
+            clamped = 60,
+            "ring.mail.send_delay_secs exceeds hard cap 60; clamping"
+        );
+        send_delay_secs = 60;
+    }
+
+    let demo_server = match resolve_optional(base_dir, raw.demo_server.bin.as_deref()) {
+        Some(bin_path) => {
+            let expected_sha = clean_opt(raw.demo_server.sha256.clone()).unwrap_or_default();
+            if expected_sha.is_empty() {
+                return Err(SovereignError::PolicyDenied(
+                    "ring.mail.demo_server sha256 mismatch".to_owned(),
+                ));
+            }
+            let actual_sha =
+                sovereign_llm::compute_file_sha256_chunked(&bin_path).map_err(|_| {
+                    SovereignError::PolicyDenied("ring.mail.demo_server sha256 mismatch".to_owned())
+                })?;
+            if actual_sha != expected_sha {
+                return Err(SovereignError::PolicyDenied(
+                    "ring.mail.demo_server sha256 mismatch".to_owned(),
+                ));
+            }
+            Some(RingMailDemoServerConfig {
+                bin: bin_path,
+                sha256: expected_sha,
+            })
+        }
+        None => None,
+    };
+
+    Ok(RingMailConfig {
+        enabled,
+        smtp_host,
+        smtp_port,
+        smtp_tls,
+        smtp_username,
+        from_address,
+        allowed_recipient_domains,
+        allowed_host_cidrs,
+        max_recipients: raw.max_recipients.unwrap_or(5),
+        max_attachments: raw.max_attachments.unwrap_or(5),
+        max_attachment_mb: raw.max_attachment_mb.unwrap_or(10),
+        send_delay_secs,
+        reader,
+        mailpit_api,
+        demo_server,
+    })
+}
+
+fn is_loopback_host_name(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn host_matches_cidrs(host: &str, cidrs: &[IpCidr]) -> bool {
+    if cidrs.is_empty() {
+        return false;
+    }
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return cidrs.iter().any(|c| c.contains(ip));
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        let v4_ok = cidrs
+            .iter()
+            .any(|c| c.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let v6_ok = cidrs
+            .iter()
+            .any(|c| c.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        return v4_ok || v6_ok;
+    }
+    match (trimmed, 0u16).to_socket_addrs() {
+        Ok(addrs) => {
+            let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+            !ips.is_empty() && ips.iter().all(|ip| cidrs.iter().any(|c| c.contains(*ip)))
+        }
+        Err(_) => false,
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let addr = bracketed.split(']').next()?;
+        return (!addr.is_empty()).then(|| addr.to_owned());
+    }
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 #[cfg(test)]

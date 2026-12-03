@@ -2,8 +2,11 @@ use crate::audit::AuditStore;
 use crate::bots::{load_agent_personas, BotPublic};
 use crate::config::SovereignConfig;
 use crate::server::AppServices;
+use sovereign_agent::ring::{
+    load_recipes_dir, LocalFileHost, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
+};
 use sovereign_agent::{
-    AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
+    AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
     DEFAULT_APPROVAL_TIMEOUT,
 };
 use sovereign_ingest::{
@@ -12,12 +15,16 @@ use sovereign_ingest::{
 };
 use sovereign_kb::{shared_ort_environment, OnnxMiniLmEmbedder, SqliteKbStore};
 use sovereign_llm::{
-    GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig, SovereignVisionClient,
+    CompletionOptions, CompletionResponse, GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig,
+    SovereignVisionClient,
 };
 use sovereign_office::SovereignOfficeWriter;
 use sovereign_sandbox::{sweep_stale_sandbox_state, SovereignSandbox};
-use sovereign_types::{OcrEngine, Result, VisionClient};
+use sovereign_types::{ChatMessage, ModelRole, OcrEngine, Result, SovereignError, VisionClient};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 /// Bundled local GPU coordinator plus capability flags parsed from `sovereign.toml`.
 pub struct LlmServices {
@@ -202,6 +209,49 @@ pub fn build_app_services(
 
     let artifacts = Arc::new(ArtifactRegistry::open(&cfg.data_dir)?);
     let approvals = Arc::new(ApprovalHub::new());
+    let ring = if cfg.ring.enabled {
+        let roots = Arc::new(
+            RingRoots::from_config(&cfg.ring.roots, &cfg.workspace_root, &deny_roots)
+                .map_err(|e| e.to_sovereign_error())?,
+        );
+        let store = Arc::new(
+            RingStore::open(cfg.data_dir.join("ring").join("ring.sqlite"))
+                .map_err(|e| e.to_sovereign_error())?,
+        );
+        let quarantine_dir = cfg.data_dir.join("ring").join("quarantine");
+        let host = Arc::new(LocalFileHost::new((*roots).clone(), quarantine_dir.clone()));
+        let recipes = if cfg.ring.recipes_dir.exists() {
+            load_recipes_dir(&cfg.ring.recipes_dir).map_err(|e| e.to_sovereign_error())?
+        } else {
+            tracing::warn!(
+                path = %cfg.ring.recipes_dir.display(),
+                "ring.recipes_dir missing; Ring loaded 0 recipes"
+            );
+            Vec::new()
+        };
+        let ring_llm = agent_llm
+            .clone()
+            .unwrap_or_else(|| Arc::new(UnavailableAgentLlm));
+        Some(Arc::new(RingRuntime::new(
+            store,
+            host,
+            roots,
+            quarantine_dir,
+            recipes,
+            ring_llm,
+            Arc::clone(&approvals),
+            Arc::clone(&audit) as Arc<dyn AgentAuditSink>,
+            RingRuntimeConfig {
+                approval_timeout_secs: cfg.ring.approval_timeout_secs,
+                undo_retention_days: cfg.ring.undo_retention_days,
+                max_plan_steps: cfg.ring.max_plan_steps,
+                ..RingRuntimeConfig::default()
+            },
+        )))
+    } else {
+        None
+    };
+
     let tool_deps = Arc::new(ToolDependencies {
         workspace_root: cfg.workspace_root.clone(),
         sandbox_root,
@@ -224,7 +274,40 @@ pub fn build_app_services(
         artifacts,
         tool_deps,
         approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+        ring,
     })
+}
+
+pub fn workstation_user_id() -> String {
+    let var = if cfg!(windows) { "USERNAME" } else { "USER" };
+    let name = std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!("local:{name}")
+}
+
+struct UnavailableAgentLlm;
+
+impl AgentLlm for UnavailableAgentLlm {
+    fn stream_completion<'life0, 'async_trait>(
+        &'life0 self,
+        _role: ModelRole,
+        _messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        _delta_tx: mpsc::UnboundedSender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<CompletionResponse>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async {
+            Err(SovereignError::Unavailable(
+                "Local LLM runtime is not configured in sovereign.toml".to_owned(),
+            ))
+        })
+    }
 }
 
 fn build_optional_pdf(cfg: &SovereignConfig) -> Option<Arc<dyn PdfExtractor>> {
