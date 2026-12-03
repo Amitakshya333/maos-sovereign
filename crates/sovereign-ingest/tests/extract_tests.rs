@@ -191,7 +191,9 @@ fn test_xlsx() -> Vec<u8> {
 /// Minimal one-page text PDF with correct xref offsets.
 fn text_pdf(lines: &[&str]) -> Vec<u8> {
     fn escape(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+        s.replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)")
     }
     let mut content = String::from("BT /F1 18 Tf 72 720 Td\n");
     for (i, line) in lines.iter().enumerate() {
@@ -236,9 +238,16 @@ fn plain_pipeline() -> IngestPipeline {
 
 fn pdfium_dir() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let dir = home.join(".gemini").join("antigravity-cli").join("brain").join(
-        "41d7717b-cecc-47c6-a77e-bad60e34e167",
-    ).join("scratch").join("stage0").join("bin").join("pdfium").join("bin");
+    let dir = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join("41d7717b-cecc-47c6-a77e-bad60e34e167")
+        .join("scratch")
+        .join("stage0")
+        .join("bin")
+        .join("pdfium")
+        .join("bin");
     dir.is_dir().then_some(dir)
 }
 
@@ -259,8 +268,7 @@ fn real_ocr() -> Option<OarOcrEngine> {
 }
 
 fn scans_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../eval/ring/fixtures/scans")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../eval/ring/fixtures/scans")
 }
 
 /// Pull `"key": "value"` out of the flat manifest JSON without serde.
@@ -402,8 +410,7 @@ fn scan_fixtures_contain_invoice_fields() {
     };
     let pipeline = IngestPipeline::new().with_ocr(Arc::new(ocr));
     let dir = scans_dir();
-    let manifest =
-        std::fs::read_to_string(dir.join("manifest.json")).expect("scan manifest.json");
+    let manifest = std::fs::read_to_string(dir.join("manifest.json")).expect("scan manifest.json");
     for file in ["scan_INV-1044.png", "scan_INV-1045.png"] {
         let bytes = std::fs::read(dir.join(file)).expect("scan png");
         let doc = pipeline

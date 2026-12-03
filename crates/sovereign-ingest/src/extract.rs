@@ -175,9 +175,7 @@ fn parse_number_cell(s: &str) -> Option<f64> {
     if groups.len() < 2 {
         return None;
     }
-    if groups[0].is_empty()
-        || groups[0].len() > 3
-        || !groups[0].bytes().all(|b| b.is_ascii_digit())
+    if groups[0].is_empty() || groups[0].len() > 3 || !groups[0].bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
@@ -286,21 +284,14 @@ fn detect_delimiter(first_line: &str) -> char {
     best
 }
 
-fn extract_csv(
-    text: &str,
-    table_name: String,
-    budget: &mut Budget,
-) -> (Vec<PageText>, Vec<Table>) {
+fn extract_csv(text: &str, table_name: String, budget: &mut Budget) -> (Vec<PageText>, Vec<Table>) {
     let first_line = text.lines().next().unwrap_or("");
     let rows = parse_delimited(text, detect_delimiter(first_line));
     let mut table_rows: Vec<Vec<Cell>> = Vec::new();
     let mut header: Vec<String> = Vec::new();
     for (i, fields) in rows.iter().enumerate() {
         if i == 0 {
-            header = fields
-                .iter()
-                .map(|f| budget.take_text(f.trim()))
-                .collect();
+            header = fields.iter().map(|f| budget.take_text(f.trim())).collect();
         } else {
             table_rows.push(fields.iter().map(|f| text_cell(f)).collect());
         }
@@ -355,9 +346,8 @@ fn calamine_cell_to_cell(data: &calamine::Data) -> Cell {
 
 fn extract_xlsx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec<Table>)> {
     let cursor = Cursor::new(bytes);
-    let mut workbook: calamine::Xlsx<_> =
-        calamine::open_workbook_from_rs(cursor)
-            .map_err(|e| SovereignError::InvalidInput(format!("not a readable xlsx: {e}")))?;
+    let mut workbook: calamine::Xlsx<_> = calamine::open_workbook_from_rs(cursor)
+        .map_err(|e| SovereignError::InvalidInput(format!("not a readable xlsx: {e}")))?;
     let mut pages = Vec::new();
     let mut tables = Vec::new();
     for (sheet_idx, sheet_name) in workbook.sheet_names().into_iter().enumerate() {
@@ -365,10 +355,9 @@ fn extract_xlsx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
             .worksheet_range(&sheet_name)
             .map_err(|e| SovereignError::InvalidInput(format!("unreadable sheet: {e}")))?;
         // First non-empty row is the header; all-empty rows are skipped.
-        let mut rows_iter = range.rows().filter(|r| {
-            r.iter()
-                .any(|c| !matches!(c, calamine::Data::Empty))
-        });
+        let mut rows_iter = range
+            .rows()
+            .filter(|r| r.iter().any(|c| !matches!(c, calamine::Data::Empty)));
         let header: Vec<String> = match rows_iter.next() {
             Some(cells) => cells
                 .iter()
@@ -415,18 +404,13 @@ fn extract_xlsx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
 
 /// Minimal `word/document.xml` walk: body paragraphs plus one table per
 /// `w:tbl` (first row = header). Table paragraphs stay out of the page text.
-fn extract_docx(
-    bytes: &[u8],
-    budget: &mut Budget,
-) -> Result<(Vec<PageText>, Vec<Table>)> {
+fn extract_docx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec<Table>)> {
     let cursor = Cursor::new(bytes);
     let mut zip = zip::ZipArchive::new(cursor)
         .map_err(|e| SovereignError::InvalidInput(format!("not a readable docx: {e}")))?;
     let mut xml = String::new();
     zip.by_name("word/document.xml")
-        .map_err(|_| {
-            SovereignError::InvalidInput("docx without word/document.xml".to_owned())
-        })?
+        .map_err(|_| SovereignError::InvalidInput("docx without word/document.xml".to_owned()))?
         .read_to_string(&mut xml)
         .map_err(|e| SovereignError::InvalidInput(format!("unreadable document.xml: {e}")))?;
 
@@ -610,7 +594,11 @@ fn flush_cell(current_cell: &mut Vec<String>, in_cell: &mut bool, current_row: &
     current_cell.clear();
 }
 
-fn spill_to_temp_file(bytes: &[u8], file_name: &str, dir: &TempWorkDir) -> Result<std::path::PathBuf> {
+fn spill_to_temp_file(
+    bytes: &[u8],
+    file_name: &str,
+    dir: &TempWorkDir,
+) -> Result<std::path::PathBuf> {
     let safe: String = file_name
         .chars()
         .map(|c| {

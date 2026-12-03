@@ -43,7 +43,9 @@ const INVOICES: [Invoice; 2] = [
 /// Minimal one-page text PDF with correct xref offsets.
 fn text_pdf(lines: &[String]) -> Vec<u8> {
     fn escape(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+        s.replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)")
     }
     let mut content = String::from("BT /F1 18 Tf 72 720 Td\n");
     for (i, line) in lines.iter().enumerate() {
