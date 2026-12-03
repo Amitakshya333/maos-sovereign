@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod loop_runner;
 pub mod paths;
 pub mod persona;
+pub mod ring;
 pub mod tools;
 
 pub use approval::{ApprovalHub, ApprovalOutcome, CancelSignal, DEFAULT_APPROVAL_TIMEOUT};

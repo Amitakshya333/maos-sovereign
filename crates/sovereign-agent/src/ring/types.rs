@@ -1,0 +1,864 @@
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::fmt;
+use uuid::Uuid;
+
+/// Standard Ring error carrying a CONTRACTS C12 error code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl RingError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new("invalid_input", message)
+    }
+
+    pub fn root_unavailable(message: impl Into<String>) -> Self {
+        Self::new("root_unavailable", message)
+    }
+
+    pub fn policy_denied(message: impl Into<String>) -> Self {
+        Self::new("policy_denied", message)
+    }
+
+    pub fn pin_violation(message: impl Into<String>) -> Self {
+        Self::new("pin_violation", message)
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::new("io_error", message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new("internal", message)
+    }
+
+    pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(code, message)
+    }
+
+    pub fn to_sovereign_error(&self) -> sovereign_types::SovereignError {
+        use sovereign_types::SovereignError;
+        let msg = format!("{}: {}", self.code, self.message);
+        match self.code {
+            "invalid_input" | "root_unavailable" | "conflict_changed" | "undo_conflict" => {
+                SovereignError::InvalidInput(msg)
+            }
+            "policy_denied" | "pin_violation" | "mail_policy" => SovereignError::PolicyDenied(msg),
+            "unavailable" | "mail_unavailable" | "ring_disabled" => {
+                SovereignError::Unavailable(msg)
+            }
+            "timeout" | "approval_timeout" => SovereignError::Timeout(msg),
+            "io_error" => SovereignError::Io(msg),
+            _ => SovereignError::Internal(msg),
+        }
+    }
+}
+
+impl fmt::Display for RingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RingError {}
+
+impl From<sovereign_types::SovereignError> for RingError {
+    fn from(err: sovereign_types::SovereignError) -> Self {
+        use sovereign_types::SovereignError;
+        match err {
+            SovereignError::Unavailable(m) => Self::new("unavailable", m),
+            SovereignError::Io(m) => Self::new("io_error", m),
+            SovereignError::InvalidInput(m) => Self::new("invalid_input", m),
+            SovereignError::PolicyDenied(m) => Self::new("policy_denied", m),
+            SovereignError::Timeout(m) => Self::new("timeout", m),
+            SovereignError::Internal(m) => Self::new("internal", m),
+        }
+    }
+}
+
+pub type RingResult<T> = std::result::Result<T, RingError>;
+
+pub fn generate_prefixed_id(prefix: &str, hex_len: usize) -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    let take = hex_len.min(raw.len());
+    format!("{prefix}{}", &raw[..take])
+}
+
+macro_rules! id_newtype {
+    ($name:ident, $prefix:literal, $len:expr) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub fn new() -> Self {
+                Self(generate_prefixed_id($prefix, $len))
+            }
+
+            pub fn from_raw(s: impl Into<String>) -> Self {
+                Self(s.into())
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+id_newtype!(RunId, "rr_", 12);
+id_newtype!(PlanId, "pln_", 12);
+id_newtype!(ApprovalId, "apr_", 10);
+id_newtype!(JournalId, "jr_", 12);
+id_newtype!(DraftId, "dr_", 10);
+id_newtype!(DelegationId, "dg_", 8);
+
+/// Validated virtual path `<root>:/<relative path with forward slashes>`.
+/// Never holds an absolute host path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VPath(String);
+
+impl VPath {
+    /// Validate and normalize C2 virtual path syntax without checking root availability.
+    pub fn parse_syntax(raw: &str) -> RingResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RingError::invalid_input("virtual path must not be empty"));
+        }
+        if trimmed.contains('\0') {
+            return Err(RingError::invalid_input("virtual path contains NUL byte"));
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(RingError::invalid_input(
+                "virtual path contains control characters",
+            ));
+        }
+        if trimmed.contains('\\') {
+            return Err(RingError::invalid_input(
+                "virtual path must use forward slashes, not backslashes",
+            ));
+        }
+
+        let Some((root, rel)) = trimmed.split_once(":/") else {
+            return Err(RingError::invalid_input(format!(
+                "virtual path '{trimmed}' must have '<root>:/<path>' form"
+            )));
+        };
+
+        if !is_valid_root_name(root) {
+            return Err(RingError::invalid_input(format!(
+                "invalid root name '{root}' in virtual path"
+            )));
+        }
+
+        if rel.starts_with('/') {
+            return Err(RingError::invalid_input(format!(
+                "virtual path '{trimmed}' must not start with '//' after root"
+            )));
+        }
+
+        let clean_rel = rel.trim_end_matches('/');
+        if !clean_rel.is_empty() {
+            for seg in clean_rel.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid segment '{seg}' in virtual path '{trimmed}'"
+                    )));
+                }
+                if seg.contains(':') {
+                    return Err(RingError::invalid_input(format!(
+                        "colon or drive letter rejected in virtual path '{trimmed}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(Self(format!("{root}:/{clean_rel}")))
+    }
+
+    pub fn from_parts(root: &str, rel: &str) -> RingResult<Self> {
+        let clean_rel = rel.trim_start_matches('/').trim_end_matches('/');
+        Self::parse_syntax(&format!("{root}:/{clean_rel}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn root(&self) -> &str {
+        self.0.split_once(":/").map(|(r, _)| r).unwrap_or_default()
+    }
+
+    pub fn rel(&self) -> &str {
+        self.0.split_once(":/").map(|(_, p)| p).unwrap_or_default()
+    }
+
+    pub fn file_name(&self) -> Option<&str> {
+        let rel = self.rel();
+        if rel.is_empty() {
+            None
+        } else {
+            rel.rsplit('/').next()
+        }
+    }
+
+    pub fn parent(&self) -> Option<VPath> {
+        let rel = self.rel();
+        if rel.is_empty() {
+            return None;
+        }
+        match rel.rsplit_once('/') {
+            Some((parent_rel, _)) => VPath::from_parts(self.root(), parent_rel).ok(),
+            None => VPath::from_parts(self.root(), "").ok(),
+        }
+    }
+
+    pub fn join(&self, child: &str) -> RingResult<VPath> {
+        let child = child.trim_start_matches('/');
+        if self.rel().is_empty() {
+            Self::parse_syntax(&format!("{}:/{child}", self.root()))
+        } else if child.is_empty() {
+            Ok(self.clone())
+        } else {
+            Self::parse_syntax(&format!("{}/{child}", self.0))
+        }
+    }
+}
+
+impl fmt::Display for VPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for VPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for VPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        VPath::parse_syntax(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+pub fn is_valid_root_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 24 {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Sanitise a file or folder name before prompt inclusion (C2): strip control chars, clip to 120 chars.
+pub fn sanitize_display_name(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
+/// Reference to a file: handle (`f12`), VPath (`downloads:/a.pdf`), or `FileRecord` object (`{ "h": "f12", ... }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRef {
+    Handle(String),
+    VPath(VPath),
+}
+
+impl FileRef {
+    pub fn is_handle_str(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        bytes.len() > 1 && bytes[0] == b'f' && bytes[1..].iter().all(|b| b.is_ascii_digit())
+    }
+}
+
+impl Serialize for FileRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            FileRef::Handle(h) => serializer.serialize_str(h),
+            FileRef::VPath(v) => serializer.serialize_str(v.as_str()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FileRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        match val {
+            serde_json::Value::String(s) => {
+                if Self::is_handle_str(&s) {
+                    Ok(FileRef::Handle(s))
+                } else {
+                    VPath::parse_syntax(&s)
+                        .map(FileRef::VPath)
+                        .map_err(serde::de::Error::custom)
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let Some(h) = map.get("h").and_then(|v| v.as_str()) else {
+                    return Err(serde::de::Error::custom(
+                        "FileRecord object missing string field 'h'",
+                    ));
+                };
+                if !Self::is_handle_str(h) {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid file handle '{h}'"
+                    )));
+                }
+                Ok(FileRef::Handle(h.to_owned()))
+            }
+            _ => Err(serde::de::Error::custom(
+                "expected file handle string, VPath string, or FileRecord object",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub h: String,
+    pub path: VPath,
+    pub name: String,
+    pub ext: String,
+    pub size: u64,
+    pub modified: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootInfo {
+    pub name: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    pub path: VPath,
+    pub name: String,
+    pub ext: String,
+    pub size: u64,
+    pub modified: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ns: Option<i128>,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    #[default]
+    Name,
+    ModifiedDesc,
+    SizeDesc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTypeFilter {
+    Pdf,
+    Docx,
+    Xlsx,
+    Pptx,
+    Csv,
+    Txt,
+    Image,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    pub root: VPath,
+    #[serde(default)]
+    pub name_glob: Option<String>,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default)]
+    pub content_query: Option<String>,
+    #[serde(default)]
+    pub types: Vec<FileTypeFilter>,
+    #[serde(default)]
+    pub modified_after: Option<String>,
+    #[serde(default)]
+    pub modified_before: Option<String>,
+    #[serde(default)]
+    pub min_size_kb: Option<u64>,
+    #[serde(default)]
+    pub max_size_kb: Option<u64>,
+    #[serde(default = "default_true")]
+    pub recursive: bool,
+    #[serde(default)]
+    pub sort: SearchSort,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_search_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOutcome {
+    pub files: Vec<FileMeta>,
+    pub truncated: bool,
+    pub scanned: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    Read,
+    Artifact,
+    LocalWrite,
+    Send,
+    Meta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    None,
+    Safe,
+    Confirm,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintLevel {
+    Names,
+    Content,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintSource {
+    File,
+    Email,
+    Kb,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taint {
+    pub level: TaintLevel,
+    pub source: TaintSource,
+    #[serde(rename = "ref")]
+    pub source_ref: String,
+    pub step_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    WaitingApproval,
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    WaitingApproval,
+    Done,
+    Failed,
+    Skipped,
+    SkippedDryRun,
+    Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpKind {
+    Mkdir,
+    Move,
+    Copy,
+    Rename,
+    Trash,
+    Archive,
+    Restore,
+}
+
+impl OpKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OpKind::Mkdir => "mkdir",
+            OpKind::Move => "move",
+            OpKind::Copy => "copy",
+            OpKind::Rename => "rename",
+            OpKind::Trash => "trash",
+            OpKind::Archive => "archive",
+            OpKind::Restore => "restore",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "mkdir" => Ok(OpKind::Mkdir),
+            "move" => Ok(OpKind::Move),
+            "copy" => Ok(OpKind::Copy),
+            "rename" => Ok(OpKind::Rename),
+            "trash" => Ok(OpKind::Trash),
+            "archive" => Ok(OpKind::Archive),
+            "restore" => Ok(OpKind::Restore),
+            other => Err(RingError::internal(format!("unknown op kind '{other}'"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalKind {
+    FileOps,
+    Email,
+    Memory,
+}
+
+impl JournalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JournalKind::FileOps => "file_ops",
+            JournalKind::Email => "email",
+            JournalKind::Memory => "memory",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "file_ops" => Ok(JournalKind::FileOps),
+            "email" => Ok(JournalKind::Email),
+            "memory" => Ok(JournalKind::Memory),
+            other => Err(RingError::internal(format!(
+                "unknown journal kind '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalStatus {
+    Pending,
+    Applied,
+    Partial,
+    Undone,
+    UndoPartial,
+    Expired,
+}
+
+impl JournalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JournalStatus::Pending => "pending",
+            JournalStatus::Applied => "applied",
+            JournalStatus::Partial => "partial",
+            JournalStatus::Undone => "undone",
+            JournalStatus::UndoPartial => "undo_partial",
+            JournalStatus::Expired => "expired",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "pending" => Ok(JournalStatus::Pending),
+            "applied" => Ok(JournalStatus::Applied),
+            "partial" => Ok(JournalStatus::Partial),
+            "undone" => Ok(JournalStatus::Undone),
+            "undo_partial" => Ok(JournalStatus::UndoPartial),
+            "expired" => Ok(JournalStatus::Expired),
+            other => Err(RingError::internal(format!(
+                "unknown journal status '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpStatus {
+    Pending,
+    Done,
+    Failed,
+    Skipped,
+    Undone,
+    UndoFailed,
+}
+
+impl OpStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OpStatus::Pending => "pending",
+            OpStatus::Done => "done",
+            OpStatus::Failed => "failed",
+            OpStatus::Skipped => "skipped",
+            OpStatus::Undone => "undone",
+            OpStatus::UndoFailed => "undo_failed",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "pending" => Ok(OpStatus::Pending),
+            "done" => Ok(OpStatus::Done),
+            "failed" => Ok(OpStatus::Failed),
+            "skipped" => Ok(OpStatus::Skipped),
+            "undone" => Ok(OpStatus::Undone),
+            "undo_failed" => Ok(OpStatus::UndoFailed),
+            other => Err(RingError::internal(format!("unknown op status '{other}'"))),
+        }
+    }
+}
+
+/// Operation sent to `FileHost::apply`. Contains VPaths only, never absolute paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileOp {
+    Mkdir {
+        idx: usize,
+        to: VPath,
+    },
+    Move {
+        idx: usize,
+        from: VPath,
+        to: VPath,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    Copy {
+        idx: usize,
+        from: VPath,
+        to: VPath,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    Rename {
+        idx: usize,
+        from: VPath,
+        to: VPath,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    Trash {
+        idx: usize,
+        journal_id: String,
+        from: VPath,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+}
+
+impl FileOp {
+    pub fn idx(&self) -> usize {
+        match self {
+            FileOp::Mkdir { idx, .. }
+            | FileOp::Move { idx, .. }
+            | FileOp::Copy { idx, .. }
+            | FileOp::Rename { idx, .. }
+            | FileOp::Trash { idx, .. } => *idx,
+        }
+    }
+
+    pub fn kind(&self) -> OpKind {
+        match self {
+            FileOp::Mkdir { .. } => OpKind::Mkdir,
+            FileOp::Move { .. } => OpKind::Move,
+            FileOp::Copy { .. } => OpKind::Copy,
+            FileOp::Rename { .. } => OpKind::Rename,
+            FileOp::Trash { .. } => OpKind::Trash,
+        }
+    }
+
+    pub fn from_vpath(&self) -> Option<&VPath> {
+        match self {
+            FileOp::Mkdir { .. } => None,
+            FileOp::Move { from, .. }
+            | FileOp::Copy { from, .. }
+            | FileOp::Rename { from, .. }
+            | FileOp::Trash { from, .. } => Some(from),
+        }
+    }
+
+    pub fn to_vpath(&self) -> Option<&VPath> {
+        match self {
+            FileOp::Mkdir { to, .. }
+            | FileOp::Move { to, .. }
+            | FileOp::Copy { to, .. }
+            | FileOp::Rename { to, .. } => Some(to),
+            FileOp::Trash { .. } => None,
+        }
+    }
+}
+
+/// Journaled operation passed to `FileHost::undo`. Contains VPaths only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedOp {
+    pub journal_id: String,
+    pub idx: usize,
+    pub op: OpKind,
+    pub from: Option<VPath>,
+    pub to: Option<VPath>,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum OpOutcome {
+    Applied {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dirs_created: Vec<VPath>,
+    },
+    Conflict {
+        reason: String,
+    },
+    UndoConflict {
+        reason: String,
+    },
+    Failed {
+        code: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewConflict {
+    Renamed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOpPreviewItem {
+    pub idx: usize,
+    pub op: OpKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<VPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<VPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub conflict: Option<PreviewConflict>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOpsCounts {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub r#move: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copy: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rename: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trash: usize,
+    pub mkdir: usize,
+    pub conflicts: usize,
+    pub skipped: usize,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOpsPreview {
+    pub kind: String,
+    pub journal_id: String,
+    pub counts: FileOpsCounts,
+    pub ops: Vec<FileOpPreviewItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoPreview {
+    pub kind: String,
+    pub journal_id: String,
+    pub label: String,
+    pub op_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPins {
+    #[serde(default)]
+    pub source_root: Vec<String>,
+    #[serde(default)]
+    pub dest_root: Vec<String>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    #[default]
+    Rename,
+    Skip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRow {
+    pub journal_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub user_id: String,
+    pub kind: JournalKind,
+    pub label: String,
+    pub status: JournalStatus,
+    pub created_at: String,
+    pub undone_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalOpRow {
+    pub journal_id: String,
+    pub idx: usize,
+    pub op: OpKind,
+    pub src: Option<String>,
+    pub dst: Option<String>,
+    pub src_vpath: Option<VPath>,
+    pub dst_vpath: Option<VPath>,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub status: OpStatus,
+    pub error: Option<String>,
+}
+
+pub fn now_utc_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub fn new_id_map<V>() -> BTreeMap<String, V> {
+    BTreeMap::new()
+}
