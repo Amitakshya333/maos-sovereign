@@ -7,7 +7,8 @@
     "frontendDist": "../fallback-dist"
   },
   "app": {
-    "windows": []
+    "windows": [],
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": false,

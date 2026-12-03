@@ -6,11 +6,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::str::FromStr;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:7341";
 
@@ -543,27 +548,472 @@ fn resolve_target_url(addr: &str, spawned_url: Option<&str>) -> WebviewUrl {
     WebviewUrl::App(PathBuf::from("index.html"))
 }
 
+// --- Ring overlay shell (RING-06, GUI.md G2, PLATFORMS.md P1/P2/P8) ---
+const RING_WINDOW_LABEL: &str = "ring";
+const RING_WINDOW_W: f64 = 480.0;
+const RING_WINDOW_H: f64 = 680.0;
+const RING_WINDOW_MIN_W: f64 = 380.0;
+const RING_WINDOW_MIN_H: f64 = 480.0;
+const RING_MARGIN: f64 = 24.0;
+const RING_HOTKEY_ENV: &str = "MAOS_RING_HOTKEY";
+
+#[derive(Debug, Clone)]
+struct RingShellConfig {
+    enabled: bool,
+    hotkey: String,
+}
+
+impl RingShellConfig {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            hotkey: String::new(),
+        }
+    }
+}
+
+/// One config fetch: a decisive answer, or a transient failure worth a retry.
+enum RingFetch {
+    Answered(RingShellConfig),
+    Transient,
+}
+
+fn decide_ring_fetch(status: u16, body: &str) -> RingFetch {
+    if status != 200 {
+        return RingFetch::Answered(RingShellConfig::disabled());
+    }
+    let parsed: serde_json::Result<serde_json::Value> = serde_json::from_str(body);
+    match parsed {
+        Ok(v) => {
+            let enabled = v.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false);
+            let hotkey = v
+                .get("hotkey")
+                .and_then(|h| h.as_str())
+                .unwrap_or("")
+                .to_owned();
+            RingFetch::Answered(RingShellConfig { enabled, hotkey })
+        }
+        Err(_) => RingFetch::Answered(RingShellConfig::disabled()),
+    }
+}
+
+fn fetch_ring_shell_config_once(addr: &str, token: &str) -> RingFetch {
+    let Ok(sock) = addr.parse::<SocketAddr>() else {
+        return RingFetch::Transient;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(1500)) else {
+        return RingFetch::Transient;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET /api/ring/config HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return RingFetch::Transient;
+    }
+    let mut buf = vec![0_u8; 65536];
+    let mut raw = Vec::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break
+            }
+            Err(_) => return RingFetch::Transient,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut parts = text.splitn(2, "\r\n\r\n");
+    let head = parts.next().unwrap_or("");
+    let payload = parts.next().unwrap_or("");
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    if status == 0 {
+        return RingFetch::Transient;
+    }
+    decide_ring_fetch(status, payload)
+}
+
+fn fetch_ring_shell_config(addr: &str, token: &str) -> RingShellConfig {
+    loop {
+        match fetch_ring_shell_config_once(addr, token) {
+            RingFetch::Answered(cfg) => return cfg,
+            RingFetch::Transient => {
+                eprintln!("[ring] daemon did not answer /api/ring/config; retrying in 5 s");
+                thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+/// Ring config, resolved before the builder. A down daemon means Ring off
+/// (the main window still shows its fallback page, exactly as today).
+fn ring_shell_config(addr: &str, token: &str) -> RingShellConfig {
+    if !daemon_is_healthy(addr) {
+        return RingShellConfig::disabled();
+    }
+    fetch_ring_shell_config(addr, token)
+}
+
+fn ring_overlay_url(addr: &str, token: &str, opaque: bool) -> String {
+    if token.is_empty() {
+        return format!("http://{addr}#/ring-overlay");
+    }
+    if opaque {
+        format!("http://{addr}/?token={token}&opaque=1#/ring-overlay")
+    } else {
+        format!("http://{addr}/?token={token}#/ring-overlay")
+    }
+}
+
+/// Bottom-right of the monitor rectangle, 24 px from right and bottom.
+fn ring_overlay_position(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (f64, f64) {
+    let x = (mon_x + mon_w - RING_WINDOW_W - RING_MARGIN).max(mon_x);
+    let y = (mon_y + mon_h - RING_WINDOW_H - RING_MARGIN).max(mon_y);
+    (x, y)
+}
+
+/// Monitor under the cursor, else the primary one, else a 1080p fallback.
+fn pick_ring_monitor(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
+    let cursor = app.cursor_position().ok();
+    let monitors = app.available_monitors().unwrap_or_default();
+    if let Some(c) = cursor {
+        for m in &monitors {
+            let p = m.position();
+            let s = m.size();
+            let (mx, my, mw, mh) = (p.x as f64, p.y as f64, s.width as f64, s.height as f64);
+            if c.x >= mx && c.x < mx + mw && c.y >= my && c.y < my + mh {
+                return (mx, my, mw, mh);
+            }
+        }
+    }
+    if let Ok(Some(m)) = app.primary_monitor() {
+        let p = m.position();
+        let s = m.size();
+        return (p.x as f64, p.y as f64, s.width as f64, s.height as f64);
+    }
+    (0.0, 0.0, 1920.0, 1080.0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SecondInstanceAction {
+    ToggleRing,
+    FocusMain,
+}
+
+fn second_instance_action(args: &[String]) -> SecondInstanceAction {
+    if args.iter().any(|a| a == "--ring") {
+        SecondInstanceAction::ToggleRing
+    } else {
+        SecondInstanceAction::FocusMain
+    }
+}
+
+fn is_wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE")
+        .map(|v| v == "wayland")
+        .unwrap_or(false)
+}
+
+/// Opaque page (and window) when transparency cannot work: X11 without an
+/// explicit opt-out, or macOS (whose macOSPrivateApi wiring is RING-21's).
+fn overlay_opaque() -> bool {
+    cfg!(target_os = "macos")
+        || overlay_opaque_for_session(
+            std::env::var("XDG_SESSION_TYPE").ok(),
+            std::env::var("MAOS_RING_OPAQUE").ok(),
+        )
+}
+
+fn overlay_opaque_for_session(session: Option<String>, override_flag: Option<String>) -> bool {
+    if session.as_deref() != Some("x11") {
+        return false;
+    }
+    override_flag.as_deref() != Some("0")
+}
+
+/// Env override wins over the daemon hotkey string.
+fn ring_hotkey_string(config_hotkey: &str) -> String {
+    ring_hotkey_with_override(config_hotkey, std::env::var(RING_HOTKEY_ENV).ok())
+}
+
+fn ring_hotkey_with_override(config_hotkey: &str, env: Option<String>) -> String {
+    match env {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => config_hotkey.to_owned(),
+    }
+}
+
+#[derive(Debug)]
+enum HotkeyFallback {
+    TrayOnly { reason: String },
+}
+
+fn ring_hotkey_or_tray(shortcut_str: &str) -> Result<Shortcut, HotkeyFallback> {
+    match Shortcut::from_str(shortcut_str) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(HotkeyFallback::TrayOnly {
+            reason: format!("could not parse hotkey '{shortcut_str}': {e}"),
+        }),
+    }
+}
+
+/// Char-boundary-safe clip for notification text.
+fn clip_notify_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    s.chars().take(max).collect()
+}
+
+fn show_ring_notification(app: &tauri::AppHandle, title: &str, body: &str) {
+    let title = clip_notify_text(title, 60);
+    let body = clip_notify_text(body, 200);
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("[ring] notification failed: {e}");
+    }
+}
+
+fn toggle_ring(app: &tauri::AppHandle) {
+    let Some(w) = app.get_webview_window(RING_WINDOW_LABEL) else {
+        return;
+    };
+    let visible = w.is_visible().unwrap_or(false);
+    let focused = w.is_focused().unwrap_or(false);
+    if visible && focused {
+        let _ = w.hide();
+        eprintln!("[ring] overlay hidden");
+    } else {
+        let _ = w.show();
+        let _ = w.set_focus();
+        eprintln!("[ring] overlay shown");
+    }
+}
+
+fn focus_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn register_ring_hotkey(app: &tauri::AppHandle, shortcut_str: &str) {
+    let shortcut = match ring_hotkey_or_tray(shortcut_str) {
+        Ok(s) => s,
+        Err(HotkeyFallback::TrayOnly { reason }) => {
+            eprintln!("[ring] warning: {reason}; open Ring from the tray");
+            show_ring_notification(
+                app,
+                "Ring hotkey unavailable",
+                "Open Ring from the tray icon.",
+            );
+            return;
+        }
+    };
+    if let Err(e) = app.global_shortcut().register(shortcut) {
+        eprintln!("[ring] warning: hotkey '{shortcut_str}' failed: {e}; open Ring from the tray");
+        show_ring_notification(
+            app,
+            "Ring hotkey unavailable",
+            &format!("Ring hotkey {shortcut_str} is in use; open Ring from the tray"),
+        );
+    } else {
+        eprintln!("[ring] hotkey registered: {shortcut_str}");
+    }
+}
+
+fn build_ring_window(
+    app: &tauri::AppHandle,
+    url: WebviewUrl,
+    transparent: bool,
+) -> tauri::Result<()> {
+    let (mx, my, mw, mh) = pick_ring_monitor(app);
+    let (x, y) = ring_overlay_position(mx, my, mw, mh);
+    let window = WebviewWindowBuilder::new(app, RING_WINDOW_LABEL, url)
+        .title("Ring")
+        .inner_size(RING_WINDOW_W, RING_WINDOW_H)
+        .min_inner_size(RING_WINDOW_MIN_W, RING_WINDOW_MIN_H)
+        .decorations(false)
+        .transparent(transparent)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .resizable(true)
+        .visible(false)
+        .visible_on_all_workspaces(true)
+        .position(x, y)
+        .build()?;
+    let handle = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = handle.hide();
+        }
+    });
+    Ok(())
+}
+
+fn build_ring_tray(app: &tauri::AppHandle) {
+    let Some(icon) = app.default_window_icon().cloned() else {
+        eprintln!("[ring] warning: no app icon available; tray icon skipped");
+        return;
+    };
+    let menu = (|| -> tauri::Result<Menu<tauri::Wry>> {
+        let menu = Menu::new(app)?;
+        menu.append(&MenuItem::with_id(
+            app,
+            "open_ring",
+            "Open Ring",
+            true,
+            None::<&str>,
+        )?)?;
+        menu.append(&MenuItem::with_id(
+            app,
+            "open_main",
+            "Open MAOS Sovereign",
+            true,
+            None::<&str>,
+        )?)?;
+        menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
+        Ok(menu)
+    })();
+    let menu = match menu {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[ring] warning: tray menu failed: {e}");
+            return;
+        }
+    };
+    if let Err(e) = TrayIconBuilder::new()
+        .icon(icon)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open_ring" => toggle_ring(app),
+            "open_main" => focus_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                toggle_ring(tray.app_handle());
+            }
+        })
+        .build(app)
+    {
+        eprintln!("[ring] warning: tray icon failed: {e}");
+        return;
+    }
+    eprintln!("[ring] tray icon created");
+}
+
+#[tauri::command]
+fn ring_hide(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window(RING_WINDOW_LABEL) {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn ring_expand(app: tauri::AppHandle, run_id: Option<String>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        let hash = match run_id {
+            Some(id) if !id.is_empty() => format!("#/ring/{id}"),
+            _ => "#/ring".to_owned(),
+        };
+        let _ = w.eval(format!("location.hash = '{hash}'"));
+    }
+}
+
+#[tauri::command]
+fn ring_notify(app: tauri::AppHandle, title: String, body: String) {
+    show_ring_notification(&app, &title, &body);
+}
+
 fn main() {
     let daemon_addr = std::env::var("MAOS_DAEMON_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
     let child_handle: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let child_for_setup = Arc::clone(&child_handle);
     let child_for_exit = Arc::clone(&child_handle);
-    let addr_for_setup = daemon_addr;
 
-    let app = tauri::Builder::default()
+    // Daemon spawn, URL and Ring config resolve before the builder so that a
+    // Ring-off daemon yields byte-identical behaviour (no plugins at all).
+    let (spawned, spawned_url) = spawn_daemon_if_needed(&daemon_addr);
+    let token = find_daemon_token().unwrap_or_default();
+    let ring = ring_shell_config(&daemon_addr, &token);
+    let target = resolve_target_url(&daemon_addr, spawned_url.as_deref());
+
+    let mut builder = tauri::Builder::default();
+    if ring.enabled {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                match second_instance_action(&args) {
+                    SecondInstanceAction::ToggleRing => toggle_ring(app),
+                    SecondInstanceAction::FocusMain => focus_main(app),
+                }
+            }))
+            .plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(|app, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            toggle_ring(app);
+                        }
+                    })
+                    .build(),
+            )
+            .plugin(tauri_plugin_notification::init());
+    }
+    let app = builder
         .setup(move |app| {
-            let (spawned, spawned_url) = spawn_daemon_if_needed(&addr_for_setup);
             if let Ok(mut guard) = child_for_setup.lock() {
                 *guard = spawned;
             }
-            let target = resolve_target_url(&addr_for_setup, spawned_url.as_deref());
             WebviewWindowBuilder::new(app, "main", target)
                 .title("MAOS Sovereign")
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 640.0)
                 .build()?;
+            if ring.enabled {
+                let opaque = overlay_opaque();
+                let ring_url = ring_overlay_url(&daemon_addr, &token, opaque);
+                match tauri::Url::parse(&ring_url) {
+                    Ok(parsed) => {
+                        match build_ring_window(app.app_handle(), WebviewUrl::External(parsed), !opaque) {
+                            Ok(()) => eprintln!("[ring] overlay window created (hidden)"),
+                            Err(e) => eprintln!("[ring] overlay window failed: {e}"),
+                        }
+                    }
+                    Err(e) => eprintln!("[ring] overlay URL failed: {e}"),
+                }
+                build_ring_tray(app.app_handle());
+                if is_wayland_session() {
+                    eprintln!(
+                        "[ring] Wayland session: global hotkey skipped; use the tray icon or relaunch with --ring"
+                    );
+                } else {
+                    register_ring_hotkey(app.app_handle(), &ring_hotkey_string(&ring.hotkey));
+                }
+                eprintln!("[ring] enabled (hotkey '{}')", ring.hotkey);
+            } else {
+                eprintln!("[ring] disabled: no overlay window, tray item or hotkey");
+            }
             Ok(())
         })
+        .invoke_handler(tauri::generate_handler![ring_hide, ring_expand, ring_notify])
         .build(tauri::generate_context!())
         .expect("error building MAOS Sovereign desktop shell");
 
@@ -960,5 +1410,112 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(collected, args);
+    }
+
+    #[test]
+    fn ring_overlay_position_bottom_right() {
+        for (mx, my, mw, mh) in [
+            (0.0, 0.0, 1920.0, 1080.0),
+            (1920.0, 0.0, 2560.0, 1440.0),
+            (-1280.0, 100.0, 1280.0, 1024.0),
+        ] {
+            let (x, y) = ring_overlay_position(mx, my, mw, mh);
+            assert!(x >= mx && y >= my, "window inside {mx},{my}");
+            assert!((x + RING_WINDOW_W + RING_MARGIN - (mx + mw)).abs() < 1e-6);
+            assert!((y + RING_WINDOW_H + RING_MARGIN - (my + mh)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn second_instance_args_with_ring_flag_request_toggle() {
+        assert_eq!(
+            second_instance_action(&["app".to_owned(), "--ring".to_owned()]),
+            SecondInstanceAction::ToggleRing
+        );
+        assert_eq!(
+            second_instance_action(&["app".to_owned()]),
+            SecondInstanceAction::FocusMain
+        );
+    }
+
+    #[test]
+    fn ring_overlay_url_has_token_and_overlay_hash() {
+        let url = ring_overlay_url("127.0.0.1:7341", "tok123", false);
+        assert!(
+            url.contains("tok123") && url.contains("#/ring-overlay"),
+            "{url}"
+        );
+        let opaque = ring_overlay_url("127.0.0.1:7341", "tok123", true);
+        assert!(
+            opaque.contains("opaque=1") && opaque.contains("#/ring-overlay"),
+            "{opaque}"
+        );
+    }
+
+    #[test]
+    fn ring_config_parse() {
+        match decide_ring_fetch(200, r#"{"enabled":true,"hotkey":"Ctrl+Shift+Space"}"#) {
+            RingFetch::Answered(c) => {
+                assert!(c.enabled);
+                assert_eq!(c.hotkey, "Ctrl+Shift+Space");
+            }
+            RingFetch::Transient => panic!("200 must be decisive"),
+        }
+        match decide_ring_fetch(404, "") {
+            RingFetch::Answered(c) => assert!(!c.enabled),
+            RingFetch::Transient => panic!("404 must be decisive"),
+        }
+        match decide_ring_fetch(200, "not json{{{") {
+            RingFetch::Answered(c) => assert!(!c.enabled),
+            RingFetch::Transient => panic!("garbage must not panic"),
+        }
+    }
+
+    #[test]
+    fn hotkey_in_use_falls_back_to_tray() {
+        match ring_hotkey_or_tray("!!! not a shortcut") {
+            Ok(_) => panic!("invalid string must not parse"),
+            Err(HotkeyFallback::TrayOnly { .. }) => {}
+        }
+        assert!(ring_hotkey_or_tray("Ctrl+Shift+Space").is_ok());
+    }
+
+    #[test]
+    fn notify_clips_title_and_body() {
+        assert_eq!(clip_notify_text("short", 60), "short");
+        assert_eq!(clip_notify_text(&"a".repeat(70), 60).chars().count(), 60);
+        assert_eq!(clip_notify_text(&"b".repeat(250), 200).chars().count(), 200);
+        // Multi-byte chars are never split.
+        assert_eq!(clip_notify_text("héllo→", 5), "héllo");
+    }
+
+    #[test]
+    fn opaque_page_only_where_transparency_cannot_work() {
+        assert!(!overlay_opaque_for_session(None, None));
+        assert!(!overlay_opaque_for_session(
+            Some("wayland".to_owned()),
+            None
+        ));
+        assert!(overlay_opaque_for_session(Some("x11".to_owned()), None));
+        assert!(!overlay_opaque_for_session(
+            Some("x11".to_owned()),
+            Some("0".to_owned())
+        ));
+    }
+
+    #[test]
+    fn hotkey_env_override_wins_over_config() {
+        assert_eq!(
+            ring_hotkey_with_override("Ctrl+Shift+Space", Some("Alt+R".to_owned())),
+            "Alt+R"
+        );
+        assert_eq!(
+            ring_hotkey_with_override("Ctrl+Shift+Space", Some("  ".to_owned())),
+            "Ctrl+Shift+Space"
+        );
+        assert_eq!(
+            ring_hotkey_with_override("Ctrl+Shift+Space", None),
+            "Ctrl+Shift+Space"
+        );
     }
 }
