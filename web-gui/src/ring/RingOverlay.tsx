@@ -52,9 +52,10 @@ export function RingOverlay() {
   const prevPendingRef = useRef<string | null>(null);
   const prevDoneRef = useRef(false);
 
-  // DEV self-check, once.
+  // DEV self-check, once. (No vite/client types in this repo; read env defensively.)
   useEffect(() => {
-    if (import.meta.env.DEV && !selfChecked) {
+    const dev = (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV === true;
+    if (dev && !selfChecked) {
       selfChecked = true;
       const r = selfCheckRingReducer();
       if (!r.ok) console.error('ring reducer self-check failed', r.diff);

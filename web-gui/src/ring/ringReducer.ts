@@ -2,6 +2,7 @@
 // Unknown event names are ignored, never thrown on.
 import type {
   ApprovalRequiredPayload,
+  ApprovalResolvedPayload,
   DelegationPayload,
   DonePayload,
   ErrorPayload,
