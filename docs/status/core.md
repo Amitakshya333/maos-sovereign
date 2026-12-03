@@ -127,3 +127,22 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
 ### Decisions
 - Respected `Stop new work at 08:30.` upon waking past `08:30` IST rather than starting C1–C4 automatically.
 - Left `docs/status/core.md` updated in `C:\maos-sovereign-wt\core` (uncommitted pending user go-ahead).
+
+
+## RING-01 (`ring/01-fs-core`) — DONE
+- **Dependencies added (once for the Ring feature):**
+  - `sovereign-agent`: `dirs` `7.0.0`, `rusqlite` `0.32.1` (`bundled`), `regex.workspace`, `toml.workspace`, `chrono.workspace`, moved `zip = "2.2"` (resolved `2.6.1`) to `[dependencies]`.
+  - `sovereign`: `lettre` `0.11.25` (`--no-default-features --features builder,smtp-transport,tokio1-native-tls`).
+  - `sovereign-ingest`: `calamine` `0.39.0`, `zip = "2.2"`, `quick-xml = "0.37"`.
+  - `cargo tree -p sovereign -i native-tls`: confirmed `lettre v0.11.25` shares `native-tls v0.2.18` and `tokio-native-tls v0.3.1` with `reqwest v0.12.28` (no second TLS stack).
+- **File core built (`crates/sovereign-agent/src/ring/`):**
+  - `types.rs`, `roots.rs`, `store.rs` (complete C9 migration 1 with all 7 tables, WAL + foreign keys), `filehost.rs` (`FileHost` trait + `LocalFileHost` with streaming SHA-256, cross-device copy-fsync-verify-remove fallback, quarantine trash, symlink/lockfile skipping), `fsops.rs` (`plan_batch` zero-write dry run + conflict renaming, `apply_batch` re-stat + journal, `undo_journal`, `reconcile_after_crash`, `purge_expired`, P9 name rules), `policy.rs` (`tier_for`, `check_pins`), `tools.rs` (8 tools: `list_dir`, `search_files`, `move_files`, `copy_files`, `rename_files`, `make_dir`, `trash_files`, `undo_last`, dynamic handle enums, handles following moves), `mod.rs`.
+- **Tests added (`crates/sovereign-agent/tests/ring_fs_tests.rs`):** 18 tests (`18 passed, 0 failed` in `0.26s`).
+- **Acceptance measured:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (`3.95s`, exit 0)
+  - `cargo test --workspace`: pass (`235 passed, 0 failed, 5 ignored` reported by `e2e.ps1`)
+  - `npm --prefix web-gui run build`: pass (`1.98s`, 49 modules)
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`248.77s`, `85.95s`, `108.55s`).
+- **Gaps / notes:** None for RING-01 scope (`archive`/`restore` ops and pdf/docx/xlsx `content_query` belong to RING-15/16 per `WORKPACKAGES.md`). No `CONTRACTS.md` conflicts encountered.
