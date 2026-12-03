@@ -1,19 +1,30 @@
+pub mod executor;
 pub mod filehost;
 pub mod fsops;
+pub mod llmcalls;
 pub mod policy;
+pub mod recipe;
 pub mod roots;
+pub mod router;
 pub mod store;
 pub mod tools;
 pub mod types;
 
+pub use executor::{RingRuntime, RingRuntimeConfig, StartRun};
 pub use filehost::{sha256_file, FileHost, LocalFileHost};
 pub use fsops::{
     apply_batch, plan_batch, purge_expired, reconcile_after_crash, undo_journal,
     validate_entry_name, Batch, BatchApplyMeta, BatchApplyResult, BatchOpKind, BatchRequest,
     MovedEntry, OpFailure, PlannedOp, UndoResult,
 };
+pub use llmcalls::{call_prose, fill_args, fill_slots};
 pub use policy::{check_pins, tier_for, tier_for_recipe_step, vpath_matches_pin};
+pub use recipe::{
+    load_recipes_dir, parse_recipe_str, render_args_map, render_string, render_value, Recipe,
+    RecipeFinish, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
+};
 pub use roots::RingRoots;
+pub use router::{route, Route};
 pub use store::RingStore;
 pub use tools::{
     apply, find_tool, format_tool_output_for_model, preview, PreparedAction, PreviewOutcome,
@@ -21,9 +32,11 @@ pub use tools::{
 };
 pub use types::{
     generate_prefixed_id, is_valid_root_name, now_utc_rfc3339, sanitize_display_name, AppliedOp,
-    ApprovalId, ConflictPolicy, DelegationId, DraftId, Effect, FileMeta, FileOp, FileOpPreviewItem,
-    FileOpsCounts, FileOpsPreview, FileRecord, FileRef, FileTypeFilter, JournalId, JournalKind,
-    JournalOpRow, JournalRow, JournalStatus, OpKind, OpOutcome, OpStatus, PlanId, PlanPins,
-    PreviewConflict, RingError, RingResult, RootInfo, RunId, RunStatus, SearchOutcome, SearchQuery,
-    SearchSort, StepStatus, Taint, TaintLevel, TaintSource, Tier, UndoPreview, VPath,
+    ApprovalId, AutoApprove, ConflictPolicy, DecisionExtras, DelegationId, DoneStatus, DraftId,
+    Effect, EmailEdits, FileMeta, FileOp, FileOpPreviewItem, FileOpsCounts, FileOpsPreview,
+    FileRecord, FileRef, FileTypeFilter, JournalId, JournalKind, JournalOpRow, JournalRow,
+    JournalStatus, OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins, PlanSource, PlanStep,
+    PreviewConflict, RingError, RingEvent, RingResult, RootInfo, RunId, RunMode, RunRow, RunState,
+    RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, Taint, TaintLevel, TaintSource,
+    Tier, UndoPreview, VPath,
 };

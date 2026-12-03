@@ -572,7 +572,10 @@ async fn preview_list_dir(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<P
     let vp = ctx.roots.parse(&parsed.path)?;
     let depth = parsed.depth.clamp(1, 3);
     let limit = parsed.limit.clamp(1, 200);
-    let mut entries = ctx.host.list(&vp, depth, limit + 1).await?;
+    let mut entries = match ctx.host.stat(&vp).await? {
+        None => Vec::new(),
+        Some(_) => ctx.host.list(&vp, depth, limit + 1).await?,
+    };
     let truncated = entries.len() > limit;
     if truncated {
         entries.truncate(limit);
