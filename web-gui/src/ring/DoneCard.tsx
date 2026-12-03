@@ -92,7 +92,7 @@ export function DoneCard({
   journals: UndoAvailablePayload[];
   undoOutcomes: UndoOutcome[];
   busy: boolean;
-  netmon: string | null;
+  netmon: { text: string; ok: boolean } | null;
   onUndo: (journal_id: string) => void;
   onResume: () => void;
   onDiscard: () => void;
@@ -189,7 +189,7 @@ export function DoneCard({
         </div>
       )}
 
-      {netmon !== null && <div className={netmon === 'clean' ? 'ring-muted' : 'ring-violation'}>{netmon}</div>}
+      {netmon !== null && <div className={netmon.ok ? 'ring-muted' : 'ring-violation'}>{netmon.text}</div>}
 
       {partial && (
         <div className="ring-approval-btns">

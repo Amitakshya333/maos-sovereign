@@ -189,6 +189,11 @@ export function useRingRun() {
     setUndoOutcomes([]);
   }, [stopStream]);
 
+  const markDisabled = useCallback(() => {
+    stopStream();
+    setState((s) => ({ ...initialRingState(), last_seq: s.last_seq, disabled: true }));
+  }, [stopStream]);
+
   const refreshLastRun = useCallback(async () => {
     try {
       const runs = await listRuns(1);
@@ -212,6 +217,7 @@ export function useRingRun() {
     resume,
     undo,
     reset,
+    markDisabled,
     refreshLastRun,
     clearOpError: () => setOpError(null),
   };
