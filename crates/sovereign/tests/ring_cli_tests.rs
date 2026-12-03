@@ -219,9 +219,11 @@ fn file_find_llm(name_contains: &str) -> Arc<dyn AgentLlm> {
         })
         .to_string(),
         json!({
-            "name_contains": name_contains
+            "name_contains": name_contains,
+            "file_type": null
         })
         .to_string(),
+        "Found inv.pdf in downloads:/.".to_owned(),
     ]))
 }
 

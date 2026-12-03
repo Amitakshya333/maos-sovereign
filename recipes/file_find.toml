@@ -26,12 +26,14 @@ type = "string"
 required = false
 description = "Substring to match in file names"
 
+[slots.file_type]
+type = "enum"
+values = ["pdf", "docx", "xlsx", "pptx", "csv", "txt", "image", "other"]
+required = false
+description = "File type filter when user specifies a format such as pdf or docx"
+
 [[steps]]
 id = "scan"
 tool = "search_files"
 title = "Search files in {{slots.root}}"
-args = { root = "{{slots.root}}", name_contains = "{{slots.name_contains}}", recursive = true, limit = 100 }
-
-[finish]
-summary = "Found {{steps.scan.count}} matching file(s) in {{slots.root}}."
-notify = false
+args = { root = "{{slots.root}}", name_contains = "{{slots.name_contains}}", types = ["{{slots.file_type}}"], recursive = true, limit = 100 }
