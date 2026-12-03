@@ -3,7 +3,7 @@
 | package | owner | branch | status | merge commit | date | eval summary |
 |---|---|---|---|---|---|---|
 | RING-00 | `lead` | `ring/00-baseline` | merged | `6c79feb` | 2026-12-03 | e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
-| RING-01 | `core` | `ring/01-fs-core` | todo | — | — | — |
+| RING-01 | `core` | `ring/01-fs-core` | merged | `753d57b` | 2026-12-03 | ring_fs_tests 18/18 (235 total); e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-02 | `core` | `ring/02-harness` | todo | — | — | — |
 | RING-03 | `core` | `ring/03-daemon-api` | todo | — | — | — |
 | RING-04 | `core` | `ring/04-cli` | todo | — | — | — |
