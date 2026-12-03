@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 //! PDFium text/raster + oar-ocr PP-OCRv5 + VLM tiled P&ID ingestion pipeline.
 
+pub mod extract;
 pub mod ocr;
 pub mod pdf;
 pub mod pipeline;
 mod temp;
 pub mod vlm;
 
+pub use extract::{Cell, DocKind, ExtractLimits, ExtractedDoc, PageText, Table, TextSource};
 pub use ocr::{
     install_ocr_ort_environment, OarOcrConfig, OarOcrEngine, DEFAULT_DET_LIMIT_SIDE_LEN,
     DEFAULT_DET_UNCLIP_RATIO,
