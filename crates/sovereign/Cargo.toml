@@ -35,6 +35,7 @@ sovereign-ingest = { path = "../sovereign-ingest" }
 sovereign-office = { path = "../sovereign-office" }
 sovereign-sandbox = { path = "../sovereign-sandbox" }
 sovereign-netmon = { path = "../sovereign-netmon" }
+lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
