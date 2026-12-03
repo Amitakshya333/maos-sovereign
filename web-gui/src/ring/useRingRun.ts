@@ -1,0 +1,218 @@
+// Holds RingViewState for one run: starts it, subscribes to the stream,
+// reconnects with after = last seq after a network error (3 tries, 1 s
+// apart), and exposes approve/deny/cancel/resume/undo.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  cancelRun,
+  decideRingApproval,
+  getRun,
+  isRingDisabled,
+  listRuns,
+  resumeRun,
+  startRun,
+  streamRunEvents,
+  undoJournal,
+  RingApiError,
+} from './ringClient';
+import { initialRingState, reduceRingEvent, RingViewState, visualState } from './ringReducer';
+import type { RingRunSummary, RingStreamEvent, UndoResult } from './ringTypes';
+
+export interface UndoOutcome {
+  journal_id: string;
+  result: UndoResult;
+}
+
+export function useRingRun() {
+  const [state, setState] = useState<RingViewState>(() => initialRingState());
+  const [busy, setBusy] = useState(false);
+  const [opError, setOpError] = useState<string | null>(null);
+  const [lastRun, setLastRun] = useState<RingRunSummary | null>(null);
+  const [undoOutcomes, setUndoOutcomes] = useState<UndoOutcome[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const stopStream = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
+  useEffect(() => stopStream, [stopStream]);
+
+  const subscribe = useCallback(
+    async (run_id: string, after: number) => {
+      stopStream();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      let cursor = after;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          cursor = await streamRunEvents(
+            run_id,
+            cursor,
+            (evt: RingStreamEvent) => setState((s) => reduceRingEvent(s, evt)),
+            ctrl.signal,
+          );
+          return;
+        } catch (err) {
+          if (ctrl.signal.aborted) return;
+          if (attempt >= 3) {
+            setOpError(err instanceof Error ? err.message : 'The event stream broke and did not recover.');
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+          if (ctrl.signal.aborted) return;
+        }
+      }
+    },
+    [stopStream],
+  );
+
+  const attach = useCallback(
+    async (run_id: string) => {
+      setBusy(true);
+      setOpError(null);
+      try {
+        const snap = await getRun(run_id);
+        let s = initialRingState();
+        s.run_id = snap.run.run_id;
+        s.prompt = snap.run.prompt;
+        s.plan = snap.plan;
+        s.delegations = snap.delegations ?? [];
+        s.artifacts = snap.artifacts ?? [];
+        s.last_seq = snap.last_seq ?? 0;
+        if (snap.pending_approval) s.pending_approval = snap.pending_approval;
+        if (snap.run.status === 'interrupted') s.interrupted = true;
+        setState(s);
+        if (snap.run.status === 'running' || snap.run.status === 'waiting_approval') {
+          void subscribe(run_id, s.last_seq);
+        }
+      } catch (err) {
+        if (isRingDisabled(err)) {
+          setState((s) => ({ ...s, disabled: true }));
+        } else {
+          setOpError(err instanceof Error ? err.message : 'Could not load the run.');
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [subscribe],
+  );
+
+  const start = useCallback(
+    async (prompt: string) => {
+      const text = prompt.trim();
+      if (!text || busy) return;
+      setBusy(true);
+      setOpError(null);
+      setUndoOutcomes([]);
+      try {
+        const res = await startRun({ prompt: text, client: 'overlay' });
+        setState(initialRingState());
+        void subscribe(res.run_id, 0);
+      } catch (err) {
+        // One run at a time: a 409 attaches to the active run, not an error.
+        if (err instanceof RingApiError && err.status === 409 && err.run_id) {
+          await attach(err.run_id);
+        } else {
+          setOpError(err instanceof Error ? err.message : 'Could not start the run.');
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [attach, busy, subscribe],
+  );
+
+  const decide = useCallback(
+    async (id: string, allow: boolean, edits?: { subject?: string; body?: string }, exclude_ops?: number[]) => {
+      setBusy(true);
+      setOpError(null);
+      try {
+        await decideRingApproval(id, allow, edits, exclude_ops);
+      } catch (err) {
+        setOpError(err instanceof Error ? err.message : 'The decision did not reach the daemon.');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [],
+  );
+
+  const cancel = useCallback(async () => {
+    const run_id = stateRef.current.run_id;
+    if (!run_id) return;
+    setBusy(true);
+    try {
+      await cancelRun(run_id);
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : 'Cancel did not reach the daemon.');
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const resume = useCallback(async () => {
+    const run_id = stateRef.current.run_id;
+    if (!run_id) return;
+    setBusy(true);
+    setOpError(null);
+    try {
+      await resumeRun(run_id);
+      setState((s) => ({ ...s, interrupted: false }));
+      void subscribe(run_id, stateRef.current.last_seq);
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : 'Resume did not reach the daemon.');
+    } finally {
+      setBusy(false);
+    }
+  }, [subscribe]);
+
+  const undo = useCallback(async (journal_id: string) => {
+    setBusy(true);
+    setOpError(null);
+    try {
+      const result = await undoJournal(journal_id);
+      setUndoOutcomes((o) => [...o.filter((x) => x.journal_id !== journal_id), { journal_id, result }]);
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : 'Undo did not reach the daemon.');
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const reset = useCallback(() => {
+    stopStream();
+    setState(initialRingState());
+    setOpError(null);
+    setUndoOutcomes([]);
+  }, [stopStream]);
+
+  const refreshLastRun = useCallback(async () => {
+    try {
+      const runs = await listRuns(1);
+      setLastRun(runs[0] ?? null);
+    } catch {
+      setLastRun(null);
+    }
+  }, []);
+
+  return {
+    state,
+    visual: visualState(state),
+    busy,
+    opError,
+    lastRun,
+    undoOutcomes,
+    start,
+    attach,
+    decide,
+    cancel,
+    resume,
+    undo,
+    reset,
+    refreshLastRun,
+    clearOpError: () => setOpError(null),
+  };
+}
