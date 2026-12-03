@@ -1,0 +1,390 @@
+// Ring wire types. Mirrors docs/ring/CONTRACTS.md C3-C5 field for field.
+// Wire names are the TypeScript names: no renaming, no camel-casing.
+
+export interface RingRootStatus {
+  name: string;
+  available: boolean;
+}
+
+export interface RingMailConfig {
+  enabled: boolean;
+  from_address: string;
+  allowed_recipient_domains: string[];
+  send_delay_secs: number;
+  reader: string;
+  inbox_url: string | null;
+}
+
+export interface RingAgentInfo {
+  id: string;
+  name: string;
+}
+
+export interface RingLimits {
+  max_plan_steps: number;
+  max_delegation_depth: number;
+}
+
+export interface RingConfig {
+  enabled: boolean;
+  mode: string;
+  hotkey: string;
+  user: string;
+  roots: RingRootStatus[];
+  missing_roots: string[];
+  mail: RingMailConfig;
+  agents: RingAgentInfo[];
+  limits: RingLimits;
+}
+
+export interface StartRunRequest {
+  prompt: string;
+  attachments?: string[];
+  mode?: 'run' | 'dry_run';
+  auto_approve?: 'none' | 'safe';
+  client?: 'overlay' | 'gui' | 'cli' | 'tui' | 'api';
+}
+
+export interface StartRunResponse {
+  run_id: string;
+  events_url: string;
+}
+
+export type RingRunStatus =
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+
+export interface RingRunSummary {
+  run_id: string;
+  prompt: string;
+  status: RingRunStatus;
+  route: string;
+  recipe_id: string;
+  created_at: string;
+  finished_at: string;
+  summary: string;
+  undoable: string[];
+}
+
+export interface RingPlanStep {
+  id: string;
+  recipe: string;
+  tool: string;
+  title: string;
+  agent: string;
+  effect: string;
+  tier: string;
+  args: Record<string, unknown>;
+  fill: string[];
+  status: string;
+}
+
+export interface RingPlanPins {
+  source_root: string[];
+  dest_root: string[];
+  recipients: string[];
+}
+
+export interface RingPlan {
+  plan_id: string;
+  run_id: string;
+  revision: number;
+  source: string;
+  goal: string;
+  pins: RingPlanPins;
+  steps: RingPlanStep[];
+}
+
+export interface RingArtifact {
+  id: string;
+  kind: string;
+  path: string;
+  sha256: string;
+  step_id?: string;
+}
+
+export interface RingRunSnapshot {
+  run: RingRunSummary;
+  plan: RingPlan;
+  pending_approval: ApprovalRequiredPayload | null;
+  delegations: DelegationPayload[];
+  artifacts: RingArtifact[];
+  last_seq: number;
+}
+
+// --- C4 event payloads (every data object also carries run_id) ---
+
+export interface RunStartedPayload {
+  run_id: string;
+  user: string;
+  client: string;
+  prompt: string;
+  mode: string;
+  ts: string;
+}
+
+export interface RoutePayload {
+  run_id: string;
+  kind: 'recipe' | 'planner' | 'chat';
+  recipes: string[];
+  family: string;
+}
+
+export interface PlanPayload {
+  run_id: string;
+  plan: RingPlan;
+}
+
+export interface StepStartedPayload {
+  run_id: string;
+  step_id: string;
+  tool: string;
+  title: string;
+  agent_path: string[];
+  attempt: number;
+}
+
+export interface TokenPayload {
+  run_id: string;
+  delta: string;
+  step_id: string;
+}
+
+export interface ToolCallPayload {
+  run_id: string;
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  step_id: string;
+}
+
+export interface Taint {
+  level: 'names' | 'content';
+  source: 'file' | 'email' | 'kb' | 'agent';
+  ref: string;
+  step_id: string;
+}
+
+export interface StepResultPayload {
+  run_id: string;
+  step_id: string;
+  status: 'done' | 'failed' | 'skipped' | 'skipped_dry_run' | 'denied';
+  summary: string;
+  output_preview: string;
+  artifacts: string[];
+  taint_added: Taint[];
+  duration_ms: number;
+  error: { code: string; message: string } | null;
+}
+
+export interface CheckpointPayload {
+  run_id: string;
+  step_id: string;
+  seq: number;
+}
+
+export interface AgentFinding {
+  claim: string;
+  source: string;
+}
+
+export interface AgentReport {
+  summary: string;
+  findings: AgentFinding[];
+  remaining: string[];
+}
+
+export interface DelegationPayload {
+  run_id: string;
+  delegation_id: string;
+  parent_step_id: string;
+  agent_path: string[];
+  bot_id: string;
+  task: string;
+  status: 'started' | 'finished' | 'failed';
+  depth: number;
+  report: AgentReport | null;
+}
+
+export interface FileOpPreview {
+  idx: number;
+  op: string;
+  from?: string;
+  to: string;
+  size?: number;
+  conflict: 'renamed' | 'skipped' | null;
+}
+
+export interface FileOpsPreview {
+  kind: 'file_ops';
+  journal_id: string;
+  counts: { move: number; mkdir: number; conflicts: number; skipped: number };
+  ops: FileOpPreview[];
+  truncated: boolean;
+}
+
+export interface EmailAttachmentPreview {
+  name: string;
+  size: number;
+  sha256: string;
+  source: string;
+}
+
+export interface EmailPreview {
+  kind: 'email';
+  draft_id: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  subject: string;
+  body: string;
+  attachments: EmailAttachmentPreview[];
+  policy: { ok: boolean; violations: string[] };
+  verifier: { ok: boolean; unsupported: { text: string; reason: string }[] };
+  redaction_findings: string[];
+  send_delay_secs: number;
+  editable: string[];
+}
+
+export interface MemoryPreview {
+  kind: 'memory';
+  items: { kind: string; key: string; value: string }[];
+}
+
+export interface UndoPreview {
+  kind: 'undo';
+  journal_id: string;
+  label: string;
+  op_count: number;
+}
+
+export interface StepPreview {
+  kind: 'step';
+  tool: string;
+  args: Record<string, unknown>;
+  reason: string;
+}
+
+export type RingPreview = FileOpsPreview | EmailPreview | MemoryPreview | UndoPreview | StepPreview;
+
+export interface ApprovalRequiredPayload {
+  run_id: string;
+  id: string;
+  step_id: string;
+  tool: string;
+  args: Record<string, unknown>;
+  risk: string;
+  effect: string;
+  tier: string;
+  summary: string;
+  taint: Taint[];
+  preview: RingPreview;
+  expires_at: string;
+}
+
+export interface ApprovalResolvedPayload {
+  run_id: string;
+  id: string;
+  decision: 'allowed' | 'denied' | 'timed_out' | 'auto_allowed';
+  by: string;
+}
+
+export interface VerifierPayload {
+  run_id: string;
+  step_id: string;
+  ok: boolean;
+  unsupported: { text: string; reason: string }[];
+}
+
+export interface UndoAvailablePayload {
+  run_id: string;
+  journal_id: string;
+  kind: string;
+  label: string;
+  op_count: number;
+  expires_at: string;
+}
+
+export interface NotifyPayload {
+  run_id: string;
+  title: string;
+  body: string;
+  level: 'info' | 'success' | 'warning';
+}
+
+export interface DonePayload {
+  run_id: string;
+  status: 'completed' | 'partial' | 'failed' | 'cancelled';
+  summary: string;
+  model_used: string;
+  audit_seq: number;
+  remaining: string[];
+  undo: string[];
+  duration_ms: number;
+  model_calls: number;
+}
+
+export interface ErrorPayload {
+  run_id: string;
+  code: string;
+  message: string;
+}
+
+// One parsed SSE frame. token frames carry no id line, so seq is null for them.
+export interface RingStreamEvent {
+  seq: number | null;
+  name: string;
+  data: Record<string, unknown>;
+}
+
+export interface JournalSummary {
+  journal_id: string;
+  run_id: string;
+  kind: string;
+  label: string;
+  op_count: number;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface UndoResult {
+  ok: boolean;
+  undone: number;
+  failed: { idx: number; reason: string }[];
+}
+
+export interface RingRecipe {
+  id: string;
+  title: string;
+  description: string;
+  family: string;
+  examples: string[];
+}
+
+export interface RingMemoryItem {
+  id: number;
+  kind: string;
+  key: string;
+  value: string;
+  source_run_id: string;
+  updated_at: string;
+}
+
+export interface RingContact {
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+  source: string;
+}
+
+export interface EditPlanRequest {
+  remove_steps?: string[];
+  set_intent?: Record<string, string>;
+  set_slots?: Record<string, Record<string, string>>;
+}

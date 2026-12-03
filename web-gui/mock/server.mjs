@@ -85,6 +85,16 @@ const ARTIFACTS = new Map([
       body: 'MAOS Sovereign Mock Deliverable\nPump: P-12\nMeasured Vibration: 8.4 mm/s RMS (Alarm >= 7.1 mm/s)\nAction: Schedule bearing inspection.\n',
     },
   ],
+  [
+    'art_invoices_xlsx',
+    {
+      id: 'art_invoices_xlsx',
+      kind: 'xlsx',
+      filename: 'invoices.xlsx',
+      path: 'artifacts/invoices.xlsx',
+      body: 'MAOS Sovereign Mock xlsx\ninvoice totals placeholder\n',
+    },
+  ],
 ]);
 
 const PENDING_APPROVALS = new Map();
@@ -191,6 +201,626 @@ function safeDecodeParam(value) {
   } catch {
     return null;
   }
+}
+
+// --- Ring mock state and scripted timeline (RING-05, GUI.md G9) ---
+const RING_RUNS = new Map();
+const RING_UNDONE = new Set();
+const RING_GAP_MS = 600;
+
+const RING_JOURNALS = [
+  {
+    journal_id: 'jr_8812aa90c3de',
+    run_id: 'rr_000000000001',
+    kind: 'file_ops',
+    label: 'Moved 14 files into 3 folders',
+    op_count: 14,
+    created_at: '2026-12-02T09:10:00Z',
+    expires_at: '2026-12-16T09:10:00Z',
+  },
+];
+
+const RING_MEMORY = [
+  {
+    id: 1,
+    kind: 'fact',
+    key: 'supervisor',
+    value: 'Priya Nair',
+    source_run_id: 'rr_000000000001',
+    updated_at: '2026-12-02T09:10:00Z',
+  },
+];
+
+const RING_CONTACTS = [
+  { id: 1, name: 'Priya Nair', email: 'priya.nair@plant.local', role: 'Supervisor', source: 'mock' },
+];
+
+function ringHex(n) {
+  return crypto.randomBytes(n).toString('hex');
+}
+
+function ringSleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function ringInSecs(secs) {
+  return new Date(Date.now() + secs * 1000).toISOString();
+}
+
+function ringPlan(run_id) {
+  return {
+    plan_id: `pln_${ringHex(6)}`,
+    run_id,
+    revision: 1,
+    source: 'recipe',
+    goal: 'Organize the files in Downloads into project folders',
+    pins: { source_root: ['downloads'], dest_root: ['desktop'], recipients: [] },
+    steps: [
+      { id: 'a.scan', recipe: 'file_organize', tool: 'search_files', title: 'Find files in downloads:/', agent: 'lead', effect: 'read', tier: 'none', args: { root: 'downloads:/', recursive: false, limit: 200 }, fill: [], status: 'pending' },
+      { id: 'a.list', recipe: 'file_organize', tool: 'list_dir', title: 'Look at existing folders in desktop:/Projects', agent: 'lead', effect: 'read', tier: 'none', args: { path: 'desktop:/Projects' }, fill: [], status: 'pending' },
+      { id: 'a.move', recipe: 'file_organize', tool: 'move_files', title: 'Move files into folders under desktop:/Projects', agent: 'lead', effect: 'local_write', tier: 'confirm', args: { dest: 'desktop:/Projects', on_conflict: 'rename' }, fill: ['groups'], status: 'pending' },
+      { id: 'a.extract', recipe: 'file_organize', tool: 'extract_fields', title: 'Extract invoice_no, vendor, date, total', agent: 'analyst', effect: 'read', tier: 'none', args: { fields: ['invoice_no', 'vendor', 'date', 'total'] }, fill: ['files'], status: 'pending' },
+      { id: 'a.draft', recipe: 'file_organize', tool: 'email_draft', title: 'Draft email to priya.nair@plant.local', agent: 'lead', effect: 'meta', tier: 'none', args: { to: ['priya.nair@plant.local'] }, fill: ['summary'], status: 'pending' },
+      { id: 'a.send', recipe: 'file_organize', tool: 'email_send', title: 'Send email', agent: 'lead', effect: 'send', tier: 'strict', args: {}, fill: ['draft_id'], status: 'pending' },
+    ],
+  };
+}
+
+function ringFileOpsPreview(journal_id) {
+  return {
+    kind: 'file_ops',
+    journal_id,
+    counts: { move: 5, mkdir: 3, conflicts: 1, skipped: 0 },
+    ops: [
+      { idx: 0, op: 'mkdir', to: 'desktop:/Projects/Beta', conflict: null },
+      { idx: 1, op: 'mkdir', to: 'desktop:/Projects/Gamma', conflict: null },
+      { idx: 2, op: 'mkdir', to: 'desktop:/Projects/Invoices', conflict: null },
+      { idx: 3, op: 'move', from: 'downloads:/Alpha_budget_Q3.xlsx', to: 'desktop:/Projects/Alpha/Alpha_budget_Q3.xlsx', size: 18220, conflict: null },
+      { idx: 4, op: 'move', from: 'downloads:/Alpha_kickoff_notes.docx', to: 'desktop:/Projects/Alpha/Alpha_kickoff_notes.docx', size: 9120, conflict: null },
+      { idx: 5, op: 'move', from: 'downloads:/report_draft.docx', to: 'desktop:/Projects/Alpha/report_draft (2).docx', size: 7400, conflict: 'renamed' },
+      { idx: 6, op: 'move', from: 'downloads:/Beta_vendor_quote.pdf', to: 'desktop:/Projects/Beta/Beta_vendor_quote.pdf', size: 44100, conflict: null },
+      { idx: 7, op: 'move', from: 'downloads:/inv_nov.pdf', to: 'desktop:/Projects/Invoices/inv_nov.pdf', size: 12040, conflict: null },
+    ],
+    truncated: false,
+  };
+}
+
+function ringEmailPreview() {
+  return {
+    kind: 'email',
+    draft_id: 'dr_5c1e09aa71',
+    from: 'ring@plant.local',
+    to: ['priya.nair@plant.local'],
+    cc: [],
+    subject: 'Invoice totals for November',
+    body: 'Hello Priya,\n\nI organized this month\'s files and extracted 5 invoices. The total is 57,744.75. The spreadsheet is attached.',
+    attachments: [
+      {
+        name: 'invoices.xlsx',
+        size: 7421,
+        sha256: '3fa9c2d41b07e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718',
+        source: 'artifact:/art_invoices_xlsx',
+      },
+    ],
+    policy: { ok: true, violations: [] },
+    verifier: { ok: true, unsupported: [] },
+    redaction_findings: [],
+    send_delay_secs: 10,
+    editable: ['subject', 'body'],
+  };
+}
+
+function ringNewRun(prompt) {
+  const run_id = `rr_${ringHex(6)}`;
+  const lower = prompt.toLowerCase();
+  return {
+    run_id,
+    prompt,
+    fail: lower.includes('fail'),
+    interrupt: lower.includes('interrupt') && !lower.includes('fail'),
+    status: 'running',
+    created_at: new Date().toISOString(),
+    finished_at: null,
+    summary: '',
+    plan: ringPlan(run_id),
+    events: [],
+    seq: 0,
+    waiters: new Set(),
+    waiter: null,
+    pending: null,
+    journals: [],
+    cancelled: false,
+    denied: [],
+    terminal: false,
+  };
+}
+
+function ringSummary(run) {
+  return {
+    run_id: run.run_id,
+    prompt: run.prompt,
+    status: run.status,
+    route: 'recipe',
+    recipe_id: 'file_organize',
+    created_at: run.created_at,
+    finished_at: run.finished_at ?? '',
+    summary: run.summary,
+    undoable: run.journals.map((j) => j.journal_id),
+  };
+}
+
+function ringSeedSummary() {
+  return {
+    run_id: 'rr_000000000001',
+    prompt: 'Organize my Downloads into project folders',
+    status: 'completed',
+    route: 'recipe',
+    recipe_id: 'file_organize',
+    created_at: '2026-12-02T09:10:00Z',
+    finished_at: '2026-12-02T09:10:41Z',
+    summary: 'Moved 14 files into 3 folders.',
+    undoable: ['jr_8812aa90c3de'],
+  };
+}
+
+function ringSeedSnapshot() {
+  return {
+    run: ringSeedSummary(),
+    plan: { plan_id: 'pln_seed', run_id: 'rr_000000000001', revision: 1, source: 'recipe', goal: 'seed', pins: { source_root: [], dest_root: [], recipients: [] }, steps: [] },
+    pending_approval: null,
+    delegations: [],
+    artifacts: [],
+    last_seq: 0,
+  };
+}
+
+function ringEmit(run, name, data, noId = false) {
+  const frame = { seq: noId ? null : ++run.seq, name, data: { run_id: run.run_id, ...data } };
+  if (!noId) run.events.push(frame);
+  for (const w of [...run.waiters]) {
+    try {
+      w(frame);
+    } catch {
+      // a broken waiter must not stop the timeline
+    }
+  }
+  if (name === 'done') run.terminal = true;
+}
+
+function ringWriteFrame(res, f) {
+  let s = '';
+  if (f.seq !== null) s += `id: ${f.seq}\n`;
+  s += `event: ${f.name}\ndata: ${JSON.stringify(f.data)}\n\n`;
+  res.write(s);
+}
+
+// One 600 ms gap. Returns false when the run was cancelled (done already sent).
+async function ringAlive(run) {
+  await ringSleep(RING_GAP_MS);
+  if (run.cancelled) {
+    run.status = 'cancelled';
+    run.finished_at = new Date().toISOString();
+    run.summary = 'Cancelled.';
+    ringEmit(run, 'done', {
+      status: 'cancelled',
+      summary: run.summary,
+      model_used: 'mock',
+      audit_seq: 1,
+      remaining: ['The run was cancelled.'],
+      undo: run.journals.map((j) => j.journal_id),
+      duration_ms: 1000,
+      model_calls: 3,
+    });
+    return false;
+  }
+  return true;
+}
+
+async function ringWaitApproval(run, approval) {
+  run.status = 'waiting_approval';
+  run.pending = approval;
+  ringEmit(run, 'approval_required', approval);
+  const verdict = await new Promise((resolve) => {
+    run.waiter = resolve;
+    PENDING_APPROVALS.set(approval.id, {
+      req: {
+        id: approval.id,
+        tool: approval.tool,
+        args: { run_id: run.run_id, step_id: approval.step_id, summary: approval.summary, preview: approval.preview },
+        risk: approval.risk,
+      },
+      resolve: (allow, body) => {
+        PENDING_APPROVALS.delete(approval.id);
+        run.waiter = null;
+        resolve({ allow, body: body ?? {}, cancelled: false });
+      },
+    });
+  });
+  run.pending = null;
+  run.status = 'running';
+  ringEmit(run, 'approval_resolved', {
+    id: approval.id,
+    decision: verdict.cancelled ? 'denied' : verdict.allow ? 'allowed' : 'denied',
+    by: 'local:mock',
+  });
+  return { allowed: verdict.allow === true && !verdict.cancelled };
+}
+
+function ringNamesTaint() {
+  return [{ level: 'names', source: 'file', ref: 'downloads:/', step_id: 'a.scan' }];
+}
+
+async function ringPlay(run) {
+  ringEmit(run, 'run_started', {
+    user: 'local:mock',
+    client: 'overlay',
+    prompt: run.prompt,
+    mode: 'run',
+    ts: new Date().toISOString(),
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'route', { kind: 'recipe', recipes: ['file_organize'], family: 'files' });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'plan', { plan: run.plan });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_started', {
+    step_id: 'a.scan',
+    tool: 'search_files',
+    title: 'Find files in downloads:/',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock1',
+    name: 'search_files',
+    arguments: { root: 'downloads:/' },
+    step_id: 'a.scan',
+  });
+  if (!(await ringAlive(run))) return;
+  if (run.interrupt) {
+    run.status = 'interrupted';
+    return;
+  }
+  await ringPlayTail(run);
+}
+
+async function ringPlayTail(run) {
+  ringEmit(run, 'step_result', {
+    step_id: 'a.scan',
+    status: 'done',
+    summary: 'Found 8 files',
+    output_preview: '8 files',
+    artifacts: [],
+    taint_added: ringNamesTaint(),
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'checkpoint', { step_id: 'a.scan', seq: run.seq });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_started', {
+    step_id: 'a.list',
+    tool: 'list_dir',
+    title: 'Look at existing folders',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock2',
+    name: 'list_dir',
+    arguments: { path: 'desktop:/Projects' },
+    step_id: 'a.list',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_result', {
+    step_id: 'a.list',
+    status: 'done',
+    summary: '1 entry',
+    output_preview: '1 entry',
+    artifacts: [],
+    taint_added: [],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'checkpoint', { step_id: 'a.list', seq: run.seq });
+  if (!(await ringAlive(run))) return;
+
+  ringEmit(run, 'step_started', {
+    step_id: 'a.move',
+    tool: 'move_files',
+    title: 'Move files into folders',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock3',
+    name: 'move_files',
+    arguments: { dest: 'desktop:/Projects' },
+    step_id: 'a.move',
+  });
+  if (!(await ringAlive(run))) return;
+  const fileJournalId = `jr_${ringHex(6)}`;
+  const fileApproval = {
+    run_id: run.run_id,
+    id: `apr_${ringHex(5)}`,
+    step_id: 'a.move',
+    tool: 'move_files',
+    args: {},
+    risk: 'medium',
+    effect: 'local_write',
+    tier: 'confirm',
+    summary: 'Move 5 files into 3 folders under desktop:/Projects',
+    taint: ringNamesTaint(),
+    preview: ringFileOpsPreview(fileJournalId),
+    expires_at: ringInSecs(300),
+  };
+  const v1 = await ringWaitApproval(run, fileApproval);
+  if (run.cancelled) {
+    run.status = 'cancelled';
+    run.finished_at = new Date().toISOString();
+    run.summary = 'Cancelled.';
+    ringEmit(run, 'done', {
+      status: 'cancelled',
+      summary: run.summary,
+      model_used: 'mock',
+      audit_seq: 1,
+      remaining: ['The run was cancelled.'],
+      undo: run.journals.map((j) => j.journal_id),
+      duration_ms: 1000,
+      model_calls: 3,
+    });
+    return;
+  }
+  if (!v1.allowed) run.denied.push('Move files into folders — you denied the approval');
+  ringEmit(run, 'step_result', {
+    step_id: 'a.move',
+    status: v1.allowed ? 'done' : 'denied',
+    summary: v1.allowed ? 'Moved 5 files' : 'Denied',
+    output_preview: v1.allowed ? '5 moved' : 'denied',
+    artifacts: [],
+    taint_added: [],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  if (v1.allowed) {
+    const journal = {
+      journal_id: fileJournalId,
+      run_id: run.run_id,
+      kind: 'file_ops',
+      label: 'Moved 5 files into 3 folders',
+      op_count: 5,
+      created_at: new Date().toISOString(),
+      expires_at: ringInSecs(14 * 86400),
+    };
+    run.journals.push(journal);
+    ringEmit(run, 'undo_available', {
+      journal_id: journal.journal_id,
+      kind: journal.kind,
+      label: journal.label,
+      op_count: journal.op_count,
+      expires_at: journal.expires_at,
+    });
+    if (!(await ringAlive(run))) return;
+  }
+  ringEmit(run, 'checkpoint', { step_id: 'a.move', seq: run.seq });
+  if (!(await ringAlive(run))) return;
+
+  ringEmit(run, 'step_started', {
+    step_id: 'a.extract',
+    tool: 'extract_fields',
+    title: 'Extract invoice fields',
+    agent_path: ['lead', 'analyst'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  const delegationId = `dg_${ringHex(4)}`;
+  ringEmit(run, 'delegation', {
+    delegation_id: delegationId,
+    parent_step_id: 'a.extract',
+    agent_path: ['lead', 'analyst'],
+    bot_id: 'analyst',
+    task: 'Extract invoice_no, vendor, date, total from 5 invoices',
+    status: 'started',
+    depth: 1,
+    report: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock4',
+    name: 'extract_fields',
+    arguments: { fields: ['invoice_no'] },
+    step_id: 'a.extract',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_result', {
+    step_id: 'a.extract',
+    status: 'done',
+    summary: 'Extracted 5 invoices (total 57,744.75)',
+    output_preview: '5 invoices',
+    artifacts: ['art_invoices_xlsx'],
+    taint_added: [{ level: 'content', source: 'file', ref: 'downloads:/inv_nov.pdf', step_id: 'a.extract' }],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'delegation', {
+    delegation_id: delegationId,
+    parent_step_id: 'a.extract',
+    agent_path: ['lead', 'analyst'],
+    bot_id: 'analyst',
+    task: 'Extract invoice_no, vendor, date, total from 5 invoices',
+    status: 'finished',
+    depth: 1,
+    report: {
+      summary: 'Extracted 5 invoices.',
+      findings: [{ claim: 'November total is 57,744.75', source: 'downloads:/inv_nov.pdf' }],
+      remaining: [],
+    },
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'artifact', {
+    id: 'art_invoices_xlsx',
+    kind: 'xlsx',
+    path: 'artifacts/invoices.xlsx',
+    sha256: '3fa9c2d41b07e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718',
+    step_id: 'a.extract',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'verifier', { step_id: 'a.send', ok: true, unsupported: [] });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'checkpoint', { step_id: 'a.extract', seq: run.seq });
+  if (!(await ringAlive(run))) return;
+
+  ringEmit(run, 'step_started', {
+    step_id: 'a.draft',
+    tool: 'email_draft',
+    title: 'Draft email',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock5',
+    name: 'email_draft',
+    arguments: { to: ['priya.nair@plant.local'] },
+    step_id: 'a.draft',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_result', {
+    step_id: 'a.draft',
+    status: 'done',
+    summary: 'Draft ready',
+    output_preview: 'draft',
+    artifacts: [],
+    taint_added: [],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'checkpoint', { step_id: 'a.draft', seq: run.seq });
+  if (!(await ringAlive(run))) return;
+
+  ringEmit(run, 'step_started', {
+    step_id: 'a.send',
+    tool: 'email_send',
+    title: 'Send email',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock6',
+    name: 'email_send',
+    arguments: { draft_id: 'dr_5c1e09aa71' },
+    step_id: 'a.send',
+  });
+  if (!(await ringAlive(run))) return;
+  const emailJournalId = `jr_${ringHex(6)}`;
+  const emailApproval = {
+    run_id: run.run_id,
+    id: `apr_${ringHex(5)}`,
+    step_id: 'a.send',
+    tool: 'email_send',
+    args: {},
+    risk: 'high',
+    effect: 'send',
+    tier: 'strict',
+    summary: 'Send email to priya.nair@plant.local',
+    taint: [
+      ...ringNamesTaint(),
+      { level: 'content', source: 'file', ref: 'downloads:/inv_nov.pdf', step_id: 'a.extract' },
+    ],
+    preview: ringEmailPreview(),
+    expires_at: ringInSecs(300),
+  };
+  const v2 = await ringWaitApproval(run, emailApproval);
+  if (run.cancelled) {
+    run.status = 'cancelled';
+    run.finished_at = new Date().toISOString();
+    run.summary = 'Cancelled.';
+    ringEmit(run, 'done', {
+      status: 'cancelled',
+      summary: run.summary,
+      model_used: 'mock',
+      audit_seq: 1,
+      remaining: ['The run was cancelled.'],
+      undo: run.journals.map((j) => j.journal_id),
+      duration_ms: 1000,
+      model_calls: 3,
+    });
+    return;
+  }
+  if (!v2.allowed) run.denied.push('Send email — you denied the approval');
+  ringEmit(run, 'step_result', {
+    step_id: 'a.send',
+    status: v2.allowed ? 'done' : 'denied',
+    summary: v2.allowed ? 'Email queued' : 'Denied',
+    output_preview: v2.allowed ? 'queued' : 'denied',
+    artifacts: [],
+    taint_added: [],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  if (v2.allowed) {
+    const journal = {
+      journal_id: emailJournalId,
+      run_id: run.run_id,
+      kind: 'email',
+      label: 'Email to priya.nair@plant.local',
+      op_count: 1,
+      created_at: new Date().toISOString(),
+      expires_at: ringInSecs(10),
+    };
+    run.journals.push(journal);
+    ringEmit(run, 'undo_available', {
+      journal_id: journal.journal_id,
+      kind: journal.kind,
+      label: journal.label,
+      op_count: journal.op_count,
+      expires_at: journal.expires_at,
+    });
+    if (!(await ringAlive(run))) return;
+  }
+  ringEmit(run, 'checkpoint', { step_id: 'a.send', seq: run.seq });
+  if (!(await ringAlive(run))) return;
+
+  ringEmit(run, 'notify', { title: 'Ring', body: 'Run nearly finished', level: 'success' });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'token', { delta: 'Moved 5 files into 3 folders. ', step_id: 'a.send' }, true);
+  ringEmit(run, 'token', { delta: 'Emailed priya.nair@plant.local.', step_id: 'a.send' }, true);
+  // Transient coverage event: the reducer's error branch is exercised, then
+  // done overrides it. The daemon ends the stream at error; the mock does not.
+  ringEmit(run, 'error', {
+    code: 'mock_transient',
+    message: 'Mock coverage event: the daemon would end the stream here; the mock continues to done.',
+  });
+  if (!(await ringAlive(run))) return;
+
+  const status = run.fail ? 'partial' : run.denied.length > 0 ? 'partial' : 'completed';
+  const remaining = run.fail
+    ? ['Send email — you denied the approval', 'Extract totals from scan_INV-1045.png — the text could not be read']
+    : [...run.denied];
+  run.status = status;
+  run.finished_at = new Date().toISOString();
+  run.summary = run.fail
+    ? 'Done: moved 5 files into 3 folders.'
+    : 'Moved 5 files into 3 folders under desktop:/Projects. Extracted 5 invoices (total 57,744.75). Emailed priya.nair@plant.local.';
+  ringEmit(run, 'done', {
+    status,
+    summary: run.summary,
+    model_used: 'mock',
+    audit_seq: 1,
+    remaining,
+    undo: run.journals.map((j) => j.journal_id),
+    duration_ms: 12000,
+    model_calls: 3,
+  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -352,7 +982,7 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req).catch(() => ({ allow: false }));
     const allow = Boolean(body.allow);
     PENDING_APPROVALS.delete(id);
-    pending.resolve(allow);
+    pending.resolve(allow, body);
     return sendJson(res, 200, {
       ok: true,
       id,
@@ -512,6 +1142,275 @@ const server = http.createServer(async (req, res) => {
       audit_seq: audit.seq,
     });
     return res.end();
+  }
+
+  // --- Ring mock (RING-05, GUI.md G9) ---
+  if (path.startsWith('/api/ring/')) {
+    if (process.env.MOCK_RING === 'off') {
+      return sendJson(res, 404, { error: 'ring_disabled' });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/config') {
+      return sendJson(res, 200, {
+        enabled: true,
+        mode: 'workstation',
+        hotkey: 'Ctrl+Shift+Space',
+        user: 'local:mock',
+        roots: [
+          { name: 'desktop', available: true },
+          { name: 'downloads', available: true },
+          { name: 'documents', available: true },
+          { name: 'workspace', available: true },
+        ],
+        missing_roots: [],
+        mail: {
+          enabled: true,
+          from_address: 'ring@plant.local',
+          allowed_recipient_domains: ['plant.local'],
+          send_delay_secs: 10,
+          reader: 'mailpit',
+          inbox_url: 'http://127.0.0.1:8025',
+        },
+        agents: [{ id: 'analyst', name: 'Plant Analyst' }],
+        limits: { max_plan_steps: 8, max_delegation_depth: 2 },
+      });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/recipes') {
+      return sendJson(res, 200, {
+        recipes: [
+          {
+            id: 'file_organize',
+            title: 'Organize files',
+            description: 'Sort files into project folders.',
+            family: 'files',
+            examples: ['Organize my Downloads into project folders'],
+          },
+          {
+            id: 'extract_totals',
+            title: 'Extract totals',
+            description: 'Pull invoice totals into a spreadsheet.',
+            family: 'extract',
+            examples: ['Extract the invoice totals into a spreadsheet'],
+          },
+          {
+            id: 'email_summary',
+            title: 'Email summary',
+            description: 'Send the weekly summary by email.',
+            family: 'mail',
+            examples: ['Email my supervisor the weekly summary'],
+          },
+        ],
+      });
+    }
+
+    if (req.method === 'POST' && path === '/api/ring/runs') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const prompt = String(body.prompt ?? '').trim();
+      if (!prompt || prompt.length > 4000) {
+        return sendJson(res, 400, { error: 'invalid_input: prompt must be 1..4000 chars' });
+      }
+      if (Array.isArray(body.attachments) && body.attachments.length > 10) {
+        return sendJson(res, 400, { error: 'invalid_input: at most 10 attachments' });
+      }
+      for (const r of RING_RUNS.values()) {
+        if (r.status === 'running' || r.status === 'waiting_approval') {
+          return sendJson(res, 409, { error: `run_active: ${r.run_id}`, run_id: r.run_id });
+        }
+      }
+      const run = ringNewRun(prompt);
+      RING_RUNS.set(run.run_id, run);
+      void ringPlay(run);
+      return sendJson(res, 201, { run_id: run.run_id, events_url: `/api/ring/runs/${run.run_id}/events` });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/runs') {
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 20)));
+      const status = url.searchParams.get('status');
+      let runs = [...RING_RUNS.values()].reverse().map(ringSummary);
+      if (status) runs = runs.filter((r) => r.status === status);
+      runs.push(ringSeedSummary());
+      return sendJson(res, 200, { runs: runs.slice(0, limit) });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/undo') {
+      return sendJson(res, 200, {
+        journals: RING_JOURNALS.filter((j) => !RING_UNDONE.has(j.journal_id)),
+      });
+    }
+
+    if (req.method === 'POST' && path.startsWith('/api/ring/undo/')) {
+      const id = safeDecodeParam(path.slice('/api/ring/undo/'.length));
+      if (id === null) return sendJson(res, 400, { error: 'invalid_encoding' });
+      const journal =
+        RING_JOURNALS.find((j) => j.journal_id === id) ??
+        [...RING_RUNS.values()].flatMap((r) => r.journals).find((j) => j.journal_id === id);
+      if (!journal) return sendJson(res, 404, { error: 'journal_not_found' });
+      if (RING_UNDONE.has(id)) return sendJson(res, 409, { error: 'not_undoable: already undone' });
+      if (journal.kind === 'email' && Date.parse(journal.expires_at) <= Date.now()) {
+        return sendJson(res, 409, { error: 'not_undoable: the send window has passed' });
+      }
+      RING_UNDONE.add(id);
+      return sendJson(res, 200, { ok: true, undone: journal.op_count, failed: [] });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/memory') {
+      return sendJson(res, 200, { items: RING_MEMORY });
+    }
+
+    if (req.method === 'POST' && path === '/api/ring/memory') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const { kind, key, value } = body;
+      if (!kind || !key || value === undefined) {
+        return sendJson(res, 400, { error: 'invalid_input: kind, key and value are required' });
+      }
+      const prev = RING_MEMORY.find((m) => m.kind === kind && m.key === key);
+      if (prev) {
+        prev.value = String(value);
+        return sendJson(res, 200, { ok: true, id: prev.id });
+      }
+      const id = RING_MEMORY.length ? Math.max(...RING_MEMORY.map((m) => m.id)) + 1 : 1;
+      RING_MEMORY.push({
+        id,
+        kind: String(kind),
+        key: String(key),
+        value: String(value),
+        source_run_id: '',
+        updated_at: new Date().toISOString(),
+      });
+      return sendJson(res, 200, { ok: true, id });
+    }
+
+    if (req.method === 'DELETE' && path.startsWith('/api/ring/memory/')) {
+      const id = Number(path.slice('/api/ring/memory/'.length));
+      const idx = RING_MEMORY.findIndex((m) => m.id === id);
+      if (idx < 0) return sendJson(res, 404, { error: 'memory_not_found' });
+      RING_MEMORY.splice(idx, 1);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/contacts') {
+      const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+      const contacts = q
+        ? RING_CONTACTS.filter((c) => `${c.name} ${c.email}`.toLowerCase().includes(q))
+        : RING_CONTACTS;
+      return sendJson(res, 200, { contacts });
+    }
+
+    if (req.method === 'POST' && path === '/api/ring/contacts') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const email = String(body.email ?? '');
+      if (!email.endsWith('@plant.local')) {
+        return sendJson(res, 400, { error: 'invalid_input: email domain must be plant.local' });
+      }
+      const id = RING_CONTACTS.length ? Math.max(...RING_CONTACTS.map((c) => c.id)) + 1 : 1;
+      RING_CONTACTS.push({ id, name: String(body.name ?? ''), email, role: String(body.role ?? ''), source: 'mock' });
+      return sendJson(res, 200, { ok: true, id });
+    }
+
+    if (req.method === 'DELETE' && path.startsWith('/api/ring/contacts/')) {
+      const id = Number(path.slice('/api/ring/contacts/'.length));
+      const idx = RING_CONTACTS.findIndex((c) => c.id === id);
+      if (idx < 0) return sendJson(res, 404, { error: 'contact_not_found' });
+      RING_CONTACTS.splice(idx, 1);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const runEventsMatch = path.match(/^\/api\/ring\/runs\/([^/]+)\/events$/);
+    if (req.method === 'GET' && runEventsMatch) {
+      const id = safeDecodeParam(runEventsMatch[1]);
+      const run = id === null ? undefined : RING_RUNS.get(id);
+      if (!run) return sendJson(res, 404, { error: 'run_not_found' });
+      const after = Number(url.searchParams.get('after') ?? 0);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      for (const f of run.events) {
+        if (f.seq !== null && f.seq > after) ringWriteFrame(res, f);
+      }
+      if (run.terminal) return res.end();
+      const onFrame = (f) => {
+        ringWriteFrame(res, f);
+        if (f.name === 'done') {
+          run.waiters.delete(onFrame);
+          res.end();
+        }
+      };
+      run.waiters.add(onFrame);
+      req.on('close', () => run.waiters.delete(onFrame));
+      return;
+    }
+
+    const runCancelMatch = path.match(/^\/api\/ring\/runs\/([^/]+)\/cancel$/);
+    if (req.method === 'POST' && runCancelMatch) {
+      const id = safeDecodeParam(runCancelMatch[1]);
+      const run = id === null ? undefined : RING_RUNS.get(id);
+      if (!run) return sendJson(res, 404, { error: 'run_not_found' });
+      if (run.terminal || run.status === 'interrupted') {
+        return sendJson(res, 409, { error: 'run_finished: the run already ended' });
+      }
+      run.cancelled = true;
+      if (run.waiter) {
+        const w = run.waiter;
+        run.waiter = null;
+        if (run.pending) PENDING_APPROVALS.delete(run.pending.id);
+        w({ allow: false, body: {}, cancelled: true });
+      }
+      return sendJson(res, 200, { ok: true, status: 'cancelled' });
+    }
+
+    const runResumeMatch = path.match(/^\/api\/ring\/runs\/([^/]+)\/resume$/);
+    if (req.method === 'POST' && runResumeMatch) {
+      const id = safeDecodeParam(runResumeMatch[1]);
+      const run = id === null ? undefined : RING_RUNS.get(id);
+      if (!run) return sendJson(res, 404, { error: 'run_not_found' });
+      if (run.status !== 'interrupted') {
+        return sendJson(res, 409, { error: 'not_resumable: the run is not interrupted' });
+      }
+      run.status = 'running';
+      void ringPlayTail(run);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const runPlanMatch = path.match(/^\/api\/ring\/runs\/([^/]+)\/plan$/);
+    if (req.method === 'POST' && runPlanMatch) {
+      const id = safeDecodeParam(runPlanMatch[1]);
+      const run = id === null ? undefined : RING_RUNS.get(id);
+      if (!run) return sendJson(res, 404, { error: 'run_not_found' });
+      if (run.status !== 'running' && run.status !== 'waiting_approval') {
+        return sendJson(res, 409, { error: 'run_finished: the run already ended' });
+      }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const remove = new Set(Array.isArray(body.remove_steps) ? body.remove_steps : []);
+      run.plan.steps = run.plan.steps.filter((s) => !remove.has(s.id));
+      for (const [sid, intent] of Object.entries(body.set_intent ?? {})) {
+        const step = run.plan.steps.find((s) => s.id === sid);
+        if (step) step.title = String(intent);
+      }
+      run.plan.revision += 1;
+      ringEmit(run, 'plan', { plan: run.plan });
+      return sendJson(res, 200, { ok: true, plan: run.plan });
+    }
+
+    const runMatch = path.match(/^\/api\/ring\/runs\/([^/]+)$/);
+    if (req.method === 'GET' && runMatch) {
+      const id = safeDecodeParam(runMatch[1]);
+      const run = id === null ? undefined : RING_RUNS.get(id);
+      if (!run) {
+        if (id === 'rr_000000000001') return sendJson(res, 200, ringSeedSnapshot());
+        return sendJson(res, 404, { error: 'run_not_found' });
+      }
+      return sendJson(res, 200, {
+        run: ringSummary(run),
+        plan: run.plan,
+        pending_approval: run.pending,
+        delegations: run.events.filter((f) => f.name === 'delegation').map((f) => f.data),
+        artifacts: run.events.filter((f) => f.name === 'artifact').map((f) => f.data),
+        last_seq: run.seq,
+      });
+    }
   }
 
   return sendJson(res, 404, { error: 'unknown_endpoint' });

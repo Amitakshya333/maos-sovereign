@@ -1,0 +1,243 @@
+// Ring daemon client. Same hand-written fetch style as api/client.ts streamChat.
+// Uses getSessionToken() because authHeaders() is not exported from api/client.ts.
+import { getSessionToken } from '../api/client';
+import type {
+  EditPlanRequest,
+  JournalSummary,
+  RingConfig,
+  RingContact,
+  RingMemoryItem,
+  RingPlan,
+  RingRecipe,
+  RingRunStatus,
+  RingRunSummary,
+  RingRunSnapshot,
+  RingStreamEvent,
+  StartRunRequest,
+  StartRunResponse,
+  UndoResult,
+} from './ringTypes';
+
+export class RingApiError extends Error {
+  status: number;
+  code: string;
+  run_id?: string;
+
+  constructor(status: number, code: string, message: string, run_id?: string) {
+    super(message);
+    this.name = 'RingApiError';
+    this.status = status;
+    this.code = code;
+    this.run_id = run_id;
+  }
+}
+
+function headers(extra?: Record<string, string>): Record<string, string> {
+  const token = getSessionToken();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra,
+  };
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: headers(init?.headers as Record<string, string> | undefined),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    let code = `http_${res.status}`;
+    let detail = body || res.statusText;
+    let run_id: string | undefined;
+    try {
+      const parsed = JSON.parse(body) as { error?: string; run_id?: string };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        detail = parsed.error.trim();
+        code = detail.split(':')[0].trim() || code;
+      }
+      if (typeof parsed.run_id === 'string') run_id = parsed.run_id;
+    } catch {
+      // plain text fallback
+    }
+    throw new RingApiError(res.status, code, detail, run_id);
+  }
+  return res.json() as Promise<T>;
+}
+
+export function isRingDisabled(err: unknown): boolean {
+  return err instanceof RingApiError && err.status === 404 && err.code === 'ring_disabled';
+}
+
+// GET /api/ring/config. Returns null when Ring is switched off (404 ring_disabled).
+export async function getRingConfig(): Promise<RingConfig | null> {
+  try {
+    return await apiJson<RingConfig>('/api/ring/config');
+  } catch (err) {
+    if (isRingDisabled(err)) return null;
+    throw err;
+  }
+}
+
+export async function startRun(req: StartRunRequest): Promise<StartRunResponse> {
+  return apiJson<StartRunResponse>('/api/ring/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export async function listRuns(limit = 20, status?: RingRunStatus): Promise<RingRunSummary[]> {
+  const qs = status ? `?limit=${limit}&status=${status}` : `?limit=${limit}`;
+  const data = await apiJson<{ runs: RingRunSummary[] }>(`/api/ring/runs${qs}`);
+  return data.runs ?? [];
+}
+
+export async function getRun(run_id: string): Promise<RingRunSnapshot> {
+  return apiJson<RingRunSnapshot>(`/api/ring/runs/${encodeURIComponent(run_id)}`);
+}
+
+export async function cancelRun(run_id: string): Promise<{ ok: boolean; status: string }> {
+  return apiJson(`/api/ring/runs/${encodeURIComponent(run_id)}/cancel`, { method: 'POST' });
+}
+
+export async function resumeRun(run_id: string): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/runs/${encodeURIComponent(run_id)}/resume`, { method: 'POST' });
+}
+
+export async function editPlan(run_id: string, req: EditPlanRequest): Promise<{ ok: boolean; plan: RingPlan }> {
+  return apiJson(`/api/ring/runs/${encodeURIComponent(run_id)}/plan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export async function decideRingApproval(
+  id: string,
+  allow: boolean,
+  edits?: { subject?: string; body?: string },
+  exclude_ops?: number[],
+): Promise<{ ok: boolean; id: string; decision: string }> {
+  const body: Record<string, unknown> = { allow };
+  if (edits && Object.keys(edits).length > 0) body.edits = edits;
+  if (exclude_ops && exclude_ops.length > 0) body.exclude_ops = exclude_ops;
+  return apiJson(`/api/approvals/${encodeURIComponent(id)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function listUndo(): Promise<JournalSummary[]> {
+  const data = await apiJson<{ journals: JournalSummary[] }>('/api/ring/undo');
+  return data.journals ?? [];
+}
+
+export async function undoJournal(journal_id: string): Promise<UndoResult> {
+  return apiJson(`/api/ring/undo/${encodeURIComponent(journal_id)}`, { method: 'POST' });
+}
+
+export async function listRecipes(): Promise<RingRecipe[]> {
+  const data = await apiJson<{ recipes: RingRecipe[] }>('/api/ring/recipes');
+  return data.recipes ?? [];
+}
+
+export async function listMemory(): Promise<RingMemoryItem[]> {
+  const data = await apiJson<{ items: RingMemoryItem[] }>('/api/ring/memory');
+  return data.items ?? [];
+}
+
+export async function saveMemory(kind: string, key: string, value: string): Promise<{ ok: boolean; id: number }> {
+  return apiJson('/api/ring/memory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, key, value }),
+  });
+}
+
+export async function deleteMemory(id: number): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/memory/${id}`, { method: 'DELETE' });
+}
+
+export async function listContacts(q?: string): Promise<RingContact[]> {
+  const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+  const data = await apiJson<{ contacts: RingContact[] }>(`/api/ring/contacts${qs}`);
+  return data.contacts ?? [];
+}
+
+export async function addContact(name: string, email: string, role: string): Promise<{ ok: boolean; id: number }> {
+  return apiJson('/api/ring/contacts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, email, role }),
+  });
+}
+
+export async function deleteContact(id: number): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/contacts/${id}`, { method: 'DELETE' });
+}
+
+// GET /api/ring/runs/{id}/events. Parses id:/event:/data: lines by hand like
+// streamChat, ignores comment lines starting with ':', resolves the last seq.
+export async function streamRunEvents(
+  run_id: string,
+  after: number,
+  onEvent: (evt: RingStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const res = await fetch(`/api/ring/runs/${encodeURIComponent(run_id)}/events?after=${after}`, {
+    headers: headers(),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const errText = await res.text().catch(() => res.statusText);
+    throw new RingApiError(res.status, `http_${res.status}`, errText || 'Ring event stream failed');
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let lastSeq = after;
+
+  const dispatchFrame = (frame: string) => {
+    let eventName = 'message';
+    let seq: number | null = null;
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (rawLine.startsWith(':')) continue;
+      if (rawLine.startsWith('id:')) {
+        const n = Number(rawLine.slice(3).trim());
+        if (Number.isInteger(n)) seq = n;
+      } else if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (seq !== null) lastSeq = seq;
+    onEvent({ seq, name: eventName, data: payload });
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      if (part.trim()) dispatchFrame(part);
+    }
+  }
+  if (buffer.trim()) dispatchFrame(buffer);
+  return lastSeq;
+}
