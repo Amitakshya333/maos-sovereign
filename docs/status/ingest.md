@@ -119,3 +119,24 @@ Branch `ring/05-overlay` from `main` @ `5826f45` (ring-base). 13 new files under
 - **Sovereign:** 0 `http(s)` URLs and 0 color literals in `web-gui/src/ring/*`; dist URLs are pre-existing React framework strings only (error-decoder, XML namespaces).
 - **Deviations (2, both forced by file lists):** (1) `ringClient.ts` builds auth headers from exported `getSessionToken()` because `authHeaders()` is not exported from `api/client.ts` (identical wire behavior). (2) `RingOverlay` reads `import.meta.env.DEV` through a defensive cast because the repo has no `vite/client` types and `vite-env.d.ts` is outside the package file list.
 - **Note:** the mock sends a transient `error` event just before `done` (message-labeled as mock coverage) so the reducer's error branch is exercised; the reducer lets `done` override it. The daemon never sends this sequence.
+
+## RING-06 -- Desktop shell -- BUILT+GATED, HOLDING for RING-03 smoke-10
+Branch `ring/06-shell` from `main` @ `37ef03a`. Shell-only: 3 plugins (global-shortcut 2.4.1, notification 2.8.1, single-instance 2.5.5) + `tray-icon` feature + `serde_json` (G2.3) in shell Cargo.toml/lock; `capabilities/ring.json` new; `tauri.conf.json` + `build.rs` (AppManifest ring commands); Ring code + 8 tests in `main.rs`. No `crates/`, `web-gui/`, `scripts/` changes.
+- **Built:** 480x680 ring window (bottom-right 24px, transparent, always-on-top, skip-taskbar, shadowless, hidden, close->hide), hotkey from daemon config with MAOS_RING_HOTKEY override (parse/register failure warns + tray balloon, app continues), tray (Open Ring / Open MAOS Sovereign / Quit, left-click toggles), single-instance --ring toggle, commands ring_hide/ring_expand/ring_notify, config fetch with 5s retry until first answer, Wayland skip, X11 opaque rule + ?opaque=1.
+- **Tests:** shell suite 21 passed / 0 failed (13 existing + 5 package-named + clip/opaque/hotkey-env extras). All plugin/tray/capability APIs verified against tauri 2.12.7 + tauri-build 2.7.6 registry sources (allow-ring-* naming, remote.urls port wildcard confirmed).
+- **Gate:** desktop fmt/test/clippy exit 0; workspace fmt/clippy exit 0; `cargo test --workspace` exit 0 (235 passed per e2e, incl. RING-01 tests); npm build exit 0; e2e **15 PASS, 0 FAIL, 1 SKIP**; rehearsal **battery 20/20, rehearsal 3/3**. (First workspace-test run hit a transient linker OOM; retry green.)
+- **Disabled path (live):** shell vs current daemon logs exactly `[ring] disabled: no overlay window, tray item or hotkey`, main window titled "MAOS Sovereign", no hotkey/tray lines; no orphans after close.
+- **Conflicts resolved for the lead:** (1) window position: WORKPACKAGES bottom-right wins over GUI G2.1 right-edge-centred (package tests pin 24px right+bottom). (2) hotkey failure: WORKPACKAGES balloon-only wins over GUI/P1 Ctrl+Alt+R retry. (3) macOS uses transparent(false)+opaque fallback (P2's own fallback); macOSPrivateApi + cargo feature deferred to RING-21 (unverifiable from Windows). (4) tauri.bundle.conf.json untouched per must-not-touch list. (5) `gen/` + `permissions/` build outputs left uncommitted (not in file lists; clean-tree rebuild proven to regenerate them, tests green).
+- **Holding:** smoke item 10 vs real daemon needs RING-03 on main (GET /api/ring/config). Branch pushed; NOT ready to merge until smoke-10 passes.
+
+## RING-06 -- smoke-10 vs real daemon (RING-03) -- DONE, READY FOR MERGE
+Merged `origin/main` @ `bf3b11a` (RING-02 + RING-03) into `ring/06-shell` cleanly (6fc3288, no conflicts). Smoke-10 vs real daemon with `[ring] enabled = true`:
+- Daemon `GET /api/ring/config` -> enabled True, hotkey Ctrl+Shift+Space, mode workstation.
+- Shell logs: overlay window created (hidden), tray icon created, hotkey registered, enabled. All 4 lines present.
+- Real Ctrl+Shift+Space keypress toggles overlay shown/hidden (log + window title flip Ring <-> MAOS Sovereign).
+- Second launch `--ring`: forwarded, second process exited, overlay shown. Second launch without args: forwarded, main focused.
+- Esc inside the loaded overlay hides it (title flips to MAOS Sovereign): full page -> invoke -> capability -> ring_hide round-trip proven live.
+- `[ring] enabled = false`: API 404 `ring_disabled`, shell logs exactly `[ring] disabled...`, main window normal.
+- Manual remainder (not drivable headless): tray-icon click, Expand button click, ring_notify on done (needs run execution from later packages).
+- Re-ran full gate on merged state: desktop fmt/test(21/21)/clippy exit 0; workspace fmt/clippy/test exit 0; npm build exit 0; e2e **15 PASS, 0 FAIL, 1 SKIP** (269 workspace tests); rehearsal **battery 20/20, 3/3** (queued behind core's rehearsal per gpu.lock).
+- Lead approved all 5 RING-06 conflict resolutions. No orphans left (shell, daemon, ports all clean).
