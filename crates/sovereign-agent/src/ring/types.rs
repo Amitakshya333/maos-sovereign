@@ -862,3 +862,233 @@ pub fn now_utc_rfc3339() -> String {
 pub fn new_id_map<V>() -> BTreeMap<String, V> {
     BTreeMap::new()
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    #[default]
+    Run,
+    DryRun,
+}
+
+impl RunMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunMode::Run => "run",
+            RunMode::DryRun => "dry_run",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "run" => Ok(RunMode::Run),
+            "dry_run" => Ok(RunMode::DryRun),
+            other => Err(RingError::internal(format!("unknown run mode '{other}'"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoApprove {
+    #[default]
+    None,
+    Safe,
+}
+
+impl AutoApprove {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AutoApprove::None => "none",
+            AutoApprove::Safe => "safe",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "none" => Ok(AutoApprove::None),
+            "safe" => Ok(AutoApprove::Safe),
+            other => Err(RingError::internal(format!(
+                "unknown auto_approve '{other}'"
+            ))),
+        }
+    }
+}
+
+impl RunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::WaitingApproval => "waiting_approval",
+            RunStatus::Completed => "completed",
+            RunStatus::Partial => "partial",
+            RunStatus::Failed => "failed",
+            RunStatus::Cancelled => "cancelled",
+            RunStatus::Interrupted => "interrupted",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "running" => Ok(RunStatus::Running),
+            "waiting_approval" => Ok(RunStatus::WaitingApproval),
+            "completed" => Ok(RunStatus::Completed),
+            "partial" => Ok(RunStatus::Partial),
+            "failed" => Ok(RunStatus::Failed),
+            "cancelled" => Ok(RunStatus::Cancelled),
+            "interrupted" => Ok(RunStatus::Interrupted),
+            other => Err(RingError::internal(format!("unknown run status '{other}'"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanSource {
+    Recipe,
+    Planner,
+    Chat,
+}
+
+impl PlanSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PlanSource::Recipe => "recipe",
+            PlanSource::Planner => "planner",
+            PlanSource::Chat => "chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+    pub tool: String,
+    pub title: String,
+    pub agent: String,
+    pub effect: Effect,
+    pub tier: Tier,
+    pub args: serde_json::Value,
+    #[serde(default)]
+    pub fill: Vec<String>,
+    pub status: StepStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub plan_id: String,
+    pub run_id: String,
+    pub revision: u32,
+    pub source: PlanSource,
+    pub goal: String,
+    pub pins: PlanPins,
+    pub steps: Vec<PlanStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunState {
+    #[serde(default)]
+    pub handles: BTreeMap<String, FileRecord>,
+    #[serde(default = "default_next_handle")]
+    pub next_handle: usize,
+    #[serde(default)]
+    pub taint: Vec<Taint>,
+    #[serde(default)]
+    pub slots: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub step_outputs: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub facts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub undo_journals: Vec<String>,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub model_calls: usize,
+    #[serde(default)]
+    pub model_used: String,
+    #[serde(default)]
+    pub replans: u32,
+    #[serde(default)]
+    pub waiting_step_id: Option<String>,
+}
+
+impl Default for RunState {
+    fn default() -> Self {
+        Self {
+            handles: BTreeMap::new(),
+            next_handle: default_next_handle(),
+            taint: Vec::new(),
+            slots: BTreeMap::new(),
+            step_outputs: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            undo_journals: Vec::new(),
+            remaining: Vec::new(),
+            model_calls: 0,
+            model_used: String::new(),
+            replans: 0,
+            waiting_step_id: None,
+        }
+    }
+}
+
+fn default_next_handle() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RingEvent {
+    pub seq: i64,
+    pub ts: String,
+    pub run_id: String,
+    pub event: String,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoneStatus {
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRow {
+    pub run_id: String,
+    pub user_id: String,
+    pub client: String,
+    pub prompt: String,
+    pub mode: RunMode,
+    pub auto_approve: AutoApprove,
+    pub status: RunStatus,
+    pub route_kind: Option<String>,
+    pub recipe_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub depth: u32,
+    pub plan_json: Option<String>,
+    pub state_json: Option<String>,
+    pub summary: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailEdits {
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionExtras {
+    #[serde(default)]
+    pub edits: Option<EmailEdits>,
+    #[serde(default)]
+    pub exclude_ops: Vec<usize>,
+}

@@ -1,0 +1,25 @@
+id = "undo"
+title = "Undo last file operation"
+description = "Reverse the most recent undoable Ring journal."
+family = "meta"
+priority = 70
+
+[match]
+any = ['\b(undo|revert|roll\s*back)\b']
+all = []
+none = []
+verbs = ["undo", "revert"]
+examples = [
+  "Undo that",
+  "Revert my last file change",
+]
+
+[[steps]]
+id = "undo"
+tool = "undo_last"
+title = "Undo the most recent file batch"
+args = {}
+
+[finish]
+summary = "Undid {{steps.undo.undone}} operation(s) from journal {{steps.undo.journal_id}}."
+notify = true

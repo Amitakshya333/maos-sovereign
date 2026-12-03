@@ -1,0 +1,37 @@
+id = "file_find"
+title = "Find matching files"
+description = "Search a folder for files matching a name or type filter."
+family = "files"
+priority = 40
+
+[match]
+any = ['\b(find|locate|search for|look for)\b']
+all = ['\b(files?|pdfs?|documents?|spreadsheets?|downloads|desktop)\b']
+none = ['\b(changed|modified|recent|since|last week|today|yesterday)\b']
+verbs = ["find", "locate", "search"]
+examples = [
+  "Find all pdf files in Downloads",
+  "Search for invoice files in Documents",
+]
+
+[slots.root]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder to search"
+pin = "source_root"
+
+[slots.name_contains]
+type = "string"
+required = false
+description = "Substring to match in file names"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Search files in {{slots.root}}"
+args = { root = "{{slots.root}}", name_contains = "{{slots.name_contains}}", recursive = true, limit = 100 }
+
+[finish]
+summary = "Found {{steps.scan.count}} matching file(s) in {{slots.root}}."
+notify = false

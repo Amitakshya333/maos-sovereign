@@ -1,0 +1,34 @@
+id = "what_changed"
+title = "What changed recently"
+description = "List recently modified files across Downloads, Documents, and Desktop."
+family = "report"
+priority = 60
+
+[match]
+any = [
+  '\bwhat\s+changed\b',
+  '\brecent\s+files?\b',
+  '\bmodified\s+(today|yesterday|this\s+week|last\s+week|this\s+month)\b',
+  '\bfiles?\s+changed\b',
+  '\bsince\s+(today|yesterday|this\s+week|last\s+week|this\s+month)\b',
+]
+all = []
+none = []
+verbs = ["changed", "modified"]
+examples = [
+  "What changed since last week?",
+  "Show recent files modified today",
+]
+
+[slots.since]
+type = "enum"
+values = ["today", "yesterday", "this_week", "last_week", "this_month"]
+required = true
+default = "last_week"
+description = "Time window to check for modified files"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Search files modified since {{slots.since}}"
+args = { root = "downloads:/", modified_after = "{{slots.since}}", recursive = true, sort = "modified_desc", limit = 100 }
