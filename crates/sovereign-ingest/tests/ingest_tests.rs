@@ -1053,3 +1053,32 @@ async fn ingest_dir_skips_junctions_symlinks_deny_roots_and_records_relative_sou
     assert_eq!(safe_hits.len(), 1);
     assert_eq!(safe_hits[0].source_path, "allowed_docs/pump_note.txt");
 }
+
+#[tokio::test]
+async fn ingest_rejects_oversized_text_file_over_10_mib() {
+    let dir = TestTempDir::new("oversized_text");
+    let big_path = dir.path().join("oversized.txt");
+
+    // Place a multi-byte UTF-8 character across the 10 MiB boundary to verify the byte-limit
+    // error takes precedence over partial-codepoint decoding.
+    const LIMIT: usize = 10 * 1024 * 1024;
+    let mut payload = vec![b'x'; LIMIT - 1];
+    payload.extend_from_slice("étail".as_bytes());
+    std::fs::write(&big_path, payload).unwrap();
+
+    let kb = SqliteKbStore::open_in_memory().unwrap();
+    let pipeline = IngestPipeline::new();
+    let err = pipeline
+        .ingest_file(&big_path, &kb)
+        .await
+        .expect_err("text files > 10 MiB must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("byte limit"),
+        "expected size limit error message, got: {msg}"
+    );
+    assert!(
+        !msg.to_ascii_lowercase().contains("utf-8") && !msg.contains("invalid utf-8"),
+        "byte limit should trigger before UTF-8 validation: {msg}"
+    );
+}

@@ -1,0 +1,27 @@
+# MAOS Ring Status
+
+| package | owner | branch | status | merge commit | date | eval summary |
+|---|---|---|---|---|---|---|
+| RING-00 | `lead` | `ring/00-baseline` | review | — | 2026-12-03 | e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
+| RING-01 | `core` | `ring/01-fs-core` | todo | — | — | — |
+| RING-02 | `core` | `ring/02-harness` | todo | — | — | — |
+| RING-03 | `core` | `ring/03-daemon-api` | todo | — | — | — |
+| RING-04 | `core` | `ring/04-cli` | todo | — | — | — |
+| RING-05 | `ingest` | `ring/05-overlay` | todo | — | — | — |
+| RING-06 | `ingest` | `ring/06-shell` | todo | — | — | — |
+| RING-07 | `lead` | `ring/07-eval-slice` | todo | — | — | — |
+| RING-08 | `core` | `ring/08-mail` | todo | — | — | — |
+| RING-09 | `ingest` | `ring/09-mail-pack-gui` | todo | — | — | — |
+| RING-10 | `lead` | `ring/10-eval-mail` | todo | — | — | — |
+| RING-11 | `core` | `ring/11-delegation` | todo | — | — | — |
+| RING-12 | `core` | `ring/12-planner` | todo | — | — | — |
+| RING-13 | `ingest` | `ring/13-workspace-gui` | todo | — | — | — |
+| RING-14 | `lead` | `ring/14-eval-agents` | todo | — | — | — |
+| RING-15 | `ingest` | `ring/15-doc-extract` | todo | — | — | — |
+| RING-16 | `core` | `ring/16-extraction` | todo | — | — | — |
+| RING-17 | `lead` | `ring/17-eval-extract` | todo | — | — | — |
+| RING-18 | `core` | `ring/18-resume-memory-speed` | todo | — | — | — |
+| RING-19 | `core` | `ring/19-tui` | todo | — | — | — |
+| RING-20 | `core` | `ring/20-redteam` | todo | — | — | — |
+| RING-21 | `ingest` | `ring/21-ci-platforms` | todo | — | — | — |
+| RING-22 | `lead` | `ring/22-release` | todo | — | — | — |

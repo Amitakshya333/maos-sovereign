@@ -6,12 +6,13 @@ use crate::paths::{
 use crate::persona::AgentPersona;
 use sha2::{Digest, Sha256};
 use sovereign_llm::ToolDefinition;
-use sovereign_safety::{verify_calculation, VerifyCalculationRequest};
+use sovereign_safety::{verify_calculation, VerifyCalculationRequest, MAX_CSV_BYTES};
 use sovereign_types::{
     Artifact, ArtifactKind, DocxSpec, KbHit, KbStore, OfficeWriter, PptxSpec, Result, Sandbox,
     SandboxLimits, SourceCitation, SovereignError, ToolCall, ToolResult, XlsxSpec,
 };
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -989,47 +990,53 @@ async fn exec_run_sandbox(
     let sandbox_root = deps.sandbox_root.clone();
     let workspace_root = deps.workspace_root.clone();
     let deny_roots = deps.deny_roots.clone();
-    let scratch_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let run_dir = sandbox_root.join(format!(
-            "sbx_{}",
-            &Uuid::new_v4().simple().to_string()[..12]
-        ));
-        fs::create_dir_all(&run_dir).map_err(|e| {
-            SovereignError::Io(format!(
-                "failed creating sandbox scratch '{}': {e}",
-                run_dir.display()
-            ))
-        })?;
-        for raw_in in &inputs {
-            let src = resolve_confined_read_with_deny(&workspace_root, &deny_roots, raw_in)?;
-            let rel = relative_display_path(&workspace_root, &src);
-            let dst = resolve_confined_write(&run_dir, &rel)?;
-            fs::copy(&src, &dst).map_err(|e| {
+    let scratch_setup =
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, ScratchDirGuard)> {
+            let run_dir = sandbox_root.join(format!(
+                "sbx_{}",
+                &Uuid::new_v4().simple().to_string()[..12]
+            ));
+            fs::create_dir_all(&run_dir).map_err(|e| {
                 SovereignError::Io(format!(
-                    "failed staging sandbox input '{}' -> '{}': {e}",
-                    src.display(),
-                    dst.display()
+                    "failed creating sandbox scratch '{}': {e}",
+                    run_dir.display()
                 ))
             })?;
-            let mut perms = fs::metadata(&dst)
-                .map_err(|e| {
-                    SovereignError::Io(format!("failed stat staged input '{}': {e}", dst.display()))
-                })?
-                .permissions();
-            perms.set_readonly(true);
-            fs::set_permissions(&dst, perms).map_err(|e| {
-                SovereignError::Io(format!(
-                    "failed marking staged input read-only '{}': {e}",
-                    dst.display()
-                ))
-            })?;
-        }
-        Ok(run_dir)
-    })
-    .await
-    .map_err(|e| SovereignError::Internal(format!("sandbox scratch setup join error: {e}")))??;
-
-    let _scratch_guard = ScratchDirGuard(scratch_dir.clone());
+            let scratch_guard = ScratchDirGuard(run_dir.clone());
+            for raw_in in &inputs {
+                let src = resolve_confined_read_with_deny(&workspace_root, &deny_roots, raw_in)?;
+                let rel = relative_display_path(&workspace_root, &src);
+                let dst = resolve_confined_write(&run_dir, &rel)?;
+                fs::copy(&src, &dst).map_err(|e| {
+                    SovereignError::Io(format!(
+                        "failed staging sandbox input '{}' -> '{}': {e}",
+                        src.display(),
+                        dst.display()
+                    ))
+                })?;
+                let mut perms = fs::metadata(&dst)
+                    .map_err(|e| {
+                        SovereignError::Io(format!(
+                            "failed stat staged input '{}': {e}",
+                            dst.display()
+                        ))
+                    })?
+                    .permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(&dst, perms).map_err(|e| {
+                    SovereignError::Io(format!(
+                        "failed marking staged input read-only '{}': {e}",
+                        dst.display()
+                    ))
+                })?;
+            }
+            Ok((run_dir, scratch_guard))
+        })
+        .await
+        .map_err(|e| {
+            SovereignError::Internal(format!("sandbox scratch setup join error: {e}"))
+        })??;
+    let (scratch_dir, _scratch_guard) = scratch_setup;
     let limits = SandboxLimits {
         timeout_ms,
         ..SandboxLimits::default()
@@ -1451,8 +1458,28 @@ async fn exec_verify_calculation(
                 .map(ToOwned::to_owned)
             {
                 let resolved = resolve_confined_read_with_deny(&root, &deny_roots, &csv_path)?;
-                let text = fs::read_to_string(&resolved).map_err(|e| {
+                let file = fs::File::open(&resolved).map_err(|e| {
                     SovereignError::Io(format!("failed reading csv '{}': {e}", resolved.display()))
+                })?;
+                let mut raw = Vec::new();
+                file.take((MAX_CSV_BYTES + 1) as u64)
+                    .read_to_end(&mut raw)
+                    .map_err(|e| {
+                        SovereignError::Io(format!(
+                            "failed reading csv '{}': {e}",
+                            resolved.display()
+                        ))
+                    })?;
+                if raw.len() > MAX_CSV_BYTES {
+                    return Err(SovereignError::InvalidInput(format!(
+                        "CSV file exceeds {MAX_CSV_BYTES} byte limit"
+                    )));
+                }
+                let text = String::from_utf8(raw).map_err(|e| {
+                    SovereignError::InvalidInput(format!(
+                        "CSV file '{}' is not valid UTF-8: {e}",
+                        resolved.display()
+                    ))
                 })?;
                 obj.insert("csv".to_owned(), serde_json::Value::String(text));
             }

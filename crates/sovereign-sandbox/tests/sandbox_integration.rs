@@ -506,3 +506,107 @@ async fn sandbox_denies_external_non_exec_and_traversal_cmds_on_linux() {
         .expect_err("symlink escaping workdir must be denied");
     assert!(matches!(err_sym, SovereignError::PolicyDenied(_)));
 }
+
+#[tokio::test]
+async fn sandbox_clears_host_environment_and_enforces_minimal_env() {
+    let sandbox = SovereignSandbox::new();
+    let root = TempDirGuard::new("env_clear");
+    let workdir = root.path().join("workdir");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let probe = workdir.join(if cfg!(windows) {
+        "sandbox_probe.exe"
+    } else {
+        "sandbox_probe"
+    });
+    std::fs::copy(probe_bin_path(), &probe).unwrap();
+
+    // Pick a real non-empty parent env variable outside the minimal sandbox allowlist
+    // (for example CARGO_PKG_NAME, USERPROFILE, or HOSTNAME) without mutating process env.
+    let leaked_candidate = std::env::vars()
+        .find(|(k, v)| {
+            !v.is_empty()
+                && !matches!(
+                    k.to_ascii_uppercase().as_str(),
+                    "PATH"
+                        | "PATHEXT"
+                        | "COMSPEC"
+                        | "SYSTEMROOT"
+                        | "SYSTEMDRIVE"
+                        | "OS"
+                        | "WINDIR"
+                        | "LOCALAPPDATA"
+                        | "TEMP"
+                        | "TMP"
+                        | "TMPDIR"
+                        | "HOME"
+                        | "LANG"
+                        | "LC_ALL"
+                        | "TERM"
+                )
+        })
+        .map(|(k, _)| k)
+        .expect("parent test process should expose at least one non-allowlisted env var");
+
+    let mut args = vec![
+        "--env-key".to_owned(),
+        leaked_candidate.clone(),
+        "--env-key".to_owned(),
+        "PATH".to_owned(),
+        "--env-key".to_owned(),
+        "TEMP".to_owned(),
+    ];
+    if cfg!(windows) {
+        args.push("--env-key".to_owned());
+        args.push("LOCALAPPDATA".to_owned());
+    } else {
+        args.push("--env-key".to_owned());
+        args.push("HOME".to_owned());
+        args.push("--env-key".to_owned());
+        args.push("TMPDIR".to_owned());
+    }
+
+    let res = sandbox
+        .run(
+            probe.to_str().unwrap(),
+            &args,
+            &workdir,
+            &SandboxLimits::default(),
+        )
+        .await;
+    if should_skip_unavailable(&res) {
+        return;
+    }
+
+    let out = res.expect("sandbox env probe should succeed");
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout
+            .contains(&format!("ENV:{leaked_candidate}=MISSING")),
+        "expected {leaked_candidate} to be cleared in sandbox env, got:\n{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("ENV:PATH=MISSING"),
+        "PATH should remain set in sandbox env, got:\n{}",
+        out.stdout
+    );
+    if cfg!(windows) {
+        let dir_name = workdir.file_name().unwrap().to_str().unwrap();
+        assert!(
+            out.stdout.contains("ENV:LOCALAPPDATA=")
+                && out.stdout.contains(dir_name)
+                && out.stdout.contains("ENV:TEMP="),
+            "expected Windows sandbox TEMP/LOCALAPPDATA to point at workdir, got:\n{}",
+            out.stdout
+        );
+    } else {
+        assert!(
+            out.stdout.contains("ENV:TEMP=MISSING")
+                && out.stdout.contains("ENV:TMPDIR=/tmp")
+                && out.stdout.contains("ENV:HOME=/tmp"),
+            "expected Linux sandbox HOME/TMPDIR=/tmp and unset TEMP, got:\n{}",
+            out.stdout
+        );
+    }
+}

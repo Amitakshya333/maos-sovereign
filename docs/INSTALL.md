@@ -51,7 +51,7 @@ Outputs under `dist\windows\`:
 
 ## 3. Staging the Separate Model Pack
 
-Assemble a portable model pack directory using the verified paths and SHA-256 digests in `sovereign.example.toml` (see `docs/ASSETS.md`):
+Assemble a portable model pack directory using the verified paths and SHA-256 digests from local `sovereign.toml`, or `sovereign.example.toml` when no local config exists (see `docs/ASSETS.md`):
 
 ```powershell
 # Portable copy (e.g. for USB / offline media transfer) + llama-server runtime DLLs:

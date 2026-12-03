@@ -45,9 +45,9 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +55,38 @@ static ACL_MUTEX: Mutex<()> = Mutex::new(());
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn sandbox_environment(workdir: &Path) -> Vec<u16> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let system_drive = std::env::var("SystemDrive")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            system_root
+                .get(..2)
+                .filter(|p| p.ends_with(':'))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "C:".into());
+    let workdir_str = workdir.to_string_lossy().into_owned();
+    let mut entries = vec![
+        ("LOCALAPPDATA", workdir_str.clone()),
+        ("PATH", format!(r"{system_root}\System32")),
+        ("SystemDrive", system_drive),
+        ("SystemRoot", system_root),
+        ("TEMP", workdir_str.clone()),
+        ("TMP", workdir_str),
+    ];
+    entries.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend(format!("{key}={value}").encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 fn normalize_path(path: &Path) -> Result<PathBuf> {
@@ -628,6 +660,7 @@ pub(crate) fn run_blocking(
     let mut cmd_w = wide(&cmdline_str);
     let workdir_w = wide(&workdir_norm.to_string_lossy());
     let app_name_w = resolved_exe.as_ref().map(|p| wide(&p.to_string_lossy()));
+    let env_block = sandbox_environment(&workdir_norm);
 
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -646,8 +679,11 @@ pub(crate) fn run_blocking(
             ptr::null(),
             ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
-            ptr::null(),
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast(),
             workdir_w.as_ptr(),
             &si.StartupInfo,
             &mut pi,

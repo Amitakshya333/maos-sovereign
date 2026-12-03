@@ -57,7 +57,12 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$exampleConfigPath = Join-Path $repoRoot 'sovereign.example.toml'
+$localConfigPath = Join-Path $repoRoot 'sovereign.toml'
+$exampleConfigPath = if (Test-Path -LiteralPath $localConfigPath -PathType Leaf) {
+    $localConfigPath
+} else {
+    Join-Path $repoRoot 'sovereign.example.toml'
+}
 $webGuiDist = Join-Path $repoRoot 'web-gui\dist'
 $botsDir = Join-Path $repoRoot 'bots'
 $templatesDir = Join-Path $repoRoot 'assets\templates'

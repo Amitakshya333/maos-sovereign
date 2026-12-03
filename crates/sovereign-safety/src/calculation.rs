@@ -10,6 +10,7 @@
 
 use crate::csv_reader::{CsvReader, CsvReaderConfig};
 use crate::numeric::{parse_numeric, parse_unit};
+use crate::parser::MAX_CSV_BYTES;
 use crate::protocol::{ErrorResponse, Request, Response, SuccessResponse, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,6 +65,13 @@ pub struct CalculationVerificationResult {
 pub fn verify_calculation(
     params: &VerifyCalculationRequest,
 ) -> Result<CalculationVerificationResult, ErrorResponse> {
+    if params.csv.len() > MAX_CSV_BYTES {
+        return Err(ErrorResponse::input(&format!(
+            "CSV input exceeds {} byte limit ({} bytes)",
+            MAX_CSV_BYTES,
+            params.csv.len()
+        )));
+    }
     if params.rounding_decimals > 15 {
         return Err(ErrorResponse::input(&format!(
             "rounding_decimals ({}) exceeds maximum supported precision (15)",
@@ -450,5 +458,17 @@ mod tests {
         let mut nan_req = sample_request();
         nan_req.expected_sum_squares = f64::NAN;
         assert!(verify_calculation(&nan_req).is_err());
+    }
+
+    #[test]
+    fn test_verify_calculation_rejects_oversized_csv() {
+        let mut req = sample_request();
+        req.csv = "a".repeat(crate::MAX_CSV_BYTES + 1);
+        let err = verify_calculation(&req).expect_err("oversized CSV must be rejected");
+        assert!(
+            err.message.contains("exceeds") && err.message.contains("byte limit"),
+            "unexpected error message: {}",
+            err.message
+        );
     }
 }

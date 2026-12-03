@@ -21,7 +21,7 @@
     Optional path to `sovereign.exe` to verify both `--pack-dir` and `--config sovereign.pack.toml`.
 
 .PARAMETER SourceConfig
-    Source TOML registry to read asset paths and expected hashes from (defaults to `sovereign.example.toml`).
+    Source TOML registry to read asset paths and expected hashes from (defaults to local `sovereign.toml`, then `sovereign.example.toml`).
 #>
 [CmdletBinding()]
 param(
@@ -45,7 +45,12 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($SourceConfig)) {
-    $SourceConfig = Join-Path $repoRoot 'sovereign.example.toml'
+    $localConfig = Join-Path $repoRoot 'sovereign.toml'
+    $SourceConfig = if (Test-Path -LiteralPath $localConfig -PathType Leaf) {
+        $localConfig
+    } else {
+        Join-Path $repoRoot 'sovereign.example.toml'
+    }
 } elseif (-not [System.IO.Path]::IsPathRooted($SourceConfig)) {
     $SourceConfig = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $SourceConfig))
 }

@@ -35,7 +35,12 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Net.Http
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$exampleConfigPath = Join-Path $repoRoot 'sovereign.example.toml'
+$localConfigPath = Join-Path $repoRoot 'sovereign.toml'
+$exampleConfigPath = if (Test-Path -LiteralPath $localConfigPath -PathType Leaf) {
+    $localConfigPath
+} else {
+    Join-Path $repoRoot 'sovereign.example.toml'
+}
 $webGuiDir = Join-Path $repoRoot 'web-gui'
 $webGuiDist = Join-Path $webGuiDir 'dist'
 $botsDir = Join-Path $repoRoot 'bots'

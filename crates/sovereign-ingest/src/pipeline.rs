@@ -3,12 +3,14 @@ use crate::temp::TempWorkDir;
 use crate::vlm::{classify_drawing, format_vlm_kb_text, tile_and_describe_drawing};
 use serde::{Deserialize, Serialize};
 use sovereign_types::{KbDocInput, KbStore, OcrEngine, Result, SovereignError, VisionClient};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Machine-readable warning code emitted when a drawing/P&ID is ingested via OCR
 /// fallback because no Vision LLM client was available.
 pub const WARNING_VISION_UNAVAILABLE: &str = "vision_unavailable";
+const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Outcome for a single attempted file inside [`IngestReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,7 +429,23 @@ impl IngestPipeline {
         logical_source: &Path,
         kb: &dyn KbStore,
     ) -> Result<IngestReport> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
+        let file = std::fs::File::open(path).map_err(|e| {
+            SovereignError::Io(format!("failed to read UTF-8 file {}: {e}", path.display()))
+        })?;
+        let mut raw = Vec::new();
+        file.take(MAX_TEXT_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| {
+                SovereignError::Io(format!("failed to read UTF-8 file {}: {e}", path.display()))
+            })?;
+        if raw.len() as u64 > MAX_TEXT_FILE_BYTES {
+            return Err(SovereignError::InvalidInput(format!(
+                "text file {} exceeds {} byte limit",
+                path.display(),
+                MAX_TEXT_FILE_BYTES
+            )));
+        }
+        let text = String::from_utf8(raw).map_err(|e| {
             SovereignError::Io(format!("failed to read UTF-8 file {}: {e}", path.display()))
         })?;
 
