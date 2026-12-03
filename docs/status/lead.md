@@ -1,5 +1,17 @@
 # LEAD Status
 
+## RING-00 — Baseline: land pending changes, tag, worktrees — DONE
+- Landed the 20 pre-existing modified hardening files (`2ac1a99`) and `docs/ring/**` (`f9aea3f`), initialized `docs/status/ring.md` (`2b0b98c`, 23 rows `RING-00`..`RING-22`), merged `--no-ff ring/00-baseline` onto `main` (`6c79feb`), tagged `ring-base`, and created lead worktree `C:\maos-sovereign-wt\lead` (`ring/lead-idle`).
+- Tests added: `0` (per spec, no code changes).
+- Notes: first post-merge `cargo test --workspace` hit a transient `rlib` fingerprint error (`nalgebra`/`ttf_parser`/`sovereign_ingest`/`oar_ocr`) after branch switch; re-running `cargo test --workspace` passed without edits.
+- Measured numbers (post-merge on `main`):
+  - `cargo fmt --all --check`: exit 0
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 (`8.74s`)
+  - `cargo test --workspace`: exit 0 (`217` passed across test targets, `0` failed, `5` ignored; observed via `e2e.ps1` summary)
+  - `npm --prefix web-gui run build`: exit 0 (`1.42s`, `dist/assets/index-DrnFS2bt.js` `272.88 kB`)
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (`sovereign chat (GPU)` skipped by CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` failed `max_steps`), rehearsal `3/3` (`247s`, `61.18s`, `59.64s`, VRAM `6142->1262MB`).
+
 ## M7 Offline Packaging, Windows Installers & Clean-Profile E2E — DONE
 - Audited and merged `--no-ff dev/ingest` (`fd5dcf2`) into `main` (`ab81b5f`), integrating `sovereign verify-pack` (`verify_pack_tests` 8/8), installed config precedence & resource fallback (`desktop/src-tauri` 13/13), `scripts/package-windows.ps1`, `scripts/package-model-pack.ps1`, `scripts/offline-install-e2e.ps1`, and `docs/INSTALL.md`.
 - Post-merge verification on `main @ ab81b5f`:
