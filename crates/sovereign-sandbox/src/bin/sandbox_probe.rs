@@ -8,6 +8,7 @@ fn main() {
     let mut host_read: Option<String> = None;
     let mut net_target = String::from("192.0.2.1:80");
     let mut echo_vals: Vec<String> = Vec::new();
+    let mut env_keys: Vec<String> = Vec::new();
     let mut flood_bytes: Option<usize> = None;
 
     let mut i = 0;
@@ -35,6 +36,12 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     echo_vals.push(args[i].clone());
+                }
+            }
+            "--env-key" => {
+                i += 1;
+                if i < args.len() {
+                    env_keys.push(args[i].clone());
                 }
             }
             "--flood-bytes" => {
@@ -65,6 +72,16 @@ fn main() {
 
     for val in echo_vals {
         println!("ECHO:{val}");
+    }
+
+    if !env_keys.is_empty() {
+        for key in env_keys {
+            match std::env::var(&key) {
+                Ok(val) => println!("ENV:{key}={val}"),
+                Err(_) => println!("ENV:{key}=MISSING"),
+            }
+        }
+        return;
     }
 
     match fs::write("sandbox_verified.txt", "CALC_OK=42") {

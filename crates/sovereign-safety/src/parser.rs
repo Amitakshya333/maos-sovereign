@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 const MAX_ROWS: usize = 10_000;
 
 /// Maximum CSV input size in bytes (10 MB).
-const MAX_CSV_BYTES: usize = 10_485_760;
+pub const MAX_CSV_BYTES: usize = 10_485_760;
 
 /// A single parsed sensor record with provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,7 +127,7 @@ pub fn parse_csv(csv_data: &str, config: &ParseConfig) -> Result<ParseResult, St
         };
 
         // Build a row fingerprint for duplicate detection
-        let fingerprint: String = record.join("|");
+        let fingerprint = record.clone();
         if !seen_rows.insert(fingerprint) {
             warnings.push(ParseWarning {
                 row_number,
@@ -325,5 +325,22 @@ mod tests {
         let result = parse_csv(csv, &ParseConfig::default());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Unknown unit"));
+    }
+
+    #[test]
+    fn test_duplicate_fingerprint_does_not_collide_on_pipe_separator() {
+        let csv = concat!(
+            "timestamp,tag,metric,value,unit\n",
+            "2024-01-01T00:00:00Z,pump|1,vibration,4.5,mm/s\n",
+            "2024-01-01T00:00:00Z,pump,1|vibration,4.5,mm/s\n",
+            "2024-01-01T00:00:00Z,pump|1,vibration,4.5,mm/s\n",
+        );
+        let result = parse_csv(csv, &ParseConfig::default()).unwrap();
+        assert_eq!(
+            result.row_count, 2,
+            "rows differing across field boundaries must not collide on '|' fingerprint"
+        );
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].message.contains("Duplicate row"));
     }
 }

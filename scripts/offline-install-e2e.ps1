@@ -42,7 +42,7 @@
     (defaults to `%TEMP%\maos-clean-e2e-<pid>`).
 
 .PARAMETER SourceConfig
-    Optional source TOML passed to `scripts/package-model-pack.ps1` (defaults to `sovereign.example.toml`).
+    Optional source TOML passed to `scripts/package-model-pack.ps1` (defaults to local `sovereign.toml`, then `sovereign.example.toml`).
 
 .PARAMETER Port
     Loopback TCP port for the installed `sovereign.exe daemon` (0 = 7341 if free, else ephemeral).

@@ -168,6 +168,7 @@ fn bwrap_supports_proc_mount(bwrap_path: &Path) -> bool {
             .arg("/proc")
             .arg("--")
             .arg(true_bin)
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -196,6 +197,26 @@ async fn read_async_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok(decode_bounded_utf8(&captured, max_bytes))
 }
 
+enum LinuxLimitEnforcer {
+    Prlimit(&'static str),
+    Bash(&'static str),
+    None,
+}
+
+fn detect_linux_limit_enforcer() -> LinuxLimitEnforcer {
+    for candidate in ["/usr/bin/prlimit", "/bin/prlimit"] {
+        if Path::new(candidate).is_file() {
+            return LinuxLimitEnforcer::Prlimit(candidate);
+        }
+    }
+    for candidate in ["/usr/bin/bash", "/bin/bash"] {
+        if Path::new(candidate).is_file() {
+            return LinuxLimitEnforcer::Bash(candidate);
+        }
+    }
+    LinuxLimitEnforcer::None
+}
+
 pub(crate) async fn run_async(
     cmd: &str,
     args: &[String],
@@ -222,19 +243,38 @@ pub(crate) async fn run_async(
     let cmd_owned = cmd.to_owned();
     let workdir_for_resolve = workdir_canon.clone();
     let bwrap_for_probe = bwrap_path.clone();
-    let (resolved_exe, use_proc_mount) = tokio::task::spawn_blocking(move || {
+    let (resolved_exe, use_proc_mount, limit_enforcer) = tokio::task::spawn_blocking(move || {
         let exe = resolve_linux_executable(&cmd_owned, &workdir_for_resolve)?;
         let proc_ok = bwrap_supports_proc_mount(&bwrap_for_probe);
-        Ok::<_, SovereignError>((exe, proc_ok))
+        let enforcer = detect_linux_limit_enforcer();
+        Ok::<_, SovereignError>((exe, proc_ok, enforcer))
     })
     .await
     .map_err(|e| SovereignError::Internal(format!("sandbox setup join failed: {e}")))??;
 
+    let memory_limit_bytes = (limits.max_memory_mb as u64).saturating_mul(1024 * 1024);
+    let wants_rlimits = memory_limit_bytes > 0 || limits.max_processes > 0;
     let mut command = Command::new(&bwrap_path);
     command
         .arg("--unshare-all")
         .arg("--die-with-parent")
         .arg("--new-session")
+        .arg("--uid")
+        .arg("65534")
+        .arg("--gid")
+        .arg("65534")
+        .arg("--cap-drop")
+        .arg("ALL")
+        .arg("--clearenv")
+        .arg("--setenv")
+        .arg("PATH")
+        .arg("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        .arg("--setenv")
+        .arg("HOME")
+        .arg("/tmp")
+        .arg("--setenv")
+        .arg("TMPDIR")
+        .arg("/tmp")
         .arg("--ro-bind")
         .arg("/usr")
         .arg("/usr")
@@ -259,9 +299,12 @@ pub(crate) async fn run_async(
         command.arg("--dir").arg("/proc");
     }
 
+    command.arg("--dev").arg("/dev");
+    if memory_limit_bytes > 0 {
+        // Bound tmpfs so temporary files can't bypass the per-process RLIMIT_AS cap.
+        command.arg("--size").arg(memory_limit_bytes.to_string());
+    }
     command
-        .arg("--dev")
-        .arg("/dev")
         .arg("--tmpfs")
         .arg("/tmp")
         .arg("--bind")
@@ -269,13 +312,53 @@ pub(crate) async fn run_async(
         .arg(&workdir_canon)
         .arg("--chdir")
         .arg(&workdir_canon)
-        .arg("--")
-        .arg(&resolved_exe)
-        .args(args);
+        .arg("--");
+
+    if wants_rlimits {
+        // Enforce RLIMIT_AS / RLIMIT_NPROC via prlimit (portable across dash/bash hosts)
+        // after switching to UID 65534 inside the unshared namespace.
+        match limit_enforcer {
+            LinuxLimitEnforcer::Prlimit(prlimit_bin) => {
+                command.arg(prlimit_bin);
+                if memory_limit_bytes > 0 {
+                    command.arg(format!("--as={memory_limit_bytes}"));
+                }
+                if limits.max_processes > 0 {
+                    command.arg(format!("--nproc={}", limits.max_processes));
+                }
+                command.arg("--");
+            }
+            LinuxLimitEnforcer::Bash(bash_bin) => {
+                command
+                    .arg(bash_bin)
+                    .arg("-c")
+                    .arg(
+                        r#"
+if [ "$1" -gt 0 ]; then ulimit -v "$1" || exit $?; fi
+if [ "$2" -gt 0 ]; then ulimit -u "$2" || exit $?; fi
+shift 2
+exec "$@"
+"#,
+                    )
+                    .arg("sandbox-limit")
+                    .arg(((limits.max_memory_mb as u64).saturating_mul(1024)).to_string())
+                    .arg(limits.max_processes.to_string());
+            }
+            LinuxLimitEnforcer::None => {
+                return Err(SovereignError::Unavailable(
+                    "neither prlimit nor bash is installed to enforce Linux sandbox resource limits"
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    command.arg(&resolved_exe).args(args);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env_clear()
         .kill_on_drop(true);
 
     let mut child = command

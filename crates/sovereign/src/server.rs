@@ -149,12 +149,37 @@ impl TokenFileGuard {
                 ))
             })?;
         }
-        std::fs::write(&path, format!("{token}\n")).map_err(|e| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|e| {
             sovereign_types::SovereignError::Io(format!(
                 "failed to write daemon token '{}': {e}",
                 path.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    sovereign_types::SovereignError::Io(format!(
+                        "failed to secure daemon token '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+        }
+        file.write_all(format!("{token}\n").as_bytes())
+            .map_err(|e| {
+                sovereign_types::SovereignError::Io(format!(
+                    "failed to write daemon token '{}': {e}",
+                    path.display()
+                ))
+            })?;
         Ok(Self { path })
     }
 }
@@ -824,6 +849,23 @@ async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBo
         );
     };
 
+    let ingest_id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) = append_ingest_audit(
+        state.audit.clone(),
+        serde_json::json!({
+            "kind": "kb_ingest_started",
+            "ingest_id": ingest_id.clone(),
+            "path": raw_path.clone(),
+        }),
+    )
+    .await
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to record KB ingest intent: {err}"),
+        );
+    }
+
     let pipeline = state.pipeline.clone();
     let kb = state.kb.clone();
     let handle = tokio::runtime::Handle::current();
@@ -835,15 +877,24 @@ async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBo
 
     match ingest_res {
         Ok(Ok(report)) => {
-            let audit = state.audit.clone();
-            let audit_payload = serde_json::json!({
-                "kind": "kb_ingest",
-                "path": raw_path,
-                "ingested_docs": report.ingested_docs,
-                "requires_review_count": report.requires_review_count,
-                "failed_count": report.failed_files.len(),
-            });
-            let _ = tokio::task::spawn_blocking(move || audit.append(audit_payload)).await;
+            if let Err(err) = append_ingest_audit(
+                state.audit.clone(),
+                serde_json::json!({
+                    "kind": "kb_ingest",
+                    "ingest_id": ingest_id.clone(),
+                    "path": raw_path.clone(),
+                    "ingested_docs": report.ingested_docs,
+                    "requires_review_count": report.requires_review_count,
+                    "failed_count": report.failed_files.len(),
+                }),
+            )
+            .await
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("KB ingest completed but audit recording failed: {err}"),
+                );
+            }
 
             Json(IngestApiResponse {
                 ok: true,
@@ -855,6 +906,21 @@ async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBo
             .into_response()
         }
         Ok(Err(err)) => {
+            if let Err(audit_err) = append_ingest_audit(
+                state.audit.clone(),
+                serde_json::json!({
+                    "kind": "kb_ingest_failed",
+                    "ingest_id": ingest_id,
+                    "error": err.to_string(),
+                }),
+            )
+            .await
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("KB ingest failed ({err}); audit recording failed: {audit_err}"),
+                );
+            }
             let status = match err {
                 sovereign_types::SovereignError::InvalidInput(_) => StatusCode::BAD_REQUEST,
                 sovereign_types::SovereignError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -862,11 +928,39 @@ async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBo
             };
             api_error(status, err.to_string())
         }
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("ingest task join error: {err}"),
-        ),
+        Err(err) => {
+            if let Err(audit_err) = append_ingest_audit(
+                state.audit.clone(),
+                serde_json::json!({
+                    "kind": "kb_ingest_failed",
+                    "ingest_id": ingest_id,
+                    "error": err.to_string(),
+                }),
+            )
+            .await
+            {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("ingest task failed ({err}); audit recording failed: {audit_err}"),
+                );
+            }
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ingest task join error: {err}"),
+            )
+        }
     }
+}
+
+async fn append_ingest_audit(
+    audit: Arc<AuditStore>,
+    event: serde_json::Value,
+) -> std::result::Result<(), String> {
+    tokio::task::spawn_blocking(move || audit.append(event))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 async fn get_audit(State(state): State<AppState>, Query(query): Query<AuditQuery>) -> Response {

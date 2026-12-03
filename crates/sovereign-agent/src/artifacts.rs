@@ -33,6 +33,16 @@ impl ArtifactRegistry {
         let artifacts_dir_raw = data_dir.join("artifacts");
         let artifacts_dir = canonical_root(&artifacts_dir_raw, true)?;
         let index_path = artifacts_dir.join("index.json");
+        let tmp_path = index_path.with_extension("json.tmp");
+
+        if !index_path.exists() && tmp_path.is_file() {
+            fs::rename(&tmp_path, &index_path).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed recovering artifact index '{}': {e}",
+                    index_path.display()
+                ))
+            })?;
+        }
 
         let inner = if index_path.is_file() {
             let text = fs::read_to_string(&index_path).map_err(|e| {
@@ -41,7 +51,12 @@ impl ArtifactRegistry {
                     index_path.display()
                 ))
             })?;
-            let parsed: PersistedIndex = serde_json::from_str(&text).unwrap_or_default();
+            let parsed: PersistedIndex = serde_json::from_str(&text).map_err(|e| {
+                SovereignError::InvalidInput(format!(
+                    "artifact index '{}' is corrupt: {e}",
+                    index_path.display()
+                ))
+            })?;
             parsed.artifacts
         } else {
             HashMap::new()
@@ -130,8 +145,15 @@ impl ArtifactRegistry {
             .inner
             .lock()
             .map_err(|_| SovereignError::Internal("artifact registry lock poisoned".into()))?;
-        guard.insert(artifact.id.clone(), artifact.clone());
-        self.persist_locked(&guard)?;
+        let previous = guard.insert(artifact.id.clone(), artifact.clone());
+        if let Err(err) = self.persist_locked(&guard) {
+            if let Some(previous) = previous {
+                guard.insert(artifact.id.clone(), previous);
+            } else {
+                guard.remove(&artifact.id);
+            }
+            return Err(err);
+        }
         Ok(artifact)
     }
 
@@ -198,9 +220,6 @@ impl ArtifactRegistry {
                 tmp.display()
             ))
         })?;
-        if self.index_path.exists() {
-            let _ = fs::remove_file(&self.index_path);
-        }
         fs::rename(&tmp, &self.index_path).map_err(|e| {
             SovereignError::Io(format!(
                 "failed committing artifact index '{}': {e}",
@@ -221,5 +240,122 @@ pub fn content_type_for_kind(kind: &ArtifactKind) -> &'static str {
         }
         ArtifactKind::Png => "image/png",
         ArtifactKind::Text => "text/plain; charset=utf-8",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_art_test_{label}_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_rejects_corrupt_index_json() {
+        let data_dir = test_temp_dir("corrupt");
+        let artifacts_dir = data_dir.join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        fs::write(artifacts_dir.join("index.json"), "{ not valid json").unwrap();
+
+        let err = match ArtifactRegistry::open(&data_dir) {
+            Ok(_) => panic!("corrupt index.json must fail loudly"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SovereignError::InvalidInput(_)),
+            "expected InvalidInput, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn open_recovers_index_from_tmp_when_main_index_absent() {
+        let data_dir = test_temp_dir("recover_tmp");
+        let reg = ArtifactRegistry::open(&data_dir).unwrap();
+        let (art_id, out_path) = reg.allocate_output_path("recover_note", "txt").unwrap();
+        fs::write(&out_path, b"recovered artifact").unwrap();
+        reg.register(
+            Artifact {
+                id: art_id.clone(),
+                kind: ArtifactKind::Text,
+                path: out_path.to_string_lossy().into_owned(),
+                sha256: "abc123".to_owned(),
+            },
+            Some(art_id.clone()),
+        )
+        .unwrap();
+        drop(reg);
+
+        let index_path = data_dir.join("artifacts").join("index.json");
+        let tmp_path = index_path.with_extension("json.tmp");
+        fs::rename(&index_path, &tmp_path).unwrap();
+        assert!(!index_path.exists());
+
+        let reopened = ArtifactRegistry::open(&data_dir).unwrap();
+        assert!(index_path.is_file());
+        assert!(!tmp_path.exists());
+        let loaded = reopened.get_bytes(&art_id).unwrap().unwrap();
+        assert_eq!(loaded.bytes, b"recovered artifact");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn register_failure_preserves_disk_index_and_rolls_back_in_memory_map() {
+        let data_dir = test_temp_dir("rollback");
+        let reg = ArtifactRegistry::open(&data_dir).unwrap();
+
+        let (id1, path1) = reg.allocate_output_path("first", "txt").unwrap();
+        fs::write(&path1, b"first").unwrap();
+        reg.register(
+            Artifact {
+                id: id1.clone(),
+                kind: ArtifactKind::Text,
+                path: path1.to_string_lossy().into_owned(),
+                sha256: "111".to_owned(),
+            },
+            Some(id1.clone()),
+        )
+        .unwrap();
+
+        let (id2, path2) = reg.allocate_output_path("second", "txt").unwrap();
+        fs::write(&path2, b"second").unwrap();
+        let tmp_blocker = data_dir.join("artifacts").join("index.json.tmp");
+        fs::create_dir(&tmp_blocker).unwrap();
+
+        let err = reg
+            .register(
+                Artifact {
+                    id: id2.clone(),
+                    kind: ArtifactKind::Text,
+                    path: path2.to_string_lossy().into_owned(),
+                    sha256: "222".to_owned(),
+                },
+                Some(id2.clone()),
+            )
+            .expect_err("blocking index.json.tmp must fail register");
+        assert!(matches!(err, SovereignError::Io(_)));
+
+        let listed = reg.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id1);
+        assert!(reg.get_bytes(&id2).unwrap().is_none());
+
+        fs::remove_dir(&tmp_blocker).unwrap();
+        let reopened = ArtifactRegistry::open(&data_dir).unwrap();
+        let disk_listed = reopened.list();
+        assert_eq!(disk_listed.len(), 1);
+        assert_eq!(disk_listed[0].id, id1);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

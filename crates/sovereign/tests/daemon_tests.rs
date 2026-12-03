@@ -1418,3 +1418,120 @@ async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
 
     handle.abort();
 }
+
+#[cfg(unix)]
+#[test]
+fn token_file_guard_enforces_0600_and_resets_permissive_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("token_perms");
+    let tok_path = tmp.path().join("nested").join("daemon.token");
+
+    // 1. Fresh creation gets 0600
+    let guard = TokenFileGuard::write_new(tok_path.clone(), "tok-fresh").unwrap();
+    let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "expected fresh token mode 0600, got {mode:#o}");
+    assert_eq!(fs::read_to_string(&tok_path).unwrap(), "tok-fresh\n");
+    drop(guard);
+    assert!(!tok_path.exists());
+
+    // 2. Existing permissive file (0644) is reset to 0600 on overwrite
+    fs::write(&tok_path, "old-token\n").unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let guard2 = TokenFileGuard::write_new(tok_path.clone(), "tok-tightened").unwrap();
+    let mode2 = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode2, 0o600,
+        "expected existing permissive token file reset to 0600, got {mode2:#o}"
+    );
+    assert_eq!(fs::read_to_string(&tok_path).unwrap(), "tok-tightened\n");
+    drop(guard2);
+}
+
+#[tokio::test]
+async fn kb_ingest_records_started_completed_failed_and_fails_closed_when_audit_fails() {
+    let (tmp, base, token, state, handle) =
+        spawn_test_daemon_custom("kb_ingest_audit", false, false, None, None).await;
+
+    let good_file = tmp.path().join("workspace").join("good.txt");
+    let empty_dir = tmp.path().join("workspace").join("empty_dir");
+    let blocked_file = tmp.path().join("workspace").join("never_ingested.txt");
+    fs::write(&good_file, "Pump P-12 vibration baseline is 2.1 mm/s.").unwrap();
+    fs::create_dir_all(&empty_dir).unwrap();
+    fs::write(
+        &blocked_file,
+        "UNIQUE_NEVER_INGESTED_AUDIT_FAIL_SENTINEL 999.",
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Successful ingest records `kb_ingest_started` then `kb_ingest` with matching ingest_id + path
+    let ok_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": "good.txt" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+    // 2. Failed ingest (empty directory) records `kb_ingest_started` then `kb_ingest_failed`
+    let fail_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": "empty_dir" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!fail_resp.status().is_success());
+
+    let events = state.audit.events_since(0).unwrap();
+    let ok_started = events
+        .iter()
+        .find(|e| e.event["kind"] == "kb_ingest_started" && e.event["path"] == "good.txt")
+        .expect("missing kb_ingest_started for good.txt");
+    let ok_done = events
+        .iter()
+        .find(|e| e.event["kind"] == "kb_ingest" && e.event["path"] == "good.txt")
+        .expect("missing kb_ingest completion event for good.txt");
+    assert_eq!(ok_started.event["ingest_id"], ok_done.event["ingest_id"]);
+    assert!(ok_done.seq > ok_started.seq);
+
+    let fail_started = events
+        .iter()
+        .find(|e| e.event["kind"] == "kb_ingest_started" && e.event["path"] == "empty_dir")
+        .expect("missing kb_ingest_started for empty_dir");
+    let fail_done = events
+        .iter()
+        .find(|e| {
+            e.event["kind"] == "kb_ingest_failed"
+                && e.event["ingest_id"] == fail_started.event["ingest_id"]
+        })
+        .expect("missing kb_ingest_failed matching ingest_id");
+    assert!(fail_done.seq > fail_started.seq);
+
+    // 3. Remove external HMAC key so audit append fails closed -> 500 and file is NOT ingested
+    fs::remove_file(state.audit.key_path()).unwrap();
+    let audit_err_resp = client
+        .post(format!("{base}/api/kb/ingest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "path": "never_ingested.txt" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        audit_err_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let err_hits = state
+        .kb
+        .search("UNIQUE_NEVER_INGESTED_AUDIT_FAIL_SENTINEL", 5)
+        .unwrap();
+    assert!(
+        err_hits.is_empty(),
+        "ingest must fail closed before indexing when pre-ingest audit fails"
+    );
+
+    handle.abort();
+}

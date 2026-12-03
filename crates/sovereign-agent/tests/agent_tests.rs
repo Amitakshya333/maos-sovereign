@@ -2385,3 +2385,156 @@ async fn approval_hub_cleans_up_pending_if_audit_fails_at_approval_request() {
     );
     assert!(approvals.list_pending().is_empty());
 }
+
+#[tokio::test]
+async fn run_sandbox_cleans_up_scratch_dir_on_staging_failure() {
+    let mut tmp = TempDirGuard::new("sbx_stage_fail");
+    let (deps, audit, _) = setup_deps(&mut tmp);
+
+    let (cmd, args_vec) = if cfg!(windows) {
+        ("cmd.exe", vec!["/C", "echo", "should_not_run"])
+    } else {
+        ("sh", vec!["-c", "echo should_not_run"])
+    };
+
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_stage_fail".into(),
+                name: "run_sandbox".into(),
+                arguments: serde_json::json!({
+                    "cmd": cmd,
+                    "args": args_vec,
+                    "inputs": ["missing_staging_file.csv"],
+                    "timeout_ms": 5000
+                }),
+            }],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "staging failed".into(),
+            tool_calls: Vec::new(),
+            model: "mock-coder".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(
+            AgentPersona::default(),
+            "Attempt sandbox with missing input",
+        ),
+        llm.clone(),
+        Arc::clone(&deps),
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    if deps.sandbox_root.exists() {
+        assert_eq!(
+            fs::read_dir(&deps.sandbox_root).unwrap().count(),
+            0,
+            "sandbox scratch dir leaked after staging failure"
+        );
+    }
+
+    let msgs = llm.seen_messages.lock().unwrap();
+    let reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+    assert!(
+        reply.content.contains(r#""ok":false"#),
+        "expected tool failure reply, got: {}",
+        reply.content
+    );
+}
+
+#[tokio::test]
+async fn verify_calculation_rejects_oversized_csv_file_over_10_mib() {
+    let mut tmp = TempDirGuard::new("calc_oversized");
+    let (deps, audit, _) = setup_deps(&mut tmp);
+
+    let mut oversized = vec![b'a'; sovereign_safety::MAX_CSV_BYTES - 1];
+    oversized.extend_from_slice("étail".as_bytes());
+    fs::write(deps.workspace_root.join("huge.csv"), oversized).unwrap();
+
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_huge_csv".into(),
+                name: "verify_calculation".into(),
+                arguments: serde_json::json!({
+                    "csv_path": "huge.csv",
+                    "source_hash": "00",
+                    "unit": "mm/s",
+                    "expected_count": 1,
+                    "expected_sum_squares": 1.0,
+                    "expected_mean_square": 1.0,
+                    "expected_rms": 1.0,
+                    "expected_rounded_rms": 1.0,
+                    "warning_threshold": 4.5,
+                    "critical_threshold": 7.1,
+                    "warning_rows": [],
+                    "critical_rows": []
+                }),
+            }],
+            model: "mock-coder".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "csv too large".into(),
+            tool_calls: Vec::new(),
+            model: "mock-coder".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Verify oversized CSV file"),
+        llm.clone(),
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    let msgs = llm.seen_messages.lock().unwrap();
+    let reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+    assert!(
+        reply.content.contains(r#""ok":false"#) && reply.content.contains("byte limit"),
+        "expected size limit error rather than UTF-8 error, got: {}",
+        reply.content
+    );
+}

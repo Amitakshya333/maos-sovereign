@@ -35,7 +35,7 @@ pub use evidence::{
     ChainVerification, EvidenceRecord,
 };
 pub use numeric::{convert_units, parse_numeric, parse_unit, Measurement, NumericError, Unit};
-pub use parser::{parse_csv, ParseConfig, ParseResult, ParseWarning, SensorRecord};
+pub use parser::{parse_csv, ParseConfig, ParseResult, ParseWarning, SensorRecord, MAX_CSV_BYTES};
 pub use protocol::{
     ErrorCategory, ErrorResponse, Request, Response, SuccessResponse, PROTOCOL_VERSION,
 };
