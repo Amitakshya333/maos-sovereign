@@ -183,3 +183,22 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
   - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`244.69s`, `60.35s`, `60.86s`).
 - **Gaps / notes:** None for RING-03 scope. No `CONTRACTS.md` conflicts encountered.
+
+
+## RING-04 (`ring/04-cli`) — DONE
+- **CLI built (`crates/sovereign/src/ring_cli.rs`, `main.rs`, `lib.rs`, `tui/app.rs`):**
+  - `main.rs` & `lib.rs`: added `Commands::Ring(RingArgs)` dispatch in `main.rs` and one-line `pub mod ring_cli;` export in `crates/sovereign/src/lib.rs` (required for `main.rs` and `tests/ring_cli_tests.rs`).
+  - `tui/app.rs`: changed `connect_or_start_daemon` visibility to `pub(crate) async fn` only (no behavior change).
+  - `ring_cli.rs`: implemented `sovereign ring` CLI per `CLI.md` L1–L9 and `CONTRACTS.md` C3/C4:
+    - Subcommands & args (`RingArgs` / `RingAction`): one-shot prompt (arg or piped stdin), interactive REPL (`ring> ` / `ring(dry)> ` with `/help`, `/runs`, `/show`, `/undo`, `/resume`, `/recipes`, `/dry on|off`, `/quit`), `runs`, `show [--save <dir>]` (non-overwriting artifact download), `attach`, `resume`, `cancel`, `undo [journal_id]`, `recipes`, plus `--dry-run`, `--yes-safe`, `--json` (NDJSON stdout + JSON stdin approvals), `--attach`, `--no-wait`, `--url`, `--token`, `--port`, `--connect-only`.
+    - SSE client (`RingSseDecoder` tracking `id:` seq, up to 3 reconnects 1s apart before `lost the daemon`), `Ctrl+C` once-cancel / twice-exit-130, `strict` tier `"send"` confirmation + `$EDITOR` editing + undoable send countdown, `confirm` tier `[a]llow / [d]eny / [v]iew all / [x] exclude`, `safe` tier `[a]llow / [d]eny`, non-TTY fail-closed denial, exit codes (`0`, `1`, `2` including `ring_disabled`, `3` partial/denied, `130`), and four ANSI-free `pub` formatters (`format_plan_line`, `format_step_result`, `format_file_ops_preview`, `format_email_preview`, plus 1 inline unit test `formatters_return_plain_strings_without_ansi`).
+- **Tests added (`crates/sovereign/tests/ring_cli_tests.rs`):** 11 integration tests (`11 passed, 0 failed` in `1.19s` standalone / `1.26s` in workspace run), plus 1 unit test in `ring_cli.rs`.
+- **Acceptance measured (post-interrupt on `ring/04-cli`):**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (`8.37s`, exit 0)
+  - `cargo test --workspace`: pass (`281 passed, 0 failed, 5 ignored` reported by `e2e.ps1`)
+  - `npm --prefix web-gui run build`: pass (`1.83s`, 61 modules)
+  - `cargo run -p sovereign -- ring --help`: pass (lists `runs`, `show`, `attach`, `resume`, `cancel`, `undo`, `recipes`)
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: reported passed by user prior to interrupt; not re-run post-interrupt while `C:\maos-sovereign-wt\gpu.lock` is held (`HIDEZX 34304`, `REHEARSAL`).
+- **Gaps / notes:** Only extra modified file outside `WORKPACKAGES.md` RING-04 list is the one-line `pub mod ring_cli;` in `crates/sovereign/src/lib.rs`. No `CONTRACTS.md` conflicts encountered.
