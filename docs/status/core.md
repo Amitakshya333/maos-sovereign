@@ -146,3 +146,23 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
   - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`248.77s`, `85.95s`, `108.55s`).
 - **Gaps / notes:** None for RING-01 scope (`archive`/`restore` ops and pdf/docx/xlsx `content_query` belong to RING-15/16 per `WORKPACKAGES.md`). No `CONTRACTS.md` conflicts encountered.
+
+
+## RING-02 (`ring/02-harness`) — DONE
+- **Harness built (`crates/sovereign-agent/src/ring/` + `recipes/`):**
+  - `types.rs`, `store.rs`: added `Plan`, `PlanStep`, `RingEvent`, `RunState`, `RunMode`, `AutoApprove`, `DoneStatus`, `DecisionExtras`, `RunRow`, plus run/event/atomic-checkpoint/startup-interruption/memory queries.
+  - `recipe.rs`: TOML loader + strict validation (naming file and field; future C6.3 tools warned and marked `valid=false`, bogus tools rejected) and C7 template engine (`slots`, `steps`, `run.user`, `run.date`, `facts`).
+  - `router.rs`: deterministic router (safety refusal -> regex match -> conjunction-with-verb check -> `Recipe` / `Planner` / `Chat`).
+  - `llmcalls.rs`: schema-constrained `fill_slots` (phase 1 pinned-only before tools, phase 2 other slots), `fill_args` (dynamic handle enums, 120-handle chunking, 1 retry on validation failure -> `model_output_invalid`), and `call_prose`.
+  - `executor.rs`: `RingRuntime` with `start_run`, `subscribe` (SQLite replay + live broadcast tail), `cancel`, `resume`, `undo`, `list_undo`, `get_run`, `list_runs`, `startup` crash recovery, `ApprovalHub` + `set_decision_extras`, dry-run (`skipped_dry_run`), fail-closed audit intents (`ring_journal_applied` before disk side effects).
+  - `tools.rs`: `preview_list_dir` returns empty `entries` when destination folder does not exist yet so `file_organize`'s `existing` step succeeds before `move_files` creates sub-folders.
+  - `recipes/*.toml`: shipped all 7 Wave-1 recipes (`file_organize`, `file_sort`, `file_find`, `file_rename`, `file_trash`, `undo`, `what_changed`).
+- **Tests added (`tests/common/scripted_llm.rs`, `tests/ring_harness_tests.rs`):** 21 tests (`21 passed, 0 failed` in `1.34s`).
+- **Acceptance measured:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (`18.16s`, exit 0)
+  - `cargo test --workspace`: pass (`256 passed, 0 failed, 5 ignored` reported by `e2e.ps1`)
+  - `npm --prefix web-gui run build`: pass (`1.61s`, 49 modules)
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery `19/20` (`16_calc_warning` hit max 8 steps), rehearsal `3/3` (`254.49s`, `61.75s`, `62.96s`).
+- **Gaps / notes:** `Planner` route returns the RING-02 `partial` stub until RING-12 lands; `call_prose` verifier checks are deferred to RING-08 per spec. No `CONTRACTS.md` conflicts encountered.
