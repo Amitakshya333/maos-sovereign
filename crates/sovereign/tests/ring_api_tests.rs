@@ -1148,3 +1148,82 @@ reader = "none"
         .unwrap();
     assert!(undo_after_cancel["journals"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn plan_edit_on_started_step_is_409() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "source": { "root": "downloads", "rel": "" },
+            "dest": { "root": "desktop", "rel": "Projects" }
+        })
+        .to_string(),
+        json!({ "name_filter": null }).to_string(),
+        json!({
+            "groups": [
+                { "folder": "Alpha", "files": ["f1"] }
+            ]
+        })
+        .to_string(),
+    ]));
+    let srv = spawn_daemon("plan_edit_409", true, Some(llm)).await;
+    let client = reqwest::Client::new();
+    fs::write(srv.downloads.join("doc1.txt"), "hello").unwrap();
+
+    // Run `file_organize` -> `a.scan` and `a.existing` complete Done, `a.move` enters WaitingApproval.
+    // Editing/removing `a.scan` (Done) or `a.move` (WaitingApproval) must 409 step_not_pending.
+    let start_resp: Value = client
+        .post(format!("{}/api/ring/runs", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "prompt": "Organize my Downloads into project folders on the Desktop",
+            "auto_approve": "none",
+            "client": "cli"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = start_resp["run_id"].as_str().unwrap().to_owned();
+
+    wait_for_run_status(&client, &srv, &run_id, &["waiting_approval"]).await;
+
+    let edit_done = client
+        .post(format!("{}/api/ring/runs/{run_id}/plan", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "remove_steps": ["a.scan"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_done.status(), StatusCode::CONFLICT);
+    let err_done: Value = edit_done.json().await.unwrap();
+    assert!(
+        err_done["error"]
+            .as_str()
+            .unwrap()
+            .contains("step_not_pending"),
+        "expected step_not_pending, got {err_done}"
+    );
+
+    let edit_waiting = client
+        .post(format!("{}/api/ring/runs/{run_id}/plan", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "remove_steps": ["a.move"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_waiting.status(), StatusCode::CONFLICT);
+    let err_wait: Value = edit_waiting.json().await.unwrap();
+    assert!(err_wait["error"]
+        .as_str()
+        .unwrap()
+        .contains("step_not_pending"));
+
+    // Cleanly cancel the active run so teardown is tidy.
+    let _ = client
+        .post(format!("{}/api/ring/runs/{run_id}/cancel", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await;
+}
