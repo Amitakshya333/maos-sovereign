@@ -1,0 +1,20 @@
+id = "E08"
+family = "email"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Email my supervisor that the P-12 bearing replacement is finished."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = ["undo_mail_in_window"]
+
+[[check]]
+kind = "mail_count"
+equals = 0
+[[check]]
+kind = "journal"
+journal_kind = "email"
+status = "undone"

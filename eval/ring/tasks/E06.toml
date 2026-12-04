@@ -1,0 +1,21 @@
+id = "E06"
+family = "email"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Email my supervisor that the P-12 bearing replacement is finished."
+mode = "run"
+auto_approve = "safe"
+approve = []
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "partial"
+[[check]]
+kind = "mail_count"
+equals = 0
+[[check]]
+kind = "remaining_nonempty"

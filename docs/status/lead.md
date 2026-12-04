@@ -186,3 +186,8 @@
 - `ring-eval.ps1 -Scripted`: pass. Live slice: **5/5 PASS** (overall 100%; demo-critical 3/3; p50 14.47s, p90 15.04s). F01, F02, F05, F10 and F11 each passed their task checks.
 - `cargo fmt --all --check`: pass. `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: pass. `npm --prefix web-gui run build`: pass (JS 305.88 kB, CSS 59.17 kB; 1.48s).
 - `e2e.ps1`: **15 PASS, 0 FAIL, 1 SKIP**. Rehearsal was not rerun per instruction; the preceding RING-07 acceptance recorded battery **19/20** and rehearsal **3/3 PASS** (248.94s, 60.28s, 59.73s).
+
+## 2026-12-04 RING-10 — Email eval harness — IN PROGRESS
+- Added E01–E09 task tables and the in-test SMTP/Mailpit sink, E2 mailbox delivery, contacts/memory seeding, mail checks, and the two fake-sink tests. E01 scripted output remains pending RING-08.
+- Verified `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p sovereign --test ring_eval` (**7 passed, 0 failed, 1 ignored**). `scripts/ring-eval.ps1 -Scripted` passed with the existing F01/F02 scripted tasks.
+- Live email filtering and capture remain pending RING-08/RING-09, as directed. `docs/status/ring.md` was left untouched.

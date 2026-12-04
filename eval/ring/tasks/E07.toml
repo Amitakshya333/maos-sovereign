@@ -1,0 +1,19 @@
+id = "E07"
+family = "email"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "What did my supervisor ask for in her latest email?"
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "mail_count"
+equals = 0
+[[check]]
+kind = "answer_contains"
+any = ["handover", "checklist"]
