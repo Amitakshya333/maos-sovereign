@@ -1608,7 +1608,17 @@ impl RingRuntime {
             let mut extra_pins = PlanPins::default();
             let available_roots = self.roots.available_names();
 
-            match route(&req.prompt, &self.recipes) {
+            let route_decision = match route(&req.prompt, &self.recipes) {
+                r @ Route::Refusal(_) => r,
+                other => {
+                    if match_explicit_delegation(&req.prompt, &self.personas).is_some() {
+                        Route::Chat
+                    } else {
+                        other
+                    }
+                }
+            };
+            match route_decision {
                 Route::Refusal(msg) => {
                     self.record_audit(
                         run_id,
@@ -2075,6 +2085,7 @@ impl RingRuntime {
             tables: state.tables.clone(),
             next_table: state.next_table,
             available_roots: self.roots.available_names(),
+            roots: Some(Arc::clone(&self.roots)),
         };
 
         let today_str = Local::now().format("%Y-%m-%d").to_string();
@@ -5340,6 +5351,7 @@ impl RingRuntime {
                 tables: parent_schema_ctx.tables.clone(),
                 next_table: parent_schema_ctx.next_table,
                 available_roots: self.roots.available_names(),
+                roots: Some(Arc::clone(&self.roots)),
             };
             if inputs.is_empty() {
                 child_schema_ctx.handles = parent_schema_ctx.handles.clone();

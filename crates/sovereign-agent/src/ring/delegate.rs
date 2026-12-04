@@ -111,11 +111,17 @@ impl ChildBudget {
 
     pub fn charge(&self, prompt_tokens: u32, completion_content: &str) -> u32 {
         let delta = prompt_tokens.saturating_add(estimate_completion_tokens(completion_content));
-        let _ = self
-            .spent
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_add(delta))
-            });
+        let mut cur = self.spent.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(delta);
+            match self
+                .spent
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         delta
     }
 }
@@ -212,37 +218,70 @@ pub fn budget_exceeded_report(ctx: BudgetExceededContext<'_>) -> AgentReport {
     }
 }
 
-/// Detect an explicit delegation request like `"Ask the analyst to ..."` when no recipe matched.
+/// Detect an explicit delegation prefix like `"Ask the analyst to ..."` or `"Have the doc writer ..."`.
+/// Matches `^(please )?(ask|have|get|tell) (the )?<bot>( bot| agent)?\b` against loaded bot IDs/names.
 pub fn match_explicit_delegation(
     prompt: &str,
     personas: &[RingBotPersona],
 ) -> Option<(String, String)> {
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let rest_offset = if lower.starts_with("ask the ") {
-        "ask the ".len()
-    } else if lower.starts_with("ask ") {
-        "ask ".len()
-    } else {
-        return None;
-    };
+    let mut off = 0usize;
+    if let Some(after_please) = lower.strip_prefix("please ") {
+        let ws = after_please.len() - after_please.trim_start().len();
+        off += "please ".len() + ws;
+    }
+    let verb_len = ["ask ", "have ", "get ", "tell "]
+        .iter()
+        .find_map(|v| lower[off..].starts_with(v).then_some(v.len()))?;
+    off += verb_len;
+    off += lower[off..].len() - lower[off..].trim_start().len();
+    if lower[off..].starts_with("the ") {
+        off += "the ".len();
+        off += lower[off..].len() - lower[off..].trim_start().len();
+    }
 
-    let after_ask = &trimmed[rest_offset..];
-    let after_lower = &lower[rest_offset..];
+    let after_prefix = &trimmed[off..];
+    let after_lower = &lower[off..];
     for bot_id in eligible_delegation_bots(personas) {
-        if after_lower.starts_with(&bot_id) {
-            let after_bot = &after_ask[bot_id.len()..];
-            let next_char = after_bot.chars().next();
-            if next_char.is_some_and(|c| !c.is_whitespace() && c != ',' && c != ':') {
-                continue;
+        let mut aliases: Vec<String> = vec![bot_id.to_ascii_lowercase()];
+        let spaced = bot_id.replace('-', " ").to_ascii_lowercase();
+        if !aliases.iter().any(|a| a == &spaced) {
+            aliases.push(spaced);
+        }
+        if let Some(p) = personas.iter().find(|p| p.id == bot_id) {
+            let pname = p.name.trim().to_ascii_lowercase();
+            if !pname.is_empty() && !aliases.iter().any(|a| a == &pname) {
+                aliases.push(pname);
             }
-            let task = after_bot
-                .trim_start_matches([',', ':', ' '])
-                .strip_prefix("to ")
-                .unwrap_or_else(|| after_bot.trim_start_matches([',', ':', ' ']))
-                .trim();
-            if !task.is_empty() {
-                return Some((bot_id, task.to_owned()));
+        }
+        aliases.sort_by_key(|a| std::cmp::Reverse(a.len()));
+
+        for alias in aliases {
+            if let Some(rest_lower) = after_lower.strip_prefix(&alias) {
+                let mut rest_idx = alias.len();
+                let next_char = rest_lower.chars().next();
+                if next_char.is_some_and(|c| !c.is_whitespace() && c != ',' && c != ':') {
+                    continue;
+                }
+                for suffix in [" bot", " agent"] {
+                    if let Some(after_suf) = rest_lower.strip_prefix(suffix) {
+                        if after_suf
+                            .chars()
+                            .next()
+                            .is_none_or(|c| c.is_whitespace() || c == ',' || c == ':')
+                        {
+                            rest_idx += suffix.len();
+                            break;
+                        }
+                    }
+                }
+                let after_bot = &after_prefix[rest_idx..];
+                let stripped = after_bot.trim_start_matches([',', ':', ' ']);
+                let task = stripped.strip_prefix("to ").unwrap_or(stripped).trim();
+                if !task.is_empty() {
+                    return Some((bot_id, task.to_owned()));
+                }
             }
         }
     }
