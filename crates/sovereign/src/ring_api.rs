@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, upsert_memory,
     AutoApprove, JournalKind, Plan, RingError, RingEvent, RingRuntime, RunMode, RunRow, RunStatus,
@@ -26,6 +27,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/runs", post(post_runs).get(get_runs))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(get_run_events))
+        .route("/runs/{run_id}/plan", post(post_plan_edit))
         .route("/runs/{run_id}/cancel", post(post_cancel))
         .route("/runs/{run_id}/resume", post(post_resume))
         .route("/undo", get(get_undo_list))
@@ -373,6 +375,22 @@ fn ring_event_to_sse(ev: RingEvent) -> Event {
             .id(ev.seq.to_string())
             .event(ev.event)
             .data(data)
+    }
+}
+
+async fn post_plan_edit(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(body): Json<EditPlanRequest>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.edit_plan(&run_id, &user_id, body) {
+        Ok(plan) => Json(json!({ "ok": true, "plan": plan })).into_response(),
+        Err(e) => ring_err_response(e),
     }
 }
 

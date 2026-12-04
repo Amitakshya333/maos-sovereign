@@ -1386,13 +1386,24 @@ async fn handle_human_event(
                 step_index_by_id.clear();
                 step_title_by_id.clear();
                 step_tool_by_id.clear();
-                println!("\nPLAN");
+                if plan.revision > 1 {
+                    println!("\nPLAN (revision {})", plan.revision);
+                } else {
+                    println!("\nPLAN");
+                }
                 for (i, step) in plan.steps.iter().enumerate() {
                     let idx = i + 1;
                     step_index_by_id.insert(step.id.clone(), idx);
                     step_title_by_id.insert(step.id.clone(), step.title.clone());
                     step_tool_by_id.insert(step.id.clone(), step.tool.clone());
                     println!("{}", format_plan_line(idx, step));
+                }
+                if let Some(cannot_arr) = data["cannot_do"].as_array() {
+                    for entry in cannot_arr {
+                        if let Some(text) = entry.as_str() {
+                            println!("  cannot do: {text}");
+                        }
+                    }
                 }
                 println!();
             }
