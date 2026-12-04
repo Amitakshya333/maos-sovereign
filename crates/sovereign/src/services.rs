@@ -1,9 +1,11 @@
 use crate::audit::AuditStore;
 use crate::bots::{load_agent_personas, BotPublic};
 use crate::config::SovereignConfig;
+use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::AppServices;
 use sovereign_agent::ring::{
-    load_recipes_dir, LocalFileHost, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
+    load_recipes_dir, LocalFileHost, MailPolicyConfig, MailReader, MailTransport, RingRoots,
+    RingRuntime, RingRuntimeConfig, RingStore,
 };
 use sovereign_agent::{
     AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
@@ -19,6 +21,7 @@ use sovereign_llm::{
     SovereignVisionClient,
 };
 use sovereign_office::SovereignOfficeWriter;
+use sovereign_safety::default_mail_secret_path;
 use sovereign_sandbox::{sweep_stale_sandbox_state, SovereignSandbox};
 use sovereign_types::{ChatMessage, ModelRole, OcrEngine, Result, SovereignError, VisionClient};
 use std::future::Future;
@@ -232,22 +235,75 @@ pub fn build_app_services(
         let ring_llm = agent_llm
             .clone()
             .unwrap_or_else(|| Arc::new(UnavailableAgentLlm));
-        Some(Arc::new(RingRuntime::new(
-            store,
-            host,
-            roots,
-            quarantine_dir,
-            recipes,
-            ring_llm,
-            Arc::clone(&approvals),
-            Arc::clone(&audit) as Arc<dyn AgentAuditSink>,
-            RingRuntimeConfig {
-                approval_timeout_secs: cfg.ring.approval_timeout_secs,
-                undo_retention_days: cfg.ring.undo_retention_days,
-                max_plan_steps: cfg.ring.max_plan_steps,
-                ..RingRuntimeConfig::default()
-            },
-        )))
+        let mail_policy_cfg = MailPolicyConfig {
+            enabled: cfg.ring.mail.enabled,
+            smtp_host: cfg.ring.mail.smtp_host.clone(),
+            smtp_username: cfg.ring.mail.smtp_username.clone(),
+            from_address: cfg.ring.mail.from_address.clone(),
+            allowed_recipient_domains: cfg.ring.mail.allowed_recipient_domains.clone(),
+            max_recipients: cfg.ring.mail.max_recipients,
+            max_attachments: cfg.ring.mail.max_attachments,
+            max_attachment_mb: cfg.ring.mail.max_attachment_mb,
+            send_delay_secs: cfg.ring.mail.send_delay_secs,
+        };
+        let (mail_transport, mail_reader) = if cfg.ring.mail.enabled {
+            let supervisor = if cfg.ring.mail.demo_server.is_some() {
+                match MailpitSupervisor::start(&cfg.ring.mail, &cfg.data_dir) {
+                    Ok(sup) => Some(Arc::new(sup)),
+                    Err(err) => {
+                        tracing::error!(error = %err, "demo mail server failed to start; mail_unavailable");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if cfg.ring.mail.demo_server.is_some() && supervisor.is_none() {
+                (None, None)
+            } else {
+                let secret_path = default_mail_secret_path(&cfg.data_dir);
+                let transport = Arc::new(
+                    LettreTransport::new(cfg.ring.mail.clone(), secret_path)
+                        .with_supervisor(supervisor.clone()),
+                ) as Arc<dyn MailTransport>;
+                let reader = if cfg.ring.mail.reader == "mailpit" {
+                    match MailpitReader::new(cfg.ring.mail.clone()) {
+                        Ok(r) => {
+                            Some(Arc::new(r.with_supervisor(supervisor)) as Arc<dyn MailReader>)
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "MailpitReader unavailable");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                (Some(transport), reader)
+            }
+        } else {
+            (None, None)
+        };
+        Some(Arc::new(
+            RingRuntime::new(
+                store,
+                host,
+                roots,
+                quarantine_dir,
+                recipes,
+                ring_llm,
+                Arc::clone(&approvals),
+                Arc::clone(&audit) as Arc<dyn AgentAuditSink>,
+                RingRuntimeConfig {
+                    approval_timeout_secs: cfg.ring.approval_timeout_secs,
+                    undo_retention_days: cfg.ring.undo_retention_days,
+                    max_plan_steps: cfg.ring.max_plan_steps,
+                    ..RingRuntimeConfig::default()
+                },
+            )
+            .with_artifacts(Arc::clone(&artifacts))
+            .with_mail(mail_policy_cfg, mail_transport, mail_reader),
+        ))
     } else {
         None
     };

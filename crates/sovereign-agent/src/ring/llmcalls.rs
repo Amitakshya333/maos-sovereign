@@ -597,6 +597,48 @@ fn validate_args_response(
                 }
             }
         }
+        "email_read" => {
+            if let Some(msg_h) = obj.get("message").and_then(|v| v.as_str()) {
+                let valid_msgs = schema_ctx.message_handle_enum().unwrap_or_default();
+                if valid_msgs.is_empty() || !valid_msgs.iter().any(|m| m == msg_h) {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid message handle '{msg_h}'"
+                    )));
+                }
+            }
+        }
+        "email_draft" => {
+            if let Some(to_arr) = obj.get("to").and_then(|v| v.as_array()) {
+                if to_arr.is_empty() || to_arr.len() > 5 {
+                    return Err(RingError::invalid_input("'to' must have 1..=5 items"));
+                }
+            }
+            if let Some(atts) = obj.get("attachments").and_then(|v| v.as_array()) {
+                if atts.len() > 5 {
+                    return Err(RingError::invalid_input(
+                        "'attachments' must have at most 5 items",
+                    ));
+                }
+                for a in atts {
+                    let s = a
+                        .as_str()
+                        .ok_or_else(|| RingError::invalid_input("attachment must be string"))?;
+                    if !s.starts_with("artifact:/") && !s.contains(":/") {
+                        check_handle(s)?;
+                    }
+                }
+            }
+        }
+        "email_send" => {
+            if let Some(draft_id) = obj.get("draft").and_then(|v| v.as_str()) {
+                if !schema_ctx.drafts.is_empty() && !schema_ctx.drafts.iter().any(|d| d == draft_id)
+                {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid draft handle '{draft_id}'"
+                    )));
+                }
+            }
+        }
         _ => {}
     }
 

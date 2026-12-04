@@ -1,0 +1,308 @@
+use axum::extract::Path as AxumPath;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use sovereign::config::{IpCidr, RingMailConfig, RingMailDemoServerConfig};
+use sovereign::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
+use sovereign_agent::ring::{
+    EmailAttachmentMeta, MailReader, MailSearchQuery, MailTransport, OutgoingMail,
+};
+use sovereign_safety::{load_secret, store_secret};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "maos_ring_mail_be_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn base_mail_cfg(smtp_host: &str, smtp_port: u16, mailpit_api: &str) -> RingMailConfig {
+    RingMailConfig {
+        enabled: true,
+        smtp_host: smtp_host.to_owned(),
+        smtp_port,
+        smtp_tls: "none".to_owned(),
+        smtp_username: String::new(),
+        from_address: "ring@plant.local".to_owned(),
+        allowed_recipient_domains: vec!["plant.local".to_owned()],
+        allowed_host_cidrs: vec![
+            IpCidr::parse("127.0.0.0/8").unwrap(),
+            IpCidr::parse("::1/128").unwrap(),
+        ],
+        max_recipients: 5,
+        max_attachments: 5,
+        max_attachment_mb: 10,
+        send_delay_secs: 0,
+        reader: "mailpit".to_owned(),
+        mailpit_api: mailpit_api.to_owned(),
+        demo_server: None,
+    }
+}
+
+#[tokio::test]
+async fn lettre_transport_delivers_to_local_listener() {
+    let tmp = TempDir::new("smtp_listener");
+    let att_path = tmp.path.join("report.txt");
+    fs::write(&att_path, b"attachment-payload-bytes").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        write_half
+            .write_all(b"220 localhost ESMTP test\r\n")
+            .await
+            .unwrap();
+
+        let mut transcript = String::new();
+        let mut in_data = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            transcript.push_str(&line);
+            if in_data {
+                if line == ".\r\n" {
+                    in_data = false;
+                    write_half
+                        .write_all(b"250 2.0.0 Ok: queued\r\n")
+                        .await
+                        .unwrap();
+                }
+                continue;
+            }
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                write_half
+                    .write_all(b"250-localhost\r\n250 SIZE 10485760\r\n")
+                    .await
+                    .unwrap();
+            } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                write_half.write_all(b"250 2.1.0 Ok\r\n").await.unwrap();
+            } else if upper.starts_with("DATA") {
+                in_data = true;
+                write_half
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .unwrap();
+            } else if upper.starts_with("QUIT") {
+                write_half.write_all(b"221 Bye\r\n").await.unwrap();
+                break;
+            } else {
+                write_half.write_all(b"250 Ok\r\n").await.unwrap();
+            }
+        }
+        transcript
+    });
+
+    let cfg = base_mail_cfg("127.0.0.1", port, "http://127.0.0.1:8025");
+    let transport = LettreTransport::new(cfg, tmp.path.join("ring-mail.secret"));
+    let msg = OutgoingMail {
+        from: "ring@plant.local".to_owned(),
+        to: vec!["priya.nair@plant.local".to_owned()],
+        cc: Vec::new(),
+        subject: "November summary".to_owned(),
+        body: "Hello Priya, summary attached.".to_owned(),
+        attachments: vec![EmailAttachmentMeta {
+            name: "report.txt".to_owned(),
+            abs_path: att_path.to_string_lossy().into_owned(),
+            size: 24,
+            sha256: "00".repeat(32),
+            source: "downloads:/report.txt".to_owned(),
+        }],
+        in_reply_to: None,
+    };
+
+    let msg_id = transport.send(&msg).await.unwrap();
+    assert!(msg_id.starts_with('<'));
+
+    let raw = server_task.await.unwrap();
+    assert!(raw.contains("MAIL FROM:<ring@plant.local>"), "raw:\n{raw}");
+    assert!(
+        raw.contains("RCPT TO:<priya.nair@plant.local>"),
+        "raw:\n{raw}"
+    );
+    assert!(raw.contains("Subject: November summary"), "raw:\n{raw}");
+    assert!(raw.contains("filename=\"report.txt\""), "raw:\n{raw}");
+}
+
+#[tokio::test]
+async fn transport_refuses_host_outside_allowed_cidrs() {
+    let tmp = TempDir::new("refuse_cidr");
+    // 192.0.2.1 is outside 127.0.0.0/8; rejected before any TCP connect attempt.
+    let cfg = base_mail_cfg("192.0.2.1", 25, "http://127.0.0.1:8025");
+    let transport = LettreTransport::new(cfg, tmp.path.join("ring-mail.secret"));
+    let msg = OutgoingMail {
+        from: "ring@plant.local".to_owned(),
+        to: vec!["priya@plant.local".to_owned()],
+        cc: Vec::new(),
+        subject: "Test".to_owned(),
+        body: "Hello".to_owned(),
+        attachments: Vec::new(),
+        in_reply_to: None,
+    };
+    let err = transport.send(&msg).await.unwrap_err();
+    assert_eq!(err.code, "mail_policy");
+}
+
+#[tokio::test]
+async fn mailpit_reader_parses_list_search_and_message() {
+    async fn handle_messages() -> Json<Value> {
+        Json(json!({
+            "messages": [{
+                "ID": "mp-1",
+                "From": { "Name": "Rajesh Mehta", "Address": "r.mehta@plant.local" },
+                "To": [{ "Name": "Ring", "Address": "ring@plant.local" }],
+                "Subject": "Q3 budget review",
+                "Created": "2026-12-03T10:00:00Z",
+                "Snippet": "Please confirm 10:00 meeting.",
+                "Attachments": 1
+            }]
+        }))
+    }
+    async fn handle_search() -> Json<Value> {
+        Json(json!({
+            "messages": [{
+                "ID": "mp-2",
+                "From": { "Name": "Priya Nair", "Address": "priya@plant.local" },
+                "To": [{ "Name": "Ring", "Address": "ring@plant.local" }],
+                "Subject": "Re: Handover",
+                "Created": "2026-12-03T11:00:00Z",
+                "Snippet": "Bring checklist.",
+                "Attachments": 0
+            }]
+        }))
+    }
+    async fn handle_detail(AxumPath(id): AxumPath<String>) -> Json<Value> {
+        Json(json!({
+            "ID": id,
+            "From": { "Name": "Rajesh Mehta", "Address": "r.mehta@plant.local" },
+            "To": [{ "Name": "Ring", "Address": "ring@plant.local" }],
+            "Cc": [],
+            "Subject": "Q3 budget review",
+            "Date": "2026-12-03T10:00:00Z",
+            "Text": "Total budget is 10200.50.",
+            "HTML": "",
+            "Attachments": [{ "FileName": "Alpha_budget_Q3.xlsx", "Size": 8192 }]
+        }))
+    }
+
+    let app = Router::new()
+        .route("/api/v1/messages", get(handle_messages))
+        .route("/api/v1/search", get(handle_search))
+        .route("/api/v1/message/{id}", get(handle_detail));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = base_mail_cfg("127.0.0.1", 1025, &format!("http://{addr}"));
+    let reader = MailpitReader::new(cfg).unwrap();
+
+    let listed = reader
+        .search(&MailSearchQuery {
+            query: String::new(),
+            from: None,
+            since: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].backend_id, "mp-1");
+    assert!(listed[0].has_attachments);
+
+    let searched = reader
+        .search(&MailSearchQuery {
+            query: "Handover".to_owned(),
+            from: None,
+            since: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].backend_id, "mp-2");
+
+    let msg = reader.read("mp-1").await.unwrap();
+    assert_eq!(msg.from, "r.mehta@plant.local");
+    assert_eq!(msg.body_text.as_deref(), Some("Total budget is 10200.50."));
+    assert_eq!(msg.attachments.len(), 1);
+    assert_eq!(msg.attachments[0].name, "Alpha_budget_Q3.xlsx");
+
+    srv.abort();
+}
+
+#[test]
+fn secret_store_roundtrip_and_file_is_not_plaintext() {
+    let tmp = TempDir::new("secret_store");
+    let secret_path = tmp.path.join("ring-mail.secret");
+    assert_eq!(load_secret(&secret_path).unwrap(), None);
+
+    // Pre-approval credential check fails with mail_unavailable when username set & secret missing.
+    let mut cfg = base_mail_cfg("127.0.0.1", 1025, "http://127.0.0.1:8025");
+    cfg.smtp_username = "operator".to_owned();
+    let transport = LettreTransport::new(cfg, secret_path.clone());
+    let cred_err = transport.check_credentials().unwrap_err();
+    assert_eq!(cred_err.code, "mail_unavailable");
+
+    let secret = b"smtp-app-password-987654";
+    store_secret(&secret_path, secret).unwrap();
+    assert_eq!(
+        load_secret(&secret_path).unwrap().as_deref(),
+        Some(secret.as_slice())
+    );
+    transport.check_credentials().unwrap();
+
+    #[cfg(windows)]
+    {
+        let raw = fs::read(&secret_path).unwrap();
+        assert!(!raw.windows(secret.len()).any(|w| w == secret));
+    }
+}
+
+#[test]
+fn demo_server_sha_mismatch_refuses_start() {
+    let tmp = TempDir::new("sha_mismatch");
+    let fake_bin = tmp.path.join("mailpit.exe");
+    fs::write(&fake_bin, b"not-real-mailpit").unwrap();
+    let mut cfg = base_mail_cfg("127.0.0.1", 1025, "http://127.0.0.1:8025");
+    cfg.demo_server = Some(RingMailDemoServerConfig {
+        bin: fake_bin,
+        sha256: "0".repeat(64),
+    });
+    let err = MailpitSupervisor::start(&cfg, &tmp.path).err().unwrap();
+    assert!(err.contains("sha256 mismatch"), "err={err}");
+}

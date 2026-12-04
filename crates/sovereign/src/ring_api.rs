@@ -6,13 +6,15 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sovereign_agent::ring::{
-    AutoApprove, Plan, RingError, RingEvent, RingRuntime, RunMode, RunRow, RunStatus, StartRun,
+    create_contact, delete_contact, delete_memory, list_contacts, list_memory, upsert_memory,
+    AutoApprove, JournalKind, Plan, RingError, RingEvent, RingRuntime, RunMode, RunRow, RunStatus,
+    StartRun,
 };
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -29,6 +31,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/undo", get(get_undo_list))
         .route("/undo/{journal_id}", post(post_undo))
         .route("/recipes", get(get_recipes))
+        .route("/memory", get(get_memory).post(post_memory))
+        .route("/memory/{id}", delete(delete_memory_route))
+        .route("/contacts", get(get_contacts).post(post_contacts))
+        .route("/contacts/{id}", delete(delete_contact_route))
         .fallback(fallback_not_found)
         .layer(middleware::from_fn_with_state(state, require_ring_enabled))
 }
@@ -411,17 +417,20 @@ async fn get_undo_list(State(state): State<AppState>) -> Response {
             let items: Vec<Value> = journals
                 .into_iter()
                 .map(|j| {
-                    let op_count = ring
-                        .store
-                        .load_journal(&j.journal_id)
-                        .ok()
-                        .flatten()
-                        .map(|(_, ops)| {
-                            ops.into_iter()
-                                .filter(|o| o.status == sovereign_agent::ring::OpStatus::Done)
-                                .count()
-                        })
-                        .unwrap_or(0);
+                    let op_count = if j.kind == JournalKind::Email {
+                        1
+                    } else {
+                        ring.store
+                            .load_journal(&j.journal_id)
+                            .ok()
+                            .flatten()
+                            .map(|(_, ops)| {
+                                ops.into_iter()
+                                    .filter(|o| o.status == sovereign_agent::ring::OpStatus::Done)
+                                    .count()
+                            })
+                            .unwrap_or(0)
+                    };
                     let expires_at =
                         add_days_to_rfc3339(&j.created_at, state.config.ring.undo_retention_days);
                     json!({
@@ -466,21 +475,149 @@ async fn get_recipes(State(state): State<AppState>) -> Response {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
+    let mail_enabled = state.config.ring.mail.enabled;
     let list: Vec<Value> = ring
         .recipes
         .iter()
         .filter(|r| r.valid)
         .map(|r| {
+            let available = if r.family == "email" {
+                mail_enabled
+            } else {
+                true
+            };
             json!({
                 "id": r.id,
                 "title": r.title,
                 "description": r.description,
                 "family": r.family,
                 "examples": r.matcher.examples,
+                "available": available,
             })
         })
         .collect();
     Json(json!({ "recipes": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PostMemoryBody {
+    kind: String,
+    key: String,
+    value: String,
+}
+
+async fn get_memory(State(state): State<AppState>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match list_memory(&ring.store, &user_id) {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_memory(State(state): State<AppState>, Json(body): Json<PostMemoryBody>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match upsert_memory(
+        &ring.store,
+        &user_id,
+        &body.kind,
+        &body.key,
+        &body.value,
+        None,
+    ) {
+        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn delete_memory_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match delete_memory(&ring.store, &user_id, id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ContactsQuery {
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PostContactBody {
+    name: String,
+    email: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    aliases: String,
+}
+
+async fn get_contacts(State(state): State<AppState>, Query(q): Query<ContactsQuery>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match list_contacts(&ring.store, &user_id, q.q.as_deref()) {
+        Ok(contacts) => Json(json!({ "contacts": contacts })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_contacts(
+    State(state): State<AppState>,
+    Json(body): Json<PostContactBody>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match create_contact(
+        &ring.store,
+        &user_id,
+        &body.name,
+        &body.email,
+        &body.role,
+        &body.aliases,
+        "manual",
+        &state.config.ring.mail.allowed_recipient_domains,
+    ) {
+        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn delete_contact_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match delete_contact(&ring.store, &user_id, id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
+        Err(e) => ring_err_response(e),
+    }
 }
 
 fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {

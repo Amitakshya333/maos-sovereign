@@ -1,0 +1,54 @@
+id = "email_reply"
+title = "Reply to an email"
+description = "Search for an email, read its content, draft a reply to the sender, and send after confirmation."
+family = "email"
+priority = 65
+
+[match]
+any = ['\b(reply|respond)\b']
+all = ['\b(email|mail|message|thread)\b']
+none = []
+verbs = ["reply", "respond"]
+examples = [
+  "Reply to my manager's latest email about the Q3 budget review and confirm the meeting on 5 December at 10:00.",
+  "Reply to Priya's email about the invoice.",
+]
+
+[slots.query]
+type = "string"
+required = true
+description = "Keywords to find the email to reply to"
+
+[[steps]]
+id = "search"
+tool = "email_search"
+title = "Search emails matching {{slots.query}}"
+args = { query = "{{slots.query}}", limit = 5 }
+
+[[steps]]
+id = "read"
+tool = "email_read"
+title = "Read selected email"
+fill = ["message"]
+context = ["search.messages"]
+hint = "Select the message handle that matches the user's request."
+
+[[steps]]
+id = "draft"
+tool = "email_draft"
+title = "Draft reply to {{steps.read.from}}"
+args = { to = ["{{steps.read.from}}"], in_reply_to = "{{steps.read.h}}" }
+fill = ["subject", "body"]
+context = ["read", "facts"]
+hint = "Write a reply subject (Re: ...) and concise reply body grounded in the message."
+
+[[steps]]
+id = "send"
+tool = "email_send"
+title = "Send reply to {{steps.read.from}}"
+args = { draft = "{{steps.draft.draft}}" }
+
+[finish]
+summary = "Sent reply to {{steps.read.from}}."
+notify = true
+learn = "contact_used"
