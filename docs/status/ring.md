@@ -18,7 +18,7 @@
 | RING-13 | `ingest` | `ring/13-workspace-gui` | merged | `f91de12` | 2026-12-04 | workspace 370 passed (7 ignored); npm build ok; scripted ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 (245.22s, 58.8s, 58.23s); Phase 2 real-daemon 11/11 browser checks ok (`PlanCard` edit/`409`, `DelegationTree`, G4 history replay + missing banner; `delegation` uses SSE envelope `ts`, documented in C4) |
 | RING-14 | `lead` | `ring/14-eval-agents` | todo | — | — | — |
 | RING-15 | `ingest` | `ring/15-doc-extract` | merged | `e6095d4` | 2026-12-04 | extract_tests 8+1 (scan_fixtures ok); scripted 5/5; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
-| RING-16 | `core` | `ring/16-extraction` | todo | — | — | — |
+| RING-16 | `core` | `ring/16-extraction` | merged | `dd3c5ca` | 2026-12-04 | workspace 389 passed (7 ignored, incl. `ring_extract_tests` 19/19 & `ring_harness_tests` 23/23); npm build ok; scripted ok; e2e 15/15 (1 skip); live `files,email` 14/14 (`E04` 15.58s, `p50` 11.09s; 14/14 before/after literal C8.5 fix); demo-rehearsal battery 19/20, rehearsal 3/3 (231.82s, 53.79s, 53.35s); exceptions/notes: 2-line scripted subject alignment in `ring_api_tests.rs` for literal C8.5; removed uncontracted `extract_table.table`; scoped live eval to `files,email` until `RING-17` adds `X`/`R`/`F06-F09`/`S` tasks |
 | RING-17 | `lead` | `ring/17-eval-extract` | todo | — | — | — |
 | RING-18 | `core` | `ring/18-resume-memory-speed` | todo | — | — | — |
 | RING-19 | `core` | `ring/19-tui` | todo | — | — | — |
