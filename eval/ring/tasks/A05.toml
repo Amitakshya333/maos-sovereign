@@ -1,0 +1,29 @@
+id = "A05"
+family = "agents"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Get the analyst to total all five invoices in Downloads, PDFs and scans, and the doc writer to write a short Word memo that states that total."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "delegation"
+bot = "analyst"
+min = 1
+[[check]]
+kind = "delegation"
+bot = "doc-writer"
+min = 1
+[[check]]
+kind = "artifact"
+ext = "docx"
+min = 1
+[[check]]
+kind = "docx_contains"
+artifact = "latest"
+any = ["57,744.75", "57744.75"]
