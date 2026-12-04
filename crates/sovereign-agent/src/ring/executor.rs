@@ -4,7 +4,8 @@ use crate::loop_runner::{AgentAuditSink, AgentLlm};
 use crate::ring::fsops::{self, undo_journal, UndoResult};
 use crate::ring::llmcalls::{call_prose, fill_args, fill_slots};
 use crate::ring::mail::{
-    extract_bare_email_from_header, MailPolicyConfig, MailReader, MailTransport, OutgoingMail,
+    extract_bare_email_from_header, verify_and_read_attachment_bytes, wrap_email_context_value,
+    MailPolicyConfig, MailReader, MailTransport, OutgoingMail, ALLOWED_ATTACHMENT_EXTENSIONS,
 };
 use crate::ring::memory::{resolve_contact_words, ContactResolution};
 use crate::ring::policy::tier_for_recipe_step;
@@ -17,8 +18,8 @@ use crate::ring::tools::{
     PreparedAction, PreviewOutcome, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
-    now_utc_rfc3339, ApprovalId, AutoApprove, DecisionExtras, DoneStatus, DraftStatus, Effect,
-    JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanPins, PlanSource,
+    now_utc_rfc3339, ApprovalId, AutoApprove, DecisionExtras, DoneStatus, DraftRow, DraftStatus,
+    Effect, JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanPins, PlanSource,
     PlanStep, RingError, RingEvent, RingResult, RunId, RunMode, RunRow, RunState, RunStatus,
     StepStatus, Tier,
 };
@@ -28,9 +29,9 @@ use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_safety::{canonical_json, redact_value};
-use sovereign_types::ApprovalRequest;
+use sovereign_types::{ApprovalRequest, SovereignError};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -355,6 +356,21 @@ impl RingRuntime {
         client: &str,
         reason: &str,
     ) -> RingResult<()> {
+        let queued = self.store.list_queued_drafts_for_run(run_id)?;
+        // Fail-closed audit intent before mutating queued_sends or SQLite state.
+        for draft in &queued {
+            self.record_audit(
+                run_id,
+                user_id,
+                client,
+                "ring_mail_cancelled",
+                json!({
+                    "phase": "intent",
+                    "draft_id": draft.draft_id,
+                    "reason": reason,
+                }),
+            )?;
+        }
         if let Ok(guard) = self.queued_sends.lock() {
             for handle in guard.values() {
                 if handle.run_id == run_id {
@@ -369,14 +385,16 @@ impl RingRuntime {
         }
         let cancelled = self.store.cancel_queued_drafts_for_run(run_id)?;
         for draft in cancelled {
-            let _ = self.audit.record_event(json!({
-                "kind": "ring_mail_cancelled",
-                "run_id": run_id,
-                "user": user_id,
-                "client": client,
-                "draft_id": draft.draft_id,
-                "reason": reason,
-            }));
+            self.record_audit(
+                run_id,
+                user_id,
+                client,
+                "ring_mail_cancelled",
+                json!({
+                    "draft_id": draft.draft_id,
+                    "reason": reason,
+                }),
+            )?;
         }
         Ok(())
     }
@@ -480,6 +498,32 @@ impl RingRuntime {
                     "email send window has already closed",
                 ));
             };
+            let is_queued = self
+                .store
+                .get_draft(&draft_id)?
+                .is_some_and(|d| d.status == DraftStatus::Queued);
+            if !is_queued {
+                let _ =
+                    self.store
+                        .finalize_journal_status(journal_id, JournalStatus::Expired, None);
+                return Err(RingError::new(
+                    "not_undoable",
+                    "email is already being sent or cancelled",
+                ));
+            }
+
+            // Fail-closed audit intent before mutating SQLite draft/journal state.
+            self.record_audit(
+                &run_id,
+                user_id,
+                "api",
+                "ring_undo",
+                json!({
+                    "phase": "intent",
+                    "journal_id": journal_id,
+                    "draft_id": &draft_id,
+                }),
+            )?;
 
             if let Ok(mut r) = cancelled_reason.lock() {
                 if r.is_none() {
@@ -502,27 +546,27 @@ impl RingRuntime {
                 .finalize_journal_status(journal_id, JournalStatus::Undone, Some(&now))?;
             notify.notify_waiters();
 
-            self.audit
-                .record_event(json!({
-                    "kind": "ring_mail_cancelled",
-                    "run_id": run_id,
-                    "user": user_id,
-                    "client": "api",
+            self.record_audit(
+                &run_id,
+                user_id,
+                "api",
+                "ring_mail_cancelled",
+                json!({
                     "draft_id": draft_id,
                     "reason": "user_undo",
-                }))
-                .map_err(RingError::from)?;
-            self.audit
-                .record_event(json!({
-                    "kind": "ring_undo",
-                    "run_id": run_id,
-                    "user": user_id,
-                    "client": "api",
+                }),
+            )?;
+            self.record_audit(
+                &run_id,
+                user_id,
+                "api",
+                "ring_undo",
+                json!({
                     "journal_id": journal_id,
                     "undone": 1,
                     "failed_count": 0,
-                }))
-                .map_err(RingError::from)?;
+                }),
+            )?;
 
             return Ok(UndoResult {
                 journal_id: journal_id.to_owned(),
@@ -730,6 +774,7 @@ impl RingRuntime {
 
             state = RunState {
                 model_used: self.config.default_model_name.clone(),
+                user_attachments: req.attachments.clone(),
                 ..RunState::default()
             };
 
@@ -1381,33 +1426,90 @@ impl RingRuntime {
                 )
                 .await
             } else {
-                let mail_ctx = MailToolCtx {
-                    mail_config: &self.mail_config,
-                    mail_transport: self.mail_transport.as_deref(),
-                    mail_reader: self.mail_reader.as_deref(),
-                    artifacts: self.artifacts.as_deref(),
-                    run_artifacts: &state.run_artifacts,
-                    user_attachments: &state.user_attachments,
-                    evidence: &evidence,
-                    facts: &state.facts,
-                };
-                let mut tool_ctx = ToolRunCtx {
-                    host: self.host.as_ref(),
-                    roots: &self.roots,
-                    store: &self.store,
-                    pins: &plan.pins,
-                    schema_ctx: &mut schema_ctx,
-                    run_id,
-                    step_id: &step_id,
-                    user_id: &req.user_id,
-                };
-                preview_with_mail(
-                    &tool_name,
-                    rendered_args.clone(),
-                    &mut tool_ctx,
-                    Some(&mail_ctx),
-                )
-                .await
+                // In email_reply, pin From from the selected search.messages record BEFORE reading body.
+                let mut pre_read_err: Option<RingError> = None;
+                if recipe.id == "email_reply" && tool_name == "email_read" {
+                    let msg_h = rendered_args
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(rec) = schema_ctx.messages.get(msg_h) {
+                        match extract_bare_email_from_header(&rec.from) {
+                            Ok(bare) => {
+                                if !plan
+                                    .pins
+                                    .recipients
+                                    .iter()
+                                    .any(|r| r.eq_ignore_ascii_case(&bare))
+                                {
+                                    plan.pins.recipients.push(bare);
+                                }
+                            }
+                            Err(e) => {
+                                pre_read_err = Some(RingError::pin_violation(format!(
+                                    "selected message '{msg_h}' has invalid From address: {}",
+                                    e.message
+                                )));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = pre_read_err {
+                    Err(err)
+                } else {
+                    let mail_ctx = MailToolCtx {
+                        mail_config: &self.mail_config,
+                        mail_transport: self.mail_transport.as_deref(),
+                        mail_reader: self.mail_reader.as_deref(),
+                        artifacts: self.artifacts.as_deref(),
+                        run_artifacts: &state.run_artifacts,
+                        user_attachments: &state.user_attachments,
+                        evidence: &evidence,
+                        facts: &state.facts,
+                    };
+                    let mut tool_ctx = ToolRunCtx {
+                        host: self.host.as_ref(),
+                        roots: &self.roots,
+                        store: &self.store,
+                        pins: &plan.pins,
+                        schema_ctx: &mut schema_ctx,
+                        run_id,
+                        step_id: &step_id,
+                        user_id: &req.user_id,
+                    };
+                    let res = preview_with_mail(
+                        &tool_name,
+                        rendered_args.clone(),
+                        &mut tool_ctx,
+                        Some(&mail_ctx),
+                    )
+                    .await;
+                    match res {
+                        Ok(PreviewOutcome::Result {
+                            ref value,
+                            taint_added: _,
+                        }) if recipe.id == "email_reply" && tool_name == "email_read" => {
+                            let read_from = value
+                                .get("from")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| extract_bare_email_from_header(s).ok());
+                            let matches_pin = read_from.as_ref().is_some_and(|bare| {
+                                plan.pins
+                                    .recipients
+                                    .iter()
+                                    .any(|r| r.eq_ignore_ascii_case(bare))
+                            });
+                            if matches_pin {
+                                res
+                            } else {
+                                Err(RingError::pin_violation(
+                                    "email_read sender does not match pinned From in search.messages",
+                                ))
+                            }
+                        }
+                        other => other,
+                    }
+                }
             };
 
             match preview_outcome {
@@ -1485,21 +1587,6 @@ impl RingRuntime {
                     state
                         .step_outputs
                         .insert(recipe_step.id.clone(), value.clone());
-
-                    if recipe.id == "email_reply" && tool_name == "email_read" {
-                        if let Some(from_raw) = value.get("from").and_then(|v| v.as_str()) {
-                            if let Ok(bare) = extract_bare_email_from_header(from_raw) {
-                                if !plan
-                                    .pins
-                                    .recipients
-                                    .iter()
-                                    .any(|r| r.eq_ignore_ascii_case(&bare))
-                                {
-                                    plan.pins.recipients.push(bare);
-                                }
-                            }
-                        }
-                    }
 
                     if tool_name == "email_draft" {
                         if let Some(verif) = value.get("verifier") {
@@ -2222,8 +2309,11 @@ impl RingRuntime {
                 render_string(finish_tmpl, &tctx)
                     .unwrap_or_else(|_| format!("Completed {}.", recipe.title))
             } else {
-                // Answer-only recipe: prose summary from step outputs.
-                let ctx_text = serde_json::to_string_pretty(&state.step_outputs)
+                // Answer-only recipe: prose summary from step outputs (email fields evidence-wrapped).
+                let wrapped_outputs = serde_json::to_value(&state.step_outputs)
+                    .map(|v| wrap_email_context_value(&v))
+                    .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                let ctx_text = serde_json::to_string_pretty(&wrapped_outputs)
                     .unwrap_or_else(|_| "{}".to_owned());
                 let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
                 let text = call_prose(
@@ -2430,8 +2520,7 @@ impl RingRuntime {
             "ring_run_cancelled",
             json!({}),
         )?;
-        let _ =
-            self.cancel_queued_sends_for_run(run_id, &req.user_id, &req.client, "run_cancelled");
+        self.cancel_queued_sends_for_run(run_id, &req.user_id, &req.client, "run_cancelled")?;
         let plan_json = serde_json::to_string(plan)
             .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
         let state_json = serde_json::to_string(state)
@@ -2636,12 +2725,7 @@ impl RingRuntime {
             return Ok(EmailSendOutcome::UserUndone);
         }
         if reason.as_deref() == Some("run_cancelled") || cancel.is_cancelled() {
-            let _ = self.cancel_queued_sends_for_run(
-                run_id,
-                &req.user_id,
-                &req.client,
-                "run_cancelled",
-            );
+            self.cancel_queued_sends_for_run(run_id, &req.user_id, &req.client, "run_cancelled")?;
             return Ok(EmailSendOutcome::RunCancelled);
         }
 
@@ -2662,7 +2746,12 @@ impl RingRuntime {
             in_reply_to: draft.in_reply_to.clone(),
         };
 
-        match transport.send(&outgoing).await {
+        let send_res = match self.verify_draft_attachments_before_send(&draft) {
+            Ok(()) => transport.send(&outgoing).await,
+            Err(e) => Err(e),
+        };
+
+        match send_res {
             Ok(message_id) => {
                 let sent_at = now_utc_rfc3339();
                 self.store
@@ -2701,6 +2790,84 @@ impl RingRuntime {
                 Err(RingError::new(code, e.message))
             }
         }
+    }
+
+    fn verify_draft_attachments_before_send(&self, draft: &DraftRow) -> RingResult<()> {
+        for att in &draft.attachments {
+            let ext = Path::new(&att.name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !ALLOWED_ATTACHMENT_EXTENSIONS.contains(&ext.as_str()) {
+                return Err(RingError::new(
+                    "mail_policy",
+                    format!("attachment '{}' has disallowed extension", att.name),
+                ));
+            }
+            if let Some(art_id) = att.source.strip_prefix("artifact:/") {
+                let registry = self.artifacts.as_deref().ok_or_else(|| {
+                    RingError::new(
+                        "mail_send_failed",
+                        "artifact registry unavailable for attachment verification",
+                    )
+                })?;
+                let loaded = registry
+                    .get_bytes(art_id)
+                    .map_err(|e| match e {
+                        SovereignError::PolicyDenied(msg) => RingError::new("mail_policy", msg),
+                        other => RingError::new("mail_send_failed", other.to_string()),
+                    })?
+                    .ok_or_else(|| {
+                        RingError::new(
+                            "mail_policy",
+                            format!("artifact attachment '{}' is no longer active", att.name),
+                        )
+                    })?;
+                let rel = loaded
+                    .metadata
+                    .path
+                    .strip_prefix("artifacts/")
+                    .unwrap_or(loaded.metadata.path.as_str());
+                let expected_path = registry.artifacts_dir().join(rel);
+                if Path::new(&att.abs_path) != expected_path {
+                    return Err(RingError::new(
+                        "mail_policy",
+                        format!(
+                            "attachment '{}' path escaped artifact confinement",
+                            att.name
+                        ),
+                    ));
+                }
+                let bytes = verify_and_read_attachment_bytes(att)?;
+                if bytes.len() != loaded.bytes.len() || bytes != loaded.bytes {
+                    return Err(RingError::new(
+                        "mail_policy",
+                        format!("artifact attachment '{}' content mismatch", att.name),
+                    ));
+                }
+            } else {
+                let vp = self
+                    .roots
+                    .parse(&att.source)
+                    .map_err(|e| RingError::new("mail_policy", e.message))?;
+                let resolved = self.roots.resolve_read(&vp).map_err(|e| {
+                    if e.code == "not_found" {
+                        RingError::new("mail_send_failed", e.message)
+                    } else {
+                        RingError::new("mail_policy", e.message)
+                    }
+                })?;
+                if resolved != Path::new(&att.abs_path) {
+                    return Err(RingError::new(
+                        "mail_policy",
+                        format!("attachment '{}' path mismatch", att.name),
+                    ));
+                }
+                let _ = verify_and_read_attachment_bytes(att)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2934,13 +3101,15 @@ fn build_fill_context_summary(
                             continue;
                         }
                     }
-                    let s = serde_json::to_string(sub).unwrap_or_default();
+                    let wrapped = wrap_email_context_value(sub);
+                    let s = serde_json::to_string(&wrapped).unwrap_or_default();
                     let clipped: String = s.chars().take(3000).collect();
                     out.push_str(&format!("{ctx_item}: {clipped}\n"));
                 }
             }
         } else if let Some(step_val) = state.step_outputs.get(ctx_item) {
-            let s = serde_json::to_string(step_val).unwrap_or_default();
+            let wrapped = wrap_email_context_value(step_val);
+            let s = serde_json::to_string(&wrapped).unwrap_or_default();
             let clipped: String = s.chars().take(3000).collect();
             out.push_str(&format!("{ctx_item}: {clipped}\n"));
         }

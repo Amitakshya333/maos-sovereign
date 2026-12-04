@@ -166,3 +166,22 @@ Before running an air-gapped demonstration:
    *(On unelevated Windows 11 Home shells, `Disable-NetAdapter` and firewall rule changes require UAC elevation; `scripts/offline-install-e2e.ps1` detects and logs this prerequisite automatically.)*
 2. **Stop any external local LLM daemons** (e.g., Ollama) so all inference runs strictly through MAOS Sovereign's supervised `llama-server.exe`.
 3. **Verify zero external connections inside the app:** open the **Air-Gap & Audit Monitor** view in `web-gui` (or query `GET /api/netmon` with the session Bearer token) and confirm `net_status.status == "clean"` and `observations == []` (`0` external sockets across the daemon process tree).
+
+---
+
+## 8. Ring email (optional)
+
+Ring can send and read mail through the Mailpit demo mail server, staged into the model pack with `scripts/package-model-pack.ps1 -MailpitBin <path>` (see `docs/ASSETS.md` for the pinned version and SHA-256). Enable it in `sovereign.toml`:
+
+```toml
+[ring.mail]
+enabled = true
+
+[ring.mail.demo_server]
+bin = "./mail/mailpit.exe"
+sha256 = "<sha256 printed by package-model-pack.ps1>"
+```
+
+With `bin` set, the daemon verifies the binary's SHA-256 and supervises Mailpit as a child process; without it, the daemon starts nothing and uses whatever `smtp_host` says. Open the inbox page at `http://127.0.0.1:8025`.
+
+Mailpit keeps mail in memory only, and both its SMTP and web UI ports listen on loopback only, so no mail ever leaves the machine.

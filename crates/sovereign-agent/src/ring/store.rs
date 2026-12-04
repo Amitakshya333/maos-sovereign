@@ -597,23 +597,15 @@ impl RingStore {
         Ok(())
     }
 
+    pub fn list_queued_drafts_for_run(&self, run_id: &str) -> RingResult<Vec<DraftRow>> {
+        let conn = self.lock()?;
+        select_queued_drafts(&conn, Some(run_id))
+    }
+
     pub fn cancel_queued_drafts_for_run(&self, run_id: &str) -> RingResult<Vec<DraftRow>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
-        let mut stmt = tx
-            .prepare(
-                "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
-                 FROM ring_drafts WHERE run_id = ?1 AND status = 'queued'",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![run_id], row_to_draft)
-            .map_err(sql_err)?;
-        let mut drafts = Vec::new();
-        for r in rows {
-            drafts.push(r.map_err(sql_err)?);
-        }
-        drop(stmt);
+        let drafts = select_queued_drafts(&tx, Some(run_id))?;
         if !drafts.is_empty() {
             tx.execute(
                 "UPDATE ring_drafts SET status = 'cancelled' WHERE run_id = ?1 AND status = 'queued'",
@@ -633,18 +625,7 @@ impl RingStore {
     pub fn cancel_queued_drafts_on_startup(&self) -> RingResult<Vec<DraftRow>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
-        let mut stmt = tx
-            .prepare(
-                "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
-                 FROM ring_drafts WHERE status = 'queued'",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt.query_map([], row_to_draft).map_err(sql_err)?;
-        let mut drafts = Vec::new();
-        for r in rows {
-            drafts.push(r.map_err(sql_err)?);
-        }
-        drop(stmt);
+        let drafts = select_queued_drafts(&tx, None)?;
         if !drafts.is_empty() {
             tx.execute(
                 "UPDATE ring_drafts SET status = 'cancelled' WHERE status = 'queued'",
@@ -1116,6 +1097,42 @@ fn row_to_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalOpRow> {
         status,
         error: row.get(10)?,
     })
+}
+
+fn select_queued_drafts(
+    conn: &rusqlite::Connection,
+    run_id: Option<&str>,
+) -> RingResult<Vec<DraftRow>> {
+    let mut drafts = Vec::new();
+    match run_id {
+        Some(rid) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
+                     FROM ring_drafts WHERE run_id = ?1 AND status = 'queued'",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![rid], row_to_draft)
+                .map_err(sql_err)?;
+            for r in rows {
+                drafts.push(r.map_err(sql_err)?);
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
+                     FROM ring_drafts WHERE status = 'queued'",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt.query_map([], row_to_draft).map_err(sql_err)?;
+            for r in rows {
+                drafts.push(r.map_err(sql_err)?);
+            }
+        }
+    }
+    Ok(drafts)
 }
 
 fn collect_runs<P: rusqlite::Params>(
