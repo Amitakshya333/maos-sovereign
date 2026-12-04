@@ -274,7 +274,7 @@ CI additions (package RING-21), all without a GPU:
 |---|---|---|
 | `rust` (existing) | 3 OSes | unchanged; now also runs the Ring unit and scripted-model tests because they are ordinary `cargo test` targets |
 | `web-gui` (existing) | 3 OSes | unchanged |
-| `desktop` (new) | 3 OSes | Linux only: `sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev`. Then in `desktop/src-tauri`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` |
+| `desktop` (new) | `ubuntu-22.04`, `macos-latest`, `windows-latest` | Linux only: `sudo apt-get update && sudo apt-get install -y build-essential pkg-config curl wget file libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libx11-dev`. Then in `desktop/src-tauri`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` |
 | `ring-eval-scripted` (new) | 3 OSes | `cargo test -p sovereign --test ring_eval -- scripted` (the eval runner with the scripted model; checks the harness, the fixtures and every check kind) |
 
 The live eval (real model) runs only on the GPU box through `scripts/ring-eval.ps1`.

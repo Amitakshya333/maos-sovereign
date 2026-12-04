@@ -2152,7 +2152,7 @@ DONE MEANS
 
 1. `RingWorkspaceView.tsx` as G4: left column = runs list (`listRuns`, refreshed when a run ends, no polling timer), centre = the selected run (same `PlanCard`, `StepFeed`, `ApprovalCard`, `DoneCard` components as the overlay, driven by `useRingRun` attached to that run id), right "Side" column = delegation tree, undo list, memory and contacts panel.
 2. Routing: the three small changes of the G6 "Existing files changed" table for `App.tsx`, `types.ts`, `ActivityBar.tsx`. The nav item is hidden when `getRingConfig()` returned 404. `#/ring/<run_id>` selects that run.
-3. `PlanCard` edit mode (G8 row "Edit the plan"): remove a pending step, move it up or down, change a slot value of an instance that has not started; Save calls `editPlan`; a 409 shows the server message inline and leaves edit mode.
+3. `PlanCard` edit mode (G8 row "Edit the plan"): remove a pending step or change a slot value of an instance that has not started (`CONTRACTS.md` C3 has no reorder field); Save calls `editPlan`; a 409 shows the server message inline and leaves edit mode.
 4. `DelegationTree variant="tree"` as G5: nodes from `delegation` events and `agent_path`; each node shows bot name, state glyph and word, tokens used, and expands to its steps and its report. It is a `role="tree"` with arrow-key navigation.
 5. Memory and contacts panel: list, add, delete through the C3 routes. Adding a contact needs name and address; role optional. No inline editing.
 6. Mock: `POST …/plan` (accepts, replies with revision + 1), memory and contacts routes with in-memory state, and a timeline with a two-level delegation.
@@ -3309,7 +3309,7 @@ DONE MEANS
 
 **Spec.**
 
-1. **CI job `desktop`** (matrix: `windows-latest`, `ubuntu-latest`, `macos-latest`): on Ubuntu install the Tauri system packages (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`); then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, all with `--manifest-path desktop/src-tauri/Cargo.toml`. No bundling in CI.
+1. **CI job `desktop`** (matrix: `ubuntu-22.04`, `macos-latest`, `windows-latest` — avoid plain `ubuntu-latest` drift): on Ubuntu install the Tauri v2 + hotkey/tray packages (`sudo apt-get update && sudo apt-get install -y build-essential pkg-config curl wget file libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libx11-dev`); then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, all with `--manifest-path desktop/src-tauri/Cargo.toml`. No bundling in CI.
 2. **CI job `ring-eval-scripted`** (same matrix): `cargo test -p sovereign --test ring_eval -- scripted --nocapture`; on Linux and macOS also `sh scripts/ring-eval.sh --scripted` so the script itself is exercised.
 3. Both jobs use the same cache action and Rust setup steps as the existing `rust` job (copy them).
 4. **Fallbacks** (P1, P2, P8), verify each and fix what RING-06 left open: Wayland → no hotkey registration, `--ring` argv toggles (document the desktop-environment shortcut command in INSTALL.md); no compositor → `?opaque=1`; macOS → `macOSPrivateApi` for the transparent window, and the notification permission prompt on first `ring_notify`.
@@ -3321,7 +3321,7 @@ DONE MEANS
 | Check | Asserts |
 |---|---|
 | CI run on the pushed branch | jobs `rust`, `web-gui`, `desktop`, `ring-eval-scripted` green on all three systems; paste the run URL |
-| `ring_overlay_url_gets_opaque_flag_when_transparency_unsupported` (from RING-06) | still passes |
+| `opaque_page_only_where_transparency_cannot_work` (from RING-06) | still passes |
 | new `wayland_session_skips_hotkey_registration` in the shell tests | with `XDG_SESSION_TYPE=wayland` the decision function returns `HotkeyMode::ArgvOnly` |
 
 **Acceptance.** Run from the worktree root, one line at a time; stop at the first failure.
