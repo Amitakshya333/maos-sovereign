@@ -10,7 +10,7 @@
     4. Runs `cargo tauri build --config tauri.bundle.conf.json` (offline) to bundle:
        - maos-sovereign-desktop.exe
        - sovereign.exe (sidecar)
-       - web-gui/dist/, bots/, assets/templates/, and sovereign.example.toml
+       - web-gui/dist/, bots/, assets/templates/, recipes/, and sovereign.example.toml
        with `webviewInstallMode = { type = "skip" }`.
     5. Copies built installer(s) and writes a checksum manifest under OutDir (default: dist/windows).
 #>
