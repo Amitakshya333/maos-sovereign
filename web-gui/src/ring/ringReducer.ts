@@ -290,7 +290,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
   }
 }
 
-// Development self-check: a fixed 14-event list must yield the fixed
+// Development self-check: a fixed 16-event list must yield the fixed
 // visualState sequence. Called once in DEV by RingOverlay.
 export function selfCheckRingReducer(): { ok: boolean; diff: string } {
   const run_id = 'rr_selfcheck00';
@@ -318,16 +318,18 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     ev('approval_required', { run_id, id: 'apr_self', step_id: 'a.move', tool: 'move_files', preview: { kind: 'step' } }),
     ev('approval_resolved', { run_id, id: 'apr_self', decision: 'allowed', by: 'local:u' }),
     ev('step_result', { run_id, step_id: 'a.move', status: 'done', summary: 'moved' }),
-    ev('delegation', { run_id, delegation_id: 'dg_self', status: 'finished', agent_path: ['lead', 'analyst'] }),
+    ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'started', depth: 1, report: null }),
+    ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'finished', depth: 1, tokens_used: 120, report: { summary: 'Checked.', findings: [], remaining: [] } }),
     ev('artifact', { run_id, id: 'art_self', kind: 'xlsx', path: 'a.xlsx', sha256: '00' }),
     ev('undo_available', { run_id, journal_id: 'jr_self', kind: 'file_ops', label: 'Moved', op_count: 1 }),
+    ev('plan', { run_id, plan: { ...plan, revision: 2 } }),
     ev('done', { run_id, status: 'completed', summary: 'ok', remaining: [], undo: [] }),
   ];
   const expected: RingVisualState[] = [
     'thinking', 'thinking', 'plan',
     'running', 'running', 'running', 'running',
     'approval',
-    'running', 'running', 'running', 'running', 'running',
+    'running', 'running', 'running', 'running', 'running', 'running', 'running',
     'done',
   ];
   let s = initialRingState();

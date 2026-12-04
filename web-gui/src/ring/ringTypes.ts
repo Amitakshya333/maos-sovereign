@@ -209,6 +209,8 @@ export interface DelegationPayload {
   status: 'started' | 'finished' | 'failed';
   depth: number;
   report: AgentReport | null;
+  // Added by RING-11; absent on started events and pre-RING-11 daemons.
+  tokens_used?: number;
 }
 
 export interface FileOpPreview {
