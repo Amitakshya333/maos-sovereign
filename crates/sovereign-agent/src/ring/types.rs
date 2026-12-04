@@ -1025,13 +1025,17 @@ fn default_true_flag() -> bool {
     true
 }
 
+fn default_one_u64() -> u64 {
+    1
+}
+
 /// User-submitted plan modification payload for `POST /api/ring/runs/{run_id}/plan` (C3).
+/// Unknown fields (such as `reorder_steps`) are rejected with `400 Bad Request`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditPlanRequest {
     #[serde(default)]
     pub remove_steps: Vec<String>,
-    #[serde(default)]
-    pub reorder_steps: Option<Vec<String>>,
     #[serde(default)]
     pub set_intent: BTreeMap<String, String>,
     #[serde(default)]
@@ -1052,6 +1056,10 @@ pub struct RunState {
     pub instances: Vec<PlanInstanceMeta>,
     #[serde(default)]
     pub step_meta: BTreeMap<String, PlannedStepMeta>,
+    #[serde(default = "default_one_u64")]
+    pub plan_version: u64,
+    #[serde(default)]
+    pub extra_pins: PlanPins,
     #[serde(default)]
     pub step_outputs: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -1093,6 +1101,8 @@ impl Default for RunState {
             slots: BTreeMap::new(),
             instances: Vec::new(),
             step_meta: BTreeMap::new(),
+            plan_version: default_one_u64(),
+            extra_pins: PlanPins::default(),
             step_outputs: BTreeMap::new(),
             facts: BTreeMap::new(),
             undo_journals: Vec::new(),

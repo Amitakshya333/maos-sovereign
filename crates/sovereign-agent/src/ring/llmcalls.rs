@@ -196,7 +196,7 @@ pub async fn fill_slots(
     if let Some(summary) = state_summary {
         if !summary.is_empty() {
             let label = if pinned_only {
-                "\nIntent & memory:\n"
+                "\nStep label & memory:\n"
             } else {
                 "\nRun state:\n"
             };
