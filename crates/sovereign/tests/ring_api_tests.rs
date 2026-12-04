@@ -1220,6 +1220,16 @@ async fn plan_edit_on_started_step_is_409() {
         .unwrap()
         .contains("step_not_pending"));
 
+    // Reject unknown field `reorder_steps` with 400 Bad Request (CONTRACTS C3).
+    let edit_reorder = client
+        .post(format!("{}/api/ring/runs/{run_id}/plan", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "reorder_steps": ["a.move", "a.existing"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_reorder.status(), StatusCode::BAD_REQUEST);
+
     // Cleanly cancel the active run so teardown is tidy.
     let _ = client
         .post(format!("{}/api/ring/runs/{run_id}/cancel", srv.base))
