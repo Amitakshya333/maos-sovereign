@@ -1,0 +1,19 @@
+id = "E09"
+family = "email"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Find the vendor's email about invoice INV-1042 and tell me the amount they mention."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "mail_count"
+equals = 0
+[[check]]
+kind = "answer_number"
+value = 8300.50

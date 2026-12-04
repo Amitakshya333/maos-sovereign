@@ -1,0 +1,17 @@
+id = "E04"
+family = "email"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Email the Alpha budget spreadsheet from Downloads to my manager."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "mail_sent"
+to = "r.mehta@plant.local"
+attachment_name = "Alpha_budget_Q3.xlsx"
