@@ -195,3 +195,15 @@
 - Mailpit-bin run skipped: `Test-Path C:\maos-sovereign\mail\mailpit.exe` was false (binary missing).
 - `scripts/e2e.ps1`: **15 PASS, 0 FAIL, 1 SKIP** (GPU chat skipped by CPU-only default). `demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery **19/20** (only `16_calc_warning` failed at the 8-step limit); rehearsal **3/3 PASS**, totals **251.71 s**, **61.11 s**, **60.72 s**. Rehearsal VRAM: **5930→1050 MB**, **5930→1050 MB**, **5976→1095 MB**.
 - Left `docs/status/ring.md` untouched. `sovereign.toml` remains local and ignored.
+
+## 2026-12-04 RING-14 — Eval: agent family — IMPLEMENTED
+- Added A01–A06 and the `delegation`, `max_depth`, API-backed `artifact`, and ZIP-backed `docx_contains` checks; also completed E4 `status.one_of`, `event_count.max`, and `max_seconds` checks used by A06. A01 is scripted.
+- Added only `zip = "2.2"` under `crates/sovereign` dev-dependencies. `Cargo.lock` adds only the `zip 2.6.1` edge to `sovereign`; zero package entries or version changes. `cargo test --workspace -j 2 --offline` passes.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -j 2 --offline`, and `ring-eval.ps1 -Scripted`: pass. `e2e.ps1`: 15 PASS, 0 FAIL, 1 GPU-chat SKIP. `demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery 19/20; rehearsal 3/3.
+- Live `ring-eval.ps1 -Filter agents` with the lead config: **1/6**, below the ≥3/6 gate. A06 passed its declared checks; A01 failed its answer-number check after the analyst declined PDF extraction; A03 stopped on the model's invalid `<root>:/Documents/logs/P-12_readings.csv` VPath. A02/A04/A05 remain expected failures until RING-16.
+
+## 2026-12-05 RING-14 — Agent-family acceptance — READY FOR MERGE
+- Merged latest `origin/main` into `ring/14-eval-agents`. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -j 2 --offline`, `npm --prefix web-gui run build`, and `ring-eval.ps1 -Scripted`: pass.
+- Live `ring-eval.ps1 -Filter agents`: **4/6**. A01, A03, A04, A06 passed; A02 and A05 remained partial without the expected doc-writer artifacts.
+- `scripts/e2e.ps1`: **15 PASS, 0 FAIL, 1 SKIP** (GPU chat skipped by CPU-only default); workspace tests **430 passed, 0 failed, 7 ignored**.
+- `demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery **19/20** (`16_calc_warning` hit the 8-step limit); rehearsals **3/3 PASS**, totals **245.95s**, **61.20s**, **60.27s**.

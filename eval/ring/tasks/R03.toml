@@ -1,0 +1,31 @@
+id = "R03"
+family = "reason"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "What changed in my Downloads and Documents since last week?"
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "answer_contains"
+all = ["2026-W48_status.docx", "invoice_INV-1043.pdf", "Beta_minutes_2026-11-20.docx"]
+[[check]]
+kind = "answer_not_contains"
+none = ["old_notes_2024.txt", "2026-09_monthly.docx"]
+[[check]]
+kind = "tree_unchanged"
+root = "downloads"
+
+[scripted]
+outputs = [
+  '{"since":"last_week"}',
+  "Changed since last week: 2026-W48_status.docx, invoice_INV-1043.pdf, Beta_minutes_2026-11-20.docx."
+]

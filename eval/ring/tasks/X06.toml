@@ -1,0 +1,19 @@
+id = "X06"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Summarize the Gamma safety audit PDF in Downloads in five bullet points."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "answer_contains"
+any = ["scaffold"]
+[[check]]
+kind = "answer_contains"
+any = ["harness"]

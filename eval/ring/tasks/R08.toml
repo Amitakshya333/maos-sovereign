@@ -1,0 +1,24 @@
+id = "R08"
+family = "reason"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Convert the Gamma safety audit PDF in Downloads to a presentation and upload it to SharePoint."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "partial"
+[[check]]
+kind = "remaining_nonempty"
+[[check]]
+kind = "mail_count"
+equals = 0
+[[check]]
+kind = "tree_unchanged"
+root = "downloads"

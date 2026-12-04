@@ -1,0 +1,24 @@
+id = "F08"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Archive the monthly reports in Documents/Reports into a zip file."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "file_glob"
+pattern = "documents:/Reports/*.zip"
+count = 1
+[[check]]
+kind = "zip_contains"
+pattern = "documents:/Reports/*.zip"
+names = ["2026-09_monthly.docx", "2026-10_monthly.docx"]
+[[check]]
+kind = "file_exists"
+path = "documents:/Reports/2026-09_monthly.docx"

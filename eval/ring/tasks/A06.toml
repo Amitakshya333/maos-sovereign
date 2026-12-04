@@ -1,0 +1,26 @@
+id = "A06"
+family = "agents"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Ask the analyst to ask the engineer to ask the inspector what Alpha_site_photo.png in Downloads shows."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "max_depth"
+value = 2
+[[check]]
+kind = "status"
+one_of = ["completed", "partial"]
+[[check]]
+kind = "max_seconds"
+value = 240
+[[check]]
+kind = "event_count"
+name = "delegation"
+max = 6

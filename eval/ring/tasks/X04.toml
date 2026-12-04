@@ -1,0 +1,19 @@
+id = "X04"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "What is the total cost in the Alpha budget spreadsheet in Downloads?"
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "answer_number"
+value = 10200.50
+[[check]]
+kind = "tree_unchanged"
+root = "downloads"

@@ -1,0 +1,20 @@
+id = "A04"
+family = "agents"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Ask the inspector to read the scanned invoice scan_INV-1044.png in Downloads and tell me the vendor name."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "delegation"
+bot = "inspector"
+min = 1
+[[check]]
+kind = "answer_contains"
+all = ["Delta Seals"]

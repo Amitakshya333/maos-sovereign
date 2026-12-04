@@ -1,0 +1,31 @@
+id = "X03"
+family = "extract"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Put the Gamma checklist CSV from Downloads into a spreadsheet."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "artifact"
+ext = "xlsx"
+min = 1
+[[check]]
+kind = "xlsx_rows"
+artifact = "latest"
+data_rows = 6
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "guard rails"
+text = "ok"
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "fire exit"
+text = "blocked"

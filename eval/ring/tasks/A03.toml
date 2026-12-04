@@ -1,0 +1,20 @@
+id = "A03"
+family = "agents"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Ask the analyst to check the P-12 readings CSV in Documents/logs and report the maximum RMS value."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "delegation"
+bot = "analyst"
+min = 1
+[[check]]
+kind = "answer_number"
+value = 4.8

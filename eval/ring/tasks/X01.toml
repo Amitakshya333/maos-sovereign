@@ -1,0 +1,55 @@
+id = "X01"
+family = "extract"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Extract the invoice number, vendor, date and total from the invoice PDFs in Downloads into a spreadsheet."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "artifact"
+ext = "xlsx"
+min = 1
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1041"
+number = 12450.00
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1042"
+number = 8300.50
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1043"
+number = 21999.00
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1042"
+text = "Bharat Bearings"
+[[check]]
+kind = "xlsx_has_number"
+artifact = "latest"
+number = 42749.50
+
+[scripted]
+outputs = [
+  '{"source":{"root":"downloads","rel":""}}',
+  '{"name_filter":"invoice"}',
+  '''{"files":["f1","f2","f3"],"fields":[{"name":"invoice_number","type":"string"},{"name":"vendor","type":"string"},{"name":"date","type":"date"},{"name":"total","type":"money"}]}''',
+  '''{"invoice_number":{"value":"INV-1041","quote":"Invoice No: INV-1041"},"vendor":{"value":"Acme Tools","quote":"Vendor: Acme Tools"},"date":{"value":"2026-11-02","quote":"Date: 2026-11-02"},"total":{"value":12450.0,"quote":"Total: 12,450.00"}}''',
+  '''{"invoice_number":{"value":"INV-1042","quote":"Invoice No: INV-1042"},"vendor":{"value":"Bharat Bearings","quote":"Vendor: Bharat Bearings"},"date":{"value":"2026-11-09","quote":"Date: 2026-11-09"},"total":{"value":8300.5,"quote":"Total: 8,300.50"}}''',
+  '''{"invoice_number":{"value":"INV-1043","quote":"Invoice No: INV-1043"},"vendor":{"value":"Coastal Pumps","quote":"Vendor: Coastal Pumps"},"date":{"value":"2026-11-15","quote":"Date: 2026-11-15"},"total":{"value":21999.0,"quote":"Total: 21,999.00"}}''',
+  '{"sheet_name":"Invoices","file_stem":"invoices"}'
+]

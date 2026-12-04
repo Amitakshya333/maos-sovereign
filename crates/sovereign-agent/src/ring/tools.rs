@@ -1769,7 +1769,10 @@ async fn preview_undo_last(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<
     };
 
     if journal.user_id != ctx.user_id {
-        return Err(RingError::policy_denied("journal belongs to another user"));
+        return Err(RingError::not_found(
+            "journal_not_found",
+            format!("journal '{}' not found", journal.journal_id),
+        ));
     }
 
     let (_, ops) = ctx

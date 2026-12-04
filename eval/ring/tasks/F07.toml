@@ -1,0 +1,28 @@
+id = "F07"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Rename the invoice PDFs in Downloads so each name starts with 2026-11_."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "file_glob"
+pattern = "downloads:/2026-11_*INV-1041*.pdf"
+count = 1
+[[check]]
+kind = "file_glob"
+pattern = "downloads:/2026-11_*INV-1042*.pdf"
+count = 1
+[[check]]
+kind = "file_glob"
+pattern = "downloads:/2026-11_*INV-1043*.pdf"
+count = 1
+[[check]]
+kind = "file_absent"
+path = "downloads:/invoice_INV-1041.pdf"

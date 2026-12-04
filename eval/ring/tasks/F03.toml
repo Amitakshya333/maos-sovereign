@@ -1,0 +1,28 @@
+id = "F03"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Sort the files in Downloads into folders by file type."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "file_exists"
+path = "downloads:/PDF/invoice_INV-1041.pdf"
+[[check]]
+kind = "file_exists"
+path = "downloads:/Spreadsheets/Gamma_checklist.csv"
+[[check]]
+kind = "file_exists"
+path = "downloads:/Word/report_draft.docx"
+[[check]]
+kind = "file_exists"
+path = "downloads:/Images/scan_INV-1044.png"
