@@ -747,6 +747,11 @@ async fn fill_args_single_with_tokens(
     if !roots_banner.is_empty() {
         user_msg_full.push_str(&roots_banner);
     }
+    if step.tool == "extract_fields" {
+        user_msg_full.push_str(
+            "\nFor extract_fields: specify ONE shared field per attribute (e.g. {\"name\":\"invoice_total\",\"type\":\"money\"}) applied identically to all files — never separate invoice1/invoice2 fields or sum/total fields; use type 'money' or 'number' for amounts.",
+        );
+    }
     let system_prompt = if needs_paths {
         SYSTEM_ARGS_WITH_PATHS
     } else {

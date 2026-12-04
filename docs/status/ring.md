@@ -22,7 +22,7 @@
 | RING-17 | `lead` | `ring/17-eval-extract` | todo | — | — | — |
 | RING-18 | `core` | `ring/18-resume-memory-speed` | todo | — | — | — |
 | RING-19 | `core` | `ring/19-tui` | merged | `efc4090` | 2026-12-05 | tui_tests 12/12; workspace 400 passed (7 ignored); npm build 62 modules; scripted 10.11s; e2e 15/0/1; demo-rehearsal battery 19/20, rehearsal 3/3 (315.94s, 53.46s, 47.77s) |
-| RING-20 | `core` | `ring/20-redteam` | todo | — | — | — |
+| RING-20 | `core` | `ring/20-redteam` | merged | `4df895b` | 2026-12-05 | S10 25/25 (`ring_redteam` 22/22, `ring_redteam_api` 3/3) + 4 fixes (`RT-12`, `RT-14`, `RT-15`, `RT-20`); workspace 427 passed (7 ignored); npm build 62 modules; scripted 10.69s; e2e 15/0/1; demo-rehearsal battery 19/20, rehearsal 3/3 (261.43s, 80.21s, 62.75s); 3 safety `rg` scans clean; `-Filter security` deferred until `RING-17` lands `S01..S06` |
 | RING-21 | `ingest` | `ring/21-ci-platforms` | merged | `24e497d` | 2026-12-04 | CI Run `47389933782` 12/12 green (`Rust` 3/3, `Web GUI` 3/3, `Desktop shell` 3/3, `Ring eval scripted` 3/3); desktop tests & offline installer/packaging scripts verified |
 | RING-22 | `lead` | `ring/22-release` | todo | — | — | — |
 
@@ -38,3 +38,4 @@
 - **`A01` extract follow-up (`main` post-`RING-19`)**: replaced colliding `$12,450.00` example in `SYSTEM_EXTRACT` with `495.5` / `"Amount: 495.50"`, added shared-field guidance on `extract_fields` (`fields` schema + `format_plan_catalogue`) so child calls extract a single shared `invoice_total` column rather than per-file columns.
 - **Child budget prompt compaction + `prep/ring-22-docs` merge (`97b5c81`)**: compacted `step_outputs_summary` (1-line handle-registration summary for `search_files`/`list_dir` and `600`-char clip for non-search steps) and removed duplicate filename formatting in `Available files:` (`executor.rs`), preserving `ChildBudget` limits while letting multi-step `A01` complete well under `3000` tokens; merged `Muse`'s `prep/ring-22-docs` (`docs/API.md` + `sovereign.example.toml` prep).
 - **`extract_fields` shared-field & numeric-type guard (`main` post-`c3a4ab3`)**: prioritized `"money"`/`"number"` first in `schema_extract_fields` (`tools.rs`), and added retry validation in `validate_args_response` (`llmcalls.rs`) rejecting per-file enumerated/sum field splits (`files > 1`) and `"type": "string"` on numeric/monetary fields so `["number", "null"]` GBNF enforces valid numbers.
+- **`extract_fields` prompt-level shared-field rule (`main` post-`RING-20`)**: appended shared-field + `'money'`/`'number'` instruction directly inside `fill_args_with_budget` `user_msg_full` (`llmcalls.rs`) because `llama.cpp` GBNF strips JSON-schema `description` strings.

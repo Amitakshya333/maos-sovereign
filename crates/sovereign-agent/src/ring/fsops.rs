@@ -779,7 +779,10 @@ pub async fn undo_journal(
         ));
     };
     if journal.user_id != user_id {
-        return Err(RingError::policy_denied("journal belongs to another user"));
+        return Err(RingError::not_found(
+            "journal_not_found",
+            format!("journal '{journal_id}' not found"),
+        ));
     }
     if !matches!(
         journal.status,
