@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use sovereign_types::{Artifact, ToolCall, XlsxSpec};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const MAX_ENUM_HANDLES: usize = 120;
@@ -59,6 +60,7 @@ pub struct SchemaCtx {
     pub tables: BTreeMap<String, StoredTable>,
     pub next_table: usize,
     pub available_roots: Vec<String>,
+    pub roots: Option<Arc<RingRoots>>,
 }
 
 impl Default for SchemaCtx {
@@ -82,6 +84,7 @@ impl SchemaCtx {
             tables: BTreeMap::new(),
             next_table: 1,
             available_roots: Vec::new(),
+            roots: None,
         }
     }
 
@@ -480,7 +483,7 @@ fn schema_list_dir(_ctx: &SchemaCtx) -> Value {
         "required": ["path"],
         "additionalProperties": false,
         "properties": {
-            "path": { "type": "string" },
+            "path": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or documents:/logs" },
             "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
             "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
         }
@@ -493,7 +496,7 @@ fn schema_search_files(_ctx: &SchemaCtx) -> Value {
         "required": ["root"],
         "additionalProperties": false,
         "properties": {
-            "root": { "type": "string" },
+            "root": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or documents:/logs" },
             "name_glob": { "type": "string", "maxLength": 80 },
             "name_contains": { "type": "string", "maxLength": 80 },
             "content_query": { "type": "string", "maxLength": 120 },
@@ -1051,6 +1054,41 @@ pub async fn preview_with_extra(
     doc_ctx: Option<&DocToolCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
     preview_with_extract(name, args, ctx, mail_ctx, doc_ctx, None).await
+}
+
+/// Reject directory args that actually point to a file or to `<existing_folder>/<missing.ext>`.
+pub fn validate_folder_vpath(roots: &RingRoots, field: &str, raw: &str) -> RingResult<()> {
+    let vp = roots.parse(raw)?;
+    let parent = match vp.rel().rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => format!("{}:/{dir}", vp.root()),
+        _ => format!("{}:/", vp.root()),
+    };
+    if let Some(abs) = roots.resolve_existing_optional(&vp)? {
+        if std::fs::symlink_metadata(&abs)
+            .map(|m| !m.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(RingError::invalid_input(format!(
+                "'{field}' must be a folder, never a file; did you mean '{parent}'?"
+            )));
+        }
+        return Ok(());
+    }
+    if vp.file_name().is_some_and(|n| n.contains('.')) {
+        if let Ok(parent_vp) = roots.parse(&parent) {
+            if let Ok(Some(pabs)) = roots.resolve_existing_optional(&parent_vp) {
+                if std::fs::symlink_metadata(&pabs)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                {
+                    return Err(RingError::invalid_input(format!(
+                        "'{field}' must be a folder, never a file; did you mean '{parent}'?"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn preview_with_extract(
@@ -2449,7 +2487,7 @@ async fn preview_reused_tool(
         .ok_or_else(|| RingError::new("unavailable", "daemon tool dependencies unavailable"))?;
 
     let call = ToolCall {
-        id: format!("ring_{name}_{}", &ctx.step_id),
+        id: format!("ring_{name}_{}", ctx.step_id),
         name: name.to_owned(),
         arguments: args.clone(),
     };
