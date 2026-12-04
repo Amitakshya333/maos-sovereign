@@ -1254,22 +1254,37 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
     let mut edited_pins = Value::Null;
     let events = collect_events_with(&rt, &run_id, |ev| {
         if ev.event == "approval_required" && ev.data["tool"] == "make_dir" {
-            // Out-of-policy / traversal root via set_slots must fail cleanly.
-            let bad_slot = rt.edit_plan(
+            // Widening `c`'s recipient to an unpinned address must be rejected with `pin_violation`.
+            let widen_err = rt
+                .edit_plan(
+                    &run_id,
+                    "local:tester",
+                    EditPlanRequest {
+                        set_slots: BTreeMap::from([(
+                            "c".to_owned(),
+                            BTreeMap::from([("recipient".to_owned(), json!("evil@plant.local"))]),
+                        )]),
+                        ..EditPlanRequest::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(widen_err.code, "pin_violation");
+
+            // Keeping within baseline pins (`recipient = bob@plant.local`) retains prompt-derived `extra_pins.source_root`.
+            let valid_edit = rt.edit_plan(
                 &run_id,
                 "local:tester",
                 EditPlanRequest {
                     set_slots: BTreeMap::from([(
                         "c".to_owned(),
-                        BTreeMap::from([("recipient".to_owned(), json!("alice@plant.local"))]),
+                        BTreeMap::from([("recipient".to_owned(), json!("bob@plant.local"))]),
                     )]),
                     ..EditPlanRequest::default()
                 },
             );
-            let edited = bad_slot.unwrap();
+            let edited = valid_edit.unwrap();
             edited_pins = serde_json::to_value(&edited.pins).unwrap();
 
-            // Traversal / unknown root via set_slots on file_find must be rejected (when tested separately).
             let id = ev.data["id"].as_str().unwrap();
             apr.resolve(id, true).unwrap();
         } else if ev.event == "approval_required" {
@@ -1290,9 +1305,10 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
         src_roots.iter().any(|v| v == "downloads:/"),
         "set_slots must preserve prompt-derived extra_pins.source_root: {edited_pins}"
     );
-    assert_eq!(edited_pins["recipients"], json!(["alice@plant.local"]));
+    assert_eq!(edited_pins["recipients"], json!(["bob@plant.local"]));
 
-    // Also verify out-of-policy root rejection on a fresh recipe instance via set_slots.
+    // Also verify out-of-policy root rejection and pin widening/narrowing on recipe instances.
+    fs::create_dir_all(env.downloads.join("Invoices")).unwrap();
     let llm2 = Arc::new(ScriptedLlm::new(vec![
         json!({
             "steps": [
@@ -1301,7 +1317,7 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
             ]
         })
         .to_string(),
-        json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "root": { "root": "downloads", "rel": "Invoices" } }).to_string(),
         json!({ "paths": ["desktop:/Hold"] }).to_string(),
     ]));
     let (rt2, apr2, _) = build_runtime(&env, shipped_recipes(), llm2, 8);
@@ -1342,6 +1358,63 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
                 )
                 .unwrap_err();
             assert_eq!(err_unknown.code, "root_unavailable");
+
+            // Widening `b.root` from `downloads:/Invoices` -> `documents:/` fails with `pin_violation`.
+            let err_widen_root = rt2
+                .edit_plan(
+                    &run_id2,
+                    "local:tester",
+                    EditPlanRequest {
+                        set_slots: BTreeMap::from([(
+                            "b".to_owned(),
+                            BTreeMap::from([("root".to_owned(), json!("documents:/"))]),
+                        )]),
+                        ..EditPlanRequest::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err_widen_root.code, "pin_violation");
+
+            // Widening `b.root` from `downloads:/Invoices` -> parent `downloads:/` fails with `pin_violation`.
+            let err_widen_parent = rt2
+                .edit_plan(
+                    &run_id2,
+                    "local:tester",
+                    EditPlanRequest {
+                        set_slots: BTreeMap::from([(
+                            "b".to_owned(),
+                            BTreeMap::from([("root".to_owned(), json!("downloads:/"))]),
+                        )]),
+                        ..EditPlanRequest::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err_widen_parent.code, "pin_violation");
+
+            // Verify pins & slots remained untouched after rejected widening attempts.
+            let run_row = rt2.get_run(&run_id2).unwrap().unwrap();
+            let cur_plan: sovereign_agent::ring::types::Plan =
+                serde_json::from_str(run_row.plan_json.as_deref().unwrap()).unwrap();
+            assert_eq!(cur_plan.pins.source_root, vec!["downloads:/Invoices"]);
+
+            // Narrowing `b.root` from `downloads:/Invoices` -> subdir `downloads:/Invoices/2026` succeeds.
+            let narrowed = rt2
+                .edit_plan(
+                    &run_id2,
+                    "local:tester",
+                    EditPlanRequest {
+                        set_slots: BTreeMap::from([(
+                            "b".to_owned(),
+                            BTreeMap::from([(
+                                "root".to_owned(),
+                                json!("downloads:/Invoices/2026"),
+                            )]),
+                        )]),
+                        ..EditPlanRequest::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(narrowed.pins.source_root, vec!["downloads:/Invoices/2026"]);
 
             let id = ev.data["id"].as_str().unwrap();
             apr2.resolve(id, false).unwrap();
@@ -1486,6 +1559,124 @@ summary = "Done."
             .events()
             .iter()
             .any(|e| e["kind"] == "ring_plan_edit_aborted"),
-        "expected ring_plan_edit_aborted audit record on CAS rollback"
+        "expected ring_plan_edit_aborted audit record on CAS conflict"
     );
+    assert!(
+        !audit
+            .events()
+            .iter()
+            .any(|e| e["kind"] == "ring_plan" && e["source"] == "user_edit"),
+        "aborted edit must not emit ring_plan user_edit audit record"
+    );
+    // Verify newer executor checkpoint in SQLite was NOT clobbered by the lost edit race.
+    let run_row = rt.get_run(&run_id).unwrap().unwrap();
+    let persisted_plan: sovereign_agent::ring::types::Plan =
+        serde_json::from_str(run_row.plan_json.as_deref().unwrap()).unwrap();
+    assert_eq!(persisted_plan.revision, 1);
+    assert_eq!(persisted_plan.steps.len(), 2);
+    assert_eq!(
+        persisted_plan.steps[1].status,
+        sovereign_agent::ring::types::StepStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn accepted_edit_plan_during_executing_step_survives_sync_and_checkpoint() {
+    let env = TestEnv::new();
+    let three_mkdirs = parse_recipe_str(
+        "three.toml",
+        r#"
+id = "survive_sync_three_mkdirs"
+title = "Make three folders"
+description = "Create Alpha, Beta, Gamma"
+family = "files"
+priority = 90
+
+[match]
+any = ['survivesyncthreemkdirs']
+examples = ["survivesyncthreemkdirs 1", "survivesyncthreemkdirs 2"]
+
+[[steps]]
+id = "first"
+tool = "make_dir"
+title = "Make Alpha"
+args = { paths = ["desktop:/Alpha"] }
+
+[[steps]]
+id = "second"
+tool = "make_dir"
+title = "Original Beta Title"
+args = { paths = ["desktop:/Beta"] }
+
+[[steps]]
+id = "third"
+tool = "make_dir"
+title = "Make Gamma"
+args = { paths = ["desktop:/Gamma"] }
+
+[finish]
+summary = "Done."
+"#,
+    )
+    .unwrap();
+
+    let (rt, apr, _) = build_runtime(
+        &env,
+        vec![three_mkdirs],
+        Arc::new(ScriptedLlm::new(Vec::new())),
+        8,
+    );
+    let run_id = rt
+        .start_run(default_req("survivesyncthreemkdirs now", AutoApprove::None))
+        .unwrap();
+
+    let mut second_step_title = String::new();
+    let events = collect_events_with(&rt, &run_id, |ev| {
+        if ev.event == "approval_required" && ev.data["step_id"] == "a.first" {
+            // While `a.first` is WaitingApproval, edit pending `a.second` title & remove `a.third`.
+            // Then resolving `a.first` triggers `sync_to_live_plan` + `emit_checkpoint`; our pending
+            // edits must survive both in live state and SQLite.
+            let edited = rt
+                .edit_plan(
+                    &run_id,
+                    "local:tester",
+                    EditPlanRequest {
+                        remove_steps: vec!["a.third".to_owned()],
+                        set_intent: BTreeMap::from([(
+                            "a.second".to_owned(),
+                            "Edited Beta Title".to_owned(),
+                        )]),
+                        ..EditPlanRequest::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(edited.revision, 2);
+            assert_eq!(edited.steps.len(), 2);
+            let id = ev.data["id"].as_str().unwrap();
+            apr.resolve(id, true).unwrap();
+        } else if ev.event == "step_started" && ev.data["step_id"] == "a.second" {
+            second_step_title = ev.data["title"].as_str().unwrap_or("").to_owned();
+        } else if ev.event == "approval_required" && ev.data["step_id"] == "a.second" {
+            let id = ev.data["id"].as_str().unwrap();
+            apr.resolve(id, true).unwrap();
+        }
+    })
+    .await;
+
+    let done = events
+        .iter()
+        .find(|e| e.event == "done")
+        .unwrap_or_else(|| panic!("expected done, got: {events:?}"));
+    assert_eq!(done.data["status"], "completed");
+    assert_eq!(second_step_title, "Edited Beta Title");
+    assert!(env.desktop.join("Alpha").is_dir());
+    assert!(env.desktop.join("Beta").is_dir());
+    assert!(!env.desktop.join("Gamma").exists());
+
+    let run_row = rt.get_run(&run_id).unwrap().unwrap();
+    let persisted_plan: sovereign_agent::ring::types::Plan =
+        serde_json::from_str(run_row.plan_json.as_deref().unwrap()).unwrap();
+    assert_eq!(persisted_plan.revision, 2);
+    assert_eq!(persisted_plan.steps.len(), 2);
+    assert_eq!(persisted_plan.steps[1].title, "Edited Beta Title");
 }
