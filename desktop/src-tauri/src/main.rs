@@ -1105,11 +1105,20 @@ mod tests {
 
     #[test]
     fn parses_data_dir_line_with_comments() {
+        // Absolute on every platform (C:/... is relative outside Windows).
+        #[cfg(windows)]
+        let want = PathBuf::from("C:/custom/data");
+        #[cfg(not(windows))]
+        let want = PathBuf::from("/custom/data");
         let tmp = std::env::temp_dir().join("maos_desktop_test_cfg.toml");
-        fs::write(&tmp, "data_dir = \"C:/custom/data\" # comment\n").unwrap();
+        fs::write(
+            &tmp,
+            format!("data_dir = \"{}\" # comment\n", want.display()),
+        )
+        .unwrap();
         let parsed = parse_data_dir_from_toml(&tmp);
         let _ = fs::remove_file(&tmp);
-        assert_eq!(parsed, Some(PathBuf::from("C:/custom/data")));
+        assert_eq!(parsed, Some(want));
     }
 
     #[test]

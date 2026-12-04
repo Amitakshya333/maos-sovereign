@@ -74,6 +74,8 @@ jobs:
   desktop:
     name: Desktop shell (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: 2
     strategy:
       fail-fast: false
       matrix:
