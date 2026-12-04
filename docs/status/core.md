@@ -14,14 +14,15 @@
   - Added `[runtime] cache_prompt: bool` (default `true`) and `[runtime] draft_model_path: Option<PathBuf>` (default `None`). Wired `cache_prompt` into `OpenAiCompatClient` / `build_request_body_with_cache` and `--spec-draft-model` into `LlamaServerSupervisor::build_llama_args` when `Some`. Added `request_body_has_cache_prompt_when_enabled` and `llama_args_include_draft_model_only_when_set` (`13/13` non-ignored passing in `llm_tests.rs`).
   - Measured `.\scripts\ring-eval.ps1 -Filter files`: **before `cache_prompt`** `5/5` pass, `p50 = 13.15s`, `mean model_calls = 2.0`; **after `cache_prompt`** `5/5` pass, `p50 = 11.19s` (`-1.96s` / `14.9%` faster), `mean model_calls = 2.0`. No `0.5B` draft GGUF exists in `%USERPROFILE%\.cache\maos-models\gguf`, so `draft_model_path` stays unset.
 - **Claims check C8.7:** Deferred cleanly post-`ring-rc1` per reconciled spec.
-- **Verification (Post-Final-Edit):**
+- **Verification (Post-Final-Edit & After Merging `origin/main` `06b97a0`):**
   - `cargo fmt --all --check` & `cargo clippy -j 2 --workspace --all-targets -- -D warnings`: pass (0 warnings).
-  - `cargo test --workspace -j 2`: `400 passed, 0 failed, 7 ignored`.
-  - `npm --prefix web-gui run build`: pass (`1.23s`).
-  - `.\scripts\ring-eval.ps1 -Scripted -SkipBuild`: pass (`9.43s`).
-  - `.\scripts\ring-eval.ps1 -Filter files -SkipBuild`: `5/5` pass (`F01`, `F02`, `F05`, `F10`, `F11`), `p50 = 11.19s`.
-  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (`sovereign chat (GPU)` skipped cleanly without `-WithGpuChat`).
-  - Pending `RING-17` merge on `main`: `R06`/`R07` live eval (`-Filter "files,R06,R07"`) and final `demo-rehearsal.ps1 -Runs 3 -LiveBattery`.
+  - `cargo test --workspace -j 2 --offline`: `403 passed, 0 failed, 7 ignored`.
+  - `npm --prefix web-gui run build`: pass (`1.27s`).
+  - `.\scripts\ring-eval.ps1 -Scripted -SkipBuild`: pass (`20.31s`).
+  - `.\scripts\ring-eval.ps1 -Filter files -SkipBuild` (pre-merge on `ring/18` commit): `5/5` pass (`F01`, `F02`, `F05`, `F10`, `F11`), `p50 = 11.19s` vs `13.15s` baseline (`-1.96s` / `14.9%`).
+  - `.\scripts\e2e.ps1` (pre-merge on `ring/18` commit): `15 PASS, 0 FAIL, 1 SKIP` (`sovereign chat (GPU)` skipped cleanly without `-WithGpuChat`).
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery` (post-merge `origin/main` `06b97a0`): **`19/20`** live battery pass (`16_calc_warning` hit `max_steps = 8`), **`3/3`** cold-boot rehearsal pass (`Run 1: 251.25s`, `Run 2: 49.93s`, `Run 3: 81.23s`, `grounded=5`, VRAM `5751–5795 -> 870–915 MB`).
+  - `R06`/`R07` live eval (`.\scripts\ring-eval.ps1 -Filter "files,R06,R07"`) **deferred until `RING-17` merges onto `main`**.
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
