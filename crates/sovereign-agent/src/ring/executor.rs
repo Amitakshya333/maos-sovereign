@@ -766,6 +766,17 @@ impl RingRuntime {
                 if live.plan.revision <= plan.revision {
                     live.plan.pins = plan.pins.clone();
                 }
+                for r in plan
+                    .pins
+                    .recipients
+                    .iter()
+                    .chain(state.extra_pins.recipients.iter())
+                {
+                    push_unique_recipient(&mut live.plan.pins.recipients, r);
+                }
+                for r in &state.extra_pins.recipients {
+                    push_unique_recipient(&mut live.extra_pins.recipients, r);
+                }
                 live.plan.revision = live.plan.revision.max(plan.revision);
 
                 for inst in &state.instances {
@@ -822,6 +833,23 @@ impl RingRuntime {
                 state.step_meta = live.step_meta.clone();
                 state.extra_pins = live.extra_pins.clone();
                 state.plan_version = live.plan_version;
+            }
+        }
+    }
+
+    fn add_live_recipient_pin(&self, run_id: &str, addr: &str) {
+        let handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(h) = handle {
+            if let Ok(mut live) = h.lock() {
+                let added_plan = push_unique_recipient(&mut live.plan.pins.recipients, addr);
+                let added_extra = push_unique_recipient(&mut live.extra_pins.recipients, addr);
+                if added_plan || added_extra {
+                    live.plan_version = live.plan_version.saturating_add(1);
+                }
             }
         }
     }
@@ -2487,14 +2515,9 @@ impl RingRuntime {
                     if let Some(rec) = schema_ctx.messages.get(msg_h) {
                         match extract_bare_email_from_header(&rec.from) {
                             Ok(bare) => {
-                                if !plan
-                                    .pins
-                                    .recipients
-                                    .iter()
-                                    .any(|r| r.eq_ignore_ascii_case(&bare))
-                                {
-                                    plan.pins.recipients.push(bare);
-                                }
+                                push_unique_recipient(&mut plan.pins.recipients, &bare);
+                                push_unique_recipient(&mut state.extra_pins.recipients, &bare);
+                                self.add_live_recipient_pin(run_id, &bare);
                             }
                             Err(e) => {
                                 pre_read_err = Some(RingError::pin_violation(format!(
@@ -6341,6 +6364,15 @@ fn build_fill_context_summary(
         }
     }
     out
+}
+
+fn push_unique_recipient(list: &mut Vec<String>, addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || list.iter().any(|r| r.eq_ignore_ascii_case(trimmed)) {
+        return false;
+    }
+    list.push(trimmed.to_owned());
+    true
 }
 
 fn risk_for_tier(tier: Tier) -> &'static str {

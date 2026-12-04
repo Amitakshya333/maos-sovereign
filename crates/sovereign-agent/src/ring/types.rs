@@ -1214,7 +1214,7 @@ pub struct ContactRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailSummaryRecord {
     pub h: String,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, default)]
     pub backend_id: String,
     pub from: String,
     pub to: Vec<String>,
