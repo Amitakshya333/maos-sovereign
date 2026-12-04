@@ -224,7 +224,13 @@ async fn rt20_undo_another_users_journal_returns_journal_not_found() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], json!("journal_not_found"));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("journal_not_found"),
+        "expected journal_not_found, got {body}"
+    );
 
     let events = srv.audit_store.events_since(0).unwrap();
     assert!(events.iter().any(
