@@ -184,6 +184,14 @@ impl IngestPipeline {
         self
     }
 
+    pub(crate) fn pdf_backend(&self) -> Option<&Arc<dyn PdfExtractor>> {
+        self.pdf.as_ref()
+    }
+
+    pub(crate) fn ocr_backend(&self) -> Option<&Arc<dyn OcrEngine>> {
+        self.ocr.as_ref()
+    }
+
     /// Ingest either a single file or recursively ingest all supported files in a directory.
     pub async fn ingest_path(&self, path: &Path, kb: &dyn KbStore) -> Result<IngestReport> {
         if is_reparse_or_symlink(path) {
@@ -625,7 +633,7 @@ impl IngestPipeline {
     }
 }
 
-fn combine_text_with_prefix(extra_text: Option<&str>, ocr_text: &str) -> String {
+pub(crate) fn combine_text_with_prefix(extra_text: Option<&str>, ocr_text: &str) -> String {
     match extra_text.map(str::trim).filter(|s| !s.is_empty()) {
         Some(prefix) if !ocr_text.trim().is_empty() => format!("{prefix}\n\n{ocr_text}"),
         Some(prefix) => prefix.to_string(),
