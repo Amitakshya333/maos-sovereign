@@ -1,0 +1,59 @@
+id = "extract_to_xlsx"
+title = "Extract fields from documents to Excel"
+description = "Read documents in a folder, extract quoted fields into a verified table, and save as an Excel spreadsheet."
+family = "extract"
+priority = 65
+
+[match]
+any = [
+  '\bextract\b.*\b(excel|xlsx|spreadsheet|fields?|invoices?|receipts?|tables?)\b',
+  '\bturn\b.*\b(invoices?|receipts?|documents?|pdfs?)\b.*\binto\b.*\b(excel|xlsx|spreadsheet)\b',
+  '\b(invoices?|receipts?)\b.*\b(excel|xlsx|spreadsheet)\b',
+]
+all = []
+none = ['\bconvert\b.*\b(table|csv)\b', '\bextract\s+table\b']
+verbs = ["extract", "export"]
+examples = [
+  "Extract the invoices in Downloads to Excel",
+  "Extract vendor and total fields from PDFs in Documents to an Excel spreadsheet",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder containing documents to extract from"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Optional substring filter for source filenames"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find documents in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = true, limit = 40 }
+
+[[steps]]
+id = "extract"
+tool = "extract_fields"
+title = "Extract requested fields from documents"
+agent = "analyst"
+fill = ["files", "fields"]
+hint = "Select the matching document handles and list the requested fields (lowercase snake_case name and type among string, number, money, date)."
+context = ["scan.files"]
+
+[[steps]]
+id = "sheet"
+tool = "table_to_xlsx"
+title = "Export extracted table to Excel"
+args = { table = "{{steps.extract.table}}", add_totals = true }
+fill = ["sheet_name", "file_stem"]
+hint = "Choose a concise sheet_name (<= 31 chars) and file_stem for the spreadsheet."
+context = ["extract.headers", "facts"]
+
+[finish]
+summary = "Extracted {{steps.extract.row_count}} document(s) into spreadsheet {{steps.sheet.path}}."
+notify = true
