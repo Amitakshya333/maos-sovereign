@@ -2065,6 +2065,7 @@ impl RingRuntime {
             allowed_bots: eligible_delegation_bots(&self.personas),
             tables: state.tables.clone(),
             next_table: state.next_table,
+            available_roots: self.roots.available_names(),
         };
 
         let today_str = Local::now().format("%Y-%m-%d").to_string();
@@ -5295,6 +5296,7 @@ impl RingRuntime {
                 allowed_bots: eligible_delegation_bots(&self.personas),
                 tables: parent_schema_ctx.tables.clone(),
                 next_table: parent_schema_ctx.next_table,
+                available_roots: self.roots.available_names(),
             };
             if inputs.is_empty() {
                 child_schema_ctx.handles = parent_schema_ctx.handles.clone();
@@ -6739,6 +6741,49 @@ async fn verify_or_retry_make_docx_args(
     substitute_and_check_docx_args(rendered_args, facts, evidence, true)
 }
 
+fn extract_placeholder_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            out.push(rest[start..start + 2 + end + 2].to_owned());
+            rest = &after[end + 2..];
+        } else {
+            out.push(rest[start..].to_owned());
+            break;
+        }
+    }
+    out
+}
+
+fn apply_docx_text_fields<F: FnMut(&mut String)>(args: &mut Value, mut f: F) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    for key in ["title", "subtitle"] {
+        if let Some(Value::String(s)) = obj.get_mut(key) {
+            f(s);
+        }
+    }
+    if let Some(Value::Array(secs)) = obj.get_mut("sections") {
+        for sec in secs {
+            if let Some(so) = sec.as_object_mut() {
+                if let Some(Value::String(h)) = so.get_mut("heading") {
+                    f(h);
+                }
+                if let Some(Value::Array(pars)) = so.get_mut("paragraphs") {
+                    for p in pars {
+                        if let Value::String(s) = p {
+                            f(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn substitute_and_check_docx_args(
     args: &mut Value,
     facts: &BTreeMap<String, String>,
@@ -6746,53 +6791,41 @@ fn substitute_and_check_docx_args(
     sanitize_on_fail: bool,
 ) -> VerifierReport {
     let mut joined = String::new();
-    let mut rewrite = |s: &mut String| {
-        if let Ok(sub) = substitute_facts(s, facts) {
-            *s = sub;
+    let mut placeholder_errors: Vec<crate::ring::UnsupportedClaim> = Vec::new();
+    apply_docx_text_fields(args, |s| {
+        match substitute_facts(s, facts) {
+            Ok(sub) => *s = sub,
+            Err(e) => {
+                let tokens = extract_placeholder_tokens(s);
+                if tokens.is_empty() {
+                    placeholder_errors.push(crate::ring::UnsupportedClaim {
+                        text: s.clone(),
+                        reason: e.message.clone(),
+                    });
+                } else {
+                    for tok in tokens {
+                        if substitute_facts(&tok, facts).is_err() {
+                            placeholder_errors.push(crate::ring::UnsupportedClaim {
+                                text: tok,
+                                reason: e.message.clone(),
+                            });
+                        }
+                    }
+                }
+            }
         }
         joined.push_str(s);
         joined.push('\n');
-    };
-    if let Some(obj) = args.as_object_mut() {
-        for key in ["title", "subtitle"] {
-            if let Some(Value::String(s)) = obj.get_mut(key) {
-                rewrite(s);
-            }
-        }
-        if let Some(Value::Array(secs)) = obj.get_mut("sections") {
-            for sec in secs {
-                if let Some(so) = sec.as_object_mut() {
-                    if let Some(Value::String(h)) = so.get_mut("heading") {
-                        rewrite(h);
-                    }
-                    if let Some(Value::Array(pars)) = so.get_mut("paragraphs") {
-                        for p in pars {
-                            if let Value::String(s) = p {
-                                rewrite(s);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let report = check_numerals(&joined, evidence);
+    });
+
+    let mut report = check_numerals(&joined, evidence);
+    report.unsupported.extend(placeholder_errors);
+    report.ok = report.unsupported.is_empty();
+
     if !report.ok && sanitize_on_fail {
-        if let Some(obj) = args.as_object_mut() {
-            if let Some(Value::Array(secs)) = obj.get_mut("sections") {
-                for sec in secs {
-                    if let Some(so) = sec.as_object_mut() {
-                        if let Some(Value::Array(pars)) = so.get_mut("paragraphs") {
-                            for p in pars {
-                                if let Value::String(s) = p {
-                                    *s = replace_unsupported_sentences(s, &report.unsupported);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        apply_docx_text_fields(args, |s| {
+            *s = replace_unsupported_sentences(s, &report.unsupported);
+        });
     }
     report
 }

@@ -514,6 +514,11 @@ pub async fn apply_batch_with_artifacts(
     store.insert_pending_journal(&journal, &op_rows)?;
 
     let exclude_set: HashSet<usize> = exclude_ops.iter().copied().collect();
+    let has_archive = batch
+        .ops
+        .iter()
+        .any(|item| matches!(item.op, FileOp::Archive { .. }));
+    let mut archive_ok = !has_archive;
     let mut applied = 0usize;
     let mut skipped = 0usize;
     let mut dirs_created = 0usize;
@@ -523,7 +528,23 @@ pub async fn apply_batch_with_artifacts(
 
     for item in &batch.ops {
         let idx = item.op.idx();
+        if matches!(item.op, FileOp::Trash { .. }) && !archive_ok {
+            let reason = "archive skipped or failed".to_owned();
+            store.update_op_status(
+                &batch.journal_id,
+                idx,
+                OpStatus::Failed,
+                None,
+                None,
+                Some(&reason),
+            )?;
+            failed.push(OpFailure { idx, reason });
+            continue;
+        }
         if abort_remaining_for_space || exclude_set.contains(&idx) || item.pre_skipped {
+            if matches!(item.op, FileOp::Archive { .. }) {
+                archive_ok = false;
+            }
             store.update_op_status(&batch.journal_id, idx, OpStatus::Skipped, None, None, None)?;
             skipped += 1;
             continue;
@@ -582,6 +603,7 @@ pub async fn apply_batch_with_artifacts(
                         None,
                     )?;
                     applied += 1;
+                    archive_ok = true;
                     moved.push(MovedEntry {
                         from: to.clone(),
                         to: to.clone(),
@@ -599,6 +621,7 @@ pub async fn apply_batch_with_artifacts(
                         Some(&reason),
                     )?;
                     failed.push(OpFailure { idx, reason });
+                    archive_ok = false;
                     abort_remaining_for_space = true;
                 }
             }

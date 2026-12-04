@@ -128,25 +128,46 @@ fn overlaps_any(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(s, e)| start < e && end > s)
 }
 
-/// Verify numerals (3+ digits, decimal point, or `%`), dates, times, and alphanumeric-hyphen
+fn list_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^[ \t]*\d+[.)][ \t]+").unwrap())
+}
+
+fn strip_leading_list_markers(s: &str) -> String {
+    list_marker_re()
+        .replace_all(s, |caps: &regex::Captures<'_>| " ".repeat(caps[0].len()))
+        .into_owned()
+}
+
+/// Verify numerals (literal C8.5: every `\d[\d,]*(\.\d+)?%?`), dates, times, and alphanumeric-hyphen
 /// identifiers in `text` against `evidence` (WORKPACKAGES RING-08 #2, CONTRACTS C8.5).
+/// Leading markdown list markers (`^\s*\d+[.)]\s+`) at line start are stripped prior to checking.
 pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
-    let ev_dates: HashSet<&str> = date_re().find_iter(evidence).map(|m| m.as_str()).collect();
-    let ev_times: HashSet<&str> = time_re().find_iter(evidence).map(|m| m.as_str()).collect();
+    let text_clean = strip_leading_list_markers(text);
+    let evidence_clean = strip_leading_list_markers(evidence);
+
+    let ev_dates: HashSet<&str> = date_re()
+        .find_iter(&evidence_clean)
+        .map(|m| m.as_str())
+        .collect();
+    let ev_times: HashSet<&str> = time_re()
+        .find_iter(&evidence_clean)
+        .map(|m| m.as_str())
+        .collect();
     let ev_ids: HashSet<&str> = id_re()
-        .find_iter(evidence)
+        .find_iter(&evidence_clean)
         .map(|m| m.as_str())
         .filter(|s| has_letter_and_digit(s))
         .collect();
     let ev_nums: HashSet<String> = num_re()
-        .find_iter(evidence)
+        .find_iter(&evidence_clean)
         .map(|m| normalize_numeral(m.as_str()))
         .collect();
 
     let mut covered: Vec<(usize, usize)> = Vec::new();
     let mut unsupported: Vec<UnsupportedClaim> = Vec::new();
 
-    for m in date_re().find_iter(text) {
+    for m in date_re().find_iter(&text_clean) {
         covered.push((m.start(), m.end()));
         if !ev_dates.contains(m.as_str()) {
             unsupported.push(UnsupportedClaim {
@@ -156,7 +177,7 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         }
     }
 
-    for m in time_re().find_iter(text) {
+    for m in time_re().find_iter(&text_clean) {
         if overlaps_any(m.start(), m.end(), &covered) {
             continue;
         }
@@ -169,7 +190,7 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         }
     }
 
-    for m in id_re().find_iter(text) {
+    for m in id_re().find_iter(&text_clean) {
         if !has_letter_and_digit(m.as_str()) || overlaps_any(m.start(), m.end(), &covered) {
             continue;
         }
@@ -182,16 +203,11 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         }
     }
 
-    for m in num_re().find_iter(text) {
+    for m in num_re().find_iter(&text_clean) {
         if overlaps_any(m.start(), m.end(), &covered) {
             continue;
         }
         let tok = m.as_str();
-        let digit_count = tok.bytes().filter(|b| b.is_ascii_digit()).count();
-        let significant = digit_count >= 3 || tok.contains('.') || tok.ends_with('%');
-        if !significant {
-            continue;
-        }
         let norm = normalize_numeral(tok);
         if !ev_nums.contains(&norm) {
             unsupported.push(UnsupportedClaim {

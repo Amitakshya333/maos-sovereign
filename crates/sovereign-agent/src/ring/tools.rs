@@ -58,6 +58,7 @@ pub struct SchemaCtx {
     pub allowed_bots: Vec<String>,
     pub tables: BTreeMap<String, StoredTable>,
     pub next_table: usize,
+    pub available_roots: Vec<String>,
 }
 
 impl Default for SchemaCtx {
@@ -80,6 +81,7 @@ impl SchemaCtx {
             allowed_bots: Vec::new(),
             tables: BTreeMap::new(),
             next_table: 1,
+            available_roots: Vec::new(),
         }
     }
 
@@ -749,8 +751,7 @@ fn schema_extract_table(ctx: &SchemaCtx) -> Value {
         "properties": {
             "file": file_ref_schema(ctx),
             "sheet_or_page": { "type": "integer", "minimum": 1 },
-            "header_hint": { "type": "string", "maxLength": 120 },
-            "table": { "type": "string", "maxLength": 80 }
+            "header_hint": { "type": "string", "maxLength": 120 }
         }
     })
 }
@@ -2727,8 +2728,6 @@ struct ExtractTableArgs {
     sheet_or_page: Option<usize>,
     #[serde(default)]
     header_hint: Option<String>,
-    #[serde(default)]
-    table: Option<String>,
 }
 
 async fn preview_extract_table(
@@ -2767,16 +2766,7 @@ async fn preview_extract_table(
         .extract_for_agent(bytes, &name, dctx.allow_vision)
         .await?;
 
-    let doc_table = if let Some(tname) = parsed.table.as_deref() {
-        extracted
-            .tables
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(tname))
-            .ok_or_else(|| {
-                RingError::not_found("not_found", format!("table '{tname}' not found in '{vp}'"))
-            })?
-            .clone()
-    } else if let Some(sp) = parsed.sheet_or_page {
+    let doc_table = if let Some(sp) = parsed.sheet_or_page {
         extracted
             .tables
             .iter()
@@ -2790,10 +2780,8 @@ async fn preview_extract_table(
             })?
             .clone()
     } else {
-        extracted
-            .tables
-            .into_iter()
-            .next()
+        // shortcut: no explicit table selector, add C6.3 amendment if evals need it
+        select_table_deterministically(extracted.tables, parsed.header_hint.as_deref())
             .ok_or_else(|| RingError::invalid_input(format!("no table found in '{vp}'")))?
     };
 
@@ -2868,6 +2856,31 @@ async fn preview_extract_table(
             source_ref: vp.as_str().to_owned(),
             step_id: ctx.step_id.to_owned(),
         }],
+    })
+}
+
+fn select_table_deterministically(
+    tables: Vec<crate::ring::types::DocTable>,
+    header_hint: Option<&str>,
+) -> Option<crate::ring::types::DocTable> {
+    if tables.len() <= 1 {
+        return tables.into_iter().next();
+    }
+    let hint_words: Vec<String> = header_hint
+        .unwrap_or("")
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|w| !w.is_empty())
+        .collect();
+    tables.into_iter().max_by_key(|t| {
+        let header_lower = t.header.join(" ").to_ascii_lowercase();
+        let name_lower = t.name.to_ascii_lowercase();
+        let hint_hits = hint_words
+            .iter()
+            .filter(|w| header_lower.contains(w.as_str()) || name_lower.contains(w.as_str()))
+            .count();
+        let area = t.rows.len().saturating_mul(t.header.len().max(1));
+        (hint_hits, area)
     })
 }
 

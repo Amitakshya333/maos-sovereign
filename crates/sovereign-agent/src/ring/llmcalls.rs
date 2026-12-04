@@ -27,7 +27,7 @@ const SYSTEM_PLAN: &str = "Break the task into at most 4 steps using only tools 
 const SYSTEM_SLOTS_PINNED: &str = "Extract only the requested pinned slot values directly from the user's prompt. Use null when the user did not specify a value. Return JSON matching the schema.";
 const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from the user's prompt and run context. Use null when unspecified. Return JSON matching the schema.";
 const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
-const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, root virtual paths (<root>:/<relative_path>, e.g. downloads:/notes.txt), and context. Return JSON matching the schema.";
+const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, real virtual root prefixes listed below (for example downloads:/notes.txt), and context. Never write placeholder text or angle brackets. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
 const SYSTEM_EXTRACT: &str = "Extract each requested field from the document text. For every field return an exact verbatim substring quote from the text where the value appears, or null if not present. Never invent or calculate values not present in the quote.";
@@ -722,10 +722,31 @@ async fn fill_args_single_with_tokens(
         "make_docx" | "email_draft" => ARGS_LONG_MAX_TOKENS,
         _ => ARGS_MAX_TOKENS,
     };
-    let needs_paths = step
-        .fill
-        .iter()
-        .any(|k| matches!(k.as_str(), "path" | "paths" | "root" | "dest" | "source"));
+    let needs_paths = step.fill.iter().any(|k| {
+        matches!(
+            k.as_str(),
+            "path" | "paths" | "root" | "dest" | "source" | "file" | "files"
+        )
+    });
+    let mut user_msg_full = user_msg;
+    let roots_banner: String = if needs_paths {
+        let roots_list = if schema_ctx.available_roots.is_empty() {
+            "downloads:/, documents:/, desktop:/, workspace:/".to_owned()
+        } else {
+            schema_ctx
+                .available_roots
+                .iter()
+                .map(|r| format!("{r}:/"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!("\nAvailable roots: {roots_list}")
+    } else {
+        String::new()
+    };
+    if !roots_banner.is_empty() {
+        user_msg_full.push_str(&roots_banner);
+    }
     let system_prompt = if needs_paths {
         SYSTEM_ARGS_WITH_PATHS
     } else {
@@ -737,7 +758,7 @@ async fn fill_args_single_with_tokens(
         ConstrainedSpec {
             schema_name: "args",
             system_prompt,
-            user_prompt: &user_msg,
+            user_prompt: &user_msg_full,
             schema,
             initial_max_tokens: max_tokens,
             budget,
@@ -747,6 +768,16 @@ async fn fill_args_single_with_tokens(
         |val| validate_args_response(val, step, schema_ctx, extra, &required_names),
     )
     .await
+}
+
+fn reject_angle_placeholder(field: &str, val: &str) -> RingResult<()> {
+    let trimmed = val.trim();
+    if trimmed.contains('<') || trimmed.contains('>') {
+        return Err(RingError::invalid_input(format!(
+            "placeholder brackets are not allowed in '{field}'; use a real handle or root like downloads:/"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_args_response(
@@ -775,8 +806,22 @@ fn validate_args_response(
         }
     }
 
+    for path_key in ["path", "root", "dest", "source", "archive"] {
+        if let Some(s) = obj.get(path_key).and_then(|v| v.as_str()) {
+            reject_angle_placeholder(path_key, s)?;
+        }
+    }
+    if let Some(paths_arr) = obj.get("paths").and_then(|v| v.as_array()) {
+        for p in paths_arr {
+            if let Some(s) = p.as_str() {
+                reject_angle_placeholder("paths", s)?;
+            }
+        }
+    }
+
     let valid_handles = schema_ctx.file_handle_enum().unwrap_or_default();
     let check_handle = |h: &str| -> RingResult<()> {
+        reject_angle_placeholder("file", h)?;
         if valid_handles.is_empty() {
             return Err(RingError::invalid_input("no file handles exist in run"));
         }
@@ -947,6 +992,7 @@ fn validate_args_response(
         }
         "read_document" | "extract_table" => {
             if let Some(file_s) = obj.get("file").and_then(|v| v.as_str()) {
+                reject_angle_placeholder("file", file_s)?;
                 if FileRef::is_handle_str(file_s) {
                     check_handle(file_s)?;
                 } else {
