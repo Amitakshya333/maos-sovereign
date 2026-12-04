@@ -1,0 +1,85 @@
+id = "weekly_report"
+title = "Generate and email a weekly report"
+description = "Read source notes, write a Word document report, verify all figures, and email it to a recipient."
+family = "report"
+priority = 75
+
+[match]
+any = [
+  '\b(weekly|monthly|status|progress)\s+report\b',
+  '\breport\b.*\b(docx|word)\b.*\b(email|send)\b',
+]
+all = []
+none = []
+verbs = ["write", "generate", "send"]
+examples = [
+  "Create the weekly report from Documents and send it to my supervisor",
+  "Generate a progress report docx from Downloads and email it to operations",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "documents:/"
+description = "Folder containing source files for the report"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Optional filename substring for source notes"
+
+[slots.recipient]
+type = "contact"
+required = true
+pin = "recipient"
+description = "Recipient name, role, or email address"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find source files in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = true, limit = 50 }
+
+[[steps]]
+id = "read"
+tool = "read_document"
+title = "Read source document"
+fill = ["file"]
+hint = "Select the source document handle for the report."
+context = ["scan.files"]
+
+[[steps]]
+id = "doc"
+tool = "make_docx"
+title = "Write formatted Word report"
+agent = "doc-writer"
+fill = ["filename", "title", "subtitle", "sections"]
+hint = "Write a structured report grounded in the document text. Always use {{fact}} placeholders or exact verified numbers; never invent figures."
+context = ["read.text", "facts"]
+
+[[steps]]
+id = "lookup"
+tool = "contacts_lookup"
+title = "Look up recipient {{slots.recipient}}"
+args = { query = "{{slots.recipient}}", limit = 5 }
+
+[[steps]]
+id = "draft"
+tool = "email_draft"
+title = "Draft email with weekly report attached"
+args = { to = ["{{slots.recipient}}"] }
+fill = ["subject", "body", "attachments"]
+hint = "Write a brief cover email and attach the generated .docx artifact."
+context = ["lookup.contacts", "facts"]
+
+[[steps]]
+id = "send"
+tool = "email_send"
+title = "Send weekly report email"
+args = { draft = "{{steps.draft.draft}}" }
+
+[finish]
+summary = "Created weekly report document and sent email to {{slots.recipient}}."
+notify = true
+learn = "contact_used"

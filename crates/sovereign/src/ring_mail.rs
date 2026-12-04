@@ -645,10 +645,8 @@ fn extract_url_host_and_port(url: &str) -> Option<(String, u16)> {
     let trimmed = url.trim();
     let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
         (80u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        (443u16, r)
     } else {
-        return None;
+        (443u16, trimmed.strip_prefix("https://")?)
     };
     let authority = rest.split('/').next()?;
     let host_port = authority.rsplit('@').next()?;

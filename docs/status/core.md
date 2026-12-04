@@ -307,4 +307,53 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
   - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`248.39s`, `60.35s`, `59.77s`).
 
+## RING-16 (`ring/16-extraction`) — DONE
+
+- **What was built:**
+  - **Document & table extraction (`crates/sovereign-agent/src/ring/extract.rs`, `crates/sovereign/src/ring_extract.rs`, `types.rs`):** Switched `RingExtract` onto `IngestPipeline::extract_document` (supporting `.docx`, `.xlsx`, `.pdf`, OCR images with `inspector`-only `< 20`-char VLM fallback, and plain-text/CSV), extended `ExtractedText` with `tables: Vec<DocTable>`, added `parse_csv_tables` in `extract.rs`, and added `TableCellValue`, `DocTable`, `StoredCell`, `StoredTable`, `RunState.tables`/`next_table`, and `FileOp::Archive` in `types.rs`.
+  - **Duplicate detection, zip archival & artifact saving (`filehost.rs`, `fsops.rs`, `tools.rs`):** Implemented `find_duplicates` (size + SHA-256 grouping, oldest `modified` / shortest-path tie-break as `keep`, registering handles), `archive_files` (journaled `OpKind::Archive` writing deflated ZIP via `zip` crate with post-write re-read verification, 500 MB input cap, non-overwriting rename conflicts, optional quarantine of originals inside the same journal, and full `undo_journal` reversal moving archive to quarantine), and extended `copy_files` to copy `artifact:/<id>` handles into approved roots (`check_batch_pins_allowing_artifacts`, `apply_with_artifacts`).
+  - **Field extraction, table extraction, Excel export & C8.5 prose verification (`llmcalls.rs`, `tools.rs`, `verify.rs`, `executor.rs`):** Added C8.4 `call_extract_fields` (per-file 4000-char clipping, `{ value, quote }` schema, `60 * fields + 60` tokens), `extract_fields` (whitespace-normalized case-insensitive quote verification, numeric/digit-in-quote check, S05 duplicate-label-distinct-value `(review)` detection, per-file `tool_call` progress events, graceful `(review)` rows on unreadable/unsupported files, and verified-only `facts` with `.sum.<col>.complete: false` when incomplete), `extract_table`, and `table_to_xlsx` (via `OfficeWriter::write_xlsx`, `TOTAL` row computed by code, `(review)` cell suffixes, and artifact registration). Added C8.5 prose verification retry + `replace_unsupported_sentences` fallback (`"I could not verify the figure; see the spreadsheet."`) shared across final `prose` answers and `make_docx`. Updated `bots/analyst.toml` (`ring_tools` += `extract_fields`, `extract_table`, `table_to_xlsx`).
+  - **Six shipped recipes (`recipes/*.toml`):** Added `extract_to_xlsx.toml`, `table_to_sheet.toml`, `doc_summary.toml`, `weekly_report.toml`, `file_dedupe.toml`, and `file_archive.toml` (16 valid shipped recipes total; `remember` arrives in RING-18).
+- **Tests added (12 passing + extended recipe count):**
+  - `crates/sovereign-agent/tests/ring_extract_tests.rs` (`12 passed, 0 failed`): `extract_fields_verified_value_becomes_typed_cell`, `extract_fields_quote_not_in_text_marks_review`, `extract_fields_value_not_inside_quote_marks_review`, `extract_fields_two_different_values_for_same_label_marks_review`, `sum_fact_uses_only_verified_cells_and_flags_incomplete`, `unsupported_file_gives_review_row_not_failure`, `extract_table_csv_facts_count_and_sum`, `table_to_xlsx_writes_total_row_computed_by_code`, `find_duplicates_keeps_oldest_as_original`, `archive_files_creates_zip_through_journal_and_undo_removes_it`, `answer_with_unsupported_numeral_is_replaced_after_one_retry`, `copy_files_from_artifact_saves_to_desktop_through_journal`.
+  - `crates/sovereign-agent/tests/ring_harness_tests.rs`: updated `all_shipped_recipes_load_and_validate` recipe count `10` -> `16` (`23 passed, 0 failed`).
+- **Acceptance measured on `ring/16-extraction`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: pass (`382 passed, 0 failed, 7 ignored` reported by `e2e.ps1`; `12/12` in `ring_extract_tests`, `23/23` in `ring_harness_tests`)
+  - `npm --prefix web-gui run build`: pass (`61 modules transformed`, built in `2.36s`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `14.01s`)
+  - `.\scripts\ring-eval.ps1 -Filter "files,email,agents"`: pass (`14/14` in `225.40s`, email `9/9` including `E04`, files `5/5`, 0 flaky)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`382 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`238.29s`, `65.29s`, `60.36s`).
+- **Gaps / notes:**
+  - Per `CONTRACTS.md` precedence over `WORKPACKAGES.md` prose: `find_duplicates` takes `"root"` and returns `"extra"` per group (plus flat `"extras"` for convenience), `archive_files` takes `{ files, archive, remove_originals }` (also accepting bare relative `.zip` names), and `table_to_xlsx` uses `{ table, sheet_name, file_stem, add_totals }` (`TOTAL` row label).
+  - Live `ring_eval` extract/report family tasks (`X`/`R`/`F06–F09`/`S`) arrive in RING-17 (`eval/ring/tasks` currently holds the 14 `files,email` tasks).
+
+### Audit Must-Fix + `A03` Root Placeholder Fixes (`ring/16-extraction`) — DONE
+
+- **What was fixed:**
+  1. **`archive_files` `remove_originals` + `exclude_ops` guard (`fsops.rs`):** `apply_batch_with_artifacts` tracks `archive_ok` across the batch; if any `FileOp::Archive` op is skipped (including via `exclude_ops`) or fails, any subsequent `FileOp::Trash` op in that journal is refused with `OpStatus::Failed` (`"archive skipped or failed"`) without touching originals.
+  2. **Literal C8.5 `check_numerals` (`verify.rs`):** Removed the `digit_count >= 3 || '.' || '%'` exemption so every `\d[\d,]*(\.\d+)?%?` token is checked; added `strip_leading_list_markers` (`(?m)^[ \t]*\d+[.)][ \t]+`) prior to matching so markdown list prefixes pass without exempting small numbers in prose or evidence. Updated `ring_api_tests::http_mail_undo_and_cancel_cancel_queued_drafts` scripted subject `"Update 2"` → `"Follow-up update"` (since the prompt contained no `"2"`).
+  3. **`make_docx` placeholder & header sanitization (`executor.rs`):** Extracted shared `apply_docx_text_fields` helper; `substitute_and_check_docx_args` records unknown/unclosed placeholder failures as `UnsupportedClaim`s (forcing `report.ok = false`) instead of swallowing errors, and `sanitize_on_fail` runs `replace_unsupported_sentences` across `title`, `subtitle`, section `heading`, and `paragraphs`.
+  4. **`extract_table` contract schema cleanup (`tools.rs`):** Removed `table` from `ExtractTableArgs` and `schema_extract_table` (`CONTRACTS` C6.3 #11 allows `{ file, sheet_or_page, header_hint }` with `additionalProperties: false`) and added `select_table_deterministically` (best `header_hint` match, else largest table).
+  5. **`A03` `<root>:/` placeholder trap (`llmcalls.rs`, `tools.rs`, `executor.rs`):** Added `SchemaCtx.available_roots` (`self.roots.available_names()`), replaced `<root>:/<relative_path>` in `SYSTEM_ARGS_WITH_PATHS` with dynamic `Available roots: downloads:/, ...` banner when `needs_paths` is true (including `"file"` and `"files"`), and added `reject_angle_placeholder` in `validate_args_response` to reject `<...>` placeholders so retry resolves cleanly.
+- **Tests added (7 new, `19 passed, 0 failed` in `ring_extract_tests.rs`):**
+  - `archive_files_remove_originals_skips_trash_when_archive_excluded`
+  - `archive_failure_before_trash_leaves_originals_intact`
+  - `check_numerals_catches_small_ungrounded_integers_and_allows_list_markers`
+  - `extract_table_rejects_table_arg_and_picks_by_hint_or_largest`
+  - `fill_args_rejects_angle_placeholder_root_and_retries_cleanly`
+  - `make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading`
+  - `make_docx_sanitizes_unclosed_placeholder`
+- **Acceptance re-verified on `ring/16-extraction` (after final test additions):**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test -p sovereign-agent --test ring_extract_tests`: pass (`19 passed, 0 failed` in `0.48s`)
+  - `cargo test --workspace -j 2`: pass (exit 0, zero failures across all workspace targets; `ring_api_tests` `16/16`, `sovereign-safety` `81/81`, `sandbox_integration` `10/10`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `8.93s`)
+  - Earlier on identical production code (`af535ab`): `npm --prefix web-gui run build` (`61 modules transformed`), `.\scripts\ring-eval.ps1 -Filter "files,email"` (`14/14` before C8.5 fix → `14/14` after C8.5 fix, `212.46s`), `.\scripts\e2e.ps1` (`15 PASS, 0 FAIL, 1 SKIP`, `387 passed, 0 failed, 7 ignored`), `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery` (Battery `19/20`, Rehearsal `3/3 PASS`).
+
+
+
 

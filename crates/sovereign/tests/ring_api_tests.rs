@@ -1033,7 +1033,7 @@ reader = "none"
         json!({ "recipient": "priya@plant.local" }).to_string(),
         json!({ "subject": "Update", "body": "P-12 complete." }).to_string(),
         json!({ "recipient": "priya@plant.local" }).to_string(),
-        json!({ "subject": "Update 2", "body": "P-12 complete." }).to_string(),
+        json!({ "subject": "Follow-up update", "body": "P-12 complete." }).to_string(),
     ]));
     let srv = spawn_daemon_with_mail("http_mail_undo_cancel", true, &mail_toml, Some(llm)).await;
     let client = reqwest::Client::new();

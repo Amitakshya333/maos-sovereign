@@ -15,6 +15,9 @@ ring_tools = [
   "list_dir",
   "kb_search",
   "verify_calculation",
+  "extract_fields",
+  "extract_table",
+  "table_to_xlsx",
 ]
 system_prompt = """
 You are Plant Analyst, an on-device industrial telemetry and compliance analyst for MAOS Sovereign.

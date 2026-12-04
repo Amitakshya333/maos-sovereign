@@ -24,18 +24,20 @@ pub use delegate::{
 };
 pub use executor::{RingRuntime, RingRuntimeConfig, StartRun};
 pub use extract::{
-    extract_plain_text_bytes, file_ext_lower, is_plain_text_ext, DocExtractor, ExtractFuture,
-    ExtractedText, PlainTextExtractor, PLAIN_TEXT_EXTENSIONS,
+    extract_plain_text_bytes, file_ext_lower, is_plain_text_ext, parse_csv_tables, DocExtractor,
+    ExtractFuture, ExtractedText, PlainTextExtractor, PLAIN_TEXT_EXTENSIONS,
 };
 pub use filehost::{sha256_file, FileHost, LocalFileHost};
 pub use fsops::{
-    apply_batch, plan_batch, purge_expired, reconcile_after_crash, undo_journal,
-    validate_entry_name, Batch, BatchApplyMeta, BatchApplyResult, BatchOpKind, BatchRequest,
-    MovedEntry, OpFailure, PlannedOp, UndoResult,
+    apply_batch, apply_batch_with_artifacts, plan_batch, plan_batch_with_artifacts, purge_expired,
+    reconcile_after_crash, undo_journal, validate_entry_name, Batch, BatchApplyMeta,
+    BatchApplyResult, BatchOpKind, BatchRequest, MovedEntry, OpFailure, PlannedOp, UndoResult,
+    MAX_ARCHIVE_INPUT_BYTES,
 };
 pub use llmcalls::{
-    call_child_report, call_child_report_with_budget, call_prose, fill_args, fill_args_with_budget,
-    fill_args_with_tokens, fill_slots, plan_child, plan_child_with_budget, ChildPlanEntry,
+    call_child_report, call_child_report_with_budget, call_extract_fields, call_prose,
+    call_prose_with_feedback, fill_args, fill_args_with_budget, fill_args_with_tokens, fill_slots,
+    plan_child, plan_child_with_budget, ChildPlanEntry, ExtractFieldClaimSpec, ExtractedFieldClaim,
 };
 pub use mail::{
     build_email_preview, extract_bare_email_from_header, normalize_thread_key,
@@ -58,22 +60,24 @@ pub use roots::RingRoots;
 pub use router::{route, Route};
 pub use store::RingStore;
 pub use tools::{
-    apply, find_tool, format_tool_output_for_model, preview, preview_with_extra, preview_with_mail,
-    DocToolCtx, MailToolCtx, PreparedAction, PreviewOutcome, RingToolSpec, SchemaCtx, ToolRunCtx,
-    RING_DOC_AND_AGENT_TOOLS, RING_FS_TOOLS, RING_MAIL_TOOLS,
+    apply, apply_with_artifacts, find_tool, format_tool_output_for_model, preview,
+    preview_with_extra, preview_with_extract, preview_with_mail, validate_folder_vpath, DocToolCtx,
+    ExtractRunCtx, MailToolCtx, PreparedAction, PreviewOutcome, RingToolSpec, SchemaCtx,
+    ToolRunCtx, RING_DOC_AND_AGENT_TOOLS, RING_FS_TOOLS, RING_MAIL_TOOLS,
 };
 pub use types::{
-    generate_prefixed_id, is_valid_root_name, now_utc_rfc3339, sanitize_display_name, AgentFinding,
-    AgentReport, AgentReportError, AppliedOp, ApprovalId, AutoApprove, ConflictPolicy,
-    ContactRecord, ContactRow, DecisionExtras, DelegationId, DoneStatus, DraftId, DraftRow,
-    DraftStatus, Effect, EmailAttachmentMeta, EmailEdits, FileMeta, FileOp, FileOpPreviewItem,
-    FileOpsCounts, FileOpsPreview, FileRecord, FileRef, FileTypeFilter, JournalId, JournalKind,
-    JournalOpRow, JournalRow, JournalStatus, MailSummaryRecord, MemoryItem, OpKind, OpOutcome,
-    OpStatus, Plan, PlanId, PlanPins, PlanSource, PlanStep, PreviewConflict, RingBotPersona,
-    RingError, RingEvent, RingResult, RootInfo, RunId, RunMode, RunRow, RunState, RunStatus,
-    SearchOutcome, SearchQuery, SearchSort, StepStatus, Taint, TaintLevel, TaintSource, Tier,
-    UndoPreview, VPath,
+    format_compact_number, generate_prefixed_id, is_valid_root_name, now_utc_rfc3339,
+    sanitize_display_name, AgentFinding, AgentReport, AgentReportError, AppliedOp, ApprovalId,
+    AutoApprove, ConflictPolicy, ContactRecord, ContactRow, DecisionExtras, DelegationId, DocTable,
+    DoneStatus, DraftId, DraftRow, DraftStatus, Effect, EmailAttachmentMeta, EmailEdits, FileMeta,
+    FileOp, FileOpPreviewItem, FileOpsCounts, FileOpsPreview, FileRecord, FileRef, FileTypeFilter,
+    JournalId, JournalKind, JournalOpRow, JournalRow, JournalStatus, MailSummaryRecord, MemoryItem,
+    OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins, PlanSource, PlanStep, PreviewConflict,
+    RingBotPersona, RingError, RingEvent, RingResult, RootInfo, RunId, RunMode, RunRow, RunState,
+    RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, StoredCell, StoredTable,
+    TableCellValue, Taint, TaintLevel, TaintSource, Tier, UndoPreview, VPath,
 };
 pub use verify::{
-    build_run_evidence, check_numerals, substitute_facts, UnsupportedClaim, VerifierReport,
+    build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
+    UnsupportedClaim, VerifierReport, UNVERIFIED_PROSE_FALLBACK,
 };

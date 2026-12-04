@@ -573,6 +573,28 @@ fn apply_sync(
                 }),
             }
         }
+        FileOp::Archive { to, sources, .. } => {
+            if sources.is_empty() {
+                return Err(RingError::invalid_input(
+                    "archive requires at least one source",
+                ));
+            }
+            let dst_abs = roots.resolve_write(to)?;
+            if fs::symlink_metadata(&dst_abs).is_ok() {
+                return Ok(OpOutcome::Conflict {
+                    reason: "archive destination already exists".into(),
+                });
+            }
+            match write_and_verify_zip(roots, &dst_abs, sources) {
+                Ok(()) => Ok(OpOutcome::Applied {
+                    dirs_created: Vec::new(),
+                }),
+                Err(e) => Ok(OpOutcome::Failed {
+                    code: e.code.to_owned(),
+                    reason: e.message,
+                }),
+            }
+        }
     }
 }
 
@@ -697,10 +719,129 @@ fn undo_sync(
                 dirs_created: Vec::new(),
             })
         }
-        OpKind::Archive | OpKind::Restore => Err(RingError::invalid_input(
-            "archive/restore undo is not implemented in this package",
+        OpKind::Archive => {
+            let Some(to) = op.to.as_ref() else {
+                return Err(RingError::internal("archive op missing destination"));
+            };
+            let dst_abs = match roots.resolve_read(to) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(OpOutcome::UndoConflict {
+                        reason: "archive file is missing".into(),
+                    });
+                }
+            };
+            if !verify_size_and_hash(&dst_abs, op.size_bytes, op.sha256.as_deref())? {
+                return Ok(OpOutcome::UndoConflict {
+                    reason: "archive file changed since creation".into(),
+                });
+            }
+            let file_name = to
+                .file_name()
+                .ok_or_else(|| RingError::internal("archive destination has no file name"))?;
+            let q_dir = quarantine_dir.join(&op.journal_id);
+            fs::create_dir_all(&q_dir).map_err(|e| map_io_err("mkdir quarantine", e))?;
+            let q_dst = q_dir.join(format!("{}__undo_{file_name}", op.idx));
+            move_file_primitive(&dst_abs, &q_dst, force_cross)?;
+            Ok(OpOutcome::Applied {
+                dirs_created: Vec::new(),
+            })
+        }
+        OpKind::Restore => Err(RingError::invalid_input(
+            "restore undo is not implemented in this package",
         )),
     }
+}
+
+fn write_and_verify_zip(roots: &RingRoots, dst_abs: &Path, sources: &[VPath]) -> RingResult<()> {
+    let mut resolved_sources = Vec::with_capacity(sources.len());
+    for src in sources {
+        let abs = roots.resolve_read(src)?;
+        let meta = fs::symlink_metadata(&abs).map_err(|e| map_io_err("stat source", e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RingError::invalid_input(format!(
+                "archive source '{src}' must be a regular file"
+            )));
+        }
+        let name = src
+            .file_name()
+            .ok_or_else(|| RingError::invalid_input(format!("source '{src}' missing file name")))?
+            .to_owned();
+        resolved_sources.push((abs, name));
+    }
+
+    let file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst_abs)
+    {
+        Ok(f) => f,
+        Err(e) => return Err(map_io_err("create archive", e)),
+    };
+
+    let write_res = (|| -> RingResult<()> {
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (abs, base_name) in &resolved_sources {
+            let entry_name = unique_zip_entry_name(base_name, &mut used_names);
+            writer
+                .start_file(&entry_name, opts)
+                .map_err(|e| RingError::io(format!("zip start_file failed: {e}")))?;
+            let mut src_f = File::open(abs).map_err(|e| map_io_err("open archive source", e))?;
+            std::io::copy(&mut src_f, &mut writer)
+                .map_err(|e| RingError::io(format!("zip write failed: {e}")))?;
+        }
+        let finished = writer
+            .finish()
+            .map_err(|e| RingError::io(format!("zip finish failed: {e}")))?;
+        finished
+            .sync_all()
+            .map_err(|e| RingError::io(format!("zip sync failed: {e}")))?;
+
+        let verify_file = File::open(dst_abs).map_err(|e| map_io_err("reopen archive", e))?;
+        let mut archive = zip::ZipArchive::new(verify_file)
+            .map_err(|e| RingError::io(format!("zip verify open failed: {e}")))?;
+        if archive.len() != resolved_sources.len() {
+            return Err(RingError::io("zip entry count verification mismatch"));
+        }
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| RingError::io(format!("zip entry read failed: {e}")))?;
+            std::io::copy(&mut entry, &mut std::io::sink())
+                .map_err(|e| RingError::io(format!("zip entry CRC verification failed: {e}")))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(dst_abs);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn unique_zip_entry_name(base: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(base.to_ascii_lowercase()) {
+        return base.to_owned();
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, e),
+        _ => (base, ""),
+    };
+    for n in 2..=1000 {
+        let candidate = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{base}_{}", used.len())
 }
 
 fn verify_size_and_hash(
