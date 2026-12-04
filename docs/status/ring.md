@@ -9,7 +9,7 @@
 | RING-04 | `core` | `ring/04-cli` | merged | `1258b39` | 2026-12-04 | ring_cli_tests 11/11 (281 total); ring --help ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-05 | `ingest` | `ring/05-overlay` | merged | `dc8dce4` | 2026-12-03 | selfCheckRingReducer + G9 smoke 1-9 PASS; web-gui build ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-06 | `ingest` | `ring/06-shell` | merged | `06b69c2` | 2026-12-04 | desktop 21/21; smoke-10 PASS vs real daemon; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
-| RING-07 | `lead` | `ring/07-eval-slice` | todo | — | — | — |
+| RING-07 | `lead` | `ring/07-eval-slice` | merged | `7569a3f` | 2026-12-04 | scripted 5/5; live slice 5/5 (p50 14.48s, p90 15.48s); CLI dry-run 14.43s, run+approve 5.17s, undo ok; Overlay 15.47s, undo ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-08 | `core` | `ring/08-mail` | todo | — | — | — |
 | RING-09 | `ingest` | `ring/09-mail-pack-gui` | todo | — | — | — |
 | RING-10 | `lead` | `ring/10-eval-mail` | todo | — | — | — |
