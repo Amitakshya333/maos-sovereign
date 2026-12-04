@@ -5,8 +5,8 @@ use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::Deserialize;
 use sovereign_agent::ring::{
-    MailAttachmentInfo, MailFuture, MailMessage, MailReader, MailSearchItem, MailSearchQuery,
-    MailTransport, OutgoingMail, RingError, RingResult,
+    verify_and_read_attachment_bytes, MailAttachmentInfo, MailFuture, MailMessage, MailReader,
+    MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail, RingError, RingResult,
 };
 use sovereign_llm::{ChildProcessGuard, ShaCacheStore};
 use sovereign_safety::load_secret;
@@ -41,6 +41,11 @@ pub fn resolve_and_check_host_cidrs(
     port: u16,
     allowed: &[IpCidr],
 ) -> RingResult<SocketAddr> {
+    let addrs = resolve_checked_addrs(host, port, allowed)?;
+    Ok(addrs[0])
+}
+
+fn resolve_checked_addrs(host: &str, port: u16, allowed: &[IpCidr]) -> RingResult<Vec<SocketAddr>> {
     if allowed.is_empty() {
         return Err(RingError::new(
             "mail_policy",
@@ -51,7 +56,7 @@ pub fn resolve_and_check_host_cidrs(
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         if allowed.iter().any(|c| c.contains(ip)) {
-            return Ok(SocketAddr::new(ip, port));
+            return Ok(vec![SocketAddr::new(ip, port)]);
         }
         return Err(RingError::new(
             "mail_policy",
@@ -85,7 +90,7 @@ pub fn resolve_and_check_host_cidrs(
             ));
         }
     }
-    Ok(addrs[0])
+    Ok(addrs)
 }
 
 pub struct MailpitSupervisor {
@@ -301,12 +306,7 @@ impl MailTransport for LettreTransport {
                 let mut multipart =
                     MultiPart::mixed().singlepart(SinglePart::plain(msg.body.clone()));
                 for att in &msg.attachments {
-                    let bytes = std::fs::read(&att.abs_path).map_err(|e| {
-                        RingError::new(
-                            "mail_send_failed",
-                            format!("failed reading attachment '{}': {e}", att.name),
-                        )
-                    })?;
+                    let bytes = verify_and_read_attachment_bytes(att)?;
                     let ctype = content_type_for_filename(&att.name);
                     multipart =
                         multipart.singlepart(Attachment::new(att.name.clone()).body(bytes, ctype));
@@ -366,19 +366,13 @@ impl MailTransport for LettreTransport {
 
 pub struct MailpitReader {
     cfg: RingMailConfig,
-    http: reqwest::Client,
     _supervisor: Option<Arc<MailpitSupervisor>>,
 }
 
 impl MailpitReader {
     pub fn new(cfg: RingMailConfig) -> RingResult<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| RingError::new("mail_unavailable", format!("reqwest init failed: {e}")))?;
         Ok(Self {
             cfg,
-            http,
             _supervisor: None,
         })
     }
@@ -388,15 +382,24 @@ impl MailpitReader {
         self
     }
 
-    fn verify_api_host(&self) -> RingResult<()> {
+    fn build_pinned_client(&self) -> RingResult<reqwest::Client> {
         let (host, port) = extract_url_host_and_port(&self.cfg.mailpit_api).ok_or_else(|| {
             RingError::new(
                 "mail_policy",
                 format!("invalid mailpit_api URL '{}'", self.cfg.mailpit_api),
             )
         })?;
-        let _ = resolve_and_check_host_cidrs(&host, port, &self.cfg.allowed_host_cidrs)?;
-        Ok(())
+        let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let addrs = resolve_checked_addrs(host_clean, port, &self.cfg.allowed_host_cidrs)?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
+        if host_clean.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(host_clean, &addrs);
+        }
+        builder
+            .build()
+            .map_err(|e| RingError::new("mail_unavailable", format!("reqwest init failed: {e}")))
     }
 
     fn base_url(&self) -> &str {
@@ -483,7 +486,7 @@ struct MailpitMessageDetail {
 impl MailReader for MailpitReader {
     fn search<'a>(&'a self, query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
         Box::pin(async move {
-            self.verify_api_host()?;
+            let http = self.build_pinned_client()?;
             let limit = query.limit.clamp(1, 20);
             let q = query.query.trim();
             let url = if q.is_empty() {
@@ -496,7 +499,7 @@ impl MailReader for MailpitReader {
                 )
             };
 
-            let resp = self.http.get(&url).send().await.map_err(|e| {
+            let resp = http.get(&url).send().await.map_err(|e| {
                 RingError::new("mail_unavailable", format!("mailpit request failed: {e}"))
             })?;
             if !resp.status().is_success() {
@@ -549,13 +552,13 @@ impl MailReader for MailpitReader {
 
     fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
         Box::pin(async move {
-            self.verify_api_host()?;
+            let http = self.build_pinned_client()?;
             let url = format!(
                 "{}/api/v1/message/{}",
                 self.base_url(),
                 crate::tui::client::encode_query_component(backend_id)
             );
-            let resp = self.http.get(&url).send().await.map_err(|e| {
+            let resp = http.get(&url).send().await.map_err(|e| {
                 RingError::new("mail_unavailable", format!("mailpit read failed: {e}"))
             })?;
             if !resp.status().is_success() {
