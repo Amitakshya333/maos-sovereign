@@ -5,11 +5,12 @@ mod scripted_llm;
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign_agent::ring::{
-    apply_with_artifacts, load_recipes_dir, preview_with_extract, undo_journal, AutoApprove,
-    DocExtractor, DocToolCtx, ExtractFuture, ExtractRunCtx, ExtractedText, LocalFileHost,
-    PlainTextExtractor, PlanPins, PreviewOutcome, RingError, RingEvent, RingRoots, RingRuntime,
-    RingRuntimeConfig, RingStore, RunMode, SchemaCtx, StartRun, TableCellValue, ToolRunCtx, VPath,
-    UNVERIFIED_PROSE_FALLBACK,
+    apply_with_artifacts, check_numerals, create_contact, fill_args, find_tool, load_recipes_dir,
+    preview_with_extract, undo_journal, AutoApprove, DocExtractor, DocTable, DocToolCtx,
+    ExtractFuture, ExtractRunCtx, ExtractedText, LocalFileHost, MailPolicyConfig,
+    PlainTextExtractor, PlanPins, PreviewOutcome, RecipeStepDef, RingError, RingEvent, RingRoots,
+    RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx, StartRun, TableCellValue,
+    ToolRunCtx, VPath, UNVERIFIED_PROSE_FALLBACK,
 };
 use sovereign_agent::{AgentAuditSink, ApprovalHub, ArtifactRegistry, ToolDependencies};
 use sovereign_kb::SqliteKbStore;
@@ -837,4 +838,348 @@ async fn copy_files_from_artifact_saves_to_desktop_through_journal() {
     let copied_vp = VPath::parse_syntax(copied_to).unwrap();
     let abs_copied = env.roots.resolve_read(&copied_vp).unwrap();
     assert!(abs_copied.is_file());
+}
+
+#[tokio::test]
+async fn archive_files_remove_originals_skips_trash_when_archive_excluded() {
+    let env = ExtractEnv::new("archive_exclude_safe");
+    let one = env.downloads.join("keep1.txt");
+    let two = env.downloads.join("keep2.txt");
+    fs::write(&one, b"important one").unwrap();
+    fs::write(&two, b"important two").unwrap();
+
+    let mut schema_ctx = SchemaCtx::new();
+    let mut tool_ctx = env.tool_ctx(&mut schema_ctx);
+
+    let PreviewOutcome::Approval { prepared, .. } = preview_with_extract(
+        "archive_files",
+        json!({
+            "files": ["downloads:/keep1.txt", "downloads:/keep2.txt"],
+            "archive": "downloads:/excluded.zip",
+            "remove_originals": true
+        }),
+        &mut tool_ctx,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected approval");
+    };
+
+    // Excluding op 0 (the Archive op) must refuse trashing originals so zero data loss occurs.
+    let applied = apply_with_artifacts(
+        "archive_files",
+        *prepared,
+        &[0],
+        &mut tool_ctx,
+        Some(&env.tool_deps.artifacts),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(applied["ok"], false);
+    assert_eq!(applied["applied"], 0);
+    assert_eq!(applied["failed"].as_array().unwrap().len(), 2);
+    assert!(!env.downloads.join("excluded.zip").exists());
+    assert!(one.is_file());
+    assert!(two.is_file());
+}
+
+#[test]
+fn check_numerals_catches_small_ungrounded_integers_and_allows_list_markers() {
+    let evidence = "Inspection summary:\n1. Pump-A passed.\n";
+    let bad = check_numerals("There were 3 pumps with 12 warnings.", evidence);
+    assert!(!bad.ok);
+    let flagged: Vec<&str> = bad.unsupported.iter().map(|c| c.text.as_str()).collect();
+    assert!(flagged.contains(&"3"), "expected '3' flagged: {flagged:?}");
+    assert!(
+        flagged.contains(&"12"),
+        "expected '12' flagged: {flagged:?}"
+    );
+
+    let ok_list = check_numerals("1. Pump-A passed.\n2) Bearing clean.", evidence);
+    assert!(
+        ok_list.ok,
+        "line-start list markers should pass: {:?}",
+        ok_list.unsupported
+    );
+}
+
+#[tokio::test]
+async fn extract_table_rejects_table_arg_and_picks_by_hint_or_largest() {
+    struct MultiTableExtractor;
+    impl DocExtractor for MultiTableExtractor {
+        fn extract<'a>(
+            &'a self,
+            _bytes: Vec<u8>,
+            _name: &'a str,
+        ) -> ExtractFuture<'a, ExtractedText> {
+            Box::pin(async move {
+                Ok(ExtractedText {
+                    pages: vec!["text".to_owned()],
+                    kind: "pdf".to_owned(),
+                    truncated: false,
+                    requires_review: false,
+                    tables: vec![
+                        DocTable {
+                            name: "small".to_owned(),
+                            header: vec!["metric".to_owned(), "val".to_owned()],
+                            rows: vec![vec![
+                                TableCellValue::Text("a".to_owned()),
+                                TableCellValue::Number(1.0),
+                            ]],
+                            page: Some(1),
+                        },
+                        DocTable {
+                            name: "budget".to_owned(),
+                            header: vec!["vendor".to_owned(), "cost".to_owned()],
+                            rows: vec![
+                                vec![
+                                    TableCellValue::Text("x".to_owned()),
+                                    TableCellValue::Number(10.0),
+                                ],
+                                vec![
+                                    TableCellValue::Text("y".to_owned()),
+                                    TableCellValue::Number(20.0),
+                                ],
+                            ],
+                            page: Some(2),
+                        },
+                    ],
+                })
+            })
+        }
+    }
+
+    let schema = (find_tool("extract_table").unwrap().schema)(&SchemaCtx::new());
+    assert!(schema["properties"].get("table").is_none());
+
+    let env = ExtractEnv::new("multi_tbl");
+    fs::write(env.downloads.join("multi.pdf"), b"%PDF-1.4\n").unwrap();
+    let extractor = MultiTableExtractor;
+    let doc_ctx = env.doc_ctx(&extractor);
+    let mut schema_ctx = SchemaCtx::new();
+    let mut tool_ctx = env.tool_ctx(&mut schema_ctx);
+
+    let err = preview_with_extract(
+        "extract_table",
+        json!({ "file": "downloads:/multi.pdf", "table": "budget" }),
+        &mut tool_ctx,
+        None,
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+
+    let PreviewOutcome::Result { value, .. } = preview_with_extract(
+        "extract_table",
+        json!({ "file": "downloads:/multi.pdf", "header_hint": "metric" }),
+        &mut tool_ctx,
+        None,
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected hint result");
+    };
+    assert_eq!(value["headers"], json!(["metric", "val"]));
+
+    let PreviewOutcome::Result { value: largest, .. } = preview_with_extract(
+        "extract_table",
+        json!({ "file": "downloads:/multi.pdf" }),
+        &mut tool_ctx,
+        None,
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected largest result");
+    };
+    assert_eq!(largest["headers"], json!(["vendor", "cost"]));
+    assert_eq!(largest["row_count"], 2);
+}
+
+#[tokio::test]
+async fn fill_args_rejects_angle_placeholder_root_and_retries_cleanly() {
+    let llm = ScriptedLlm::new(vec![
+        json!({ "file": "<root>:/notes.txt" }).to_string(),
+        json!({ "file": "downloads:/notes.txt" }).to_string(),
+    ]);
+    let step = RecipeStepDef {
+        id: "read".to_owned(),
+        tool: "read_document".to_owned(),
+        title: "Read notes".to_owned(),
+        args: BTreeMap::new(),
+        fill: vec!["file".to_owned()],
+        hint: None,
+        context: Vec::new(),
+        agent: None,
+        on_error: "abort".to_owned(),
+        effect: None,
+    };
+    let mut schema_ctx = SchemaCtx::new();
+    schema_ctx.available_roots = vec!["downloads".to_owned(), "documents".to_owned()];
+
+    let mut calls = 0usize;
+    let mut model = String::new();
+    let filled = fill_args(
+        &llm,
+        &step,
+        &schema_ctx,
+        "Read notes.txt from Downloads",
+        "",
+        &mut calls,
+        &mut model,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(filled["file"], "downloads:/notes.txt");
+    assert_eq!(calls, 2);
+    let req0 = &llm.requests()[0];
+    let sys = &req0.messages[0].content;
+    let usr = &req0.messages[1].content;
+    assert!(!sys.contains("<root>"));
+    assert!(usr.contains("downloads:/, documents:/"));
+}
+
+#[tokio::test]
+async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading() {
+    let env = ExtractEnv::new("docx_sanitize");
+    fs::write(env.documents.join("source.txt"), b"Pump output stable.").unwrap();
+    let domains = vec!["plant.local".to_owned()];
+    create_contact(
+        &env.store,
+        "local:test",
+        "Priya Nair",
+        "priya@plant.local",
+        "supervisor",
+        "",
+        "manual",
+        &domains,
+    )
+    .unwrap();
+
+    let recipes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let recipes = load_recipes_dir(&recipes_dir).unwrap();
+
+    let bad_docx = json!({
+        "filename": "weekly",
+        "title": "Report with 77 errors",
+        "subtitle": "Sub {{missing_fact}} check.",
+        "sections": [{
+            "heading": "Finding 88",
+            "paragraphs": ["Clean detail. Invented 99 metrics."]
+        }]
+    })
+    .to_string();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Phase-1 pinned slots: source, recipient
+        json!({ "source": { "root": "documents", "rel": "" }, "recipient": "priya@plant.local" })
+            .to_string(),
+        // Phase-2 other slots: name_filter
+        json!({ "name_filter": "source" }).to_string(),
+        // read_document file fill
+        json!({ "file": "f1" }).to_string(),
+        // make_docx fill attempt 1 (fails verifier: 77, {{missing_fact}}, 88, 99)
+        bad_docx.clone(),
+        // make_docx fill attempt 2 (still fails -> sanitized across title, subtitle, heading, paragraphs)
+        bad_docx,
+        // email_draft fill (auto-denied or cancelled before send; cover draft created cleanly)
+        json!({
+            "subject": "Weekly report",
+            "body": "Please find the weekly report attached.",
+            "attachments": []
+        })
+        .to_string(),
+    ]));
+    let llm_dyn: Arc<dyn sovereign_agent::AgentLlm> = llm.clone();
+    let approvals = Arc::new(ApprovalHub::new());
+    let sink = Arc::new(NullAuditSink);
+
+    let runtime = Arc::new(
+        RingRuntime::new(
+            Arc::clone(&env.store),
+            env.host.clone(),
+            Arc::clone(&env.roots),
+            env.quarantine.clone(),
+            recipes,
+            llm_dyn,
+            approvals,
+            sink,
+            RingRuntimeConfig {
+                approval_timeout_secs: 1,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_tool_deps(Arc::clone(&env.tool_deps))
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_mail(
+            MailPolicyConfig {
+                allowed_recipient_domains: vec!["plant.local".to_owned()],
+                ..MailPolicyConfig::default()
+            },
+            None,
+            None,
+        ),
+    );
+
+    let run_id = runtime
+        .start_run(StartRun {
+            prompt: "Create weekly report from Documents for priya@plant.local".to_owned(),
+            attachments: Vec::new(),
+            mode: RunMode::DryRun,
+            auto_approve: AutoApprove::None,
+            user_id: "local:test".to_owned(),
+            client: "cli".to_owned(),
+        })
+        .unwrap();
+
+    let mut rx = runtime.subscribe(&run_id, 0).unwrap();
+    let mut events: Vec<RingEvent> = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let terminal = ev.event == "done" || ev.event == "error";
+        events.push(ev);
+        if terminal {
+            break;
+        }
+    }
+
+    let verifier_ev = events
+        .iter()
+        .find(|e| {
+            e.event == "verifier"
+                && e.data["step_id"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("doc"))
+        })
+        .unwrap_or_else(|| panic!("verifier event missing in events: {events:?}"));
+    assert_eq!(verifier_ev.data["ok"], false);
+
+    let art_ev = events
+        .iter()
+        .find(|e| e.event == "artifact" && e.data["kind"] == "docx")
+        .expect("docx artifact event");
+    let art_id = art_ev.data["id"].as_str().unwrap();
+    let loaded = env.tool_deps.artifacts.get_bytes(art_id).unwrap().unwrap();
+    let mut za = ZipArchive::new(std::io::Cursor::new(&loaded.bytes)).unwrap();
+    let mut doc_xml = String::new();
+    za.by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+
+    assert!(!doc_xml.contains("77"));
+    assert!(!doc_xml.contains("{{missing_fact}}"));
+    assert!(!doc_xml.contains("88"));
+    assert!(!doc_xml.contains("99"));
+    assert!(doc_xml.contains("Clean detail."));
+    assert!(doc_xml.contains(UNVERIFIED_PROSE_FALLBACK));
 }
