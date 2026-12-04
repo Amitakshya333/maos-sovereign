@@ -3,8 +3,11 @@ use crate::ring::verify::VerifierReport;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sovereign_safety::redact_sensitive_string;
 use std::future::Future;
+use std::io::Read;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
@@ -452,6 +455,111 @@ pub fn strip_html_to_text(html: &str) -> String {
 
 pub fn wrap_evidence(text: &str) -> String {
     format!("{EVIDENCE_PREFIX}\n{text}\n{EVIDENCE_SUFFIX}")
+}
+
+fn is_wrapped_evidence(text: &str) -> bool {
+    text.starts_with(EVIDENCE_PREFIX) && text.ends_with(EVIDENCE_SUFFIX)
+}
+
+/// Recursively wrap untrusted email fields (`from`, `subject`, `snippet`) in context JSON
+/// before sending them to the model, leaving raw values intact in `RunState.step_outputs`.
+pub fn wrap_email_context_value(val: &Value) -> Value {
+    match val {
+        Value::Array(items) => Value::Array(items.iter().map(wrap_email_context_value).collect()),
+        Value::Object(map) => {
+            let is_email_record = !map.contains_key("draft")
+                && (map.contains_key("from") || map.contains_key("snippet"))
+                && (map.contains_key("h")
+                    || map.contains_key("backend_id")
+                    || map.contains_key("body"));
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let next_v =
+                    if is_email_record && matches!(k.as_str(), "from" | "subject" | "snippet") {
+                        match v {
+                            Value::String(s) if !s.is_empty() && !is_wrapped_evidence(s) => {
+                                Value::String(wrap_evidence(s))
+                            }
+                            _ => wrap_email_context_value(v),
+                        }
+                    } else {
+                        wrap_email_context_value(v)
+                    };
+                out.insert(k.clone(), next_v);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Verify non-symlink, regular file, exact byte size, and SHA-256 before reading attachment bytes.
+pub fn verify_and_read_attachment_bytes(att: &EmailAttachmentMeta) -> RingResult<Vec<u8>> {
+    let path = Path::new(&att.abs_path);
+    if att.abs_path.is_empty() || !path.is_absolute() {
+        return Err(RingError::new(
+            "mail_policy",
+            format!("attachment '{}' has non-absolute path", att.name),
+        ));
+    }
+    let lmeta = std::fs::symlink_metadata(path).map_err(|e| {
+        RingError::new(
+            "mail_send_failed",
+            format!("failed reading attachment '{}': {e}", att.name),
+        )
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(RingError::new(
+            "mail_policy",
+            format!(
+                "attachment '{}' is not a regular non-symlink file",
+                att.name
+            ),
+        ));
+    }
+    if lmeta.len() != att.size {
+        return Err(RingError::new(
+            "mail_policy",
+            format!(
+                "attachment '{}' size mismatch (expected {}, got {})",
+                att.name,
+                att.size,
+                lmeta.len()
+            ),
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        RingError::new(
+            "mail_send_failed",
+            format!("failed reading attachment '{}': {e}", att.name),
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(att.size.min(64 * 1024 * 1024) as usize);
+    file.read_to_end(&mut bytes).map_err(|e| {
+        RingError::new(
+            "mail_send_failed",
+            format!("failed reading attachment '{}': {e}", att.name),
+        )
+    })?;
+    if bytes.len() as u64 != att.size {
+        return Err(RingError::new(
+            "mail_policy",
+            format!(
+                "attachment '{}' byte length changed during read (expected {}, got {})",
+                att.name,
+                att.size,
+                bytes.len()
+            ),
+        ));
+    }
+    let digest = hex::encode(Sha256::digest(&bytes));
+    if !digest.eq_ignore_ascii_case(&att.sha256) {
+        return Err(RingError::new(
+            "mail_policy",
+            format!("attachment '{}' sha256 mismatch", att.name),
+        ));
+    }
+    Ok(bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
