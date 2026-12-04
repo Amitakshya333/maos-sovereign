@@ -23,7 +23,7 @@
 | RING-18 | `core` | `ring/18-resume-memory-speed` | todo | — | — | — |
 | RING-19 | `core` | `ring/19-tui` | todo | — | — | — |
 | RING-20 | `core` | `ring/20-redteam` | todo | — | — | — |
-| RING-21 | `ingest` | `ring/21-ci-platforms` | todo | — | — | — |
+| RING-21 | `ingest` | `ring/21-ci-platforms` | merged | `24e497d` | 2026-12-04 | CI Run `47389933782` 12/12 green (`Rust` 3/3, `Web GUI` 3/3, `Desktop shell` 3/3, `Ring eval scripted` 3/3); desktop tests & offline installer/packaging scripts verified |
 | RING-22 | `lead` | `ring/22-release` | todo | — | — | — |
 
 ## Architect Rulings & Approved Exceptions Log
