@@ -6,6 +6,7 @@ pub mod audit;
 pub mod bots;
 pub mod config;
 pub mod ring_api;
+pub mod ring_cli;
 pub mod server;
 pub mod services;
 pub mod tui;

@@ -7,6 +7,7 @@ mod verify_pack;
 use clap::{Parser, Subcommand};
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
+use sovereign::ring_cli::{run_ring_cli, RingArgs};
 use sovereign::server::{format_ingest_summary, run_daemon};
 use sovereign::services::{
     build_app_services, build_gpu_coordinator, build_ingest_pipeline,
@@ -125,6 +126,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Run the MAOS Ring autonomous agent (plan, act, approve, undo) against the local daemon.
+    Ring(RingArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -277,6 +280,7 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Ring(args) => run_ring_cli(cfg, args).await,
         Commands::VerifyPack { .. } => unreachable!("handled above"),
     }
 }

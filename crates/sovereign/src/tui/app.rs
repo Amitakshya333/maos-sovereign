@@ -223,7 +223,7 @@ pub async fn run_tui(cfg: SovereignConfig, opts: TuiOptions) -> Result<()> {
     result
 }
 
-async fn connect_or_start_daemon(
+pub(crate) async fn connect_or_start_daemon(
     cfg: &SovereignConfig,
     opts: &TuiOptions,
 ) -> Result<(TuiDaemonClient, Option<EmbeddedDaemon>)> {
