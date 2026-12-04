@@ -1,20 +1,28 @@
 use crate::approval::{ApprovalHub, ApprovalOutcome, CancelSignal};
+use crate::artifacts::ArtifactRegistry;
 use crate::loop_runner::{AgentAuditSink, AgentLlm};
 use crate::ring::fsops::{self, undo_journal, UndoResult};
 use crate::ring::llmcalls::{call_prose, fill_args, fill_slots};
+use crate::ring::mail::{
+    extract_bare_email_from_header, MailPolicyConfig, MailReader, MailTransport, OutgoingMail,
+};
+use crate::ring::memory::{resolve_contact_words, ContactResolution};
 use crate::ring::policy::tier_for_recipe_step;
 use crate::ring::recipe::{render_args_map, render_string, Recipe, SlotDef, TemplateCtx};
 use crate::ring::roots::RingRoots;
 use crate::ring::router::{route, Route};
 use crate::ring::store::RingStore;
 use crate::ring::tools::{
-    find_tool, preview, PreparedAction, PreviewOutcome, SchemaCtx, ToolRunCtx,
+    find_tool, preview, preview_with_mail, recheck_and_prepare_edited_draft, MailToolCtx,
+    PreparedAction, PreviewOutcome, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
-    now_utc_rfc3339, ApprovalId, AutoApprove, DecisionExtras, DoneStatus, Effect, JournalRow, Plan,
-    PlanId, PlanPins, PlanSource, PlanStep, RingError, RingEvent, RingResult, RunId, RunMode,
-    RunRow, RunState, RunStatus, StepStatus, Tier,
+    now_utc_rfc3339, ApprovalId, AutoApprove, DecisionExtras, DoneStatus, DraftStatus, Effect,
+    JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanPins, PlanSource,
+    PlanStep, RingError, RingEvent, RingResult, RunId, RunMode, RunRow, RunState, RunStatus,
+    StepStatus, Tier,
 };
+use crate::ring::verify::build_run_evidence;
 use crate::ring::FileHost;
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
@@ -25,7 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 
 #[derive(Debug, Clone)]
 pub struct RingRuntimeConfig {
@@ -56,6 +64,13 @@ pub struct StartRun {
     pub client: String,
 }
 
+struct QueuedSendHandle {
+    run_id: String,
+    draft_id: String,
+    notify: Arc<Notify>,
+    cancelled_reason: Arc<Mutex<Option<String>>>,
+}
+
 pub struct RingRuntime {
     pub store: Arc<RingStore>,
     pub host: Arc<dyn FileHost>,
@@ -66,9 +81,14 @@ pub struct RingRuntime {
     pub approvals: Arc<ApprovalHub>,
     pub audit: Arc<dyn AgentAuditSink>,
     pub config: RingRuntimeConfig,
+    pub mail_config: MailPolicyConfig,
+    pub mail_transport: Option<Arc<dyn MailTransport>>,
+    pub mail_reader: Option<Arc<dyn MailReader>>,
+    pub artifacts: Option<Arc<ArtifactRegistry>>,
     broadcasters: Mutex<HashMap<String, broadcast::Sender<RingEvent>>>,
     cancel_signals: Mutex<HashMap<String, CancelSignal>>,
     decision_extras: Mutex<HashMap<String, DecisionExtras>>,
+    queued_sends: Mutex<HashMap<String, QueuedSendHandle>>,
 }
 
 impl RingRuntime {
@@ -94,10 +114,32 @@ impl RingRuntime {
             approvals,
             audit,
             config,
+            mail_config: MailPolicyConfig::default(),
+            mail_transport: None,
+            mail_reader: None,
+            artifacts: None,
             broadcasters: Mutex::new(HashMap::new()),
             cancel_signals: Mutex::new(HashMap::new()),
             decision_extras: Mutex::new(HashMap::new()),
+            queued_sends: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_mail(
+        mut self,
+        mail_config: MailPolicyConfig,
+        mail_transport: Option<Arc<dyn MailTransport>>,
+        mail_reader: Option<Arc<dyn MailReader>>,
+    ) -> Self {
+        self.mail_config = mail_config;
+        self.mail_transport = mail_transport;
+        self.mail_reader = mail_reader;
+        self
+    }
+
+    pub fn with_artifacts(mut self, artifacts: Arc<ArtifactRegistry>) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
 
     pub async fn startup(&self) -> RingResult<()> {
@@ -111,6 +153,17 @@ impl RingRuntime {
                     "client": run.client,
                 }));
             }
+        }
+        let cancelled_drafts = self.store.cancel_queued_drafts_on_startup()?;
+        for draft in cancelled_drafts {
+            let _ = self.audit.record_event(json!({
+                "kind": "ring_mail_cancelled",
+                "run_id": draft.run_id,
+                "user": draft.user_id,
+                "client": "daemon",
+                "draft_id": draft.draft_id,
+                "reason": "daemon_restart",
+            }));
         }
         fsops::reconcile_after_crash(self.host.as_ref(), &self.store, &self.quarantine_dir).await?;
         fsops::purge_expired(
@@ -154,6 +207,7 @@ impl RingRuntime {
         let now = now_utc_rfc3339();
         let state_json = serde_json::to_string(&RunState {
             model_used: self.config.default_model_name.clone(),
+            user_attachments: req.attachments.clone(),
             ..RunState::default()
         })
         .map_err(|e| RingError::internal(format!("failed serializing initial state: {e}")))?;
@@ -267,6 +321,8 @@ impl RingRuntime {
             ));
         }
 
+        self.cancel_queued_sends_for_run(run_id, &run.user_id, &run.client, "run_cancelled")?;
+
         if let Ok(guard) = self.cancel_signals.lock() {
             if let Some(sig) = guard.get(run_id) {
                 sig.cancel();
@@ -289,6 +345,39 @@ impl RingRuntime {
             Some("Run cancelled."),
             Some(&now_utc_rfc3339()),
         )?;
+        Ok(())
+    }
+
+    fn cancel_queued_sends_for_run(
+        &self,
+        run_id: &str,
+        user_id: &str,
+        client: &str,
+        reason: &str,
+    ) -> RingResult<()> {
+        if let Ok(guard) = self.queued_sends.lock() {
+            for handle in guard.values() {
+                if handle.run_id == run_id {
+                    if let Ok(mut r) = handle.cancelled_reason.lock() {
+                        if r.is_none() {
+                            *r = Some(reason.to_owned());
+                        }
+                    }
+                    handle.notify.notify_waiters();
+                }
+            }
+        }
+        let cancelled = self.store.cancel_queued_drafts_for_run(run_id)?;
+        for draft in cancelled {
+            let _ = self.audit.record_event(json!({
+                "kind": "ring_mail_cancelled",
+                "run_id": run_id,
+                "user": user_id,
+                "client": client,
+                "draft_id": draft.draft_id,
+                "reason": reason,
+            }));
+        }
         Ok(())
     }
 
@@ -355,6 +444,94 @@ impl RingRuntime {
     }
 
     pub async fn undo(&self, journal_id: &str, user_id: &str) -> RingResult<UndoResult> {
+        let Some((journal, _)) = self.store.load_journal(journal_id)? else {
+            return Err(RingError::not_found(
+                "journal_not_found",
+                format!("journal '{journal_id}' not found"),
+            ));
+        };
+        if journal.user_id != user_id {
+            return Err(RingError::policy_denied("journal belongs to another user"));
+        }
+
+        if journal.kind == JournalKind::Email {
+            if journal.status != JournalStatus::Applied {
+                return Err(RingError::new(
+                    "not_undoable",
+                    "email send window has already closed",
+                ));
+            }
+            let handle_parts = self.queued_sends.lock().ok().and_then(|g| {
+                g.get(journal_id).map(|h| {
+                    (
+                        h.run_id.clone(),
+                        h.draft_id.clone(),
+                        Arc::clone(&h.notify),
+                        Arc::clone(&h.cancelled_reason),
+                    )
+                })
+            });
+            let Some((run_id, draft_id, notify, cancelled_reason)) = handle_parts else {
+                let _ =
+                    self.store
+                        .finalize_journal_status(journal_id, JournalStatus::Expired, None);
+                return Err(RingError::new(
+                    "not_undoable",
+                    "email send window has already closed",
+                ));
+            };
+
+            if let Ok(mut r) = cancelled_reason.lock() {
+                if r.is_none() {
+                    *r = Some("user_undo".to_owned());
+                }
+            }
+            let transitioned = self.store.transition_queued_draft_to_cancelled(&draft_id)?;
+            if !transitioned {
+                let _ =
+                    self.store
+                        .finalize_journal_status(journal_id, JournalStatus::Expired, None);
+                return Err(RingError::new(
+                    "not_undoable",
+                    "email is already being sent or cancelled",
+                ));
+            }
+
+            let now = now_utc_rfc3339();
+            self.store
+                .finalize_journal_status(journal_id, JournalStatus::Undone, Some(&now))?;
+            notify.notify_waiters();
+
+            self.audit
+                .record_event(json!({
+                    "kind": "ring_mail_cancelled",
+                    "run_id": run_id,
+                    "user": user_id,
+                    "client": "api",
+                    "draft_id": draft_id,
+                    "reason": "user_undo",
+                }))
+                .map_err(RingError::from)?;
+            self.audit
+                .record_event(json!({
+                    "kind": "ring_undo",
+                    "run_id": run_id,
+                    "user": user_id,
+                    "client": "api",
+                    "journal_id": journal_id,
+                    "undone": 1,
+                    "failed_count": 0,
+                }))
+                .map_err(RingError::from)?;
+
+            return Ok(UndoResult {
+                journal_id: journal_id.to_owned(),
+                status: JournalStatus::Undone,
+                undone: 1,
+                failed: Vec::new(),
+            });
+        }
+
         self.audit
             .record_event(json!({
                 "kind": "ring_undo",
@@ -740,20 +917,38 @@ impl RingRuntime {
                                 pinned_raw.get(sname),
                                 &mut missing_required_msg,
                             );
-                            slot_values.insert(sname.clone(), val);
+                            let resolved = resolve_contact_slot_if_needed(
+                                &self.store,
+                                &req.user_id,
+                                sdef,
+                                val,
+                                &mut missing_required_msg,
+                            )?;
+                            slot_values.insert(sname.clone(), resolved);
                         }
                     }
 
                     let mut pins = PlanPins::default();
                     for (sname, sdef) in &recipe.slots {
                         if let Some(pin_kind) = sdef.pin.as_deref() {
-                            if let Some(Value::String(s)) = slot_values.get(sname) {
-                                match pin_kind {
-                                    "source_root" => pins.source_root.push(s.clone()),
-                                    "dest_root" => pins.dest_root.push(s.clone()),
-                                    "recipient" => pins.recipients.push(s.clone()),
-                                    _ => {}
+                            match (pin_kind, slot_values.get(sname)) {
+                                ("source_root", Some(Value::String(s))) => {
+                                    pins.source_root.push(s.clone())
                                 }
+                                ("dest_root", Some(Value::String(s))) => {
+                                    pins.dest_root.push(s.clone())
+                                }
+                                ("recipient", Some(Value::String(s))) => {
+                                    pins.recipients.push(s.clone())
+                                }
+                                ("recipient", Some(Value::Array(arr))) => {
+                                    for item in arr {
+                                        if let Some(s) = item.as_str() {
+                                            pins.recipients.push(s.to_owned());
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -929,7 +1124,14 @@ impl RingRuntime {
                         other_raw.get(sname),
                         &mut missing_required_msg,
                     );
-                    entry.insert(sname.clone(), val);
+                    let resolved = resolve_contact_slot_if_needed(
+                        &self.store,
+                        &req.user_id,
+                        sdef,
+                        val,
+                        &mut missing_required_msg,
+                    )?;
+                    entry.insert(sname.clone(), resolved);
                 }
             }
 
@@ -958,6 +1160,11 @@ impl RingRuntime {
             handles: state.handles.clone(),
             next_handle: state.next_handle,
             from_model_fill: false,
+            messages: state.messages.clone(),
+            next_msg_handle: state.next_msg_handle,
+            contacts: state.contacts.clone(),
+            next_contact_handle: state.next_contact_handle,
+            drafts: Vec::new(),
         };
 
         let today_str = Local::now().format("%Y-%m-%d").to_string();
@@ -1162,6 +1369,7 @@ impl RingRuntime {
             let step_timer = Instant::now();
 
             // `what_changed` searches every available root among downloads, documents, desktop.
+            let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
             let preview_outcome = if recipe.id == "what_changed" && tool_name == "search_files" {
                 self.run_what_changed_search(
                     &rendered_args,
@@ -1173,6 +1381,16 @@ impl RingRuntime {
                 )
                 .await
             } else {
+                let mail_ctx = MailToolCtx {
+                    mail_config: &self.mail_config,
+                    mail_transport: self.mail_transport.as_deref(),
+                    mail_reader: self.mail_reader.as_deref(),
+                    artifacts: self.artifacts.as_deref(),
+                    run_artifacts: &state.run_artifacts,
+                    user_attachments: &state.user_attachments,
+                    evidence: &evidence,
+                    facts: &state.facts,
+                };
                 let mut tool_ctx = ToolRunCtx {
                     host: self.host.as_ref(),
                     roots: &self.roots,
@@ -1183,7 +1401,13 @@ impl RingRuntime {
                     step_id: &step_id,
                     user_id: &req.user_id,
                 };
-                preview(&tool_name, rendered_args.clone(), &mut tool_ctx).await
+                preview_with_mail(
+                    &tool_name,
+                    rendered_args.clone(),
+                    &mut tool_ctx,
+                    Some(&mail_ctx),
+                )
+                .await
             };
 
             match preview_outcome {
@@ -1253,10 +1477,50 @@ impl RingRuntime {
                 Ok(PreviewOutcome::Result { value, taint_added }) => {
                     state.handles = schema_ctx.handles.clone();
                     state.next_handle = schema_ctx.next_handle;
+                    state.messages = schema_ctx.messages.clone();
+                    state.next_msg_handle = schema_ctx.next_msg_handle;
+                    state.contacts = schema_ctx.contacts.clone();
+                    state.next_contact_handle = schema_ctx.next_contact_handle;
                     state.taint.extend(taint_added.clone());
                     state
                         .step_outputs
                         .insert(recipe_step.id.clone(), value.clone());
+
+                    if recipe.id == "email_reply" && tool_name == "email_read" {
+                        if let Some(from_raw) = value.get("from").and_then(|v| v.as_str()) {
+                            if let Ok(bare) = extract_bare_email_from_header(from_raw) {
+                                if !plan
+                                    .pins
+                                    .recipients
+                                    .iter()
+                                    .any(|r| r.eq_ignore_ascii_case(&bare))
+                                {
+                                    plan.pins.recipients.push(bare);
+                                }
+                            }
+                        }
+                    }
+
+                    if tool_name == "email_draft" {
+                        if let Some(verif) = value.get("verifier") {
+                            let ok = verif.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                            let unsupported = verif
+                                .get("unsupported")
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            self.emit_persisted(
+                                run_id,
+                                "verifier",
+                                json!({
+                                    "run_id": run_id,
+                                    "step_id": step_id,
+                                    "ok": ok,
+                                    "unsupported": unsupported,
+                                }),
+                            )?;
+                        }
+                    }
+
                     plan.steps[step_idx].status = StepStatus::Done;
 
                     self.record_audit(
@@ -1345,6 +1609,7 @@ impl RingRuntime {
                         true,
                     );
                     let mut exclude_ops: Vec<usize> = Vec::new();
+                    let mut email_edits: Option<crate::ring::types::EmailEdits> = None;
 
                     if tier != Tier::None
                         && !(tier == Tier::Safe && req.auto_approve == AutoApprove::Safe)
@@ -1444,6 +1709,8 @@ impl RingRuntime {
                             .await;
                         let extras = self.take_decision_extras(&approval_id);
                         exclude_ops = extras.exclude_ops;
+                        let was_edited = extras.edits.is_some();
+                        email_edits = extras.edits;
                         state.waiting_step_id = None;
                         self.store
                             .update_run_status(run_id, RunStatus::Running, None, None)?;
@@ -1536,7 +1803,7 @@ impl RingRuntime {
                                         "approval_id": approval_id,
                                         "decision": "allowed",
                                         "by": req.user_id,
-                                        "edited": extras.edits.is_some(),
+                                        "edited": was_edited,
                                         "excluded_ops": exclude_ops,
                                     }),
                                 )?;
@@ -1564,6 +1831,132 @@ impl RingRuntime {
                                 "by": "policy",
                             }),
                         )?;
+                    }
+
+                    if let PreparedAction::EmailSend { draft_id } = *prepared {
+                        match self
+                            .execute_email_send_with_delay(
+                                run_id,
+                                req,
+                                &step_id,
+                                &draft_id,
+                                email_edits.as_ref(),
+                                &state.facts,
+                                &evidence,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(EmailSendOutcome::Sent(applied_val)) => {
+                                state
+                                    .step_outputs
+                                    .insert(recipe_step.id.clone(), applied_val.clone());
+                                plan.steps[step_idx].status = StepStatus::Done;
+                                self.record_audit(
+                                    run_id,
+                                    &req.user_id,
+                                    &req.client,
+                                    "ring_step_result",
+                                    json!({
+                                        "step_id": step_id,
+                                        "tool": tool_name,
+                                        "status": "done",
+                                        "artifact_ids": [],
+                                        "taint_added": [],
+                                        "error": Value::Null,
+                                    }),
+                                )?;
+                                self.emit_persisted(
+                                    run_id,
+                                    "step_result",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": step_id,
+                                        "status": "done",
+                                        "summary": step_title,
+                                        "output_preview": applied_val,
+                                        "artifacts": [],
+                                        "taint_added": [],
+                                        "duration_ms": step_timer.elapsed().as_millis() as u64,
+                                        "error": Value::Null,
+                                    }),
+                                )?;
+                                self.emit_checkpoint(
+                                    run_id,
+                                    RunStatus::Running,
+                                    &plan,
+                                    &state,
+                                    &step_id,
+                                )?;
+                                continue;
+                            }
+                            Ok(EmailSendOutcome::UserUndone) => {
+                                plan.steps[step_idx].status = StepStatus::Denied;
+                                state.remaining.push(format!(
+                                    "{step_title}: send cancelled inside undo window"
+                                ));
+                                self.record_audit(
+                                    run_id,
+                                    &req.user_id,
+                                    &req.client,
+                                    "ring_step_result",
+                                    json!({
+                                        "step_id": step_id,
+                                        "tool": tool_name,
+                                        "status": "denied",
+                                        "artifact_ids": [],
+                                        "taint_added": [],
+                                        "error": { "code": "user_undo", "message": "send cancelled inside undo window" },
+                                    }),
+                                )?;
+                                self.emit_persisted(
+                                    run_id,
+                                    "step_result",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": step_id,
+                                        "status": "denied",
+                                        "summary": "send cancelled inside undo window",
+                                        "output_preview": Value::Null,
+                                        "artifacts": [],
+                                        "taint_added": [],
+                                        "duration_ms": step_timer.elapsed().as_millis() as u64,
+                                        "error": { "code": "user_undo", "message": "send cancelled inside undo window" },
+                                    }),
+                                )?;
+                                self.emit_checkpoint(
+                                    run_id,
+                                    RunStatus::Running,
+                                    &plan,
+                                    &state,
+                                    &step_id,
+                                )?;
+                                continue;
+                            }
+                            Ok(EmailSendOutcome::RunCancelled) => {
+                                plan.steps[step_idx].status = StepStatus::Pending;
+                                return self
+                                    .handle_cancelled(run_id, req, &plan, &state, started_at)
+                                    .await;
+                            }
+                            Err(e) => {
+                                if !self
+                                    .handle_step_error_or_abort(
+                                        run_id,
+                                        req,
+                                        &mut plan,
+                                        &mut state,
+                                        step_idx,
+                                        &recipe_step,
+                                        &e,
+                                    )
+                                    .await?
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                     }
 
                     // Fail-closed audit intent BEFORE touching disk (W0.5, C10).
@@ -1617,15 +2010,18 @@ impl RingRuntime {
                                 }),
                             )?;
                         }
+                        PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     }
 
                     let action_label = match prepared.as_ref() {
                         PreparedAction::Batch { label, .. } => label.clone(),
                         PreparedAction::Undo { .. } => "Undo file batch".to_owned(),
+                        PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     };
                     let planned_op_count = match prepared.as_ref() {
                         PreparedAction::Batch { batch, .. } => batch.ops.len(),
                         PreparedAction::Undo { .. } => 0,
+                        PreparedAction::EmailSend { .. } => 0,
                     };
 
                     let mut tool_ctx = ToolRunCtx {
@@ -1860,6 +2256,14 @@ impl RingRuntime {
             format!("{} finished partially.", recipe.title)
         };
 
+        if done_status == DoneStatus::Completed
+            && recipe.finish.as_ref().and_then(|f| f.learn.as_deref()) == Some("contact_used")
+        {
+            for addr in &plan.pins.recipients {
+                let _ = self.store.bump_contact_use_count(&req.user_id, addr);
+            }
+        }
+
         self.finish_done(
             run_id,
             req,
@@ -2026,6 +2430,8 @@ impl RingRuntime {
             "ring_run_cancelled",
             json!({}),
         )?;
+        let _ =
+            self.cancel_queued_sends_for_run(run_id, &req.user_id, &req.client, "run_cancelled");
         let plan_json = serde_json::to_string(plan)
             .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
         let state_json = serde_json::to_string(state)
@@ -2046,6 +2452,255 @@ impl RingRuntime {
             started_at,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_email_send_with_delay(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        step_id: &str,
+        draft_id: &str,
+        edits: Option<&crate::ring::types::EmailEdits>,
+        facts: &BTreeMap<String, String>,
+        evidence: &str,
+        cancel: &CancelSignal,
+    ) -> RingResult<EmailSendOutcome> {
+        let transport = self
+            .mail_transport
+            .as_deref()
+            .ok_or_else(|| RingError::new("mail_unavailable", "mail transport is unavailable"))?;
+
+        let mut draft = self
+            .store
+            .get_draft(draft_id)?
+            .ok_or_else(|| RingError::invalid_input(format!("unknown draft '{draft_id}'")))?;
+
+        if let Some(ed) = edits {
+            match recheck_and_prepare_edited_draft(&draft, ed, facts, evidence) {
+                Ok((new_subj, new_body, verifier, recheck)) => {
+                    self.emit_persisted(
+                        run_id,
+                        "verifier",
+                        json!({
+                            "run_id": run_id,
+                            "step_id": step_id,
+                            "ok": verifier.ok,
+                            "unsupported": verifier.unsupported,
+                        }),
+                    )?;
+                    if !recheck.ok {
+                        self.store.update_draft_content_and_status(
+                            draft_id,
+                            &new_subj,
+                            &new_body,
+                            DraftStatus::Blocked,
+                        )?;
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_policy_denied",
+                            json!({
+                                "step_id": step_id,
+                                "tool": "email_send",
+                                "rule": "edited_mail_blocked",
+                                "detail": recheck.violations.join(", "),
+                            }),
+                        )?;
+                        return Err(RingError::new(
+                            "mail_policy",
+                            format!("edited email blocked: {}", recheck.violations.join(", ")),
+                        ));
+                    }
+                    self.store.update_draft_content_and_status(
+                        draft_id,
+                        &new_subj,
+                        &new_body,
+                        DraftStatus::Draft,
+                    )?;
+                    draft.subject = new_subj;
+                    draft.body = new_body;
+                }
+                Err(e) => {
+                    self.store.update_draft_content_and_status(
+                        draft_id,
+                        &draft.subject,
+                        &draft.body,
+                        DraftStatus::Blocked,
+                    )?;
+                    self.record_audit(
+                        run_id,
+                        &req.user_id,
+                        &req.client,
+                        "ring_policy_denied",
+                        json!({
+                            "step_id": step_id,
+                            "tool": "email_send",
+                            "rule": "edited_mail_blocked",
+                            "detail": e.message,
+                        }),
+                    )?;
+                    return Err(RingError::new("mail_policy", e.message));
+                }
+            }
+        }
+
+        let delay_secs = self.mail_config.send_delay_secs;
+        let send_after = (Utc::now() + ChronoDuration::seconds(delay_secs as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let journal_id = JournalId::new().0;
+        let label = format!("Send email: {}", draft.subject);
+        let created_at = now_utc_rfc3339();
+        let body_sha256 = hex::encode(Sha256::digest(draft.body.as_bytes()));
+        let att_audit: Vec<Value> = draft
+            .attachments
+            .iter()
+            .map(|a| json!({ "name": a.name, "size": a.size, "sha256": a.sha256 }))
+            .collect();
+
+        // Fail-closed audit before queuing (SECURITY S4 #13).
+        self.record_audit(
+            run_id,
+            &req.user_id,
+            &req.client,
+            "ring_mail_queued",
+            json!({
+                "draft_id": draft_id,
+                "to": draft.to,
+                "cc": draft.cc,
+                "subject": draft.subject,
+                "body_sha256": body_sha256,
+                "attachments": att_audit,
+                "send_after": send_after,
+            }),
+        )?;
+
+        self.store.insert_pending_journal(
+            &JournalRow {
+                journal_id: journal_id.clone(),
+                run_id: run_id.to_owned(),
+                step_id: step_id.to_owned(),
+                user_id: req.user_id.to_owned(),
+                kind: JournalKind::Email,
+                label: label.clone(),
+                status: JournalStatus::Applied,
+                created_at,
+                undone_at: None,
+            },
+            &[],
+        )?;
+        self.store.mark_draft_queued(draft_id, &send_after)?;
+
+        let notify = Arc::new(Notify::new());
+        let cancelled_reason = Arc::new(Mutex::new(None));
+        if let Ok(mut guard) = self.queued_sends.lock() {
+            guard.insert(
+                journal_id.clone(),
+                QueuedSendHandle {
+                    run_id: run_id.to_owned(),
+                    draft_id: draft_id.to_owned(),
+                    notify: Arc::clone(&notify),
+                    cancelled_reason: Arc::clone(&cancelled_reason),
+                },
+            );
+        }
+
+        self.emit_persisted(
+            run_id,
+            "undo_available",
+            json!({
+                "run_id": run_id,
+                "journal_id": journal_id,
+                "kind": "email",
+                "label": label,
+                "op_count": 1,
+                "expires_at": send_after,
+            }),
+        )?;
+
+        if delay_secs > 0 && !cancel.is_cancelled() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                _ = notify.notified() => {}
+                _ = cancel.wait_cancelled() => {}
+            }
+        }
+
+        if let Ok(mut guard) = self.queued_sends.lock() {
+            guard.remove(&journal_id);
+        }
+
+        let reason = cancelled_reason.lock().ok().and_then(|g| g.clone());
+        if reason.as_deref() == Some("user_undo") {
+            return Ok(EmailSendOutcome::UserUndone);
+        }
+        if reason.as_deref() == Some("run_cancelled") || cancel.is_cancelled() {
+            let _ = self.cancel_queued_sends_for_run(
+                run_id,
+                &req.user_id,
+                &req.client,
+                "run_cancelled",
+            );
+            return Ok(EmailSendOutcome::RunCancelled);
+        }
+
+        // Re-check DB status atomically in case undo/cancel raced right as timer fired.
+        if let Some(fresh) = self.store.get_draft(draft_id)? {
+            if fresh.status == DraftStatus::Cancelled {
+                return Ok(EmailSendOutcome::UserUndone);
+            }
+        }
+
+        let outgoing = OutgoingMail {
+            from: self.mail_config.from_address.clone(),
+            to: draft.to.clone(),
+            cc: draft.cc.clone(),
+            subject: draft.subject.clone(),
+            body: draft.body.clone(),
+            attachments: draft.attachments.clone(),
+            in_reply_to: draft.in_reply_to.clone(),
+        };
+
+        match transport.send(&outgoing).await {
+            Ok(message_id) => {
+                let sent_at = now_utc_rfc3339();
+                self.store
+                    .mark_draft_sent(draft_id, &sent_at, &message_id)?;
+                self.store
+                    .finalize_journal_status(&journal_id, JournalStatus::Expired, None)?;
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_mail_sent",
+                    json!({
+                        "draft_id": draft_id,
+                        "message_id": message_id,
+                        "smtp_host": transport.smtp_host(),
+                    }),
+                )?;
+                Ok(EmailSendOutcome::Sent(json!({
+                    "ok": true,
+                    "draft": draft_id,
+                    "status": "sent",
+                    "message_id": message_id,
+                    "to": draft.to,
+                })))
+            }
+            Err(e) => {
+                let _ = self.store.mark_draft_failed(draft_id);
+                let _ =
+                    self.store
+                        .finalize_journal_status(&journal_id, JournalStatus::Expired, None);
+                let code = if e.code == "mail_policy" || e.code == "mail_unavailable" {
+                    e.code
+                } else {
+                    "mail_send_failed"
+                };
+                Err(RingError::new(code, e.message))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2104,6 +2759,77 @@ impl RingRuntime {
         )?;
 
         Ok(())
+    }
+}
+
+enum EmailSendOutcome {
+    Sent(Value),
+    UserUndone,
+    RunCancelled,
+}
+
+fn resolve_contact_slot_if_needed(
+    store: &RingStore,
+    user_id: &str,
+    sdef: &SlotDef,
+    val: Value,
+    missing_required_msg: &mut Option<String>,
+) -> RingResult<Value> {
+    if val.is_null() {
+        return Ok(val);
+    }
+    match sdef.slot_type.as_str() {
+        "contact" => {
+            let Some(words) = val.as_str() else {
+                return Ok(val);
+            };
+            if words.contains('@') {
+                if let Ok(addr) = extract_bare_email_from_header(words) {
+                    return Ok(Value::String(addr));
+                }
+            }
+            match resolve_contact_words(store, user_id, words)? {
+                ContactResolution::One(c) => Ok(Value::String(c.email)),
+                ContactResolution::Zero | ContactResolution::Ambiguous(_) => {
+                    if missing_required_msg.is_none() {
+                        *missing_required_msg = Some(format!(
+                            "I could not tell who \"{words}\" is. Add the contact or use an email address."
+                        ));
+                    }
+                    Ok(Value::Null)
+                }
+            }
+        }
+        "contact_list" => {
+            let Some(arr) = val.as_array() else {
+                return Ok(val);
+            };
+            let mut resolved = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(words) = item.as_str() else {
+                    continue;
+                };
+                if words.contains('@') {
+                    if let Ok(addr) = extract_bare_email_from_header(words) {
+                        resolved.push(Value::String(addr));
+                        continue;
+                    }
+                }
+                match resolve_contact_words(store, user_id, words)? {
+                    ContactResolution::One(c) => resolved.push(Value::String(c.email)),
+                    ContactResolution::Zero | ContactResolution::Ambiguous(_) => {
+                        if missing_required_msg.is_none() {
+                            *missing_required_msg = Some(format!(
+                                "I could not tell who \"{words}\" is. Add the contact or use an email address."
+                            ));
+                        }
+                        return Ok(Value::Null);
+                    }
+                }
+            }
+            Ok(Value::Array(resolved))
+        }
+        _ => Ok(val),
     }
 }
 
@@ -2190,6 +2916,15 @@ fn build_fill_context_summary(
 ) -> String {
     let mut out = String::new();
     for ctx_item in &step.context {
+        if ctx_item == "facts" {
+            if !state.facts.is_empty() {
+                out.push_str("facts (use {{name}} placeholders; never invent numbers):\n");
+                for (k, v) in &state.facts {
+                    out.push_str(&format!("  {k} = {v}\n"));
+                }
+            }
+            continue;
+        }
         if let Some((step_id, key)) = ctx_item.split_once('.') {
             if let Some(step_val) = state.step_outputs.get(step_id) {
                 if let Some(sub) = step_val.get(key) {
@@ -2204,6 +2939,10 @@ fn build_fill_context_summary(
                     out.push_str(&format!("{ctx_item}: {clipped}\n"));
                 }
             }
+        } else if let Some(step_val) = state.step_outputs.get(ctx_item) {
+            let s = serde_json::to_string(step_val).unwrap_or_default();
+            let clipped: String = s.chars().take(3000).collect();
+            out.push_str(&format!("{ctx_item}: {clipped}\n"));
         }
     }
     if out.is_empty() && !schema_ctx.handles.is_empty() {

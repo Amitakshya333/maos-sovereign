@@ -94,6 +94,9 @@ pub enum RingAction {
     },
     /// List loaded Ring recipes.
     Recipes,
+    /// Store SMTP password securely without echo.
+    #[command(hide = true)]
+    MailPassword,
 }
 
 #[derive(Clone)]
@@ -342,6 +345,10 @@ fn resolve_cli_token(cfg: &SovereignConfig, explicit: Option<&str>) -> String {
 }
 
 pub async fn run_ring_cli(cfg: SovereignConfig, args: RingArgs) -> ExitCode {
+    if matches!(args.action, Some(RingAction::MailPassword)) {
+        return run_mail_password(&cfg);
+    }
+
     let tui_opts = TuiOptions {
         url: args.url.clone(),
         token: args.token.clone(),
@@ -774,6 +781,34 @@ async fn dispatch_subcommand(
                 (ExitCode::from(1), None)
             }
         },
+        RingAction::MailPassword => unreachable!("handled before daemon connection"),
+    }
+}
+
+fn run_mail_password(cfg: &SovereignConfig) -> ExitCode {
+    eprint!("SMTP password: ");
+    let _ = io::stderr().flush();
+    let secret = match Term::stderr().read_secure_line() {
+        Ok(line) => line,
+        Err(e) => {
+            eprintln!("Failed reading SMTP password: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if secret.is_empty() {
+        eprintln!("SMTP password must not be empty.");
+        return ExitCode::from(2);
+    }
+    let path = sovereign_safety::default_mail_secret_path(&cfg.data_dir);
+    match sovereign_safety::store_secret(&path, secret.as_bytes()) {
+        Ok(()) => {
+            println!("Stored SMTP password in {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Failed storing SMTP password: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 

@@ -129,6 +129,15 @@ async fn spawn_daemon(
     ring_enabled: bool,
     llm: Option<Arc<dyn AgentLlm>>,
 ) -> TestServer {
+    spawn_daemon_with_mail(label, ring_enabled, "", llm).await
+}
+
+async fn spawn_daemon_with_mail(
+    label: &str,
+    ring_enabled: bool,
+    mail_toml: &str,
+    llm: Option<Arc<dyn AgentLlm>>,
+) -> TestServer {
     let mut tmp = TempDirGuard::new(label);
     let data_dir = tmp.path().join("data");
     let workspace_dir = tmp.path().join("workspace");
@@ -174,6 +183,7 @@ recipes_dir = "./recipes"
 downloads = "./roots/downloads"
 desktop = "./roots/desktop"
 documents = "./roots/documents"
+{mail_toml}
 "#,
     );
     fs::write(&cfg_path, toml_text).unwrap();
@@ -860,4 +870,281 @@ async fn cancel_and_resume_wrong_state_return_409() {
         .as_str()
         .unwrap()
         .contains("run_finished"));
+}
+
+#[tokio::test]
+async fn contacts_and_memory_routes_crud() {
+    let client = reqwest::Client::new();
+
+    // 404 ring_disabled when Ring is off.
+    let srv_off = spawn_daemon("contacts_mem_off", false, None).await;
+    let r_off = client
+        .get(format!("{}/api/ring/contacts", srv_off.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv_off.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_off.status(), StatusCode::NOT_FOUND);
+    let r_mem_off = client
+        .get(format!("{}/api/ring/memory", srv_off.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv_off.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mem_off.status(), StatusCode::NOT_FOUND);
+
+    // CRUD when Ring is enabled.
+    let srv = spawn_daemon("contacts_mem_on", true, None).await;
+
+    // Disallowed domain rejected with 400 invalid_input.
+    let bad_c = client
+        .post(format!("{}/api/ring/contacts", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "name": "Evil",
+            "email": "evil@outside.com",
+            "role": "vendor"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_c.status(), StatusCode::BAD_REQUEST);
+
+    // Create, list/search, delete contact.
+    let ok_c: Value = client
+        .post(format!("{}/api/ring/contacts", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "name": "Priya Nair",
+            "email": "priya.nair@plant.local",
+            "role": "supervisor"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_c["ok"], true);
+    let cid = ok_c["id"].as_i64().unwrap();
+
+    let listed_c: Value = client
+        .get(format!("{}/api/ring/contacts?q=supervisor", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed_c["contacts"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_c["contacts"][0]["email"], "priya.nair@plant.local");
+
+    let del_c = client
+        .delete(format!("{}/api/ring/contacts/{cid}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_c.status(), StatusCode::OK);
+
+    let after_del_c: Value = client
+        .get(format!("{}/api/ring/contacts", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_del_c["contacts"].as_array().unwrap().is_empty());
+
+    // Create, list, delete memory item.
+    let ok_m: Value = client
+        .post(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "kind": "fact",
+            "key": "plant_shift",
+            "value": "06:00-14:00"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_m["ok"], true);
+    let mid = ok_m["id"].as_i64().unwrap();
+
+    let listed_m: Value = client
+        .get(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed_m["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_m["items"][0]["key"], "plant_shift");
+
+    let del_m = client
+        .delete(format!("{}/api/ring/memory/{mid}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_m.status(), StatusCode::OK);
+
+    let after_del_m: Value = client
+        .get(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_del_m["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn http_mail_undo_and_cancel_cancel_queued_drafts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mail_toml = format!(
+        r#"
+[ring.mail]
+enabled = true
+smtp_host = "127.0.0.1"
+smtp_port = {smtp_port}
+smtp_tls = "none"
+from_address = "ring@plant.local"
+allowed_recipient_domains = ["plant.local"]
+send_delay_secs = 5
+reader = "none"
+"#
+    );
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "recipient": "priya@plant.local" }).to_string(),
+        json!({ "subject": "Update", "body": "P-12 complete." }).to_string(),
+        json!({ "recipient": "priya@plant.local" }).to_string(),
+        json!({ "subject": "Update 2", "body": "P-12 complete." }).to_string(),
+    ]));
+    let srv = spawn_daemon_with_mail("http_mail_undo_cancel", true, &mail_toml, Some(llm)).await;
+    let client = reqwest::Client::new();
+
+    // 1. POST /api/ring/undo/{journal_id} inside send window -> 200 ok, second -> 409 not_undoable
+    let start1: Value = client
+        .post(format!("{}/api/ring/runs", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "prompt": "Email priya@plant.local that P-12 complete.",
+            "auto_approve": "none",
+            "client": "cli"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run1 = start1["run_id"].as_str().unwrap().to_owned();
+    approve_pending(&client, &srv, &run1, None).await;
+
+    let journal_id = loop {
+        let undo_list: Value = client
+            .get(format!("{}/api/ring/undo", srv.base))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = undo_list["journals"].as_array().unwrap();
+        if let Some(first) = arr.first() {
+            if first["kind"] == "email" {
+                break first["journal_id"].as_str().unwrap().to_owned();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let undo_ok = client
+        .post(format!("{}/api/ring/undo/{journal_id}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo_ok.status(), StatusCode::OK);
+    wait_for_run_status(&client, &srv, &run1, &["partial", "completed"]).await;
+
+    let undo_again = client
+        .post(format!("{}/api/ring/undo/{journal_id}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo_again.status(), StatusCode::CONFLICT);
+    let err_j: Value = undo_again.json().await.unwrap();
+    assert!(err_j["error"].as_str().unwrap().contains("not_undoable"));
+
+    // 2. POST /api/ring/runs/{id}/cancel during send window -> cancels queued draft
+    let start2: Value = client
+        .post(format!("{}/api/ring/runs", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "prompt": "Email priya@plant.local that P-12 complete.",
+            "auto_approve": "none",
+            "client": "cli"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run2 = start2["run_id"].as_str().unwrap().to_owned();
+    approve_pending(&client, &srv, &run2, None).await;
+
+    loop {
+        let undo_list: Value = client
+            .get(format!("{}/api/ring/undo", srv.base))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !undo_list["journals"].as_array().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cancel_resp = client
+        .post(format!("{}/api/ring/runs/{run2}/cancel", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    wait_for_run_status(&client, &srv, &run2, &["cancelled"]).await;
+
+    let undo_after_cancel: Value = client
+        .get(format!("{}/api/ring/undo", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(undo_after_cancel["journals"].as_array().unwrap().is_empty());
 }

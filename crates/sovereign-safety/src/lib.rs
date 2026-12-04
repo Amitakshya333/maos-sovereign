@@ -34,6 +34,7 @@ pub use evidence::{
     canonical_json, create_record, hash_canonical, hash_data, verify_chain, verify_chain_window,
     ChainVerification, EvidenceRecord,
 };
+pub use key_protect::{default_mail_secret_path, load_secret, store_secret};
 pub use numeric::{convert_units, parse_numeric, parse_unit, Measurement, NumericError, Unit};
 pub use parser::{parse_csv, ParseConfig, ParseResult, ParseWarning, SensorRecord, MAX_CSV_BYTES};
 pub use protocol::{

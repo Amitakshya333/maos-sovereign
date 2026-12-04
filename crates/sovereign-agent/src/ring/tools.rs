@@ -1,18 +1,29 @@
-use crate::ring::filehost::FileHost;
+use crate::artifacts::ArtifactRegistry;
+use crate::ring::filehost::{sha256_file, FileHost};
 use crate::ring::fsops::{
     apply_batch, plan_batch, undo_journal, validate_entry_name, Batch, BatchApplyMeta, BatchOpKind,
     BatchRequest,
 };
-use crate::ring::policy::check_pins;
+use crate::ring::mail::{
+    build_email_preview, extract_bare_email_from_header, normalize_thread_key, strip_html_to_text,
+    wrap_evidence, DraftAttachmentCheck, DraftCheckInput, MailPolicy, MailPolicyConfig, MailReader,
+    MailSearchItem, MailSearchQuery, MailTransport,
+};
+use crate::ring::memory::lookup_contacts;
+use crate::ring::policy::{check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
 use crate::ring::types::{
-    ConflictPolicy, Effect, FileMeta, FileRecord, FileRef, PlanPins, RingError, RingResult,
-    SearchQuery, SearchSort, Taint, TaintLevel, TaintSource, UndoPreview, VPath,
+    now_utc_rfc3339, ConflictPolicy, ContactRecord, ContactRow, DraftId, DraftRow, DraftStatus,
+    Effect, EmailAttachmentMeta, FileMeta, FileRecord, FileRef, MailSummaryRecord, PlanPins,
+    RingError, RingResult, SearchQuery, SearchSort, Taint, TaintLevel, TaintSource, UndoPreview,
+    VPath,
 };
+use crate::ring::verify::{check_numerals, substitute_facts, VerifierReport};
 use crate::tools::MAX_TOOL_OUTPUT_BYTES;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -25,11 +36,22 @@ pub struct RingToolSpec {
     pub schema: fn(&SchemaCtx) -> Value,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SchemaCtx {
     pub handles: BTreeMap<String, FileRecord>,
     pub next_handle: usize,
     pub from_model_fill: bool,
+    pub messages: BTreeMap<String, MailSummaryRecord>,
+    pub next_msg_handle: usize,
+    pub contacts: BTreeMap<String, ContactRecord>,
+    pub next_contact_handle: usize,
+    pub drafts: Vec<String>,
+}
+
+impl Default for SchemaCtx {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SchemaCtx {
@@ -38,7 +60,63 @@ impl SchemaCtx {
             handles: BTreeMap::new(),
             next_handle: 1,
             from_model_fill: false,
+            messages: BTreeMap::new(),
+            next_msg_handle: 1,
+            contacts: BTreeMap::new(),
+            next_contact_handle: 1,
+            drafts: Vec::new(),
         }
+    }
+
+    pub fn register_message(&mut self, item: MailSearchItem) -> MailSummaryRecord {
+        for rec in self.messages.values() {
+            if rec.backend_id == item.backend_id {
+                return rec.clone();
+            }
+        }
+        let h = format!("m{}", self.next_msg_handle);
+        self.next_msg_handle += 1;
+        let snippet: String = item.snippet.chars().take(160).collect();
+        let thread_key = normalize_thread_key(&item.subject);
+        let rec = MailSummaryRecord {
+            h: h.clone(),
+            backend_id: item.backend_id,
+            from: item.from,
+            to: item.to,
+            subject: item.subject,
+            date: item.date,
+            snippet,
+            has_attachments: item.has_attachments,
+            thread_key,
+        };
+        self.messages.insert(h, rec.clone());
+        rec
+    }
+
+    pub fn register_contact(&mut self, row: &ContactRow) -> ContactRecord {
+        for rec in self.contacts.values() {
+            if rec.email.eq_ignore_ascii_case(&row.email) {
+                return rec.clone();
+            }
+        }
+        let h = format!("c{}", self.next_contact_handle);
+        self.next_contact_handle += 1;
+        let rec = ContactRecord {
+            h: h.clone(),
+            name: row.name.clone(),
+            email: row.email.clone(),
+            role: row.role.clone(),
+        };
+        self.contacts.insert(h, rec.clone());
+        rec
+    }
+
+    pub fn message_handle_enum(&self) -> Option<Vec<String>> {
+        sorted_prefixed_handles(&self.messages, 'm')
+    }
+
+    pub fn contact_handle_enum(&self) -> Option<Vec<String>> {
+        sorted_prefixed_handles(&self.contacts, 'c')
     }
 
     pub fn register_file(&mut self, meta: FileMeta) -> FileRecord {
@@ -107,6 +185,40 @@ impl SchemaCtx {
     }
 }
 
+fn sorted_prefixed_handles<V>(map: &BTreeMap<String, V>, prefix: char) -> Option<Vec<String>> {
+    if map.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<(usize, String)> = map
+        .keys()
+        .map(|k| {
+            let n = k
+                .strip_prefix(prefix)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(usize::MAX);
+            (n, k.clone())
+        })
+        .collect();
+    keys.sort_by_key(|(n, _)| *n);
+    Some(
+        keys.into_iter()
+            .take(MAX_ENUM_HANDLES)
+            .map(|(_, k)| k)
+            .collect(),
+    )
+}
+
+pub struct MailToolCtx<'a> {
+    pub mail_config: &'a MailPolicyConfig,
+    pub mail_transport: Option<&'a dyn MailTransport>,
+    pub mail_reader: Option<&'a dyn MailReader>,
+    pub artifacts: Option<&'a ArtifactRegistry>,
+    pub run_artifacts: &'a [String],
+    pub user_attachments: &'a [String],
+    pub evidence: &'a str,
+    pub facts: &'a BTreeMap<String, String>,
+}
+
 pub struct ToolRunCtx<'a> {
     pub host: &'a dyn FileHost,
     pub roots: &'a RingRoots,
@@ -131,6 +243,9 @@ pub enum PreparedAction {
     },
     Undo {
         journal_id: String,
+    },
+    EmailSend {
+        draft_id: String,
     },
 }
 
@@ -189,8 +304,39 @@ pub static RING_FS_TOOLS: &[RingToolSpec] = &[
     },
 ];
 
+pub static RING_MAIL_TOOLS: &[RingToolSpec] = &[
+    RingToolSpec {
+        name: "email_search",
+        effect: Effect::Read,
+        schema: schema_email_search,
+    },
+    RingToolSpec {
+        name: "email_read",
+        effect: Effect::Read,
+        schema: schema_email_read,
+    },
+    RingToolSpec {
+        name: "contacts_lookup",
+        effect: Effect::Read,
+        schema: schema_contacts_lookup,
+    },
+    RingToolSpec {
+        name: "email_draft",
+        effect: Effect::Artifact,
+        schema: schema_email_draft,
+    },
+    RingToolSpec {
+        name: "email_send",
+        effect: Effect::Send,
+        schema: schema_email_send,
+    },
+];
+
 pub fn find_tool(name: &str) -> Option<&'static RingToolSpec> {
-    RING_FS_TOOLS.iter().find(|t| t.name == name)
+    RING_FS_TOOLS
+        .iter()
+        .chain(RING_MAIL_TOOLS.iter())
+        .find(|t| t.name == name)
 }
 
 pub fn format_tool_output_for_model(tool_name: &str, value: &Value) -> String {
@@ -356,6 +502,93 @@ fn schema_undo_last(_ctx: &SchemaCtx) -> Value {
     })
 }
 
+fn schema_email_search(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["query"],
+        "additionalProperties": false,
+        "properties": {
+            "query": { "type": "string", "maxLength": 120 },
+            "from": { "type": "string", "maxLength": 120 },
+            "since": { "type": "string", "maxLength": 20 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+        }
+    })
+}
+
+fn schema_email_read(ctx: &SchemaCtx) -> Value {
+    let msg_prop = match ctx.message_handle_enum() {
+        Some(handles) => json!({ "type": "string", "enum": handles }),
+        None => json!({ "type": "string" }),
+    };
+    json!({
+        "type": "object",
+        "required": ["message"],
+        "additionalProperties": false,
+        "properties": {
+            "message": msg_prop,
+            "max_chars": { "type": "integer", "minimum": 500, "maximum": 6000 }
+        }
+    })
+}
+
+fn schema_contacts_lookup(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["query"],
+        "additionalProperties": false,
+        "properties": {
+            "query": { "type": "string", "maxLength": 80 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 5 }
+        }
+    })
+}
+
+fn schema_email_draft(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["to", "subject", "body"],
+        "additionalProperties": false,
+        "properties": {
+            "to": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": { "type": "string" }
+            },
+            "cc": {
+                "type": "array",
+                "maxItems": 5,
+                "items": { "type": "string" }
+            },
+            "subject": { "type": "string", "minLength": 1, "maxLength": 150 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 6000 },
+            "attachments": {
+                "type": "array",
+                "maxItems": 5,
+                "items": { "type": "string" }
+            },
+            "in_reply_to": { "type": "string" }
+        }
+    })
+}
+
+fn schema_email_send(ctx: &SchemaCtx) -> Value {
+    let draft_prop = if ctx.drafts.is_empty() {
+        json!({ "type": "string" })
+    } else {
+        json!({ "type": "string", "enum": ctx.drafts })
+    };
+    json!({
+        "type": "object",
+        "required": ["draft"],
+        "additionalProperties": false,
+        "properties": {
+            "draft": draft_prop
+        }
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListDirArgs {
@@ -435,6 +668,15 @@ pub async fn preview(
     args: Value,
     ctx: &mut ToolRunCtx<'_>,
 ) -> RingResult<PreviewOutcome> {
+    preview_with_mail(name, args, ctx, None).await
+}
+
+pub async fn preview_with_mail(
+    name: &str,
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
     match name {
         "list_dir" => preview_list_dir(args, ctx).await,
         "search_files" => preview_search_files(args, ctx).await,
@@ -444,6 +686,11 @@ pub async fn preview(
         "make_dir" => preview_make_dir(args, ctx).await,
         "trash_files" => preview_trash_files(args, ctx).await,
         "undo_last" => preview_undo_last(args, ctx).await,
+        "email_search" => preview_email_search(args, ctx, mail_ctx).await,
+        "email_read" => preview_email_read(args, ctx, mail_ctx).await,
+        "contacts_lookup" => preview_contacts_lookup(args, ctx).await,
+        "email_draft" => preview_email_draft(args, ctx, mail_ctx).await,
+        "email_send" => preview_email_send(args, ctx, mail_ctx).await,
         other => Err(RingError::invalid_input(format!(
             "unknown ring tool '{other}'"
         ))),
@@ -1045,4 +1292,505 @@ fn type_folder_for_ext(ext: &str) -> &'static str {
         "zip" | "7z" | "rar" | "tar" | "gz" => "Archives",
         _ => "Other",
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailSearchArgs {
+    query: String,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default = "default_email_search_limit")]
+    limit: usize,
+}
+
+fn default_email_search_limit() -> usize {
+    10
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailReadArgs {
+    message: String,
+    #[serde(default = "default_email_max_chars")]
+    max_chars: usize,
+}
+
+fn default_email_max_chars() -> usize {
+    3000
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactsLookupArgs {
+    query: String,
+    #[serde(default = "default_contacts_limit")]
+    limit: usize,
+}
+
+fn default_contacts_limit() -> usize {
+    5
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailDraftArgs {
+    to: Vec<String>,
+    #[serde(default)]
+    cc: Vec<String>,
+    subject: String,
+    body: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    in_reply_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailSendArgs {
+    draft: String,
+}
+
+async fn preview_email_search(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: EmailSearchArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let reader = mail_ctx
+        .and_then(|m| m.mail_reader)
+        .ok_or_else(|| RingError::new("mail_unavailable", "mail reader is unavailable"))?;
+
+    let query = MailSearchQuery {
+        query: parsed.query.clone(),
+        from: parsed.from,
+        since: parsed.since,
+        limit: parsed.limit.clamp(1, 20),
+    };
+    let items = reader.search(&query).await?;
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        records.push(ctx.schema_ctx.register_message(item));
+    }
+
+    let taint_added = vec![Taint {
+        level: TaintLevel::Names,
+        source: TaintSource::Email,
+        source_ref: parsed.query,
+        step_id: ctx.step_id.to_owned(),
+    }];
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "messages": records,
+        }),
+        taint_added,
+    })
+}
+
+async fn preview_email_read(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: EmailReadArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let reader = mail_ctx
+        .and_then(|m| m.mail_reader)
+        .ok_or_else(|| RingError::new("mail_unavailable", "mail reader is unavailable"))?;
+
+    let backend_id = ctx
+        .schema_ctx
+        .messages
+        .get(&parsed.message)
+        .map(|m| m.backend_id.clone())
+        .ok_or_else(|| {
+            RingError::invalid_input(format!("unknown message handle '{}'", parsed.message))
+        })?;
+
+    let msg = reader.read(&backend_id).await?;
+    let raw_text = match msg.body_text.as_deref() {
+        Some(t) if !t.trim().is_empty() => t.to_owned(),
+        _ => msg
+            .body_html
+            .as_deref()
+            .map(strip_html_to_text)
+            .unwrap_or_default(),
+    };
+
+    let cap = parsed.max_chars.clamp(500, 6000);
+    let total_chars = raw_text.chars().count();
+    let truncated = total_chars > cap;
+    let clipped: String = if truncated {
+        raw_text.chars().take(cap).collect()
+    } else {
+        raw_text
+    };
+    let wrapped = wrap_evidence(&clipped);
+    let from_bare = extract_bare_email_from_header(&msg.from).unwrap_or_else(|_| msg.from.clone());
+
+    let taint_added = vec![Taint {
+        level: TaintLevel::Content,
+        source: TaintSource::Email,
+        source_ref: from_bare.clone(),
+        step_id: ctx.step_id.to_owned(),
+    }];
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "h": parsed.message,
+            "from": from_bare,
+            "to": msg.to,
+            "cc": msg.cc,
+            "subject": msg.subject,
+            "date": msg.date,
+            "body": wrapped,
+            "attachments": msg.attachments,
+            "truncated": truncated,
+        }),
+        taint_added,
+    })
+}
+
+async fn preview_contacts_lookup(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: ContactsLookupArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let limit = parsed.limit.clamp(1, 5);
+    let matches = lookup_contacts(ctx.store, ctx.user_id, &parsed.query, limit)?;
+    let mut records = Vec::with_capacity(matches.len());
+    for m in matches {
+        records.push(ctx.schema_ctx.register_contact(&m.contact));
+    }
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "contacts": records,
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+fn resolve_recipient_item(raw: &str, schema_ctx: &SchemaCtx) -> String {
+    if let Some(rec) = schema_ctx.contacts.get(raw) {
+        rec.email.clone()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn resolve_draft_attachment(
+    spec: &str,
+    ctx: &ToolRunCtx<'_>,
+    mail_ctx: &MailToolCtx<'_>,
+) -> RingResult<DraftAttachmentCheck> {
+    if let Some(art_id) = spec.strip_prefix("artifact:/") {
+        let registry = mail_ctx.artifacts.ok_or_else(|| {
+            RingError::invalid_input("artifact registry unavailable for attachment resolution")
+        })?;
+        let loaded = registry
+            .get_bytes(art_id)
+            .map_err(RingError::from)?
+            .ok_or_else(|| {
+                RingError::invalid_input(format!("unknown artifact attachment '{spec}'"))
+            })?;
+        let rel = loaded
+            .metadata
+            .path
+            .strip_prefix("artifacts/")
+            .unwrap_or(loaded.metadata.path.as_str());
+        let abs = registry.artifacts_dir().join(rel);
+        let name = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact.bin")
+            .to_owned();
+        let sha256 = hex::encode(Sha256::digest(&loaded.bytes));
+        let source_allowed = mail_ctx.run_artifacts.iter().any(|id| id == art_id);
+        return Ok(DraftAttachmentCheck {
+            meta: EmailAttachmentMeta {
+                name,
+                abs_path: abs.to_string_lossy().into_owned(),
+                size: loaded.bytes.len() as u64,
+                sha256,
+                source: spec.to_owned(),
+            },
+            source_allowed,
+        });
+    }
+
+    let vp = if let Some(rec) = ctx.schema_ctx.handles.get(spec) {
+        rec.path.clone()
+    } else {
+        ctx.roots.parse(spec)?
+    };
+    let abs = ctx.roots.resolve_read(&vp)?;
+    let meta_fs = std::fs::metadata(&abs)
+        .map_err(|e| RingError::io(format!("failed reading attachment '{}': {e}", vp.as_str())))?;
+    if meta_fs.is_dir() {
+        return Err(RingError::invalid_input(format!(
+            "attachment '{}' is a directory",
+            vp.as_str()
+        )));
+    }
+    let name = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment")
+        .to_owned();
+    let sha256 = sha256_file(&abs)?;
+
+    let vp_str = vp.as_str();
+    let is_user_attached = mail_ctx
+        .user_attachments
+        .iter()
+        .any(|ua| ua == spec || ua == vp_str);
+    let in_pinned_source = !ctx.pins.source_root.is_empty()
+        && ctx
+            .pins
+            .source_root
+            .iter()
+            .any(|p| vpath_matches_pin(&vp, p));
+    let in_pinned_dest = !ctx.pins.dest_root.is_empty()
+        && ctx.pins.dest_root.iter().any(|p| vpath_matches_pin(&vp, p));
+    let source_allowed = is_user_attached || in_pinned_source || in_pinned_dest;
+
+    Ok(DraftAttachmentCheck {
+        meta: EmailAttachmentMeta {
+            name,
+            abs_path: abs.to_string_lossy().into_owned(),
+            size: meta_fs.len(),
+            sha256,
+            source: vp_str.to_owned(),
+        },
+        source_allowed,
+    })
+}
+
+async fn preview_email_draft(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: EmailDraftArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let mctx = mail_ctx
+        .ok_or_else(|| RingError::new("mail_unavailable", "ring mail context unavailable"))?;
+    if !mctx.mail_config.enabled {
+        return Err(RingError::new("mail_unavailable", "ring mail is disabled"));
+    }
+    if parsed.to.is_empty() {
+        return Err(RingError::invalid_input(
+            "'to' must have at least 1 recipient",
+        ));
+    }
+
+    let to: Vec<String> = parsed
+        .to
+        .iter()
+        .map(|s| resolve_recipient_item(s, ctx.schema_ctx))
+        .collect();
+    let cc: Vec<String> = parsed
+        .cc
+        .iter()
+        .map(|s| resolve_recipient_item(s, ctx.schema_ctx))
+        .collect();
+
+    let subject = substitute_facts(&parsed.subject, mctx.facts)?;
+    let body = substitute_facts(&parsed.body, mctx.facts)?;
+
+    let mut att_checks = Vec::with_capacity(parsed.attachments.len());
+    for att_spec in &parsed.attachments {
+        att_checks.push(resolve_draft_attachment(att_spec, ctx, mctx)?);
+    }
+
+    let verifier_text = format!("{subject}\n{body}");
+    let verifier = check_numerals(&verifier_text, mctx.evidence);
+
+    let check_input = DraftCheckInput {
+        from: mctx.mail_config.from_address.clone(),
+        to: to.clone(),
+        cc: cc.clone(),
+        subject: subject.clone(),
+        body: body.clone(),
+        attachments: att_checks.clone(),
+        verifier: verifier.clone(),
+    };
+    let policy = MailPolicy::check(&check_input, ctx.pins, mctx.mail_config)?;
+
+    let draft_id = DraftId::new().0;
+    let status = if policy.ok {
+        DraftStatus::Draft
+    } else {
+        DraftStatus::Blocked
+    };
+    let att_metas: Vec<EmailAttachmentMeta> = att_checks.into_iter().map(|a| a.meta).collect();
+    let row = DraftRow {
+        draft_id: draft_id.clone(),
+        run_id: ctx.run_id.to_owned(),
+        user_id: ctx.user_id.to_owned(),
+        to: to.clone(),
+        cc: cc.clone(),
+        subject: subject.clone(),
+        body: body.clone(),
+        attachments: att_metas.clone(),
+        in_reply_to: parsed.in_reply_to.clone(),
+        status,
+        created_at: now_utc_rfc3339(),
+        send_after: None,
+        sent_at: None,
+        message_id: None,
+    };
+    ctx.store.insert_draft(&row)?;
+    ctx.schema_ctx.drafts.push(draft_id.clone());
+
+    let preview_json = build_email_preview(
+        &draft_id,
+        &mctx.mail_config.from_address,
+        &to,
+        &cc,
+        &subject,
+        &body,
+        &att_metas,
+        &policy,
+        &verifier,
+        mctx.mail_config.send_delay_secs,
+    );
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": policy.ok,
+            "draft": draft_id,
+            "policy": {
+                "ok": policy.ok,
+                "violations": policy.violations,
+            },
+            "verifier": verifier,
+            "preview": preview_json,
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+async fn preview_email_send(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: EmailSendArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let mctx = mail_ctx
+        .ok_or_else(|| RingError::new("mail_unavailable", "ring mail context unavailable"))?;
+    if !mctx.mail_config.enabled {
+        return Err(RingError::new("mail_unavailable", "ring mail is disabled"));
+    }
+    let transport = mctx
+        .mail_transport
+        .ok_or_else(|| RingError::new("mail_unavailable", "mail transport is unavailable"))?;
+    transport.check_credentials()?;
+
+    let draft = ctx
+        .store
+        .get_draft(&parsed.draft)?
+        .ok_or_else(|| RingError::invalid_input(format!("unknown draft '{}'", parsed.draft)))?;
+    if draft.user_id != ctx.user_id {
+        return Err(RingError::policy_denied("draft belongs to another user"));
+    }
+    if draft.status == DraftStatus::Blocked {
+        return Err(RingError::new(
+            "mail_policy",
+            format!("draft '{}' is blocked by mail policy", draft.draft_id),
+        ));
+    }
+    if draft.status != DraftStatus::Draft {
+        return Err(RingError::invalid_input(format!(
+            "draft '{}' has status '{}' and cannot be sent",
+            draft.draft_id,
+            draft.status.as_str()
+        )));
+    }
+
+    let verifier = check_numerals(&format!("{}\n{}", draft.subject, draft.body), mctx.evidence);
+    let att_checks: Vec<DraftAttachmentCheck> = draft
+        .attachments
+        .iter()
+        .map(|meta| DraftAttachmentCheck {
+            meta: meta.clone(),
+            source_allowed: true,
+        })
+        .collect();
+    let check_input = DraftCheckInput {
+        from: mctx.mail_config.from_address.clone(),
+        to: draft.to.clone(),
+        cc: draft.cc.clone(),
+        subject: draft.subject.clone(),
+        body: draft.body.clone(),
+        attachments: att_checks,
+        verifier: verifier.clone(),
+    };
+    let policy = MailPolicy::check(&check_input, ctx.pins, mctx.mail_config)?;
+    if !policy.ok {
+        ctx.store.update_draft_content_and_status(
+            &draft.draft_id,
+            &draft.subject,
+            &draft.body,
+            DraftStatus::Blocked,
+        )?;
+        return Err(RingError::new(
+            "mail_policy",
+            format!(
+                "draft '{}' failed policy re-check: {}",
+                draft.draft_id,
+                policy.violations.join(", ")
+            ),
+        ));
+    }
+
+    let preview_json = build_email_preview(
+        &draft.draft_id,
+        &mctx.mail_config.from_address,
+        &draft.to,
+        &draft.cc,
+        &draft.subject,
+        &draft.body,
+        &draft.attachments,
+        &policy,
+        &verifier,
+        mctx.mail_config.send_delay_secs,
+    );
+
+    Ok(PreviewOutcome::Approval {
+        preview: preview_json,
+        prepared: Box::new(PreparedAction::EmailSend {
+            draft_id: draft.draft_id,
+        }),
+    })
+}
+
+pub fn recheck_and_prepare_edited_draft(
+    draft: &DraftRow,
+    edits: &crate::ring::types::EmailEdits,
+    facts: &BTreeMap<String, String>,
+    evidence: &str,
+) -> RingResult<(
+    String,
+    String,
+    VerifierReport,
+    crate::ring::mail::MailPolicyReport,
+)> {
+    let raw_subj = edits.subject.as_deref().unwrap_or(&draft.subject);
+    let raw_body = edits.body.as_deref().unwrap_or(&draft.body);
+    let new_subj = substitute_facts(raw_subj, facts)?;
+    let new_body = substitute_facts(raw_body, facts)?;
+    let verifier = check_numerals(&format!("{new_subj}\n{new_body}"), evidence);
+    let policy = MailPolicy::recheck_edited_text(&new_subj, &new_body, &verifier)?;
+    Ok((new_subj, new_body, verifier, policy))
 }

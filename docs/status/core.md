@@ -202,3 +202,37 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
   - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: reported passed by user prior to interrupt; not re-run post-interrupt while `C:\maos-sovereign-wt\gpu.lock` is held (`HIDEZX 34304`, `REHEARSAL`).
 - **Gaps / notes:** Only extra modified file outside `WORKPACKAGES.md` RING-04 list is the one-line `pub mod ring_cli;` in `crates/sovereign/src/lib.rs`. No `CONTRACTS.md` conflicts encountered.
+
+
+## RING-08 (`ring/08-mail`) — DONE
+- **Secret store (`crates/sovereign-safety/src/key_protect.rs`, `lib.rs`):**
+  - Generalized `dpapi_protect_bytes` / `dpapi_unprotect_bytes` and implemented `default_mail_secret_path`, `store_secret`, and `load_secret(path: &Path) -> Result<Option<Vec<u8>>>` (using `ring-mail.secret` per `PLATFORMS.md` P5, returning `Ok(None)` when missing; 1-line re-export in `crates/sovereign-safety/src/lib.rs`).
+- **Agent Ring email, memory, & verifier (`crates/sovereign-agent/src/ring/`):**
+  - `types.rs` & `store.rs`: added `MemoryItem`, `ContactRow`, `ContactRecord`, `MailSummaryRecord`, `DraftStatus`, `EmailAttachmentMeta`, `DraftRow`, `RunState` mail/contact/artifact/user_attachments fields, `ring_memory` / `ring_contacts` / `ring_drafts` CRUD, `cancel_queued_drafts_for_run`, and `cancel_queued_drafts_on_startup`.
+  - `memory.rs`: implemented `ContactResolution::{Zero,One,Ambiguous}` lookup/ranking, `validate_contact_email`, and memory CRUD wrappers.
+  - `verify.rs`: implemented `substitute_facts`, `build_run_evidence`, `check_numerals` (3+ digits / decimals / `%`, dates, times, alphanumeric-hyphen IDs), `VerifierReport`, and `UnsupportedClaim`.
+  - `mail.rs`: implemented `MailTransport` / `MailReader` (`MailFuture<'a, T>`), `MailPolicyConfig`, `MailPolicy::check` (SECURITY S4 controls 2..=10 in order), `MailPolicy::recheck_edited_text`, strict ASCII address/header validation (single `@`, non-empty local/domain, no CR/LF/NUL/control chars on addresses/subject/display names, lowercase domain vs allow-list), `strip_html_to_text`, `wrap_evidence`, and `build_email_preview`.
+  - `recipe.rs`, `llmcalls.rs`, `tools.rs`, `executor.rs`, `mod.rs`: registered tools 14–18 (`email_search`, `email_read`, `contacts_lookup`, `email_draft`, `email_send`) in `RING_MAIL_TOOLS` (removing them from `FUTURE_CATALOGUE_TOOLS`), Phase-1 & Phase-2 `contact`/`contact_list` resolution (CONTRACTS C7 rule 5 ambiguity message), `email_reply` `From`-header pinning (ignoring `Reply-To`), `verifier` SSE event emission, `email_send` strict-only approval + `edits` re-check + `mail_unavailable` pre-approval check when `smtp_username` is non-empty and `load_secret` returns `Ok(None)` + `send_delay_secs` undo window (`JournalKind::Email`, `undo_available`, `ring_mail_queued` / `ring_mail_sent` / `ring_mail_cancelled`), `finish.learn = "contact_used"`, and draft cancellation on `cancel()` (`run_cancelled`), `undo()` (`user_undo` / `409 not_undoable`), and daemon `startup()` (`daemon_restart`).
+- **Recipes (`recipes/email_compose.toml`, `recipes/email_reply.toml`, `recipes/email_summarize.toml`):** shipped all three email recipes (`email_summarize` omits `email_send` and `[finish].summary`).
+- **Mail backend, API, & CLI (`crates/sovereign/src/ring_mail.rs`, `lib.rs`, `services.rs`, `ring_api.rs`, `ring_cli.rs`):**
+  - `ring_mail.rs` & `lib.rs`: implemented `MAILPIT_ARGS`, `resolve_and_check_host_cidrs`, `MailpitSupervisor` (SHA-256 via `ShaCacheStore`, `ChildProcessGuard`, 2s early-exit check), `LettreTransport` (`check_credentials`, `lettre::Address` final check, `none`/`starttls`/`tls`, attachments), and `MailpitReader` (`/api/v1/messages`, `/api/v1/search`, `/api/v1/message/{id}`), with 1-line `pub mod ring_mail;` in `crates/sovereign/src/lib.rs`.
+  - `services.rs`, `ring_api.rs`, `ring_cli.rs`: wired mail services into `RingRuntime` when `cfg.ring.mail.enabled`, added `GET/POST /memory`, `DELETE /memory/{id}`, `GET/POST /contacts`, `DELETE /contacts/{id}`, `available` flag on `get_recipes`, `op_count = 1` for `JournalKind::Email` in `get_undo_list`, and hidden `sovereign ring mail-password` command.
+- **Tests added:**
+  - `crates/sovereign-safety/src/key_protect.rs`: 4 unit tests (`81 passed, 0 failed` in `sovereign-safety`).
+  - `crates/sovereign-agent/tests/ring_mail_tests.rs`: 20 integration tests (`20 passed, 0 failed` in `1.29s`).
+  - `crates/sovereign/tests/ring_mail_backend_tests.rs`: 5 integration tests (`5 passed, 0 failed` in `0.11s`).
+  - `crates/sovereign/tests/ring_api_tests.rs`: added `contacts_and_memory_routes_crud` and `http_mail_undo_and_cancel_cancel_queued_drafts` (`15 passed, 0 failed`).
+  - `crates/sovereign-agent/tests/ring_harness_tests.rs`: updated `all_shipped_recipes_load_and_validate` recipe count `7` -> `10` (`23 passed, 0 failed` in `1.38s`).
+- **Acceptance measured on `ring/08-mail`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (`9.76s`, exit 0)
+  - `cargo test --workspace -j 2`: pass (exit 0; all crates including `ring_eval` `5 passed, 1 ignored`)
+  - `npm --prefix web-gui run build`: pass (`1.57s`, 61 modules)
+  - `cargo run -p sovereign -- --config <temp_ring_enabled.toml> ring recipes`: pass (lists all 10 recipes including `email_compose`, `email_reply`, `email_summarize`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 5 filtered out` in `2.84s`)
+  - `$env:CARGO_BUILD_JOBS = "2"; .\scripts\e2e.ps1`: `cargo test --workspace` `318 passed, 0 failed, 6 ignored`; `Totals: 15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `$env:CARGO_BUILD_JOBS = "2"; .\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit max 8 steps); Rehearsal `3/3 PASS` (`254.65s`, `61.66s`, `60.28s`).
+- **Gaps / notes:**
+  - Three 1-line edits outside `WORKPACKAGES.md` RING-08 explicit file lists: `crates/sovereign-safety/src/lib.rs` (re-export secret helpers), `crates/sovereign/src/lib.rs` (`pub mod ring_mail;`), and `crates/sovereign-agent/tests/ring_harness_tests.rs` (updated hardcoded shipped recipe count `7` -> `10`).
+  - Per Architect ruling: `PLATFORMS.md` P5 wins over `WORKPACKAGES.md` for secret filename/signature (`ring-mail.secret`, `load_secret -> Result<Option<Vec<u8>>>`), paired with `CONTRACTS.md` C12 `mail_unavailable` when `smtp_username` is non-empty and `Ok(None)`.
+  - `MAILPIT_ARGS` (`MailpitSupervisor`) is implemented and compiled; live Mailpit process verification is deferred to `RING-09` per spec.

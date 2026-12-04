@@ -1,0 +1,47 @@
+id = "email_compose"
+title = "Compose and send an email"
+description = "Look up a recipient contact, draft an email, verify numbers and policy, and send after confirmation."
+family = "email"
+priority = 55
+
+[match]
+any = ['\b(email|mail|send\s+(an?\s+)?email|write\s+(an?\s+)?email)\b']
+all = []
+none = ['\b(reply|respond|summarize|summarise|summary|what\s+did|find\b.*\bemail)\b']
+verbs = ["email", "mail", "send", "write"]
+examples = [
+  "Email my supervisor that the P-12 bearing replacement is finished.",
+  "Email the accounts team and ask them to confirm payment of invoice INV-1042.",
+]
+
+[slots.recipient]
+type = "contact"
+required = true
+pin = "recipient"
+description = "Recipient name, role, or email address"
+
+[[steps]]
+id = "lookup"
+tool = "contacts_lookup"
+title = "Look up recipient {{slots.recipient}}"
+args = { query = "{{slots.recipient}}", limit = 5 }
+
+[[steps]]
+id = "draft"
+tool = "email_draft"
+title = "Draft email to {{slots.recipient}}"
+args = { to = ["{{slots.recipient}}"] }
+fill = ["subject", "body"]
+context = ["lookup.contacts", "facts"]
+hint = "Write a clear, concise subject and body based on the user's request."
+
+[[steps]]
+id = "send"
+tool = "email_send"
+title = "Send email to {{slots.recipient}}"
+args = { draft = "{{steps.draft.draft}}" }
+
+[finish]
+summary = "Sent email to {{slots.recipient}}."
+notify = true
+learn = "contact_used"

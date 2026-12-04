@@ -10,6 +10,9 @@ use std::path::{Component, Path, PathBuf};
 const MAGIC_DPAPI_V1: &[u8; 6] = b"MSDKv1";
 #[cfg_attr(windows, allow(dead_code))]
 const MAGIC_RAW_V1: &[u8; 6] = b"MSHKv1";
+const MAGIC_SECRET_DPAPI_V1: &[u8; 6] = b"MSSDv1";
+#[cfg_attr(windows, allow(dead_code))]
+const MAGIC_SECRET_RAW_V1: &[u8; 6] = b"MSSRv1";
 #[cfg(windows)]
 const DPAPI_ENTROPY: &[u8] = b"maos-sovereign-audit-hmac-v1";
 
@@ -129,6 +132,70 @@ pub fn load_existing_key(key_path: &Path) -> KeyLoadResult {
         Err(e) => return KeyLoadResult::Invalid(format!("failed reading key file: {e}")),
     };
     unseal_key_blob(&bytes)
+}
+
+pub fn default_mail_secret_path(audit_dir: &Path) -> PathBuf {
+    let key_path = default_key_path_for_audit_dir(audit_dir);
+    key_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("ring-mail.secret")
+}
+
+/// Seal `secret` for the current user and write it to `path` (DPAPI on Windows, 0600 file elsewhere).
+pub fn store_secret(path: &Path, secret: &[u8]) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let encrypted = dpapi_protect_bytes(secret, "MAOS Sovereign Ring Mail Secret\0")?;
+        let mut out = Vec::with_capacity(MAGIC_SECRET_DPAPI_V1.len() + encrypted.len());
+        out.extend_from_slice(MAGIC_SECRET_DPAPI_V1);
+        out.extend_from_slice(&encrypted);
+        write_key_file_atomic(path, &out)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = MAGIC_SECRET_DPAPI_V1;
+        let mut out = Vec::with_capacity(MAGIC_SECRET_RAW_V1.len() + secret.len());
+        out.extend_from_slice(MAGIC_SECRET_RAW_V1);
+        out.extend_from_slice(secret);
+        write_key_file_atomic(path, &out)
+    }
+}
+
+/// Read and unseal a secret written by `store_secret`. `Ok(None)` when the file does not exist.
+pub fn load_secret(path: &Path) -> Result<Option<Vec<u8>>> {
+    let blob = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SovereignError::Io(format!(
+                "failed reading sealed secret '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        let Some(cipher) = blob.strip_prefix(MAGIC_SECRET_DPAPI_V1) else {
+            return Err(SovereignError::Internal(
+                "unrecognized or corrupted DPAPI secret header".into(),
+            ));
+        };
+        let plain = dpapi_unprotect_bytes(cipher).map_err(SovereignError::Internal)?;
+        Ok(Some(plain))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let Some(raw) = blob.strip_prefix(MAGIC_SECRET_RAW_V1) else {
+            return Err(SovereignError::Internal(
+                "unrecognized or corrupted secret header".into(),
+            ));
+        };
+        Ok(Some(raw.to_vec()))
+    }
 }
 
 pub fn create_and_store_key(key_path: &Path) -> Result<[u8; 32]> {
@@ -264,15 +331,20 @@ fn write_key_file_atomic(key_path: &Path, blob: &[u8]) -> Result<()> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
 fn dpapi_protect(plain: &[u8; 32]) -> Result<Vec<u8>> {
+    dpapi_protect_bytes(plain, "MAOS Sovereign Audit HMAC Key\0")
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn dpapi_protect_bytes(plain: &[u8], description: &str) -> Result<Vec<u8>> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree, FALSE};
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
-    let mut in_buf = *plain;
+    let mut in_buf = plain.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: in_buf.len() as u32,
         pbData: in_buf.as_mut_ptr(),
@@ -286,7 +358,7 @@ fn dpapi_protect(plain: &[u8; 32]) -> Result<Vec<u8>> {
         cbData: 0,
         pbData: ptr::null_mut(),
     };
-    let desc: Vec<u16> = "MAOS Sovereign Audit HMAC Key\0".encode_utf16().collect();
+    let desc: Vec<u16> = description.encode_utf16().collect();
 
     // SAFETY: `in_blob`, `entropy_blob`, `desc`, and `out_blob` point to valid initialized buffers
     // for the duration of the synchronous `CryptProtectData` call; `out_blob.pbData` is freed with `LocalFree`.
@@ -306,7 +378,7 @@ fn dpapi_protect(plain: &[u8; 32]) -> Result<Vec<u8>> {
     if ok == FALSE {
         let err = unsafe { GetLastError() };
         return Err(SovereignError::Internal(format!(
-            "CryptProtectData failed while sealing audit key: GetLastError={err}"
+            "CryptProtectData failed while sealing secret: GetLastError={err}"
         )));
     }
     if out_blob.pbData.is_null() || out_blob.cbData == 0 {
@@ -326,8 +398,22 @@ fn dpapi_protect(plain: &[u8; 32]) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
 fn dpapi_unprotect(cipher: &[u8]) -> std::result::Result<[u8; 32], String> {
+    let bytes = dpapi_unprotect_bytes(cipher)?;
+    if bytes.len() != 32 {
+        return Err(format!(
+            "unsealed audit key had unexpected length {} (expected 32)",
+            bytes.len()
+        ));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn dpapi_unprotect_bytes(cipher: &[u8]) -> std::result::Result<Vec<u8>, String> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree, FALSE};
     use windows_sys::Win32::Security::Cryptography::{
@@ -373,23 +459,14 @@ fn dpapi_unprotect(cipher: &[u8]) -> std::result::Result<[u8; 32], String> {
         return Err("CryptUnprotectData returned null buffer".into());
     }
 
-    let res = if out_blob.cbData != 32 {
-        Err(format!(
-            "unsealed audit key had unexpected length {} (expected 32)",
-            out_blob.cbData
-        ))
-    } else {
-        let mut key = [0u8; 32];
-        // SAFETY: `out_blob.pbData` holds 32 readable bytes on success.
-        let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, 32) };
-        key.copy_from_slice(slice);
-        Ok(key)
-    };
+    // SAFETY: `out_blob.pbData` holds `cbData` readable bytes on success.
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let out = slice.to_vec();
     // SAFETY: `out_blob.pbData` was allocated by `CryptUnprotectData` and is freed here.
     unsafe {
         LocalFree(out_blob.pbData as _);
     }
-    res
+    Ok(out)
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -437,5 +514,66 @@ fn normalize_cmp(path: &Path) -> PathBuf {
         PathBuf::from(stripped.to_ascii_lowercase().replace('/', "\\"))
     } else {
         PathBuf::from(stripped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_secret_path(label: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "maos_key_protect_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ring-mail.secret");
+        (dir, file)
+    }
+
+    #[test]
+    fn store_secret_roundtrip() {
+        let (dir, path) = temp_secret_path("roundtrip");
+        let secret = b"correct-horse-battery-staple-!@#";
+        store_secret(&path, secret).unwrap();
+        let loaded = load_secret(&path).unwrap();
+        assert_eq!(loaded.as_deref(), Some(secret.as_slice()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_secret_missing_is_none() {
+        let (dir, path) = temp_secret_path("missing");
+        assert_eq!(load_secret(&path).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_secret_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = temp_secret_path("mode0600");
+        store_secret(&path, b"unix-secret").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stored_secret_is_not_plaintext() {
+        let (dir, path) = temp_secret_path("dpapi");
+        let secret = b"super-secret-smtp-password-12345";
+        store_secret(&path, secret).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(
+            !raw.windows(secret.len()).any(|w| w == secret),
+            "DPAPI sealed file must not contain plaintext secret bytes"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

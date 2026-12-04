@@ -1,6 +1,7 @@
 use crate::ring::types::{
-    now_utc_rfc3339, AutoApprove, JournalKind, JournalOpRow, JournalRow, JournalStatus, OpKind,
-    OpStatus, RingError, RingEvent, RingResult, RunMode, RunRow, RunStatus, VPath,
+    now_utc_rfc3339, AutoApprove, ContactRow, DraftRow, DraftStatus, EmailAttachmentMeta,
+    JournalKind, JournalOpRow, JournalRow, JournalStatus, MemoryItem, OpKind, OpStatus, RingError,
+    RingEvent, RingResult, RunMode, RunRow, RunStatus, VPath,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -330,6 +331,334 @@ impl RingStore {
         )
         .optional()
         .map_err(sql_err)
+    }
+
+    pub fn upsert_memory(
+        &self,
+        user_id: &str,
+        kind: &str,
+        key: &str,
+        value: &str,
+        source_run_id: Option<&str>,
+    ) -> RingResult<i64> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        conn.execute(
+            "INSERT INTO ring_memory (user_id, kind, key, value, source_run_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(user_id, kind, key) DO UPDATE SET
+               value = excluded.value,
+               source_run_id = COALESCE(excluded.source_run_id, ring_memory.source_run_id),
+               updated_at = excluded.updated_at",
+            params![user_id, kind, key, value, source_run_id, now],
+        )
+        .map_err(sql_err)?;
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM ring_memory WHERE user_id = ?1 AND kind = ?2 AND key = ?3",
+                params![user_id, kind, key],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(id)
+    }
+
+    pub fn list_memory_items(&self, user_id: &str) -> RingResult<Vec<MemoryItem>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, key, value, source_run_id, updated_at
+                 FROM ring_memory
+                 WHERE user_id = ?1
+                 ORDER BY updated_at DESC, id DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                Ok(MemoryItem {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    key: row.get(2)?,
+                    value: row.get(3)?,
+                    source_run_id: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_memory_item(&self, user_id: &str, id: i64) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn upsert_contact(
+        &self,
+        user_id: &str,
+        name: &str,
+        email: &str,
+        role: &str,
+        aliases: &str,
+        source: &str,
+    ) -> RingResult<i64> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        let email_norm = email.trim().to_ascii_lowercase();
+        let aliases_norm = aliases.trim().to_ascii_lowercase();
+        conn.execute(
+            "INSERT INTO ring_contacts (user_id, name, email, role, aliases, source, use_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+             ON CONFLICT(user_id, email) DO UPDATE SET
+               name = excluded.name,
+               role = excluded.role,
+               aliases = CASE WHEN excluded.aliases != '' THEN excluded.aliases ELSE ring_contacts.aliases END",
+            params![user_id, name.trim(), email_norm, role.trim(), aliases_norm, source, now],
+        )
+        .map_err(sql_err)?;
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM ring_contacts WHERE user_id = ?1 AND email = ?2",
+                params![user_id, email_norm],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(id)
+    }
+
+    pub fn list_contacts(&self, user_id: &str) -> RingResult<Vec<ContactRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, email, role, aliases, source, use_count, created_at
+                 FROM ring_contacts
+                 WHERE user_id = ?1
+                 ORDER BY use_count DESC, id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                Ok(ContactRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    email: row.get(2)?,
+                    role: row.get(3)?,
+                    aliases: row.get(4)?,
+                    source: row.get(5)?,
+                    use_count: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_contact(&self, user_id: &str, id: i64) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_contacts WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn bump_contact_use_count(&self, user_id: &str, email: &str) -> RingResult<()> {
+        let conn = self.lock()?;
+        let email_norm = email.trim().to_ascii_lowercase();
+        conn.execute(
+            "UPDATE ring_contacts SET use_count = use_count + 1 WHERE user_id = ?1 AND email = ?2",
+            params![user_id, email_norm],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn insert_draft(&self, draft: &DraftRow) -> RingResult<()> {
+        let conn = self.lock()?;
+        let to_json = serde_json::to_string(&draft.to)
+            .map_err(|e| RingError::internal(format!("failed serializing draft.to: {e}")))?;
+        let cc_json = serde_json::to_string(&draft.cc)
+            .map_err(|e| RingError::internal(format!("failed serializing draft.cc: {e}")))?;
+        let att_json = serde_json::to_string(&draft.attachments).map_err(|e| {
+            RingError::internal(format!("failed serializing draft.attachments: {e}"))
+        })?;
+        conn.execute(
+            "INSERT INTO ring_drafts
+             (draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                draft.draft_id,
+                draft.run_id,
+                draft.user_id,
+                to_json,
+                cc_json,
+                draft.subject,
+                draft.body,
+                att_json,
+                draft.in_reply_to,
+                draft.status.as_str(),
+                draft.created_at,
+                draft.send_after,
+                draft.sent_at,
+                draft.message_id,
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn get_draft(&self, draft_id: &str) -> RingResult<Option<DraftRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
+             FROM ring_drafts WHERE draft_id = ?1",
+            params![draft_id],
+            row_to_draft,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn update_draft_content_and_status(
+        &self,
+        draft_id: &str,
+        subject: &str,
+        body: &str,
+        status: DraftStatus,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_drafts SET subject = ?1, body = ?2, status = ?3 WHERE draft_id = ?4",
+            params![subject, body, status.as_str(), draft_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn mark_draft_queued(&self, draft_id: &str, send_after: &str) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_drafts SET status = 'queued', send_after = ?1 WHERE draft_id = ?2",
+            params![send_after, draft_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn transition_queued_draft_to_cancelled(&self, draft_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE ring_drafts SET status = 'cancelled' WHERE draft_id = ?1 AND status = 'queued'",
+                params![draft_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_draft_sent(
+        &self,
+        draft_id: &str,
+        sent_at: &str,
+        message_id: &str,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_drafts SET status = 'sent', sent_at = ?1, message_id = ?2 WHERE draft_id = ?3",
+            params![sent_at, message_id, draft_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn mark_draft_failed(&self, draft_id: &str) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_drafts SET status = 'failed' WHERE draft_id = ?1",
+            params![draft_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn cancel_queued_drafts_for_run(&self, run_id: &str) -> RingResult<Vec<DraftRow>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
+                 FROM ring_drafts WHERE run_id = ?1 AND status = 'queued'",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![run_id], row_to_draft)
+            .map_err(sql_err)?;
+        let mut drafts = Vec::new();
+        for r in rows {
+            drafts.push(r.map_err(sql_err)?);
+        }
+        drop(stmt);
+        if !drafts.is_empty() {
+            tx.execute(
+                "UPDATE ring_drafts SET status = 'cancelled' WHERE run_id = ?1 AND status = 'queued'",
+                params![run_id],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "UPDATE ring_journal SET status = 'expired' WHERE run_id = ?1 AND kind = 'email' AND status IN ('applied', 'partial')",
+                params![run_id],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(drafts)
+    }
+
+    pub fn cancel_queued_drafts_on_startup(&self) -> RingResult<Vec<DraftRow>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json, in_reply_to, status, created_at, send_after, sent_at, message_id
+                 FROM ring_drafts WHERE status = 'queued'",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt.query_map([], row_to_draft).map_err(sql_err)?;
+        let mut drafts = Vec::new();
+        for r in rows {
+            drafts.push(r.map_err(sql_err)?);
+        }
+        drop(stmt);
+        if !drafts.is_empty() {
+            tx.execute(
+                "UPDATE ring_drafts SET status = 'cancelled' WHERE status = 'queued'",
+                [],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "UPDATE ring_journal SET status = 'expired' WHERE kind = 'email' AND status IN ('applied', 'partial')",
+                [],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(drafts)
     }
 
     pub fn list_expired_candidates(&self, cutoff_rfc3339: &str) -> RingResult<Vec<JournalRow>> {
@@ -835,6 +1164,43 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         finished_at: row.get(16)?,
+    })
+}
+
+fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
+    let to_json: String = row.get(3)?;
+    let cc_json: String = row.get(4)?;
+    let att_json: String = row.get(7)?;
+    let status_str: String = row.get(9)?;
+
+    let to: Vec<String> = serde_json::from_str(&to_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let cc: Vec<String> = serde_json::from_str(&cc_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let attachments: Vec<EmailAttachmentMeta> = serde_json::from_str(&att_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let status = DraftStatus::from_db(&status_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(DraftRow {
+        draft_id: row.get(0)?,
+        run_id: row.get(1)?,
+        user_id: row.get(2)?,
+        to,
+        cc,
+        subject: row.get(5)?,
+        body: row.get(6)?,
+        attachments,
+        in_reply_to: row.get(8)?,
+        status,
+        created_at: row.get(10)?,
+        send_after: row.get(11)?,
+        sent_at: row.get(12)?,
+        message_id: row.get(13)?,
     })
 }
 
