@@ -1630,3 +1630,70 @@ async fn verify_calculation_resolves_ring_vpath_without_ads_error() {
         other => panic!("expected result, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn fill_args_rejects_per_file_and_string_amount_extract_fields_and_retries_cleanly() {
+    let env = ExtractEnv::new("extract_fields_retry");
+    fs::write(env.downloads.join("inv1.pdf"), b"%PDF-1.4").unwrap();
+    fs::write(env.downloads.join("inv2.pdf"), b"%PDF-1.4").unwrap();
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    for name in ["inv1.pdf", "inv2.pdf"] {
+        let vp = VPath::parse_syntax(&format!("downloads:/{name}")).unwrap();
+        sctx.register_file(sovereign_agent::ring::FileMeta {
+            path: vp,
+            name: name.to_owned(),
+            ext: "pdf".to_owned(),
+            size: 8,
+            modified: String::new(),
+            modified_ns: None,
+            is_dir: false,
+        });
+    }
+    let step = RecipeStepDef {
+        id: "ext".to_owned(),
+        tool: "extract_fields".to_owned(),
+        title: "Extract invoice totals".to_owned(),
+        agent: None,
+        args: BTreeMap::new(),
+        fill: vec!["files".to_owned(), "fields".to_owned()],
+        hint: None,
+        context: Vec::new(),
+        on_error: "stop".to_owned(),
+        effect: None,
+    };
+    let llm = ScriptedLlm::new(vec![
+        json!({
+            "files": ["f1", "f2"],
+            "fields": [
+                { "name": "invoice1_total", "type": "string" },
+                { "name": "invoice2_total", "type": "string" }
+            ]
+        })
+        .to_string(),
+        json!({
+            "files": ["f1", "f2"],
+            "fields": [
+                { "name": "invoice_total", "type": "money" }
+            ]
+        })
+        .to_string(),
+    ]);
+    let mut calls = 0usize;
+    let mut used = String::new();
+    let filled = fill_args(
+        &llm,
+        &step,
+        &sctx,
+        "Extract invoice totals",
+        "files",
+        &mut calls,
+        &mut used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(filled["fields"][0]["name"], json!("invoice_total"));
+    assert_eq!(filled["fields"][0]["type"], json!("money"));
+}

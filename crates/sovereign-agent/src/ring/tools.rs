@@ -773,7 +773,7 @@ fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
             },
             "fields": {
                 "type": "array",
-                "description": "Shared field specs applied identically to every file (e.g. [{\"name\":\"invoice_total\",\"type\":\"money\"}]; never create per-file field names)",
+                "description": "1..3 shared field specs applied identically to every file (e.g. [{\"name\":\"invoice_total\",\"type\":\"money\"}]; never per-file fields like invoice1_total or total_sum)",
                 "minItems": 1,
                 "maxItems": 12,
                 "items": {
@@ -782,7 +782,7 @@ fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
-                        "type": { "enum": ["string", "number", "money", "date"] },
+                        "type": { "enum": ["money", "number", "date", "string"] },
                         "description": { "type": "string", "maxLength": 120 }
                     }
                 }

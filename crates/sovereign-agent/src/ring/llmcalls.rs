@@ -1021,6 +1021,7 @@ fn validate_args_response(
             }
         }
         "archive_files" | "extract_fields" => {
+            let mut file_count = 0usize;
             if let Some(files) = obj.get("files") {
                 let arr = files
                     .as_array()
@@ -1035,11 +1036,52 @@ fn validate_args_response(
                         "'files' must have 1..={max_files} items"
                     )));
                 }
+                file_count = arr.len();
                 for f in arr {
                     let s = f
                         .as_str()
                         .ok_or_else(|| RingError::invalid_input("file handle must be string"))?;
                     check_handle(s)?;
+                }
+            }
+            if step.tool == "extract_fields" {
+                if let Some(fields_arr) = obj.get("fields").and_then(|v| v.as_array()) {
+                    let mut stems = Vec::with_capacity(fields_arr.len());
+                    for item in fields_arr {
+                        let Some(fm) = item.as_object() else { continue };
+                        let fname = fm.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let ftype = fm.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let fdesc = fm.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let stem: String = fname
+                            .chars()
+                            .filter(|c| !c.is_ascii_digit())
+                            .collect::<String>()
+                            .replace("__", "_");
+                        if file_count > 1
+                            && (fname.contains("sum")
+                                || fname == "total_sum"
+                                || fname == "grand_total"
+                                || stems.iter().any(|s| s == &stem))
+                        {
+                            return Err(RingError::invalid_input(
+                                "use ONE shared field (e.g. {\"name\":\"invoice_total\",\"type\":\"money\"}) applied across all files, not per-file or summary fields",
+                            ));
+                        }
+                        stems.push(stem);
+                        let low_name = fname.to_ascii_lowercase();
+                        let low_desc = fdesc.to_ascii_lowercase();
+                        let is_amount = [
+                            "total", "amount", "price", "cost", "sum", "balance", "subtotal",
+                            "rms", "reading",
+                        ]
+                        .iter()
+                        .any(|kw| low_name.contains(kw) || low_desc.contains(kw));
+                        if ftype == "string" && is_amount {
+                            return Err(RingError::invalid_input(format!(
+                                "field '{fname}' asks for a monetary or numeric value — set type to 'money' or 'number', not 'string'"
+                            )));
+                        }
+                    }
                 }
             }
         }
