@@ -3379,6 +3379,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "windows-sys 0.59.0",
+ "zip 2.6.1",
 ]
 
 [[package]]

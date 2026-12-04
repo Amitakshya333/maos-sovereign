@@ -1,0 +1,25 @@
+id = "A02"
+family = "agents"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Have the doc writer produce a short Word summary of the two weekly status files in Documents/Weekly."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "delegation"
+bot = "doc-writer"
+min = 1
+[[check]]
+kind = "artifact"
+ext = "docx"
+min = 1
+[[check]]
+kind = "docx_contains"
+artifact = "latest"
+any = ["P-12"]

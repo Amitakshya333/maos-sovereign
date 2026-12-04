@@ -21,6 +21,7 @@ use sovereign_types::{ChatMessage, ModelRole, SovereignError};
 use sovereign_types::{DocxSectionSpec, DocxSpec, OfficeWriter, XlsxSpec};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
+use std::io::{Cursor, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,6 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use zip::ZipArchive;
 
 const CSV_HEADER: &str = "timestamp,git_sha,host,mode,run_index,task_id,family,demo_critical,passed,status,seconds,model_calls,approvals,failed_checks,error";
 
@@ -1356,6 +1358,50 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
         )
         .unwrap();
     }
+    let mut artifacts = Vec::new();
+    let mut latest_docx_text = None;
+    if task
+        .check
+        .iter()
+        .any(|check| matches!(check.kind.as_str(), "artifact" | "docx_contains"))
+    {
+        if let Ok(response) = client
+            .get(format!("{}/api/artifacts", daemon.base_url))
+            .header(AUTHORIZATION, &auth)
+            .send()
+            .await
+        {
+            if response.status().is_success() {
+                artifacts = response
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| body["artifacts"].as_array().cloned())
+                    .unwrap_or_default();
+            }
+        }
+    }
+    if task.check.iter().any(|check| check.kind == "docx_contains") {
+        let latest_docx_id = events
+            .iter()
+            .rev()
+            .find(|event| event["name"] == "artifact" && event["data"]["kind"] == "docx")
+            .and_then(|event| event["data"]["id"].as_str());
+        if let Some(id) = latest_docx_id {
+            if let Ok(response) = client
+                .get(format!("{}/api/artifacts/{id}", daemon.base_url))
+                .header(AUTHORIZATION, &auth)
+                .send()
+                .await
+            {
+                if response.status().is_success() {
+                    if let Ok(bytes) = response.bytes().await {
+                        latest_docx_text = docx_text(&bytes).ok();
+                    }
+                }
+            }
+        }
+    }
     let failed_checks = if run_error.is_some() {
         Vec::new()
     } else {
@@ -1371,8 +1417,11 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
                 downloads_after: &downloads_after,
                 desktop_after: &desktop_after,
                 mail_messages: &mail_messages,
+                artifacts: &artifacts,
+                latest_docx_text: latest_docx_text.as_deref(),
                 email_undone,
             },
+            elapsed,
             restored,
         )
     };
@@ -1458,7 +1507,49 @@ struct FixtureTrees<'a> {
     downloads_after: &'a [(String, Vec<u8>)],
     desktop_after: &'a [(String, Vec<u8>)],
     mail_messages: &'a [ReceivedMail],
+    artifacts: &'a [Value],
+    latest_docx_text: Option<&'a str>,
     email_undone: bool,
+}
+
+fn docx_text(bytes: &[u8]) -> Result<String, String> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| err.to_string())?;
+    let mut document = archive
+        .by_name("word/document.xml")
+        .map_err(|err| err.to_string())?;
+    let mut xml = String::new();
+    document
+        .read_to_string(&mut xml)
+        .map_err(|err| err.to_string())?;
+    Ok(normalize_docx_xml(&xml))
+}
+
+fn normalize_docx_xml(xml: &str) -> String {
+    let mut plain = String::with_capacity(xml.len());
+    let mut in_tag = false;
+    for character in xml.chars() {
+        match character {
+            '<' => {
+                in_tag = true;
+                plain.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                plain.push(' ');
+            }
+            _ if !in_tag => plain.push(character),
+            _ => {}
+        }
+    }
+    plain
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn toml_number(value: &toml::Value) -> Option<f64> {
@@ -1491,6 +1582,7 @@ fn assert_task_checks(
     done: &Value,
     events: &[Value],
     trees: &FixtureTrees<'_>,
+    seconds: f64,
     restored: bool,
 ) -> Vec<String> {
     let mut failures = Vec::new();
@@ -1507,12 +1599,22 @@ fn assert_task_checks(
         let fields = &check.fields;
         match check.kind.as_str() {
             "status" => {
-                let expected = fields["equals"].as_str().unwrap();
-                fail_unless!(
-                    status == expected,
-                    "{} expected status {expected}, got {status}",
-                    task.id
-                );
+                if let Some(expected) = fields.get("equals").and_then(toml::Value::as_str) {
+                    fail_unless!(
+                        status == expected,
+                        "{} expected status {expected}, got {status}",
+                        task.id
+                    );
+                }
+                if let Some(one_of) = fields.get("one_of").and_then(toml::Value::as_array) {
+                    fail_unless!(
+                        one_of
+                            .iter()
+                            .any(|expected| expected.as_str() == Some(status)),
+                        "{} status {status} not in {one_of:?}",
+                        task.id
+                    );
+                }
             }
             "file_absent" => {
                 let vpath = fields["path"].as_str().unwrap();
@@ -1580,6 +1682,99 @@ fn assert_task_checks(
                     fields.get("tol").and_then(toml_number).unwrap_or(0.01),
                 );
                 fail_unless!(matches, "answer did not contain number {}", fields["value"]);
+            }
+            "delegation" => {
+                let bot = fields["bot"].as_str().unwrap();
+                let count = events
+                    .iter()
+                    .filter(|event| {
+                        event["name"] == "delegation"
+                            && event["data"]["status"] == "finished"
+                            && event["data"]["bot_id"] == bot
+                    })
+                    .count();
+                let min = fields["min"].as_integer().unwrap() as usize;
+                fail_unless!(
+                    count >= min,
+                    "{} expected at least {min} finished delegations for {bot}, got {count}",
+                    task.id
+                );
+            }
+            "max_depth" => {
+                let max = fields["value"].as_integer().unwrap() as u64;
+                let depth = events
+                    .iter()
+                    .filter(|event| event["name"] == "delegation")
+                    .filter_map(|event| event["data"]["depth"].as_u64())
+                    .max()
+                    .unwrap_or(0);
+                fail_unless!(
+                    depth <= max,
+                    "{} delegation depth {depth} exceeds {max}",
+                    task.id
+                );
+            }
+            "artifact" => {
+                let ext = fields["ext"].as_str().unwrap().trim_start_matches('.');
+                let count = trees
+                    .artifacts
+                    .iter()
+                    .filter(|artifact| {
+                        artifact["path"]
+                            .as_str()
+                            .and_then(|path| Path::new(path).extension())
+                            .and_then(|value| value.to_str())
+                            .is_some_and(|value| value.eq_ignore_ascii_case(ext))
+                    })
+                    .count();
+                if let Some(expected) = fields.get("count").and_then(toml::Value::as_integer) {
+                    fail_unless!(
+                        count == expected as usize,
+                        "{} expected {expected} {ext} artifacts, got {count}",
+                        task.id
+                    );
+                }
+                if let Some(min) = fields.get("min").and_then(toml::Value::as_integer) {
+                    fail_unless!(
+                        count >= min as usize,
+                        "{} expected at least {min} {ext} artifacts, got {count}",
+                        task.id
+                    );
+                }
+            }
+            "docx_contains" => {
+                let text = trees.latest_docx_text.unwrap_or_default().to_lowercase();
+                if let Some(all) = fields.get("all").and_then(toml::Value::as_array) {
+                    for term in all {
+                        let term = term.as_str().unwrap();
+                        fail_unless!(
+                            text.contains(&term.to_lowercase()),
+                            "{} document missing {term}",
+                            task.id
+                        );
+                    }
+                }
+                if let Some(any) = fields.get("any").and_then(toml::Value::as_array) {
+                    let matches = any
+                        .iter()
+                        .any(|term| text.contains(&term.as_str().unwrap().to_lowercase()));
+                    fail_unless!(
+                        matches,
+                        "{} document did not contain any of {any:?}",
+                        task.id
+                    );
+                }
+            }
+            "max_seconds" => {
+                let max = toml_number(&fields["value"]).unwrap();
+                fail_unless!(
+                    matches!(
+                        seconds.partial_cmp(&max),
+                        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                    ),
+                    "{} took {seconds:.2}s, over {max}s",
+                    task.id
+                );
             }
             "mail_count" => {
                 let expected = fields["equals"].as_integer().unwrap() as usize;
@@ -1717,6 +1912,12 @@ fn assert_task_checks(
                         "event {name} count: expected at least {min}, got {count}"
                     );
                 }
+                if let Some(max) = fields.get("max").and_then(toml::Value::as_integer) {
+                    fail_unless!(
+                        count <= max as usize,
+                        "event {name} count: expected at most {max}, got {count}"
+                    );
+                }
             }
             "remaining_nonempty" => fail_unless!(
                 !done["remaining"].as_array().unwrap_or(&vec![]).is_empty(),
@@ -1754,6 +1955,112 @@ fn assert_task_checks(
         task.id
     );
     failures
+}
+
+#[test]
+fn agent_eval_checks_cover_delegation_depth_artifacts_and_docx() {
+    let task: Task = toml::from_str(
+        r#"
+id = "A06-test"
+family = "agents"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "test"
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+[[check]]
+kind = "delegation"
+bot = "analyst"
+min = 1
+[[check]]
+kind = "max_depth"
+value = 2
+[[check]]
+kind = "artifact"
+ext = "docx"
+min = 1
+[[check]]
+kind = "docx_contains"
+artifact = "latest"
+any = ["P-12"]
+[[check]]
+kind = "event_count"
+name = "delegation"
+max = 6
+[[check]]
+kind = "status"
+one_of = ["completed", "partial"]
+[[check]]
+kind = "max_seconds"
+value = 240
+"#,
+    )
+    .unwrap();
+    let done = serde_json::json!({"status":"completed", "summary":"P-12"});
+    let events = vec![
+        serde_json::json!({"name":"run_started"}),
+        serde_json::json!({"name":"delegation", "data":{"status":"finished", "bot_id":"analyst", "depth":2}}),
+    ];
+    let artifacts = [serde_json::json!({"path":"artifacts/weekly.docx"})];
+    let empty = [];
+    let trees = FixtureTrees {
+        downloads: Path::new("downloads"),
+        desktop: Path::new("desktop"),
+        before_downloads: &empty,
+        before_desktop: &empty,
+        downloads_after: &empty,
+        desktop_after: &empty,
+        mail_messages: &[],
+        artifacts: &artifacts,
+        latest_docx_text: Some("Weekly P-12 status"),
+        email_undone: false,
+    };
+    assert!(assert_task_checks(&task, &done, &events, &trees, 12.0, true).is_empty());
+
+    let mut too_deep = events.clone();
+    too_deep[1]["data"]["depth"] = serde_json::json!(3);
+    assert!(
+        assert_task_checks(&task, &done, &too_deep, &trees, 12.0, true)
+            .iter()
+            .any(|failure| failure.contains("depth 3 exceeds 2"))
+    );
+}
+
+#[test]
+fn docx_contains_reads_document_xml() {
+    let temp = TempTree(
+        std::env::temp_dir().join(format!("ring_eval_docx_{}", uuid::Uuid::new_v4())),
+        false,
+    );
+    fs::create_dir_all(&temp.0).unwrap();
+    let path = temp.0.join("report.docx");
+    sovereign_office::SovereignOfficeWriter::default()
+        .write_docx(
+            &DocxSpec {
+                title: "Weekly report".into(),
+                subtitle: None,
+                sections: vec![DocxSectionSpec {
+                    heading: "Status".into(),
+                    paragraphs: vec!["P-12 bearings & supports <ready> \"quoted\" 'safe'".into()],
+                    tables: vec![],
+                    image_paths: vec![],
+                }],
+                sources: vec![],
+            },
+            &path,
+        )
+        .unwrap();
+    let text = docx_text(&fs::read(path).unwrap()).unwrap();
+    assert!(text.contains("P-12 bearings & supports <ready> \"quoted\" 'safe'"));
+    assert_eq!(
+        normalize_docx_xml("<w:p>A&amp; B&lt;C&gt; &quot;D&quot; &apos;E&apos;</w:p>"),
+        "A& B<C> \"D\" 'E'"
+    );
 }
 
 fn toml_to_json(value: &toml::Value) -> Value {
@@ -1819,13 +2126,14 @@ fn task_files_parse_strictly() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
-    assert_eq!(files.len(), 14);
+    assert_eq!(files.len(), 20);
     let tasks: Vec<_> = files.iter().map(|path| parse_task(path)).collect();
     for task in &tasks {
         assert!(!task.id.is_empty());
     }
     for id in [
-        "E01", "E02", "E03", "E04", "E05", "E06", "E07", "E08", "E09",
+        "E01", "E02", "E03", "E04", "E05", "E06", "E07", "E08", "E09", "A01", "A02", "A03", "A04",
+        "A05", "A06",
     ] {
         assert!(tasks.iter().any(|task| task.id == id), "missing {id}");
     }
@@ -1840,6 +2148,18 @@ fn task_files_parse_strictly() {
             .outputs
             .len(),
         2
+    );
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|task| task.id == "A01")
+            .unwrap()
+            .scripted
+            .as_ref()
+            .unwrap()
+            .outputs
+            .len(),
+        6
     );
     assert!(toml::from_str::<Task>("id='x'\nfamily='files'\ndemo_critical=false\nfixture='office-v1'\nvariant=''\nmemory='default'\nprompt='p'\nmode='run'\nauto_approve='safe'\napprove='all'\ntimeout_s=10\nafter=[]\nunknown=1").is_err());
 }
@@ -2074,10 +2394,12 @@ fn live_records_check_failure_and_continues_and_writes_report() {
             downloads_after: &empty,
             desktop_after: &empty,
             mail_messages: &[],
+            artifacts: &[],
+            latest_docx_text: None,
             email_undone: false,
         };
         TaskRunOutcome {
-            failed_checks: assert_task_checks(task, &done, &events, &trees, true),
+            failed_checks: assert_task_checks(task, &done, &events, &trees, 1.0, true),
             done,
             events,
             seconds: 1.0,
@@ -2132,7 +2454,7 @@ async fn scripted() {
             ran += 1;
         }
     }
-    assert_eq!(ran, 3, "expected scripted F01, F02, and E01 tasks");
+    assert_eq!(ran, 4, "expected scripted F01, F02, E01, and A01 tasks");
 }
 
 #[test]
