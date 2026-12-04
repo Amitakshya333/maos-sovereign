@@ -53,6 +53,8 @@ export interface RingViewState {
   saw_step_started: boolean;
   active_step: string | null;
   step_agent: Record<string, string[]>;
+  step_titles: Record<string, string>;
+  step_status: Record<string, string>;
   feed: FeedEntry[];
   live_text: string;
   live_step: string | null;
@@ -77,6 +79,8 @@ export function initialRingState(): RingViewState {
     saw_step_started: false,
     active_step: null,
     step_agent: {},
+    step_titles: {},
+    step_status: {},
     feed: [],
     live_text: '',
     live_step: null,
@@ -153,6 +157,8 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       next.live_step = p.step_id;
       next.live_text = '';
       next.step_agent = { ...next.step_agent, [p.step_id]: p.agent_path ?? ['lead'] };
+      next.step_titles = { ...next.step_titles, [p.step_id]: p.title };
+      next.step_status = { ...next.step_status, [p.step_id]: 'running' };
       if (next.plan) next.plan = withStepStatus(next.plan, p.step_id, 'running');
       return next;
     }
@@ -183,6 +189,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     }
     case 'step_result': {
       const p = as<StepResultPayload>(evt.data);
+      next.step_status = { ...next.step_status, [p.step_id]: p.status };
       if (next.plan) next.plan = withStepStatus(next.plan, p.step_id, p.status);
       if (next.active_step === p.step_id) next.active_step = null;
       const path = next.step_agent[p.step_id];

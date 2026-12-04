@@ -1,5 +1,5 @@
 // Delegation strip (overlay) and full tree (workspace Side column).
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { DelegationPayload, RingPlanStep } from './ringTypes';
 
@@ -58,6 +58,8 @@ export function DelegationTree({
   variant,
   step_agent,
   steps,
+  step_titles,
+  step_status,
 }: {
   delegations: DelegationPayload[];
   agent_names: Record<string, string>;
@@ -65,13 +67,42 @@ export function DelegationTree({
   variant: 'strip' | 'tree';
   step_agent?: Record<string, string[]>;
   steps?: RingPlanStep[];
+  step_titles?: Record<string, string>;
+  step_status?: Record<string, string>;
 }) {
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(delegations.map((d) => `dg:${d.delegation_id}`)));
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [focusKey, setFocusKey] = useState<string>('lead');
+  const seen = useRef<Set<string>>(new Set());
 
-  if (delegations.length === 0) return null;
+  // Snapshots list every delegation payload (started AND finished share one
+  // id), on the daemon as well as the mock: collapse to latest per id.
+  const latestById = new Map<string, DelegationPayload>();
+  for (const d of delegations) latestById.set(d.delegation_id, d);
+  const unique = [...latestById.values()];
+
+  // Delegations arrive after mount: default new nodes to expanded, but never
+  // re-expand a node the user collapsed.
+  useEffect(() => {
+    setExpanded((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const d of unique) {
+        const k = `dg:${d.delegation_id}`;
+        if (!seen.current.has(k)) {
+          seen.current.add(k);
+          next.add(k);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [delegations]);
+
+  if (unique.length === 0) return null;
 
   if (variant === 'strip') {
+    // The strip shows the latest event; the tree below uses `unique`.
     const latest = delegations[delegations.length - 1];
     const leaf = latest.agent_path[latest.agent_path.length - 1] ?? latest.bot_id;
     const name = agent_names[latest.bot_id] ?? latest.bot_id;
@@ -89,7 +120,7 @@ export function DelegationTree({
     );
   }
 
-  const root = buildTree(delegations);
+  const root = buildTree(unique);
   const visible = visibleNodes(root, expanded);
 
   const toggle = (key: string) => {
@@ -106,10 +137,37 @@ export function DelegationTree({
     (container.querySelector(`[data-node-key="${key}"]`) as HTMLElement | null)?.focus();
   };
 
-  const nodeSteps = (d: DelegationPayload): RingPlanStep[] => {
-    if (!step_agent || !steps) return [];
+  interface OwnedStep {
+    id: string;
+    title: string;
+    status: string;
+  }
+
+  // Plan steps plus child steps the daemon reports with ids outside the plan.
+  const nodeSteps = (d: DelegationPayload): OwnedStep[] => {
+    if (!step_agent) return [];
     const want = d.agent_path.join('/');
-    return steps.filter((s) => (step_agent[s.id] ?? ['lead']).join('/') === want);
+    const out: OwnedStep[] = [];
+    const seen = new Set<string>();
+    for (const s of steps ?? []) {
+      if ((step_agent[s.id] ?? ['lead']).join('/') !== want) continue;
+      seen.add(s.id);
+      out.push({ id: s.id, title: s.title, status: step_status?.[s.id] ?? s.status });
+    }
+    for (const [id, path] of Object.entries(step_agent)) {
+      if (seen.has(id) || path.join('/') !== want) continue;
+      seen.add(id);
+      out.push({ id, title: step_titles?.[id] ?? id, status: step_status?.[id] ?? 'running' });
+    }
+    return out;
+  };
+
+  const stepGlyph = (status: string): string => {
+    if (status === 'done') return '✓';
+    if (status === 'pending') return '○';
+    if (status === 'failed' || status === 'denied') return '✕';
+    if (status === 'skipped' || status === 'skipped_dry_run') return '–';
+    return '…';
   };
 
   const renderNode = (n: TreeNode): ReactNode => {
@@ -128,6 +186,7 @@ export function DelegationTree({
         data-node-key={n.key}
         tabIndex={n.key === focusKey ? 0 : -1}
         className="ring-tree-node"
+        onFocus={() => setFocusKey(n.key)}
       >
         <button
           type="button"
@@ -157,7 +216,7 @@ export function DelegationTree({
               <ul className="ring-tree-steps" aria-label={`Steps of ${name}`}>
                 {owned.map((s) => (
                   <li key={s.id}>
-                    <span aria-hidden="true">{s.status === 'done' ? '✓' : s.status === 'pending' ? '○' : '…'}</span> {s.title}
+                    <span aria-hidden="true">{stepGlyph(s.status)}</span> {s.title}
                   </li>
                 ))}
               </ul>
@@ -193,7 +252,12 @@ export function DelegationTree({
         aria-label="Delegated agents"
         className="ring-tree"
         onKeyDown={(e) => {
-          const idx = visible.findIndex((n) => n.key === focusKey);
+          // Drive off DOM focus (screen readers and programmatic focus move
+          // it without touching focusKey); fall back to the roving key.
+          const domKey = (document.activeElement as HTMLElement | null)?.closest?.('[data-node-key]')?.getAttribute('data-node-key');
+          const key = (domKey && visible.some((n) => n.key === domKey) ? domKey : focusKey);
+          if (key !== focusKey) setFocusKey(key);
+          const idx = visible.findIndex((n) => n.key === key);
           const cur = visible[idx];
           if (!cur) return;
           const container = e.currentTarget;

@@ -176,6 +176,9 @@ export function RingWorkspaceView() {
     const text = instruction.trim();
     if (!text || active || run.busy) return;
     setInstruction('');
+    // Clear the old run's cards first so the new run never renders stale state.
+    run.reset();
+    setSelectedId(null);
     (async () => {
       try {
         const res = await startRun({ prompt: text, client: 'gui' });
@@ -252,6 +255,7 @@ export function RingWorkspaceView() {
               <button
                 type="button"
                 onClick={() => selectRun(r.run_id)}
+                data-run-id={r.run_id}
                 aria-current={r.run_id === state.run_id ? 'true' : undefined}
                 className={r.run_id === state.run_id ? 'ring-ws-run ring-ws-run-active' : 'ring-ws-run'}
                 aria-label={`${r.prompt}, ${statusWord(r.status)}`}
@@ -362,6 +366,8 @@ export function RingWorkspaceView() {
           variant="tree"
           step_agent={state.step_agent}
           steps={state.plan?.steps}
+          step_titles={state.step_titles}
+          step_status={state.step_status}
         />
         <div className="ring-card ring-side-block" aria-label="Undo">
           <div className="ring-card-title">UNDO</div>
