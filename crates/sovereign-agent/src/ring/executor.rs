@@ -23,7 +23,8 @@ use crate::ring::mail::{
 };
 use crate::ring::memory::{resolve_contact_words, ContactResolution};
 use crate::ring::policy::{
-    collect_pins_from_slot_maps, tier_for_recipe_step, validate_replanned_step,
+    collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
+    validate_replanned_step,
 };
 use crate::ring::recipe::{
     render_args_map, render_string, Recipe, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
@@ -50,7 +51,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_safety::{canonical_json, redact_value};
 use sovereign_types::{ApprovalRequest, SovereignError};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -109,6 +110,7 @@ struct LivePlanState {
     instances: Vec<PlanInstanceMeta>,
     step_meta: BTreeMap<String, PlannedStepMeta>,
     extra_pins: PlanPins,
+    removed_steps: HashSet<String>,
     plan_version: u64,
 }
 
@@ -728,6 +730,7 @@ impl RingRuntime {
             instances: state.instances.clone(),
             step_meta: state.step_meta.clone(),
             extra_pins: state.extra_pins.clone(),
+            removed_steps: HashSet::new(),
             plan_version: state.plan_version.max(1),
         }));
         if let Ok(mut g) = self.live_runs.lock() {
@@ -735,7 +738,7 @@ impl RingRuntime {
         }
     }
 
-    fn sync_to_live_plan(&self, run_id: &str, plan: &Plan, state: &mut RunState) {
+    fn sync_to_live_plan(&self, run_id: &str, plan: &mut Plan, state: &mut RunState) {
         let handle = self
             .live_runs
             .lock()
@@ -743,13 +746,64 @@ impl RingRuntime {
             .and_then(|g| g.get(run_id).cloned());
         if let Some(h) = handle {
             if let Ok(mut live) = h.lock() {
+                // Update existing live steps ONLY when executor already advanced them off `Pending`,
+                // preserving concurrent `edit_plan` edits on `Pending` steps (`title`/`args`).
+                for lst in &mut live.plan.steps {
+                    if let Some(local_st) = plan.steps.iter().find(|s| s.id == lst.id) {
+                        if local_st.status != StepStatus::Pending {
+                            *lst = local_st.clone();
+                        }
+                    }
+                }
+                // Append any newly added (replan) steps unless removed by an accepted `edit_plan`.
+                for local_st in &plan.steps {
+                    if !live.removed_steps.contains(&local_st.id)
+                        && !live.plan.steps.iter().any(|s| s.id == local_st.id)
+                    {
+                        live.plan.steps.push(local_st.clone());
+                    }
+                }
+                if live.plan.revision <= plan.revision {
+                    live.plan.pins = plan.pins.clone();
+                }
+                live.plan.revision = live.plan.revision.max(plan.revision);
+
+                for inst in &state.instances {
+                    if let Some(existing) =
+                        live.instances.iter_mut().find(|i| i.prefix == inst.prefix)
+                    {
+                        existing.started |= inst.started;
+                        if inst.missing_slot_reason.is_some() {
+                            existing.missing_slot_reason = inst.missing_slot_reason.clone();
+                        }
+                    } else {
+                        live.instances.push(inst.clone());
+                    }
+                }
+                let live_ref = &mut *live;
+                for inst in &live_ref.instances {
+                    if inst.started {
+                        if let Some(smap) = state.slots.get(&inst.prefix) {
+                            live_ref.slots.insert(inst.prefix.clone(), smap.clone());
+                        }
+                    }
+                }
+                for (sid, meta) in &state.step_meta {
+                    if !live_ref.removed_steps.contains(sid) {
+                        live_ref
+                            .step_meta
+                            .entry(sid.clone())
+                            .or_insert_with(|| meta.clone());
+                    }
+                }
+
                 live.plan_version = live.plan_version.saturating_add(1);
+                *plan = live.plan.clone();
+                state.slots = live.slots.clone();
+                state.instances = live.instances.clone();
+                state.step_meta = live.step_meta.clone();
+                state.extra_pins = live.extra_pins.clone();
                 state.plan_version = live.plan_version;
-                live.plan = plan.clone();
-                live.slots = state.slots.clone();
-                live.instances = state.instances.clone();
-                live.step_meta = state.step_meta.clone();
-                live.extra_pins = state.extra_pins.clone();
             }
         }
     }
@@ -1231,8 +1285,12 @@ impl RingRuntime {
                     })
                     .collect()
             };
-            // Always preserve immutable prompt-derived `extra_pins` (S3).
-            plan.pins = collect_pins_from_slot_maps(&inst_refs, &state.slots, &state.extra_pins);
+            // Ensure edited slots never widen pins beyond baseline, while preserving `extra_pins` (S3).
+            let baseline_pins = plan.pins.clone();
+            let candidate_pins =
+                collect_pins_from_slot_maps(&inst_refs, &state.slots, &state.extra_pins);
+            ensure_pins_within_baseline(&baseline_pins, &candidate_pins)?;
+            plan.pins = candidate_pins;
         }
 
         plan.revision += 1;
@@ -1242,8 +1300,83 @@ impl RingRuntime {
             .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
         let state_json = serde_json::to_string(&state)
             .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
-        self.store
-            .update_run_plan_and_state(run_id, run.status, Some(&plan_json), &state_json)?;
+
+        let hook_opt = self
+            .edit_before_commit_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hook) = hook_opt {
+            hook(run_id);
+        }
+
+        // 3. Reacquire lock and perform CAS check BEFORE touching SQLite or audit so a lost
+        // race never clobbers newer executor checkpoints.
+        if let Some(ref h) = live_handle {
+            let mut live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let version_ok = live.plan_version == snap_version;
+            let live_state_view = RunState {
+                slots: live.slots.clone(),
+                instances: live.instances.clone(),
+                step_meta: live.step_meta.clone(),
+                extra_pins: live.extra_pins.clone(),
+                plan_version: live.plan_version,
+                ..base_state.clone()
+            };
+            let target_check = validate_targets(&live.plan, &live_state_view);
+            if version_ok && target_check.is_ok() {
+                self.store.update_run_plan_and_state(
+                    run_id,
+                    run.status,
+                    Some(&plan_json),
+                    &state_json,
+                )?;
+                live.plan = plan.clone();
+                live.slots = state.slots;
+                live.instances = state.instances;
+                live.step_meta = state.step_meta;
+                live.extra_pins = state.extra_pins;
+                live.removed_steps.extend(edit.remove_steps.iter().cloned());
+                live.plan_version = state.plan_version;
+            } else {
+                let actual_version = live.plan_version;
+                drop(live);
+
+                let reason = if target_check.is_err() {
+                    "step_not_pending"
+                } else {
+                    "plan_changed"
+                };
+                self.record_audit(
+                    run_id,
+                    user_id,
+                    &run.client,
+                    "ring_plan_edit_aborted",
+                    json!({
+                        "plan_id": plan.plan_id,
+                        "expected_version": snap_version,
+                        "actual_version": actual_version,
+                        "reason": reason,
+                    }),
+                )?;
+                target_check?;
+                return Err(RingError::new(
+                    "plan_changed",
+                    format!(
+                        "plan changed concurrently (expected version {snap_version}, saw {actual_version})"
+                    ),
+                ));
+            }
+        } else {
+            self.store.update_run_plan_and_state(
+                run_id,
+                run.status,
+                Some(&plan_json),
+                &state_json,
+            )?;
+        }
 
         let audit_steps: Vec<Value> = plan
             .steps
@@ -1271,83 +1404,6 @@ impl RingRuntime {
             }),
         )?;
 
-        let hook_opt = self
-            .edit_before_commit_hook
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        if let Some(hook) = hook_opt {
-            hook(run_id);
-        }
-
-        // 3. Reacquire lock and commit in-memory ONLY if `plan_version` is unchanged AND
-        // every target step/instance is still pending; otherwise rollback DB & abort.
-        if let Some(ref h) = live_handle {
-            let mut live = h
-                .lock()
-                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
-            let version_ok = live.plan_version == snap_version;
-            let live_state_view = RunState {
-                slots: live.slots.clone(),
-                instances: live.instances.clone(),
-                step_meta: live.step_meta.clone(),
-                extra_pins: live.extra_pins.clone(),
-                plan_version: live.plan_version,
-                ..base_state.clone()
-            };
-            let target_check = validate_targets(&live.plan, &live_state_view);
-            if version_ok && target_check.is_ok() {
-                live.plan = plan.clone();
-                live.slots = state.slots;
-                live.instances = state.instances;
-                live.step_meta = state.step_meta;
-                live.extra_pins = state.extra_pins;
-                live.plan_version = state.plan_version;
-            } else {
-                let actual_version = live.plan_version;
-                let rollback_plan = live.plan.clone();
-                let rollback_state = live_state_view;
-                drop(live);
-
-                let rb_plan_json = serde_json::to_string(&rollback_plan).map_err(|e| {
-                    RingError::internal(format!("failed serializing rollback plan: {e}"))
-                })?;
-                let rb_state_json = serde_json::to_string(&rollback_state).map_err(|e| {
-                    RingError::internal(format!("failed serializing rollback state: {e}"))
-                })?;
-                self.store.update_run_plan_and_state(
-                    run_id,
-                    run.status,
-                    Some(&rb_plan_json),
-                    &rb_state_json,
-                )?;
-                let reason = if target_check.is_err() {
-                    "step_not_pending"
-                } else {
-                    "plan_changed"
-                };
-                self.record_audit(
-                    run_id,
-                    user_id,
-                    &run.client,
-                    "ring_plan_edit_aborted",
-                    json!({
-                        "plan_id": plan.plan_id,
-                        "expected_version": snap_version,
-                        "actual_version": actual_version,
-                        "reason": reason,
-                    }),
-                )?;
-                target_check?;
-                return Err(RingError::new(
-                    "plan_changed",
-                    format!(
-                        "plan changed concurrently (expected version {snap_version}, saw {actual_version})"
-                    ),
-                ));
-            }
-        }
-
         self.emit_persisted(run_id, "plan", json!({ "run_id": run_id, "plan": plan }))?;
         Ok(plan)
     }
@@ -1374,13 +1430,37 @@ impl RingRuntime {
         state: &RunState,
         step_id: &str,
     ) -> RingResult<()> {
-        let plan_json = serde_json::to_string(plan)
-            .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
-        let ev = self
-            .store
-            .commit_checkpoint(run_id, status, &plan_json, &state_json, step_id)?;
+        let live_handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        let ev = if let Some(ref h) = live_handle {
+            let live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let persisted_state = RunState {
+                slots: live.slots.clone(),
+                instances: live.instances.clone(),
+                step_meta: live.step_meta.clone(),
+                extra_pins: live.extra_pins.clone(),
+                plan_version: live.plan_version,
+                ..state.clone()
+            };
+            let plan_json = serde_json::to_string(&live.plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(&persisted_state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store
+                .commit_checkpoint(run_id, status, &plan_json, &state_json, step_id)?
+        } else {
+            let plan_json = serde_json::to_string(plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store
+                .commit_checkpoint(run_id, status, &plan_json, &state_json, step_id)?
+        };
         self.broadcast(run_id, ev);
         Ok(())
     }
@@ -2204,7 +2284,7 @@ impl RingRuntime {
                         "error": Value::Null,
                     }),
                 )?;
-                self.sync_to_live_plan(run_id, &plan, &mut state);
+                self.sync_to_live_plan(run_id, &mut plan, &mut state);
                 self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 continue;
             }
@@ -2348,7 +2428,7 @@ impl RingRuntime {
                             err_msg,
                             step_timer.elapsed().as_millis() as u64,
                         )?;
-                        self.sync_to_live_plan(run_id, &plan, &mut state);
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
                     }
@@ -2564,7 +2644,7 @@ impl RingRuntime {
                                 "error": { "code": e.code, "message": e.message },
                             }),
                         )?;
-                        self.sync_to_live_plan(run_id, &plan, &mut state);
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
                     }
@@ -2735,7 +2815,7 @@ impl RingRuntime {
                             }),
                         )?;
                     }
-                    self.sync_to_live_plan(run_id, &plan, &mut state);
+                    self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 }
                 Ok(PreviewOutcome::Approval {
@@ -2781,7 +2861,7 @@ impl RingRuntime {
                                 "error": Value::Null,
                             }),
                         )?;
-                        self.sync_to_live_plan(run_id, &plan, &mut state);
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
                     }
@@ -2833,7 +2913,7 @@ impl RingRuntime {
                                 err_msg,
                                 step_timer.elapsed().as_millis() as u64,
                             )?;
-                            self.sync_to_live_plan(run_id, &plan, &mut state);
+                            self.sync_to_live_plan(run_id, &mut plan, &mut state);
                             self.emit_checkpoint(
                                 run_id,
                                 RunStatus::Running,
@@ -2900,7 +2980,7 @@ impl RingRuntime {
                                         "error": Value::Null,
                                     }),
                                 )?;
-                                self.sync_to_live_plan(run_id, &plan, &mut state);
+                                self.sync_to_live_plan(run_id, &mut plan, &mut state);
                                 self.emit_checkpoint(
                                     run_id,
                                     RunStatus::Running,
@@ -2944,7 +3024,7 @@ impl RingRuntime {
                                         "error": { "code": "user_undo", "message": "send cancelled inside undo window" },
                                     }),
                                 )?;
-                                self.sync_to_live_plan(run_id, &plan, &mut state);
+                                self.sync_to_live_plan(run_id, &mut plan, &mut state);
                                 self.emit_checkpoint(
                                     run_id,
                                     RunStatus::Running,
@@ -3210,7 +3290,7 @@ impl RingRuntime {
                         }
                     }
 
-                    self.sync_to_live_plan(run_id, &plan, &mut state);
+                    self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 }
             }
@@ -4253,16 +4333,45 @@ impl RingRuntime {
         state.waiting_step_id = Some(step_id.to_owned());
         self.sync_to_live_plan(run_id, plan, state);
 
-        let plan_json = serde_json::to_string(plan)
-            .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
-        self.store.update_run_plan_and_state(
-            run_id,
-            RunStatus::WaitingApproval,
-            Some(&plan_json),
-            &state_json,
-        )?;
+        let live_handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(ref h) = live_handle {
+            let live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let persisted_state = RunState {
+                slots: live.slots.clone(),
+                instances: live.instances.clone(),
+                step_meta: live.step_meta.clone(),
+                extra_pins: live.extra_pins.clone(),
+                plan_version: live.plan_version,
+                ..state.clone()
+            };
+            let plan_json = serde_json::to_string(&live.plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(&persisted_state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store.update_run_plan_and_state(
+                run_id,
+                RunStatus::WaitingApproval,
+                Some(&plan_json),
+                &state_json,
+            )?;
+        } else {
+            let plan_json = serde_json::to_string(plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store.update_run_plan_and_state(
+                run_id,
+                RunStatus::WaitingApproval,
+                Some(&plan_json),
+                &state_json,
+            )?;
+        }
 
         self.emit_persisted(
             run_id,
