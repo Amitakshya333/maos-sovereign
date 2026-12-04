@@ -23,7 +23,7 @@
 | RING-18 | `core` | `ring/18-resume-memory-speed` | todo | — | — | — |
 | RING-19 | `core` | `ring/19-tui` | todo | — | — | — |
 | RING-20 | `core` | `ring/20-redteam` | todo | — | — | — |
-| RING-21 | `ingest` | `ring/21-ci-platforms` | todo | — | — | — |
+| RING-21 | `ingest` | `ring/21-ci-platforms` | merged | `24e497d` | 2026-12-04 | CI Run `47389933782` 12/12 green (`Rust` 3/3, `Web GUI` 3/3, `Desktop shell` 3/3, `Ring eval scripted` 3/3); desktop tests & offline installer/packaging scripts verified |
 | RING-22 | `lead` | `ring/22-release` | todo | — | — | — |
 
 ## Architect Rulings & Approved Exceptions Log
@@ -34,3 +34,4 @@
 - **RING-16 / RING-14 / RING-13 rulings**: `extract_table` follows `CONTRACTS.md` C6.3 #11 (`{ file, sheet_or_page, header_hint }`, no `table`, deterministic best `header_hint` else largest); C8.5 `check_numerals` enforces every `\d[\d,]*(\.\d+)?` literally (stripping only leading markdown list markers `1.`/`2)` and matching against prompt/facts/`step_outputs`); `SYSTEM_ARGS_WITH_PATHS` builds root hints from `available_roots` without literal `<root>:/` placeholders; C4 notes SSE envelope `ts` is authoritative.
 - **`fix/agents-and-ci` (`f24f617`)**: approved `match_explicit_delegation` precedence ahead of recipe fast-path (after `Route::Refusal`) for explicit `ask|have|get|tell <bot>` prompts (`A01`); clarified `SYSTEM_EXTRACT` + code/empty/no-digit validation; added filesystem `validate_folder_vpath` parent-folder hints on `search_files`/`list_dir`/`find_duplicates` (`A03`); and fixed remaining `Rust 1.100.0` `-D warnings` clippy lints (`delegate.rs`, `tools.rs`, `ring_mail.rs`, `extract_tests.rs`).
 - **`fix/agents-and-ci2` (`67d831e`)**: approved shared `format_plan_catalogue` 1-line tool descriptions in child `plan_child_with_budget` (`A01`/`A03`), positive `SYSTEM_EXTRACT` + `["number", "null"]` schema constraining `number`/`money` extraction fields (`A03`), and `#[cfg(windows)]` guard on `filehost.rs:913` `src_readonly` clearing Unix `-D unused-variables`.
+- **`fix/agents-v3` (`f7fa2eb`) & `fix/ci-rust-disk` (`c49c111`)**: approved child search-first context instruction (`A01`/`A04` no handles -> call `search_files`, never `cannot_do`), `reject_angle_placeholder` multi-colon single-path guard (`A01`), `extract_table` vs `verify_calculation` CSV distinction + `preview_reused_tool` Ring VPath/handle resolution on `verify_calculation` (`A03`), and Ubuntu `rust` CI job cache/disk slimming (`12/12` green in Run `47400176762`).
