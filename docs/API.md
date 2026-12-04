@@ -178,3 +178,24 @@ Returns `{ "ok": true, "checked_events": 12, "error": null }`.
 
 ### `GET /api/netmon`
 Returns `{ "root_pid": 1234, "net_status": { "status": "clean" }, "observations": [] }`.
+
+### Ring (optional, off by default)
+
+Available only when `[ring] enabled = true` in `sovereign.toml`; otherwise every route below returns `404 { "error": "ring_disabled" }`. All routes require the Bearer [REDACTED] Schemas, event frames, and error codes are defined in `docs/ring/CONTRACTS.md` (C3 HTTP endpoints, C4 SSE events):
+
+- `GET /api/ring/config`
+- `POST /api/ring/runs`, `GET /api/ring/runs`
+- `GET /api/ring/runs/{run_id}`
+- `GET /api/ring/runs/{run_id}/events` *(SSE stream: `text/event-stream`)*
+- `POST /api/ring/runs/{run_id}/plan`
+- `POST /api/ring/runs/{run_id}/cancel`
+- `POST /api/ring/runs/{run_id}/resume`
+- `GET /api/ring/undo`
+- `POST /api/ring/undo/{journal_id}`
+- `GET /api/ring/recipes`
+- `GET /api/ring/memory`, `POST /api/ring/memory`
+- `DELETE /api/ring/memory/{id}`
+- `GET /api/ring/contacts`, `POST /api/ring/contacts`
+- `DELETE /api/ring/contacts/{id}`
+
+Ring approvals use the existing `POST /api/approvals/{id}` route above.
