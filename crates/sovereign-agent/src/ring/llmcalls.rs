@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use sovereign_llm::{CompletionOptions, JsonSchemaResponseFormat};
 use sovereign_types::{ChatMessage, ChatRole, ModelRole};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 
@@ -149,6 +150,13 @@ pub struct ExtraFillHandles {
     pub require_only_schema_required: bool,
 }
 
+fn append_memory_to_system<'a>(base: &'a str, memory_section: Option<&str>) -> Cow<'a, str> {
+    match memory_section.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mem) => Cow::Owned(format!("{base}\n\nMemory:\n{mem}")),
+        None => Cow::Borrowed(base),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn fill_slots(
     llm: &dyn AgentLlm,
@@ -157,6 +165,7 @@ pub async fn fill_slots(
     available_roots: &[String],
     pinned_only: bool,
     state_summary: Option<&str>,
+    memory_section: Option<&str>,
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<BTreeMap<String, Value>> {
@@ -197,7 +206,7 @@ pub async fn fill_slots(
     if let Some(summary) = state_summary {
         if !summary.is_empty() {
             let label = if pinned_only {
-                "\nStep label & memory:\n"
+                "\nStep label:\n"
             } else {
                 "\nRun state:\n"
             };
@@ -206,17 +215,18 @@ pub async fn fill_slots(
         }
     }
 
-    let system = if pinned_only {
+    let base_system = if pinned_only {
         SYSTEM_SLOTS_PINNED
     } else {
         SYSTEM_SLOTS_OTHER
     };
+    let system = append_memory_to_system(base_system, memory_section);
 
     call_constrained_json(
         llm,
         ConstrainedSpec {
             schema_name: if pinned_only { "pinned_slots" } else { "slots" },
-            system_prompt: system,
+            system_prompt: &system,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: SLOTS_MAX_TOKENS,
@@ -1060,6 +1070,33 @@ fn validate_args_response(
                 }
             }
         }
+        "memory_save" => {
+            if let Some(kind) = obj.get("kind").and_then(|v| v.as_str()) {
+                if !matches!(kind, "fact" | "project_folder" | "preference") {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid memory_save kind '{kind}'"
+                    )));
+                }
+            }
+            if let Some(key) = obj.get("key").and_then(|v| v.as_str()) {
+                if key.trim().is_empty() || key.chars().count() > 60 {
+                    return Err(RingError::invalid_input(
+                        "memory_save key must be 1..=60 chars",
+                    ));
+                }
+            }
+            if let Some(val_str) = obj.get("value").and_then(|v| v.as_str()) {
+                if val_str.trim().is_empty() || val_str.chars().count() > 300 {
+                    return Err(RingError::invalid_input(
+                        "memory_save value must be 1..=300 chars",
+                    ));
+                }
+                if obj.get("kind").and_then(|v| v.as_str()) == Some("project_folder") {
+                    reject_angle_placeholder("value", val_str)?;
+                    VPath::parse_syntax(val_str.trim())?;
+                }
+            }
+        }
         _ => {}
     }
 
@@ -1113,6 +1150,7 @@ pub async fn call_plan(
     recipe_descriptions: &[(String, String)],
     catalogue: &[String],
     retry_or_replan_context: Option<&str>,
+    memory_section: Option<&str>,
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<Vec<PlanEntry>> {
@@ -1147,11 +1185,12 @@ pub async fn call_plan(
         }
     }
 
+    let system = append_memory_to_system(SYSTEM_PLAN, memory_section);
     let (entries, _) = call_constrained_json_with_tokens(
         llm,
         ConstrainedSpec {
             schema_name: "plan",
-            system_prompt: SYSTEM_PLAN,
+            system_prompt: &system,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: PLAN_MAX_TOKENS,

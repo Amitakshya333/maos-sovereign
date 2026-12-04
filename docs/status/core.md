@@ -1,5 +1,28 @@
 # CORE Status
 
+## RING-18 (Hardening: crash resume, memory, prompt cache) — DONE (awaiting RING-17 `R06`/`R07` + final rehearsal)
+- **Memory & `remember` recipe (`crates/sovereign-agent/src/ring/{memory,tools,router,llmcalls,executor,policy}.rs`, `recipes/remember.toml`):**
+  - Added Tool #22 `memory_save` (`fact | project_folder | preference`, C6.3 schema, C4 `memory` preview `{ kind: "memory", items: [{ kind, key, value }] }`, VPath validation under configured roots via `ctx.roots.parse`, `ring_memory_saved` audit event).
+  - Created `recipes/remember.toml` (`family = "meta"`, `Tier::None` untainted via `tier_for_recipe_step`, `Tier::Confirm` otherwise / after content taint), updated `meta` raw tools + cues in `router.rs`, added `"memory_save"` validation in `llmcalls.rs`, and updated `ring_harness_tests.rs:234` recipe count (`16 -> 17` per `CONTRACTS.md` C7; outside RING-18's explicit file list, required because `recipes/remember.toml` was added).
+  - Added stop-word-filtered prompt word-overlap retrieval (`retrieve_top_memory_rows`, top 5 with newest `updated_at DESC, id DESC` tie-break) injected under fixed `Memory:` heading in `call_plan` and `fill_slots` system messages (`append_memory_to_system`), `project_folder` `dest` default fallback (`matching_project_folder_dest`), and `check_op_dest_pin` allowing intermediate `Mkdir` of nested `dest_root` ancestors while still pinning file moves/copies strictly inside `dest_root`. Confirmed `finish.learn = "project_folders"` does not write memory silently.
+  - Added `crates/sovereign-agent/tests/ring_memory_tests.rs` (`6/6` passing).
+- **Crash/Resume & Subprocess Harness (`crates/sovereign/src/services.rs`, `crates/sovereign/tests/ring_crash_tests.rs`):**
+  - Added strictly `#[cfg(debug_assertions)]` `SOVEREIGN_TEST_SCRIPTED_LLM` file-backed hook in `services.rs` (`agent_llm` override so both HTTP run routes and `RingRuntime` execute cleanly).
+  - Added `crates/sovereign/tests/ring_crash_tests.rs` (`3/3` passing: `kill_before_approval_then_resume_asks_again`, `kill_mid_batch_loses_no_file_and_resume_finishes`, `kill_during_queued_email_sends_nothing`).
+- **`cache_prompt` & `draft_model_path` (`crates/sovereign-llm/src/{config,client,supervisor}.rs`, `crates/sovereign-llm/tests/llm_tests.rs`):**
+  - Confirmed shipped `llama-server.exe` accepts `"cache_prompt": true` on `/v1/chat/completions` (`HTTP 200`), and lists `--spec-draft-model` in `--help`.
+  - Added `[runtime] cache_prompt: bool` (default `true`) and `[runtime] draft_model_path: Option<PathBuf>` (default `None`). Wired `cache_prompt` into `OpenAiCompatClient` / `build_request_body_with_cache` and `--spec-draft-model` into `LlamaServerSupervisor::build_llama_args` when `Some`. Added `request_body_has_cache_prompt_when_enabled` and `llama_args_include_draft_model_only_when_set` (`13/13` non-ignored passing in `llm_tests.rs`).
+  - Measured `.\scripts\ring-eval.ps1 -Filter files`: **before `cache_prompt`** `5/5` pass, `p50 = 13.15s`, `mean model_calls = 2.0`; **after `cache_prompt`** `5/5` pass, `p50 = 11.19s` (`-1.96s` / `14.9%` faster), `mean model_calls = 2.0`. No `0.5B` draft GGUF exists in `%USERPROFILE%\.cache\maos-models\gguf`, so `draft_model_path` stays unset.
+- **Claims check C8.7:** Deferred cleanly post-`ring-rc1` per reconciled spec.
+- **Verification (Post-Final-Edit):**
+  - `cargo fmt --all --check` & `cargo clippy -j 2 --workspace --all-targets -- -D warnings`: pass (0 warnings).
+  - `cargo test --workspace -j 2`: `400 passed, 0 failed, 7 ignored`.
+  - `npm --prefix web-gui run build`: pass (`1.23s`).
+  - `.\scripts\ring-eval.ps1 -Scripted -SkipBuild`: pass (`9.43s`).
+  - `.\scripts\ring-eval.ps1 -Filter files -SkipBuild`: `5/5` pass (`F01`, `F02`, `F05`, `F10`, `F11`), `p50 = 11.19s`.
+  - `.\scripts\e2e.ps1`: `15 PASS, 0 FAIL, 1 SKIP` (`sovereign chat (GPU)` skipped cleanly without `-WithGpuChat`).
+  - Pending `RING-17` merge on `main`: `R06`/`R07` live eval (`-Filter "files,R06,R07"`) and final `demo-rehearsal.ps1 -Runs 3 -LiveBattery`.
+
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
 
 ## M4 ONNX MiniLM Embeddings, Reasoning GGUF & Rust 1.100 CI Fixes (`demo-rc3`) — DONE

@@ -17,6 +17,8 @@ pub struct LlmRuntimeConfig {
     pub parallel_slots: u32,
     pub gpu_layers: i32,
     pub vlm_image_min_tokens: u32,
+    pub cache_prompt: bool,
+    pub draft_model_path: Option<PathBuf>,
     pub startup_timeout_ms: u64,
     pub registry: ModelRegistry,
 }
@@ -90,6 +92,8 @@ struct RawRuntimeSection {
     parallel_slots: Option<u32>,
     gpu_layers: Option<i32>,
     vlm_image_min_tokens: Option<u32>,
+    cache_prompt: Option<bool>,
+    draft_model_path: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -176,6 +180,9 @@ impl LlmRuntimeConfig {
             })
         };
 
+        let draft_model_path =
+            clean_opt(parsed.runtime.draft_model_path).map(|s| resolve_path(base_dir, &s));
+
         Ok(Self {
             data_dir,
             llama_server_bin,
@@ -184,6 +191,8 @@ impl LlmRuntimeConfig {
             parallel_slots: parsed.runtime.parallel_slots.unwrap_or(1).max(1),
             gpu_layers: parsed.runtime.gpu_layers.unwrap_or(99),
             vlm_image_min_tokens: parsed.runtime.vlm_image_min_tokens.unwrap_or(1024),
+            cache_prompt: parsed.runtime.cache_prompt.unwrap_or(true),
+            draft_model_path,
             startup_timeout_ms: 60_000,
             registry: ModelRegistry {
                 code: to_entry(parsed.models.code, ModelRole::Code),

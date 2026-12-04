@@ -100,7 +100,7 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "make_pptx",
         ],
         "agents" => &["ask_agent", "read_document", "search_files", "kb_search"],
-        "meta" => &["undo_last", "notify_user"],
+        "meta" => &["undo_last", "notify_user", "memory_save"],
         _ => &["search_files", "read_document", "kb_search"],
     }
 }
@@ -152,7 +152,7 @@ pub fn planner_use_catalogue(
 
     let mut prioritized_tools: Vec<&str> = Vec::new();
     let lower = prompt.to_ascii_lowercase();
-    let cue_tools: [(&str, &[&str]); 9] = [
+    let cue_tools: [(&str, &[&str]); 10] = [
         (
             "make_dir",
             &["folder", "directory", "mkdir", "sub-folder", "subfolder"],
@@ -179,6 +179,10 @@ pub fn planner_use_catalogue(
             &["read", "summary", "summarize", "docx", "pdf"],
         ),
         ("email_send", &["email", "mail", "send", "reply"]),
+        (
+            "memory_save",
+            &["remember", "memory", "preference", "belongs in"],
+        ),
     ];
     for (tool, needles) in cue_tools {
         let in_family = families.iter().any(|f| family_tools(f).contains(&tool));
