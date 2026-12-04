@@ -910,6 +910,7 @@ pub(crate) fn move_file_primitive(src: &Path, dst: &Path, force_cross: bool) -> 
 
     // Cross-device fallback: copy -> sync_all -> SHA-256 verify -> remove source (A6, P9).
     let src_hash = sha256_file(src)?;
+    #[cfg(windows)]
     let src_readonly = fs::metadata(src)
         .map(|m| m.permissions().readonly())
         .unwrap_or(false);
