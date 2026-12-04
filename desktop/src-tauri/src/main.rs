@@ -717,20 +717,34 @@ fn second_instance_action(args: &[String]) -> SecondInstanceAction {
     }
 }
 
-fn is_wayland_session() -> bool {
-    std::env::var("XDG_SESSION_TYPE")
-        .map(|v| v == "wayland")
-        .unwrap_or(false)
+/// Wayland cannot grab a global key (P1): the overlay is reached through a
+/// desktop-environment shortcut bound to `maos-sovereign-desktop --ring`,
+/// forwarded by single-instance to the running app.
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyMode {
+    Register,
+    ArgvOnly,
 }
 
-/// Opaque page (and window) when transparency cannot work: X11 without an
-/// explicit opt-out, or macOS (whose macOSPrivateApi wiring is RING-21's).
+fn hotkey_mode() -> HotkeyMode {
+    hotkey_mode_for_session(std::env::var("XDG_SESSION_TYPE").ok())
+}
+
+fn hotkey_mode_for_session(session: Option<String>) -> HotkeyMode {
+    if session.as_deref() == Some("wayland") {
+        HotkeyMode::ArgvOnly
+    } else {
+        HotkeyMode::Register
+    }
+}
+
+/// Opaque page (and window) only where transparency cannot work: X11 without
+/// an explicit opt-out. macOS is transparent through macOSPrivateApi (P2).
 fn overlay_opaque() -> bool {
-    cfg!(target_os = "macos")
-        || overlay_opaque_for_session(
-            std::env::var("XDG_SESSION_TYPE").ok(),
-            std::env::var("MAOS_RING_OPAQUE").ok(),
-        )
+    overlay_opaque_for_session(
+        std::env::var("XDG_SESSION_TYPE").ok(),
+        std::env::var("MAOS_RING_OPAQUE").ok(),
+    )
 }
 
 fn overlay_opaque_for_session(session: Option<String>, override_flag: Option<String>) -> bool {
@@ -1000,12 +1014,13 @@ fn main() {
                     Err(e) => eprintln!("[ring] overlay URL failed: {e}"),
                 }
                 build_ring_tray(app.app_handle());
-                if is_wayland_session() {
-                    eprintln!(
-                        "[ring] Wayland session: global hotkey skipped; use the tray icon or relaunch with --ring"
-                    );
-                } else {
-                    register_ring_hotkey(app.app_handle(), &ring_hotkey_string(&ring.hotkey));
+                match hotkey_mode() {
+                    HotkeyMode::ArgvOnly => eprintln!(
+                        "[ring] Wayland session: global hotkey skipped; bind a desktop shortcut to `maos-sovereign-desktop --ring` or use the tray icon"
+                    ),
+                    HotkeyMode::Register => {
+                        register_ring_hotkey(app.app_handle(), &ring_hotkey_string(&ring.hotkey));
+                    }
                 }
                 eprintln!("[ring] enabled (hotkey '{}')", ring.hotkey);
             } else {
@@ -1517,5 +1532,18 @@ mod tests {
             ring_hotkey_with_override("Ctrl+Shift+Space", None),
             "Ctrl+Shift+Space"
         );
+    }
+
+    #[test]
+    fn wayland_session_skips_hotkey_registration() {
+        assert_eq!(
+            hotkey_mode_for_session(Some("wayland".to_owned())),
+            HotkeyMode::ArgvOnly
+        );
+        assert_eq!(
+            hotkey_mode_for_session(Some("x11".to_owned())),
+            HotkeyMode::Register
+        );
+        assert_eq!(hotkey_mode_for_session(None), HotkeyMode::Register);
     }
 }
