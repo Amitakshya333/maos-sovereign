@@ -703,9 +703,14 @@ async fn mailpit_search(
         .iter()
         .rev()
         .filter(|mail| {
-            mail.subject.to_lowercase().contains(&query)
-                || mail.text.to_lowercase().contains(&query)
-                || mail.from.address.to_lowercase().contains(&query)
+            let searchable = format!(
+                "{} {} {} {}",
+                mail.subject, mail.text, mail.from.name, mail.from.address
+            )
+            .to_lowercase();
+            query
+                .split_whitespace()
+                .all(|term| searchable.contains(term))
         })
         .map(mailpit_list_json)
         .collect();
@@ -1921,6 +1926,20 @@ async fn fake_mailpit_api_lists_and_searches() {
     assert_eq!(search["total"], 3);
     assert_eq!(search["messages"].as_array().unwrap().len(), 3);
     assert!(search["messages"][0]["Attachments"].is_u64());
+    let vendor: Value = client
+        .get(format!("{}/api/v1/search", sink.mailpit_api))
+        .query(&[("query", "invoice INV-1042 vendor amount")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vendor["total"], 1);
+    assert_eq!(
+        vendor["messages"][0]["From"]["Address"],
+        "sales@acme-vendor.com"
+    );
     sink.shutdown().await;
 }
 
