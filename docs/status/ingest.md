@@ -140,3 +140,10 @@ Merged `origin/main` @ `bf3b11a` (RING-02 + RING-03) into `ring/06-shell` cleanl
 - Manual remainder (not drivable headless): tray-icon click, Expand button click, ring_notify on done (needs run execution from later packages).
 - Re-ran full gate on merged state: desktop fmt/test(21/21)/clippy exit 0; workspace fmt/clippy/test exit 0; npm build exit 0; e2e **15 PASS, 0 FAIL, 1 SKIP** (269 workspace tests); rehearsal **battery 20/20, 3/3** (queued behind core's rehearsal per gpu.lock).
 - Lead approved all 5 RING-06 conflict resolutions. No orphans left (shell, daemon, ports all clean).
+## RING-15 -- Document reading (docx, xlsx, tables; scan fixtures) -- DONE, READY FOR MERGE
+Branch `ring/15-doc-extract` from `main` @ `06b69c2`, merged `origin/main` (RING-07, ring-slice tag) cleanly (5858ca0, no conflicts). No `web-gui/`, `desktop/`, `scripts/` changes.
+- **Built:** `extract.rs` document extractor (txt/csv/docx/xlsx/pdf/image via existing Pdfium + OAR OCR backends, no new deps); `ExtractedDoc`/`DocKind`/`Cell`/`Table` with row/cell limits; `lib.rs` exports `extract`; `pipeline.rs` exposes `pdf_backend()`/`ocr_backend()`/`combine_text_with_prefix`.
+- **Fixtures:** `gen_ring_fixtures` generates `eval/ring/fixtures/scans/scan_INV-1044.png` (2,879,018 B), `scan_INV-1045.png` (2,880,805 B) + `manifest.json` (deterministic xorshift noise, 1.5deg rotation, 1200px); generator self-verifies via real `extract_document` before exit.
+- **Tests:** `extract_tests` 8 passed / 1 ignored (hand-built stored-zip docx/xlsx, PDF text layer, semicolon CSV, max-rows cut); `-- --ignored scan_fixtures` 1 passed (real OCR reads INV-1044/1045 fields, 3.73s).
+- **Gate:** workspace fmt/clippy exit 0; `cargo test --workspace` exit 0 (0 failed, 41 suites); npm build exit 0 (1.65s); `ring-eval.ps1 -Scripted` exit 0 (`scripted ... ok`, 2.41s). e2e **15 PASS, 0 FAIL, 1 SKIP** + rehearsal **battery 20/20, 3/3** passed pre-merge; lead runs full post-merge gate on main.
+- **Clippy fixes:** collapsed 5 `collapsible_match` sites to if-guards; replaced 2 `vec!`-only-iterated with arrays (generator + tests). No conflicts with the plan; no deviations.

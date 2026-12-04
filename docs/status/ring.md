@@ -17,7 +17,7 @@
 | RING-12 | `core` | `ring/12-planner` | todo | — | — | — |
 | RING-13 | `ingest` | `ring/13-workspace-gui` | todo | — | — | — |
 | RING-14 | `lead` | `ring/14-eval-agents` | todo | — | — | — |
-| RING-15 | `ingest` | `ring/15-doc-extract` | todo | — | — | — |
+| RING-15 | `ingest` | `ring/15-doc-extract` | merged | `e6095d4` | 2026-12-04 | extract_tests 8+1 (scan_fixtures ok); scripted 5/5; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-16 | `core` | `ring/16-extraction` | todo | — | — | — |
 | RING-17 | `lead` | `ring/17-eval-extract` | todo | — | — | — |
 | RING-18 | `core` | `ring/18-resume-memory-speed` | todo | — | — | — |
