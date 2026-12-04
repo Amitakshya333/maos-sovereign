@@ -7,8 +7,9 @@ use sovereign_agent::ring::extract::PlainTextExtractor;
 use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
     load_recipes_dir, parse_recipe_str, AutoApprove, DocExtractor, LocalFileHost, MailFuture,
-    MailPolicyConfig, MailTransport, OutgoingMail, Recipe, RingEvent, RingResult, RingRoots,
-    RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunStatus, StartRun,
+    MailMessage, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
+    OutgoingMail, Recipe, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig,
+    RingStore, RunMode, RunStatus, StartRun,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_types::Result as SovResult;
@@ -172,11 +173,36 @@ impl MailTransport for DummyMailTransport {
     }
 }
 
-fn build_mail_runtime(
+struct DummyMailReader {
+    items: Vec<MailSearchItem>,
+    messages: Vec<MailMessage>,
+}
+
+impl MailReader for DummyMailReader {
+    fn search<'a>(&'a self, _query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
+        Box::pin(async move { Ok(self.items.clone()) })
+    }
+
+    fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
+        let found = self
+            .messages
+            .iter()
+            .find(|m| m.backend_id == backend_id)
+            .cloned();
+        Box::pin(async move {
+            found.ok_or_else(|| {
+                sovereign_agent::ring::types::RingError::not_found("mail_not_found", "missing")
+            })
+        })
+    }
+}
+
+fn build_mail_runtime_with_reader(
     env: &TestEnv,
     recipes: Vec<Recipe>,
     llm: Arc<dyn AgentLlm>,
     mail_transport: Arc<DummyMailTransport>,
+    mail_reader: Option<Arc<dyn MailReader>>,
 ) -> (Arc<RingRuntime>, Arc<ApprovalHub>, Arc<MemAudit>) {
     let approvals = Arc::new(ApprovalHub::new());
     let audit = Arc::new(MemAudit::default());
@@ -201,9 +227,18 @@ fn build_mail_runtime(
             Arc::clone(&audit) as Arc<dyn AgentAuditSink>,
             cfg,
         )
-        .with_mail(mail_cfg, Some(mail_transport), None),
+        .with_mail(mail_cfg, Some(mail_transport), mail_reader),
     );
     (rt, approvals, audit)
+}
+
+fn build_mail_runtime(
+    env: &TestEnv,
+    recipes: Vec<Recipe>,
+    llm: Arc<dyn AgentLlm>,
+    mail_transport: Arc<DummyMailTransport>,
+) -> (Arc<RingRuntime>, Arc<ApprovalHub>, Arc<MemAudit>) {
+    build_mail_runtime_with_reader(env, recipes, llm, mail_transport, None)
 }
 
 fn default_req(prompt: &str, auto_approve: AutoApprove) -> StartRun {
@@ -1679,4 +1714,136 @@ summary = "Done."
     assert_eq!(persisted_plan.revision, 2);
     assert_eq!(persisted_plan.steps.len(), 2);
     assert_eq!(persisted_plan.steps[1].title, "Edited Beta Title");
+}
+
+#[tokio::test]
+async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
+    let env = TestEnv::new();
+    let inv_dir = env.downloads.join("Invoices");
+    fs::create_dir_all(&inv_dir).unwrap();
+    fs::write(inv_dir.join("inv_2026.pdf"), b"pdf").unwrap();
+
+    let reader = Arc::new(DummyMailReader {
+        items: vec![MailSearchItem {
+            backend_id: "msg_priya".to_owned(),
+            from: "Priya Nair <priya.nair@plant.local>".to_owned(),
+            to: vec!["ring@plant.local".to_owned()],
+            subject: "Q3 budget review".to_owned(),
+            date: "2026-12-01T10:00:00Z".to_owned(),
+            snippet: "Please confirm Q3 budget review.".to_owned(),
+            has_attachments: false,
+        }],
+        messages: vec![MailMessage {
+            backend_id: "msg_priya".to_owned(),
+            from: "Priya Nair <priya.nair@plant.local>".to_owned(),
+            to: vec!["ring@plant.local".to_owned()],
+            cc: Vec::new(),
+            subject: "Q3 budget review".to_owned(),
+            date: "2026-12-01T10:00:00Z".to_owned(),
+            body_text: Some("Please confirm the Q3 budget review.".to_owned()),
+            body_html: None,
+            attachments: Vec::new(),
+        }],
+    });
+
+    let transport = Arc::new(DummyMailTransport::default());
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // 1. plan
+        json!({
+            "steps": [
+                { "use": "email_reply", "intent": "Reply to Priya about Q3 budget" },
+                { "use": "file_find", "intent": "Find files in Downloads" }
+            ]
+        })
+        .to_string(),
+        // 2. b pinned slots (file_find: root)
+        json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
+        // 3. a non-pinned slots (email_reply: query)
+        json!({ "query": "Q3 budget" }).to_string(),
+        // 4. a.read fill_args
+        json!({ "message": "m1" }).to_string(),
+        // 5. a.draft fill_args
+        json!({ "subject": "Re: Q3 budget review", "body": "Confirmed." }).to_string(),
+        // 6. b non-pinned slots (file_find: name_contains, file_type)
+        json!({ "name_contains": null, "file_type": "pdf" }).to_string(),
+        // 7. final call_prose
+        "Replied to Priya and searched Downloads/Invoices.".to_owned(),
+    ]));
+
+    let (rt, apr, _audit) = build_mail_runtime_with_reader(
+        &env,
+        shipped_recipes(),
+        llm,
+        transport.clone(),
+        Some(reader),
+    );
+    let run_id = rt
+        .start_run(default_req(
+            "Reply to Priya's email about Q3 budget and find files in Downloads",
+            AutoApprove::Safe,
+        ))
+        .unwrap();
+
+    let mut edit_pins = Value::Null;
+    let mut b_scan_title = String::new();
+    let mut b_scan_root = String::new();
+    let events = collect_events_with(&rt, &run_id, |ev| {
+        if ev.event == "approval_required" && ev.data["step_id"] == "a.send" {
+            // Runtime pre-read pin `priya.nair@plant.local` has already been added; now edit
+            // pending instance `b` (`set_slots` narrowing + `set_intent`).
+            let edited = rt
+                .edit_plan(
+                    &run_id,
+                    "local:tester",
+                    EditPlanRequest {
+                        set_intent: BTreeMap::from([(
+                            "b.scan".to_owned(),
+                            "Find invoice PDFs only".to_owned(),
+                        )]),
+                        set_slots: BTreeMap::from([(
+                            "b".to_owned(),
+                            BTreeMap::from([("root".to_owned(), json!("downloads:/Invoices"))]),
+                        )]),
+                        ..EditPlanRequest::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(edited.revision, 2);
+            edit_pins = serde_json::to_value(&edited.pins).unwrap();
+            let id = ev.data["id"].as_str().unwrap();
+            apr.resolve(id, true).unwrap();
+        } else if ev.event == "step_started" && ev.data["step_id"] == "b.scan" {
+            b_scan_title = ev.data["title"].as_str().unwrap_or("").to_owned();
+        } else if ev.event == "tool_call" && ev.data["step_id"] == "b.scan" {
+            b_scan_root = ev.data["arguments"]["root"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+        }
+    })
+    .await;
+
+    let done = events
+        .iter()
+        .find(|e| e.event == "done")
+        .unwrap_or_else(|| panic!("expected done, got: {events:?}"));
+    assert_eq!(done.data["status"], "completed");
+    assert_eq!(edit_pins["recipients"], json!(["priya.nair@plant.local"]));
+    assert_eq!(edit_pins["source_root"], json!(["downloads:/Invoices"]));
+    assert_eq!(b_scan_title, "Find invoice PDFs only");
+    assert_eq!(b_scan_root, "downloads:/Invoices");
+
+    let sent = transport.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, vec!["priya.nair@plant.local"]);
+
+    let run_row = rt.get_run(&run_id).unwrap().unwrap();
+    let persisted_plan: sovereign_agent::ring::types::Plan =
+        serde_json::from_str(run_row.plan_json.as_deref().unwrap()).unwrap();
+    assert_eq!(persisted_plan.revision, 2);
+    assert_eq!(
+        persisted_plan.pins.recipients,
+        vec!["priya.nair@plant.local"]
+    );
+    assert_eq!(persisted_plan.pins.source_root, vec!["downloads:/Invoices"]);
 }
