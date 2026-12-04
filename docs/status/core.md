@@ -338,21 +338,21 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   3. **`make_docx` placeholder & header sanitization (`executor.rs`):** Extracted shared `apply_docx_text_fields` helper; `substitute_and_check_docx_args` records unknown/unclosed placeholder failures as `UnsupportedClaim`s (forcing `report.ok = false`) instead of swallowing errors, and `sanitize_on_fail` runs `replace_unsupported_sentences` across `title`, `subtitle`, section `heading`, and `paragraphs`.
   4. **`extract_table` contract schema cleanup (`tools.rs`):** Removed `table` from `ExtractTableArgs` and `schema_extract_table` (`CONTRACTS` C6.3 #11 allows `{ file, sheet_or_page, header_hint }` with `additionalProperties: false`) and added `select_table_deterministically` (best `header_hint` match, else largest table).
   5. **`A03` `<root>:/` placeholder trap (`llmcalls.rs`, `tools.rs`, `executor.rs`):** Added `SchemaCtx.available_roots` (`self.roots.available_names()`), replaced `<root>:/<relative_path>` in `SYSTEM_ARGS_WITH_PATHS` with dynamic `Available roots: downloads:/, ...` banner when `needs_paths` is true (including `"file"` and `"files"`), and added `reject_angle_placeholder` in `validate_args_response` to reject `<...>` placeholders so retry resolves cleanly.
-- **Tests added (5 new, `17 passed, 0 failed` in `ring_extract_tests.rs`):**
+- **Tests added (7 new, `19 passed, 0 failed` in `ring_extract_tests.rs`):**
   - `archive_files_remove_originals_skips_trash_when_archive_excluded`
+  - `archive_failure_before_trash_leaves_originals_intact`
   - `check_numerals_catches_small_ungrounded_integers_and_allows_list_markers`
   - `extract_table_rejects_table_arg_and_picks_by_hint_or_largest`
   - `fill_args_rejects_angle_placeholder_root_and_retries_cleanly`
   - `make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading`
-- **Acceptance re-verified on `ring/16-extraction`:**
+  - `make_docx_sanitizes_unclosed_placeholder`
+- **Acceptance re-verified on `ring/16-extraction` (after final test additions):**
   - `cargo fmt --all --check`: pass (exit 0)
   - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
-  - `cargo test --workspace -j 2`: pass (`387 passed, 0 failed, 7 ignored` reported by `e2e.ps1`; `17/17` in `ring_extract_tests`, `16/16` in `ring_api_tests`)
-  - `npm --prefix web-gui run build`: pass (`61 modules transformed`, built in `1.14s`)
-  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `8.55s`)
-  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: `14/14` before C8.5 fix → **`14/14` after C8.5 fix** (`email: 9/9`, `files: 5/5`, 0 flaky, `212.46s`)
-  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`387 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
-  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`245.09s`, `54.49s`, `56.13s`).
+  - `cargo test -p sovereign-agent --test ring_extract_tests`: pass (`19 passed, 0 failed` in `0.48s`)
+  - `cargo test --workspace -j 2`: pass (exit 0, zero failures across all workspace targets; `ring_api_tests` `16/16`, `sovereign-safety` `81/81`, `sandbox_integration` `10/10`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `8.93s`)
+  - Earlier on identical production code (`af535ab`): `npm --prefix web-gui run build` (`61 modules transformed`), `.\scripts\ring-eval.ps1 -Filter "files,email"` (`14/14` before C8.5 fix → `14/14` after C8.5 fix, `212.46s`), `.\scripts\e2e.ps1` (`15 PASS, 0 FAIL, 1 SKIP`, `387 passed, 0 failed, 7 ignored`), `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery` (Battery `19/20`, Rehearsal `3/3 PASS`).
 
 
 
