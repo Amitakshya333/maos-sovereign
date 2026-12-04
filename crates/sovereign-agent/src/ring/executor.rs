@@ -5265,18 +5265,40 @@ impl RingRuntime {
     ) -> DelegationFuture<'a> {
         Box::pin(async move {
             if depth > self.config.max_delegation_depth {
-                return Err(RingError::new(
-                    "delegation_depth",
-                    format!(
-                        "delegation depth {depth} exceeds max {}",
-                        self.config.max_delegation_depth
-                    ),
-                ));
+                let msg = format!(
+                    "delegation depth {depth} exceeds max {}",
+                    self.config.max_delegation_depth
+                );
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_policy_denied",
+                    json!({
+                        "step_id": parent_step_id,
+                        "tool": "ask_agent",
+                        "rule": "delegation_depth",
+                        "detail": &msg,
+                    }),
+                )?;
+                return Err(RingError::new("delegation_depth", msg));
             }
             if parent_state.delegations_count >= MAX_DELEGATIONS_PER_RUN {
-                return Err(RingError::policy_denied(format!(
-                    "maximum of {MAX_DELEGATIONS_PER_RUN} ask_agent calls per run reached"
-                )));
+                let msg =
+                    format!("maximum of {MAX_DELEGATIONS_PER_RUN} ask_agent calls per run reached");
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_policy_denied",
+                    json!({
+                        "step_id": parent_step_id,
+                        "tool": "ask_agent",
+                        "rule": "delegation_fanout",
+                        "detail": &msg,
+                    }),
+                )?;
+                return Err(RingError::policy_denied(msg));
             }
             let persona = self
                 .personas
