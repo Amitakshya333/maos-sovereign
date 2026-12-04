@@ -288,22 +288,22 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
 
 ### Follow-up `fix/ring-12-security` — DONE
 
-- **What was fixed (4 Must-Fix security/contract items):**
+- **What was fixed (Must-Fix security/contract items + diff spot-check hardening):**
   1. **Omitted `inst.intent` from Phase-1 pin filling** (`executor.rs`, `llmcalls.rs`): `fill_all_pinned_slots` (both recipe instances and loose `email_draft` recipient pins) now passes ONLY original prompt + user memory + read-only code-generated structural labels (`Target step: instance=... index=... recipe=... label=...`), never planner-generated `inst.intent` (SECURITY S3).
-  2. **Preserved immutable prompt-derived `extra_pins` during `edit_plan`** (`types.rs`, `executor.rs`): `RunState.extra_pins` stores original prompt-derived pins cleanly and `edit_plan` unions `&state.extra_pins` when rebuilding `plan.pins` on `set_slots`, validating edited virtual paths against `roots.parse` + `roots.resolve_existing_optional` (`resolve_confined_*`).
+  2. **Preserved `extra_pins` & prevented pin widening during `edit_plan`** (`types.rs`, `policy.rs`, `executor.rs`): `RunState.extra_pins` stores original prompt-derived pins cleanly; `ensure_pins_within_baseline` (`policy.rs`) rejects any `set_slots` candidate pin that widens `source_root`, `dest_root`, or `recipients` beyond `baseline_pins` with `403 pin_violation` (leaving pins/slots untouched), while narrowing within an already-pinned root succeeds and edited paths remain checked with `roots.parse` + `roots.resolve_existing_optional`.
   3. **Removed `reorder_steps` from `EditPlanRequest` and `edit_plan`** (`types.rs`, `executor.rs`, `ring_api.rs`): C3 allows `remove_steps`, `set_intent`, and `set_slots` only. `EditPlanRequest` uses `#[serde(deny_unknown_fields)]` paired with `JsonRejection` -> `400 Bad Request` (`invalid_input`), explicitly rejecting `"reorder_steps"` or unknown keys with HTTP `400`.
-  4. **Closed `edit_plan` vs executor TOCTOU race with `plan_version` CAS** (`types.rs`, `executor.rs`, `ring_api.rs`): Added `RunState.plan_version` / `LivePlanState.plan_version` bumped atomically under `live_runs` mutex whenever executor transitions instance `started`, merges Phase-2 slots, or claims a step `Pending -> Running` (`claim_next_pending_or_start_instance`, `merge_phase2_into_live`, `claim_step_running`, `sync_to_live_plan`). `edit_plan` snapshots under lock, releases to validate/persist/audit, then reacquires lock and commits in-memory only if `plan_version` is unchanged and all targets remain pending; otherwise rolls back SQLite plan/state, records `ring_plan_edit_aborted`, and returns `409` (`step_not_pending` or `plan_changed`).
-- **Tests added (4 passing):**
-  - `crates/sovereign-agent/tests/ring_planner_tests.rs` (`17 passed, 0 failed`): added `planner_intent_cannot_poison_phase1_pins`, `edit_plan_set_slots_preserves_prompt_extra_pins`, and `edit_plan_concurrent_with_step_start_returns_409_and_never_half_removes`.
+  4. **Closed `edit_plan` vs executor TOCTOU race with `plan_version` CAS & live/DB serialization** (`types.rs`, `executor.rs`, `ring_api.rs`): `edit_plan` validates, checks baseline pins, and serializes in memory with zero SQLite writes before CAS; under `live` lock, if `plan_version` and target pending status still match, it persists SQLite + commits `live` (`removed_steps` updated); on conflict it drops `live` lock with zero SQLite writes, audits `ring_plan_edit_aborted`, and returns `409` (`step_not_pending` or `plan_changed`). `sync_to_live_plan` preserves concurrent `edit_plan` edits on `Pending` steps (`title`/`args`/pins/revision), respects `removed_steps`, keeps runtime-derived `plan.pins` (e.g. `email_reply` pre-read recipient pins when `live.plan.revision <= plan.revision`), and merges back into executor's `&mut Plan`/`&mut RunState`; `emit_checkpoint` and `WaitingApproval` persistence serialize SQLite writes under `live` lock.
+- **Tests added (5 passing):**
+  - `crates/sovereign-agent/tests/ring_planner_tests.rs` (`18 passed, 0 failed`): added `planner_intent_cannot_poison_phase1_pins`, `edit_plan_set_slots_preserves_prompt_extra_pins` (including widening `pin_violation` + narrowing checks), `edit_plan_concurrent_with_step_start_returns_409_and_never_half_removes` (asserting SQLite checkpoint intact), and `accepted_edit_plan_during_executing_step_survives_sync_and_checkpoint`.
   - `crates/sovereign/tests/ring_api_tests.rs` (`16 passed, 0 failed`): added `reorder_steps` `400 Bad Request` assertion in `plan_edit_on_started_step_is_409`.
 - **Verification on `fix/ring-12-security`:**
   - `cargo fmt --all --check`: pass (exit 0)
   - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
-  - `cargo test --workspace -j 2`: `368 passed, 0 failed, 7 ignored` (`17/17` in `ring_planner_tests`, `16/16` in `ring_api_tests`)
+  - `cargo test --workspace -j 2`: `369 passed, 0 failed, 7 ignored` (`18/18` in `ring_planner_tests`, `25/25` in `ring_mail_tests`, `16/16` in `ring_api_tests`)
   - `npm --prefix web-gui run build`: pass (`61 modules transformed`, built `dist/index.html`)
   - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed; 0 failed; 9 filtered out`)
-  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: pass (`Passed: 14/14`, including `E04 PASS completed 18.04s`)
+  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: pass (`Passed: 14/14`, including `E04 PASS completed 17.27s`)
   - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
-  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`249.21s`, `60.91s`, `59.57s`).
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`245.61s`, `59.64s`, `59.11s`).
 
 
