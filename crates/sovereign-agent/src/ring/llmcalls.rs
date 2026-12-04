@@ -335,6 +335,10 @@ pub async fn fill_args(
         return Ok(json!({}));
     }
 
+    if step.tool == "email_read" && schema_ctx.messages.is_empty() {
+        return Err(RingError::invalid_input("No matching email was found."));
+    }
+
     if schema_ctx.handles.len() > MAX_HANDLES_PER_CALL
         && matches!(step.tool.as_str(), "move_files" | "copy_files")
         && step.fill == ["groups"]
