@@ -1,7 +1,12 @@
 use crate::loop_runner::AgentLlm;
+use crate::ring::delegate::{
+    estimate_completion_tokens, estimate_messages_tokens, ChildBudget, CHILD_MAX_STEPS,
+};
 use crate::ring::recipe::{Recipe, RecipeStepDef, SlotDef};
 use crate::ring::tools::{find_tool, SchemaCtx};
-use crate::ring::types::{RingError, RingResult, VPath};
+use crate::ring::types::{
+    AgentFinding, AgentReport, FileRef, RingBotPersona, RingError, RingResult, VPath,
+};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sovereign_llm::{CompletionOptions, JsonSchemaResponseFormat};
@@ -9,16 +14,20 @@ use sovereign_types::{ChatMessage, ChatRole, ModelRole};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 
+const PLAN_MAX_TOKENS: u32 = 400;
 const SLOTS_MAX_TOKENS: u32 = 300;
 const ARGS_MAX_TOKENS: u32 = 700;
 const ARGS_LONG_MAX_TOKENS: u32 = 1200;
+const REPORT_MAX_TOKENS: u32 = 500;
 const PROSE_MAX_TOKENS: u32 = 500;
 const RETRY_MAX_TOKENS_CAP: u32 = 2048;
 const MAX_HANDLES_PER_CALL: usize = 120;
 
+const SYSTEM_PLAN: &str = "Break the task into at most 4 steps using only tools in the `use` enum. Use `cannot_do` for any part none of the entries can perform and explain why in `intent`. Return JSON matching the schema.";
 const SYSTEM_SLOTS_PINNED: &str = "Extract only the requested pinned slot values directly from the user's prompt. Use null when the user did not specify a value. Return JSON matching the schema.";
 const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from the user's prompt and run context. Use null when unspecified. Return JSON matching the schema.";
-const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
+const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles, root virtual paths (<root>:/<relative_path>, e.g. downloads:/notes.txt), and context. Return JSON matching the schema.";
+const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
 
 struct ConstrainedSpec<'a> {
@@ -27,6 +36,7 @@ struct ConstrainedSpec<'a> {
     user_prompt: &'a str,
     schema: Value,
     initial_max_tokens: u32,
+    budget: Option<(&'a ChildBudget, u32)>,
 }
 
 async fn call_constrained_json<T, F>(
@@ -39,16 +49,50 @@ async fn call_constrained_json<T, F>(
 where
     F: Fn(&Value) -> RingResult<T>,
 {
+    let (val, _) =
+        call_constrained_json_with_tokens(llm, spec, model_calls, model_used, validate).await?;
+    Ok(val)
+}
+
+async fn call_constrained_json_with_tokens<T, F>(
+    llm: &dyn AgentLlm,
+    spec: ConstrainedSpec<'_>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+    validate: F,
+) -> RingResult<(T, u32)>
+where
+    F: Fn(&Value) -> RingResult<T>,
+{
     let mut messages = vec![
         ChatMessage::new(ChatRole::System, spec.system_prompt),
         ChatMessage::new(ChatRole::User, spec.user_prompt),
     ];
     let mut max_tokens = spec.initial_max_tokens;
     let mut last_err = String::new();
+    let mut tokens_spent = 0u32;
 
     for attempt in 0..2 {
+        let prompt_tokens = estimate_messages_tokens(&messages);
+        let call_max_tokens = if let Some((child_budget, reserve)) = spec.budget {
+            match child_budget.reserve_for_call(prompt_tokens, max_tokens, reserve) {
+                Some(clamped) => clamped,
+                None => {
+                    return Err(RingError::new(
+                        "delegation_budget",
+                        format!(
+                            "sub-agent token budget exhausted ({}/{})",
+                            child_budget.spent(),
+                            child_budget.limit
+                        ),
+                    ));
+                }
+            }
+        } else {
+            max_tokens
+        };
         let opts = CompletionOptions {
-            max_tokens: Some(max_tokens),
+            max_tokens: Some(call_max_tokens),
             temperature: Some(0.0),
             tools: Vec::new(),
             json_schema: Some(JsonSchemaResponseFormat {
@@ -64,13 +108,19 @@ where
             .await
             .map_err(RingError::from)?;
         *model_calls += 1;
+        let call_tokens = if let Some((child_budget, _)) = spec.budget {
+            child_budget.charge(prompt_tokens, &resp.content)
+        } else {
+            estimate_completion_tokens(&resp.content)
+        };
+        tokens_spent = tokens_spent.saturating_add(call_tokens);
         if !resp.model.is_empty() {
             *model_used = resp.model.clone();
         }
 
         match serde_json::from_str::<Value>(resp.content.trim()) {
             Ok(val) => match validate(&val) {
-                Ok(parsed) => return Ok(parsed),
+                Ok(parsed) => return Ok((parsed, tokens_spent)),
                 Err(e) => last_err = e.message,
             },
             Err(e) => last_err = format!("invalid JSON: {e}"),
@@ -157,6 +207,7 @@ pub async fn fill_slots(
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: SLOTS_MAX_TOKENS,
+            budget: None,
         },
         model_calls,
         model_used,
@@ -351,7 +402,7 @@ pub async fn fill_args(
         .await;
     }
 
-    fill_args_single(
+    let (val, _) = fill_args_single_with_tokens(
         llm,
         step,
         schema_ctx,
@@ -359,6 +410,58 @@ pub async fn fill_args(
         context_summary,
         model_calls,
         model_used,
+        None,
+    )
+    .await?;
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_args_with_tokens(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<(Value, u32)> {
+    fill_args_with_budget(
+        llm,
+        step,
+        schema_ctx,
+        prompt,
+        context_summary,
+        model_calls,
+        model_used,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_args_with_budget(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    model_calls: &mut usize,
+    model_used: &mut String,
+    budget: Option<(&ChildBudget, u32)>,
+) -> RingResult<(Value, u32)> {
+    if step.fill.is_empty() {
+        return Ok((json!({}), 0));
+    }
+    fill_args_single_with_tokens(
+        llm,
+        step,
+        schema_ctx,
+        prompt,
+        context_summary,
+        model_calls,
+        model_used,
+        budget,
     )
     .await
 }
@@ -422,6 +525,31 @@ async fn fill_args_single(
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<Value> {
+    let (val, _) = fill_args_single_with_tokens(
+        llm,
+        step,
+        schema_ctx,
+        prompt,
+        context_summary,
+        model_calls,
+        model_used,
+        None,
+    )
+    .await?;
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fill_args_single_with_tokens(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    model_calls: &mut usize,
+    model_used: &mut String,
+    budget: Option<(&ChildBudget, u32)>,
+) -> RingResult<(Value, u32)> {
     let spec = find_tool(&step.tool).ok_or_else(|| {
         RingError::internal(format!("tool '{}' missing from catalogue", step.tool))
     })?;
@@ -462,7 +590,7 @@ async fn fill_args_single(
         _ => ARGS_MAX_TOKENS,
     };
 
-    call_constrained_json(
+    call_constrained_json_with_tokens(
         llm,
         ConstrainedSpec {
             schema_name: "args",
@@ -470,6 +598,7 @@ async fn fill_args_single(
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: max_tokens,
+            budget,
         },
         model_calls,
         model_used,
@@ -639,10 +768,351 @@ fn validate_args_response(
                 }
             }
         }
+        "read_document" => {
+            if let Some(file_s) = obj.get("file").and_then(|v| v.as_str()) {
+                if FileRef::is_handle_str(file_s) {
+                    check_handle(file_s)?;
+                } else {
+                    VPath::parse_syntax(file_s)?;
+                }
+            }
+        }
+        "ask_agent" => {
+            if let Some(bot_id) = obj.get("bot_id").and_then(|v| v.as_str()) {
+                if !schema_ctx.allowed_bots.is_empty()
+                    && !schema_ctx.allowed_bots.iter().any(|b| b == bot_id)
+                {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid delegation bot_id '{bot_id}'"
+                    )));
+                }
+            }
+            if let Some(task) = obj.get("task").and_then(|v| v.as_str()) {
+                if task.trim().is_empty() || task.chars().count() > 400 {
+                    return Err(RingError::invalid_input(
+                        "ask_agent task must be 1..=400 chars",
+                    ));
+                }
+            }
+        }
+        "notify_user" => {
+            if let Some(title) = obj.get("title").and_then(|v| v.as_str()) {
+                if title.trim().is_empty() || title.chars().count() > 60 {
+                    return Err(RingError::invalid_input(
+                        "notify_user title must be 1..=60 chars",
+                    ));
+                }
+            }
+        }
         _ => {}
     }
 
     Ok(val.clone())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildPlanEntry {
+    pub use_tool: String,
+    pub intent: String,
+}
+
+/// C8.1 `plan_child`: restricted to the child persona's read/artifact catalogue (+ optional
+/// `ask_agent` when `depth < max_depth`), max 4 steps, always includes `cannot_do`.
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_child(
+    llm: &dyn AgentLlm,
+    bot: &RingBotPersona,
+    task: &str,
+    inputs_summary: &str,
+    catalogue: &[String],
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<(Vec<ChildPlanEntry>, u32)> {
+    plan_child_with_budget(
+        llm,
+        bot,
+        task,
+        inputs_summary,
+        catalogue,
+        model_calls,
+        model_used,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_child_with_budget(
+    llm: &dyn AgentLlm,
+    bot: &RingBotPersona,
+    task: &str,
+    inputs_summary: &str,
+    catalogue: &[String],
+    model_calls: &mut usize,
+    model_used: &mut String,
+    budget: Option<(&ChildBudget, u32)>,
+) -> RingResult<(Vec<ChildPlanEntry>, u32)> {
+    let mut enum_vals: Vec<Value> = catalogue.iter().map(|t| Value::String(t.clone())).collect();
+    if !catalogue.iter().any(|t| t == "cannot_do") {
+        enum_vals.push(Value::String("cannot_do".to_owned()));
+    }
+
+    let schema = json!({
+        "type": "object",
+        "required": ["steps"],
+        "additionalProperties": false,
+        "properties": {
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": CHILD_MAX_STEPS,
+                "items": {
+                    "type": "object",
+                    "required": ["use", "intent"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "use": { "type": "string", "enum": enum_vals },
+                        "intent": { "type": "string", "maxLength": 160 }
+                    }
+                }
+            }
+        }
+    });
+
+    let tools_list: String = enum_vals
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ctx_text = if inputs_summary.trim().is_empty() {
+        "none (use search_files/list_dir on roots like downloads:/, documents:/, desktop:/, or read_document on virtual paths like downloads:/example.txt)"
+    } else {
+        inputs_summary
+    };
+    let user_msg = format!(
+        "Role: {} ({})\nPersona: {}\nAvailable tools: {}\nTask: {}\nContext:\n{}",
+        bot.id,
+        bot.name,
+        bot.system_prompt.trim(),
+        tools_list,
+        task,
+        ctx_text
+    );
+
+    call_constrained_json_with_tokens(
+        llm,
+        ConstrainedSpec {
+            schema_name: "plan",
+            system_prompt: SYSTEM_PLAN,
+            user_prompt: &user_msg,
+            schema,
+            initial_max_tokens: PLAN_MAX_TOKENS,
+            budget,
+        },
+        model_calls,
+        model_used,
+        |val| validate_child_plan(val, catalogue),
+    )
+    .await
+}
+
+fn validate_child_plan(val: &Value, catalogue: &[String]) -> RingResult<Vec<ChildPlanEntry>> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| RingError::invalid_input("plan output must be an object"))?;
+    let steps = obj
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| RingError::invalid_input("plan missing 'steps' array"))?;
+    if steps.is_empty() || steps.len() > CHILD_MAX_STEPS {
+        return Err(RingError::invalid_input(format!(
+            "child plan must have 1..={CHILD_MAX_STEPS} steps"
+        )));
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    for st in steps {
+        let sm = st
+            .as_object()
+            .ok_or_else(|| RingError::invalid_input("plan step must be an object"))?;
+        let use_tool = sm
+            .get("use")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RingError::invalid_input("plan step missing 'use'"))?;
+        if use_tool != "cannot_do" && !catalogue.iter().any(|c| c == use_tool) {
+            return Err(RingError::invalid_input(format!(
+                "tool '{use_tool}' is not in child catalogue"
+            )));
+        }
+        let intent = sm
+            .get("intent")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RingError::invalid_input("plan step missing 'intent'"))?;
+        if intent.chars().count() > 160 {
+            return Err(RingError::invalid_input(
+                "plan step intent exceeds 160 chars",
+            ));
+        }
+        out.push(ChildPlanEntry {
+            use_tool: use_tool.to_owned(),
+            intent: intent.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// C8.6 `report`: structured [`AgentReport`] at the end of a delegated child run.
+/// `tables`, `artifacts`, and `facts` are populated by Rust code only, never by the model.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_child_report(
+    llm: &dyn AgentLlm,
+    bot: &RingBotPersona,
+    task: &str,
+    evidence_summary: &str,
+    remaining_so_far: &[String],
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<(AgentReport, u32)> {
+    call_child_report_with_budget(
+        llm,
+        bot,
+        task,
+        evidence_summary,
+        remaining_so_far,
+        model_calls,
+        model_used,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn call_child_report_with_budget(
+    llm: &dyn AgentLlm,
+    bot: &RingBotPersona,
+    task: &str,
+    evidence_summary: &str,
+    remaining_so_far: &[String],
+    model_calls: &mut usize,
+    model_used: &mut String,
+    budget: Option<(&ChildBudget, u32)>,
+) -> RingResult<(AgentReport, u32)> {
+    let schema = json!({
+        "type": "object",
+        "required": ["summary", "findings", "remaining"],
+        "additionalProperties": false,
+        "properties": {
+            "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+            "findings": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "required": ["claim", "source"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "claim": { "type": "string", "maxLength": 300 },
+                        "source": { "type": "string", "maxLength": 200 }
+                    }
+                }
+            },
+            "remaining": {
+                "type": "array",
+                "maxItems": 5,
+                "items": { "type": "string", "maxLength": 200 }
+            }
+        }
+    });
+
+    let rem_txt = if remaining_so_far.is_empty() {
+        "none".to_owned()
+    } else {
+        remaining_so_far.join("; ")
+    };
+    let user_msg = format!(
+        "Role: {} ({})\nTask: {}\nKnown remaining: {}\nStep outputs:\n{}",
+        bot.id, bot.name, task, rem_txt, evidence_summary
+    );
+
+    call_constrained_json_with_tokens(
+        llm,
+        ConstrainedSpec {
+            schema_name: "report",
+            system_prompt: SYSTEM_REPORT,
+            user_prompt: &user_msg,
+            schema,
+            initial_max_tokens: REPORT_MAX_TOKENS,
+            budget,
+        },
+        model_calls,
+        model_used,
+        validate_child_report,
+    )
+    .await
+}
+
+fn validate_child_report(val: &Value) -> RingResult<AgentReport> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| RingError::invalid_input("report output must be an object"))?;
+    let summary = obj
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| RingError::invalid_input("report missing 'summary'"))?;
+    if summary.trim().is_empty() || summary.chars().count() > 600 {
+        return Err(RingError::invalid_input(
+            "report summary must be 1..=600 chars",
+        ));
+    }
+    let findings_arr = obj
+        .get("findings")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| RingError::invalid_input("report missing 'findings'"))?;
+    if findings_arr.len() > 8 {
+        return Err(RingError::invalid_input("report findings exceeds 8 items"));
+    }
+    let mut findings = Vec::with_capacity(findings_arr.len());
+    for f in findings_arr {
+        let fm = f
+            .as_object()
+            .ok_or_else(|| RingError::invalid_input("finding must be an object"))?;
+        let claim = fm
+            .get("claim")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RingError::invalid_input("finding missing 'claim'"))?;
+        let source = fm
+            .get("source")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RingError::invalid_input("finding missing 'source'"))?;
+        findings.push(AgentFinding {
+            claim: claim.to_owned(),
+            source: source.to_owned(),
+        });
+    }
+    let rem_arr = obj
+        .get("remaining")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| RingError::invalid_input("report missing 'remaining'"))?;
+    if rem_arr.len() > 5 {
+        return Err(RingError::invalid_input("report remaining exceeds 5 items"));
+    }
+    let mut remaining = Vec::with_capacity(rem_arr.len());
+    for r in rem_arr {
+        let s = r
+            .as_str()
+            .ok_or_else(|| RingError::invalid_input("remaining entry must be string"))?;
+        remaining.push(s.to_owned());
+    }
+
+    Ok(AgentReport {
+        ok: true,
+        summary: summary.to_owned(),
+        findings,
+        tables: Vec::new(),
+        artifacts: Vec::new(),
+        remaining,
+        facts: BTreeMap::new(),
+        error: None,
+    })
 }
 
 pub async fn call_prose(

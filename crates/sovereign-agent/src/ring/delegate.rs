@@ -1,0 +1,327 @@
+use crate::ring::mail::{
+    wrap_email_context_value, wrap_evidence, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
+};
+use crate::ring::tools::find_tool;
+use crate::ring::types::{AgentReport, Effect, RingBotPersona};
+use serde_json::Value;
+use sovereign_types::ChatMessage;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+pub const MAX_DELEGATIONS_PER_RUN: usize = 3;
+pub const CHILD_MAX_STEPS: usize = 4;
+pub const CHILD_WALL_CLOCK_SECS: u64 = 120;
+pub const DEFAULT_MAX_DELEGATION_DEPTH: usize = 2;
+pub const DEFAULT_DELEGATION_MAX_TOKENS: u32 = 3000;
+pub const REPORT_BUDGET_RESERVE: u32 = 256;
+pub const MIN_CHILD_CALL_BUDGET: u32 = 256;
+
+/// Bots eligible for `ask_agent` delegation (excludes `lead` and bots without `ring_tools`).
+pub fn eligible_delegation_bots(personas: &[RingBotPersona]) -> Vec<String> {
+    personas
+        .iter()
+        .filter(|b| b.id != "lead" && !b.ring_tools.is_empty())
+        .map(|b| b.id.clone())
+        .collect()
+}
+
+/// Filter a bot's `ring_tools` to read-only and artifact tools (never `local_write`, `send`, or `meta`).
+/// Adds `ask_agent` only when `depth < max_depth`.
+pub fn child_tool_catalogue(bot: &RingBotPersona, depth: usize, max_depth: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for tool in &bot.ring_tools {
+        if let Some(spec) = find_tool(tool) {
+            if matches!(spec.effect, Effect::Read | Effect::Artifact)
+                && !out.iter().any(|t| t == tool)
+            {
+                out.push(tool.clone());
+            }
+        }
+    }
+    if depth < max_depth && !out.iter().any(|t| t == "ask_agent") {
+        out.push("ask_agent".to_owned());
+    }
+    out
+}
+
+/// Deterministic token estimate used to enforce `delegation_max_tokens` (S6).
+// shortcut: chars/4 estimate, switch to llama-server usage counts if AgentLlm exposes them
+pub fn estimate_completion_tokens(content: &str) -> u32 {
+    if content.is_empty() {
+        return 0;
+    }
+    let chars = content.chars().count() as u32;
+    chars.div_ceil(4).max(1)
+}
+
+/// Deterministic prompt-token estimate across all chat messages sent in a child model call.
+pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
+    messages.iter().fold(0u32, |acc, m| {
+        acc.saturating_add(estimate_completion_tokens(&m.content))
+    })
+}
+
+/// Shared atomic token counter for a delegated child run so pre-call clamping, retries,
+/// failure events, and timeout paths all observe exact accumulated tokens.
+#[derive(Clone)]
+pub struct ChildBudget {
+    pub limit: u32,
+    spent: Arc<AtomicU32>,
+}
+
+impl ChildBudget {
+    pub fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            spent: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    pub fn spent(&self) -> u32 {
+        self.spent.load(Ordering::Relaxed)
+    }
+
+    pub fn remaining(&self) -> u32 {
+        self.limit.saturating_sub(self.spent())
+    }
+
+    /// Compute the clamped `max_tokens` before calling the model, or `None` if budget is exhausted.
+    pub fn reserve_for_call(
+        &self,
+        prompt_tokens: u32,
+        configured_max: u32,
+        reserve: u32,
+    ) -> Option<u32> {
+        let rem = self.remaining();
+        let min_required = if reserve > 0 {
+            reserve.saturating_add(MIN_CHILD_CALL_BUDGET)
+        } else {
+            1
+        };
+        if rem < min_required {
+            return None;
+        }
+        let available_output = rem.saturating_sub(prompt_tokens).saturating_sub(reserve);
+        if available_output == 0 {
+            return None;
+        }
+        Some(configured_max.min(available_output))
+    }
+
+    pub fn charge(&self, prompt_tokens: u32, completion_content: &str) -> u32 {
+        let delta = prompt_tokens.saturating_add(estimate_completion_tokens(completion_content));
+        let _ = self
+            .spent
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(delta))
+            });
+        delta
+    }
+}
+
+/// Extract verified numeric facts ONLY from child computation/table tool results, never model prose.
+pub fn extract_facts_from_child_tool_result(
+    tool_name: &str,
+    step_idx: usize,
+    value: &Value,
+    out_facts: &mut BTreeMap<String, String>,
+) {
+    if tool_name != "verify_calculation" {
+        return;
+    }
+    let prefix = format!("c{}", step_idx + 1);
+    for key in [
+        "count",
+        "sum_squares",
+        "mean_square",
+        "rms",
+        "rounded_rms",
+        "warning_threshold",
+        "critical_threshold",
+    ] {
+        if let Some(v) = value.get(key) {
+            if let Some(s) = scalar_to_fact_string(v) {
+                out_facts.insert(format!("{prefix}_{key}"), s);
+            }
+        }
+    }
+}
+
+fn scalar_to_fact_string(v: &Value) -> Option<String> {
+    if let Some(n) = v.as_i64() {
+        return Some(n.to_string());
+    }
+    if let Some(n) = v.as_u64() {
+        return Some(n.to_string());
+    }
+    if let Some(n) = v.as_f64() {
+        if n.is_finite() {
+            return Some(n.to_string());
+        }
+    }
+    None
+}
+
+/// Partial child execution outputs passed to [`budget_exceeded_report`].
+pub struct BudgetExceededContext<'a> {
+    pub done_summaries: &'a [String],
+    pub findings: Vec<crate::ring::types::AgentFinding>,
+    pub tables: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub remaining: Vec<String>,
+    pub facts: BTreeMap<String, String>,
+    pub tokens_used: u32,
+    pub budget: u32,
+}
+
+/// Build an empty or partial failed [`AgentReport`] on budget exhaustion or early termination.
+pub fn budget_exceeded_report(ctx: BudgetExceededContext<'_>) -> AgentReport {
+    let BudgetExceededContext {
+        done_summaries,
+        findings,
+        tables,
+        artifacts,
+        mut remaining,
+        facts,
+        tokens_used,
+        budget,
+    } = ctx;
+    remaining.push(format!(
+        "delegation_budget: stopped after {tokens_used}/{budget} completion tokens"
+    ));
+    let summary = if done_summaries.is_empty() {
+        format!("Stopped after reaching token budget ({tokens_used}/{budget}).")
+    } else {
+        let joined = done_summaries.join("; ");
+        let clipped: String = joined.chars().take(520).collect();
+        format!("{clipped} (stopped at token budget {tokens_used}/{budget})")
+    };
+    AgentReport {
+        ok: false,
+        summary,
+        findings,
+        tables,
+        artifacts,
+        remaining,
+        facts,
+        error: Some(crate::ring::types::AgentReportError {
+            code: "delegation_budget".to_owned(),
+            message: format!("sub-agent spent {tokens_used} tokens (budget {budget})"),
+        }),
+    }
+}
+
+/// Detect an explicit delegation request like `"Ask the analyst to ..."` when no recipe matched.
+pub fn match_explicit_delegation(
+    prompt: &str,
+    personas: &[RingBotPersona],
+) -> Option<(String, String)> {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest_offset = if lower.starts_with("ask the ") {
+        "ask the ".len()
+    } else if lower.starts_with("ask ") {
+        "ask ".len()
+    } else {
+        return None;
+    };
+
+    let after_ask = &trimmed[rest_offset..];
+    let after_lower = &lower[rest_offset..];
+    for bot_id in eligible_delegation_bots(personas) {
+        if after_lower.starts_with(&bot_id) {
+            let after_bot = &after_ask[bot_id.len()..];
+            let next_char = after_bot.chars().next();
+            if next_char.is_some_and(|c| !c.is_whitespace() && c != ',' && c != ':') {
+                continue;
+            }
+            let task = after_bot
+                .trim_start_matches([',', ':', ' '])
+                .strip_prefix("to ")
+                .unwrap_or_else(|| after_bot.trim_start_matches([',', ':', ' ']))
+                .trim();
+            if !task.is_empty() {
+                return Some((bot_id, task.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn is_wrapped(s: &str) -> bool {
+    s.starts_with(EVIDENCE_PREFIX) && s.ends_with(EVIDENCE_SUFFIX)
+}
+
+fn wrap_string_if_needed(v: &Value) -> Value {
+    match v {
+        Value::String(s) if !s.is_empty() && !is_wrapped(s) => Value::String(wrap_evidence(s)),
+        other => other.clone(),
+    }
+}
+
+/// Wrap untrusted delegation report fields (`summary`, `findings[].claim`, `findings[].source`,
+/// `remaining[]`, `facts.*`, `error.message`) and email fields with evidence markers before
+/// sending context JSON to the model, keeping raw `step_outputs`.
+pub fn wrap_untrusted_context_value(val: &Value) -> Value {
+    let email_wrapped = wrap_email_context_value(val);
+    wrap_agent_reports_recursive(&email_wrapped)
+}
+
+fn wrap_agent_reports_recursive(val: &Value) -> Value {
+    match val {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(wrap_agent_reports_recursive).collect())
+        }
+        Value::Object(map) => {
+            let is_agent_finding = map.contains_key("claim") && map.contains_key("source");
+            let is_agent_report = map.contains_key("findings") && map.contains_key("remaining");
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let next_v = if (is_agent_finding && (k == "claim" || k == "source"))
+                    || (is_agent_report && k == "summary")
+                {
+                    wrap_string_if_needed(v)
+                } else if is_agent_report && k == "remaining" {
+                    match v {
+                        Value::Array(items) => {
+                            Value::Array(items.iter().map(wrap_string_if_needed).collect())
+                        }
+                        _ => wrap_agent_reports_recursive(v),
+                    }
+                } else if is_agent_report && k == "facts" {
+                    match v {
+                        Value::Object(fmap) => Value::Object(
+                            fmap.iter()
+                                .map(|(fk, fv)| (fk.clone(), wrap_string_if_needed(fv)))
+                                .collect(),
+                        ),
+                        _ => wrap_agent_reports_recursive(v),
+                    }
+                } else if is_agent_report && k == "error" {
+                    match v {
+                        Value::Object(emap) => Value::Object(
+                            emap.iter()
+                                .map(|(ek, ev)| {
+                                    let wrapped_ev = if ek == "message" {
+                                        wrap_string_if_needed(ev)
+                                    } else {
+                                        wrap_agent_reports_recursive(ev)
+                                    };
+                                    (ek.clone(), wrapped_ev)
+                                })
+                                .collect(),
+                        ),
+                        Value::String(_) => wrap_string_if_needed(v),
+                        _ => wrap_agent_reports_recursive(v),
+                    }
+                } else {
+                    wrap_agent_reports_recursive(v)
+                };
+                out.insert(k.clone(), next_v);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}

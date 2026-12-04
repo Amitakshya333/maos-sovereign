@@ -1025,6 +1025,8 @@ pub struct RunState {
     pub run_artifacts: Vec<String>,
     #[serde(default)]
     pub user_attachments: Vec<String>,
+    #[serde(default)]
+    pub delegations_count: usize,
 }
 
 impl Default for RunState {
@@ -1048,6 +1050,7 @@ impl Default for RunState {
             next_contact_handle: default_next_handle(),
             run_artifacts: Vec::new(),
             user_attachments: Vec::new(),
+            delegations_count: 0,
         }
     }
 }
@@ -1218,4 +1221,57 @@ pub struct DraftRow {
     pub send_after: Option<String>,
     pub sent_at: Option<String>,
     pub message_id: Option<String>,
+}
+
+/// Ring delegation persona loaded from `bots/*.toml` (`ring_tools` separate from legacy `tools`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingBotPersona {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    #[serde(default)]
+    pub ring_tools: Vec<String>,
+}
+
+/// One grounded finding inside [`AgentReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFinding {
+    pub claim: String,
+    pub source: String,
+}
+
+/// Error payload inside [`AgentReport`] when a child delegation stops early (e.g. `delegation_budget`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReportError {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<&RingError> for AgentReportError {
+    fn from(err: &RingError) -> Self {
+        Self {
+            code: err.code.to_owned(),
+            message: err.message.clone(),
+        }
+    }
+}
+
+/// Structured report returned by `ask_agent` (CONTRACTS C6.3 #19, C8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub ok: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<AgentFinding>,
+    #[serde(default)]
+    pub tables: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AgentReportError>,
 }

@@ -9,6 +9,13 @@ tools = [
   "make_xlsx",
   "verify_calculation",
 ]
+ring_tools = [
+  "read_document",
+  "search_files",
+  "list_dir",
+  "kb_search",
+  "verify_calculation",
+]
 system_prompt = """
 You are Plant Analyst, an on-device industrial telemetry and compliance analyst for MAOS Sovereign.
 Search the local knowledge base for applicable SOP thresholds, cross-check inspection logs and OCR records, and cite exact source_path and page references.

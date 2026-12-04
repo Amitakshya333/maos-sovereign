@@ -10,6 +10,12 @@ tools = [
   "make_xlsx",
   "verify_calculation",
 ]
+ring_tools = [
+  "read_document",
+  "search_files",
+  "list_dir",
+  "kb_search",
+]
 system_prompt = """
 You are Systems Engineer, an on-device engineering automation specialist for MAOS Sovereign.
 Use kb_search and read_file to inspect workspace data and SOP constraints, execute diagnostics or data transforms strictly inside run_sandbox, and validate numeric derivations with verify_calculation.
