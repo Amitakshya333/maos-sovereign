@@ -783,6 +783,7 @@ fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
             },
             "fields": {
                 "type": "array",
+                "description": "1..3 shared field specs applied identically to every file (e.g. [{\"name\":\"invoice_total\",\"type\":\"money\"}]; never per-file fields like invoice1_total or total_sum)",
                 "minItems": 1,
                 "maxItems": 12,
                 "items": {
@@ -791,7 +792,7 @@ fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
-                        "type": { "enum": ["string", "number", "money", "date"] },
+                        "type": { "enum": ["money", "number", "date", "string"] },
                         "description": { "type": "string", "maxLength": 120 }
                     }
                 }
@@ -2567,13 +2568,57 @@ async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResul
 
 async fn preview_reused_tool(
     name: &str,
-    args: Value,
+    mut args: Value,
     ctx: &mut ToolRunCtx<'_>,
     doc_ctx: Option<&DocToolCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
     let deps = doc_ctx
         .and_then(|d| d.tool_deps)
         .ok_or_else(|| RingError::new("unavailable", "daemon tool dependencies unavailable"))?;
+
+    let mut resolved_csv_vp: Option<VPath> = None;
+    if name == "verify_calculation" {
+        if let Some(obj) = args.as_object_mut() {
+            let has_csv = obj
+                .get("csv")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            if !has_csv {
+                if let Some(raw_ref) = obj
+                    .get("csv_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && (FileRef::is_handle_str(s) || s.contains(":/")))
+                    .map(ToOwned::to_owned)
+                {
+                    let fref = if FileRef::is_handle_str(&raw_ref) {
+                        FileRef::Handle(raw_ref)
+                    } else {
+                        FileRef::VPath(VPath::parse_syntax(&raw_ref)?)
+                    };
+                    let (_, vp) = resolve_file_ref(&fref, ctx)?;
+                    if !ctx.pins.source_root.is_empty()
+                        && !ctx
+                            .pins
+                            .source_root
+                            .iter()
+                            .any(|p| vpath_matches_pin(&vp, p))
+                    {
+                        return Err(RingError::pin_violation(format!(
+                            "source '{vp}' is outside pinned source_root"
+                        )));
+                    }
+                    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+                    let text = String::from_utf8(bytes).map_err(|e| {
+                        RingError::invalid_input(format!("CSV '{vp}' is not valid UTF-8: {e}"))
+                    })?;
+                    obj.insert("csv".to_owned(), Value::String(text));
+                    obj.remove("csv_path");
+                    resolved_csv_vp = Some(vp);
+                }
+            }
+        }
+    }
 
     let call = ToolCall {
         id: format!("ring_{name}_{}", ctx.step_id),
@@ -2612,6 +2657,13 @@ async fn preview_reused_tool(
             level: TaintLevel::Content,
             source: TaintSource::Kb,
             source_ref: q,
+            step_id: ctx.step_id.to_owned(),
+        }]
+    } else if let Some(vp) = resolved_csv_vp {
+        vec![Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::File,
+            source_ref: vp.as_str().to_owned(),
             step_id: ctx.step_id.to_owned(),
         }]
     } else {

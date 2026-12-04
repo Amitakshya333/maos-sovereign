@@ -5531,8 +5531,7 @@ impl RingRuntime {
                         if !child_schema_ctx.handles.is_empty() {
                             child_ctx_summary.push_str("\nAvailable files:\n");
                             for (h, rec) in &child_schema_ctx.handles {
-                                child_ctx_summary
-                                    .push_str(&format!("  {h}: {} ({})\n", rec.name, rec.path));
+                                child_ctx_summary.push_str(&format!("  {h}: {}\n", rec.path));
                             }
                         }
 
@@ -5709,12 +5708,23 @@ impl RingRuntime {
                                 }
 
                                 done_summaries.push(entry.intent.clone());
-                                let out_s = serde_json::to_string(&value).unwrap_or_default();
-                                let clipped: String = out_s.chars().take(2000).collect();
-                                step_outputs_summary.push_str(&format!(
-                                    "- {} ({}): {}\n",
-                                    entry.use_tool, entry.intent, clipped
-                                ));
+                                if matches!(entry.use_tool.as_str(), "search_files" | "list_dir") {
+                                    let count = value
+                                        .get("count")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(child_schema_ctx.handles.len() as u64);
+                                    step_outputs_summary.push_str(&format!(
+                                        "- {} ({}): {} entries available in file handles\n",
+                                        entry.use_tool, entry.intent, count
+                                    ));
+                                } else {
+                                    let out_s = serde_json::to_string(&value).unwrap_or_default();
+                                    let clipped: String = out_s.chars().take(600).collect();
+                                    step_outputs_summary.push_str(&format!(
+                                        "- {} ({}): {}\n",
+                                        entry.use_tool, entry.intent, clipped
+                                    ));
+                                }
                                 if let Some(f) = value.get("file").and_then(|v| v.as_str()) {
                                     if let Some(t) = value.get("text").and_then(|v| v.as_str()) {
                                         let snip: String = t

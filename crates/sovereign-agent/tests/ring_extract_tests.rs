@@ -1486,3 +1486,214 @@ async fn search_files_rejects_file_path_root_with_parent_hint() {
     assert_eq!(model_calls, 2);
     assert_eq!(filled["root"], json!("documents:/logs"));
 }
+
+#[tokio::test]
+async fn call_extract_fields_uses_numeric_schema_and_accepts_json_numbers() {
+    let llm = ScriptedLlm::new(vec![json!({
+        "invoice_total": { "value": 12450.5, "quote": "Total: $12,450.50" },
+        "vendor": { "value": "Acme Corp", "quote": "Vendor: Acme Corp" }
+    })
+    .to_string()]);
+    let fields = vec![
+        ExtractFieldClaimSpec {
+            name: "invoice_total".to_owned(),
+            field_type: "money".to_owned(),
+            description: None,
+        },
+        ExtractFieldClaimSpec {
+            name: "vendor".to_owned(),
+            field_type: "string".to_owned(),
+            description: None,
+        },
+    ];
+    let mut calls = 0usize;
+    let mut used = String::new();
+    let res = call_extract_fields(
+        &llm,
+        "inv.pdf",
+        "Vendor: Acme Corp\nTotal: $12,450.50",
+        &fields,
+        &mut calls,
+        &mut used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(res["invoice_total"].value.as_deref(), Some("12450.5"));
+    assert_eq!(res["vendor"].value.as_deref(), Some("Acme Corp"));
+
+    let reqs = llm.requests();
+    let schema = reqs[0].json_schema.as_ref().unwrap();
+    assert_eq!(
+        schema["properties"]["invoice_total"]["properties"]["value"]["type"],
+        json!(["number", "null"])
+    );
+    assert_eq!(
+        schema["properties"]["vendor"]["properties"]["value"]["type"],
+        json!(["string", "null"])
+    );
+}
+
+#[tokio::test]
+async fn fill_args_rejects_multiple_joined_vpaths_and_retries_cleanly() {
+    let env = ExtractEnv::new("multi_vpath_retry");
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    let step = RecipeStepDef {
+        id: "read1".to_owned(),
+        tool: "read_document".to_owned(),
+        title: "Read invoice".to_owned(),
+        agent: None,
+        args: BTreeMap::new(),
+        fill: vec!["file".to_owned()],
+        hint: None,
+        context: Vec::new(),
+        on_error: "stop".to_owned(),
+        effect: None,
+    };
+    let llm = ScriptedLlm::new(vec![
+        json!({ "file": "downloads:/invoice1.pdf downloads:/invoice2.pdf" }).to_string(),
+        json!({ "file": "downloads:/invoice1.pdf" }).to_string(),
+    ]);
+    let mut model_calls = 0usize;
+    let mut model_used = String::new();
+    let filled = fill_args(
+        &llm,
+        &step,
+        &sctx,
+        "Read the invoice PDFs",
+        "no handles",
+        &mut model_calls,
+        &mut model_used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(model_calls, 2);
+    assert_eq!(filled["file"], json!("downloads:/invoice1.pdf"));
+}
+
+#[tokio::test]
+async fn verify_calculation_resolves_ring_vpath_without_ads_error() {
+    let env = ExtractEnv::new("verify_calc_vpath");
+    let logs = env.documents.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("p12.csv"), b"time,rms\n08:00,3.0\n08:01,5.0\n").unwrap();
+
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    let mut tool_ctx = ToolRunCtx {
+        host: env.host.as_ref(),
+        roots: &env.roots,
+        store: &env.store,
+        pins: &env.pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_test_calc",
+        step_id: "s1",
+        user_id: "local:test",
+    };
+    let doc_ctx = DocToolCtx {
+        extractor: None,
+        tool_deps: Some(env.tool_deps.as_ref()),
+        allow_vision: false,
+    };
+    let outcome = preview_with_extract(
+        "verify_calculation",
+        json!({
+            "csv_path": "documents:/logs/p12.csv",
+            "measurement_field": "rms",
+            "source_hash": "e92dae3e036a6a291bfcd2f4293073675ba3548d8806005288ed3959e18198d6",
+            "unit": "mm/s",
+            "expected_count": 2,
+            "expected_sum_squares": 34.0,
+            "expected_mean_square": 17.0,
+            "expected_rms": (17.0f64).sqrt(),
+            "expected_rounded_rms": 4.12311,
+            "warning_threshold": 4.5,
+            "critical_threshold": 7.1,
+            "warning_rows": [2],
+            "critical_rows": []
+        }),
+        &mut tool_ctx,
+        None,
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap();
+    match outcome {
+        PreviewOutcome::Result { value, taint_added } => {
+            assert_eq!(value["ok"], json!(true), "value={value}");
+            assert!(!taint_added.is_empty());
+        }
+        other => panic!("expected result, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fill_args_rejects_per_file_and_string_amount_extract_fields_and_retries_cleanly() {
+    let env = ExtractEnv::new("extract_fields_retry");
+    fs::write(env.downloads.join("inv1.pdf"), b"%PDF-1.4").unwrap();
+    fs::write(env.downloads.join("inv2.pdf"), b"%PDF-1.4").unwrap();
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    for name in ["inv1.pdf", "inv2.pdf"] {
+        let vp = VPath::parse_syntax(&format!("downloads:/{name}")).unwrap();
+        sctx.register_file(sovereign_agent::ring::FileMeta {
+            path: vp,
+            name: name.to_owned(),
+            ext: "pdf".to_owned(),
+            size: 8,
+            modified: String::new(),
+            modified_ns: None,
+            is_dir: false,
+        });
+    }
+    let step = RecipeStepDef {
+        id: "ext".to_owned(),
+        tool: "extract_fields".to_owned(),
+        title: "Extract invoice totals".to_owned(),
+        agent: None,
+        args: BTreeMap::new(),
+        fill: vec!["files".to_owned(), "fields".to_owned()],
+        hint: None,
+        context: Vec::new(),
+        on_error: "stop".to_owned(),
+        effect: None,
+    };
+    let llm = ScriptedLlm::new(vec![
+        json!({
+            "files": ["f1", "f2"],
+            "fields": [
+                { "name": "invoice1_total", "type": "string" },
+                { "name": "invoice2_total", "type": "string" }
+            ]
+        })
+        .to_string(),
+        json!({
+            "files": ["f1", "f2"],
+            "fields": [
+                { "name": "invoice_total", "type": "money" }
+            ]
+        })
+        .to_string(),
+    ]);
+    let mut calls = 0usize;
+    let mut used = String::new();
+    let filled = fill_args(
+        &llm,
+        &step,
+        &sctx,
+        "Extract invoice totals",
+        "files",
+        &mut calls,
+        &mut used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(filled["fields"][0]["name"], json!("invoice_total"));
+    assert_eq!(filled["fields"][0]["type"], json!("money"));
+}

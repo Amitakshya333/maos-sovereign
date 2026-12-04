@@ -2,6 +2,7 @@ use crate::bots::BotPublic;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use sovereign_agent::ring::{AutoApprove, Plan, RunMode, StepStatus, Tier};
 use sovereign_ingest::{FailedFile, IngestWarning};
 use sovereign_llm::ConfiguredModelInfo;
 use sovereign_safety::AuditVerifyReport;
@@ -98,6 +99,206 @@ pub enum ChatStreamUpdate {
     StreamEndedUnexpectedly,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingConfigInfo {
+    pub enabled: bool,
+    pub mode: String,
+    #[serde(default)]
+    pub hotkey: String,
+    #[serde(default)]
+    pub user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingUndoSummary {
+    pub journal_id: String,
+    pub run_id: String,
+    pub kind: String,
+    pub label: String,
+    pub op_count: usize,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RingApprovalPayload {
+    pub run_id: String,
+    pub id: String,
+    pub step_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+    pub risk: String,
+    pub effect: String,
+    pub tier: Tier,
+    pub summary: String,
+    #[serde(default)]
+    pub taint: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub preview: serde_json::Value,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RingStreamEvent {
+    RunStarted {
+        run_id: String,
+        user: String,
+        client: String,
+        prompt: String,
+        mode: String,
+        ts: String,
+    },
+    Route {
+        run_id: String,
+        kind: String,
+        #[serde(default)]
+        recipes: Vec<String>,
+        #[serde(default)]
+        family: String,
+    },
+    Plan {
+        run_id: String,
+        plan: Box<Plan>,
+    },
+    StepStarted {
+        run_id: String,
+        step_id: String,
+        tool: String,
+        title: String,
+        #[serde(default)]
+        agent_path: Vec<String>,
+        #[serde(default)]
+        attempt: u32,
+    },
+    Token {
+        run_id: String,
+        delta: String,
+        #[serde(default)]
+        step_id: String,
+    },
+    ToolCall {
+        run_id: String,
+        id: String,
+        name: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+        #[serde(default)]
+        step_id: String,
+    },
+    StepResult {
+        run_id: String,
+        step_id: String,
+        status: StepStatus,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        output_preview: serde_json::Value,
+        #[serde(default)]
+        artifacts: Vec<String>,
+        #[serde(default)]
+        taint_added: Vec<serde_json::Value>,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        error: Option<serde_json::Value>,
+    },
+    Checkpoint {
+        run_id: String,
+        step_id: String,
+        seq: u64,
+    },
+    Delegation {
+        run_id: String,
+        delegation_id: String,
+        parent_step_id: String,
+        #[serde(default)]
+        agent_path: Vec<String>,
+        bot_id: String,
+        task: String,
+        status: String,
+        #[serde(default)]
+        depth: u32,
+        #[serde(default)]
+        tokens_used: u32,
+        #[serde(default)]
+        report: Option<serde_json::Value>,
+    },
+    ApprovalRequired(Box<RingApprovalPayload>),
+    ApprovalResolved {
+        run_id: String,
+        id: String,
+        decision: String,
+        by: String,
+    },
+    Artifact {
+        #[serde(default)]
+        run_id: Option<String>,
+        id: String,
+        kind: String,
+        path: String,
+        sha256: String,
+        #[serde(default)]
+        step_id: Option<String>,
+    },
+    Verifier {
+        run_id: String,
+        step_id: String,
+        ok: bool,
+        #[serde(default)]
+        unsupported: Vec<serde_json::Value>,
+    },
+    UndoAvailable {
+        run_id: String,
+        journal_id: String,
+        kind: String,
+        label: String,
+        op_count: usize,
+        #[serde(default)]
+        expires_at: String,
+    },
+    Notify {
+        run_id: String,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        level: String,
+    },
+    Done {
+        run_id: String,
+        status: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        model_used: String,
+        #[serde(default)]
+        audit_seq: u64,
+        #[serde(default)]
+        remaining: Vec<String>,
+        #[serde(default)]
+        undo: Vec<String>,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        model_calls: usize,
+    },
+    Error {
+        #[serde(default)]
+        run_id: Option<String>,
+        code: String,
+        message: String,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum RingStreamUpdate {
+    Event(RingStreamEvent),
+    StreamEndedUnexpectedly,
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonSnapshot {
     pub health: Result<HealthInfo, String>,
@@ -109,6 +310,8 @@ pub struct DaemonSnapshot {
     pub artifacts: Result<Vec<Artifact>, String>,
     pub netmon: Result<NetmonInfo, String>,
     pub audit_events: Result<Vec<AuditEvent>, String>,
+    pub ring_config: Result<Option<RingConfigInfo>, String>,
+    pub ring_undo: Result<Vec<RingUndoSummary>, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,6 +342,17 @@ struct ArtifactsEnvelope {
 struct AuditEnvelope {
     #[serde(default)]
     events: Vec<AuditEvent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RingUndoEnvelope {
+    #[serde(default)]
+    journals: Vec<RingUndoSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RingStartResponse {
+    run_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +502,211 @@ pub fn decode_sse_event(event: &str, data: &str) -> Option<ChatStreamUpdate> {
         }),
         _ => None,
     }
+}
+
+/// Decode a C4 SSE event from `/api/ring/runs/{run_id}/events`.
+pub fn decode_ring_event(event: &str, data: &str) -> Option<RingStreamEvent> {
+    let val: serde_json::Value = serde_json::from_str(data).ok()?;
+    match event {
+        "run_started" => Some(RingStreamEvent::RunStarted {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            user: val.get("user")?.as_str()?.to_owned(),
+            client: val.get("client")?.as_str()?.to_owned(),
+            prompt: val.get("prompt")?.as_str()?.to_owned(),
+            mode: val.get("mode")?.as_str()?.to_owned(),
+            ts: val.get("ts")?.as_str()?.to_owned(),
+        }),
+        "route" => Some(RingStreamEvent::Route {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            kind: val.get("kind")?.as_str()?.to_owned(),
+            recipes: str_array_field(&val, "recipes"),
+            family: val
+                .get("family")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        "plan" => Some(RingStreamEvent::Plan {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            plan: Box::new(serde_json::from_value::<Plan>(val.get("plan")?.clone()).ok()?),
+        }),
+        "step_started" => Some(RingStreamEvent::StepStarted {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            step_id: val.get("step_id")?.as_str()?.to_owned(),
+            tool: val.get("tool")?.as_str()?.to_owned(),
+            title: val.get("title")?.as_str()?.to_owned(),
+            agent_path: str_array_field(&val, "agent_path"),
+            attempt: val.get("attempt").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+        }),
+        "token" => Some(RingStreamEvent::Token {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            delta: val.get("delta")?.as_str()?.to_owned(),
+            step_id: val
+                .get("step_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        "tool_call" => Some(RingStreamEvent::ToolCall {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            id: val.get("id")?.as_str()?.to_owned(),
+            name: val.get("name")?.as_str()?.to_owned(),
+            arguments: val
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            step_id: val
+                .get("step_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        "step_result" => Some(RingStreamEvent::StepResult {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            step_id: val.get("step_id")?.as_str()?.to_owned(),
+            status: serde_json::from_value::<StepStatus>(val.get("status")?.clone()).ok()?,
+            summary: val
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            output_preview: val
+                .get("output_preview")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            artifacts: str_array_field(&val, "artifacts"),
+            taint_added: val
+                .get("taint_added")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default(),
+            duration_ms: val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            error: val.get("error").cloned().filter(|v| !v.is_null()),
+        }),
+        "checkpoint" => Some(RingStreamEvent::Checkpoint {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            step_id: val.get("step_id")?.as_str()?.to_owned(),
+            seq: val.get("seq")?.as_u64()?,
+        }),
+        "delegation" => Some(RingStreamEvent::Delegation {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            delegation_id: val.get("delegation_id")?.as_str()?.to_owned(),
+            parent_step_id: val.get("parent_step_id")?.as_str()?.to_owned(),
+            agent_path: str_array_field(&val, "agent_path"),
+            bot_id: val.get("bot_id")?.as_str()?.to_owned(),
+            task: val.get("task")?.as_str()?.to_owned(),
+            status: val.get("status")?.as_str()?.to_owned(),
+            depth: val.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+            tokens_used: val.get("tokens_used").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            report: val.get("report").cloned().filter(|v| !v.is_null()),
+        }),
+        "approval_required" => serde_json::from_value::<RingApprovalPayload>(val)
+            .ok()
+            .map(|p| RingStreamEvent::ApprovalRequired(Box::new(p))),
+        "approval_resolved" => Some(RingStreamEvent::ApprovalResolved {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            id: val.get("id")?.as_str()?.to_owned(),
+            decision: val.get("decision")?.as_str()?.to_owned(),
+            by: val.get("by")?.as_str()?.to_owned(),
+        }),
+        "artifact" => Some(RingStreamEvent::Artifact {
+            run_id: val
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            id: val.get("id")?.as_str()?.to_owned(),
+            kind: val.get("kind")?.as_str()?.to_owned(),
+            path: val.get("path")?.as_str()?.to_owned(),
+            sha256: val.get("sha256")?.as_str()?.to_owned(),
+            step_id: val
+                .get("step_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        }),
+        "verifier" => Some(RingStreamEvent::Verifier {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            step_id: val.get("step_id")?.as_str()?.to_owned(),
+            ok: val.get("ok")?.as_bool()?,
+            unsupported: val
+                .get("unsupported")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        }),
+        "undo_available" => Some(RingStreamEvent::UndoAvailable {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            journal_id: val.get("journal_id")?.as_str()?.to_owned(),
+            kind: val.get("kind")?.as_str()?.to_owned(),
+            label: val.get("label")?.as_str()?.to_owned(),
+            op_count: val.get("op_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            expires_at: val
+                .get("expires_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        "notify" => Some(RingStreamEvent::Notify {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            title: val.get("title")?.as_str()?.to_owned(),
+            body: val
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            level: val
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info")
+                .to_owned(),
+        }),
+        "done" => Some(RingStreamEvent::Done {
+            run_id: val.get("run_id")?.as_str()?.to_owned(),
+            status: val.get("status")?.as_str()?.to_owned(),
+            summary: val
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            model_used: val
+                .get("model_used")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            audit_seq: val.get("audit_seq").and_then(|v| v.as_u64()).unwrap_or(0),
+            remaining: str_array_field(&val, "remaining"),
+            undo: str_array_field(&val, "undo"),
+            duration_ms: val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            model_calls: val.get("model_calls").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        }),
+        "error" => Some(RingStreamEvent::Error {
+            run_id: val
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            code: val
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("error")
+                .to_owned(),
+            message: val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown SSE error")
+                .to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+fn str_array_field(val: &serde_json::Value, key: &str) -> Vec<String> {
+    val.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Async HTTP + SSE client for the MAOS Sovereign loopback/LAN daemon (`docs/API.md`).
@@ -471,7 +890,18 @@ impl TuiDaemonClient {
     }
 
     pub async fn fetch_snapshot(&self, audit_since: u64) -> DaemonSnapshot {
-        let (health, status, bots, models, kb_status, approvals, artifacts, netmon, audit_events) = tokio::join!(
+        let (
+            health,
+            status,
+            bots,
+            models,
+            kb_status,
+            approvals,
+            artifacts,
+            netmon,
+            audit_events,
+            ring_config,
+        ) = tokio::join!(
             self.fetch_health(),
             self.fetch_status(),
             self.fetch_bots(),
@@ -481,7 +911,13 @@ impl TuiDaemonClient {
             self.fetch_artifacts(),
             self.fetch_netmon(),
             self.fetch_audit(audit_since),
+            self.ring_config(),
         );
+        let ring_undo = if matches!(ring_config, Ok(Some(_))) {
+            self.fetch_ring_undo().await
+        } else {
+            Ok(Vec::new())
+        };
         DaemonSnapshot {
             health,
             status,
@@ -492,7 +928,147 @@ impl TuiDaemonClient {
             artifacts,
             netmon,
             audit_events,
+            ring_config,
+            ring_undo,
         }
+    }
+
+    pub async fn ring_config(&self) -> Result<Option<RingConfigInfo>, String> {
+        let mut req = self.http.get(self.url("/api/ring/config"));
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let parsed: RingConfigInfo = parse_json_response(resp, "/api/ring/config").await?;
+        Ok(Some(parsed))
+    }
+
+    pub async fn fetch_ring_undo(&self) -> Result<Vec<RingUndoSummary>, String> {
+        let env: RingUndoEnvelope = self.get_json("/api/ring/undo", true).await?;
+        Ok(env.journals)
+    }
+
+    pub async fn ring_start(
+        &self,
+        prompt: &str,
+        mode: RunMode,
+        auto_approve: AutoApprove,
+    ) -> Result<String, String> {
+        let mut req = self
+            .http
+            .post(self.url("/api/ring/runs"))
+            .json(&serde_json::json!({
+                "prompt": prompt,
+                "mode": mode,
+                "auto_approve": auto_approve,
+                "client": "tui",
+            }));
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("ring_start request failed: {e}"))?;
+        let parsed: RingStartResponse = parse_json_response(resp, "/api/ring/runs").await?;
+        Ok(parsed.run_id)
+    }
+
+    pub async fn ring_cancel(&self, run_id: &str) -> Result<(), String> {
+        let path = format!("/api/ring/runs/{}/cancel", encode_query_component(run_id));
+        self.post_empty_json(&path).await?;
+        Ok(())
+    }
+
+    pub async fn ring_resume(&self, run_id: &str) -> Result<(), String> {
+        let path = format!("/api/ring/runs/{}/resume", encode_query_component(run_id));
+        self.post_empty_json(&path).await?;
+        Ok(())
+    }
+
+    pub async fn ring_undo(&self, journal_id: &str) -> Result<serde_json::Value, String> {
+        let path = format!("/api/ring/undo/{}", encode_query_component(journal_id));
+        self.post_empty_json(&path).await
+    }
+
+    async fn post_empty_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        let mut req = self.http.post(self.url(path));
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({path}): {e}"))?;
+        parse_json_response(resp, path).await
+    }
+
+    /// Stream `GET /api/ring/runs/{run_id}/events` SSE events into `tx`.
+    pub async fn ring_stream(
+        &self,
+        run_id: &str,
+        after: Option<i64>,
+        tx: mpsc::UnboundedSender<RingStreamUpdate>,
+    ) {
+        let base_path = format!("/api/ring/runs/{}/events", encode_query_component(run_id));
+        let path = match after {
+            Some(seq) => format!("{base_path}?after={seq}"),
+            None => base_path,
+        };
+        let mut req = self.stream_http.get(self.url(&path));
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = tx.send(RingStreamUpdate::Event(RingStreamEvent::Error {
+                    run_id: Some(run_id.to_owned()),
+                    code: "connection".to_owned(),
+                    message: format!("failed opening ring stream: {err}"),
+                }));
+                return;
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let _ = tx.send(RingStreamUpdate::Event(RingStreamEvent::Error {
+                run_id: Some(run_id.to_owned()),
+                code: format!("http_{}", status.as_u16()),
+                message: format_http_error(status, &path, &body),
+            }));
+            return;
+        }
+        drive_sse_stream(
+            resp,
+            |ev, data| decode_ring_event(ev, data).map(RingStreamUpdate::Event),
+            |u| {
+                matches!(
+                    u,
+                    RingStreamUpdate::Event(
+                        RingStreamEvent::Done { .. } | RingStreamEvent::Error { .. }
+                    )
+                )
+            },
+            |msg| {
+                RingStreamUpdate::Event(RingStreamEvent::Error {
+                    run_id: Some(run_id.to_owned()),
+                    code: "stream_error".to_owned(),
+                    message: msg,
+                })
+            },
+            RingStreamUpdate::StreamEndedUnexpectedly,
+            &tx,
+        )
+        .await;
     }
 
     /// Stream `POST /api/chat` SSE events into `tx`. Dropping/aborting the returned future
@@ -537,54 +1113,76 @@ impl TuiDaemonClient {
             return;
         }
 
-        let mut decoder = SseFrameDecoder::default();
-        let mut stream = resp.bytes_stream();
-        let mut saw_terminal = false;
+        drive_sse_stream(
+            resp,
+            decode_sse_event,
+            |ev| {
+                matches!(
+                    ev,
+                    ChatStreamUpdate::Done { .. } | ChatStreamUpdate::Error { .. }
+                )
+            },
+            |msg| ChatStreamUpdate::Error {
+                code: "stream_error".to_owned(),
+                message: msg,
+            },
+            ChatStreamUpdate::StreamEndedUnexpectedly,
+            &tx,
+        )
+        .await;
+    }
+}
 
-        while let Some(chunk_res) = stream.next().await {
-            match chunk_res {
-                Ok(bytes) => {
-                    for (event_name, data) in decoder.push_chunk(&bytes) {
-                        if let Some(ev) = decode_sse_event(&event_name, &data) {
-                            if matches!(
-                                ev,
-                                ChatStreamUpdate::Done { .. } | ChatStreamUpdate::Error { .. }
-                            ) {
-                                saw_terminal = true;
-                            }
-                            if tx.send(ev).is_err() {
-                                return;
-                            }
+async fn drive_sse_stream<T, Dec, Term, ErrFn>(
+    resp: reqwest::Response,
+    decode: Dec,
+    is_terminal: Term,
+    make_stream_err: ErrFn,
+    unexpected_end: T,
+    tx: &mpsc::UnboundedSender<T>,
+) where
+    Dec: Fn(&str, &str) -> Option<T>,
+    Term: Fn(&T) -> bool,
+    ErrFn: Fn(String) -> T,
+{
+    let mut decoder = SseFrameDecoder::default();
+    let mut stream = resp.bytes_stream();
+    let mut saw_terminal = false;
+
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(bytes) => {
+                for (event_name, data) in decoder.push_chunk(&bytes) {
+                    if let Some(ev) = decode(&event_name, &data) {
+                        if is_terminal(&ev) {
+                            saw_terminal = true;
+                        }
+                        if tx.send(ev).is_err() {
+                            return;
                         }
                     }
                 }
-                Err(err) => {
-                    let _ = tx.send(ChatStreamUpdate::Error {
-                        code: "stream_error".to_owned(),
-                        message: format!("SSE stream read error: {err}"),
-                    });
-                    return;
-                }
+            }
+            Err(err) => {
+                let _ = tx.send(make_stream_err(format!("SSE stream read error: {err}")));
+                return;
             }
         }
+    }
 
-        for (event_name, data) in decoder.finish() {
-            if let Some(ev) = decode_sse_event(&event_name, &data) {
-                if matches!(
-                    ev,
-                    ChatStreamUpdate::Done { .. } | ChatStreamUpdate::Error { .. }
-                ) {
-                    saw_terminal = true;
-                }
-                if tx.send(ev).is_err() {
-                    return;
-                }
+    for (event_name, data) in decoder.finish() {
+        if let Some(ev) = decode(&event_name, &data) {
+            if is_terminal(&ev) {
+                saw_terminal = true;
+            }
+            if tx.send(ev).is_err() {
+                return;
             }
         }
+    }
 
-        if !saw_terminal {
-            let _ = tx.send(ChatStreamUpdate::StreamEndedUnexpectedly);
-        }
+    if !saw_terminal {
+        let _ = tx.send(unexpected_end);
     }
 }
 

@@ -3,6 +3,9 @@
   "build": {
     "frontendDist": "../fallback-dist"
   },
+  "app": {
+    "macOSPrivateApi": true
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
@@ -16,6 +19,7 @@
       "../../web-gui/dist": "web-gui/dist",
       "../../bots": "bots",
       "../../assets/templates": "assets/templates",
+      "../../recipes": "recipes",
       "../../sovereign.example.toml": "sovereign.example.toml"
     },
     "windows": {

@@ -608,6 +608,7 @@ try {
     $installedDesktopExe = if ($appInstallDir) { Join-Path $appInstallDir 'maos-sovereign-desktop.exe' } else { '' }
     $installedWebGuiIndex = if ($appInstallDir) { Join-Path $appInstallDir 'web-gui\dist\index.html' } else { '' }
     $installedBotsDir = if ($appInstallDir) { Join-Path $appInstallDir 'bots' } else { '' }
+    $installedRecipesDir = if ($appInstallDir) { Join-Path $appInstallDir 'recipes' } else { '' }
     $installedTemplatesDir = if ($appInstallDir) { Join-Path $appInstallDir 'assets\templates' } else { '' }
     $layoutOk = $false
 
@@ -629,6 +630,12 @@ try {
                 }
             }
             $botFiles = @(Get-ChildItem -LiteralPath $installedBotsDir -Filter '*.toml' -File -ErrorAction SilentlyContinue)
+            $recipeFiles = @(Get-ChildItem -LiteralPath $installedRecipesDir -Filter '*.toml' -File -ErrorAction SilentlyContinue)
+            foreach ($expectedRecipe in @('file_organize.toml', 'email_summarize.toml')) {
+                if (-not ($recipeFiles.Name -contains $expectedRecipe)) {
+                    $missingItems.Add((Join-Path $installedRecipesDir $expectedRecipe))
+                }
+            }
             foreach ($expectedBot in @('lead.toml', 'analyst.toml', 'engineer.toml', 'doc-writer.toml', 'inspector.toml')) {
                 if (-not ($botFiles.Name -contains $expectedBot)) {
                     $missingItems.Add((Join-Path $installedBotsDir $expectedBot))

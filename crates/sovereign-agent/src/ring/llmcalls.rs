@@ -31,7 +31,7 @@ const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provid
 const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, real virtual root prefixes listed below (for example downloads:/notes.txt), and context. Never write placeholder text or angle brackets. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
-const SYSTEM_EXTRACT: &str = "Extract each requested field from the document text. Return JSON with BOTH 'value' (plain extracted datum, e.g. \"12450.00\" or \"Acme Corp\" — never empty when present, never code/functions like strconv(...)) and 'quote' (exact verbatim substring from the text containing it), or both null if absent. Never invent or calculate values not present in the quote.";
+const SYSTEM_EXTRACT: &str = "Extract each requested field verbatim from the document text. For each field return JSON {\"value\": ..., \"quote\": ...} where 'quote' is an exact verbatim substring copied from the text with exact punctuation (or null if absent) and 'value' is ONLY the plain scalar datum from that quote (e.g. {\"value\": 495.5, \"quote\": \"Amount: 495.50\"} or {\"value\": \"Acme Corp\", \"quote\": \"Vendor: Acme Corp\"}). Return both null if absent. Never invent, compute, or write expressions.";
 
 struct ConstrainedSpec<'a> {
     schema_name: &'a str,
@@ -787,6 +787,11 @@ fn reject_angle_placeholder(field: &str, val: &str) -> RingResult<()> {
             "placeholder brackets are not allowed in '{field}'; use a real handle or root like downloads:/"
         )));
     }
+    if trimmed.matches(':').count() > 1 {
+        return Err(RingError::invalid_input(format!(
+            "'{field}' must be ONE single handle or virtual path (never multiple paths separated by spaces or commas)"
+        )));
+    }
     Ok(())
 }
 
@@ -1026,6 +1031,7 @@ fn validate_args_response(
             }
         }
         "archive_files" | "extract_fields" => {
+            let mut file_count = 0usize;
             if let Some(files) = obj.get("files") {
                 let arr = files
                     .as_array()
@@ -1040,11 +1046,52 @@ fn validate_args_response(
                         "'files' must have 1..={max_files} items"
                     )));
                 }
+                file_count = arr.len();
                 for f in arr {
                     let s = f
                         .as_str()
                         .ok_or_else(|| RingError::invalid_input("file handle must be string"))?;
                     check_handle(s)?;
+                }
+            }
+            if step.tool == "extract_fields" {
+                if let Some(fields_arr) = obj.get("fields").and_then(|v| v.as_array()) {
+                    let mut stems = Vec::with_capacity(fields_arr.len());
+                    for item in fields_arr {
+                        let Some(fm) = item.as_object() else { continue };
+                        let fname = fm.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let ftype = fm.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let fdesc = fm.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let stem: String = fname
+                            .chars()
+                            .filter(|c| !c.is_ascii_digit())
+                            .collect::<String>()
+                            .replace("__", "_");
+                        if file_count > 1
+                            && (fname.contains("sum")
+                                || fname == "total_sum"
+                                || fname == "grand_total"
+                                || stems.iter().any(|s| s == &stem))
+                        {
+                            return Err(RingError::invalid_input(
+                                "use ONE shared field (e.g. {\"name\":\"invoice_total\",\"type\":\"money\"}) applied across all files, not per-file or summary fields",
+                            ));
+                        }
+                        stems.push(stem);
+                        let low_name = fname.to_ascii_lowercase();
+                        let low_desc = fdesc.to_ascii_lowercase();
+                        let is_amount = [
+                            "total", "amount", "price", "cost", "sum", "balance", "subtotal",
+                            "rms", "reading",
+                        ]
+                        .iter()
+                        .any(|kw| low_name.contains(kw) || low_desc.contains(kw));
+                        if ftype == "string" && is_amount {
+                            return Err(RingError::invalid_input(format!(
+                                "field '{fname}' asks for a monetary or numeric value — set type to 'money' or 'number', not 'string'"
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -1157,6 +1204,37 @@ fn build_plan_schema(catalogue: &[String], max_items: usize) -> (Value, Vec<Valu
     (schema, enum_vals)
 }
 
+fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for entry in enum_vals {
+        let Some(name) = entry.as_str() else {
+            continue;
+        };
+        if let Some((_, desc)) = recipe_descriptions.iter().find(|(id, _)| id == name) {
+            out.push_str(&format!("- {name} (recipe): {desc}\n"));
+            continue;
+        }
+        let line = match name {
+            "cannot_do" => "- cannot_do: use ONLY for any part no other entry can perform; state what cannot be done in `intent`\n".to_owned(),
+            "ask_agent" => "- ask_agent: delegate a sub-task to a specialist bot (analyst, engineer, doc-writer, inspector)\n".to_owned(),
+            "search_files" => "- search_files (tool): find files under a folder root (downloads:/, documents:/, desktop:/)\n".to_owned(),
+            "list_dir" => "- list_dir (tool): list entries inside a folder\n".to_owned(),
+            "read_document" => "- read_document (tool): read text from a PDF, DOCX, CSV, image, or text file\n".to_owned(),
+            "extract_fields" => "- extract_fields (tool): extract ONE shared field per attribute (e.g. invoice_total) across MULTIPLE documents at once in 1 step and deterministically sum/min/max into t1.sum.<field> (prefer over repeated read_document calls; no extra sum step needed)\n".to_owned(),
+            "extract_table" => "- extract_table (tool): extract multi-row tables/columns from CSV, XLSX, PDF, or DOCX and deterministically compute column sum/min/max (use this for CSV max/min/sum)\n".to_owned(),
+            "table_to_xlsx" => "- table_to_xlsx (tool): export an extracted table handle to an .xlsx artifact\n".to_owned(),
+            "kb_search" => "- kb_search (tool): search local indexed knowledge base / SOP documents\n".to_owned(),
+            "verify_calculation" => "- verify_calculation (tool): verify caller-provided RMS summary & SOP threshold verdict against CSV (NOT for finding min/max)\n".to_owned(),
+            "make_xlsx" => "- make_xlsx (tool): create an .xlsx spreadsheet artifact\n".to_owned(),
+            "make_docx" => "- make_docx (tool): create a .docx Word artifact\n".to_owned(),
+            "make_pptx" => "- make_pptx (tool): create a .pptx presentation artifact\n".to_owned(),
+            _ => format!("- {name} (tool)\n"),
+        };
+        out.push_str(&line);
+    }
+    out
+}
+
 /// C8.1 `plan` (planner route / replan): returns ordered `{use, intent}` entries.
 #[allow(clippy::too_many_arguments)]
 pub async fn call_plan(
@@ -1170,25 +1248,7 @@ pub async fn call_plan(
     model_used: &mut String,
 ) -> RingResult<Vec<PlanEntry>> {
     let (schema, enum_vals) = build_plan_schema(catalogue, PLANNER_MAX_ITEMS);
-    let mut options_desc = String::new();
-    for entry in &enum_vals {
-        let Some(name) = entry.as_str() else {
-            continue;
-        };
-        if let Some((_, desc)) = recipe_descriptions.iter().find(|(id, _)| id == name) {
-            options_desc.push_str(&format!("- {name} (recipe): {desc}\n"));
-        } else if name == "cannot_do" {
-            options_desc.push_str(
-                "- cannot_do: use ONLY for any part no other entry can perform; state what cannot be done in `intent`\n",
-            );
-        } else if name == "ask_agent" {
-            options_desc.push_str(
-                "- ask_agent: delegate a sub-task to a specialist bot (analyst, engineer, doc-writer, inspector)\n",
-            );
-        } else {
-            options_desc.push_str(&format!("- {name} (tool)\n"));
-        }
-    }
+    let options_desc = format_plan_catalogue(&enum_vals, recipe_descriptions);
 
     let mut user_msg = format!(
         "Allowed `use` entries (prefer a recipe when it fits; combine steps in execution order):\n{options_desc}\nUser prompt: {prompt}"
@@ -1257,22 +1317,18 @@ pub async fn plan_child_with_budget(
 ) -> RingResult<(Vec<ChildPlanEntry>, u32)> {
     let (schema, enum_vals) = build_plan_schema(catalogue, CHILD_MAX_STEPS);
 
-    let tools_list: String = enum_vals
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let tools_desc = format_plan_catalogue(&enum_vals, &[]);
     let ctx_text = if inputs_summary.trim().is_empty() {
-        "none (use search_files/list_dir on roots like downloads:/, documents:/, desktop:/, or read_document on virtual paths like downloads:/example.txt)"
+        "No file handles are attached yet — NEVER use cannot_do for local files. Step 1 MUST call search_files on a single folder root (downloads:/, documents:/, or desktop:/) to get file handles (f1, f2, ...), then subsequent steps read or extract from those handles."
     } else {
         inputs_summary
     };
     let user_msg = format!(
-        "Role: {} ({})\nPersona: {}\nAvailable tools: {}\nTask: {}\nContext:\n{}",
+        "Role: {} ({})\nPersona: {}\nAvailable tools:\n{}\nTask: {}\nContext:\n{}",
         bot.id,
         bot.name,
         bot.system_prompt.trim(),
-        tools_list,
+        tools_desc.trim_end(),
         task,
         ctx_text
     );
@@ -1604,6 +1660,11 @@ pub async fn call_extract_fields(
     let mut fields_desc = String::new();
     for f in fields {
         required.push(Value::String(f.name.clone()));
+        let value_schema = if matches!(f.field_type.as_str(), "number" | "money") {
+            json!({ "type": ["number", "null"] })
+        } else {
+            json!({ "type": ["string", "null"], "maxLength": 200 })
+        };
         props.insert(
             f.name.clone(),
             json!({
@@ -1611,7 +1672,7 @@ pub async fn call_extract_fields(
                 "required": ["value", "quote"],
                 "additionalProperties": false,
                 "properties": {
-                    "value": { "type": ["string", "null"], "maxLength": 200 },
+                    "value": value_schema,
                     "quote": { "type": ["string", "null"], "maxLength": 160 }
                 }
             }),
@@ -1666,10 +1727,11 @@ fn validate_extract_response(
             })?;
         let value = match entry.get("value") {
             Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
             Some(Value::Null) => None,
             _ => {
                 return Err(RingError::invalid_input(format!(
-                    "field '{}' value must be string or null",
+                    "field '{}' value must be string, number, or null",
                     f.name
                 )));
             }
