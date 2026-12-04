@@ -117,6 +117,9 @@ jobs:
   ring-eval-scripted:
     name: Ring eval scripted (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
     strategy:
       fail-fast: false
       matrix:
