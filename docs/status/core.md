@@ -22,6 +22,13 @@
   - `.\scripts\ring-eval.ps1 -Filter files -SkipBuild` (pre-merge on `ring/18` commit): `5/5` pass (`F01`, `F02`, `F05`, `F10`, `F11`), `p50 = 11.19s` vs `13.15s` baseline (`-1.96s` / `14.9%`).
   - `.\scripts\e2e.ps1` (pre-merge on `ring/18` commit): `15 PASS, 0 FAIL, 1 SKIP` (`sovereign chat (GPU)` skipped cleanly without `-WithGpuChat`).
   - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery` (post-merge `origin/main` `06b97a0`): **`19/20`** live battery pass (`16_calc_warning` hit `max_steps = 8`), **`3/3`** cold-boot rehearsal pass (`Run 1: 251.25s`, `Run 2: 49.93s`, `Run 3: 81.23s`, `grounded=5`, VRAM `5751–5795 -> 870–915 MB`).
+  - **Post-merge `origin/main` (`f1e2788`, picking up `RING-19`, `RING-21`, `prep/ring-22-docs`, `A01`, and extract retry fixes):**
+    - `cargo fmt --all --check`: pass (exit 0)
+    - `cargo clippy -j 2 --workspace --all-targets --offline -- -D warnings`: pass (exit 0)
+    - `cargo test --workspace -j 2 --offline`: pass (exit 0 across all workspace targets)
+    - `npm --prefix web-gui run build`: pass (`62 modules transformed`, built in `1.63s`)
+    - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `10.68s`)
+    - GPU verification (`R06`/`R07` + rehearsal) held until `RING-17` lands on `main`.
   - `R06`/`R07` live eval (`.\scripts\ring-eval.ps1 -Filter "files,R06,R07"`) **deferred until `RING-17` merges onto `main`**.
 
 Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via LEAD Option A due to Low-IL `.git` lock denial on `wG:p7`).
