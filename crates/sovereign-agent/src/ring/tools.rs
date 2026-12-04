@@ -1371,7 +1371,17 @@ async fn preview_email_search(
         since: parsed.since,
         limit: parsed.limit.clamp(1, 20),
     };
-    let items = reader.search(&query).await?;
+    let mut items = reader.search(&query).await?;
+    if query.query.trim().is_empty() {
+        items.sort_by(|a, b| {
+            let a_date = chrono::DateTime::parse_from_rfc3339(&a.date).ok();
+            let b_date = chrono::DateTime::parse_from_rfc3339(&b.date).ok();
+            b_date
+                .cmp(&a_date)
+                .then_with(|| a.backend_id.cmp(&b.backend_id))
+        });
+        items.truncate(1);
+    }
     let mut records = Vec::with_capacity(items.len());
     for item in items {
         records.push(ctx.schema_ctx.register_message(item));

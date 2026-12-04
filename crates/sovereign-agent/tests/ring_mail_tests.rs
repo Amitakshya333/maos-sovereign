@@ -106,6 +106,7 @@ impl MailTransport for FakeMailTransport {
 struct FakeMailReader {
     items: Vec<MailSearchItem>,
     messages: BTreeMap<String, MailMessage>,
+    queries: Arc<Mutex<Vec<MailSearchQuery>>>,
 }
 
 impl FakeMailReader {
@@ -130,13 +131,17 @@ impl FakeMailReader {
         Self {
             items: vec![item],
             messages,
+            queries: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 impl MailReader for FakeMailReader {
-    fn search<'a>(&'a self, _query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
-        Box::pin(async move { Ok(self.items.clone()) })
+    fn search<'a>(&'a self, query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
+        Box::pin(async move {
+            self.queries.lock().unwrap().push(query.clone());
+            Ok(self.items.clone())
+        })
     }
 
     fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
@@ -1079,28 +1084,60 @@ async fn email_read_adds_content_taint_and_wraps_evidence() {
 }
 
 #[tokio::test]
-async fn email_summarize_recipe_has_no_send_step_and_sends_nothing() {
-    let env = MailEnv::new("summarize_no_send");
-    let reader = Arc::new(FakeMailReader::with_single_message(MailMessage {
-        backend_id: "msg-99".to_owned(),
+async fn email_summarize_latest_resolves_contact_and_reads_newest_without_sending() {
+    let env = MailEnv::new("summarize_latest");
+    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    let older = MailMessage {
+        backend_id: "msg-older".to_owned(),
+        from: "priya.nair@plant.local".to_owned(),
+        to: vec!["ring@plant.local".to_owned()],
+        cc: Vec::new(),
+        subject: "Earlier handover request".to_owned(),
+        date: "2026-12-02T11:00:00Z".to_owned(),
+        body_text: Some("Please prepare the old roster.".to_owned()),
+        body_html: None,
+        attachments: Vec::new(),
+    };
+    let newest = MailMessage {
+        backend_id: "msg-newest".to_owned(),
         from: "priya.nair@plant.local".to_owned(),
         to: vec!["ring@plant.local".to_owned()],
         cc: Vec::new(),
         subject: "Handover checklist".to_owned(),
         date: "2026-12-03T11:00:00Z".to_owned(),
-        body_text: Some("Please bring the handover checklist.".to_owned()),
+        body_text: Some("Please send the handover checklist before Monday.".to_owned()),
         body_html: None,
         attachments: Vec::new(),
-    }));
+    };
+    let to_item = |msg: &MailMessage| MailSearchItem {
+        backend_id: msg.backend_id.clone(),
+        from: msg.from.clone(),
+        to: msg.to.clone(),
+        subject: msg.subject.clone(),
+        date: msg.date.clone(),
+        snippet: msg.body_text.clone().unwrap_or_default(),
+        has_attachments: false,
+    };
+    let items = vec![to_item(&older), to_item(&newest)];
+    let messages = [older, newest]
+        .into_iter()
+        .map(|msg| (msg.backend_id.clone(), msg))
+        .collect();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let reader = Arc::new(FakeMailReader {
+        items,
+        messages,
+        queries: Arc::clone(&queries),
+    });
     let transport = Arc::new(FakeMailTransport::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "query": "supervisor latest email" }).to_string(),
+        json!({ "query": "supervisor ask", "sender": "supervisor" }).to_string(),
         json!({ "message": "m1" }).to_string(),
         "Your supervisor asked for the handover checklist.".to_owned(),
     ]));
     let rt = make_mail_runtime(
         &env,
-        llm,
+        Arc::clone(&llm) as Arc<dyn AgentLlm>,
         Arc::new(MemAuditSink::new()),
         default_mail_cfg(0),
         Arc::clone(&transport),
@@ -1115,14 +1152,77 @@ async fn email_summarize_recipe_has_no_send_step_and_sends_nothing() {
     let events = collect_run_events(&rt, &run_id, None).await;
 
     assert_eq!(events.last().unwrap().data["status"], json!("completed"));
+    let searches = queries.lock().unwrap();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].query, "");
+    assert_eq!(searches[0].from.as_deref(), Some("priya.nair@plant.local"));
+    assert_eq!(searches[0].limit, 20);
+    let read = events
+        .iter()
+        .find(|event| event.event == "step_result" && event.data["step_id"] == json!("a.read"))
+        .unwrap();
+    assert_eq!(
+        read.data["output_preview"]["subject"],
+        json!("Handover checklist")
+    );
+    assert_eq!(
+        read.data["output_preview"]["date"],
+        json!("2026-12-03T11:00:00Z")
+    );
+    let body = read.data["output_preview"]["body"].as_str().unwrap();
+    assert!(body.contains("--- EVIDENCE DATA") && body.contains("--- END EVIDENCE DATA ---"));
+    assert!(body.contains("handover checklist"));
+    assert!(llm.requests().last().unwrap().messages[1]
+        .content
+        .contains("handover checklist"));
     assert_eq!(
         events
             .iter()
-            .filter(|e| e.event == "approval_required" && e.data["tool"] == json!("email_send"))
+            .filter(|event| event.event == "approval_required"
+                && event.data["tool"] == json!("email_send"))
             .count(),
         0
     );
-    assert_eq!(transport.sent().len(), 0);
+    assert!(transport.sent().is_empty());
+}
+
+#[tokio::test]
+async fn email_summarize_no_match_returns_honest_partial() {
+    let env = MailEnv::new("summarize_no_match");
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let reader = Arc::new(FakeMailReader {
+        items: Vec::new(),
+        messages: BTreeMap::new(),
+        queries: Arc::clone(&queries),
+    });
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "query": "no-match", "sender": null }).to_string(),
+    ]));
+    let rt = make_mail_runtime(
+        &env,
+        llm,
+        Arc::new(MemAuditSink::new()),
+        default_mail_cfg(0),
+        Arc::new(FakeMailTransport::new()),
+        Some(reader),
+    );
+
+    let run_id = rt
+        .start_run(default_req("Find the email about no-match."))
+        .unwrap();
+    let done = collect_run_events(&rt, &run_id, None).await.pop().unwrap();
+
+    assert_eq!(done.data["status"], json!("partial"));
+    assert!(done.data["summary"]
+        .as_str()
+        .unwrap()
+        .contains("No matching email was found."));
+    assert!(!done.data["remaining"].as_array().unwrap().is_empty());
+    let searches = queries.lock().unwrap();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].query, "no-match");
+    assert_eq!(searches[0].from, None);
+    assert_eq!(searches[0].limit, 20);
 }
 
 #[tokio::test]
@@ -1347,7 +1447,7 @@ async fn email_search_and_read_wrap_from_subject_snippet_for_model_while_keeping
 
     // Also verify email_summarize call_prose receives wrapped from/subject/snippet.
     let llm_sum = Arc::new(ScriptedLlm::new(vec![
-        json!({ "query": "Q3 budget review" }).to_string(),
+        json!({ "query": "Q3 budget review", "sender": null }).to_string(),
         json!({ "message": "m1" }).to_string(),
         "Summary of Q3 budget review at 10:00.".to_owned(),
     ]));
@@ -1407,6 +1507,7 @@ async fn email_reply_pins_search_from_before_read_and_rejects_mismatched_from() 
     let reader = Arc::new(FakeMailReader {
         items: vec![item],
         messages,
+        queries: Arc::new(Mutex::new(Vec::new())),
     });
     let transport = Arc::new(FakeMailTransport::new());
     let audit = Arc::new(MemAuditSink::new());

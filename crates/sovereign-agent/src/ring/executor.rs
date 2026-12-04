@@ -967,6 +967,7 @@ impl RingRuntime {
                                 &req.user_id,
                                 sdef,
                                 val,
+                                true,
                                 &mut missing_required_msg,
                             )?;
                             slot_values.insert(sname.clone(), resolved);
@@ -1137,6 +1138,7 @@ impl RingRuntime {
         }
 
         // Phase 2: Other (non-pinned) slots just before the first pending step runs (C8.2).
+        let latest_email = recipe.id == "email_summarize" && is_latest_request(&req.prompt);
         let has_unfilled_non_pinned = recipe.slots.iter().any(|(name, def)| {
             def.pin.is_none()
                 && !state
@@ -1163,17 +1165,22 @@ impl RingRuntime {
             let entry = state.slots.entry("a".into()).or_default();
             for (sname, sdef) in &recipe.slots {
                 if sdef.pin.is_none() {
-                    let val = resolve_slot_value(
-                        sname,
-                        sdef,
-                        other_raw.get(sname),
-                        &mut missing_required_msg,
-                    );
+                    let val = if latest_email && sname == "query" {
+                        Value::String(String::new())
+                    } else {
+                        resolve_slot_value(
+                            sname,
+                            sdef,
+                            other_raw.get(sname),
+                            &mut missing_required_msg,
+                        )
+                    };
                     let resolved = resolve_contact_slot_if_needed(
                         &self.store,
                         &req.user_id,
                         sdef,
                         val,
+                        recipe.id != "email_summarize" || sname != "sender",
                         &mut missing_required_msg,
                     )?;
                     entry.insert(sname.clone(), resolved);
@@ -1199,6 +1206,13 @@ impl RingRuntime {
                     )
                     .await;
             }
+        }
+        if latest_email {
+            state
+                .slots
+                .entry("a".into())
+                .or_default()
+                .insert("query".into(), Value::String(String::new()));
         }
 
         let mut schema_ctx = SchemaCtx {
@@ -2940,6 +2954,7 @@ fn resolve_contact_slot_if_needed(
     user_id: &str,
     sdef: &SlotDef,
     val: Value,
+    allow_direct_email: bool,
     missing_required_msg: &mut Option<String>,
 ) -> RingResult<Value> {
     if val.is_null() {
@@ -2950,7 +2965,7 @@ fn resolve_contact_slot_if_needed(
             let Some(words) = val.as_str() else {
                 return Ok(val);
             };
-            if words.contains('@') {
+            if allow_direct_email && words.contains('@') {
                 if let Ok(addr) = extract_bare_email_from_header(words) {
                     return Ok(Value::String(addr));
                 }
@@ -2959,9 +2974,13 @@ fn resolve_contact_slot_if_needed(
                 ContactResolution::One(c) => Ok(Value::String(c.email)),
                 ContactResolution::Zero | ContactResolution::Ambiguous(_) => {
                     if missing_required_msg.is_none() {
-                        *missing_required_msg = Some(format!(
-                            "I could not tell who \"{words}\" is. Add the contact or use an email address."
-                        ));
+                        *missing_required_msg = Some(if allow_direct_email {
+                            format!(
+                                "I could not tell who \"{words}\" is. Add the contact or use an email address."
+                            )
+                        } else {
+                            format!("I could not resolve \"{words}\" to a saved contact.")
+                        });
                     }
                     Ok(Value::Null)
                 }
@@ -2998,6 +3017,20 @@ fn resolve_contact_slot_if_needed(
         }
         _ => Ok(val),
     }
+}
+
+fn is_latest_request(prompt: &str) -> bool {
+    let words: Vec<_> = prompt
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().any(|word| {
+        ["latest", "last", "newest"]
+            .iter()
+            .any(|term| word.eq_ignore_ascii_case(term))
+    }) || words
+        .windows(2)
+        .any(|pair| pair[0].eq_ignore_ascii_case("most") && pair[1].eq_ignore_ascii_case("recent"))
 }
 
 fn resolve_slot_value(

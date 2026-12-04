@@ -21,13 +21,18 @@ examples = [
 [slots.query]
 type = "string"
 required = true
-description = "Keywords to find the email or thread"
+description = "Topic keywords to find the email or thread. Leave empty only when the user asks for latest, last, most recent, or newest."
+
+[slots.sender]
+type = "contact"
+required = false
+description = "Sender contact name or role; leave null when no sender is requested, and never provide an email address."
 
 [[steps]]
 id = "search"
 tool = "email_search"
-title = "Search emails matching {{slots.query}}"
-args = { query = "{{slots.query}}", limit = 5 }
+title = "Search matching emails"
+args = { query = "{{slots.query}}", from = "{{slots.sender}}", limit = 20 }
 
 [[steps]]
 id = "read"
