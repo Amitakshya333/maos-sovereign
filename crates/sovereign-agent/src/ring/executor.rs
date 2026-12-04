@@ -38,11 +38,11 @@ use crate::ring::tools::{
     PreviewOutcome, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
-    now_utc_rfc3339, AgentReport, ApprovalId, AutoApprove, DecisionExtras, DelegationId,
-    DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect, FileRecord, JournalId, JournalKind,
-    JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins, PlanSource, PlanStep,
-    PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId, RunMode, RunRow,
-    RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, Tier,
+    now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove, DecisionExtras,
+    DelegationId, DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect, FileRecord,
+    JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins,
+    PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId,
+    RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, Tier,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -5918,6 +5918,7 @@ impl RingRuntime {
                 }
                 Ok(Err(e)) => {
                     let spent = child_budget.spent();
+                    let report = failed_agent_report(&e);
                     self.record_audit(
                         run_id,
                         &req.user_id,
@@ -5944,7 +5945,7 @@ impl RingRuntime {
                             "status": "failed",
                             "depth": depth,
                             "tokens_used": spent,
-                            "report": Value::Null,
+                            "report": report,
                         }),
                     );
                     Err(e)
@@ -5952,6 +5953,7 @@ impl RingRuntime {
                 Err(_) => {
                     let spent = child_budget.spent();
                     let err = RingError::new("timeout", "sub-agent exceeded 120s wall clock limit");
+                    let report = failed_agent_report(&err);
                     self.record_audit(
                         run_id,
                         &req.user_id,
@@ -5978,13 +5980,30 @@ impl RingRuntime {
                             "status": "failed",
                             "depth": depth,
                             "tokens_used": spent,
-                            "report": Value::Null,
+                            "report": report,
                         }),
                     );
                     Err(err)
                 }
             }
         })
+    }
+}
+
+/// Build a structured failed `AgentReport` (`ok: false`) for delegation plan/execution errors.
+fn failed_agent_report(err: &RingError) -> AgentReport {
+    AgentReport {
+        ok: false,
+        summary: err.message.clone(),
+        findings: Vec::new(),
+        tables: Vec::new(),
+        artifacts: Vec::new(),
+        remaining: vec![err.message.clone()],
+        facts: BTreeMap::new(),
+        error: Some(AgentReportError {
+            code: err.code.to_owned(),
+            message: err.message.clone(),
+        }),
     }
 }
 
