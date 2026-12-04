@@ -23,7 +23,8 @@ use crate::ring::mail::{
 };
 use crate::ring::memory::{resolve_contact_words, ContactResolution};
 use crate::ring::policy::{
-    collect_pins_from_slot_maps, tier_for_recipe_step, validate_replanned_step,
+    collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
+    validate_replanned_step,
 };
 use crate::ring::recipe::{
     render_args_map, render_string, Recipe, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
@@ -50,7 +51,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_safety::{canonical_json, redact_value};
 use sovereign_types::{ApprovalRequest, SovereignError};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -100,12 +101,17 @@ struct QueuedSendHandle {
     cancelled_reason: Arc<Mutex<Option<String>>>,
 }
 
+type EditPlanHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 struct LivePlanState {
     plan: Plan,
     slots: BTreeMap<String, BTreeMap<String, Value>>,
     instances: Vec<PlanInstanceMeta>,
     step_meta: BTreeMap<String, PlannedStepMeta>,
+    extra_pins: PlanPins,
+    removed_steps: HashSet<String>,
+    plan_version: u64,
 }
 
 pub struct RingRuntime {
@@ -130,6 +136,7 @@ pub struct RingRuntime {
     decision_extras: Mutex<HashMap<String, DecisionExtras>>,
     queued_sends: Mutex<HashMap<String, QueuedSendHandle>>,
     live_runs: Mutex<HashMap<String, Arc<Mutex<LivePlanState>>>>,
+    edit_before_commit_hook: Mutex<Option<EditPlanHook>>,
 }
 
 impl RingRuntime {
@@ -167,6 +174,16 @@ impl RingRuntime {
             decision_extras: Mutex::new(HashMap::new()),
             queued_sends: Mutex::new(HashMap::new()),
             live_runs: Mutex::new(HashMap::new()),
+            edit_before_commit_hook: Mutex::new(None),
+        }
+    }
+
+    /// Test-only hook invoked inside [`Self::edit_plan`] right after audit/DB persist and
+    /// before reacquiring the live plan mutex for the versioned commit check.
+    #[doc(hidden)]
+    pub fn set_edit_before_commit_hook(&self, hook: Option<EditPlanHook>) {
+        if let Ok(mut g) = self.edit_before_commit_hook.lock() {
+            *g = hook;
         }
     }
 
@@ -712,13 +729,16 @@ impl RingRuntime {
             slots: state.slots.clone(),
             instances: state.instances.clone(),
             step_meta: state.step_meta.clone(),
+            extra_pins: state.extra_pins.clone(),
+            removed_steps: HashSet::new(),
+            plan_version: state.plan_version.max(1),
         }));
         if let Ok(mut g) = self.live_runs.lock() {
             g.insert(run_id.to_owned(), entry);
         }
     }
 
-    fn sync_to_live_plan(&self, run_id: &str, plan: &Plan, state: &RunState) {
+    fn sync_to_live_plan(&self, run_id: &str, plan: &mut Plan, state: &mut RunState) {
         let handle = self
             .live_runs
             .lock()
@@ -726,10 +746,75 @@ impl RingRuntime {
             .and_then(|g| g.get(run_id).cloned());
         if let Some(h) = handle {
             if let Ok(mut live) = h.lock() {
-                live.plan = plan.clone();
-                live.slots = state.slots.clone();
-                live.instances = state.instances.clone();
-                live.step_meta = state.step_meta.clone();
+                // Update existing live steps ONLY when executor already advanced them off `Pending`,
+                // preserving concurrent `edit_plan` edits on `Pending` steps (`title`/`args`).
+                for lst in &mut live.plan.steps {
+                    if let Some(local_st) = plan.steps.iter().find(|s| s.id == lst.id) {
+                        if local_st.status != StepStatus::Pending {
+                            *lst = local_st.clone();
+                        }
+                    }
+                }
+                // Append any newly added (replan) steps unless removed by an accepted `edit_plan`.
+                for local_st in &plan.steps {
+                    if !live.removed_steps.contains(&local_st.id)
+                        && !live.plan.steps.iter().any(|s| s.id == local_st.id)
+                    {
+                        live.plan.steps.push(local_st.clone());
+                    }
+                }
+                if live.plan.revision <= plan.revision {
+                    live.plan.pins = plan.pins.clone();
+                }
+                for r in plan
+                    .pins
+                    .recipients
+                    .iter()
+                    .chain(state.extra_pins.recipients.iter())
+                {
+                    push_unique_recipient(&mut live.plan.pins.recipients, r);
+                }
+                for r in &state.extra_pins.recipients {
+                    push_unique_recipient(&mut live.extra_pins.recipients, r);
+                }
+                live.plan.revision = live.plan.revision.max(plan.revision);
+
+                for inst in &state.instances {
+                    if let Some(existing) =
+                        live.instances.iter_mut().find(|i| i.prefix == inst.prefix)
+                    {
+                        existing.started |= inst.started;
+                        if inst.missing_slot_reason.is_some() {
+                            existing.missing_slot_reason = inst.missing_slot_reason.clone();
+                        }
+                    } else {
+                        live.instances.push(inst.clone());
+                    }
+                }
+                let live_ref = &mut *live;
+                for inst in &live_ref.instances {
+                    if inst.started {
+                        if let Some(smap) = state.slots.get(&inst.prefix) {
+                            live_ref.slots.insert(inst.prefix.clone(), smap.clone());
+                        }
+                    }
+                }
+                for (sid, meta) in &state.step_meta {
+                    if !live_ref.removed_steps.contains(sid) {
+                        live_ref
+                            .step_meta
+                            .entry(sid.clone())
+                            .or_insert_with(|| meta.clone());
+                    }
+                }
+
+                live.plan_version = live.plan_version.saturating_add(1);
+                *plan = live.plan.clone();
+                state.slots = live.slots.clone();
+                state.instances = live.instances.clone();
+                state.step_meta = live.step_meta.clone();
+                state.extra_pins = live.extra_pins.clone();
+                state.plan_version = live.plan_version;
             }
         }
     }
@@ -746,12 +831,224 @@ impl RingRuntime {
                 state.slots = live.slots.clone();
                 state.instances = live.instances.clone();
                 state.step_meta = live.step_meta.clone();
+                state.extra_pins = live.extra_pins.clone();
+                state.plan_version = live.plan_version;
             }
         }
     }
 
+    fn add_live_recipient_pin(&self, run_id: &str, addr: &str) {
+        let handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(h) = handle {
+            if let Ok(mut live) = h.lock() {
+                let added_plan = push_unique_recipient(&mut live.plan.pins.recipients, addr);
+                let added_extra = push_unique_recipient(&mut live.extra_pins.recipients, addr);
+                if added_plan || added_extra {
+                    live.plan_version = live.plan_version.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Atomically inspect the live plan, select the next pending step, and mark an unstarted
+    /// instance `started = true` (bumping `plan_version`) under the same lock so concurrent
+    /// `edit_plan` `set_slots` calls cannot race Phase-2 slot filling.
+    fn claim_next_pending_or_start_instance(
+        &self,
+        run_id: &str,
+        plan: &mut Plan,
+        state: &mut RunState,
+    ) -> RingResult<Option<(String, String, bool)>> {
+        let handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(h) = handle {
+            let mut live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let Some(step_idx) = live
+                .plan
+                .steps
+                .iter()
+                .position(|s| s.status == StepStatus::Pending)
+            else {
+                *plan = live.plan.clone();
+                state.slots = live.slots.clone();
+                state.instances = live.instances.clone();
+                state.step_meta = live.step_meta.clone();
+                state.extra_pins = live.extra_pins.clone();
+                state.plan_version = live.plan_version;
+                return Ok(None);
+            };
+            let step_id = live.plan.steps[step_idx].id.clone();
+            let inst_prefix = live
+                .step_meta
+                .get(&step_id)
+                .map(|m| m.instance.clone())
+                .unwrap_or_else(|| step_id.split('.').next().unwrap_or("a").to_owned());
+            let inst_already_started = live
+                .instances
+                .iter()
+                .find(|i| i.prefix == inst_prefix)
+                .map(|i| i.started)
+                .unwrap_or(true);
+            if !inst_already_started {
+                if let Some(inst_meta) = live.instances.iter_mut().find(|i| i.prefix == inst_prefix)
+                {
+                    inst_meta.started = true;
+                }
+                live.plan_version = live.plan_version.saturating_add(1);
+            }
+            *plan = live.plan.clone();
+            state.slots = live.slots.clone();
+            state.instances = live.instances.clone();
+            state.step_meta = live.step_meta.clone();
+            state.extra_pins = live.extra_pins.clone();
+            state.plan_version = live.plan_version;
+            return Ok(Some((step_id, inst_prefix, !inst_already_started)));
+        }
+
+        let Some(step_idx) = plan
+            .steps
+            .iter()
+            .position(|s| s.status == StepStatus::Pending)
+        else {
+            return Ok(None);
+        };
+        let step_id = plan.steps[step_idx].id.clone();
+        let inst_prefix = state
+            .step_meta
+            .get(&step_id)
+            .map(|m| m.instance.clone())
+            .unwrap_or_else(|| step_id.split('.').next().unwrap_or("a").to_owned());
+        let inst_already_started = state
+            .instances
+            .iter()
+            .find(|i| i.prefix == inst_prefix)
+            .map(|i| i.started)
+            .unwrap_or(true);
+        if !inst_already_started {
+            if let Some(inst_meta) = state.instances.iter_mut().find(|i| i.prefix == inst_prefix) {
+                inst_meta.started = true;
+            }
+            state.plan_version = state.plan_version.saturating_add(1);
+        }
+        Ok(Some((step_id, inst_prefix, !inst_already_started)))
+    }
+
+    /// Merge Phase-2 slot/step updates for `inst_prefix` into `live` under lock without
+    /// resurrecting steps that a concurrent `edit_plan` may have removed on another instance.
+    fn merge_phase2_into_live(
+        &self,
+        run_id: &str,
+        inst_prefix: &str,
+        local_slots: Option<&BTreeMap<String, Value>>,
+        local_plan: &Plan,
+        plan: &mut Plan,
+        state: &mut RunState,
+    ) -> RingResult<()> {
+        let handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(h) = handle {
+            let mut live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            if let Some(slot_vals) = local_slots {
+                live.slots.insert(inst_prefix.to_owned(), slot_vals.clone());
+            }
+            let live_ref = &mut *live;
+            for st in &mut live_ref.plan.steps {
+                let belongs = live_ref
+                    .step_meta
+                    .get(&st.id)
+                    .map(|m| m.instance == inst_prefix)
+                    .unwrap_or_else(|| st.id.starts_with(&format!("{inst_prefix}.")));
+                if belongs && st.status == StepStatus::Pending {
+                    if let Some(updated) = local_plan.steps.iter().find(|s| s.id == st.id) {
+                        st.title = updated.title.clone();
+                        st.args = updated.args.clone();
+                        st.status = updated.status;
+                    }
+                }
+            }
+            live.plan_version = live.plan_version.saturating_add(1);
+            *plan = live.plan.clone();
+            state.slots = live.slots.clone();
+            state.instances = live.instances.clone();
+            state.step_meta = live.step_meta.clone();
+            state.extra_pins = live.extra_pins.clone();
+            state.plan_version = live.plan_version;
+        }
+        Ok(())
+    }
+
+    /// Atomically transition `step_id` from `Pending` -> `Running` and bump `plan_version`
+    /// under the live plan lock. Returns `Ok(None)` if a concurrent `edit_plan` removed or
+    /// invalidated the target step before dispatch.
+    fn claim_step_running(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        plan: &mut Plan,
+        state: &mut RunState,
+    ) -> RingResult<Option<usize>> {
+        let handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(h) = handle {
+            let mut live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let pos = live
+                .plan
+                .steps
+                .iter()
+                .position(|s| s.id == step_id && s.status == StepStatus::Pending);
+            let Some(idx) = pos else {
+                *plan = live.plan.clone();
+                state.slots = live.slots.clone();
+                state.instances = live.instances.clone();
+                state.step_meta = live.step_meta.clone();
+                state.extra_pins = live.extra_pins.clone();
+                state.plan_version = live.plan_version;
+                return Ok(None);
+            };
+            live.plan.steps[idx].status = StepStatus::Running;
+            live.plan_version = live.plan_version.saturating_add(1);
+            *plan = live.plan.clone();
+            state.slots = live.slots.clone();
+            state.instances = live.instances.clone();
+            state.step_meta = live.step_meta.clone();
+            state.extra_pins = live.extra_pins.clone();
+            state.plan_version = live.plan_version;
+            return Ok(Some(idx));
+        }
+        let pos = plan
+            .steps
+            .iter()
+            .position(|s| s.id == step_id && s.status == StepStatus::Pending);
+        if let Some(idx) = pos {
+            plan.steps[idx].status = StepStatus::Running;
+            state.plan_version = state.plan_version.saturating_add(1);
+        }
+        Ok(pos)
+    }
+
     /// Edit pending steps or unstarted instance slots while a run is `running` or
     /// `waiting_approval` (CONTRACTS C3 `POST /api/ring/runs/{id}/plan`, SECURITY S3).
+    /// Uses optimistic `plan_version` CAS around validation/persistence so an edit can
+    /// never race executor step dispatch.
     pub fn edit_plan(
         &self,
         run_id: &str,
@@ -777,8 +1074,7 @@ impl RingRuntime {
             .ok()
             .and_then(|g| g.get(run_id).cloned());
 
-        let mut plan: Plan;
-        let mut state: RunState = run
+        let base_state: RunState = run
             .state_json
             .as_deref()
             .map(serde_json::from_str)
@@ -786,6 +1082,11 @@ impl RingRuntime {
             .map_err(|e| RingError::internal(format!("corrupt state_json: {e}")))?
             .unwrap_or_default();
 
+        // 1. Snapshot `(plan, state, plan_version)` under mutex, then release lock before
+        // validating, auditing, and persisting.
+        let mut plan: Plan;
+        let mut state = base_state.clone();
+        let snap_version: u64;
         if let Some(ref h) = live_handle {
             let live = h
                 .lock()
@@ -794,6 +1095,9 @@ impl RingRuntime {
             state.slots = live.slots.clone();
             state.instances = live.instances.clone();
             state.step_meta = live.step_meta.clone();
+            state.extra_pins = live.extra_pins.clone();
+            state.plan_version = live.plan_version;
+            snap_version = live.plan_version;
         } else {
             let plan_json = run
                 .plan_json
@@ -801,40 +1105,13 @@ impl RingRuntime {
                 .ok_or_else(|| RingError::new("run_finished", "run has no plan"))?;
             plan = serde_json::from_str(plan_json)
                 .map_err(|e| RingError::internal(format!("corrupt plan_json: {e}")))?;
+            snap_version = state.plan_version.max(1);
         }
 
-        // Validate and apply `remove_steps` (pending only).
-        for sid in &edit.remove_steps {
-            let Some(st) = plan.steps.iter().find(|s| &s.id == sid) else {
-                return Err(RingError::new(
-                    "step_not_pending",
-                    format!("step '{sid}' is not in plan"),
-                ));
-            };
-            if st.status != StepStatus::Pending {
-                return Err(RingError::new(
-                    "step_not_pending",
-                    format!("step '{sid}' is {:?}, not pending", st.status),
-                ));
-            }
-        }
-        if !edit.remove_steps.is_empty() {
-            plan.steps.retain(|s| !edit.remove_steps.contains(&s.id));
+        // Validate targets helper shared across initial check and post-lock CAS check.
+        let validate_targets = |cur_plan: &Plan, cur_state: &RunState| -> RingResult<()> {
             for sid in &edit.remove_steps {
-                state.step_meta.remove(sid);
-            }
-        }
-
-        // Validate and apply `reorder_steps` (pending only).
-        if let Some(order) = &edit.reorder_steps {
-            let pending_ids: Vec<String> = plan
-                .steps
-                .iter()
-                .filter(|s| s.status == StepStatus::Pending)
-                .map(|s| s.id.clone())
-                .collect();
-            for sid in order {
-                let Some(st) = plan.steps.iter().find(|s| &s.id == sid) else {
+                let Some(st) = cur_plan.steps.iter().find(|s| &s.id == sid) else {
                     return Err(RingError::new(
                         "step_not_pending",
                         format!("step '{sid}' is not in plan"),
@@ -847,63 +1124,29 @@ impl RingRuntime {
                     ));
                 }
             }
-            let unique_count: std::collections::HashSet<&String> = order.iter().collect();
-            if order.len() != pending_ids.len()
-                || unique_count.len() != pending_ids.len()
-                || !pending_ids.iter().all(|id| unique_count.contains(id))
-            {
-                return Err(RingError::invalid_input(
-                    "reorder_steps must list every pending step exactly once",
-                ));
-            }
-            let mut non_pending: Vec<PlanStep> = Vec::new();
-            let mut pending_map: HashMap<String, PlanStep> = HashMap::new();
-            for step in plan.steps.drain(..) {
-                if step.status == StepStatus::Pending {
-                    pending_map.insert(step.id.clone(), step);
-                } else {
-                    non_pending.push(step);
+            for sid in edit.set_intent.keys() {
+                let Some(st) = cur_plan.steps.iter().find(|s| &s.id == sid) else {
+                    return Err(RingError::new(
+                        "step_not_pending",
+                        format!("step '{sid}' is not in plan"),
+                    ));
+                };
+                if st.status != StepStatus::Pending {
+                    return Err(RingError::new(
+                        "step_not_pending",
+                        format!("step '{sid}' is {:?}, not pending", st.status),
+                    ));
                 }
             }
-            plan.steps = non_pending;
-            for sid in order {
-                if let Some(st) = pending_map.remove(sid) {
-                    plan.steps.push(st);
-                }
-            }
-        }
-
-        // Validate and apply `set_intent` (pending only).
-        for (sid, new_intent) in &edit.set_intent {
-            let Some(st) = plan.steps.iter_mut().find(|s| &s.id == sid) else {
-                return Err(RingError::new(
-                    "step_not_pending",
-                    format!("step '{sid}' is not in plan"),
-                ));
-            };
-            if st.status != StepStatus::Pending {
-                return Err(RingError::new(
-                    "step_not_pending",
-                    format!("step '{sid}' is {:?}, not pending", st.status),
-                ));
-            }
-            st.title = new_intent.clone();
-            if let Some(meta) = state.step_meta.get_mut(sid) {
-                meta.hint = Some(new_intent.clone());
-            }
-        }
-
-        // Validate and apply `set_slots` (unstarted instances only; pins can change only here).
-        if !edit.set_slots.is_empty() {
-            for (prefix, updates) in &edit.set_slots {
-                let inst_started = state
+            for prefix in edit.set_slots.keys() {
+                let inst_started = cur_state
                     .instances
                     .iter()
                     .find(|i| &i.prefix == prefix)
                     .map(|i| i.started)
                     .unwrap_or(false);
-                let any_step_started = plan.steps.iter().any(|s| {
-                    let belongs = state
+                let any_step_started = cur_plan.steps.iter().any(|s| {
+                    let belongs = cur_state
                         .step_meta
                         .get(&s.id)
                         .map(|m| &m.instance == prefix)
@@ -916,7 +1159,32 @@ impl RingRuntime {
                         format!("instance '{prefix}' has already started"),
                     ));
                 }
+            }
+            Ok(())
+        };
 
+        validate_targets(&plan, &state)?;
+
+        // 2. Apply edits on the cloned snapshot without holding the mutex.
+        if !edit.remove_steps.is_empty() {
+            plan.steps.retain(|s| !edit.remove_steps.contains(&s.id));
+            for sid in &edit.remove_steps {
+                state.step_meta.remove(sid);
+            }
+        }
+
+        // `set_intent` is untrusted user prose/hint only; never alters slots or pins.
+        for (sid, new_intent) in &edit.set_intent {
+            if let Some(st) = plan.steps.iter_mut().find(|s| &s.id == sid) {
+                st.title = new_intent.clone();
+            }
+            if let Some(meta) = state.step_meta.get_mut(sid) {
+                meta.hint = Some(new_intent.clone());
+            }
+        }
+
+        if !edit.set_slots.is_empty() {
+            for (prefix, updates) in &edit.set_slots {
                 let recipe_id = state
                     .instances
                     .iter()
@@ -942,8 +1210,33 @@ impl RingRuntime {
                             )));
                         };
                         if matches!(sdef.slot_type.as_str(), "vpath_dir" | "vpath_file") {
+                            if raw_val.is_null() && sdef.required {
+                                return Err(RingError::invalid_input(format!(
+                                    "required slot '{sname}' cannot be null"
+                                )));
+                            }
                             if let Some(s) = raw_val.as_str() {
-                                self.roots.parse(s)?;
+                                let vp = self.roots.parse(s)?;
+                                let resolved_opt = self.roots.resolve_existing_optional(&vp)?;
+                                if let Some(abs) = resolved_opt {
+                                    let is_dir = std::fs::symlink_metadata(&abs)
+                                        .map(|m| m.is_dir())
+                                        .unwrap_or(false);
+                                    if sdef.slot_type == "vpath_dir" && !is_dir {
+                                        return Err(RingError::invalid_input(format!(
+                                            "path '{s}' is not a directory"
+                                        )));
+                                    }
+                                    if sdef.slot_type == "vpath_file" && is_dir {
+                                        return Err(RingError::invalid_input(format!(
+                                            "path '{s}' names a directory, not a file"
+                                        )));
+                                    }
+                                }
+                            } else if !raw_val.is_null() {
+                                return Err(RingError::invalid_input(format!(
+                                    "slot '{sname}' must be a virtual path string"
+                                )));
                             }
                         }
                         let mut dummy = None;
@@ -965,7 +1258,7 @@ impl RingRuntime {
                     slot_map.insert(sname.clone(), resolved);
                 }
 
-                // Re-render pending step titles for this instance.
+                // Re-render pending step titles and args for this instance.
                 if let Some(r) = rec {
                     let today_str = Local::now().format("%Y-%m-%d").to_string();
                     let s_map = state.slots.get(prefix).cloned().unwrap_or_default();
@@ -1020,17 +1313,98 @@ impl RingRuntime {
                     })
                     .collect()
             };
-            plan.pins = collect_pins_from_slot_maps(&inst_refs, &state.slots, &PlanPins::default());
+            // Ensure edited slots never widen pins beyond baseline, while preserving `extra_pins` (S3).
+            let baseline_pins = plan.pins.clone();
+            let candidate_pins =
+                collect_pins_from_slot_maps(&inst_refs, &state.slots, &state.extra_pins);
+            ensure_pins_within_baseline(&baseline_pins, &candidate_pins)?;
+            plan.pins = candidate_pins;
         }
 
         plan.revision += 1;
+        state.plan_version = snap_version.saturating_add(1);
 
         let plan_json = serde_json::to_string(&plan)
             .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
         let state_json = serde_json::to_string(&state)
             .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
-        self.store
-            .update_run_plan_and_state(run_id, run.status, Some(&plan_json), &state_json)?;
+
+        let hook_opt = self
+            .edit_before_commit_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hook) = hook_opt {
+            hook(run_id);
+        }
+
+        // 3. Reacquire lock and perform CAS check BEFORE touching SQLite or audit so a lost
+        // race never clobbers newer executor checkpoints.
+        if let Some(ref h) = live_handle {
+            let mut live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let version_ok = live.plan_version == snap_version;
+            let live_state_view = RunState {
+                slots: live.slots.clone(),
+                instances: live.instances.clone(),
+                step_meta: live.step_meta.clone(),
+                extra_pins: live.extra_pins.clone(),
+                plan_version: live.plan_version,
+                ..base_state.clone()
+            };
+            let target_check = validate_targets(&live.plan, &live_state_view);
+            if version_ok && target_check.is_ok() {
+                self.store.update_run_plan_and_state(
+                    run_id,
+                    run.status,
+                    Some(&plan_json),
+                    &state_json,
+                )?;
+                live.plan = plan.clone();
+                live.slots = state.slots;
+                live.instances = state.instances;
+                live.step_meta = state.step_meta;
+                live.extra_pins = state.extra_pins;
+                live.removed_steps.extend(edit.remove_steps.iter().cloned());
+                live.plan_version = state.plan_version;
+            } else {
+                let actual_version = live.plan_version;
+                drop(live);
+
+                let reason = if target_check.is_err() {
+                    "step_not_pending"
+                } else {
+                    "plan_changed"
+                };
+                self.record_audit(
+                    run_id,
+                    user_id,
+                    &run.client,
+                    "ring_plan_edit_aborted",
+                    json!({
+                        "plan_id": plan.plan_id,
+                        "expected_version": snap_version,
+                        "actual_version": actual_version,
+                        "reason": reason,
+                    }),
+                )?;
+                target_check?;
+                return Err(RingError::new(
+                    "plan_changed",
+                    format!(
+                        "plan changed concurrently (expected version {snap_version}, saw {actual_version})"
+                    ),
+                ));
+            }
+        } else {
+            self.store.update_run_plan_and_state(
+                run_id,
+                run.status,
+                Some(&plan_json),
+                &state_json,
+            )?;
+        }
 
         let audit_steps: Vec<Value> = plan
             .steps
@@ -1057,17 +1431,8 @@ impl RingRuntime {
                 "steps": audit_steps,
             }),
         )?;
+
         self.emit_persisted(run_id, "plan", json!({ "run_id": run_id, "plan": plan }))?;
-
-        if let Some(ref h) = live_handle {
-            if let Ok(mut live) = h.lock() {
-                live.plan = plan.clone();
-                live.slots = state.slots;
-                live.instances = state.instances;
-                live.step_meta = state.step_meta;
-            }
-        }
-
         Ok(plan)
     }
 
@@ -1093,13 +1458,37 @@ impl RingRuntime {
         state: &RunState,
         step_id: &str,
     ) -> RingResult<()> {
-        let plan_json = serde_json::to_string(plan)
-            .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
-        let ev = self
-            .store
-            .commit_checkpoint(run_id, status, &plan_json, &state_json, step_id)?;
+        let live_handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        let ev = if let Some(ref h) = live_handle {
+            let live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let persisted_state = RunState {
+                slots: live.slots.clone(),
+                instances: live.instances.clone(),
+                step_meta: live.step_meta.clone(),
+                extra_pins: live.extra_pins.clone(),
+                plan_version: live.plan_version,
+                ..state.clone()
+            };
+            let plan_json = serde_json::to_string(&live.plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(&persisted_state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store
+                .commit_checkpoint(run_id, status, &plan_json, &state_json, step_id)?
+        } else {
+            let plan_json = serde_json::to_string(plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store
+                .commit_checkpoint(run_id, status, &plan_json, &state_json, step_id)?
+        };
         self.broadcast(run_id, ev);
         Ok(())
     }
@@ -1521,6 +1910,8 @@ impl RingRuntime {
                     extra_pins.source_root.push(src_pin);
                 }
             }
+            state.extra_pins = extra_pins.clone();
+            state.plan_version = state.plan_version.max(1);
 
             // Phase 1: pinned slots for ALL instances before any tool runs (C8.2, S3).
             let pins = self
@@ -1686,53 +2077,47 @@ impl RingRuntime {
                     .await;
             }
 
-            self.pull_from_live_plan(run_id, &mut plan, &mut state);
-            let Some(step_idx) = plan
-                .steps
-                .iter()
-                .position(|s| s.status == StepStatus::Pending)
+            let Some((step_id, inst_prefix, needs_phase2)) =
+                self.claim_next_pending_or_start_instance(run_id, &mut plan, &mut state)?
             else {
                 break;
             };
 
-            let step_id = plan.steps[step_idx].id.clone();
-            let inst_prefix = state
-                .step_meta
-                .get(&step_id)
-                .map(|m| m.instance.clone())
-                .unwrap_or_else(|| step_id.split('.').next().unwrap_or("a").to_owned());
-
             // Phase 2: fill non-pinned slots when an instance's first runnable step starts (C8.2).
-            let inst_already_started = state
-                .instances
-                .iter()
-                .find(|i| i.prefix == inst_prefix)
-                .map(|i| i.started)
-                .unwrap_or(true);
-            if !inst_already_started {
-                if let Some(inst_meta) =
-                    state.instances.iter_mut().find(|i| i.prefix == inst_prefix)
-                {
-                    inst_meta.started = true;
-                }
+            if needs_phase2 {
+                let mut tmp_plan = plan.clone();
+                let mut tmp_state = state.clone();
                 let skipped_instance_msg = self
                     .fill_instance_other_slots(
                         req,
                         &inst_prefix,
                         &adhoc_recipes,
                         &schema_ctx,
-                        &mut state,
-                        &mut plan,
+                        &mut tmp_state,
+                        &mut tmp_plan,
                         &today_str,
                     )
                     .await?;
-                self.sync_to_live_plan(run_id, &plan, &state);
+                self.merge_phase2_into_live(
+                    run_id,
+                    &inst_prefix,
+                    tmp_state.slots.get(&inst_prefix),
+                    &tmp_plan,
+                    &mut plan,
+                    &mut state,
+                )?;
                 if let Some(need_msg) = skipped_instance_msg {
                     state.remaining.push(need_msg);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                     continue;
                 }
             }
+
+            let Some(step_idx) =
+                self.claim_step_running(run_id, &step_id, &mut plan, &mut state)?
+            else {
+                continue;
+            };
 
             let step_meta =
                 state
@@ -1777,9 +2162,6 @@ impl RingRuntime {
             {
                 recipe_step.fill.push("attachments".to_owned());
             }
-
-            plan.steps[step_idx].status = StepStatus::Running;
-            self.sync_to_live_plan(run_id, &plan, &state);
 
             let slots_map = state.slots.get(&inst_prefix).cloned().unwrap_or_default();
             let empty_slot_defs = BTreeMap::new();
@@ -1930,7 +2312,7 @@ impl RingRuntime {
                         "error": Value::Null,
                     }),
                 )?;
-                self.sync_to_live_plan(run_id, &plan, &state);
+                self.sync_to_live_plan(run_id, &mut plan, &mut state);
                 self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 continue;
             }
@@ -2074,7 +2456,7 @@ impl RingRuntime {
                             err_msg,
                             step_timer.elapsed().as_millis() as u64,
                         )?;
-                        self.sync_to_live_plan(run_id, &plan, &state);
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
                     }
@@ -2133,14 +2515,9 @@ impl RingRuntime {
                     if let Some(rec) = schema_ctx.messages.get(msg_h) {
                         match extract_bare_email_from_header(&rec.from) {
                             Ok(bare) => {
-                                if !plan
-                                    .pins
-                                    .recipients
-                                    .iter()
-                                    .any(|r| r.eq_ignore_ascii_case(&bare))
-                                {
-                                    plan.pins.recipients.push(bare);
-                                }
+                                push_unique_recipient(&mut plan.pins.recipients, &bare);
+                                push_unique_recipient(&mut state.extra_pins.recipients, &bare);
+                                self.add_live_recipient_pin(run_id, &bare);
                             }
                             Err(e) => {
                                 pre_read_err = Some(RingError::pin_violation(format!(
@@ -2290,7 +2667,7 @@ impl RingRuntime {
                                 "error": { "code": e.code, "message": e.message },
                             }),
                         )?;
-                        self.sync_to_live_plan(run_id, &plan, &state);
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
                     }
@@ -2461,7 +2838,7 @@ impl RingRuntime {
                             }),
                         )?;
                     }
-                    self.sync_to_live_plan(run_id, &plan, &state);
+                    self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 }
                 Ok(PreviewOutcome::Approval {
@@ -2507,7 +2884,7 @@ impl RingRuntime {
                                 "error": Value::Null,
                             }),
                         )?;
-                        self.sync_to_live_plan(run_id, &plan, &state);
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
                     }
@@ -2559,7 +2936,7 @@ impl RingRuntime {
                                 err_msg,
                                 step_timer.elapsed().as_millis() as u64,
                             )?;
-                            self.sync_to_live_plan(run_id, &plan, &state);
+                            self.sync_to_live_plan(run_id, &mut plan, &mut state);
                             self.emit_checkpoint(
                                 run_id,
                                 RunStatus::Running,
@@ -2626,7 +3003,7 @@ impl RingRuntime {
                                         "error": Value::Null,
                                     }),
                                 )?;
-                                self.sync_to_live_plan(run_id, &plan, &state);
+                                self.sync_to_live_plan(run_id, &mut plan, &mut state);
                                 self.emit_checkpoint(
                                     run_id,
                                     RunStatus::Running,
@@ -2670,7 +3047,7 @@ impl RingRuntime {
                                         "error": { "code": "user_undo", "message": "send cancelled inside undo window" },
                                     }),
                                 )?;
-                                self.sync_to_live_plan(run_id, &plan, &state);
+                                self.sync_to_live_plan(run_id, &mut plan, &mut state);
                                 self.emit_checkpoint(
                                     run_id,
                                     RunStatus::Running,
@@ -2936,7 +3313,7 @@ impl RingRuntime {
                         }
                     }
 
-                    self.sync_to_live_plan(run_id, &plan, &state);
+                    self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 }
             }
@@ -3497,7 +3874,8 @@ impl RingRuntime {
         }
         let today_str = Local::now().format("%Y-%m-%d").to_string();
 
-        for inst in &mut state.instances {
+        for (idx, inst) in state.instances.iter_mut().enumerate() {
+            let inst_pos = idx + 1;
             if let Some(ref rid) = inst.recipe_id {
                 let Some(rec) = self
                     .recipes
@@ -3512,8 +3890,18 @@ impl RingRuntime {
                 let has_pinned = rec.slots.values().any(|s| s.pin.is_some());
                 if has_pinned {
                     let mut p1_ctx = String::new();
-                    if is_planner && !inst.intent.trim().is_empty() {
-                        p1_ctx.push_str(&format!("Step intent: {}\n", inst.intent.trim()));
+                    // S3: Phase-1 pins see ONLY original prompt, memory, and code-generated
+                    // structural labels (instance/index/recipe/TOML title) — never planner intent.
+                    if is_planner {
+                        let step_label = rec
+                            .steps
+                            .first()
+                            .map(|s| s.title.as_str())
+                            .unwrap_or(rec.title.as_str());
+                        p1_ctx.push_str(&format!(
+                            "Target step: instance={} index={} recipe={} label={}\n",
+                            inst.prefix, inst_pos, rec.id, step_label
+                        ));
                     }
                     if !mem_lines.is_empty() {
                         p1_ctx.push_str(&mem_lines);
@@ -3628,13 +4016,21 @@ impl RingRuntime {
                         compiled_all: Vec::new(),
                         compiled_none: Vec::new(),
                     };
+                    let mut p1_ctx = String::new();
+                    p1_ctx.push_str(&format!(
+                        "Target step: instance={} index={} recipe=loose_email_draft label=Draft email\n",
+                        inst.prefix, inst_pos
+                    ));
+                    if !mem_lines.is_empty() {
+                        p1_ctx.push_str(&mem_lines);
+                    }
                     let pinned_raw = fill_slots(
                         self.llm.as_ref(),
                         &synth_recipe,
                         &req.prompt,
                         available_roots,
                         true,
-                        Some(&inst.intent),
+                        Some(p1_ctx.as_str()),
                         &mut state.model_calls,
                         &mut state.model_used,
                     )
@@ -3960,16 +4356,45 @@ impl RingRuntime {
         state.waiting_step_id = Some(step_id.to_owned());
         self.sync_to_live_plan(run_id, plan, state);
 
-        let plan_json = serde_json::to_string(plan)
-            .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
-        self.store.update_run_plan_and_state(
-            run_id,
-            RunStatus::WaitingApproval,
-            Some(&plan_json),
-            &state_json,
-        )?;
+        let live_handle = self
+            .live_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned());
+        if let Some(ref h) = live_handle {
+            let live = h
+                .lock()
+                .map_err(|_| RingError::internal("live plan mutex poisoned"))?;
+            let persisted_state = RunState {
+                slots: live.slots.clone(),
+                instances: live.instances.clone(),
+                step_meta: live.step_meta.clone(),
+                extra_pins: live.extra_pins.clone(),
+                plan_version: live.plan_version,
+                ..state.clone()
+            };
+            let plan_json = serde_json::to_string(&live.plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(&persisted_state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store.update_run_plan_and_state(
+                run_id,
+                RunStatus::WaitingApproval,
+                Some(&plan_json),
+                &state_json,
+            )?;
+        } else {
+            let plan_json = serde_json::to_string(plan)
+                .map_err(|e| RingError::internal(format!("failed serializing plan: {e}")))?;
+            let state_json = serde_json::to_string(state)
+                .map_err(|e| RingError::internal(format!("failed serializing state: {e}")))?;
+            self.store.update_run_plan_and_state(
+                run_id,
+                RunStatus::WaitingApproval,
+                Some(&plan_json),
+                &state_json,
+            )?;
+        }
 
         self.emit_persisted(
             run_id,
@@ -5939,6 +6364,15 @@ fn build_fill_context_summary(
         }
     }
     out
+}
+
+fn push_unique_recipient(list: &mut Vec<String>, addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || list.iter().any(|r| r.eq_ignore_ascii_case(trimmed)) {
+        return false;
+    }
+    list.push(trimmed.to_owned());
+    true
 }
 
 fn risk_for_tier(tier: Tier) -> &'static str {

@@ -23,6 +23,57 @@ pub fn validate_replanned_step(
     Ok(tier_for_recipe_step(effect, tool, recipe_id, taint, false))
 }
 
+/// Enforce candidate pins derived after user `set_slots` never widen beyond `baseline`
+/// (SECURITY S3). Narrowing within an already-pinned root or retaining baseline pins
+/// is allowed; adding another root, parent folder, or unpinned recipient fails with
+/// `pin_violation` (`403`).
+pub fn ensure_pins_within_baseline(baseline: &PlanPins, candidate: &PlanPins) -> RingResult<()> {
+    check_vpath_pins_within_baseline("source_root", &baseline.source_root, &candidate.source_root)?;
+    check_vpath_pins_within_baseline("dest_root", &baseline.dest_root, &candidate.dest_root)?;
+    if !baseline.recipients.is_empty() {
+        for c in &candidate.recipients {
+            if !baseline
+                .recipients
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(c))
+            {
+                return Err(RingError::pin_violation(format!(
+                    "recipient pin '{c}' widens beyond baseline pins"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_vpath_pins_within_baseline(
+    kind: &str,
+    baseline: &[String],
+    candidate: &[String],
+) -> RingResult<()> {
+    if baseline.is_empty() {
+        return Ok(());
+    }
+    for c in candidate {
+        let matches = if c.contains(":/") {
+            let Ok(vp) = VPath::parse_syntax(c) else {
+                return Err(RingError::pin_violation(format!(
+                    "invalid candidate {kind} pin '{c}'"
+                )));
+            };
+            baseline.iter().any(|b| vpath_matches_pin(&vp, b))
+        } else {
+            baseline.iter().any(|b| b == c)
+        };
+        if !matches {
+            return Err(RingError::pin_violation(format!(
+                "{kind} pin '{c}' widens beyond baseline pins"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build [`PlanPins`] from all active recipe instances' pinned slots plus loose prompt pins.
 pub fn collect_pins_from_slot_maps(
     instances: &[(String, Option<&Recipe>)],
