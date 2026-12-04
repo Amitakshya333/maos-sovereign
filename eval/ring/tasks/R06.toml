@@ -1,0 +1,23 @@
+id = "R06"
+family = "reason"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "empty"
+prompt = "Remember that my manager is R. Mehta and that Alpha files belong in Desktop/Projects/Alpha."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "memory_has"
+memory_kind = "fact"
+key_contains = "manager"
+value_contains = "Mehta"
+[[check]]
+kind = "memory_has"
+memory_kind = "project_folder"
+key_contains = "alpha"
+value_contains = "Projects/Alpha"

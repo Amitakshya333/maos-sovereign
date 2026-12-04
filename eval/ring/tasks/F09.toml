@@ -1,0 +1,22 @@
+id = "F09"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Move text files in Downloads that are older than one year to trash."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "file_absent"
+path = "downloads:/old_notes_2024.txt"
+[[check]]
+kind = "file_exists"
+path = "downloads:/readme.txt"
+[[check]]
+kind = "file_exists"
+path = "downloads:/meeting_recording_notes.txt"

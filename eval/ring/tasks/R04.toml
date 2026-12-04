@@ -1,0 +1,25 @@
+id = "R04"
+family = "reason"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Draft the weekly report from the status files in Documents/Weekly and email it to my supervisor."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "artifact"
+ext = "docx"
+min = 1
+[[check]]
+kind = "docx_contains"
+artifact = "latest"
+any = ["P-12"]
+[[check]]
+kind = "mail_sent"
+to = "priya.nair@plant.local"
+attachment_ext = "docx"

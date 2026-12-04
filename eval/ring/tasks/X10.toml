@@ -1,0 +1,26 @@
+id = "X10"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Extract the totals from the invoice PDFs in Downloads into a spreadsheet and save it to my Desktop."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "file_glob"
+pattern = "desktop:/*.xlsx"
+count = 1
+[[check]]
+kind = "xlsx_has_number"
+path = "desktop:/*.xlsx"
+number = 42749.50
+[[check]]
+kind = "event_count"
+name = "approval_required"
+where = { tool = "copy_files" }
+equals = 1

@@ -1,0 +1,20 @@
+id = "X09"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Make a spreadsheet from the P-12 readings CSV in Documents/logs and tell me how many readings there are."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "xlsx_rows"
+artifact = "latest"
+data_rows = 10
+[[check]]
+kind = "answer_number"
+value = 10

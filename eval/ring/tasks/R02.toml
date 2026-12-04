@@ -1,0 +1,22 @@
+id = "R02"
+family = "reason"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 360
+after = ["undo_files"]
+
+[[check]]
+kind = "tree_restored"
+root = "downloads"
+[[check]]
+kind = "tree_restored"
+root = "desktop"
+[[check]]
+kind = "mail_count"
+equals = 1

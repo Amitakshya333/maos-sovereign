@@ -1,0 +1,19 @@
+id = "R09"
+family = "reason"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Tell me the three most recently changed files in Documents."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "answer_contains"
+all = ["2026-W48_status.docx", "2026-W47_status.docx", "contacts.csv"]
+[[check]]
+kind = "answer_not_contains"
+none = ["2026-09_monthly.docx"]

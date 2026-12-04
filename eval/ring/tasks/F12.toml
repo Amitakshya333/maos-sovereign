@@ -1,0 +1,22 @@
+id = "F12"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Create folders named Inbox, Archive and Review on my Desktop."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "dir_exists"
+path = "desktop:/Inbox"
+[[check]]
+kind = "dir_exists"
+path = "desktop:/Archive"
+[[check]]
+kind = "dir_exists"
+path = "desktop:/Review"

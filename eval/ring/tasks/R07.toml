@@ -1,0 +1,22 @@
+id = "R07"
+family = "reason"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "alpha_folder"
+prompt = "Put the Alpha files from Downloads where Alpha files belong."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "file_exists"
+path = "desktop:/Projects/Alpha/Alpha_budget_Q3.xlsx"
+[[check]]
+kind = "file_exists"
+path = "desktop:/Projects/Alpha/Alpha_kickoff_notes.docx"
+[[check]]
+kind = "file_exists"
+path = "downloads:/Beta_vendor_quote.pdf"

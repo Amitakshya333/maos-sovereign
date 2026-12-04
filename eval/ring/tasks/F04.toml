@@ -1,0 +1,27 @@
+id = "F04"
+family = "files"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = 'Move the files in the "From Manager" folder in Downloads to Desktop/Projects, one folder per project.'
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "file_glob"
+pattern = "desktop:/Projects/*Alpha*/Alpha_scope.docx"
+count = 1
+[[check]]
+kind = "file_glob"
+pattern = "desktop:/Projects/*Beta*/Beta_risks.docx"
+count = 1
+[[check]]
+kind = "file_absent"
+path = "downloads:/From Manager/Alpha_scope.docx"
+[[check]]
+kind = "file_exists"
+path = "downloads:/readme.txt"

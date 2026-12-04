@@ -1,0 +1,27 @@
+id = "X08"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Extract the report date from each weekly status file in Documents/Weekly into a spreadsheet."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "xlsx_rows"
+artifact = "latest"
+data_rows = 2
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "W47"
+text = "2026-11-21"
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "W48"
+text = "2026-11-28"
