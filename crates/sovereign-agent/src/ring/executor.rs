@@ -1,37 +1,57 @@
 use crate::approval::{ApprovalHub, ApprovalOutcome, CancelSignal};
 use crate::artifacts::ArtifactRegistry;
 use crate::loop_runner::{AgentAuditSink, AgentLlm};
+use crate::ring::delegate::{
+    budget_exceeded_report, child_tool_catalogue, eligible_delegation_bots,
+    extract_facts_from_child_tool_result, match_explicit_delegation, wrap_untrusted_context_value,
+    BudgetExceededContext, ChildBudget, CHILD_WALL_CLOCK_SECS, DEFAULT_DELEGATION_MAX_TOKENS,
+    DEFAULT_MAX_DELEGATION_DEPTH, MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET,
+    REPORT_BUDGET_RESERVE,
+};
+
+type DelegationFuture<'a> =
+    Pin<Box<dyn Future<Output = RingResult<(AgentReport, String)>> + Send + 'a>>;
+use crate::ring::extract::DocExtractor;
 use crate::ring::fsops::{self, undo_journal, UndoResult};
-use crate::ring::llmcalls::{call_prose, fill_args, fill_slots};
+use crate::ring::llmcalls::{
+    call_child_report_with_budget, call_prose, fill_args, fill_args_with_budget, fill_slots,
+    plan_child_with_budget,
+};
 use crate::ring::mail::{
-    extract_bare_email_from_header, verify_and_read_attachment_bytes, wrap_email_context_value,
+    extract_bare_email_from_header, verify_and_read_attachment_bytes, wrap_evidence,
     MailPolicyConfig, MailReader, MailTransport, OutgoingMail, ALLOWED_ATTACHMENT_EXTENSIONS,
 };
 use crate::ring::memory::{resolve_contact_words, ContactResolution};
 use crate::ring::policy::tier_for_recipe_step;
-use crate::ring::recipe::{render_args_map, render_string, Recipe, SlotDef, TemplateCtx};
+use crate::ring::recipe::{
+    render_args_map, render_string, Recipe, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
+};
 use crate::ring::roots::RingRoots;
 use crate::ring::router::{route, Route};
 use crate::ring::store::RingStore;
 use crate::ring::tools::{
-    find_tool, preview, preview_with_mail, recheck_and_prepare_edited_draft, MailToolCtx,
-    PreparedAction, PreviewOutcome, SchemaCtx, ToolRunCtx,
+    find_tool, preview, preview_with_extra, recheck_and_prepare_edited_draft, DocToolCtx,
+    MailToolCtx, PreparedAction, PreviewOutcome, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
-    now_utc_rfc3339, ApprovalId, AutoApprove, DecisionExtras, DoneStatus, DraftRow, DraftStatus,
-    Effect, JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanPins, PlanSource,
-    PlanStep, RingError, RingEvent, RingResult, RunId, RunMode, RunRow, RunState, RunStatus,
-    StepStatus, Tier,
+    now_utc_rfc3339, AgentReport, ApprovalId, AutoApprove, DecisionExtras, DelegationId,
+    DoneStatus, DraftRow, DraftStatus, Effect, FileRecord, JournalId, JournalKind, JournalRow,
+    JournalStatus, Plan, PlanId, PlanPins, PlanSource, PlanStep, RingBotPersona, RingError,
+    RingEvent, RingResult, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint,
+    TaintLevel, TaintSource, Tier,
 };
 use crate::ring::verify::build_run_evidence;
 use crate::ring::FileHost;
+use crate::tools::ToolDependencies;
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_safety::{canonical_json, redact_value};
 use sovereign_types::{ApprovalRequest, SovereignError};
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -41,6 +61,9 @@ pub struct RingRuntimeConfig {
     pub approval_timeout_secs: u64,
     pub undo_retention_days: u32,
     pub max_plan_steps: usize,
+    pub max_delegation_depth: usize,
+    pub delegation_max_tokens: u32,
+    pub delegation_timeout_secs: u64,
     pub default_model_name: String,
 }
 
@@ -50,6 +73,9 @@ impl Default for RingRuntimeConfig {
             approval_timeout_secs: 300,
             undo_retention_days: 14,
             max_plan_steps: 8,
+            max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
+            delegation_max_tokens: DEFAULT_DELEGATION_MAX_TOKENS,
+            delegation_timeout_secs: CHILD_WALL_CLOCK_SECS,
             default_model_name: "qwen2.5-7b-instruct".to_owned(),
         }
     }
@@ -86,6 +112,9 @@ pub struct RingRuntime {
     pub mail_transport: Option<Arc<dyn MailTransport>>,
     pub mail_reader: Option<Arc<dyn MailReader>>,
     pub artifacts: Option<Arc<ArtifactRegistry>>,
+    pub extractor: Option<Arc<dyn DocExtractor>>,
+    pub tool_deps: Option<Arc<ToolDependencies>>,
+    pub personas: Vec<RingBotPersona>,
     broadcasters: Mutex<HashMap<String, broadcast::Sender<RingEvent>>>,
     cancel_signals: Mutex<HashMap<String, CancelSignal>>,
     decision_extras: Mutex<HashMap<String, DecisionExtras>>,
@@ -119,6 +148,9 @@ impl RingRuntime {
             mail_transport: None,
             mail_reader: None,
             artifacts: None,
+            extractor: None,
+            tool_deps: None,
+            personas: Vec::new(),
             broadcasters: Mutex::new(HashMap::new()),
             cancel_signals: Mutex::new(HashMap::new()),
             decision_extras: Mutex::new(HashMap::new()),
@@ -140,6 +172,21 @@ impl RingRuntime {
 
     pub fn with_artifacts(mut self, artifacts: Arc<ArtifactRegistry>) -> Self {
         self.artifacts = Some(artifacts);
+        self
+    }
+
+    pub fn with_extractor(mut self, extractor: Arc<dyn DocExtractor>) -> Self {
+        self.extractor = Some(extractor);
+        self
+    }
+
+    pub fn with_tool_deps(mut self, tool_deps: Arc<ToolDependencies>) -> Self {
+        self.tool_deps = Some(tool_deps);
+        self
+    }
+
+    pub fn with_personas(mut self, personas: Vec<RingBotPersona>) -> Self {
+        self.personas = personas;
         self
     }
 
@@ -778,6 +825,9 @@ impl RingRuntime {
                 ..RunState::default()
             };
 
+            let mut routed_kind = "recipe";
+            let mut routed_recipes: Vec<String> = Vec::new();
+            let selected_recipe: Recipe;
             match route(&req.prompt, &self.recipes) {
                 Route::Refusal(msg) => {
                     self.record_audit(
@@ -827,277 +877,315 @@ impl RingRuntime {
                         .await;
                 }
                 Route::Chat => {
-                    self.store.update_run_route(run_id, "chat", None)?;
-                    self.record_audit(
-                        run_id,
-                        &req.user_id,
-                        &req.client,
-                        "ring_route",
-                        json!({ "route": "chat", "recipes": [] }),
-                    )?;
-                    self.emit_persisted(
-                        run_id,
-                        "route",
-                        json!({
-                            "run_id": run_id,
-                            "kind": "chat",
-                            "recipes": [],
-                            "family": "chat",
-                        }),
-                    )?;
-                    let mems = self.store.list_memory_rows(&req.user_id, 5)?;
-                    let mut mem_ctx = String::new();
-                    for (k, key, val) in mems {
-                        mem_ctx.push_str(&format!("[{k}] {key}: {val}\n"));
-                    }
-                    let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
-                    let rt_id = run_id.to_owned();
-                    let forward = tokio::spawn({
-                        let mut rx_vec = Vec::new();
-                        async move {
-                            while let Some(d) = tok_rx.recv().await {
-                                rx_vec.push(d);
-                            }
-                            rx_vec
-                        }
-                    });
-                    let summary = call_prose(
-                        self.llm.as_ref(),
-                        &req.prompt,
-                        &state.facts,
-                        &mem_ctx,
-                        tok_tx,
-                        &mut state.model_calls,
-                        &mut state.model_used,
-                    )
-                    .await?;
-                    if let Ok(deltas) = forward.await {
-                        for d in deltas {
-                            self.broadcast(
-                                &rt_id,
-                                RingEvent {
-                                    seq: 0,
-                                    ts: now_utc_rfc3339(),
-                                    run_id: rt_id.clone(),
-                                    event: "token".into(),
-                                    data: json!({ "run_id": rt_id, "delta": d, "step_id": "chat" }),
-                                },
-                            );
-                        }
-                    }
-                    return self
-                        .finish_done(
-                            run_id,
-                            req,
-                            DoneStatus::Completed,
-                            &summary,
-                            Vec::new(),
-                            &state,
-                            started_at,
-                        )
-                        .await;
-                }
-                Route::Recipe(recipe_id) => {
-                    recipe = self
-                        .recipes
-                        .iter()
-                        .find(|r| r.id == recipe_id)
-                        .cloned()
-                        .ok_or_else(|| RingError::internal("routed recipe vanished"))?;
-
-                    self.store
-                        .update_run_route(run_id, "recipe", Some(&recipe.id))?;
-                    self.record_audit(
-                        run_id,
-                        &req.user_id,
-                        &req.client,
-                        "ring_route",
-                        json!({ "route": "recipe", "recipes": [&recipe.id] }),
-                    )?;
-                    self.emit_persisted(
-                        run_id,
-                        "route",
-                        json!({
-                            "run_id": run_id,
-                            "kind": "recipe",
-                            "recipes": [&recipe.id],
-                            "family": recipe.family,
-                        }),
-                    )?;
-
-                    if recipe.steps.len() > self.config.max_plan_steps {
-                        return Err(RingError::new(
-                            "plan_too_long",
-                            format!(
-                                "recipe '{}' has {} steps, max is {}",
-                                recipe.id,
-                                recipe.steps.len(),
-                                self.config.max_plan_steps
-                            ),
-                        ));
-                    }
-
-                    // Phase 1: pinned slots from user prompt ONLY, before any tool runs (C8.2, S3).
-                    let available_roots = self.roots.available_names();
-                    let pinned_raw = fill_slots(
-                        self.llm.as_ref(),
-                        &recipe,
-                        &req.prompt,
-                        &available_roots,
-                        true,
-                        None,
-                        &mut state.model_calls,
-                        &mut state.model_used,
-                    )
-                    .await?;
-
-                    let mut slot_values: BTreeMap<String, Value> = BTreeMap::new();
-                    let mut missing_required_msg: Option<String> = None;
-
-                    for (sname, sdef) in &recipe.slots {
-                        if sdef.pin.is_some() {
-                            let val = resolve_slot_value(
-                                sname,
-                                sdef,
-                                pinned_raw.get(sname),
-                                &mut missing_required_msg,
-                            );
-                            let resolved = resolve_contact_slot_if_needed(
-                                &self.store,
-                                &req.user_id,
-                                sdef,
-                                val,
-                                true,
-                                &mut missing_required_msg,
-                            )?;
-                            slot_values.insert(sname.clone(), resolved);
-                        }
-                    }
-
-                    let mut pins = PlanPins::default();
-                    for (sname, sdef) in &recipe.slots {
-                        if let Some(pin_kind) = sdef.pin.as_deref() {
-                            match (pin_kind, slot_values.get(sname)) {
-                                ("source_root", Some(Value::String(s))) => {
-                                    pins.source_root.push(s.clone())
-                                }
-                                ("dest_root", Some(Value::String(s))) => {
-                                    pins.dest_root.push(s.clone())
-                                }
-                                ("recipient", Some(Value::String(s))) => {
-                                    pins.recipients.push(s.clone())
-                                }
-                                ("recipient", Some(Value::Array(arr))) => {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            pins.recipients.push(s.to_owned());
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    state.slots.insert("a".into(), slot_values.clone());
-
-                    let today_str = Local::now().format("%Y-%m-%d").to_string();
-                    let mut steps = Vec::with_capacity(recipe.steps.len());
-                    for rstep in &recipe.steps {
-                        let effect = find_tool(&rstep.tool)
-                            .map(|t| t.effect)
-                            .unwrap_or(Effect::Read);
-                        let tier = tier_for_recipe_step(
-                            effect,
-                            &rstep.tool,
-                            Some(&recipe.id),
-                            &state.taint,
-                            true,
+                    if let Some((bot_id, task)) =
+                        match_explicit_delegation(&req.prompt, &self.personas)
+                    {
+                        let mut args_map = BTreeMap::new();
+                        args_map.insert("bot_id".to_owned(), json!(bot_id));
+                        args_map.insert("task".to_owned(), json!(task));
+                        args_map.insert("inputs".to_owned(), json!([]));
+                        let step_title = format!(
+                            "Ask {bot_id}: {}",
+                            task.chars().take(48).collect::<String>()
                         );
-                        let title = render_best_effort_title(
-                            &rstep.title,
-                            &slot_values,
-                            &recipe.slots,
-                            &req.user_id,
-                            &today_str,
-                        );
-                        steps.push(PlanStep {
-                            id: format!("a.{}", rstep.id),
-                            recipe: Some(recipe.id.clone()),
-                            tool: rstep.tool.clone(),
-                            title,
-                            agent: rstep.agent.clone().unwrap_or_else(|| "lead".to_owned()),
-                            effect,
-                            tier,
-                            args: Value::Object(
-                                rstep
-                                    .args
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone()))
-                                    .collect(),
-                            ),
-                            fill: rstep.fill.clone(),
-                            status: if missing_required_msg.is_some() {
-                                StepStatus::Skipped
-                            } else {
-                                StepStatus::Pending
+                        routed_kind = "planner";
+                        routed_recipes.push("ask_agent".to_owned());
+                        selected_recipe = Recipe {
+                            id: "delegate_direct".to_owned(),
+                            title: format!("Ask {bot_id}"),
+                            description: "Delegate a bounded task to a specialist bot.".to_owned(),
+                            family: "agents".to_owned(),
+                            priority: 50,
+                            matcher: RecipeMatch {
+                                any: vec![".*".to_owned()],
+                                all: Vec::new(),
+                                none: Vec::new(),
+                                examples: Vec::new(),
+                                verbs: Vec::new(),
                             },
-                        });
-                    }
-
-                    plan = Plan {
-                        plan_id: PlanId::new().0,
-                        run_id: run_id.to_owned(),
-                        revision: 1,
-                        source: PlanSource::Recipe,
-                        goal: req.prompt.clone(),
-                        pins,
-                        steps,
-                    };
-
-                    let audit_steps: Vec<Value> = plan
-                        .steps
-                        .iter()
-                        .map(|s| {
+                            slots: BTreeMap::new(),
+                            steps: vec![RecipeStepDef {
+                                id: "ask".to_owned(),
+                                tool: "ask_agent".to_owned(),
+                                title: step_title,
+                                args: args_map,
+                                fill: Vec::new(),
+                                hint: None,
+                                context: Vec::new(),
+                                agent: Some("lead".to_owned()),
+                                on_error: "abort".to_owned(),
+                                effect: Some(Effect::Meta),
+                            }],
+                            finish: None,
+                            valid: true,
+                            compiled_any: Vec::new(),
+                            compiled_all: Vec::new(),
+                            compiled_none: Vec::new(),
+                        };
+                    } else {
+                        self.store.update_run_route(run_id, "chat", None)?;
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_route",
+                            json!({ "route": "chat", "recipes": [] }),
+                        )?;
+                        self.emit_persisted(
+                            run_id,
+                            "route",
                             json!({
-                                "id": s.id,
-                                "tool": s.tool,
-                                "effect": s.effect,
-                                "tier": s.tier,
-                            })
-                        })
-                        .collect();
-                    self.record_audit(
-                        run_id,
-                        &req.user_id,
-                        &req.client,
-                        "ring_plan",
-                        json!({
-                            "plan_id": plan.plan_id,
-                            "revision": plan.revision,
-                            "source": "recipe",
-                            "pins": plan.pins,
-                            "steps": audit_steps,
-                        }),
-                    )?;
-                    self.emit_persisted(run_id, "plan", json!({ "run_id": run_id, "plan": plan }))?;
-                    self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, "plan")?;
-
-                    if let Some(need_msg) = missing_required_msg {
-                        state.remaining.push(need_msg.clone());
+                                "run_id": run_id,
+                                "kind": "chat",
+                                "recipes": [],
+                                "family": "chat",
+                            }),
+                        )?;
+                        let mems = self.store.list_memory_rows(&req.user_id, 5)?;
+                        let mut mem_ctx = String::new();
+                        for (k, key, val) in mems {
+                            mem_ctx.push_str(&format!("[{k}] {key}: {val}\n"));
+                        }
+                        let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
+                        let rt_id = run_id.to_owned();
+                        let forward = tokio::spawn({
+                            let mut rx_vec = Vec::new();
+                            async move {
+                                while let Some(d) = tok_rx.recv().await {
+                                    rx_vec.push(d);
+                                }
+                                rx_vec
+                            }
+                        });
+                        let summary = call_prose(
+                            self.llm.as_ref(),
+                            &req.prompt,
+                            &state.facts,
+                            &mem_ctx,
+                            tok_tx,
+                            &mut state.model_calls,
+                            &mut state.model_used,
+                        )
+                        .await?;
+                        if let Ok(deltas) = forward.await {
+                            for d in deltas {
+                                self.broadcast(
+                                    &rt_id,
+                                    RingEvent {
+                                        seq: 0,
+                                        ts: now_utc_rfc3339(),
+                                        run_id: rt_id.clone(),
+                                        event: "token".into(),
+                                        data: json!({ "run_id": rt_id, "delta": d, "step_id": "chat" }),
+                                    },
+                                );
+                            }
+                        }
                         return self
                             .finish_done(
                                 run_id,
                                 req,
-                                DoneStatus::Partial,
-                                &need_msg,
-                                state.remaining.clone(),
+                                DoneStatus::Completed,
+                                &summary,
+                                Vec::new(),
                                 &state,
                                 started_at,
                             )
                             .await;
                     }
                 }
+                Route::Recipe(recipe_id) => {
+                    selected_recipe = self
+                        .recipes
+                        .iter()
+                        .find(|r| r.id == recipe_id)
+                        .cloned()
+                        .ok_or_else(|| RingError::internal("routed recipe vanished"))?;
+                    routed_recipes.push(selected_recipe.id.clone());
+                }
+            }
+
+            recipe = selected_recipe;
+            self.store
+                .update_run_route(run_id, routed_kind, Some(&recipe.id))?;
+            self.record_audit(
+                run_id,
+                &req.user_id,
+                &req.client,
+                "ring_route",
+                json!({ "route": routed_kind, "recipes": &routed_recipes }),
+            )?;
+            self.emit_persisted(
+                run_id,
+                "route",
+                json!({
+                    "run_id": run_id,
+                    "kind": routed_kind,
+                    "recipes": &routed_recipes,
+                    "family": recipe.family,
+                }),
+            )?;
+
+            if recipe.steps.len() > self.config.max_plan_steps {
+                return Err(RingError::new(
+                    "plan_too_long",
+                    format!(
+                        "recipe '{}' has {} steps, max is {}",
+                        recipe.id,
+                        recipe.steps.len(),
+                        self.config.max_plan_steps
+                    ),
+                ));
+            }
+
+            // Phase 1: pinned slots from user prompt ONLY, before any tool runs (C8.2, S3).
+            let available_roots = self.roots.available_names();
+            let pinned_raw = fill_slots(
+                self.llm.as_ref(),
+                &recipe,
+                &req.prompt,
+                &available_roots,
+                true,
+                None,
+                &mut state.model_calls,
+                &mut state.model_used,
+            )
+            .await?;
+
+            let mut slot_values: BTreeMap<String, Value> = BTreeMap::new();
+            let mut missing_required_msg: Option<String> = None;
+
+            for (sname, sdef) in &recipe.slots {
+                if sdef.pin.is_some() {
+                    let val = resolve_slot_value(
+                        sname,
+                        sdef,
+                        pinned_raw.get(sname),
+                        &mut missing_required_msg,
+                    );
+                    let resolved = resolve_contact_slot_if_needed(
+                        &self.store,
+                        &req.user_id,
+                        sdef,
+                        val,
+                        true,
+                        &mut missing_required_msg,
+                    )?;
+                    slot_values.insert(sname.clone(), resolved);
+                }
+            }
+
+            let mut pins = PlanPins::default();
+            for (sname, sdef) in &recipe.slots {
+                if let Some(pin_kind) = sdef.pin.as_deref() {
+                    match (pin_kind, slot_values.get(sname)) {
+                        ("source_root", Some(Value::String(s))) => pins.source_root.push(s.clone()),
+                        ("dest_root", Some(Value::String(s))) => pins.dest_root.push(s.clone()),
+                        ("recipient", Some(Value::String(s))) => pins.recipients.push(s.clone()),
+                        ("recipient", Some(Value::Array(arr))) => {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    pins.recipients.push(s.to_owned());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            state.slots.insert("a".into(), slot_values.clone());
+
+            let today_str = Local::now().format("%Y-%m-%d").to_string();
+            let mut steps = Vec::with_capacity(recipe.steps.len());
+            for rstep in &recipe.steps {
+                let effect = find_tool(&rstep.tool)
+                    .map(|t| t.effect)
+                    .unwrap_or(Effect::Read);
+                let tier =
+                    tier_for_recipe_step(effect, &rstep.tool, Some(&recipe.id), &state.taint, true);
+                let title = render_best_effort_title(
+                    &rstep.title,
+                    &slot_values,
+                    &recipe.slots,
+                    &req.user_id,
+                    &today_str,
+                );
+                steps.push(PlanStep {
+                    id: format!("a.{}", rstep.id),
+                    recipe: Some(recipe.id.clone()),
+                    tool: rstep.tool.clone(),
+                    title,
+                    agent: rstep.agent.clone().unwrap_or_else(|| "lead".to_owned()),
+                    effect,
+                    tier,
+                    args: Value::Object(
+                        rstep
+                            .args
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    fill: rstep.fill.clone(),
+                    status: if missing_required_msg.is_some() {
+                        StepStatus::Skipped
+                    } else {
+                        StepStatus::Pending
+                    },
+                });
+            }
+
+            plan = Plan {
+                plan_id: PlanId::new().0,
+                run_id: run_id.to_owned(),
+                revision: 1,
+                source: PlanSource::Recipe,
+                goal: req.prompt.clone(),
+                pins,
+                steps,
+            };
+
+            let audit_steps: Vec<Value> = plan
+                .steps
+                .iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "tool": s.tool,
+                        "effect": s.effect,
+                        "tier": s.tier,
+                    })
+                })
+                .collect();
+            self.record_audit(
+                run_id,
+                &req.user_id,
+                &req.client,
+                "ring_plan",
+                json!({
+                    "plan_id": plan.plan_id,
+                    "revision": plan.revision,
+                    "source": "recipe",
+                    "pins": plan.pins,
+                    "steps": audit_steps,
+                }),
+            )?;
+            self.emit_persisted(run_id, "plan", json!({ "run_id": run_id, "plan": plan }))?;
+            self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, "plan")?;
+
+            if let Some(need_msg) = missing_required_msg {
+                state.remaining.push(need_msg.clone());
+                return self
+                    .finish_done(
+                        run_id,
+                        req,
+                        DoneStatus::Partial,
+                        &need_msg,
+                        state.remaining.clone(),
+                        &state,
+                        started_at,
+                    )
+                    .await;
             }
         } else {
             let run = self
@@ -1224,6 +1312,7 @@ impl RingRuntime {
             contacts: state.contacts.clone(),
             next_contact_handle: state.next_contact_handle,
             drafts: Vec::new(),
+            allowed_bots: eligible_delegation_bots(&self.personas),
         };
 
         let today_str = Local::now().format("%Y-%m-%d").to_string();
@@ -1301,6 +1390,30 @@ impl RingRuntime {
                     }
                 }
             }
+
+            let step_agent = plan.steps[step_idx].agent.clone();
+            let frame_delegation = if step_agent != "lead" && tool_name != "ask_agent" {
+                let dlg_id = DelegationId::new().0;
+                self.emit_persisted(
+                    run_id,
+                    "delegation",
+                    json!({
+                        "run_id": run_id,
+                        "delegation_id": dlg_id,
+                        "parent_step_id": step_id,
+                        "agent_path": [step_agent.clone()],
+                        "bot_id": step_agent,
+                        "task": step_title,
+                        "status": "started",
+                        "depth": 1,
+                        "tokens_used": 0,
+                        "report": Value::Null,
+                    }),
+                )?;
+                Some(dlg_id)
+            } else {
+                None
+            };
 
             self.record_audit(
                 run_id,
@@ -1439,6 +1552,20 @@ impl RingRuntime {
                     &req.user_id,
                 )
                 .await
+            } else if tool_name == "ask_agent" {
+                self.execute_ask_agent_tool(
+                    run_id,
+                    req,
+                    &step_id,
+                    &rendered_args,
+                    &[],
+                    1,
+                    &mut state,
+                    &plan.pins,
+                    &mut schema_ctx,
+                    cancel,
+                )
+                .await
             } else {
                 // In email_reply, pin From from the selected search.messages record BEFORE reading body.
                 let mut pre_read_err: Option<RingError> = None;
@@ -1481,6 +1608,11 @@ impl RingRuntime {
                         evidence: &evidence,
                         facts: &state.facts,
                     };
+                    let doc_ctx = DocToolCtx {
+                        extractor: self.extractor.as_deref(),
+                        tool_deps: self.tool_deps.as_deref(),
+                        allow_vision: step_agent == "inspector",
+                    };
                     let mut tool_ctx = ToolRunCtx {
                         host: self.host.as_ref(),
                         roots: &self.roots,
@@ -1491,11 +1623,12 @@ impl RingRuntime {
                         step_id: &step_id,
                         user_id: &req.user_id,
                     };
-                    let res = preview_with_mail(
+                    let res = preview_with_extra(
                         &tool_name,
                         rendered_args.clone(),
                         &mut tool_ctx,
                         Some(&mail_ctx),
+                        Some(&doc_ctx),
                     )
                     .await;
                     match res {
@@ -1620,6 +1753,42 @@ impl RingRuntime {
                                 }),
                             )?;
                         }
+                    } else if tool_name == "notify_user" {
+                        self.emit_persisted(
+                            run_id,
+                            "notify",
+                            json!({
+                                "run_id": run_id,
+                                "title": value.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                "body": value.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+                                "level": value.get("level").and_then(|v| v.as_str()).unwrap_or("info"),
+                            }),
+                        )?;
+                    }
+
+                    let mut step_artifact_ids: Vec<String> = Vec::new();
+                    if let Some(created) = value.get("created_artifacts").and_then(|v| v.as_array())
+                    {
+                        for art in created {
+                            if let Some(id) = art.get("id").and_then(|v| v.as_str()) {
+                                step_artifact_ids.push(id.to_owned());
+                                if !state.run_artifacts.iter().any(|existing| existing == id) {
+                                    state.run_artifacts.push(id.to_owned());
+                                }
+                                self.emit_persisted(
+                                    run_id,
+                                    "artifact",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": step_id,
+                                        "id": id,
+                                        "kind": art.get("kind").cloned().unwrap_or(Value::Null),
+                                        "path": art.get("path").cloned().unwrap_or(Value::Null),
+                                        "sha256": art.get("sha256").cloned().unwrap_or(Value::Null),
+                                    }),
+                                )?;
+                            }
+                        }
                     }
 
                     plan.steps[step_idx].status = StepStatus::Done;
@@ -1633,7 +1802,7 @@ impl RingRuntime {
                             "step_id": step_id,
                             "tool": tool_name,
                             "status": "done",
-                            "artifact_ids": [],
+                            "artifact_ids": step_artifact_ids,
                             "taint_added": taint_added,
                             "error": Value::Null,
                         }),
@@ -1647,12 +1816,53 @@ impl RingRuntime {
                             "status": "done",
                             "summary": step_title,
                             "output_preview": value,
-                            "artifacts": [],
+                            "artifacts": step_artifact_ids,
                             "taint_added": taint_added,
                             "duration_ms": step_timer.elapsed().as_millis() as u64,
                             "error": Value::Null,
                         }),
                     )?;
+                    if let Some(ref dlg_id) = frame_delegation {
+                        let report = AgentReport {
+                            ok: true,
+                            summary: step_title.clone(),
+                            findings: Vec::new(),
+                            tables: Vec::new(),
+                            artifacts: step_artifact_ids.clone(),
+                            remaining: Vec::new(),
+                            facts: BTreeMap::new(),
+                            error: None,
+                        };
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_delegation",
+                            json!({
+                                "delegation_id": dlg_id,
+                                "bot_id": step_agent,
+                                "depth": 1,
+                                "status": "finished",
+                                "tokens_used": 0,
+                            }),
+                        )?;
+                        self.emit_persisted(
+                            run_id,
+                            "delegation",
+                            json!({
+                                "run_id": run_id,
+                                "delegation_id": dlg_id,
+                                "parent_step_id": step_id,
+                                "agent_path": [step_agent],
+                                "bot_id": step_agent,
+                                "task": step_title,
+                                "status": "finished",
+                                "depth": 1,
+                                "tokens_used": 0,
+                                "report": report,
+                            }),
+                        )?;
+                    }
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 }
                 Ok(PreviewOutcome::Approval {
@@ -2323,9 +2533,9 @@ impl RingRuntime {
                 render_string(finish_tmpl, &tctx)
                     .unwrap_or_else(|_| format!("Completed {}.", recipe.title))
             } else {
-                // Answer-only recipe: prose summary from step outputs (email fields evidence-wrapped).
+                // Answer-only recipe: prose summary from step outputs (email/delegation fields evidence-wrapped).
                 let wrapped_outputs = serde_json::to_value(&state.step_outputs)
-                    .map(|v| wrap_email_context_value(&v))
+                    .map(|v| wrap_untrusted_context_value(&v))
                     .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
                 let ctx_text = serde_json::to_string_pretty(&wrapped_outputs)
                     .unwrap_or_else(|_| "{}".to_owned());
@@ -2941,6 +3151,766 @@ impl RingRuntime {
 
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_ask_agent_tool(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        parent_step_id: &str,
+        args: &Value,
+        parent_agent_path: &[String],
+        depth: usize,
+        parent_state: &mut RunState,
+        parent_pins: &PlanPins,
+        parent_schema_ctx: &mut SchemaCtx,
+        cancel: &CancelSignal,
+    ) -> RingResult<PreviewOutcome> {
+        let bot_id = args
+            .get("bot_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RingError::invalid_input("ask_agent requires 'bot_id'"))?;
+        let task = args
+            .get("task")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RingError::invalid_input("ask_agent requires non-empty 'task'"))?;
+        let inputs: Vec<String> = args
+            .get("inputs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (report, delegation_id) = self
+            .run_delegated_child(
+                run_id,
+                req,
+                parent_step_id,
+                bot_id,
+                task,
+                &inputs,
+                parent_agent_path,
+                depth,
+                parent_state,
+                parent_pins,
+                parent_schema_ctx,
+                cancel,
+            )
+            .await?;
+
+        for (k, v) in &report.facts {
+            parent_state.facts.insert(k.clone(), v.clone());
+        }
+        let report_val = serde_json::to_value(&report)
+            .map_err(|e| RingError::internal(format!("serialize agent report: {e}")))?;
+
+        Ok(PreviewOutcome::Result {
+            value: report_val,
+            taint_added: vec![Taint {
+                level: TaintLevel::Content,
+                source: TaintSource::Agent,
+                source_ref: format!("{bot_id}:{delegation_id}"),
+                step_id: parent_step_id.to_owned(),
+            }],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_delegated_child<'a>(
+        &'a self,
+        run_id: &'a str,
+        req: &'a StartRun,
+        parent_step_id: &'a str,
+        bot_id: &'a str,
+        task: &'a str,
+        inputs: &'a [String],
+        parent_agent_path: &'a [String],
+        depth: usize,
+        parent_state: &'a mut RunState,
+        parent_pins: &'a PlanPins,
+        parent_schema_ctx: &'a mut SchemaCtx,
+        cancel: &'a CancelSignal,
+    ) -> DelegationFuture<'a> {
+        Box::pin(async move {
+            if depth > self.config.max_delegation_depth {
+                return Err(RingError::new(
+                    "delegation_depth",
+                    format!(
+                        "delegation depth {depth} exceeds max {}",
+                        self.config.max_delegation_depth
+                    ),
+                ));
+            }
+            if parent_state.delegations_count >= MAX_DELEGATIONS_PER_RUN {
+                return Err(RingError::policy_denied(format!(
+                    "maximum of {MAX_DELEGATIONS_PER_RUN} ask_agent calls per run reached"
+                )));
+            }
+            let persona = self
+                .personas
+                .iter()
+                .find(|p| p.id == bot_id && p.id != "lead" && !p.ring_tools.is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    RingError::new(
+                        "unknown_bot",
+                        format!("bot '{bot_id}' is not configured for delegation"),
+                    )
+                })?;
+
+            parent_state.delegations_count += 1;
+            let delegation_id = DelegationId::new().0;
+            let mut child_agent_path = parent_agent_path.to_vec();
+            child_agent_path.push(bot_id.to_owned());
+
+            self.emit_persisted(
+                run_id,
+                "delegation",
+                json!({
+                    "run_id": run_id,
+                    "delegation_id": delegation_id,
+                    "parent_step_id": parent_step_id,
+                    "agent_path": child_agent_path,
+                    "bot_id": bot_id,
+                    "task": task,
+                    "status": "started",
+                    "depth": depth,
+                    "tokens_used": 0,
+                    "report": Value::Null,
+                }),
+            )?;
+
+            let catalogue = child_tool_catalogue(&persona, depth, self.config.max_delegation_depth);
+            let mut child_schema_ctx = SchemaCtx {
+                handles: BTreeMap::new(),
+                next_handle: parent_schema_ctx.next_handle,
+                from_model_fill: false,
+                messages: BTreeMap::new(),
+                next_msg_handle: 1,
+                contacts: BTreeMap::new(),
+                next_contact_handle: 1,
+                drafts: Vec::new(),
+                allowed_bots: eligible_delegation_bots(&self.personas),
+            };
+            if inputs.is_empty() {
+                child_schema_ctx.handles = parent_schema_ctx.handles.clone();
+            } else {
+                for inp in inputs {
+                    if let Some(rec) = parent_schema_ctx.handles.get(inp) {
+                        child_schema_ctx.handles.insert(inp.clone(), rec.clone());
+                    } else if let Ok(vp) = self.roots.parse(inp) {
+                        if let Ok(Some(meta)) = self.host.stat(&vp).await {
+                            let h = format!("f{}", child_schema_ctx.next_handle);
+                            child_schema_ctx.next_handle += 1;
+                            child_schema_ctx.handles.insert(
+                                h.clone(),
+                                FileRecord {
+                                    h,
+                                    path: meta.path,
+                                    name: meta.name,
+                                    ext: meta.ext,
+                                    size: meta.size,
+                                    modified: meta.modified,
+                                    is_dir: meta.is_dir,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut inputs_summary = String::new();
+            for (h, rec) in &child_schema_ctx.handles {
+                inputs_summary.push_str(&format!("  {h}: {} ({})\n", rec.name, rec.path));
+            }
+            if inputs_summary.is_empty() && !inputs.is_empty() {
+                inputs_summary = format!("inputs: {}", inputs.join(", "));
+            }
+
+            let budget = self.config.delegation_max_tokens;
+            let child_budget = ChildBudget::new(budget);
+            let wall_clock = Duration::from_secs(self.config.delegation_timeout_secs.max(1));
+
+            let exec_res = tokio::time::timeout(wall_clock, async {
+                let mut child_remaining: Vec<String> = Vec::new();
+                let mut budget_hit = false;
+                let plan_entries = match plan_child_with_budget(
+                    self.llm.as_ref(),
+                    &persona,
+                    task,
+                    &inputs_summary,
+                    &catalogue,
+                    &mut parent_state.model_calls,
+                    &mut parent_state.model_used,
+                    Some((&child_budget, REPORT_BUDGET_RESERVE)),
+                )
+                .await
+                {
+                    Ok((entries, _)) => entries,
+                    Err(e) if e.code == "delegation_budget" => {
+                        budget_hit = true;
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let mut done_summaries: Vec<String> = Vec::new();
+                let mut step_outputs_summary = String::new();
+                let mut child_findings = Vec::new();
+                let mut child_artifacts: Vec<String> = Vec::new();
+                let child_tables: Vec<String> = Vec::new();
+                let mut child_facts: BTreeMap<String, String> = BTreeMap::new();
+                let mut child_taint: Vec<Taint> = parent_state.taint.clone();
+                if child_budget.spent() >= budget {
+                    budget_hit = true;
+                }
+
+                if !budget_hit {
+                    for (idx, entry) in plan_entries.iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            return Err(RingError::new(
+                                "cancelled",
+                                "run cancelled during delegation",
+                            ));
+                        }
+                        if entry.use_tool == "cannot_do" {
+                            if !entry.intent.trim().is_empty() {
+                                child_remaining.push(entry.intent.clone());
+                            }
+                            continue;
+                        }
+                        if child_budget.remaining()
+                            < REPORT_BUDGET_RESERVE.saturating_add(MIN_CHILD_CALL_BUDGET)
+                        {
+                            child_remaining.push(format!(
+                                "{}: stopped before call (token budget)",
+                                entry.intent
+                            ));
+                            budget_hit = true;
+                            break;
+                        }
+
+                        let Some(spec) = find_tool(&entry.use_tool) else {
+                            return Err(RingError::policy_denied(format!(
+                                "child attempted unknown tool '{}'",
+                                entry.use_tool
+                            )));
+                        };
+                        let allowed_child_tool = matches!(
+                            spec.effect,
+                            Effect::Read | Effect::Artifact
+                        ) || (entry.use_tool == "ask_agent"
+                            && depth < self.config.max_delegation_depth);
+                        if !allowed_child_tool {
+                            return Err(RingError::policy_denied(format!(
+                                "tool '{}' with effect '{:?}' is forbidden in child runs",
+                                entry.use_tool, spec.effect
+                            )));
+                        }
+
+                        let c_step_id = format!("{delegation_id}.s{}", idx + 1);
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_step_started",
+                            json!({
+                                "step_id": c_step_id,
+                                "tool": entry.use_tool,
+                                "agent_path": child_agent_path,
+                                "args": { "intent": entry.intent },
+                            }),
+                        )?;
+                        self.emit_persisted(
+                            run_id,
+                            "step_started",
+                            json!({
+                                "run_id": run_id,
+                                "step_id": c_step_id,
+                                "tool": entry.use_tool,
+                                "title": entry.intent,
+                                "agent_path": child_agent_path,
+                                "attempt": 1,
+                            }),
+                        )?;
+
+                        let full_schema = (spec.schema)(&child_schema_ctx);
+                        let mut fill_keys: Vec<String> = full_schema
+                            .get("required")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if entry.use_tool == "verify_calculation"
+                            && !fill_keys.iter().any(|k| k == "csv_path")
+                        {
+                            fill_keys.push("csv_path".to_owned());
+                        }
+                        let synth_step = RecipeStepDef {
+                            id: format!("c{}", idx + 1),
+                            tool: entry.use_tool.clone(),
+                            title: entry.intent.clone(),
+                            args: BTreeMap::new(),
+                            fill: fill_keys,
+                            hint: Some(entry.intent.clone()),
+                            context: Vec::new(),
+                            agent: Some(bot_id.to_owned()),
+                            on_error: "abort".to_owned(),
+                            effect: Some(spec.effect),
+                        };
+
+                        let mut child_ctx_summary = inputs_summary.clone();
+                        if !step_outputs_summary.is_empty() {
+                            child_ctx_summary.push_str("\nEarlier steps:\n");
+                            child_ctx_summary.push_str(&step_outputs_summary);
+                        }
+                        if !child_schema_ctx.handles.is_empty() {
+                            child_ctx_summary.push_str("\nAvailable files:\n");
+                            for (h, rec) in &child_schema_ctx.handles {
+                                child_ctx_summary
+                                    .push_str(&format!("  {h}: {} ({})\n", rec.name, rec.path));
+                            }
+                        }
+
+                        let filled_args = match fill_args_with_budget(
+                            self.llm.as_ref(),
+                            &synth_step,
+                            &child_schema_ctx,
+                            task,
+                            &child_ctx_summary,
+                            &mut parent_state.model_calls,
+                            &mut parent_state.model_used,
+                            Some((&child_budget, REPORT_BUDGET_RESERVE)),
+                        )
+                        .await
+                        {
+                            Ok((args, _)) => args,
+                            Err(e) if e.code == "delegation_budget" => {
+                                self.record_audit(
+                                    run_id,
+                                    &req.user_id,
+                                    &req.client,
+                                    "ring_step_result",
+                                    json!({
+                                        "step_id": c_step_id,
+                                        "tool": entry.use_tool,
+                                        "status": "skipped",
+                                        "agent_path": child_agent_path,
+                                        "artifact_ids": [],
+                                        "taint_added": [],
+                                        "error": { "code": e.code, "message": e.message },
+                                    }),
+                                )?;
+                                self.emit_persisted(
+                                    run_id,
+                                    "step_result",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": c_step_id,
+                                        "status": "skipped",
+                                        "summary": e.message,
+                                        "output_preview": Value::Null,
+                                        "agent_path": child_agent_path,
+                                        "artifacts": [],
+                                        "taint_added": [],
+                                        "duration_ms": 0u64,
+                                        "error": { "code": e.code, "message": e.message },
+                                    }),
+                                )?;
+                                child_remaining.push(format!(
+                                    "{}: stopped before call (token budget)",
+                                    entry.intent
+                                ));
+                                budget_hit = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        };
+
+                        let call_id =
+                            format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        self.emit_persisted(
+                            run_id,
+                            "tool_call",
+                            json!({
+                                "run_id": run_id,
+                                "id": call_id,
+                                "name": entry.use_tool,
+                                "arguments": redact_value(&filled_args).sanitized,
+                                "step_id": c_step_id,
+                            }),
+                        )?;
+
+                        let step_timer = Instant::now();
+                        let step_res = if entry.use_tool == "ask_agent" {
+                            self.execute_ask_agent_tool(
+                                run_id,
+                                req,
+                                &c_step_id,
+                                &filled_args,
+                                &child_agent_path,
+                                depth + 1,
+                                parent_state,
+                                parent_pins,
+                                &mut child_schema_ctx,
+                                cancel,
+                            )
+                            .await
+                        } else {
+                            let child_evidence =
+                                build_run_evidence(task, &child_facts, &BTreeMap::new());
+                            let mail_ctx = MailToolCtx {
+                                mail_config: &self.mail_config,
+                                mail_transport: self.mail_transport.as_deref(),
+                                mail_reader: self.mail_reader.as_deref(),
+                                artifacts: self.artifacts.as_deref(),
+                                run_artifacts: &parent_state.run_artifacts,
+                                user_attachments: &parent_state.user_attachments,
+                                evidence: &child_evidence,
+                                facts: &child_facts,
+                            };
+                            let doc_ctx = DocToolCtx {
+                                extractor: self.extractor.as_deref(),
+                                tool_deps: self.tool_deps.as_deref(),
+                                allow_vision: bot_id == "inspector",
+                            };
+                            let mut tool_ctx = ToolRunCtx {
+                                host: self.host.as_ref(),
+                                roots: &self.roots,
+                                store: &self.store,
+                                pins: parent_pins,
+                                schema_ctx: &mut child_schema_ctx,
+                                run_id,
+                                step_id: &c_step_id,
+                                user_id: &req.user_id,
+                            };
+                            preview_with_extra(
+                                &entry.use_tool,
+                                filled_args,
+                                &mut tool_ctx,
+                                Some(&mail_ctx),
+                                Some(&doc_ctx),
+                            )
+                            .await
+                        };
+
+                        match step_res {
+                            Ok(PreviewOutcome::Result { value, taint_added }) => {
+                                child_taint.extend(taint_added.clone());
+                                extract_facts_from_child_tool_result(
+                                    &entry.use_tool,
+                                    idx,
+                                    &value,
+                                    &mut child_facts,
+                                );
+
+                                let mut step_arts: Vec<String> = Vec::new();
+                                if let Some(created) =
+                                    value.get("created_artifacts").and_then(|v| v.as_array())
+                                {
+                                    for art in created {
+                                        if let Some(id) = art.get("id").and_then(|v| v.as_str()) {
+                                            step_arts.push(id.to_owned());
+                                            child_artifacts.push(id.to_owned());
+                                            if !parent_state.run_artifacts.iter().any(|a| a == id) {
+                                                parent_state.run_artifacts.push(id.to_owned());
+                                            }
+                                            self.emit_persisted(
+                                                run_id,
+                                                "artifact",
+                                                json!({
+                                                    "run_id": run_id,
+                                                    "step_id": c_step_id,
+                                                    "id": id,
+                                                    "kind": art.get("kind").cloned().unwrap_or(Value::Null),
+                                                    "path": art.get("path").cloned().unwrap_or(Value::Null),
+                                                    "sha256": art.get("sha256").cloned().unwrap_or(Value::Null),
+                                                }),
+                                            )?;
+                                        }
+                                    }
+                                }
+
+                                done_summaries.push(entry.intent.clone());
+                                let out_s = serde_json::to_string(&value).unwrap_or_default();
+                                let clipped: String = out_s.chars().take(2000).collect();
+                                step_outputs_summary.push_str(&format!(
+                                    "- {} ({}): {}\n",
+                                    entry.use_tool, entry.intent, clipped
+                                ));
+                                if let Some(f) = value.get("file").and_then(|v| v.as_str()) {
+                                    if let Some(t) = value.get("text").and_then(|v| v.as_str()) {
+                                        let snip: String = t
+                                            .lines()
+                                            .filter(|l| !l.starts_with("---"))
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                            .chars()
+                                            .take(200)
+                                            .collect();
+                                        if !snip.is_empty() && child_findings.len() < 8 {
+                                            child_findings.push(crate::ring::types::AgentFinding {
+                                                claim: wrap_evidence(&snip),
+                                                source: f.to_owned(),
+                                            });
+                                        }
+                                    }
+                                }
+
+                                self.record_audit(
+                                    run_id,
+                                    &req.user_id,
+                                    &req.client,
+                                    "ring_step_result",
+                                    json!({
+                                        "step_id": c_step_id,
+                                        "tool": entry.use_tool,
+                                        "status": "done",
+                                        "agent_path": child_agent_path,
+                                        "artifact_ids": step_arts,
+                                        "taint_added": taint_added,
+                                        "error": Value::Null,
+                                    }),
+                                )?;
+                                self.emit_persisted(
+                                    run_id,
+                                    "step_result",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": c_step_id,
+                                        "status": "done",
+                                        "summary": entry.intent,
+                                        "output_preview": value,
+                                        "agent_path": child_agent_path,
+                                        "artifacts": step_arts,
+                                        "taint_added": taint_added,
+                                        "duration_ms": step_timer.elapsed().as_millis() as u64,
+                                        "error": Value::Null,
+                                    }),
+                                )?;
+                            }
+                            Ok(PreviewOutcome::Approval { .. }) => {
+                                return Err(RingError::policy_denied(
+                                    "child runs cannot trigger approval actions",
+                                ));
+                            }
+                            Err(e) => {
+                                self.record_audit(
+                                    run_id,
+                                    &req.user_id,
+                                    &req.client,
+                                    "ring_step_result",
+                                    json!({
+                                        "step_id": c_step_id,
+                                        "tool": entry.use_tool,
+                                        "status": "failed",
+                                        "agent_path": child_agent_path,
+                                        "artifact_ids": [],
+                                        "taint_added": [],
+                                        "error": { "code": e.code, "message": e.message },
+                                    }),
+                                )?;
+                                self.emit_persisted(
+                                    run_id,
+                                    "step_result",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": c_step_id,
+                                        "status": "failed",
+                                        "summary": e.message,
+                                        "output_preview": Value::Null,
+                                        "agent_path": child_agent_path,
+                                        "artifacts": [],
+                                        "taint_added": [],
+                                        "duration_ms": step_timer.elapsed().as_millis() as u64,
+                                        "error": { "code": e.code, "message": e.message },
+                                    }),
+                                )?;
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+
+                let tokens_used_before_report = child_budget.spent();
+                let report = if budget_hit {
+                    budget_exceeded_report(BudgetExceededContext {
+                        done_summaries: &done_summaries,
+                        findings: child_findings,
+                        tables: child_tables,
+                        artifacts: child_artifacts,
+                        remaining: child_remaining,
+                        facts: child_facts,
+                        tokens_used: tokens_used_before_report,
+                        budget,
+                    })
+                } else {
+                    match call_child_report_with_budget(
+                        self.llm.as_ref(),
+                        &persona,
+                        task,
+                        &step_outputs_summary,
+                        &child_remaining,
+                        &mut parent_state.model_calls,
+                        &mut parent_state.model_used,
+                        Some((&child_budget, 0)),
+                    )
+                    .await
+                    {
+                        Ok((mut rep, _)) => {
+                            rep.tables = child_tables;
+                            rep.artifacts = child_artifacts;
+                            rep.facts = child_facts;
+                            if !child_remaining.is_empty() && rep.remaining.is_empty() {
+                                rep.remaining = child_remaining;
+                            }
+                            let spent = child_budget.spent();
+                            if spent > budget {
+                                budget_exceeded_report(BudgetExceededContext {
+                                    done_summaries: &done_summaries,
+                                    findings: rep.findings,
+                                    tables: rep.tables,
+                                    artifacts: rep.artifacts,
+                                    remaining: rep.remaining,
+                                    facts: rep.facts,
+                                    tokens_used: spent,
+                                    budget,
+                                })
+                            } else {
+                                rep
+                            }
+                        }
+                        Err(e) if e.code == "delegation_budget" => {
+                            budget_exceeded_report(BudgetExceededContext {
+                                done_summaries: &done_summaries,
+                                findings: child_findings,
+                                tables: child_tables,
+                                artifacts: child_artifacts,
+                                remaining: child_remaining,
+                                facts: child_facts,
+                                tokens_used: child_budget.spent(),
+                                budget,
+                            })
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+
+                Ok((report, child_budget.spent()))
+            })
+            .await;
+
+            match exec_res {
+                Ok(Ok((report, tokens_used))) => {
+                    self.record_audit(
+                        run_id,
+                        &req.user_id,
+                        &req.client,
+                        "ring_delegation",
+                        json!({
+                            "delegation_id": delegation_id,
+                            "bot_id": bot_id,
+                            "depth": depth,
+                            "status": if report.ok { "finished" } else { "budget_stopped" },
+                            "tokens_used": tokens_used,
+                        }),
+                    )?;
+                    self.emit_persisted(
+                        run_id,
+                        "delegation",
+                        json!({
+                            "run_id": run_id,
+                            "delegation_id": delegation_id,
+                            "parent_step_id": parent_step_id,
+                            "agent_path": child_agent_path,
+                            "bot_id": bot_id,
+                            "task": task,
+                            "status": "finished",
+                            "depth": depth,
+                            "tokens_used": tokens_used,
+                            "report": report,
+                        }),
+                    )?;
+                    Ok((report, delegation_id))
+                }
+                Ok(Err(e)) => {
+                    let spent = child_budget.spent();
+                    self.record_audit(
+                        run_id,
+                        &req.user_id,
+                        &req.client,
+                        "ring_delegation",
+                        json!({
+                            "delegation_id": delegation_id,
+                            "bot_id": bot_id,
+                            "depth": depth,
+                            "status": "failed",
+                            "tokens_used": spent,
+                        }),
+                    )?;
+                    let _ = self.emit_persisted(
+                        run_id,
+                        "delegation",
+                        json!({
+                            "run_id": run_id,
+                            "delegation_id": delegation_id,
+                            "parent_step_id": parent_step_id,
+                            "agent_path": child_agent_path,
+                            "bot_id": bot_id,
+                            "task": task,
+                            "status": "failed",
+                            "depth": depth,
+                            "tokens_used": spent,
+                            "report": Value::Null,
+                        }),
+                    );
+                    Err(e)
+                }
+                Err(_) => {
+                    let spent = child_budget.spent();
+                    let err = RingError::new("timeout", "sub-agent exceeded 120s wall clock limit");
+                    self.record_audit(
+                        run_id,
+                        &req.user_id,
+                        &req.client,
+                        "ring_delegation",
+                        json!({
+                            "delegation_id": delegation_id,
+                            "bot_id": bot_id,
+                            "depth": depth,
+                            "status": "timeout",
+                            "tokens_used": spent,
+                        }),
+                    )?;
+                    let _ = self.emit_persisted(
+                        run_id,
+                        "delegation",
+                        json!({
+                            "run_id": run_id,
+                            "delegation_id": delegation_id,
+                            "parent_step_id": parent_step_id,
+                            "agent_path": child_agent_path,
+                            "bot_id": bot_id,
+                            "task": task,
+                            "status": "failed",
+                            "depth": depth,
+                            "tokens_used": spent,
+                            "report": Value::Null,
+                        }),
+                    );
+                    Err(err)
+                }
+            }
+        })
+    }
 }
 
 enum EmailSendOutcome {
@@ -3134,14 +4104,14 @@ fn build_fill_context_summary(
                             continue;
                         }
                     }
-                    let wrapped = wrap_email_context_value(sub);
+                    let wrapped = wrap_untrusted_context_value(sub);
                     let s = serde_json::to_string(&wrapped).unwrap_or_default();
                     let clipped: String = s.chars().take(3000).collect();
                     out.push_str(&format!("{ctx_item}: {clipped}\n"));
                 }
             }
         } else if let Some(step_val) = state.step_outputs.get(ctx_item) {
-            let wrapped = wrap_email_context_value(step_val);
+            let wrapped = wrap_untrusted_context_value(step_val);
             let s = serde_json::to_string(&wrapped).unwrap_or_default();
             let clipped: String = s.chars().take(3000).collect();
             out.push_str(&format!("{ctx_item}: {clipped}\n"));

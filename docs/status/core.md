@@ -236,3 +236,28 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - Three 1-line edits outside `WORKPACKAGES.md` RING-08 explicit file lists: `crates/sovereign-safety/src/lib.rs` (re-export secret helpers), `crates/sovereign/src/lib.rs` (`pub mod ring_mail;`), and `crates/sovereign-agent/tests/ring_harness_tests.rs` (updated hardcoded shipped recipe count `7` -> `10`).
   - Per Architect ruling: `PLATFORMS.md` P5 wins over `WORKPACKAGES.md` for secret filename/signature (`ring-mail.secret`, `load_secret -> Result<Option<Vec<u8>>>`), paired with `CONTRACTS.md` C12 `mail_unavailable` when `smtp_username` is non-empty and `Ok(None)`.
   - `MAILPIT_ARGS` (`MailpitSupervisor`) is implemented and compiled; live Mailpit process verification is deferred to `RING-09` per spec.
+
+## RING-11 (`ring/11-delegation`) — DONE
+
+- **What was built:**
+  - Bot Ring tool allowlists in `bots/{analyst,doc-writer,engineer,inspector,lead}.toml` (`lead = []`) and `ring_tools` parsing + `load_ring_bots` in `crates/sovereign/src/bots.rs`, wired into `RingRuntime` with delegation limits and dependencies in `crates/sovereign/src/services.rs`.
+  - Document extraction trait & plain-text reader (`crates/sovereign-agent/src/ring/extract.rs`) plus `RingExtract` over non-vision `IngestPipeline` (`crates/sovereign/src/ring_extract.rs`), allowing vision fallback only for `inspector` (`allow_vision == true`) on sparse `< 20`-char image OCR (A7) and returning `extract_unsupported` on unsupported formats.
+  - Delegation policy & helpers (`crates/sovereign-agent/src/ring/delegate.rs`), types (`crates/sovereign-agent/src/ring/types.rs`), and Ring tool catalogue additions (`crates/sovereign-agent/src/ring/tools.rs`, `RING_DOC_AND_AGENT_TOOLS`: `read_document`, `ask_agent`, `notify_user`, `kb_search`, `verify_calculation`, `make_xlsx`, `make_docx`, `make_pptx`) with evidence wrapping and taint tracking (`Content`/`File`, `Content`/`Agent`).
+  - Constrained child planning (`plan_child`, C8.1) and reporting (`call_child_report` / `call_child_report_with_budget`, C8.6) with completion+prompt `ChildBudget` enforcement in `crates/sovereign-agent/src/ring/llmcalls.rs`, and full parent/child delegation execution (`execute_ask_agent_tool`, `run_delegated_child`, explicit `"Ask the <bot> to ..."` routing in `Route::Chat`, recipe `agent != "lead"` delegation frames, depth `delegation_depth`, max 3 calls `policy_denied`, `delegation_budget`, timeout, `agent_path` SSE events, `notify` SSE, and `ring_delegation` audit records) in `crates/sovereign-agent/src/ring/executor.rs`.
+- **Tests added (13 passing):**
+  - `crates/sovereign/src/bots.rs`: `bots::tests::bots_toml_ring_tools_parse_and_default_empty` (`1 passed, 0 failed`).
+  - `crates/sovereign-agent/tests/ring_delegate_tests.rs` (`12 passed, 0 failed`): `child_catalogue_never_contains_side_effect_tools`, `delegation_depth_two_refuses_without_model_call`, `fourth_ask_agent_in_a_run_is_denied`, `token_budget_stops_child_with_partial_report`, `tiny_budget_stops_before_model_call_and_retry_cannot_overshoot`, `report_wraps_all_untrusted_report_fields_and_emits_partial_tokens_on_failure`, `delegation_emits_started_and_finished_with_agent_path`, `report_is_content_taint_from_agent_and_wrapped`, `report_facts_come_only_from_child_tool_results`, `read_document_returns_text_with_markers_and_content_taint`, `read_document_unsupported_type_is_extract_unsupported`, `recipe_step_with_agent_runs_inside_delegation_frame`.
+- **Acceptance measured on `ring/11-delegation`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: pass (`345 passed, 0 failed, 7 ignored`, including `12/12` in `ring_delegate_tests`, `5/5` + `1` ignored `live` in `ring_eval`)
+  - `npm --prefix web-gui run build`: pass (`✓ 61 modules transformed`, built in `2.80s`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 5 filtered out` in `3.19s`)
+  - `cargo run -p sovereign -- --config <temp_ring_enabled.toml> ring --dry-run "Ask the analyst to read readme.txt in Downloads and tell me what it says."`: pass (`DRYRUN_EXIT=0`, `route planner ask_agent`, `↳ analyst started` / `↳ analyst finished`, grounded summary)
+  - `$env:CARGO_BUILD_JOBS = "2"; .\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`345 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `$env:CARGO_BUILD_JOBS = "2"; .\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit max 8 steps); Rehearsal `3/3 PASS` (`260.72s`, `68.85s`, `65.22s`).
+- **Gaps / notes:**
+  - One 1-line edit outside `WORKPACKAGES.md` RING-11 explicit file list: `crates/sovereign/src/lib.rs` (`pub mod ring_extract;`).
+  - Per `CONTRACTS.md` C6.3 #19 precedence over `WORKPACKAGES.md` prose, `ask_agent` takes `{ bot_id, task, inputs }` (not `{ bot, task, files }`).
+  - `ring_eval -- live` (`cargo test -p sovereign --test ring_eval -- live --ignored`) was skipped here and remains gated by `ring-eval.ps1 -Scripted` + `demo-rehearsal.ps1 -Runs 3 -LiveBattery`.
+

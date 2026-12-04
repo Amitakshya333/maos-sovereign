@@ -1,4 +1,5 @@
 use crate::artifacts::ArtifactRegistry;
+use crate::ring::extract::DocExtractor;
 use crate::ring::filehost::{sha256_file, FileHost};
 use crate::ring::fsops::{
     apply_batch, plan_batch, undo_journal, validate_entry_name, Batch, BatchApplyMeta, BatchOpKind,
@@ -7,7 +8,7 @@ use crate::ring::fsops::{
 use crate::ring::mail::{
     build_email_preview, extract_bare_email_from_header, normalize_thread_key, strip_html_to_text,
     wrap_evidence, DraftAttachmentCheck, DraftCheckInput, MailPolicy, MailPolicyConfig, MailReader,
-    MailSearchItem, MailSearchQuery, MailTransport,
+    MailSearchItem, MailSearchQuery, MailTransport, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 use crate::ring::memory::lookup_contacts;
 use crate::ring::policy::{check_pins, vpath_matches_pin};
@@ -20,15 +21,19 @@ use crate::ring::types::{
     VPath,
 };
 use crate::ring::verify::{check_numerals, substitute_facts, VerifierReport};
-use crate::tools::MAX_TOOL_OUTPUT_BYTES;
+use crate::tools::{execute_tool_call_with_evidence, ToolDependencies, MAX_TOOL_OUTPUT_BYTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sovereign_types::ToolCall;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 const MAX_ENUM_HANDLES: usize = 120;
 const MAX_MOVED_IN_RESULT: usize = 20;
+const READ_DOCUMENT_MAX_BYTES: u64 = 20 * 1024 * 1024;
+const READ_DOCUMENT_DEFAULT_CHARS: usize = 3000;
+const DEFAULT_DELEGATION_BOTS: &[&str] = &["analyst", "engineer", "doc-writer", "inspector"];
 
 pub struct RingToolSpec {
     pub name: &'static str,
@@ -46,6 +51,7 @@ pub struct SchemaCtx {
     pub contacts: BTreeMap<String, ContactRecord>,
     pub next_contact_handle: usize,
     pub drafts: Vec<String>,
+    pub allowed_bots: Vec<String>,
 }
 
 impl Default for SchemaCtx {
@@ -65,6 +71,7 @@ impl SchemaCtx {
             contacts: BTreeMap::new(),
             next_contact_handle: 1,
             drafts: Vec::new(),
+            allowed_bots: Vec::new(),
         }
     }
 
@@ -208,6 +215,12 @@ fn sorted_prefixed_handles<V>(map: &BTreeMap<String, V>, prefix: char) -> Option
     )
 }
 
+pub struct DocToolCtx<'a> {
+    pub extractor: Option<&'a dyn DocExtractor>,
+    pub tool_deps: Option<&'a ToolDependencies>,
+    pub allow_vision: bool,
+}
+
 pub struct MailToolCtx<'a> {
     pub mail_config: &'a MailPolicyConfig,
     pub mail_transport: Option<&'a dyn MailTransport>,
@@ -332,10 +345,54 @@ pub static RING_MAIL_TOOLS: &[RingToolSpec] = &[
     },
 ];
 
+pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
+    RingToolSpec {
+        name: "read_document",
+        effect: Effect::Read,
+        schema: schema_read_document,
+    },
+    RingToolSpec {
+        name: "ask_agent",
+        effect: Effect::Meta,
+        schema: schema_ask_agent,
+    },
+    RingToolSpec {
+        name: "notify_user",
+        effect: Effect::Meta,
+        schema: schema_notify_user,
+    },
+    RingToolSpec {
+        name: "kb_search",
+        effect: Effect::Read,
+        schema: schema_kb_search,
+    },
+    RingToolSpec {
+        name: "verify_calculation",
+        effect: Effect::Read,
+        schema: schema_verify_calculation,
+    },
+    RingToolSpec {
+        name: "make_xlsx",
+        effect: Effect::Artifact,
+        schema: schema_make_xlsx,
+    },
+    RingToolSpec {
+        name: "make_docx",
+        effect: Effect::Artifact,
+        schema: schema_make_docx,
+    },
+    RingToolSpec {
+        name: "make_pptx",
+        effect: Effect::Artifact,
+        schema: schema_make_pptx,
+    },
+];
+
 pub fn find_tool(name: &str) -> Option<&'static RingToolSpec> {
     RING_FS_TOOLS
         .iter()
         .chain(RING_MAIL_TOOLS.iter())
+        .chain(RING_DOC_AND_AGENT_TOOLS.iter())
         .find(|t| t.name == name)
 }
 
@@ -589,6 +646,159 @@ fn schema_email_send(ctx: &SchemaCtx) -> Value {
     })
 }
 
+fn schema_read_document(ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["file"],
+        "additionalProperties": false,
+        "properties": {
+            "file": file_ref_schema(ctx),
+            "page": { "type": "integer", "minimum": 1 },
+            "max_chars": { "type": "integer", "minimum": 500, "maximum": 6000 }
+        }
+    })
+}
+
+fn schema_ask_agent(ctx: &SchemaCtx) -> Value {
+    let bot_enum: Vec<Value> = if ctx.allowed_bots.is_empty() {
+        DEFAULT_DELEGATION_BOTS
+            .iter()
+            .map(|b| Value::String((*b).to_owned()))
+            .collect()
+    } else {
+        ctx.allowed_bots
+            .iter()
+            .map(|b| Value::String(b.clone()))
+            .collect()
+    };
+    let inputs_item = file_ref_schema(ctx);
+    json!({
+        "type": "object",
+        "required": ["bot_id", "task"],
+        "additionalProperties": false,
+        "properties": {
+            "bot_id": { "type": "string", "enum": bot_enum },
+            "task": { "type": "string", "minLength": 1, "maxLength": 400 },
+            "inputs": { "type": "array", "maxItems": 10, "items": inputs_item }
+        }
+    })
+}
+
+fn schema_notify_user(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["title"],
+        "additionalProperties": false,
+        "properties": {
+            "title": { "type": "string", "minLength": 1, "maxLength": 60 },
+            "body": { "type": "string", "maxLength": 200 },
+            "level": { "type": "string", "enum": ["info", "success", "warning"] }
+        }
+    })
+}
+
+fn schema_kb_search(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["query"],
+        "additionalProperties": false,
+        "properties": {
+            "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "limit": { "type": "integer", "minimum": 5, "maximum": 8 }
+        }
+    })
+}
+
+fn schema_verify_calculation(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "source_hash", "unit", "expected_count", "expected_sum_squares",
+            "expected_mean_square", "expected_rms", "expected_rounded_rms",
+            "warning_threshold", "critical_threshold", "warning_rows", "critical_rows"
+        ],
+        "additionalProperties": false,
+        "properties": {
+            "csv": { "type": "string" },
+            "csv_path": { "type": "string" },
+            "source_hash": { "type": "string" },
+            "measurement_field": { "type": "string" },
+            "unit": { "type": "string" },
+            "expected_count": { "type": "integer" },
+            "expected_sum_squares": { "type": "number" },
+            "expected_mean_square": { "type": "number" },
+            "expected_rms": { "type": "number" },
+            "expected_rounded_rms": { "type": "number" },
+            "rounding_decimals": { "type": "integer" },
+            "warning_threshold": { "type": "number" },
+            "critical_threshold": { "type": "number" },
+            "warning_rows": { "type": "array", "items": { "type": "integer" } },
+            "critical_rows": { "type": "array", "items": { "type": "integer" } }
+        }
+    })
+}
+
+fn schema_make_xlsx(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["sheet_name", "headers", "rows"],
+        "additionalProperties": false,
+        "properties": {
+            "filename": { "type": "string" },
+            "sheet_name": { "type": "string" },
+            "headers": { "type": "array", "items": { "type": "string" } },
+            "rows": { "type": "array", "items": { "type": "array" } }
+        }
+    })
+}
+
+fn schema_make_docx(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["title", "sections"],
+        "additionalProperties": false,
+        "properties": {
+            "filename": { "type": "string" },
+            "title": { "type": "string" },
+            "subtitle": { "type": "string" },
+            "sections": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["heading", "paragraphs"],
+                    "properties": {
+                        "heading": { "type": "string" },
+                        "paragraphs": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn schema_make_pptx(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["deck_title", "slides"],
+        "additionalProperties": false,
+        "properties": {
+            "filename": { "type": "string" },
+            "deck_title": { "type": "string" },
+            "slides": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["title", "bullets"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "bullets": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListDirArgs {
@@ -668,7 +878,7 @@ pub async fn preview(
     args: Value,
     ctx: &mut ToolRunCtx<'_>,
 ) -> RingResult<PreviewOutcome> {
-    preview_with_mail(name, args, ctx, None).await
+    preview_with_extra(name, args, ctx, None, None).await
 }
 
 pub async fn preview_with_mail(
@@ -677,9 +887,20 @@ pub async fn preview_with_mail(
     ctx: &mut ToolRunCtx<'_>,
     mail_ctx: Option<&MailToolCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
+    preview_with_extra(name, args, ctx, mail_ctx, None).await
+}
+
+pub async fn preview_with_extra(
+    name: &str,
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
     match name {
         "list_dir" => preview_list_dir(args, ctx).await,
         "search_files" => preview_search_files(args, ctx).await,
+        "read_document" => preview_read_document(args, ctx, doc_ctx).await,
         "move_files" => preview_move_or_copy(args, ctx, BatchOpKind::Move).await,
         "copy_files" => preview_move_or_copy(args, ctx, BatchOpKind::Copy).await,
         "rename_files" => preview_rename_files(args, ctx).await,
@@ -691,6 +912,13 @@ pub async fn preview_with_mail(
         "contacts_lookup" => preview_contacts_lookup(args, ctx).await,
         "email_draft" => preview_email_draft(args, ctx, mail_ctx).await,
         "email_send" => preview_email_send(args, ctx, mail_ctx).await,
+        "notify_user" => preview_notify_user(args).await,
+        "kb_search" | "verify_calculation" | "make_xlsx" | "make_docx" | "make_pptx" => {
+            preview_reused_tool(name, args, ctx, doc_ctx).await
+        }
+        "ask_agent" => Err(RingError::internal(
+            "ask_agent must be dispatched through RingRuntime delegation",
+        )),
         other => Err(RingError::invalid_input(format!(
             "unknown ring tool '{other}'"
         ))),
@@ -1803,4 +2031,182 @@ pub fn recheck_and_prepare_edited_draft(
     let verifier = check_numerals(&format!("{new_subj}\n{new_body}"), evidence);
     let policy = MailPolicy::recheck_edited_text(&new_subj, &new_body, &verifier)?;
     Ok((new_subj, new_body, verifier, policy))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadDocumentArgs {
+    file: FileRef,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+async fn preview_read_document(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: ReadDocumentArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let dctx = doc_ctx
+        .ok_or_else(|| RingError::new("unavailable", "document extractor context unavailable"))?;
+    let extractor = dctx
+        .extractor
+        .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
+
+    let (_, vp) = resolve_file_ref(&parsed.file, ctx)?;
+    let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+    let extracted = extractor
+        .extract_for_agent(bytes, &name, dctx.allow_vision)
+        .await?;
+
+    let page_count = extracted.pages.len();
+    let selected_raw = match parsed.page {
+        Some(p) => {
+            if p == 0 || p > page_count {
+                return Err(RingError::invalid_input(format!(
+                    "requested page {p} out of range (1..={page_count})"
+                )));
+            }
+            extracted.pages[p - 1].clone()
+        }
+        None => extracted.pages.join("\n\n"),
+    };
+
+    let cap = parsed
+        .max_chars
+        .unwrap_or(READ_DOCUMENT_DEFAULT_CHARS)
+        .clamp(500, 6000);
+    let total_chars = selected_raw.chars().count();
+    let clipped: String = if total_chars > cap {
+        selected_raw.chars().take(cap).collect()
+    } else {
+        selected_raw
+    };
+    let truncated = extracted.truncated || total_chars > cap;
+    let wrapped = wrap_evidence(&clipped);
+
+    let taint_added = vec![Taint {
+        level: TaintLevel::Content,
+        source: TaintSource::File,
+        source_ref: vp.as_str().to_owned(),
+        step_id: ctx.step_id.to_owned(),
+    }];
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "file": vp.as_str(),
+            "kind": extracted.kind,
+            "pages": page_count,
+            "text": wrapped,
+            "truncated": truncated,
+            "requires_review": extracted.requires_review,
+        }),
+        taint_added,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotifyUserArgs {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default = "default_notify_level")]
+    level: String,
+}
+
+fn default_notify_level() -> String {
+    "info".to_owned()
+}
+
+async fn preview_notify_user(args: Value) -> RingResult<PreviewOutcome> {
+    let parsed: NotifyUserArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let title = parsed.title.trim();
+    if title.is_empty() || title.chars().count() > 60 {
+        return Err(RingError::invalid_input(
+            "notify_user title must be 1..=60 chars",
+        ));
+    }
+    if parsed.body.chars().count() > 200 {
+        return Err(RingError::invalid_input(
+            "notify_user body exceeds 200 chars",
+        ));
+    }
+    if !matches!(parsed.level.as_str(), "info" | "success" | "warning") {
+        return Err(RingError::invalid_input(format!(
+            "invalid notify_user level '{}'",
+            parsed.level
+        )));
+    }
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "title": title,
+            "body": parsed.body,
+            "level": parsed.level,
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+async fn preview_reused_tool(
+    name: &str,
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let deps = doc_ctx
+        .and_then(|d| d.tool_deps)
+        .ok_or_else(|| RingError::new("unavailable", "daemon tool dependencies unavailable"))?;
+
+    let call = ToolCall {
+        id: format!("ring_{name}_{}", &ctx.step_id),
+        name: name.to_owned(),
+        arguments: args.clone(),
+    };
+    let res = execute_tool_call_with_evidence(deps, &call, None)
+        .await
+        .map_err(RingError::from)?;
+
+    let raw_trimmed = res
+        .output
+        .trim()
+        .strip_prefix(EVIDENCE_PREFIX)
+        .and_then(|s| s.strip_suffix(EVIDENCE_SUFFIX))
+        .unwrap_or(res.output.trim())
+        .trim();
+
+    let mut value = serde_json::from_str::<Value>(raw_trimmed)
+        .unwrap_or_else(|_| json!({ "ok": res.ok, "text": res.output }));
+    if let Some(obj) = value.as_object_mut() {
+        obj.entry("ok".to_owned()).or_insert(Value::Bool(res.ok));
+        if !res.artifacts.is_empty() {
+            let arts = serde_json::to_value(&res.artifacts).unwrap_or_else(|_| json!([]));
+            obj.insert("created_artifacts".into(), arts);
+        }
+    }
+
+    let taint_added = if name == "kb_search" {
+        let q = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("kb")
+            .to_owned();
+        vec![Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::Kb,
+            source_ref: q,
+            step_id: ctx.step_id.to_owned(),
+        }]
+    } else {
+        Vec::new()
+    };
+
+    Ok(PreviewOutcome::Result { value, taint_added })
 }
