@@ -1,9 +1,12 @@
+use crate::ring_cli::{format_email_preview, format_file_ops_preview, format_plan_line};
 use crate::tui::state::{
-    format_role_tag, sanitize_terminal_text, ApprovalCardState, InputOverlay, SystemLevel,
-    TranscriptEntry, TuiState, TuiTab,
+    format_role_tag, is_ring_strict_approval, sanitize_multiline_text, sanitize_terminal_text,
+    ApprovalCardState, InputOverlay, RingTabState, SystemLevel, TranscriptEntry, TuiState, TuiTab,
 };
+use sovereign_agent::ring::{FileOpsPreview, StepStatus, Tier};
 use sovereign_safety::AuditVerifyStatus;
 use sovereign_types::{ArtifactKind, NetStatus};
+use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +365,7 @@ pub fn render_frame(state: &mut TuiState, caps: TerminalCaps) -> String {
         TuiTab::Models => render_models_tab(state, &mut main_lines, main_w, body_rows, &p, &b),
         TuiTab::Monitor => render_monitor_tab(state, &mut main_lines, main_w, body_rows, &p, &b),
         TuiTab::Audit => render_audit_tab(state, &mut main_lines, main_w, body_rows, &p, &b),
+        TuiTab::Ring => render_ring_tab(state, &mut main_lines, main_w, body_rows, &p, &b),
     }
 
     if rail_w > 0 {
@@ -390,8 +394,13 @@ pub fn render_frame(state: &mut TuiState, caps: TerminalCaps) -> String {
     }
     if show_global_approval_bar {
         let top = &state.pending_approvals[0];
+        let hint = if is_ring_strict_approval(top) {
+            "type /send in [8] Ring  Ctrl+N Deny  or [3] Approvals"
+        } else {
+            "Ctrl+Y Allow  Ctrl+N Deny  or [3] Approvals"
+        };
         let alert = format!(
-            "{} APPROVAL PENDING: {} ({}) {} Ctrl+Y Allow  Ctrl+N Deny  or [3] Approvals",
+            "{} APPROVAL PENDING: {} ({}) {} {hint}",
             p.amber("[!]"),
             p.bold_white(&sanitize_terminal_text(&top.tool)),
             p.muted(&sanitize_terminal_text(&top.id)),
@@ -469,8 +478,9 @@ fn build_header_telemetry(state: &TuiState, p: &Palette, sep: &str) -> String {
 }
 
 fn render_compact_tab_strip(state: &TuiState, p: &Palette) -> String {
-    TuiTab::ALL
-        .iter()
+    state
+        .visible_tabs()
+        .into_iter()
         .map(|tab| {
             let label = match tab {
                 TuiTab::Approvals if !state.pending_approvals.is_empty() => {
@@ -481,9 +491,12 @@ fn render_compact_tab_strip(state: &TuiState, p: &Palette) -> String {
                         state.pending_approvals.len()
                     )
                 }
+                TuiTab::Ring if state.ring.running => {
+                    format!("{}:{}*", tab.number(), tab.label())
+                }
                 _ => format!("{}:{}", tab.number(), tab.label()),
             };
-            if *tab == state.active_tab {
+            if tab == state.active_tab {
                 p.selected_row(&format!(" [{label}] "))
             } else {
                 p.muted(&format!(" [{label}]"))
@@ -506,7 +519,7 @@ fn render_right_rail(
     }
     rows[0] = p.muted("MISSION EXPLORER");
 
-    for (idx, tab) in TuiTab::ALL.iter().enumerate() {
+    for (idx, tab) in state.visible_tabs().into_iter().enumerate() {
         let row_idx = 2 + idx;
         if row_idx >= body_rows {
             break;
@@ -533,18 +546,29 @@ fn render_right_rail(
                 None => "-".to_owned(),
             },
             TuiTab::Audit => format!("{}", state.audit_events.len()),
+            TuiTab::Ring => {
+                if state.ring.running {
+                    "RUN".to_owned()
+                } else if state.ring.pending_approval.is_some() {
+                    "!".to_owned()
+                } else {
+                    format!("{}", state.ring.undo_journals.len())
+                }
+            }
         };
         let gap = rail_w
             .saturating_sub(visible_width(&left))
             .saturating_sub(visible_width(&right))
             .saturating_sub(1);
         let combined = format!("{left}{} {right}", " ".repeat(gap));
-        rows[row_idx] = if *tab == state.active_tab {
+        rows[row_idx] = if tab == state.active_tab {
             p.selected_row(&fit_line(&combined, rail_w, b.ellipsis))
-        } else if *tab == TuiTab::Approvals && !state.pending_approvals.is_empty() {
+        } else if (tab == TuiTab::Approvals && !state.pending_approvals.is_empty())
+            || (tab == TuiTab::Ring && state.ring.pending_approval.is_some())
+        {
             format!(
                 "{}{}{}",
-                p.silver(&left),
+                p.amber(&left),
                 " ".repeat(gap + 1),
                 p.amber(&right)
             )
@@ -822,24 +846,42 @@ fn render_chat_tab(
             state.attachments.join(", ")
         )));
     }
+    let placeholder = if state.chat_streaming {
+        p.amber("Streaming... (Esc or /cancel to abort, Ctrl+Y/N for approvals)")
+    } else {
+        p.muted("Ask a question, request xlsx/docx/pptx, or type /help...")
+    };
+    render_prompt_box(
+        out,
+        w,
+        p,
+        b,
+        &state.selected_bot_id,
+        &state.prompt_input,
+        &placeholder,
+    );
+}
+
+/// Shared bottom prompt-box renderer reused by Chat and Ring tabs.
+fn render_prompt_box(
+    out: &mut Vec<String>,
+    w: usize,
+    p: &Palette,
+    b: &BoxChars,
+    badge: &str,
+    input: &str,
+    placeholder_styled: &str,
+) {
     out.push(p.border(&b.h.repeat(w)));
     let box_w = w.max(12);
     let inner_w = box_w.saturating_sub(4);
-    let prefix = format!(
-        "{} {} ",
-        p.cyan(&format!("[{}]", state.selected_bot_id)),
-        p.bold_white(">")
-    );
+    let prefix = format!("{} {} ", p.cyan(&format!("[{badge}]")), p.bold_white(">"));
     let prefix_w = visible_width(&prefix);
     let avail_input = inner_w.saturating_sub(prefix_w + 2);
-    let input_view = if state.prompt_input.is_empty() {
-        if state.chat_streaming {
-            p.amber("Streaming... (Esc or /cancel to abort, Ctrl+Y/N for approvals)")
-        } else {
-            p.muted("Ask a question, request xlsx/docx/pptx, or type /help...")
-        }
+    let input_view = if input.is_empty() {
+        placeholder_styled.to_owned()
     } else {
-        let tail = tail_fit(&state.prompt_input, avail_input);
+        let tail = tail_fit(input, avail_input);
         format!("{}{}", p.white(&tail), p.bold_white("_"))
     };
     let prompt_row = format!(
@@ -851,6 +893,316 @@ fn render_chat_tab(
     out.push(p.cyan(&format!("{}{}{}", b.tl, b.h.repeat(box_w - 2), b.tr)));
     out.push(prompt_row);
     out.push(p.cyan(&format!("{}{}{}", b.bl, b.h.repeat(box_w - 2), b.br)));
+}
+
+/// Render the Ring tab (left 60% plan checklist + feed, right 40% approval/result/undo, bottom prompt).
+fn render_ring_tab(
+    state: &mut TuiState,
+    out: &mut Vec<String>,
+    w: usize,
+    body_rows: usize,
+    p: &Palette,
+    b: &BoxChars,
+) {
+    let viewport_rows = body_rows.saturating_sub(4).max(1);
+    let two_col = w >= 64;
+    let left_w = if two_col { ((w * 3) / 5).max(30) } else { w };
+    let right_w = if two_col {
+        w.saturating_sub(left_w + 3).max(16)
+    } else {
+        0
+    };
+
+    let mut left_rows = render_ring_left_pane(&mut state.ring, left_w, viewport_rows, p, b);
+    left_rows.resize(viewport_rows, String::new());
+
+    if two_col {
+        let mut right_rows = render_ring_right_pane(&state.ring, right_w, viewport_rows, p, b);
+        right_rows.resize(viewport_rows, String::new());
+        for row in 0..viewport_rows {
+            out.push(format!(
+                "{} {} {}",
+                fit_line(&left_rows[row], left_w, b.ellipsis),
+                p.border(b.v),
+                fit_line(&right_rows[row], right_w, b.ellipsis)
+            ));
+        }
+    } else {
+        for left_line in left_rows.iter().take(viewport_rows) {
+            out.push(fit_line(left_line, w, b.ellipsis));
+        }
+    }
+
+    let badge = if state.ring.dry_run {
+        "ring:DRY"
+    } else {
+        "ring"
+    };
+    let placeholder = if !state.ring.enabled {
+        p.muted("Ring mode disabled ([ring] enabled = false in daemon config)...")
+    } else if state.ring.running {
+        p.amber("Ring run active... (Ctrl+X cancel, Ctrl+Y/N or /send for approval)")
+    } else {
+        p.muted("Give Ring a multi-step goal, u undo newest, or /dry /undo /resume...")
+    };
+    render_prompt_box(out, w, p, b, badge, &state.prompt_input, &placeholder);
+}
+
+fn render_ring_left_pane(
+    ring: &mut RingTabState,
+    w: usize,
+    viewport_rows: usize,
+    p: &Palette,
+    b: &BoxChars,
+) -> Vec<String> {
+    let mut fixed = Vec::new();
+    let mode_tag = if ring.dry_run {
+        p.amber("DRY-RUN")
+    } else if ring.running {
+        p.amber("RUNNING")
+    } else if !ring.enabled {
+        p.muted("DISABLED")
+    } else if ring.done_status.is_some() {
+        p.green("DONE")
+    } else {
+        p.muted("IDLE")
+    };
+    let route_label = ring
+        .route_line
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .unwrap_or_else(|| "ready".to_owned());
+    fixed.push(fit_line(
+        &format!(
+            " {} [{}]  {}",
+            p.bold_white("RING"),
+            mode_tag,
+            p.muted(&route_label)
+        ),
+        w,
+        b.ellipsis,
+    ));
+    fixed.push(p.border(&b.h.repeat(w)));
+
+    if !ring.enabled {
+        fixed.push(fit_line(
+            &p.muted(" Ring is disabled in daemon config ([ring] enabled = false)."),
+            w,
+            b.ellipsis,
+        ));
+        return fixed;
+    }
+
+    if let Some(plan) = &ring.plan {
+        let max_plan_rows = (viewport_rows / 2).max(3);
+        fixed.push(p.silver(&format!(" Plan ({} steps):", plan.steps.len())));
+        for (idx, step) in plan.steps.iter().enumerate() {
+            if fixed.len() + 1 >= max_plan_rows && idx + 1 < plan.steps.len() {
+                fixed.push(p.muted(&format!("  … {} more steps", plan.steps.len() - idx)));
+                break;
+            }
+            let line = format_plan_line(idx + 1, step);
+            let styled = match step.status {
+                StepStatus::Done => p.green(&line),
+                StepStatus::Failed | StepStatus::Denied => p.red(&line),
+                StepStatus::Running | StepStatus::WaitingApproval => p.amber(&line),
+                StepStatus::Skipped | StepStatus::SkippedDryRun => p.muted(&line),
+                StepStatus::Pending => p.silver(&line),
+            };
+            fixed.push(fit_line(&format!(" {styled}"), w, b.ellipsis));
+        }
+        fixed.push(p.border(&b.h.repeat(w)));
+    }
+
+    let feed_viewport = viewport_rows.saturating_sub(fixed.len());
+    if feed_viewport == 0 {
+        return fixed;
+    }
+
+    let content_w = w.saturating_sub(2).max(12);
+    let mut feed_rows = Vec::new();
+    for item in &ring.feed {
+        for line in wrap_plain_text(&sanitize_multiline_text(&item.text), content_w) {
+            feed_rows.push(format!(" {}", p.level(item.level, &line)));
+        }
+    }
+    if !ring.prose_buf.is_empty() {
+        for raw_line in sanitize_multiline_text(&ring.prose_buf).lines() {
+            for wrapped in wrap_plain_text(raw_line, content_w) {
+                feed_rows.push(format!(" {}", p.white(&wrapped)));
+            }
+        }
+    }
+    if feed_rows.is_empty() && ring.plan.is_none() {
+        feed_rows.push(format!(
+            " {}",
+            p.muted("Type a goal (e.g. \"Organize downloads\") or /ring <prompt>.")
+        ));
+    }
+
+    ring.last_viewport_rows = feed_viewport;
+    ring.last_total_rows = feed_rows.len();
+    let max_scroll = feed_rows.len().saturating_sub(feed_viewport);
+    if ring.scroll_from_bottom > max_scroll {
+        ring.scroll_from_bottom = max_scroll;
+    }
+    let end = feed_rows.len().saturating_sub(ring.scroll_from_bottom);
+    let start = end.saturating_sub(feed_viewport);
+    fixed.extend_from_slice(&feed_rows[start..end]);
+    if ring.scroll_from_bottom > 0 && fixed.len() > 2 {
+        let last = fixed.len() - 1;
+        fixed[last] = p.amber(&format!(
+            "  [scrolled +{} lines — PgDn / End for bottom]",
+            ring.scroll_from_bottom
+        ));
+    }
+    fixed
+}
+
+fn render_ring_right_pane(
+    ring: &RingTabState,
+    w: usize,
+    viewport_rows: usize,
+    p: &Palette,
+    b: &BoxChars,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let content_w = w.saturating_sub(2).max(12);
+
+    if let Some(pending) = &ring.pending_approval {
+        let is_strict = pending.tier == Tier::Strict;
+        let hdr = if is_strict {
+            p.red("APPROVAL (STRICT — type /send)")
+        } else {
+            p.amber("APPROVAL (CONFIRM — Ctrl+Y/N)")
+        };
+        out.push(fit_line(&format!(" {hdr}"), w, b.ellipsis));
+        out.push(p.border(&b.h.repeat(w)));
+        out.push(fit_line(
+            &format!(
+                " {}  {}",
+                p.bold_white(&sanitize_terminal_text(&pending.tool)),
+                p.muted(&sanitize_terminal_text(&pending.id))
+            ),
+            w,
+            b.ellipsis,
+        ));
+        for line in wrap_plain_text(&sanitize_terminal_text(&pending.summary), content_w) {
+            out.push(fit_line(&format!(" {}", p.silver(&line)), w, b.ellipsis));
+        }
+
+        let preview_text = format_ring_preview_text(pending);
+        for raw_line in sanitize_multiline_text(&preview_text).lines() {
+            if out.len() + 2 >= viewport_rows {
+                out.push(fit_line(&p.muted("  … preview truncated"), w, b.ellipsis));
+                break;
+            }
+            for wrapped in wrap_plain_text(raw_line, content_w) {
+                out.push(fit_line(&format!(" {}", p.silver(&wrapped)), w, b.ellipsis));
+            }
+        }
+        return out;
+    }
+
+    out.push(fit_line(
+        &format!(" {}", p.muted("RESULT & UNDO")),
+        w,
+        b.ellipsis,
+    ));
+    out.push(p.border(&b.h.repeat(w)));
+
+    if let Some(status) = &ring.done_status {
+        out.push(fit_line(
+            &format!(" Status: {}", p.bold_white(&sanitize_terminal_text(status))),
+            w,
+            b.ellipsis,
+        ));
+    }
+    if let Some(summary) = &ring.done_summary {
+        for raw_line in sanitize_multiline_text(summary).lines() {
+            for wrapped in wrap_plain_text(raw_line, content_w) {
+                if out.len() + 3 >= viewport_rows {
+                    break;
+                }
+                out.push(fit_line(&format!(" {}", p.white(&wrapped)), w, b.ellipsis));
+            }
+        }
+    }
+    if !ring.done_remaining.is_empty() && out.len() + 2 < viewport_rows {
+        out.push(fit_line(
+            &format!(" {}", p.amber("not done:")),
+            w,
+            b.ellipsis,
+        ));
+        for rem in &ring.done_remaining {
+            if out.len() + 2 >= viewport_rows {
+                break;
+            }
+            out.push(fit_line(
+                &format!("  - {}", sanitize_terminal_text(rem)),
+                w,
+                b.ellipsis,
+            ));
+        }
+    }
+
+    if out.len() + 2 < viewport_rows {
+        out.push(fit_line(
+            &format!(
+                " {}",
+                p.muted(&format!("Undoable ({}):", ring.undo_journals.len()))
+            ),
+            w,
+            b.ellipsis,
+        ));
+        if ring.undo_journals.is_empty() {
+            out.push(fit_line(&format!("  {}", p.muted("none")), w, b.ellipsis));
+        } else {
+            for j in &ring.undo_journals {
+                if out.len() >= viewport_rows {
+                    break;
+                }
+                let line = format!(
+                    "  {} · {} ({})",
+                    sanitize_terminal_text(&j.journal_id),
+                    sanitize_terminal_text(&j.label),
+                    j.op_count
+                );
+                out.push(fit_line(&p.silver(&line), w, b.ellipsis));
+            }
+        }
+    }
+    out
+}
+
+fn format_ring_preview_text(pending: &crate::tui::client::RingApprovalPayload) -> String {
+    let kind = pending
+        .preview
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match kind {
+        "file_ops" => {
+            if let Ok(fp) = serde_json::from_value::<FileOpsPreview>(pending.preview.clone()) {
+                return format_file_ops_preview(&fp, false, &HashSet::new());
+            }
+        }
+        "email" => return format_email_preview(&pending.preview),
+        "memory" => {
+            let k = pending.preview["mem_kind"].as_str().unwrap_or("");
+            let key = pending.preview["key"].as_str().unwrap_or("");
+            let val = pending.preview["value"].as_str().unwrap_or("");
+            return format!("kind: {k}\nkey:  {key}\nval:  {val}");
+        }
+        "undo" => {
+            let jid = pending.preview["journal_id"].as_str().unwrap_or("");
+            let ops = pending.preview["op_count"].as_u64().unwrap_or(0);
+            let label = pending.preview["label"].as_str().unwrap_or("");
+            return format!("journal: {jid}\nops:     {ops}\nlabel:   {label}");
+        }
+        _ => {}
+    }
+    serde_json::to_string_pretty(&pending.preview).unwrap_or_else(|_| pending.summary.clone())
 }
 
 fn render_transcript_entry(
@@ -1155,13 +1507,19 @@ fn render_approvals_tab(
             }
             let selected = idx == state.approval_selected;
             let submitting = state.submitting_approvals.contains(&item.id);
+            let strict_note = if is_ring_strict_approval(item) {
+                " [STRICT: type /send in [8] Ring; y disabled]"
+            } else {
+                ""
+            };
             let head = format!(
-                " {} {}  tool={}  risk={}{}",
+                " {} {}  tool={}  risk={}{}{}",
                 if selected { ">" } else { " " },
                 sanitize_terminal_text(&item.id),
                 sanitize_terminal_text(&item.tool),
                 sanitize_terminal_text(&item.risk),
-                if submitting { " [SUBMITTING]" } else { "" }
+                if submitting { " [SUBMITTING]" } else { "" },
+                strict_note
             );
             out.push(if selected {
                 p.selected_row(&fit_line(&head, w, b.ellipsis))
@@ -1549,9 +1907,24 @@ fn render_hotkey_footer(state: &TuiState, p: &Palette) -> String {
             ("/help", "Commands"),
             ("Ctrl+C", "Quit"),
         ]
+    } else if state.active_tab == TuiTab::Ring {
+        vec![
+            ("Enter", "Run"),
+            ("Ctrl+X", "Cancel"),
+            ("u", "Undo"),
+            ("PgUp/Dn", "Scroll"),
+            ("/send", "Strict Email"),
+            ("Ctrl+Y/N", "Confirm"),
+            ("Ctrl+C", "Quit"),
+        ]
     } else {
+        let tab_range = if state.ring.enabled {
+            "Tab/1-8"
+        } else {
+            "Tab/1-7"
+        };
         let mut base = vec![
-            ("Tab/1-7", "View"),
+            (tab_range, "View"),
             ("/", "Prompt"),
             ("B", "Bot"),
             ("R", "Refresh"),

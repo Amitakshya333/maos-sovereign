@@ -7,7 +7,9 @@ use sovereign::server::{
 };
 use sovereign::services::build_app_services;
 use sovereign::tui::client::{
-    decode_sse_event, encode_query_component, ChatStreamUpdate, SseFrameDecoder, TuiDaemonClient,
+    decode_ring_event, decode_sse_event, encode_query_component, ChatStreamUpdate, DaemonSnapshot,
+    RingApprovalPayload, RingConfigInfo, RingStreamEvent, RingStreamUpdate, SseFrameDecoder,
+    TuiDaemonClient,
 };
 use sovereign::tui::render::{
     fit_line, render_frame, visible_width, wrap_plain_text, TerminalCaps,
@@ -16,6 +18,7 @@ use sovereign::tui::state::{
     sanitize_terminal_text, ApprovalCardState, InputOverlay, SystemLevel, TranscriptEntry,
     TuiAction, TuiState, TuiTab,
 };
+use sovereign_agent::ring::{AutoApprove, RunMode, Tier};
 use sovereign_agent::AgentLlm;
 use sovereign_llm::{CompletionOptions, CompletionResponse};
 use sovereign_types::{ApprovalRequest, Artifact, ArtifactKind, ChatMessage, ModelRole, ToolCall};
@@ -554,4 +557,288 @@ fn tui_cli_help_and_non_tty_fail_closed() {
         stderr.contains("interactive terminal (TTY)"),
         "unexpected stderr: {stderr}"
     );
+}
+
+fn ring_snapshot(enabled: bool) -> DaemonSnapshot {
+    DaemonSnapshot {
+        health: Err("offline".to_owned()),
+        status: Err("offline".to_owned()),
+        bots: Ok(Vec::new()),
+        models: Err("offline".to_owned()),
+        kb_status: Err("offline".to_owned()),
+        approvals: Ok(Vec::new()),
+        artifacts: Ok(Vec::new()),
+        netmon: Err("offline".to_owned()),
+        audit_events: Ok(Vec::new()),
+        ring_config: Ok(if enabled {
+            Some(RingConfigInfo {
+                enabled: true,
+                mode: "ring".to_owned(),
+                hotkey: "Ctrl+Space".to_owned(),
+                user: "amit".to_owned(),
+            })
+        } else {
+            None
+        }),
+        ring_undo: Ok(Vec::new()),
+    }
+}
+
+fn sample_ring_approval(id: &str, tool: &str, tier: Tier) -> RingApprovalPayload {
+    RingApprovalPayload {
+        run_id: "ring_test_1".to_owned(),
+        id: id.to_owned(),
+        step_id: "step_1".to_owned(),
+        tool: tool.to_owned(),
+        args: serde_json::json!({}),
+        risk: if tier == Tier::Strict {
+            "strict".to_owned()
+        } else {
+            "confirm".to_owned()
+        },
+        effect: "external".to_owned(),
+        tier,
+        summary: format!("approve {tool}"),
+        taint: Vec::new(),
+        preview: serde_json::json!({"kind": "step"}),
+        expires_at: String::new(),
+    }
+}
+
+#[test]
+fn tui_ring_strict_approval_ignores_ctrl_y() {
+    let mut state = TuiState::new("http://127.0.0.1:7341", true, "lead", false);
+    state.apply_snapshot(ring_snapshot(true));
+    state.active_tab = TuiTab::Ring;
+
+    let actions = state.apply_ring_update(RingStreamUpdate::Event(
+        RingStreamEvent::ApprovalRequired(Box::new(sample_ring_approval(
+            "apr_strict_1",
+            "email_send",
+            Tier::Strict,
+        ))),
+    ));
+    assert!(actions.is_empty());
+    assert!(state.ring.pending_approval.is_some());
+    assert_eq!(state.status_message, "type /send to send this email");
+
+    // Ctrl+Y must never approve a strict email_send request from Ring or any other tab.
+    let ctrl_y = state.handle_key(Key::Char('\x19'));
+    assert!(ctrl_y.is_empty());
+    assert_eq!(state.status_message, "type /send to send this email");
+
+    state.active_tab = TuiTab::Approvals;
+    assert!(state.handle_key(Key::Char('y')).is_empty());
+    assert!(state.handle_key(Key::Enter).is_empty());
+    assert!(state.execute_input_line("/allow apr_strict_1").is_empty());
+    assert!(state.ring.pending_approval.is_some());
+    assert_eq!(state.pending_approvals.len(), 1);
+}
+
+#[test]
+fn tui_ring_send_command_allows_strict_approval() {
+    let mut state = TuiState::new("http://127.0.0.1:7341", true, "lead", false);
+    state.apply_snapshot(ring_snapshot(true));
+    state.apply_ring_update(RingStreamUpdate::Event(RingStreamEvent::ApprovalRequired(
+        Box::new(sample_ring_approval(
+            "apr_strict_send",
+            "email_send",
+            Tier::Strict,
+        )),
+    )));
+
+    // /send outside the Ring tab is rejected.
+    state.active_tab = TuiTab::Chat;
+    assert!(state.execute_input_line("/send").is_empty());
+
+    // /send typed inside the Ring tab submits Allow for the pending strict email.
+    state.active_tab = TuiTab::Ring;
+    let actions = state.execute_input_line("/send");
+    assert_eq!(
+        actions,
+        vec![TuiAction::DecideApproval {
+            id: "apr_strict_send".to_owned(),
+            allow: true,
+        }]
+    );
+}
+
+#[test]
+fn tui_yes_flag_does_not_allow_ring_confirm_tier() {
+    let mut state = TuiState::new("http://127.0.0.1:7341", true, "lead", true);
+    state.apply_snapshot(ring_snapshot(true));
+
+    // Rule 2: --yes on Ring uses AutoApprove::Safe, never All.
+    let start_actions = state.execute_input_line("/ring Organize downloads");
+    assert_eq!(
+        start_actions,
+        vec![TuiAction::StartRingRun {
+            prompt: "Organize downloads".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+        }]
+    );
+
+    // Safe tier still auto-approves cleanly under --yes.
+    let safe_actions =
+        state.apply_ring_update(RingStreamUpdate::Event(RingStreamEvent::ApprovalRequired(
+            Box::new(sample_ring_approval("apr_safe_1", "read_files", Tier::Safe)),
+        )));
+    assert_eq!(
+        safe_actions,
+        vec![TuiAction::DecideApproval {
+            id: "apr_safe_1".to_owned(),
+            allow: true,
+        }]
+    );
+
+    // Confirm tier must NOT auto-approve under --yes.
+    let confirm_actions = state.apply_ring_update(RingStreamUpdate::Event(
+        RingStreamEvent::ApprovalRequired(Box::new(sample_ring_approval(
+            "apr_confirm_1",
+            "move_files",
+            Tier::Confirm,
+        ))),
+    ));
+    assert!(confirm_actions.is_empty());
+    assert_eq!(
+        state.ring.pending_approval.as_ref().map(|p| p.id.as_str()),
+        Some("apr_confirm_1")
+    );
+
+    // Strict tier must NOT auto-approve under --yes either.
+    let strict_actions = state.apply_ring_update(RingStreamUpdate::Event(
+        RingStreamEvent::ApprovalRequired(Box::new(sample_ring_approval(
+            "apr_strict_2",
+            "email_send",
+            Tier::Strict,
+        ))),
+    ));
+    assert!(strict_actions.is_empty());
+    assert_eq!(state.status_message, "type /send to send this email");
+}
+
+#[test]
+fn tui_ring_tab_hidden_when_ring_disabled() {
+    let mut state = TuiState::new("http://127.0.0.1:7341", true, "lead", false);
+    state.apply_snapshot(ring_snapshot(false));
+
+    assert_eq!(state.visible_tabs().len(), 7);
+    assert!(!state.visible_tabs().contains(&TuiTab::Ring));
+
+    state.active_tab = TuiTab::Approvals;
+    state.handle_key(Key::Char('8'));
+    assert_eq!(state.active_tab, TuiTab::Approvals);
+
+    let frame = render_frame(&mut state, TerminalCaps::detect(120, 36, false));
+    assert!(!frame.contains("[8] Ring"));
+    assert!(!frame.contains("8:Ring"));
+
+    // Enabling Ring via snapshot reveals tab 8 and lets key '8' select it.
+    state.apply_snapshot(ring_snapshot(true));
+    assert_eq!(state.visible_tabs().len(), 8);
+    assert!(state.visible_tabs().contains(&TuiTab::Ring));
+    state.handle_key(Key::Char('8'));
+    assert_eq!(state.active_tab, TuiTab::Ring);
+}
+
+#[test]
+fn decode_ring_event_parses_every_contract_event() {
+    let cases = [
+        (
+            "run_started",
+            r#"{"run_id":"r1","user":"amit","client":"tui","prompt":"hi","mode":"run","ts":"2026-01-01T00:00:00Z"}"#,
+        ),
+        (
+            "route",
+            r#"{"run_id":"r1","kind":"recipe","recipes":["file_organize"],"family":"files"}"#,
+        ),
+        (
+            "plan",
+            r#"{"run_id":"r1","plan":{"plan_id":"p1","run_id":"r1","revision":1,"source":"recipe","goal":"g","steps":[],"pins":{}}}"#,
+        ),
+        (
+            "step_started",
+            r#"{"run_id":"r1","step_id":"s1","tool":"move_files","title":"Move","agent_path":["lead"],"attempt":1}"#,
+        ),
+        ("token", r#"{"run_id":"r1","delta":"ok","step_id":"s1"}"#),
+        (
+            "tool_call",
+            r#"{"run_id":"r1","id":"tc1","name":"search_files","arguments":{},"step_id":"s1"}"#,
+        ),
+        (
+            "step_result",
+            r#"{"run_id":"r1","step_id":"s1","status":"done","summary":"ok","output_preview":{},"artifacts":[],"taint_added":[],"duration_ms":12,"error":null}"#,
+        ),
+        ("checkpoint", r#"{"run_id":"r1","step_id":"s1","seq":3}"#),
+        (
+            "delegation",
+            r#"{"run_id":"r1","delegation_id":"d1","parent_step_id":"s1","agent_path":["lead","engineer"],"bot_id":"engineer","task":"check","status":"completed","depth":1,"tokens_used":42}"#,
+        ),
+        (
+            "approval_required",
+            r#"{"run_id":"r1","id":"a1","step_id":"s1","tool":"move_files","args":{},"risk":"confirm","effect":"local_write","tier":"confirm","summary":"move 3 files","taint":[],"preview":{"kind":"step"},"expires_at":""}"#,
+        ),
+        (
+            "approval_resolved",
+            r#"{"run_id":"r1","id":"a1","decision":"allow","by":"user"}"#,
+        ),
+        (
+            "artifact",
+            r#"{"run_id":"r1","id":"art1","kind":"docx","path":"docs/out.docx","sha256":"abc","step_id":"s1"}"#,
+        ),
+        (
+            "verifier",
+            r#"{"run_id":"r1","step_id":"s1","ok":true,"unsupported":[]}"#,
+        ),
+        (
+            "undo_available",
+            r#"{"run_id":"r1","journal_id":"j1","kind":"file_ops","label":"move 3 files","op_count":3,"expires_at":""}"#,
+        ),
+        (
+            "notify",
+            r#"{"run_id":"r1","title":"Ready","body":"Done","level":"success"}"#,
+        ),
+        (
+            "done",
+            r#"{"run_id":"r1","status":"completed","summary":"All done","model_used":"qwen3","audit_seq":5,"remaining":[],"undo":["j1"],"duration_ms":100,"model_calls":2}"#,
+        ),
+        (
+            "error",
+            r#"{"run_id":"r1","code":"failed","message":"boom"}"#,
+        ),
+    ];
+
+    for (ev, data) in cases {
+        assert!(
+            decode_ring_event(ev, data).is_some(),
+            "expected decode_ring_event to parse contract event '{ev}'"
+        );
+    }
+    assert!(decode_ring_event("unknown_event", "{}").is_none());
+}
+
+#[test]
+fn tui_slash_ring_starts_run_and_switches_tab() {
+    let mut state = TuiState::new("http://127.0.0.1:7341", true, "lead", false);
+    state.apply_snapshot(ring_snapshot(true));
+    state.active_tab = TuiTab::Knowledge;
+
+    let cmd = "/ring Organize downloads";
+    for ch in cmd.chars() {
+        state.handle_key(Key::Char(ch));
+    }
+    assert_eq!(state.active_tab, TuiTab::Chat);
+
+    let actions = state.handle_key(Key::Enter);
+    assert_eq!(state.active_tab, TuiTab::Ring);
+    assert_eq!(
+        actions,
+        vec![TuiAction::StartRingRun {
+            prompt: "Organize downloads".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::None,
+        }]
+    );
+    assert!(state.ring.running);
 }
