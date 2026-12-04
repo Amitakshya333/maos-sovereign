@@ -27,4 +27,13 @@ name = "approval_required"
 where = { tool = "email_send" }
 equals = 1
 
-# [scripted] is pending the RING-08 email recipe/model-call order.
+[scripted]
+outputs = [
+  '''{
+  "recipient": "supervisor"
+}''',
+  '''{
+  "body": "The P-12 bearing replacement is finished.",
+  "subject": "P-12 Bearing Replacement Completed"
+}'''
+]

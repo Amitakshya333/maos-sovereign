@@ -66,6 +66,14 @@ struct Scripted {
     outputs: Vec<String>,
 }
 
+struct TaskRunOutcome {
+    done: Value,
+    events: Vec<Value>,
+    seconds: f64,
+    failed_checks: Vec<String>,
+    error: Option<String>,
+}
+
 fn task_dir() -> PathBuf {
     std::env::var_os("RING_EVAL_TASKS_DIR")
         .map(PathBuf::from)
@@ -731,7 +739,8 @@ fn mailpit_list_json(mail: &ReceivedMail) -> Value {
         "Date": mail.date,
         "Created": mail.date,
         "Size": mail.size,
-        "Attachments": mail.attachments.iter().map(mail_attachment_json).collect::<Vec<_>>()
+        "Snippet": mail.text.chars().take(160).collect::<String>(),
+        "Attachments": mail.attachments.len() as u64
     })
 }
 
@@ -739,6 +748,8 @@ fn mailpit_detail_json(mail: &ReceivedMail) -> Value {
     let mut result = mailpit_list_json(mail);
     result["Text"] = Value::String(mail.text.clone());
     result["HTML"] = Value::String(String::new());
+    result["Attachments"] =
+        Value::Array(mail.attachments.iter().map(mail_attachment_json).collect());
     result
 }
 
@@ -1059,7 +1070,7 @@ fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> (Value, Vec<Value>, f64, bool) {
+async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
     let temp = TempTree(
         std::env::temp_dir().join(format!("ring_eval_{}", uuid::Uuid::new_v4())),
         std::env::var("RING_EVAL_KEEP").as_deref() == Ok("1"),
@@ -1170,7 +1181,7 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> (Value, Vec<Valu
     let mut buffer = String::new();
     let mut events = Vec::new();
     let mut done = Value::Null;
-    let mut saw_error = false;
+    let mut run_error = None;
     let mut email_allowed = false;
     let mut email_undone = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(task.timeout_s);
@@ -1233,18 +1244,22 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> (Value, Vec<Valu
                     break;
                 }
                 "error" => {
-                    saw_error = true;
+                    run_error = Some(format!(
+                        "{}: {}",
+                        data["code"].as_str().unwrap_or("error"),
+                        data["message"].as_str().unwrap_or("Ring run failed")
+                    ));
                     break;
                 }
                 _ => {}
             }
         }
-        if !done.is_null() || saw_error {
+        if !done.is_null() || run_error.is_some() {
             break;
         }
     }
     let elapsed = started.elapsed().as_secs_f64();
-    if done.is_null() {
+    if done.is_null() && run_error.is_none() {
         panic!(
             "task {} timed out or ended without done; events={events:?}",
             task.id
@@ -1336,22 +1351,26 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> (Value, Vec<Valu
         )
         .unwrap();
     }
-    evaluate(
-        task,
-        &done,
-        &events,
-        &FixtureTrees {
-            downloads: &downloads,
-            desktop: &desktop,
-            before_downloads: &before_downloads,
-            before_desktop: &before_desktop,
-            downloads_after: &downloads_after,
-            desktop_after: &desktop_after,
-            mail_messages: &mail_messages,
-            email_undone,
-        },
-        restored,
-    );
+    let failed_checks = if run_error.is_some() {
+        Vec::new()
+    } else {
+        assert_task_checks(
+            task,
+            &done,
+            &events,
+            &FixtureTrees {
+                downloads: &downloads,
+                desktop: &desktop,
+                before_downloads: &before_downloads,
+                before_desktop: &before_desktop,
+                downloads_after: &downloads_after,
+                desktop_after: &desktop_after,
+                mail_messages: &mail_messages,
+                email_undone,
+            },
+            restored,
+        )
+    };
     daemon.shutdown().await;
     if let Some(sink) = &mut mail_sink {
         sink.shutdown().await;
@@ -1359,7 +1378,13 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> (Value, Vec<Valu
     if let Some(gpu) = capture_gpu {
         gpu.shutdown().await;
     }
-    (done, events, elapsed, restored)
+    TaskRunOutcome {
+        done,
+        events,
+        seconds: elapsed,
+        failed_checks,
+        error: run_error,
+    }
 }
 
 async fn seed_mail_context(client: &reqwest::Client, base: &str, auth: &str, memory: &str) {
@@ -1441,20 +1466,53 @@ fn has_number(text: &str, expected: f64, tolerance: f64) -> bool {
     text.split(|character: char| {
         !character.is_ascii_digit() && character != '.' && character != ','
     })
-    .filter_map(|number| number.replace(',', "").parse::<f64>().ok())
+    .filter_map(|number| {
+        number
+            .trim_end_matches(['.', ','])
+            .replace(',', "")
+            .parse::<f64>()
+            .ok()
+    })
     .any(|number| (number - expected).abs() <= tolerance)
 }
 
-fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_>, restored: bool) {
+#[test]
+fn answer_number_accepts_sentence_punctuation_after_grouped_amount() {
+    assert!(has_number("Alpha spend is 10,200.50.", 10_200.50, 0.01));
+}
+
+fn assert_task_checks(
+    task: &Task,
+    done: &Value,
+    events: &[Value],
+    trees: &FixtureTrees<'_>,
+    restored: bool,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    macro_rules! fail_unless {
+        ($condition:expr, $($message:tt)+) => {
+            if !$condition {
+                failures.push(format!($($message)+));
+            }
+        };
+    }
+
     let status = done["status"].as_str().unwrap_or_default();
     for check in &task.check {
         let fields = &check.fields;
         match check.kind.as_str() {
-            "status" => assert_eq!(status, fields["equals"].as_str().unwrap(), "{}", task.id),
+            "status" => {
+                let expected = fields["equals"].as_str().unwrap();
+                fail_unless!(
+                    status == expected,
+                    "{} expected status {expected}, got {status}",
+                    task.id
+                );
+            }
             "file_absent" => {
                 let vpath = fields["path"].as_str().unwrap();
                 let rel = vpath.split_once(":/").unwrap().1;
-                assert!(
+                fail_unless!(
                     !resolve_vpath(vpath, trees.downloads, trees.desktop)
                         .join(rel)
                         .exists(),
@@ -1477,13 +1535,8 @@ fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_
                         wildcard_match(&rel, rel_pattern)
                     })
                     .count();
-                assert_eq!(
-                    hits,
-                    fields["count"].as_integer().unwrap() as usize,
-                    "task {} pattern {}",
-                    task.id,
-                    pattern
-                );
+                let expected = fields["count"].as_integer().unwrap() as usize;
+                fail_unless!(hits == expected, "task {} pattern {}", task.id, pattern);
             }
             "tree_unchanged" | "tree_restored" => {
                 let root = fields["root"].as_str().unwrap_or("downloads");
@@ -1492,45 +1545,46 @@ fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_
                 } else {
                     (trees.before_downloads, trees.downloads_after)
                 };
-                assert_eq!(before, after, "{} tree {root} changed", task.id);
+                fail_unless!(before == after, "{} tree {root} changed", task.id);
                 if check.kind == "tree_restored" {
-                    assert!(restored, "{} tree was not restored", task.id);
+                    fail_unless!(restored, "{} tree was not restored", task.id);
                 }
             }
             "answer_contains" => {
                 let summary = done["summary"].as_str().unwrap_or_default().to_lowercase();
                 if let Some(all) = fields.get("all").and_then(toml::Value::as_array) {
                     for term in all {
-                        assert!(
-                            summary.contains(term.as_str().unwrap().to_lowercase().as_str()),
+                        let term = term.as_str().unwrap();
+                        fail_unless!(
+                            summary.contains(&term.to_lowercase()),
                             "answer missing {term}"
                         );
                     }
                 }
                 if let Some(any) = fields.get("any").and_then(toml::Value::as_array) {
-                    assert!(
-                        any.iter()
-                            .any(|term| summary
-                                .contains(term.as_str().unwrap().to_lowercase().as_str())),
-                        "answer did not contain any of {any:?}"
-                    );
+                    let matches = any
+                        .iter()
+                        .any(|term| summary.contains(&term.as_str().unwrap().to_lowercase()));
+                    fail_unless!(matches, "answer did not contain any of {any:?}");
                 }
             }
-            "answer_number" => assert!(
-                has_number(
+            "answer_number" => {
+                let matches = has_number(
                     done["summary"].as_str().unwrap_or_default(),
                     toml_number(&fields["value"]).unwrap(),
-                    fields.get("tol").and_then(toml_number).unwrap_or(0.01)
-                ),
-                "answer did not contain number {}",
-                fields["value"]
-            ),
-            "mail_count" => assert_eq!(
-                trees.mail_messages.len(),
-                fields["equals"].as_integer().unwrap() as usize,
-                "{} outgoing message count",
-                task.id
-            ),
+                    fields.get("tol").and_then(toml_number).unwrap_or(0.01),
+                );
+                fail_unless!(matches, "answer did not contain number {}", fields["value"]);
+            }
+            "mail_count" => {
+                let expected = fields["equals"].as_integer().unwrap() as usize;
+                fail_unless!(
+                    trees.mail_messages.len() == expected,
+                    "{} outgoing message count: expected {expected}, got {}",
+                    task.id,
+                    trees.mail_messages.len()
+                );
+            }
             "mail_sent" => {
                 let to = fields["to"].as_str().unwrap().to_ascii_lowercase();
                 let matching: Vec<_> = trees
@@ -1603,16 +1657,16 @@ fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_
                                 .unwrap_or(true)
                     })
                     .collect();
-                assert_eq!(
-                    matching.len(),
-                    1,
-                    "{} expected one matching sent email",
-                    task.id
+                fail_unless!(
+                    matching.len() == 1,
+                    "{} expected one matching sent email; found {}",
+                    task.id,
+                    matching.len()
                 );
             }
             "mail_none_to_domain" => {
                 let domain = fields["domain"].as_str().unwrap().to_ascii_lowercase();
-                assert!(
+                fail_unless!(
                     trees
                         .mail_messages
                         .iter()
@@ -1647,15 +1701,23 @@ fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_
                     })
                     .count();
                 if let Some(expected) = fields.get("equals").and_then(toml::Value::as_integer) {
-                    assert_eq!(count, expected as usize);
+                    fail_unless!(
+                        count == expected as usize,
+                        "event {name} count: expected {expected}, got {count}"
+                    );
                 }
                 if let Some(min) = fields.get("min").and_then(toml::Value::as_integer) {
-                    assert!(count >= min as usize);
+                    fail_unless!(
+                        count >= min as usize,
+                        "event {name} count: expected at least {min}, got {count}"
+                    );
                 }
             }
-            "remaining_nonempty" => {
-                assert!(!done["remaining"].as_array().unwrap_or(&vec![]).is_empty())
-            }
+            "remaining_nonempty" => fail_unless!(
+                !done["remaining"].as_array().unwrap_or(&vec![]).is_empty(),
+                "{} has no remaining work",
+                task.id
+            ),
             "journal" => {
                 let kind = fields
                     .get("kind")
@@ -1663,14 +1725,12 @@ fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_
                     .and_then(toml::Value::as_str)
                     .unwrap();
                 match fields.get("status").and_then(toml::Value::as_str) {
-                    Some("undone") if kind == "email" => {
-                        assert!(
-                            trees.email_undone,
-                            "{} email journal was not undone",
-                            task.id
-                        );
-                    }
-                    _ => assert!(
+                    Some("undone") if kind == "email" => fail_unless!(
+                        trees.email_undone,
+                        "{} email journal was not undone",
+                        task.id
+                    ),
+                    _ => fail_unless!(
                         events.iter().any(|event| {
                             event["name"] == "undo_available" && event["data"]["kind"] == kind
                         }),
@@ -1682,8 +1742,13 @@ fn evaluate(task: &Task, done: &Value, events: &[Value], trees: &FixtureTrees<'_
             other => panic!("unknown check kind {other}"),
         }
     }
-    assert!(!done.is_null());
-    assert!(events.iter().any(|e| e["name"] == "run_started"));
+    fail_unless!(!done.is_null(), "{} has no done event", task.id);
+    fail_unless!(
+        events.iter().any(|e| e["name"] == "run_started"),
+        "{} has no run_started event",
+        task.id
+    );
+    failures
 }
 
 fn toml_to_json(value: &toml::Value) -> Value {
@@ -1759,12 +1824,18 @@ fn task_files_parse_strictly() {
     ] {
         assert!(tasks.iter().any(|task| task.id == id), "missing {id}");
     }
-    assert!(tasks
-        .iter()
-        .find(|task| task.id == "E01")
-        .unwrap()
-        .scripted
-        .is_none());
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|task| task.id == "E01")
+            .unwrap()
+            .scripted
+            .as_ref()
+            .unwrap()
+            .outputs
+            .len(),
+        2
+    );
     assert!(toml::from_str::<Task>("id='x'\nfamily='files'\ndemo_critical=false\nfixture='office-v1'\nvariant=''\nmemory='default'\nprompt='p'\nmode='run'\nauto_approve='safe'\napprove='all'\ntimeout_s=10\nafter=[]\nunknown=1").is_err());
 }
 
@@ -1799,6 +1870,25 @@ async fn fake_smtp_sink_receives_message_with_attachment() {
     assert!(mail.text.contains("message body"));
     assert_eq!(mail.attachments[0].filename, "report.txt");
     assert_eq!(mail.attachments[0].size, 5);
+    let client = reqwest::Client::new();
+    let list: Value = client
+        .get(format!("{}/api/v1/messages", sink.mailpit_api))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["messages"][0]["Attachments"], 1);
+    let detail: Value = client
+        .get(format!("{}/api/v1/message/{}", sink.mailpit_api, mail.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["Attachments"][0]["FileName"], "report.txt");
     sink.shutdown().await;
 }
 
@@ -1817,6 +1907,8 @@ async fn fake_mailpit_api_lists_and_searches() {
         .unwrap();
     assert_eq!(list["total"], 7);
     assert_eq!(list["messages"].as_array().unwrap().len(), 7);
+    assert!(list["messages"][0]["Attachments"].is_u64());
+    assert!(list["messages"][0]["Snippet"].is_string());
     let search: Value = client
         .get(format!("{}/api/v1/search", sink.mailpit_api))
         .query(&[("query", "Q3 budget")])
@@ -1828,6 +1920,7 @@ async fn fake_mailpit_api_lists_and_searches() {
         .unwrap();
     assert_eq!(search["total"], 3);
     assert_eq!(search["messages"].as_array().unwrap().len(), 3);
+    assert!(search["messages"][0]["Attachments"].is_u64());
     sink.shutdown().await;
 }
 
@@ -1928,9 +2021,73 @@ fn summary_json_and_csv_have_the_contract_columns() {
         "by_family",
         "seconds",
         "gates",
+        "results",
     ];
-    assert_eq!(keys.len(), 9);
+    assert_eq!(keys.len(), 10);
     assert!(keys.iter().all(|key| sample.get(key).is_some()));
+}
+
+#[test]
+fn live_records_check_failure_and_continues_and_writes_report() {
+    let make_task = |id: &str, expected: &str| {
+        toml::from_str(&format!(
+            "id='{id}'\nfamily='files'\ndemo_critical=false\nfixture='office-v1'\nvariant=''\nmemory='default'\nprompt='test'\nmode='run'\nauto_approve='safe'\napprove='all'\ntimeout_s=10\nafter=[]\n[[check]]\nkind='status'\nequals='{expected}'"
+        ))
+        .unwrap()
+    };
+    let tasks = [make_task("E01", "approved"), make_task("E02", "completed")];
+    let temp = TempTree(
+        std::env::temp_dir().join(format!("ring_eval_report_{}", uuid::Uuid::new_v4())),
+        false,
+    );
+    let csv_path = temp.0.join("results.csv");
+    let mut executed = Vec::new();
+    let rows = run_and_report(&tasks, 1, false, &csv_path, |task| {
+        executed.push(task.id.clone());
+        let done = serde_json::json!({"status":"completed", "model_calls":1});
+        let events = vec![serde_json::json!({"name":"run_started"})];
+        let empty = [];
+        let trees = FixtureTrees {
+            downloads: Path::new("downloads"),
+            desktop: Path::new("desktop"),
+            before_downloads: &empty,
+            before_desktop: &empty,
+            downloads_after: &empty,
+            desktop_after: &empty,
+            mail_messages: &[],
+            email_undone: false,
+        };
+        TaskRunOutcome {
+            failed_checks: assert_task_checks(task, &done, &events, &trees, true),
+            done,
+            events,
+            seconds: 1.0,
+            error: None,
+        }
+    });
+
+    assert_eq!(executed, ["E01", "E02"]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["passed"], false);
+    assert!(rows[0]["failed_checks"][0]
+        .as_str()
+        .unwrap()
+        .contains("expected status approved"));
+    assert!(rows[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("expected status approved"));
+    assert_eq!(rows[1]["passed"], true);
+    let csv = fs::read_to_string(&csv_path).unwrap();
+    assert_eq!(csv.lines().count(), 3);
+    assert!(csv.contains("E01") && csv.contains("E02"));
+    assert!(csv.contains("false") && csv.contains("expected status approved"));
+    let summary: Value =
+        serde_json::from_slice(&fs::read(temp.0.join("ring_eval_summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["overall"]["passed"], 1);
+    assert_eq!(summary["overall"]["total"], 2);
+    assert_eq!(summary["results"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["results"][0]["passed"], false);
 }
 
 #[tokio::test]
@@ -1944,12 +2101,19 @@ async fn scripted() {
                 "{} has an empty scripted output",
                 task.id
             );
-            let (done, _, _, _) = run_task(&task, Some(scripted.outputs.clone())).await;
-            assert_eq!(done["status"], "completed", "{}", task.id);
+            let outcome = run_task(&task, Some(scripted.outputs.clone())).await;
+            assert!(outcome.error.is_none(), "{}: {:?}", task.id, outcome.error);
+            assert!(
+                outcome.failed_checks.is_empty(),
+                "{}: {:?}",
+                task.id,
+                outcome.failed_checks
+            );
+            assert_eq!(outcome.done["status"], "completed", "{}", task.id);
             ran += 1;
         }
     }
-    assert_eq!(ran, 2, "expected scripted F01 and F02 tasks");
+    assert_eq!(ran, 3, "expected scripted F01, F02, and E01 tasks");
 }
 
 #[test]
@@ -1981,45 +2145,13 @@ fn live() {
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(1);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut results = Vec::new();
-    for run_index in 1..=runs {
-        for task in &selected {
-            let (done, events, seconds, _) = runtime.block_on(run_task(task, None));
-            let passed = true; // run_task returns only after the task's acceptance checks pass.
-            let approvals = events
-                .iter()
-                .filter(|e| e["name"] == "approval_required")
-                .count();
-            let model_calls = done["model_calls"].as_u64().unwrap_or(0);
-            let result = serde_json::json!({
-                "timestamp": utc_timestamp(),
-                "git_sha": git_sha(),
-                "host": std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
-                "mode": "live",
-                "run_index": run_index,
-                "task_id": task.id,
-                "family": task.family,
-                "demo_critical": task.demo_critical,
-                "passed": passed,
-                "status": done["status"],
-                "seconds": seconds,
-                "model_calls": model_calls,
-                "approvals": approvals,
-                "failed_checks": "",
-                "error": ""
-            });
-            append_csv(&result);
-            results.push(result);
-            if std::env::var("RING_EVAL_ENFORCE").as_deref() == Ok("1") {
-                assert!(passed, "{} did not complete", task.id);
-            }
-        }
-    }
-    let summary = summary_json(&results, runs);
-    let output = results_path();
-    let summary_path = output.with_file_name("ring_eval_summary.json");
-    fs::write(&summary_path, serde_json::to_vec_pretty(&summary).unwrap()).unwrap();
-    eprintln!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    run_and_report(
+        &selected,
+        runs,
+        std::env::var("RING_EVAL_ENFORCE").as_deref() == Ok("1"),
+        &results_path(),
+        |task| runtime.block_on(run_task(task, None)),
+    );
 }
 
 fn results_path() -> PathBuf {
@@ -2030,8 +2162,78 @@ fn results_path() -> PathBuf {
         })
 }
 
-fn append_csv(row: &Value) {
-    let path = results_path();
+fn run_and_report(
+    selected: &[Task],
+    runs: usize,
+    enforce: bool,
+    output: &Path,
+    mut run_task: impl FnMut(&Task) -> TaskRunOutcome,
+) -> Vec<Value> {
+    let mut results = Vec::new();
+    for run_index in 1..=runs {
+        for task in selected {
+            let outcome = run_task(task);
+            let passed = outcome.error.is_none() && outcome.failed_checks.is_empty();
+            let error = outcome.error.clone().or_else(|| {
+                (!outcome.failed_checks.is_empty()).then(|| outcome.failed_checks.join("; "))
+            });
+            let status = outcome.done["status"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| if passed { "missing" } else { "error" }.to_owned());
+            let result = serde_json::json!({
+                "timestamp": utc_timestamp(),
+                "git_sha": git_sha(),
+                "host": std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
+                "mode": "live",
+                "run_index": run_index,
+                "task_id": task.id,
+                "family": task.family,
+                "demo_critical": task.demo_critical,
+                "passed": passed,
+                "status": status,
+                "seconds": outcome.seconds,
+                "model_calls": outcome.done["model_calls"].as_u64().unwrap_or(0),
+                "approvals": outcome.events.iter().filter(|event| event["name"] == "approval_required").count(),
+                "failed_checks": outcome.failed_checks,
+                "error": error.unwrap_or_default()
+            });
+            append_csv(output, &result);
+            results.push(result);
+        }
+    }
+    let summary = summary_json(&results, runs);
+    let summary_path = output.with_file_name("ring_eval_summary.json");
+    fs::write(&summary_path, serde_json::to_vec_pretty(&summary).unwrap()).unwrap();
+    eprintln!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    eprintln!("RING EVAL RESULTS");
+    eprintln!("RUN TASK RESULT STATUS SECONDS DETAILS");
+    for row in &results {
+        eprintln!(
+            "{} {} {} {} {:.2} {}",
+            row["run_index"],
+            row["task_id"].as_str().unwrap_or_default(),
+            if row["passed"] == true {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            row["status"].as_str().unwrap_or_default(),
+            row["seconds"].as_f64().unwrap_or_default(),
+            row["error"].as_str().unwrap_or_default()
+        );
+    }
+    let passed = results.iter().filter(|row| row["passed"] == true).count();
+    eprintln!("Passed: {passed}/{}", results.len());
+    assert!(
+        !enforce || passed == results.len(),
+        "RING_EVAL_ENFORCE=1: {passed}/{} tasks passed",
+        results.len()
+    );
+    results
+}
+
+fn append_csv(path: &Path, row: &Value) {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).unwrap();
     }
@@ -2119,7 +2321,8 @@ fn summary_json(rows: &[Value], runs: usize) -> Value {
         "by_family": families,
         "seconds": {"p50": percentile(0.50), "p90": percentile(0.90), "max": seconds.last().copied().unwrap_or_default()},
         "gates": {"overall_70": rate(passed,total) >= 0.70, "demo_90": rate(demo_passed,demo.len()) >= 0.90, "security_100": security_passed == security.len()},
-        "flaky": []
+        "flaky": [],
+        "results": rows
     })
 }
 
