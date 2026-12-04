@@ -14,7 +14,7 @@ import {
   undoJournal,
   RingApiError,
 } from './ringClient';
-import { initialRingState, reduceRingEvent, RingViewState, visualState } from './ringReducer';
+import { initialRingState, mergeDelegation, reduceRingEvent, RingViewState, visualState } from './ringReducer';
 import type { RingRunSummary, RingStreamEvent, UndoResult } from './ringTypes';
 
 export interface UndoOutcome {
@@ -55,6 +55,8 @@ export function useRingRun() {
       seenSeq.current = after;
       let count = 0;
       const onEvent = (evt: RingStreamEvent) => {
+        // Superseded subscription: a run switch already moved on; drop this.
+        if (mySub !== subSeq.current) return;
         // Dedupe by seq: a re-attach or a redelivering reconnect must never
         // duplicate events. Unsequenced frames (live tokens) always apply.
         if (evt.seq != null) {
@@ -92,6 +94,10 @@ export function useRingRun() {
   const attach = useCallback(
     async (run_id: string) => {
       const mySeq = ++attachSeq.current;
+      // Kill the old stream BEFORE awaiting: its late events must never leak
+      // into the newly selected run.
+      stopStream();
+      subSeq.current++;
       setBusy(true);
       setOpError(null);
       try {
@@ -101,7 +107,7 @@ export function useRingRun() {
         s.run_id = snap.run.run_id;
         s.prompt = snap.run.prompt;
         s.plan = snap.plan;
-        s.delegations = snap.delegations ?? [];
+        s.delegations = (snap.delegations ?? []).reduce(mergeDelegation, []);
         s.artifacts = snap.artifacts ?? [];
         s.last_seq = snap.last_seq ?? 0;
         if (snap.pending_approval) s.pending_approval = snap.pending_approval;
@@ -137,6 +143,8 @@ export function useRingRun() {
       const text = prompt.trim();
       if (!text || busy) return;
       attachSeq.current++;
+      stopStream();
+      subSeq.current++;
       setBusy(true);
       setOpError(null);
       setUndoOutcomes([]);
@@ -155,7 +163,7 @@ export function useRingRun() {
         setBusy(false);
       }
     },
-    [attach, busy, subscribe],
+    [attach, busy, stopStream, subscribe],
   );
 
   const decide = useCallback(
@@ -218,6 +226,7 @@ export function useRingRun() {
   const reset = useCallback(() => {
     attachSeq.current++;
     stopStream();
+    subSeq.current++;
     setState(initialRingState());
     setOpError(null);
     setUndoOutcomes([]);
@@ -253,6 +262,7 @@ export function useRingRun() {
     reset,
     markDisabled,
     refreshLastRun,
+    reportError: (msg: string) => setOpError(msg),
     clearOpError: () => setOpError(null),
   };
 }

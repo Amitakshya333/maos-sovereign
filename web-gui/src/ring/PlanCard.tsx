@@ -27,14 +27,25 @@ interface SlotField {
   value: string;
 }
 
-// Editable slot fields: string-valued args of steps in instances where
-// every step is still pending. First value wins per (letter, key).
+// Editable slot fields (GUI.md:200): only recipe slots that are pins — an
+// arg named as a pin, or a string arg whose value names a pinned root
+// ("root:/...") or a pinned recipient. Never arbitrary step args keys.
+// Only in instances where every step is still pending; first value wins
+// per (letter, key).
 function slotFields(plan: RingPlan): SlotField[] {
   const started = new Set<string>();
   for (const s of plan.steps) {
     const letter = instanceOf(s.id);
     if (letter && s.status !== 'pending') started.add(letter);
   }
+  const pinKeys = new Set(['source_root', 'dest_root', 'recipients']);
+  const pinRoots = new Set([...plan.pins.source_root, ...plan.pins.dest_root]);
+  const pinRecipients = new Set(plan.pins.recipients);
+  const isPinSlot = (key: string, value: string): boolean => {
+    if (pinKeys.has(key) || pinRecipients.has(value)) return true;
+    const cut = value.indexOf(':/');
+    return cut > 0 && pinRoots.has(value.slice(0, cut));
+  };
   const seen = new Set<string>();
   const out: SlotField[] = [];
   for (const s of plan.steps) {
@@ -43,7 +54,7 @@ function slotFields(plan: RingPlan): SlotField[] {
     const args = s.args as Record<string, unknown>;
     for (const k of Object.keys(args)) {
       const v = args[k];
-      if (typeof v !== 'string' || seen.has(`${letter}:${k}`)) continue;
+      if (typeof v !== 'string' || !isPinSlot(k, v) || seen.has(`${letter}:${k}`)) continue;
       seen.add(`${letter}:${k}`);
       out.push({ letter, key: k, value: v });
     }

@@ -1,6 +1,7 @@
 // Delegation strip (overlay) and full tree (workspace Side column).
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { delegationElapsedSecs } from './ringReducer';
 import type { DelegationPayload, RingPlanStep } from './ringTypes';
 
 function stateGlyph(status: string): string {
@@ -173,6 +174,7 @@ export function DelegationTree({
   const renderNode = (n: TreeNode): ReactNode => {
     const d = n.delegation;
     const name = d ? (agent_names[d.bot_id] ?? d.bot_id) : 'lead';
+    const elapsed = d ? delegationElapsedSecs(d) : null;
     const isOpen = n.key === 'lead' || expanded.has(n.key);
     const kids = n.children.map(renderNode);
     const owned = d ? nodeSteps(d) : [];
@@ -205,6 +207,7 @@ export function DelegationTree({
               <span className="ring-tree-state">
                 {stateGlyph(d.status)} {stateWord(d.status)}
               </span>
+              {elapsed !== null && <span className="ring-muted"> · {elapsed} s</span>}
               {typeof d.tokens_used === 'number' && <span className="ring-muted"> · {d.tokens_used} tokens</span>}
             </>
           )}

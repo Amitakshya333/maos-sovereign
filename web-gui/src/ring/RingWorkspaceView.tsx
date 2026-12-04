@@ -189,6 +189,8 @@ export function RingWorkspaceView() {
         if (err instanceof RingApiError && err.status === 409 && err.run_id) {
           await run.attach(err.run_id);
           selectRun(err.run_id);
+        } else {
+          run.reportError(err instanceof Error ? err.message : 'Could not start the run.');
         }
       }
     })();

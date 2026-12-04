@@ -730,6 +730,7 @@ async function ringPlayTail(run) {
     bot_id: 'analyst',
     task: 'Extract invoice_no, vendor, date, total from 5 invoices',
     status: 'started',
+    ts: new Date().toISOString(),
     depth: 1,
     report: null,
     tokens_used: 0,
@@ -743,6 +744,7 @@ async function ringPlayTail(run) {
     bot_id: 'engineer',
     task: 'Verify the November total against the ledger export',
     status: 'started',
+    ts: new Date().toISOString(),
     depth: 2,
     report: null,
     tokens_used: 0,
@@ -781,6 +783,7 @@ async function ringPlayTail(run) {
     bot_id: 'engineer',
     task: 'Verify the November total against the ledger export',
     status: 'finished',
+    ts: new Date().toISOString(),
     depth: 2,
     tokens_used: 842,
     report: {
@@ -815,6 +818,7 @@ async function ringPlayTail(run) {
     bot_id: 'analyst',
     task: 'Extract invoice_no, vendor, date, total from 5 invoices',
     status: 'finished',
+    ts: new Date().toISOString(),
     tokens_used: 2133,
     depth: 1,
     report: {
