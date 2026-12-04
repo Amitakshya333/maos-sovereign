@@ -30,7 +30,7 @@ const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provid
 const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, real virtual root prefixes listed below (for example downloads:/notes.txt), and context. Never write placeholder text or angle brackets. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
-const SYSTEM_EXTRACT: &str = "Extract each requested field verbatim from the document text. For each field return JSON {\"value\": ..., \"quote\": ...} where 'quote' is an exact verbatim substring from the text (or null if absent) and 'value' is ONLY the plain scalar datum from that quote (e.g. {\"value\": 12450.0, \"quote\": \"Total: $12,450.00\"} or {\"value\": \"Acme Corp\", \"quote\": \"Vendor: Acme Corp\"}). Return both null if absent. Never invent, compute, or write expressions.";
+const SYSTEM_EXTRACT: &str = "Extract each requested field verbatim from the document text. For each field return JSON {\"value\": ..., \"quote\": ...} where 'quote' is an exact verbatim substring copied from the text with exact punctuation (or null if absent) and 'value' is ONLY the plain scalar datum from that quote (e.g. {\"value\": 495.5, \"quote\": \"Amount: 495.50\"} or {\"value\": \"Acme Corp\", \"quote\": \"Vendor: Acme Corp\"}). Return both null if absent. Never invent, compute, or write expressions.";
 
 struct ConstrainedSpec<'a> {
     schema_name: &'a str,
@@ -1141,7 +1141,7 @@ fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, St
             "search_files" => "- search_files (tool): find files under a folder root (downloads:/, documents:/, desktop:/)\n".to_owned(),
             "list_dir" => "- list_dir (tool): list entries inside a folder\n".to_owned(),
             "read_document" => "- read_document (tool): read text from a PDF, DOCX, CSV, image, or text file\n".to_owned(),
-            "extract_fields" => "- extract_fields (tool): extract single named fields (number, money, date, string) from one or more documents and auto-compute sum/min/max\n".to_owned(),
+            "extract_fields" => "- extract_fields (tool): extract ONE shared field per attribute (e.g. invoice_total) across all listed files and deterministically sum/min/max into t1.sum.<field> (no extra sum step needed)\n".to_owned(),
             "extract_table" => "- extract_table (tool): extract multi-row tables/columns from CSV, XLSX, PDF, or DOCX and deterministically compute column sum/min/max (use this for CSV max/min/sum)\n".to_owned(),
             "table_to_xlsx" => "- table_to_xlsx (tool): export an extracted table handle to an .xlsx artifact\n".to_owned(),
             "kb_search" => "- kb_search (tool): search local indexed knowledge base / SOP documents\n".to_owned(),
