@@ -285,7 +285,7 @@ so the existing Approvals view and TUI can still answer it.
 
 ## C4 SSE events
 
-Stream: `GET /api/ring/runs/{run_id}/events`. Every `data` object also carries `"run_id"`.
+Stream: `GET /api/ring/runs/{run_id}/events`. Every `data` object also carries `"run_id"`. Event time = SSE envelope `ts`; payloads do not repeat it (except `run_started`).
 
 | Event | Persisted | Payload (besides `run_id`) |
 |---|---|---|

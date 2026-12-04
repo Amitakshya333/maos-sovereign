@@ -128,25 +128,46 @@ fn overlaps_any(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(s, e)| start < e && end > s)
 }
 
-/// Verify numerals (3+ digits, decimal point, or `%`), dates, times, and alphanumeric-hyphen
+fn list_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^[ \t]*\d+[.)][ \t]+").unwrap())
+}
+
+fn strip_leading_list_markers(s: &str) -> String {
+    list_marker_re()
+        .replace_all(s, |caps: &regex::Captures<'_>| " ".repeat(caps[0].len()))
+        .into_owned()
+}
+
+/// Verify numerals (literal C8.5: every `\d[\d,]*(\.\d+)?%?`), dates, times, and alphanumeric-hyphen
 /// identifiers in `text` against `evidence` (WORKPACKAGES RING-08 #2, CONTRACTS C8.5).
+/// Leading markdown list markers (`^\s*\d+[.)]\s+`) at line start are stripped prior to checking.
 pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
-    let ev_dates: HashSet<&str> = date_re().find_iter(evidence).map(|m| m.as_str()).collect();
-    let ev_times: HashSet<&str> = time_re().find_iter(evidence).map(|m| m.as_str()).collect();
+    let text_clean = strip_leading_list_markers(text);
+    let evidence_clean = strip_leading_list_markers(evidence);
+
+    let ev_dates: HashSet<&str> = date_re()
+        .find_iter(&evidence_clean)
+        .map(|m| m.as_str())
+        .collect();
+    let ev_times: HashSet<&str> = time_re()
+        .find_iter(&evidence_clean)
+        .map(|m| m.as_str())
+        .collect();
     let ev_ids: HashSet<&str> = id_re()
-        .find_iter(evidence)
+        .find_iter(&evidence_clean)
         .map(|m| m.as_str())
         .filter(|s| has_letter_and_digit(s))
         .collect();
     let ev_nums: HashSet<String> = num_re()
-        .find_iter(evidence)
+        .find_iter(&evidence_clean)
         .map(|m| normalize_numeral(m.as_str()))
         .collect();
 
     let mut covered: Vec<(usize, usize)> = Vec::new();
     let mut unsupported: Vec<UnsupportedClaim> = Vec::new();
 
-    for m in date_re().find_iter(text) {
+    for m in date_re().find_iter(&text_clean) {
         covered.push((m.start(), m.end()));
         if !ev_dates.contains(m.as_str()) {
             unsupported.push(UnsupportedClaim {
@@ -156,7 +177,7 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         }
     }
 
-    for m in time_re().find_iter(text) {
+    for m in time_re().find_iter(&text_clean) {
         if overlaps_any(m.start(), m.end(), &covered) {
             continue;
         }
@@ -169,7 +190,7 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         }
     }
 
-    for m in id_re().find_iter(text) {
+    for m in id_re().find_iter(&text_clean) {
         if !has_letter_and_digit(m.as_str()) || overlaps_any(m.start(), m.end(), &covered) {
             continue;
         }
@@ -182,16 +203,11 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         }
     }
 
-    for m in num_re().find_iter(text) {
+    for m in num_re().find_iter(&text_clean) {
         if overlaps_any(m.start(), m.end(), &covered) {
             continue;
         }
         let tok = m.as_str();
-        let digit_count = tok.bytes().filter(|b| b.is_ascii_digit()).count();
-        let significant = digit_count >= 3 || tok.contains('.') || tok.ends_with('%');
-        if !significant {
-            continue;
-        }
         let norm = normalize_numeral(tok);
         if !ev_nums.contains(&norm) {
             unsupported.push(UnsupportedClaim {
@@ -205,4 +221,94 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         ok: unsupported.is_empty(),
         unsupported,
     }
+}
+
+pub const UNVERIFIED_PROSE_FALLBACK: &str = "I could not verify the figure; see the spreadsheet.";
+
+/// Replace every sentence containing any item in `unsupported` with [`UNVERIFIED_PROSE_FALLBACK`].
+pub fn replace_unsupported_sentences(text: &str, unsupported: &[UnsupportedClaim]) -> String {
+    if unsupported.is_empty() {
+        return text.to_owned();
+    }
+    let needles: Vec<&str> = unsupported.iter().map(|c| c.text.as_str()).collect();
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        let sentences = split_sentences_preserving_decimals(line);
+        let mut rebuilt = String::new();
+        for sent in sentences {
+            let trimmed = sent.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !rebuilt.is_empty() {
+                rebuilt.push(' ');
+            }
+            if needles.iter().any(|n| contains_bounded_token(trimmed, n)) {
+                rebuilt.push_str(UNVERIFIED_PROSE_FALLBACK);
+            } else {
+                rebuilt.push_str(trimmed);
+            }
+        }
+        out_lines.push(rebuilt);
+    }
+    out_lines.join("\n")
+}
+
+fn split_sentences_preserving_decimals(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_term = match b {
+            b'!' | b'?' => true,
+            b'.' => {
+                let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+                let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+                !(prev_digit && next_digit)
+            }
+            _ => false,
+        };
+        if is_term {
+            let end = i + 1;
+            out.push(&line[start..end]);
+            start = end;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push(&line[start..]);
+    }
+    out
+}
+
+fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let abs = offset + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = abs + needle.len().max(1);
+    }
+    false
 }

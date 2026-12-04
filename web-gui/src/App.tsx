@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from './api/sessionStore';
 import { ActivityBar, VIEW_NAV_ITEMS } from './components/ActivityBar';
 import { ContextDrawer } from './components/ContextDrawer';
@@ -8,6 +8,8 @@ import { NavigationSidebar } from './components/NavigationSidebar';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
+import { getRingConfig } from './ring/ringClient';
+import { RingWorkspaceView } from './ring/RingWorkspaceView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { ArtifactsView } from './views/ArtifactsView';
 import { AuditView } from './views/AuditView';
@@ -20,16 +22,22 @@ import { MonitorView } from './views/MonitorView';
 
 const VALID_VIEWS: readonly ActiveView[] = VIEW_NAV_ITEMS.map((v) => v.id);
 
-function readViewFromHash(): ActiveView {
+function readViewFromHash(valid: readonly ActiveView[]): ActiveView {
   const clean = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-  if (VALID_VIEWS.includes(clean as ActiveView)) {
+  if ((clean === 'ring' || clean.startsWith('ring/')) && valid.includes('ring')) {
+    return 'ring';
+  }
+  if (valid.includes(clean as ActiveView)) {
     return clean as ActiveView;
   }
   return 'chat';
 }
 
 export function App() {
-  const [activeView, setActiveView] = useState<ActiveView>(() => readViewFromHash());
+  const [activeView, setActiveView] = useState<ActiveView>(() => readViewFromHash(VALID_VIEWS));
+  const [ringOn, setRingOn] = useState<boolean>(true);
+  const navItems = useMemo(() => (ringOn ? VIEW_NAV_ITEMS : VIEW_NAV_ITEMS.filter((v) => v.id !== 'ring')), [ringOn]);
+  const navIds = useMemo<readonly ActiveView[]>(() => navItems.map((v) => v.id), [navItems]);
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
   );
@@ -75,10 +83,14 @@ export function App() {
   );
 
   useEffect(() => {
-    const onHash = () => setActiveView(readViewFromHash());
+    getRingConfig().then((cfg) => setRingOn(cfg !== null)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setActiveView(readViewFromHash(navIds));
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+  }, [navIds]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -90,10 +102,10 @@ export function App() {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        const idx = Number.parseInt(e.key, 10);
-        if (idx >= 1 && idx <= VIEW_NAV_ITEMS.length) {
+        const idx = e.key === '0' ? navItems.length : Number.parseInt(e.key, 10);
+        if (idx >= 1 && idx <= navItems.length) {
           e.preventDefault();
-          selectView(VIEW_NAV_ITEMS[idx - 1].id);
+          selectView(navItems[idx - 1].id);
           return;
         }
         const key = e.key.toLowerCase();
@@ -117,7 +129,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isMobile, sidebarCollapsed, selectView, toggleTheme]);
+  }, [isMobile, sidebarCollapsed, selectView, toggleTheme, navItems]);
 
   const handleSaveToken = (e: React.FormEvent) => {
     e.preventDefault();
@@ -129,7 +141,7 @@ export function App() {
   const showCompactDock = sidebarCollapsed || isMobile;
 
   return (
-    <div className="app-root" data-rail={showCompactDock ? 'compact' : 'expanded'}>
+    <div className="app-root" data-rail={showCompactDock ? 'compact' : 'expanded'} data-ring={ringOn ? 'on' : 'off'}>
       <LiquidGlassFilters />
 
       <div className="app-shell">
@@ -183,6 +195,7 @@ export function App() {
               activeView={activeView}
               onSelectView={selectView}
               pendingApprovalCount={pendingApprovals.length}
+              ringAvailable={ringOn}
               isDrawerOpen={drawerOpen}
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
             />
@@ -200,6 +213,7 @@ export function App() {
 
           <div className="app-center">
             <main className="app-workspace" role="main">
+              {activeView === 'ring' && <RingWorkspaceView />}
               {activeView === 'chat' && <ChatView />}
               {activeView === 'cockpit' && <CockpitView />}
               {activeView === 'knowledge' && <KnowledgeView />}

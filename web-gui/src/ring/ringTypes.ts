@@ -197,6 +197,12 @@ export interface AgentReport {
   summary: string;
   findings: AgentFinding[];
   remaining: string[];
+  // C6.3 #19: present on RING-11+ daemon reports, absent before.
+  ok?: boolean;
+  tables?: string[];
+  artifacts?: string[];
+  facts?: Record<string, string>;
+  error?: { code: string; message: string } | null;
 }
 
 export interface DelegationPayload {
@@ -209,6 +215,13 @@ export interface DelegationPayload {
   status: 'started' | 'finished' | 'failed';
   depth: number;
   report: AgentReport | null;
+  // Added by RING-11; absent on started events and pre-RING-11 daemons.
+  tokens_used?: number;
+  // Event time (G5 reads finished.ts - started.ts for the elapsed display).
+  ts?: string;
+  // Client-preserved: the started payload's ts, carried onto the finished
+  // entry by mergeDelegation. Never sent to the daemon.
+  started_ts?: string;
 }
 
 export interface FileOpPreview {

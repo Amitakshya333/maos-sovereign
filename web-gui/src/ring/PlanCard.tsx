@@ -1,6 +1,10 @@
-// Plan checklist. Read-only in RING-05; edit mode arrives in RING-13
-// behind the editable prop (Alt+P toggles it in the overlay).
-import { useState } from 'react';
+// Plan checklist with edit mode (RING-13): remove a pending step, edit a
+// pending step's intent, change slot values of an unstarted instance.
+// Save calls editPlan; a 409 shows the server message inline and leaves
+// edit mode. Note: C3 defines no reorder field, so there are no move
+// up/down buttons (reported in docs/status/ingest.md).
+import { useEffect, useState } from 'react';
+import { editPlan } from './ringClient';
 import type { RingPlan } from './ringTypes';
 
 function glyph(status: string): string {
@@ -11,20 +15,87 @@ function glyph(status: string): string {
   return '○';
 }
 
+// Instance letter of a "<letter>.<step>" id, or null for loose "s<N>" steps.
+function instanceOf(stepId: string): string | null {
+  const m = /^([a-z])\./.exec(stepId);
+  return m ? m[1] : null;
+}
+
+interface SlotField {
+  letter: string;
+  key: string;
+  value: string;
+}
+
+// Editable slot fields (GUI.md:200): only recipe slots that are pins — an
+// arg named as a pin, or a string arg whose value names a pinned root
+// ("root:/...") or a pinned recipient. Never arbitrary step args keys.
+// Only in instances where every step is still pending; first value wins
+// per (letter, key).
+function slotFields(plan: RingPlan): SlotField[] {
+  const started = new Set<string>();
+  for (const s of plan.steps) {
+    const letter = instanceOf(s.id);
+    if (letter && s.status !== 'pending') started.add(letter);
+  }
+  const pinKeys = new Set(['source_root', 'dest_root', 'recipients']);
+  const pinRoots = new Set([...plan.pins.source_root, ...plan.pins.dest_root]);
+  const pinRecipients = new Set(plan.pins.recipients);
+  const isPinSlot = (key: string, value: string): boolean => {
+    if (pinKeys.has(key) || pinRecipients.has(value)) return true;
+    const cut = value.indexOf(':/');
+    return cut > 0 && pinRoots.has(value.slice(0, cut));
+  };
+  const seen = new Set<string>();
+  const out: SlotField[] = [];
+  for (const s of plan.steps) {
+    const letter = instanceOf(s.id);
+    if (!letter || started.has(letter)) continue;
+    const args = s.args as Record<string, unknown>;
+    for (const k of Object.keys(args)) {
+      const v = args[k];
+      if (typeof v !== 'string' || !isPinSlot(k, v) || seen.has(`${letter}:${k}`)) continue;
+      seen.add(`${letter}:${k}`);
+      out.push({ letter, key: k, value: v });
+    }
+  }
+  return out;
+}
+
 export function PlanCard({
   plan,
   agent_names,
   editable,
   collapsed,
+  run_id,
+  canEdit,
+  onEditableChange,
 }: {
   plan: RingPlan;
   agent_names: Record<string, string>;
   editable: boolean;
   collapsed?: boolean;
+  run_id: string | null;
+  canEdit: boolean;
+  onEditableChange: (v: boolean) => void;
 }) {
   const [focusIdx, setFocusIdx] = useState(0);
+  const [removed, setRemoved] = useState<Set<string>>(new Set());
+  const [intents, setIntents] = useState<Record<string, string>>({});
+  const [slots, setSlots] = useState<Record<string, string>>({});
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const done = plan.steps.filter((s) => s.status === 'done').length;
-  void editable;
+  const editing = editable && canEdit && run_id !== null && !collapsed;
+
+  // Fresh draft whenever an edit session starts or a new revision lands.
+  useEffect(() => {
+    setRemoved(new Set());
+    setIntents({});
+    setSlots({});
+    if (editing) setSaveError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, plan.plan_id, plan.revision]);
 
   if (collapsed) {
     return (
@@ -34,45 +105,183 @@ export function PlanCard({
     );
   }
 
+  const fields = slotFields(plan);
+
+  const save = async () => {
+    if (!run_id || saving) return;
+    const remove_steps = plan.steps.filter((s) => removed.has(s.id)).map((s) => s.id);
+    const set_intent: Record<string, string> = {};
+    for (const [id, v] of Object.entries(intents)) {
+      const step = plan.steps.find((s) => s.id === id);
+      if (step && v !== step.title) set_intent[id] = v;
+    }
+    const set_slots: Record<string, Record<string, string>> = {};
+    for (const f of fields) {
+      const k = `${f.letter}:${f.key}`;
+      if (k in slots && slots[k] !== f.value) {
+        (set_slots[f.letter] ??= {})[f.key] = slots[k];
+      }
+    }
+    setSaving(true);
+    try {
+      await editPlan(run_id, { remove_steps, set_intent, set_slots });
+      onEditableChange(false);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'The plan edit failed.');
+      onEditableChange(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeStep = (id: string) => {
+    setRemoved((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   return (
     <div className="ring-card ring-plan" aria-label={`Plan: ${done} of ${plan.steps.length} steps done`}>
       <div className="ring-card-title">
         PLAN · {done}/{plan.steps.length}
+        {canEdit && run_id && !editing && (
+          <button type="button" onClick={() => onEditableChange(true)} className="ring-btn ring-plan-edit-btn">
+            Edit
+          </button>
+        )}
       </div>
-      <ul
-        role="list"
-        className="ring-plan-list"
-        aria-label="Plan steps"
-        onKeyDown={(e) => {
-          if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-          e.preventDefault();
-          const d = e.key === 'ArrowDown' ? 1 : -1;
-          const n = (focusIdx + d + plan.steps.length) % plan.steps.length;
-          setFocusIdx(n);
-          (e.currentTarget.querySelector(`[data-step-idx="${n}"]`) as HTMLElement | null)?.focus();
-        }}
-      >
-        {plan.steps.map((s, i) => {
-          const needsYou = s.tier === 'confirm' || s.tier === 'strict';
-          const agent = s.agent && s.agent !== 'lead' ? (agent_names[s.agent] ?? s.agent) : null;
-          return (
-            <li
-              key={s.id}
-              data-step-idx={i}
-              tabIndex={i === focusIdx ? 0 : -1}
-              className="ring-plan-step"
-              aria-label={`Step ${i + 1} of ${plan.steps.length}, ${s.title}${needsYou ? ', needs your approval' : ''}, ${s.status}`}
-            >
-              <span aria-hidden="true" className="ring-plan-glyph">
-                {glyph(s.status)}
-              </span>
-              <span className="ring-plan-title">{s.title}</span>
-              {needsYou && <span className="ring-needs-you">⚠ needs you</span>}
-              {agent && <span className="ring-plan-agent">↳ {agent}</span>}
-            </li>
-          );
-        })}
-      </ul>
+      {saveError && (
+        <div role="alert" className="ring-error">
+          {saveError}
+        </div>
+      )}
+      {editing ? (
+        <div
+          role="form"
+          aria-label="Edit plan"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              onEditableChange(false);
+            } else if (e.key === 'Enter' && e.ctrlKey) {
+              e.preventDefault();
+              void save();
+            } else if (e.key === 'Delete') {
+              const li = (e.target as HTMLElement).closest('[data-step-id]');
+              const id = li?.getAttribute('data-step-id');
+              const step = plan.steps.find((s) => s.id === id);
+              if (id && step && step.status === 'pending') {
+                e.preventDefault();
+                removeStep(id);
+              }
+            }
+          }}
+        >
+          <ul role="list" className="ring-plan-list" aria-label="Plan steps">
+            {plan.steps.map((s, i) => {
+              const needsYou = s.tier === 'confirm' || s.tier === 'strict';
+              const agent = s.agent && s.agent !== 'lead' ? (agent_names[s.agent] ?? s.agent) : null;
+              const gone = removed.has(s.id);
+              return (
+                <li key={s.id} data-step-id={s.id} className="ring-plan-step" aria-label={`Step ${i + 1} of ${plan.steps.length}, ${s.title}, ${s.status}`}>
+                  <span aria-hidden="true" className="ring-plan-glyph">
+                    {glyph(gone ? 'skipped' : s.status)}
+                  </span>
+                  {s.status === 'pending' ? (
+                    <>
+                      <input
+                        type="text"
+                        value={gone ? intents[s.id] ?? s.title : (intents[s.id] ?? s.title)}
+                        onChange={(e) => setIntents((prev) => ({ ...prev, [s.id]: e.target.value }))}
+                        aria-label={`Intent of step ${i + 1}`}
+                        className="ring-plan-intent"
+                        disabled={gone}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeStep(s.id)}
+                        aria-label={gone ? `Keep step ${i + 1}` : `Remove step ${i + 1}`}
+                        title={gone ? 'Keep' : 'Remove'}
+                        className="ring-btn ring-plan-remove"
+                      >
+                        {gone ? '↩' : '×'}
+                      </button>
+                    </>
+                  ) : (
+                    <span className="ring-plan-title">{s.title}</span>
+                  )}
+                  {needsYou && <span className="ring-needs-you">⚠ needs you</span>}
+                  {agent && <span className="ring-plan-agent">↳ {agent}</span>}
+                </li>
+              );
+            })}
+          </ul>
+          {fields.length > 0 && (
+            <div className="ring-plan-slots">
+              {fields.map((f) => (
+                <label key={`${f.letter}:${f.key}`} className="ring-plan-slot-row">
+                  <span className="ring-plan-slot-key">
+                    {f.letter}.{f.key}
+                  </span>
+                  <input
+                    type="text"
+                    value={slots[`${f.letter}:${f.key}`] ?? f.value}
+                    onChange={(e) => setSlots((prev) => ({ ...prev, [`${f.letter}:${f.key}`]: e.target.value }))}
+                    aria-label={`Slot ${f.letter}.${f.key}`}
+                    className="ring-plan-slot-input"
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+          <div className="ring-plan-edit-btns">
+            <button type="button" onClick={() => onEditableChange(false)} className="ring-btn" disabled={saving}>
+              Cancel edit
+            </button>
+            <button type="button" onClick={() => void save()} className="ring-btn ring-btn-primary" disabled={saving}>
+              Save
+            </button>
+          </div>
+        </div>
+      ) : (
+        <ul
+          role="list"
+          className="ring-plan-list"
+          aria-label="Plan steps"
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+            e.preventDefault();
+            const d = e.key === 'ArrowDown' ? 1 : -1;
+            const n = (focusIdx + d + plan.steps.length) % plan.steps.length;
+            setFocusIdx(n);
+            (e.currentTarget.querySelector(`[data-step-idx="${n}"]`) as HTMLElement | null)?.focus();
+          }}
+        >
+          {plan.steps.map((s, i) => {
+            const needsYou = s.tier === 'confirm' || s.tier === 'strict';
+            const agent = s.agent && s.agent !== 'lead' ? (agent_names[s.agent] ?? s.agent) : null;
+            return (
+              <li
+                key={s.id}
+                data-step-idx={i}
+                tabIndex={i === focusIdx ? 0 : -1}
+                className="ring-plan-step"
+                aria-label={`Step ${i + 1} of ${plan.steps.length}, ${s.title}${needsYou ? ', needs your approval' : ''}, ${s.status}`}
+              >
+                <span aria-hidden="true" className="ring-plan-glyph">
+                  {glyph(s.status)}
+                </span>
+                <span className="ring-plan-title">{s.title}</span>
+                {needsYou && <span className="ring-needs-you">⚠ needs you</span>}
+                {agent && <span className="ring-plan-agent">↳ {agent}</span>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
 }

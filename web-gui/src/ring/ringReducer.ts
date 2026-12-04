@@ -53,6 +53,8 @@ export interface RingViewState {
   saw_step_started: boolean;
   active_step: string | null;
   step_agent: Record<string, string[]>;
+  step_titles: Record<string, string>;
+  step_status: Record<string, string>;
   feed: FeedEntry[];
   live_text: string;
   live_step: string | null;
@@ -77,6 +79,8 @@ export function initialRingState(): RingViewState {
     saw_step_started: false,
     active_step: null,
     step_agent: {},
+    step_titles: {},
+    step_status: {},
     feed: [],
     live_text: '',
     live_step: null,
@@ -129,6 +133,30 @@ function as<T>(data: Record<string, unknown>): T {
   return data as unknown as T;
 }
 
+// One entry per delegation id; the started payload's ts survives onto the
+// finished entry so the tree can show elapsed time (G5). Snapshot arrays
+// fold through this one payload at a time, same as stream events.
+export function mergeDelegation(list: DelegationPayload[], p: DelegationPayload): DelegationPayload[] {
+  const idx = list.findIndex((d) => d.delegation_id === p.delegation_id);
+  const prev = idx >= 0 ? list[idx] : undefined;
+  const started_ts =
+    p.started_ts ??
+    prev?.started_ts ??
+    (prev?.status === 'started' ? prev.ts : undefined) ??
+    (p.status === 'started' ? p.ts : undefined);
+  const merged: DelegationPayload = started_ts === undefined ? { ...p } : { ...p, started_ts };
+  return idx >= 0 ? list.map((d, i) => (i === idx ? merged : d)) : [...list, merged];
+}
+
+// Whole seconds between the finished and started events, or null when the
+// delegation is still started or either timestamp is missing/unparseable.
+export function delegationElapsedSecs(d: DelegationPayload): number | null {
+  if (d.status === 'started' || !d.started_ts || !d.ts) return null;
+  const ms = Date.parse(d.ts) - Date.parse(d.started_ts);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return Math.round(ms / 1000);
+}
+
 export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingViewState {
   const seq = evt.seq ?? s.last_seq;
   const next: RingViewState = { ...s, last_seq: evt.seq ?? s.last_seq };
@@ -153,6 +181,8 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       next.live_step = p.step_id;
       next.live_text = '';
       next.step_agent = { ...next.step_agent, [p.step_id]: p.agent_path ?? ['lead'] };
+      next.step_titles = { ...next.step_titles, [p.step_id]: p.title };
+      next.step_status = { ...next.step_status, [p.step_id]: 'running' };
       if (next.plan) next.plan = withStepStatus(next.plan, p.step_id, 'running');
       return next;
     }
@@ -183,6 +213,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     }
     case 'step_result': {
       const p = as<StepResultPayload>(evt.data);
+      next.step_status = { ...next.step_status, [p.step_id]: p.status };
       if (next.plan) next.plan = withStepStatus(next.plan, p.step_id, p.status);
       if (next.active_step === p.step_id) next.active_step = null;
       const path = next.step_agent[p.step_id];
@@ -210,12 +241,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     case 'checkpoint':
       return next;
     case 'delegation': {
-      const p = as<DelegationPayload>(evt.data);
-      const idx = next.delegations.findIndex((d) => d.delegation_id === p.delegation_id);
-      next.delegations =
-        idx >= 0
-          ? next.delegations.map((d, i) => (i === idx ? p : d))
-          : [...next.delegations, p];
+      next.delegations = mergeDelegation(next.delegations, as<DelegationPayload>(evt.data));
       return next;
     }
     case 'approval_required': {
@@ -290,8 +316,9 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
   }
 }
 
-// Development self-check: a fixed 14-event list must yield the fixed
-// visualState sequence. Called once in DEV by RingOverlay.
+// Development self-check: a fixed 16-event list must yield the fixed
+// visualState sequence, and the delegation pair must merge ts/started_ts
+// with a 21 s elapsed. Called once in DEV by RingOverlay.
 export function selfCheckRingReducer(): { ok: boolean; diff: string } {
   const run_id = 'rr_selfcheck00';
   const plan = {
@@ -318,16 +345,18 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     ev('approval_required', { run_id, id: 'apr_self', step_id: 'a.move', tool: 'move_files', preview: { kind: 'step' } }),
     ev('approval_resolved', { run_id, id: 'apr_self', decision: 'allowed', by: 'local:u' }),
     ev('step_result', { run_id, step_id: 'a.move', status: 'done', summary: 'moved' }),
-    ev('delegation', { run_id, delegation_id: 'dg_self', status: 'finished', agent_path: ['lead', 'analyst'] }),
+    ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'started', depth: 1, report: null, ts: '2026-01-01T00:00:00.000Z' }),
+    ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'finished', depth: 1, tokens_used: 120, report: { summary: 'Checked.', findings: [], remaining: [] }, ts: '2026-01-01T00:00:21.000Z' }),
     ev('artifact', { run_id, id: 'art_self', kind: 'xlsx', path: 'a.xlsx', sha256: '00' }),
     ev('undo_available', { run_id, journal_id: 'jr_self', kind: 'file_ops', label: 'Moved', op_count: 1 }),
+    ev('plan', { run_id, plan: { ...plan, revision: 2 } }),
     ev('done', { run_id, status: 'completed', summary: 'ok', remaining: [], undo: [] }),
   ];
   const expected: RingVisualState[] = [
     'thinking', 'thinking', 'plan',
     'running', 'running', 'running', 'running',
     'approval',
-    'running', 'running', 'running', 'running', 'running',
+    'running', 'running', 'running', 'running', 'running', 'running', 'running',
     'done',
   ];
   let s = initialRingState();
@@ -336,6 +365,18 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     s = reduceRingEvent(s, e);
     actual.push(visualState(s));
   }
-  const ok = actual.every((v, i) => v === expected[i]);
-  return { ok, diff: ok ? '' : `expected ${expected.join(',')} got ${actual.join(',')}` };
+  const visualsOk = actual.every((v, i) => v === expected[i]);
+  // G5: the finished entry keeps the started event's ts and reports 21 s.
+  const dg = s.delegations.find((d) => d.delegation_id === 'dg_self');
+  const tsOk =
+    dg?.started_ts === '2026-01-01T00:00:00.000Z' &&
+    dg?.ts === '2026-01-01T00:00:21.000Z' &&
+    (dg ? delegationElapsedSecs(dg) : -1) === 21;
+  const ok = visualsOk && tsOk;
+  const diff = !visualsOk
+    ? `expected ${expected.join(',')} got ${actual.join(',')}`
+    : !tsOk
+      ? `delegation ts merge failed: ${JSON.stringify(dg)}`
+      : '';
+  return { ok, diff };
 }

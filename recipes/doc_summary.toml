@@ -1,0 +1,43 @@
+id = "doc_summary"
+title = "Summarize a document"
+description = "Find and read a local document and summarize its contents using grounded evidence."
+family = "extract"
+priority = 55
+
+[match]
+any = [
+  '\b(summarize|summarise|summary|key\s+points)\b.*\b(document|doc|pdf|docx|report|notes?|minutes|contract|file)\b',
+]
+all = []
+none = ['\b(email|mail|thread|messages?|weekly\s+report|send)\b']
+verbs = ["summarize", "summarise"]
+examples = [
+  "Summarize the contract PDF in Documents",
+  "Give me the key points from the maintenance report in Downloads",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "documents:/"
+description = "Folder containing the document to summarize"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Optional filename keywords"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Search for document in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = true, limit = 50 }
+
+[[steps]]
+id = "read"
+tool = "read_document"
+title = "Read document text"
+fill = ["file"]
+hint = "Select the single matching document handle to read."
+context = ["scan.files"]

@@ -14,7 +14,7 @@ type DelegationFuture<'a> =
 use crate::ring::extract::DocExtractor;
 use crate::ring::fsops::{self, undo_journal, UndoResult};
 use crate::ring::llmcalls::{
-    call_child_report_with_budget, call_plan, call_prose, fill_args_with_budget,
+    call_child_report_with_budget, call_plan, call_prose_with_feedback, fill_args_with_budget,
     fill_args_with_run_handles, fill_slots, plan_child_with_budget, ExtraFillHandles, PlanEntry,
 };
 use crate::ring::mail::{
@@ -33,8 +33,9 @@ use crate::ring::roots::RingRoots;
 use crate::ring::router::{extract_prompt_source_roots, planner_use_catalogue, route, Route};
 use crate::ring::store::RingStore;
 use crate::ring::tools::{
-    find_tool, preview, preview_with_extra, recheck_and_prepare_edited_draft, DocToolCtx,
-    MailToolCtx, PreparedAction, PreviewOutcome, SchemaCtx, ToolRunCtx,
+    apply_with_artifacts, find_tool, preview, preview_with_extra, preview_with_extract,
+    recheck_and_prepare_edited_draft, DocToolCtx, ExtractRunCtx, MailToolCtx, PreparedAction,
+    PreviewOutcome, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
     now_utc_rfc3339, AgentReport, ApprovalId, AutoApprove, DecisionExtras, DelegationId,
@@ -43,7 +44,10 @@ use crate::ring::types::{
     PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId, RunMode, RunRow,
     RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, Tier,
 };
-use crate::ring::verify::build_run_evidence;
+use crate::ring::verify::{
+    build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
+    VerifierReport, UNVERIFIED_PROSE_FALLBACK,
+};
 use crate::ring::FileHost;
 use crate::tools::ToolDependencies;
 use chrono::{Duration as ChronoDuration, Local, Utc};
@@ -1644,11 +1648,25 @@ impl RingRuntime {
                     )?;
 
                     let has_delegation_bots = !eligible_delegation_bots(&self.personas).is_empty();
+                    let lower_p = req.prompt.to_ascii_lowercase();
+                    let needs_files_ext = candidates.iter().any(|c| {
+                        self.recipes
+                            .iter()
+                            .any(|r| &r.id == c && r.family == "extract")
+                    }) && (lower_p.contains("save")
+                        || lower_p.contains("copy")
+                        || lower_p.contains("desktop")
+                        || lower_p.contains("documents"));
+                    let extra_fams: Vec<&str> = if needs_files_ext {
+                        vec!["files"]
+                    } else {
+                        Vec::new()
+                    };
                     let catalogue = planner_use_catalogue(
                         &req.prompt,
                         &candidates,
                         &self.recipes,
-                        &[],
+                        &extra_fams,
                         has_delegation_bots,
                     );
                     let recipe_descs: Vec<(String, String)> = self
@@ -1797,41 +1815,20 @@ impl RingRuntime {
                         for (k, key, val) in mems {
                             mem_ctx.push_str(&format!("[{k}] {key}: {val}\n"));
                         }
-                        let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
-                        let rt_id = run_id.to_owned();
-                        let forward = tokio::spawn({
-                            let mut rx_vec = Vec::new();
-                            async move {
-                                while let Some(d) = tok_rx.recv().await {
-                                    rx_vec.push(d);
-                                }
-                                rx_vec
-                            }
-                        });
-                        let summary = call_prose(
-                            self.llm.as_ref(),
-                            &req.prompt,
-                            &state.facts,
-                            &mem_ctx,
-                            tok_tx,
-                            &mut state.model_calls,
-                            &mut state.model_used,
-                        )
-                        .await?;
-                        if let Ok(deltas) = forward.await {
-                            for d in deltas {
-                                self.broadcast(
-                                    &rt_id,
-                                    RingEvent {
-                                        seq: 0,
-                                        ts: now_utc_rfc3339(),
-                                        run_id: rt_id.clone(),
-                                        event: "token".into(),
-                                        data: json!({ "run_id": rt_id, "delta": d, "step_id": "chat" }),
-                                    },
-                                );
-                            }
-                        }
+                        let evidence =
+                            build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                        let summary = self
+                            .call_verified_prose(
+                                run_id,
+                                "chat",
+                                &req.prompt,
+                                &state.facts,
+                                &mem_ctx,
+                                &evidence,
+                                &mut state.model_calls,
+                                &mut state.model_used,
+                            )
+                            .await?;
                         return self
                             .finish_done(
                                 run_id,
@@ -2066,6 +2063,9 @@ impl RingRuntime {
             next_contact_handle: state.next_contact_handle,
             drafts: Vec::new(),
             allowed_bots: eligible_delegation_bots(&self.personas),
+            tables: state.tables.clone(),
+            next_table: state.next_table,
+            available_roots: self.roots.available_names(),
         };
 
         let today_str = Local::now().format("%Y-%m-%d").to_string();
@@ -2327,7 +2327,7 @@ impl RingRuntime {
                 );
                 let extra_handles = ExtraFillHandles {
                     artifacts: state.run_artifacts.clone(),
-                    tables: Vec::new(),
+                    tables: schema_ctx.tables.keys().cloned().collect(),
                     user_attachments: state.user_attachments.clone(),
                     require_only_schema_required: step_meta.is_loose,
                 };
@@ -2370,6 +2370,33 @@ impl RingRuntime {
                         }
                         break;
                     }
+                }
+                if tool_name == "make_docx" {
+                    let ev = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                    let verif = verify_or_retry_make_docx_args(
+                        self.llm.as_ref(),
+                        &recipe_step,
+                        &schema_ctx,
+                        &req.prompt,
+                        &ctx_summary,
+                        &extra_handles,
+                        &state.facts,
+                        &ev,
+                        &mut rendered_args,
+                        &mut state.model_calls,
+                        &mut state.model_used,
+                    )
+                    .await;
+                    let _ = self.emit_persisted(
+                        run_id,
+                        "verifier",
+                        json!({
+                            "run_id": run_id,
+                            "step_id": step_id,
+                            "ok": verif.ok,
+                            "unsupported": verif.unsupported,
+                        }),
+                    );
                 }
             }
 
@@ -2556,14 +2583,26 @@ impl RingRuntime {
                         step_id: &step_id,
                         user_id: &req.user_id,
                     };
-                    let mut res = preview_with_extra(
+                    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<Value>();
+                    let mut ext_ctx = ExtractRunCtx {
+                        llm: self.llm.as_ref(),
+                        model_calls: &mut state.model_calls,
+                        model_used: &mut state.model_used,
+                        progress_tx: Some(&prog_tx),
+                    };
+                    let mut res = preview_with_extract(
                         &tool_name,
                         rendered_args.clone(),
                         &mut tool_ctx,
                         Some(&mail_ctx),
                         Some(&doc_ctx),
+                        Some(&mut ext_ctx),
                     )
                     .await;
+                    drop(prog_tx);
+                    while let Ok(ev) = prog_rx.try_recv() {
+                        let _ = self.emit_persisted(run_id, "tool_call", ev);
+                    }
                     if tool_name == "search_files"
                         && matches!(
                             res,
@@ -2702,6 +2741,9 @@ impl RingRuntime {
                     state.next_msg_handle = schema_ctx.next_msg_handle;
                     state.contacts = schema_ctx.contacts.clone();
                     state.next_contact_handle = schema_ctx.next_contact_handle;
+                    state.tables = schema_ctx.tables.clone();
+                    state.next_table = schema_ctx.next_table;
+                    merge_facts_from_tool_value(&value, &mut state.facts);
                     state.taint.extend(taint_added.clone());
                     state.step_outputs.insert(step_id.clone(), value.clone());
 
@@ -3135,16 +3177,63 @@ impl RingRuntime {
                                 }),
                             )?;
                         }
+                        PreparedAction::Archive {
+                            batch,
+                            archive_vp,
+                            source_count,
+                            ..
+                        } => {
+                            let label = format!("Archive {source_count} file(s) to {archive_vp}");
+                            let ops_summary: Vec<Value> = batch
+                                .ops
+                                .iter()
+                                .take(50)
+                                .map(|o| {
+                                    json!({
+                                        "op": o.op.kind(),
+                                        "src_vpath": o.op.from_vpath(),
+                                        "dst_vpath": o.op.to_vpath(),
+                                        "sha256": Value::Null,
+                                    })
+                                })
+                                .collect();
+                            let ops_sha256 = hex::encode(Sha256::digest(
+                                canonical_json(&Value::Array(ops_summary.clone())).as_bytes(),
+                            ));
+                            self.record_audit(
+                                run_id,
+                                &req.user_id,
+                                &req.client,
+                                "ring_journal_applied",
+                                json!({
+                                    "phase": "intent",
+                                    "journal_id": batch.journal_id,
+                                    "step_id": step_id,
+                                    "kind": "file_ops",
+                                    "label": label,
+                                    "op_count": batch.ops.len(),
+                                    "failed_count": 0,
+                                    "ops_sha256": ops_sha256,
+                                    "ops": ops_summary,
+                                }),
+                            )?;
+                        }
                         PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     }
 
                     let action_label = match prepared.as_ref() {
                         PreparedAction::Batch { label, .. } => label.clone(),
+                        PreparedAction::Archive {
+                            archive_vp,
+                            source_count,
+                            ..
+                        } => format!("Archive {source_count} file(s) to {archive_vp}"),
                         PreparedAction::Undo { .. } => "Undo file batch".to_owned(),
                         PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     };
                     let planned_op_count = match prepared.as_ref() {
                         PreparedAction::Batch { batch, .. } => batch.ops.len(),
+                        PreparedAction::Archive { batch, .. } => batch.ops.len(),
                         PreparedAction::Undo { .. } => 0,
                         PreparedAction::EmailSend { .. } => 0,
                     };
@@ -3159,16 +3248,19 @@ impl RingRuntime {
                         step_id: &step_id,
                         user_id: &req.user_id,
                     };
-                    let applied_val = crate::ring::tools::apply(
+                    let applied_val = apply_with_artifacts(
                         &tool_name,
                         *prepared,
                         &exclude_ops,
                         &mut tool_ctx,
+                        self.artifacts.as_deref(),
                     )
                     .await?;
 
                     state.handles = schema_ctx.handles.clone();
                     state.next_handle = schema_ctx.next_handle;
+                    state.tables = schema_ctx.tables.clone();
+                    state.next_table = schema_ctx.next_table;
                     state
                         .step_outputs
                         .insert(step_id.clone(), applied_val.clone());
@@ -4604,30 +4696,19 @@ impl RingRuntime {
                 .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
             let ctx_text =
                 serde_json::to_string_pretty(&wrapped_outputs).unwrap_or_else(|_| "{}".to_owned());
-            let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
-            let text = call_prose(
-                self.llm.as_ref(),
-                &req.prompt,
-                &state.facts,
-                &ctx_text,
-                tok_tx,
-                &mut state.model_calls,
-                &mut state.model_used,
-            )
-            .await?;
-            while let Ok(d) = tok_rx.try_recv() {
-                self.broadcast(
+            let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+            return self
+                .call_verified_prose(
                     run_id,
-                    RingEvent {
-                        seq: 0,
-                        ts: now_utc_rfc3339(),
-                        run_id: run_id.to_owned(),
-                        event: "token".into(),
-                        data: json!({ "run_id": run_id, "delta": d, "step_id": "summary" }),
-                    },
-                );
-            }
-            return Ok(text);
+                    "summary",
+                    &req.prompt,
+                    &state.facts,
+                    &ctx_text,
+                    &evidence,
+                    &mut state.model_calls,
+                    &mut state.model_used,
+                )
+                .await;
         }
 
         if !rendered_finishes.is_empty() {
@@ -5213,6 +5294,9 @@ impl RingRuntime {
                 next_contact_handle: 1,
                 drafts: Vec::new(),
                 allowed_bots: eligible_delegation_bots(&self.personas),
+                tables: parent_schema_ctx.tables.clone(),
+                next_table: parent_schema_ctx.next_table,
+                available_roots: self.roots.available_names(),
             };
             if inputs.is_empty() {
                 child_schema_ctx.handles = parent_schema_ctx.handles.clone();
@@ -5280,7 +5364,7 @@ impl RingRuntime {
                 let mut step_outputs_summary = String::new();
                 let mut child_findings = Vec::new();
                 let mut child_artifacts: Vec<String> = Vec::new();
-                let child_tables: Vec<String> = Vec::new();
+                let mut child_tables: Vec<String> = Vec::new();
                 let mut child_facts: BTreeMap<String, String> = BTreeMap::new();
                 let mut child_taint: Vec<Taint> = parent_state.taint.clone();
                 if child_budget.spent() >= budget {
@@ -5509,12 +5593,19 @@ impl RingRuntime {
                                 step_id: &c_step_id,
                                 user_id: &req.user_id,
                             };
-                            preview_with_extra(
+                            let mut ext_ctx = ExtractRunCtx {
+                                llm: self.llm.as_ref(),
+                                model_calls: &mut parent_state.model_calls,
+                                model_used: &mut parent_state.model_used,
+                                progress_tx: None,
+                            };
+                            preview_with_extract(
                                 &entry.use_tool,
                                 filled_args,
                                 &mut tool_ctx,
                                 Some(&mail_ctx),
                                 Some(&doc_ctx),
+                                Some(&mut ext_ctx),
                             )
                             .await
                         };
@@ -5528,6 +5619,12 @@ impl RingRuntime {
                                     &value,
                                     &mut child_facts,
                                 );
+                                merge_facts_from_tool_value(&value, &mut child_facts);
+                                if let Some(tid) = value.get("table").and_then(|v| v.as_str()) {
+                                    if !child_tables.iter().any(|existing| existing == tid) {
+                                        child_tables.push(tid.to_owned());
+                                    }
+                                }
 
                                 let mut step_arts: Vec<String> = Vec::new();
                                 if let Some(created) =
@@ -5720,6 +5817,15 @@ impl RingRuntime {
                         Err(e) => return Err(e),
                     }
                 };
+
+                for (tid, tbl) in child_schema_ctx.tables {
+                    parent_schema_ctx.tables.insert(tid.clone(), tbl.clone());
+                    parent_state.tables.insert(tid, tbl);
+                }
+                parent_schema_ctx.next_table = parent_schema_ctx
+                    .next_table
+                    .max(child_schema_ctx.next_table);
+                parent_state.next_table = parent_schema_ctx.next_table;
 
                 Ok((report, child_budget.spent()))
             })
@@ -6345,7 +6451,7 @@ fn build_fill_context_summary(
             out.push_str(&line);
         }
     }
-    if (is_planner || step.fill.iter().any(|f| f == "attachments"))
+    if (is_planner || step.tool == "copy_files" || step.fill.iter().any(|f| f == "attachments"))
         && !state.run_artifacts.is_empty()
     {
         out.push_str("Created artifacts:\n");
@@ -6361,6 +6467,17 @@ fn build_fill_context_summary(
             } else {
                 out.push_str(&format!("  {handle}\n"));
             }
+        }
+    }
+    if (is_planner || step.fill.iter().any(|f| f == "table")) && !schema_ctx.tables.is_empty() {
+        out.push_str("Available tables:\n");
+        for (tid, tbl) in &schema_ctx.tables {
+            out.push_str(&format!(
+                "  {tid}: {} ({} rows, source={})\n",
+                tbl.name,
+                tbl.rows.len(),
+                tbl.source
+            ));
         }
     }
     out
@@ -6464,4 +6581,251 @@ fn relaxed_file_search_candidates(args: &Value) -> Vec<Value> {
         out.push(make_candidate(tokens[0].to_owned()));
     }
     out
+}
+
+impl RingRuntime {
+    #[allow(clippy::too_many_arguments)]
+    async fn call_verified_prose(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        user_prompt: &str,
+        facts: &BTreeMap<String, String>,
+        context_text: &str,
+        evidence: &str,
+        model_calls: &mut usize,
+        model_used: &mut String,
+    ) -> RingResult<String> {
+        let mut feedback: Option<String> = None;
+        let mut final_text = String::new();
+        let mut final_report = VerifierReport {
+            ok: true,
+            unsupported: Vec::new(),
+        };
+
+        for attempt in 0..2 {
+            let (tok_tx, _tok_rx) = mpsc::unbounded_channel::<String>();
+            let raw = call_prose_with_feedback(
+                self.llm.as_ref(),
+                user_prompt,
+                facts,
+                context_text,
+                feedback.as_deref(),
+                tok_tx,
+                model_calls,
+                model_used,
+            )
+            .await?;
+
+            match substitute_facts(&raw, facts) {
+                Ok(substituted) => {
+                    let report = check_numerals(&substituted, evidence);
+                    if report.ok {
+                        final_text = substituted;
+                        final_report = report;
+                        break;
+                    }
+                    if attempt == 0 {
+                        let bad_list: Vec<&str> =
+                            report.unsupported.iter().map(|c| c.text.as_str()).collect();
+                        feedback = Some(format!(
+                            "Your draft cited unverified numeral(s): {}. Use only {{{{fact_name}}}} placeholders or figures explicitly in tool results.",
+                            bad_list.join(", ")
+                        ));
+                    } else {
+                        final_text =
+                            replace_unsupported_sentences(&substituted, &report.unsupported);
+                        final_report = report;
+                    }
+                }
+                Err(e) => {
+                    if attempt == 0 {
+                        feedback = Some(format!(
+                            "Unknown fact placeholder ({}). Use only declared fact names or verified figures.",
+                            e.message
+                        ));
+                    } else {
+                        final_text = UNVERIFIED_PROSE_FALLBACK.to_owned();
+                        final_report = VerifierReport {
+                            ok: false,
+                            unsupported: vec![crate::ring::UnsupportedClaim {
+                                text: e.message,
+                                reason: "unknown fact placeholder".to_owned(),
+                            }],
+                        };
+                    }
+                }
+            }
+        }
+
+        let _ = self.emit_persisted(
+            run_id,
+            "verifier",
+            json!({
+                "run_id": run_id,
+                "step_id": step_id,
+                "ok": final_report.ok,
+                "unsupported": final_report.unsupported,
+            }),
+        );
+        self.broadcast(
+            run_id,
+            RingEvent {
+                seq: 0,
+                ts: now_utc_rfc3339(),
+                run_id: run_id.to_owned(),
+                event: "token".into(),
+                data: json!({ "run_id": run_id, "delta": &final_text, "step_id": step_id }),
+            },
+        );
+        Ok(final_text)
+    }
+}
+
+fn merge_facts_from_tool_value(val: &Value, facts: &mut BTreeMap<String, String>) {
+    let Some(obj) = val.get("facts").and_then(|v| v.as_object()) else {
+        return;
+    };
+    for (k, v) in obj {
+        let s = match v {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        facts.insert(k.clone(), s);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_or_retry_make_docx_args(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    ctx_summary: &str,
+    extra: &ExtraFillHandles,
+    facts: &BTreeMap<String, String>,
+    evidence: &str,
+    rendered_args: &mut Value,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> VerifierReport {
+    let report = substitute_and_check_docx_args(rendered_args, facts, evidence, false);
+    if report.ok {
+        return report;
+    }
+    let bad_list: Vec<&str> = report.unsupported.iter().map(|c| c.text.as_str()).collect();
+    let retry_ctx = format!(
+        "{ctx_summary}\n\nCorrection needed: previous draft contained unverified numeral(s): {}. Use only {{{{fact}}}} placeholders or exact figures from context.",
+        bad_list.join(", ")
+    );
+    if let Ok(filled) = fill_args_with_run_handles(
+        llm,
+        step,
+        schema_ctx,
+        prompt,
+        &retry_ctx,
+        extra,
+        model_calls,
+        model_used,
+    )
+    .await
+    {
+        if let (Some(base), Some(new_obj)) = (rendered_args.as_object_mut(), filled.as_object()) {
+            for (k, v) in new_obj {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    substitute_and_check_docx_args(rendered_args, facts, evidence, true)
+}
+
+fn extract_placeholder_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            out.push(rest[start..start + 2 + end + 2].to_owned());
+            rest = &after[end + 2..];
+        } else {
+            out.push(rest[start..].to_owned());
+            break;
+        }
+    }
+    out
+}
+
+fn apply_docx_text_fields<F: FnMut(&mut String)>(args: &mut Value, mut f: F) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    for key in ["title", "subtitle"] {
+        if let Some(Value::String(s)) = obj.get_mut(key) {
+            f(s);
+        }
+    }
+    if let Some(Value::Array(secs)) = obj.get_mut("sections") {
+        for sec in secs {
+            if let Some(so) = sec.as_object_mut() {
+                if let Some(Value::String(h)) = so.get_mut("heading") {
+                    f(h);
+                }
+                if let Some(Value::Array(pars)) = so.get_mut("paragraphs") {
+                    for p in pars {
+                        if let Value::String(s) = p {
+                            f(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn substitute_and_check_docx_args(
+    args: &mut Value,
+    facts: &BTreeMap<String, String>,
+    evidence: &str,
+    sanitize_on_fail: bool,
+) -> VerifierReport {
+    let mut joined = String::new();
+    let mut placeholder_errors: Vec<crate::ring::UnsupportedClaim> = Vec::new();
+    apply_docx_text_fields(args, |s| {
+        match substitute_facts(s, facts) {
+            Ok(sub) => *s = sub,
+            Err(e) => {
+                let tokens = extract_placeholder_tokens(s);
+                if tokens.is_empty() {
+                    placeholder_errors.push(crate::ring::UnsupportedClaim {
+                        text: s.clone(),
+                        reason: e.message.clone(),
+                    });
+                } else {
+                    for tok in tokens {
+                        if substitute_facts(&tok, facts).is_err() {
+                            placeholder_errors.push(crate::ring::UnsupportedClaim {
+                                text: tok,
+                                reason: e.message.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        joined.push_str(s);
+        joined.push('\n');
+    });
+
+    let mut report = check_numerals(&joined, evidence);
+    report.unsupported.extend(placeholder_errors);
+    report.ok = report.unsupported.is_empty();
+
+    if !report.ok && sanitize_on_fail {
+        apply_docx_text_fields(args, |s| {
+            *s = replace_unsupported_sentences(s, &report.unsupported);
+        });
+    }
+    report
 }

@@ -393,6 +393,14 @@ function ringSeedSnapshot() {
 }
 
 function ringEmit(run, name, data, noId = false) {
+  if (!noId && run.plan && data && typeof data.step_id === 'string') {
+    const st = run.plan.steps.find((s) => s.id === data.step_id);
+    if (st) {
+      if (name === 'step_started') st.status = 'running';
+      else if (name === 'step_result' && typeof data.status === 'string') st.status = data.status;
+      else if (name === 'approval_required') st.status = 'waiting_approval';
+    }
+  }
   const frame = { seq: noId ? null : ++run.seq, name, data: { run_id: run.run_id, ...data } };
   if (!noId) run.events.push(frame);
   for (const w of [...run.waiters]) {
@@ -722,8 +730,67 @@ async function ringPlayTail(run) {
     bot_id: 'analyst',
     task: 'Extract invoice_no, vendor, date, total from 5 invoices',
     status: 'started',
+    ts: new Date().toISOString(),
     depth: 1,
     report: null,
+    tokens_used: 0,
+  });
+  if (!(await ringAlive(run))) return;
+  const engDelegationId = `dg_${ringHex(4)}`;
+  ringEmit(run, 'delegation', {
+    delegation_id: engDelegationId,
+    parent_step_id: 'a.extract',
+    agent_path: ['lead', 'analyst', 'engineer'],
+    bot_id: 'engineer',
+    task: 'Verify the November total against the ledger export',
+    status: 'started',
+    ts: new Date().toISOString(),
+    depth: 2,
+    report: null,
+    tokens_used: 0,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_started', {
+    step_id: 'a.extract.sub',
+    tool: 'read_document',
+    title: 'Read the ledger export',
+    agent_path: ['lead', 'analyst', 'engineer'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock4eng',
+    name: 'read_document',
+    arguments: { file: 'downloads:/ledger_nov.pdf' },
+    step_id: 'a.extract.sub',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_result', {
+    step_id: 'a.extract.sub',
+    status: 'done',
+    summary: 'Ledger total matches: 57,744.75',
+    output_preview: '57,744.75',
+    artifacts: [],
+    taint_added: [{ level: 'content', source: 'file', ref: 'downloads:/ledger_nov.pdf', step_id: 'a.extract.sub' }],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'delegation', {
+    delegation_id: engDelegationId,
+    parent_step_id: 'a.extract',
+    agent_path: ['lead', 'analyst', 'engineer'],
+    bot_id: 'engineer',
+    task: 'Verify the November total against the ledger export',
+    status: 'finished',
+    ts: new Date().toISOString(),
+    depth: 2,
+    tokens_used: 842,
+    report: {
+      summary: 'Ledger matches the invoices.',
+      findings: [{ claim: 'Ledger November total is 57,744.75', source: 'downloads:/ledger_nov.pdf' }],
+      remaining: [],
+    },
   });
   if (!(await ringAlive(run))) return;
   ringEmit(run, 'tool_call', {
@@ -751,6 +818,8 @@ async function ringPlayTail(run) {
     bot_id: 'analyst',
     task: 'Extract invoice_no, vendor, date, total from 5 invoices',
     status: 'finished',
+    ts: new Date().toISOString(),
+    tokens_used: 2133,
     depth: 1,
     report: {
       summary: 'Extracted 5 invoices.',
@@ -1267,7 +1336,10 @@ const server = http.createServer(async (req, res) => {
           reader: 'mailpit',
           inbox_url: 'http://127.0.0.1:8025',
         },
-        agents: [{ id: 'analyst', name: 'Plant Analyst' }],
+        agents: [
+          { id: 'analyst', name: 'Plant Analyst' },
+          { id: 'engineer', name: 'Plant Engineer' },
+        ],
         limits: { max_plan_steps: 8, max_delegation_depth: 2 },
       });
     }
@@ -1331,7 +1403,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/ring/undo') {
       return sendJson(res, 200, {
-        journals: RING_JOURNALS.filter((j) => !RING_UNDONE.has(j.journal_id)),
+        journals: [...RING_JOURNALS, ...[...RING_RUNS.values()].flatMap((r) => r.journals)].filter(
+          (j) => !RING_UNDONE.has(j.journal_id) && (j.kind !== 'email' || Date.parse(j.expires_at) > Date.now()),
+        ),
       });
     }
 
@@ -1480,10 +1554,29 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readJsonBody(req).catch(() => ({}));
       const remove = new Set(Array.isArray(body.remove_steps) ? body.remove_steps : []);
+      const stepById = (sid) => run.plan.steps.find((s) => s.id === sid);
+      for (const sid of remove) {
+        const st = stepById(sid);
+        if (!st || st.status !== 'pending') {
+          return sendJson(res, 409, { error: `step_not_pending: step ${sid} is not pending` });
+        }
+      }
+      for (const sid of Object.keys(body.set_intent ?? {})) {
+        const st = stepById(sid);
+        if (!st || st.status !== 'pending') {
+          return sendJson(res, 409, { error: `step_not_pending: step ${sid} is not pending` });
+        }
+      }
       run.plan.steps = run.plan.steps.filter((s) => !remove.has(s.id));
       for (const [sid, intent] of Object.entries(body.set_intent ?? {})) {
         const step = run.plan.steps.find((s) => s.id === sid);
         if (step) step.title = String(intent);
+      }
+      for (const [letter, slots] of Object.entries(body.set_slots ?? {})) {
+        for (const [key, value] of Object.entries(slots ?? {})) {
+          const step = run.plan.steps.find((s) => s.id.startsWith(`${letter}.`) && typeof s.args[key] === 'string');
+          if (step) step.args[key] = String(value);
+        }
       }
       run.plan.revision += 1;
       ringEmit(run, 'plan', { plan: run.plan });
