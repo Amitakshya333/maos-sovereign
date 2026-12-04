@@ -1486,3 +1486,50 @@ async fn search_files_rejects_file_path_root_with_parent_hint() {
     assert_eq!(model_calls, 2);
     assert_eq!(filled["root"], json!("documents:/logs"));
 }
+
+#[tokio::test]
+async fn call_extract_fields_uses_numeric_schema_and_accepts_json_numbers() {
+    let llm = ScriptedLlm::new(vec![json!({
+        "invoice_total": { "value": 12450.5, "quote": "Total: $12,450.50" },
+        "vendor": { "value": "Acme Corp", "quote": "Vendor: Acme Corp" }
+    })
+    .to_string()]);
+    let fields = vec![
+        ExtractFieldClaimSpec {
+            name: "invoice_total".to_owned(),
+            field_type: "money".to_owned(),
+            description: None,
+        },
+        ExtractFieldClaimSpec {
+            name: "vendor".to_owned(),
+            field_type: "string".to_owned(),
+            description: None,
+        },
+    ];
+    let mut calls = 0usize;
+    let mut used = String::new();
+    let res = call_extract_fields(
+        &llm,
+        "inv.pdf",
+        "Vendor: Acme Corp\nTotal: $12,450.50",
+        &fields,
+        &mut calls,
+        &mut used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(res["invoice_total"].value.as_deref(), Some("12450.5"));
+    assert_eq!(res["vendor"].value.as_deref(), Some("Acme Corp"));
+
+    let reqs = llm.requests();
+    let schema = reqs[0].json_schema.as_ref().unwrap();
+    assert_eq!(
+        schema["properties"]["invoice_total"]["properties"]["value"]["type"],
+        json!(["number", "null"])
+    );
+    assert_eq!(
+        schema["properties"]["vendor"]["properties"]["value"]["type"],
+        json!(["string", "null"])
+    );
+}

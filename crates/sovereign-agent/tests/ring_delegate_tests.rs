@@ -1049,3 +1049,42 @@ async fn explicit_delegation_prefix_outranks_recipe_and_ignores_mid_sentence() {
     assert_eq!(route_ev.data["recipes"], json!(["ask_agent"]));
     assert_ne!(route_ev.data["kind"], json!("recipe"));
 }
+
+#[tokio::test]
+async fn plan_child_includes_tool_descriptions_in_prompt() {
+    let env = DelegateEnv::new("child_tool_descs");
+    let mut personas = default_bots();
+    personas[1]
+        .ring_tools
+        .extend(["extract_fields".to_owned(), "extract_table".to_owned()]);
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "steps": [{ "use": "extract_fields", "intent": "Extract invoice totals" }] })
+            .to_string(),
+        json!({ "files": ["downloads:/a.pdf"], "fields": [{"name":"total","type":"money"}] })
+            .to_string(),
+        json!({ "total": { "value": 100.0, "quote": "Total: 100.0" } }).to_string(),
+        json!({ "summary": "Done.", "findings": [], "remaining": [] }).to_string(),
+    ]));
+    let rt = make_runtime(
+        &env,
+        vec![],
+        personas,
+        Arc::clone(&llm) as Arc<dyn AgentLlm>,
+        Arc::new(MemAuditSink::new()),
+        RingRuntimeConfig::default(),
+    );
+    let _ = rt
+        .start_run(default_req("Ask the analyst to check downloads"))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let reqs = llm.requests();
+    assert!(!reqs.is_empty());
+    let child_plan_prompt = &reqs[0].messages[1].content;
+    assert!(
+        child_plan_prompt.contains("read_document (tool):")
+            && child_plan_prompt.contains("search_files (tool):")
+            && child_plan_prompt.contains("extract_fields (tool):")
+            && child_plan_prompt.contains("extract_table (tool):"),
+        "expected described tools in child plan prompt: {child_plan_prompt}"
+    );
+}
