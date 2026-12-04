@@ -3353,6 +3353,24 @@ impl RingRuntime {
                         if applied_cnt > 0 || dirs_cnt > 0 {
                             state.undo_journals.push(jid.to_owned());
                         }
+                        if failed_cnt > 0 {
+                            let reasons: Vec<String> = applied_val
+                                .get("failed")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|f| f.get("reason").and_then(|r| r.as_str()))
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let detail = if reasons.is_empty() {
+                                format!("{failed_cnt} op(s) failed")
+                            } else {
+                                reasons.join(", ")
+                            };
+                            state.remaining.push(format!("{step_title}: {detail}"));
+                        }
                     }
 
                     plan.steps[step_idx].status = StepStatus::Done;
