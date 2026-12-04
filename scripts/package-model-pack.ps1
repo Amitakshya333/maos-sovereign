@@ -17,6 +17,13 @@
 .PARAMETER IncludeLlamaRuntime
     Also stage `llama-server.exe` and companion CUDA/GGML DLLs into `llama/`.
 
+.PARAMETER MailpitBin
+    Optional path to the Mailpit demo mail server binary. When given, it is
+    staged to `mail/mailpit.exe` in the pack, its SHA-256 is added to the pack
+    manifest the same way `llama-server` is listed, and the two
+    `[ring.mail.demo_server]` config lines to paste are printed. Without this
+    parameter the pack is identical to today.
+
 .PARAMETER VerifyWith
     Optional path to `sovereign.exe` to verify both `--pack-dir` and `--config sovereign.pack.toml`.
 
@@ -28,6 +35,7 @@ param(
     [string]$OutDir = '',
     [ValidateSet('Copy', 'HardLink')][string]$Mode = 'Copy',
     [switch]$IncludeLlamaRuntime,
+    [string]$MailpitBin = '',
     [string]$VerifyWith = '',
     [string]$SourceConfig = ''
 )
@@ -274,6 +282,17 @@ if ($IncludeLlamaRuntime) {
     }
 }
 
+if (-not [string]::IsNullOrWhiteSpace($MailpitBin)) {
+    $mailpitSrc = $MailpitBin
+    if (-not [System.IO.Path]::IsPathRooted($mailpitSrc)) {
+        $mailpitSrc = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $mailpitSrc))
+    }
+    if (-not (Test-Path -LiteralPath $mailpitSrc -PathType Leaf)) {
+        throw "MailpitBin not found: $mailpitSrc"
+    }
+    & $addSpec 'ring.mailpit' 'mail' $mailpitSrc 'mail/mailpit.exe' '' ''
+}
+
 Write-Host "Packaging MAOS Sovereign model pack -> $OutDir (Mode=$Mode, IncludeLlamaRuntime=$IncludeLlamaRuntime)"
 [void](New-Item -ItemType Directory -Path $OutDir -Force)
 
@@ -418,6 +437,13 @@ if (-not [string]::IsNullOrWhiteSpace($VerifyWith)) {
             Remove-Item -LiteralPath $tmpVerifyData -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+if ($verifiedMap.ContainsKey('ring.mailpit')) {
+    $mp = $verifiedMap['ring.mailpit']
+    Write-Host '[ring.mail.demo_server] config lines to paste into sovereign.toml:'
+    Write-Host ('bin = "{0}"' -f $mp.RelPath)
+    Write-Host ('sha256 = "{0}"' -f $mp.Sha256)
 }
 
 Write-Host "Model pack ready: $OutDir ($($assetSpecs.Count) asset(s) staged)"

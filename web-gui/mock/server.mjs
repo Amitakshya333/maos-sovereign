@@ -266,6 +266,21 @@ function ringPlan(run_id) {
   };
 }
 
+function ringSummarizePlan(run_id) {
+  return {
+    plan_id: `pln_${ringHex(6)}`,
+    run_id,
+    revision: 1,
+    source: 'recipe',
+    goal: 'Summarize the matching email thread',
+    pins: { source_root: [], dest_root: [], recipients: [] },
+    steps: [
+      { id: 'a.search', recipe: 'email_summarize', tool: 'email_search', title: 'Search emails matching the question', agent: 'lead', effect: 'read', tier: 'none', args: { query: 'Q3 budget', limit: 5 }, fill: [], status: 'pending' },
+      { id: 'a.read', recipe: 'email_summarize', tool: 'email_read', title: 'Read selected email', agent: 'lead', effect: 'read', tier: 'none', args: {}, fill: ['message'], status: 'pending' },
+    ],
+  };
+}
+
 function ringFileOpsPreview(journal_id) {
   return {
     kind: 'file_ops',
@@ -313,16 +328,19 @@ function ringEmailPreview() {
 function ringNewRun(prompt) {
   const run_id = `rr_${ringHex(6)}`;
   const lower = prompt.toLowerCase();
+  const summarize = lower.includes('summarize') && !lower.includes('fail') && !lower.includes('interrupt');
   return {
     run_id,
     prompt,
     fail: lower.includes('fail'),
     interrupt: lower.includes('interrupt') && !lower.includes('fail'),
+    summarize,
+    recipe: summarize ? 'email_summarize' : 'file_organize',
     status: 'running',
     created_at: new Date().toISOString(),
     finished_at: null,
     summary: '',
-    plan: ringPlan(run_id),
+    plan: summarize ? ringSummarizePlan(run_id) : ringPlan(run_id),
     events: [],
     seq: 0,
     waiters: new Set(),
@@ -341,7 +359,7 @@ function ringSummary(run) {
     prompt: run.prompt,
     status: run.status,
     route: 'recipe',
-    recipe_id: 'file_organize',
+    recipe_id: run.recipe ?? 'file_organize',
     created_at: run.created_at,
     finished_at: run.finished_at ?? '',
     summary: run.summary,
@@ -450,6 +468,80 @@ function ringNamesTaint() {
   return [{ level: 'names', source: 'file', ref: 'downloads:/', step_id: 'a.scan' }];
 }
 
+async function ringPlaySummarize(run) {
+  ringEmit(run, 'route', { kind: 'recipe', recipes: ['email_summarize'], family: 'email' });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'plan', { plan: run.plan });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_started', {
+    step_id: 'a.search',
+    tool: 'email_search',
+    title: 'Search emails matching the question',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock_sum1',
+    name: 'email_search',
+    arguments: { query: 'Q3 budget', limit: 5 },
+    step_id: 'a.search',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_result', {
+    step_id: 'a.search',
+    status: 'done',
+    summary: 'Found 3 messages',
+    output_preview: 'm1 m2 m3',
+    artifacts: [],
+    taint_added: [],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_started', {
+    step_id: 'a.read',
+    tool: 'email_read',
+    title: 'Read selected email',
+    agent_path: ['lead'],
+    attempt: 1,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'tool_call', {
+    id: 'tc_mock_sum2',
+    name: 'email_read',
+    arguments: { message: 'm2' },
+    step_id: 'a.read',
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'step_result', {
+    step_id: 'a.read',
+    status: 'done',
+    summary: 'Read message from priya.nair@plant.local',
+    output_preview: 'Q3 budget review thread',
+    artifacts: [],
+    taint_added: [{ level: 'content', source: 'email', ref: 'mail:m2', step_id: 'a.read' }],
+    duration_ms: 600,
+    error: null,
+  });
+  if (!(await ringAlive(run))) return;
+  ringEmit(run, 'token', { delta: 'The Q3 budget thread holds 3 messages. Priya asked for the revised totals by Friday. No action was requested of you.', step_id: 'a.read' }, true);
+  if (!(await ringAlive(run))) return;
+  run.status = 'completed';
+  run.finished_at = new Date().toISOString();
+  run.summary = 'Summarized the Q3 budget email thread (3 messages).';
+  ringEmit(run, 'done', {
+    status: 'completed',
+    summary: run.summary,
+    model_used: 'mock',
+    audit_seq: 1,
+    remaining: [],
+    undo: [],
+    duration_ms: 6000,
+    model_calls: 2,
+  });
+}
+
 async function ringPlay(run) {
   ringEmit(run, 'run_started', {
     user: 'local:mock',
@@ -459,6 +551,10 @@ async function ringPlay(run) {
     ts: new Date().toISOString(),
   });
   if (!(await ringAlive(run))) return;
+  if (run.summarize) {
+    await ringPlaySummarize(run);
+    return;
+  }
   ringEmit(run, 'route', { kind: 'recipe', recipes: ['file_organize'], family: 'files' });
   if (!(await ringAlive(run))) return;
   ringEmit(run, 'plan', { plan: run.plan });
