@@ -1,4 +1,6 @@
+use crate::artifacts::ArtifactRegistry;
 use crate::ring::filehost::{sha256_file, FileHost};
+use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
 use crate::ring::types::{
     now_utc_rfc3339, AppliedOp, ConflictPolicy, FileOp, FileOpPreviewItem, FileOpsCounts,
@@ -6,13 +8,17 @@ use crate::ring::types::{
     OpOutcome, OpStatus, PreviewConflict, RingError, RingResult, VPath,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAX_CONFLICT_SUFFIX: usize = 99;
 const MAX_PREVIEW_OPS: usize = 200;
 const MAX_NAME_BYTES: usize = 200;
 const MAX_RENAME_CHARS: usize = 120;
+pub const MAX_ARCHIVE_INPUT_BYTES: u64 = 500 * 1024 * 1024;
 
 const RESERVED_WINDOWS_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -26,6 +32,7 @@ pub enum BatchOpKind {
     Rename,
     Mkdir,
     Trash,
+    Archive,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +42,7 @@ pub enum BatchRequest {
     Rename { from: VPath, new_name: String },
     Mkdir { dir: VPath },
     Trash { from: VPath },
+    Archive { to: VPath, sources: Vec<VPath> },
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +135,16 @@ pub async fn plan_batch(
     requests: Vec<BatchRequest>,
     on_conflict: ConflictPolicy,
 ) -> RingResult<Batch> {
+    plan_batch_with_artifacts(host, None, kind, requests, on_conflict).await
+}
+
+pub async fn plan_batch_with_artifacts(
+    host: &dyn FileHost,
+    artifacts: Option<&ArtifactRegistry>,
+    kind: BatchOpKind,
+    requests: Vec<BatchRequest>,
+    on_conflict: ConflictPolicy,
+) -> RingResult<Batch> {
     let journal_id = JournalId::new().0;
     let mut ops: Vec<PlannedOp> = Vec::new();
     let mut planned_dirs: HashSet<String> = HashSet::new();
@@ -140,23 +158,62 @@ pub async fn plan_batch(
             }
             BatchRequest::Move { from, dest_dir } | BatchRequest::Copy { from, dest_dir } => {
                 let is_move = matches!(kind, BatchOpKind::Move);
-                let src_meta = host.stat(&from).await?.ok_or_else(|| {
-                    RingError::invalid_input(format!("source file '{from}' does not exist"))
-                })?;
-                if src_meta.is_dir {
-                    return Err(RingError::invalid_input(format!(
-                        "source '{from}' is a directory; expected a file"
-                    )));
-                }
+                let (file_name, src_size, src_mtime_ns, src_modified) = if !is_move
+                    && from.root() == "artifact"
+                {
+                    let reg = artifacts.ok_or_else(|| {
+                        RingError::new("unavailable", "artifact registry is unavailable")
+                    })?;
+                    let art_id = from.rel();
+                    let loaded =
+                        reg.get_bytes(art_id)
+                            .map_err(RingError::from)?
+                            .ok_or_else(|| {
+                                RingError::not_found(
+                                    "not_found",
+                                    format!("artifact '{art_id}' not found"),
+                                )
+                            })?;
+                    let art = loaded.metadata;
+                    let fname = Path::new(&art.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.trim().is_empty())
+                        .ok_or_else(|| {
+                            RingError::invalid_input(format!(
+                                "artifact '{art_id}' missing valid filename"
+                            ))
+                        })?
+                        .to_owned();
+                    (fname, loaded.bytes.len() as u64, None, None)
+                } else {
+                    let src_meta = host.stat(&from).await?.ok_or_else(|| {
+                        RingError::invalid_input(format!("source file '{from}' does not exist"))
+                    })?;
+                    if src_meta.is_dir {
+                        return Err(RingError::invalid_input(format!(
+                            "source '{from}' is a directory; expected a file"
+                        )));
+                    }
+                    let fname = from
+                        .file_name()
+                        .ok_or_else(|| {
+                            RingError::invalid_input(format!("source '{from}' missing file name"))
+                        })?
+                        .to_owned();
+                    (
+                        fname,
+                        src_meta.size,
+                        src_meta.modified_ns,
+                        Some(src_meta.modified),
+                    )
+                };
                 ensure_mkdir_ops(host, &dest_dir, &mut planned_dirs, &mut ops, &mut counts).await?;
 
-                let file_name = from.file_name().ok_or_else(|| {
-                    RingError::invalid_input(format!("source '{from}' missing file name"))
-                })?;
                 let (resolved_to, conflict, pre_skipped) = resolve_dest_conflict(
                     host,
                     &dest_dir,
-                    file_name,
+                    &file_name,
                     on_conflict,
                     &mut planned_dests,
                 )
@@ -194,9 +251,9 @@ pub async fn plan_batch(
                 };
                 ops.push(PlannedOp {
                     op,
-                    expected_size: Some(src_meta.size),
-                    expected_mtime_ns: src_meta.modified_ns,
-                    expected_modified: Some(src_meta.modified),
+                    expected_size: Some(src_size),
+                    expected_mtime_ns: src_mtime_ns,
+                    expected_modified: src_modified,
                     conflict,
                     pre_skipped,
                 });
@@ -297,6 +354,69 @@ pub async fn plan_batch(
                     pre_skipped: false,
                 });
             }
+            BatchRequest::Archive { to, sources } => {
+                if sources.is_empty() {
+                    return Err(RingError::invalid_input(
+                        "archive requires at least one source file",
+                    ));
+                }
+                let mut total_bytes: u64 = 0;
+                for src in &sources {
+                    let meta = host.stat(src).await?.ok_or_else(|| {
+                        RingError::invalid_input(format!("source file '{src}' does not exist"))
+                    })?;
+                    if meta.is_dir {
+                        return Err(RingError::invalid_input(format!(
+                            "cannot archive directory '{src}': Ring archives files only"
+                        )));
+                    }
+                    total_bytes = total_bytes.saturating_add(meta.size);
+                    if total_bytes > MAX_ARCHIVE_INPUT_BYTES {
+                        return Err(RingError::invalid_input(
+                            "archive input size exceeds 500 MB limit",
+                        ));
+                    }
+                }
+                let dest_dir = to.parent().ok_or_else(|| {
+                    RingError::invalid_input(format!("archive '{to}' missing parent directory"))
+                })?;
+                let raw_name = to.file_name().ok_or_else(|| {
+                    RingError::invalid_input(format!("archive '{to}' missing file name"))
+                })?;
+                let clean_name = validate_entry_name(raw_name, false)?;
+                if !clean_name.to_ascii_lowercase().ends_with(".zip") {
+                    return Err(RingError::invalid_input(
+                        "archive filename must end with .zip",
+                    ));
+                }
+                ensure_mkdir_ops(host, &dest_dir, &mut planned_dirs, &mut ops, &mut counts).await?;
+                let (resolved_to, conflict, pre_skipped) = resolve_dest_conflict(
+                    host,
+                    &dest_dir,
+                    &clean_name,
+                    ConflictPolicy::Rename,
+                    &mut planned_dests,
+                )
+                .await?;
+                if matches!(conflict, Some(PreviewConflict::Renamed)) {
+                    counts.conflicts += 1;
+                }
+                if !pre_skipped {
+                    counts.archive += 1;
+                }
+                ops.push(PlannedOp {
+                    op: FileOp::Archive {
+                        idx: 0,
+                        to: resolved_to,
+                        sources,
+                    },
+                    expected_size: Some(total_bytes),
+                    expected_mtime_ns: None,
+                    expected_modified: None,
+                    conflict,
+                    pre_skipped,
+                });
+            }
         }
     }
 
@@ -344,6 +464,18 @@ pub struct BatchApplyMeta<'a> {
 
 pub async fn apply_batch(
     host: &dyn FileHost,
+    store: &RingStore,
+    batch: &Batch,
+    exclude_ops: &[usize],
+    meta: BatchApplyMeta<'_>,
+) -> RingResult<BatchApplyResult> {
+    apply_batch_with_artifacts(host, None, None, store, batch, exclude_ops, meta).await
+}
+
+pub async fn apply_batch_with_artifacts(
+    host: &dyn FileHost,
+    roots: Option<&RingRoots>,
+    artifacts: Option<&ArtifactRegistry>,
     store: &RingStore,
     batch: &Batch,
     exclude_ops: &[usize],
@@ -436,9 +568,84 @@ pub async fn apply_batch(
             continue;
         }
 
+        if let FileOp::Archive { to, .. } = &item.op {
+            match host.apply(&item.op).await? {
+                OpOutcome::Applied { .. } => {
+                    let dst_meta = host.stat(to).await?;
+                    let dst_sha = host.hash(to).await?;
+                    store.update_op_status(
+                        &batch.journal_id,
+                        idx,
+                        OpStatus::Done,
+                        dst_meta.as_ref().map(|m| m.size),
+                        Some(&dst_sha),
+                        None,
+                    )?;
+                    applied += 1;
+                    moved.push(MovedEntry {
+                        from: to.clone(),
+                        to: to.clone(),
+                    });
+                }
+                OpOutcome::Conflict { reason }
+                | OpOutcome::UndoConflict { reason }
+                | OpOutcome::Failed { reason, .. } => {
+                    store.update_op_status(
+                        &batch.journal_id,
+                        idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some(&reason),
+                    )?;
+                    failed.push(OpFailure { idx, reason });
+                    abort_remaining_for_space = true;
+                }
+            }
+            continue;
+        }
+
         let Some(from_vp) = item.op.from_vpath() else {
             continue;
         };
+        if let (FileOp::Copy { from, to, .. }, Some(roots_ref), Some(art_reg)) =
+            (&item.op, roots, artifacts)
+        {
+            if from.root() == "artifact" {
+                match copy_artifact_to_root(art_reg, roots_ref, from.rel(), to) {
+                    Ok((sz, sha)) => {
+                        store.update_op_status(
+                            &batch.journal_id,
+                            idx,
+                            OpStatus::Done,
+                            Some(sz),
+                            Some(&sha),
+                            None,
+                        )?;
+                        applied += 1;
+                        moved.push(MovedEntry {
+                            from: from.clone(),
+                            to: to.clone(),
+                        });
+                    }
+                    Err(e) => {
+                        store.update_op_status(
+                            &batch.journal_id,
+                            idx,
+                            OpStatus::Failed,
+                            None,
+                            None,
+                            Some(&e.message),
+                        )?;
+                        failed.push(OpFailure {
+                            idx,
+                            reason: e.message,
+                        });
+                    }
+                }
+                continue;
+            }
+        }
         let current_meta = host.stat(from_vp).await?;
         let changed = match current_meta {
             None => true,
@@ -1071,13 +1278,15 @@ fn set_op_idx(op: &mut FileOp, new_idx: usize) {
         | FileOp::Move { idx, .. }
         | FileOp::Copy { idx, .. }
         | FileOp::Rename { idx, .. }
-        | FileOp::Trash { idx, .. } => *idx = new_idx,
+        | FileOp::Trash { idx, .. }
+        | FileOp::Archive { idx, .. } => *idx = new_idx,
     }
 }
 
 fn with_sha256(op: &FileOp, hash: String) -> FileOp {
     match op.clone() {
         FileOp::Mkdir { idx, to } => FileOp::Mkdir { idx, to },
+        FileOp::Archive { idx, to, sources } => FileOp::Archive { idx, to, sources },
         FileOp::Move { idx, from, to, .. } => FileOp::Move {
             idx,
             from,
@@ -1108,4 +1317,44 @@ fn with_sha256(op: &FileOp, hash: String) -> FileOp {
             sha256: Some(hash),
         },
     }
+}
+
+fn copy_artifact_to_root(
+    artifacts: &ArtifactRegistry,
+    roots: &RingRoots,
+    artifact_id: &str,
+    to: &VPath,
+) -> RingResult<(u64, String)> {
+    let loaded = artifacts
+        .get_bytes(artifact_id)
+        .map_err(RingError::from)?
+        .ok_or_else(|| {
+            RingError::not_found("not_found", format!("artifact '{artifact_id}' not found"))
+        })?;
+    let actual_sha = hex::encode(Sha256::digest(&loaded.bytes));
+    if !loaded.metadata.sha256.is_empty()
+        && !actual_sha.eq_ignore_ascii_case(&loaded.metadata.sha256)
+    {
+        return Err(RingError::policy_denied(
+            "artifact SHA-256 verification failed",
+        ));
+    }
+
+    let dst_abs = roots.resolve_write(to)?;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst_abs)
+        .map_err(|e| RingError::io(format!("failed creating destination '{to}': {e}")))?;
+    if let Err(e) = dst_file
+        .write_all(&loaded.bytes)
+        .and_then(|_| dst_file.sync_all())
+    {
+        drop(dst_file);
+        let _ = fs::remove_file(&dst_abs);
+        return Err(RingError::io(format!(
+            "failed writing destination '{to}': {e}"
+        )));
+    }
+    Ok((loaded.bytes.len() as u64, actual_sha))
 }

@@ -1,10 +1,12 @@
 use crate::artifacts::ArtifactRegistry;
+use crate::loop_runner::AgentLlm;
 use crate::ring::extract::DocExtractor;
 use crate::ring::filehost::{sha256_file, FileHost};
 use crate::ring::fsops::{
-    apply_batch, plan_batch, undo_journal, validate_entry_name, Batch, BatchApplyMeta, BatchOpKind,
-    BatchRequest,
+    apply_batch, apply_batch_with_artifacts, plan_batch, plan_batch_with_artifacts, undo_journal,
+    validate_entry_name, Batch, BatchApplyMeta, BatchOpKind, BatchRequest,
 };
+use crate::ring::llmcalls::{call_extract_fields, ExtractFieldClaimSpec, ExtractedFieldClaim};
 use crate::ring::mail::{
     build_email_preview, extract_bare_email_from_header, normalize_thread_key, strip_html_to_text,
     wrap_evidence, DraftAttachmentCheck, DraftCheckInput, MailPolicy, MailPolicyConfig, MailReader,
@@ -15,19 +17,21 @@ use crate::ring::policy::{check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
 use crate::ring::types::{
-    now_utc_rfc3339, ConflictPolicy, ContactRecord, ContactRow, DraftId, DraftRow, DraftStatus,
-    Effect, EmailAttachmentMeta, FileMeta, FileRecord, FileRef, MailSummaryRecord, PlanPins,
-    RingError, RingResult, SearchQuery, SearchSort, Taint, TaintLevel, TaintSource, UndoPreview,
-    VPath,
+    format_compact_number, now_utc_rfc3339, ConflictPolicy, ContactRecord, ContactRow, DraftId,
+    DraftRow, DraftStatus, Effect, EmailAttachmentMeta, FileMeta, FileRecord, FileRef,
+    MailSummaryRecord, PlanPins, RingError, RingResult, SearchQuery, SearchSort, StoredCell,
+    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, UndoPreview, VPath,
 };
 use crate::ring::verify::{check_numerals, substitute_facts, VerifierReport};
 use crate::tools::{execute_tool_call_with_evidence, ToolDependencies, MAX_TOOL_OUTPUT_BYTES};
+use regex::Regex;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use sovereign_types::ToolCall;
+use sovereign_types::{Artifact, ToolCall, XlsxSpec};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use tokio::sync::mpsc;
 
 const MAX_ENUM_HANDLES: usize = 120;
 const MAX_MOVED_IN_RESULT: usize = 20;
@@ -52,6 +56,8 @@ pub struct SchemaCtx {
     pub next_contact_handle: usize,
     pub drafts: Vec<String>,
     pub allowed_bots: Vec<String>,
+    pub tables: BTreeMap<String, StoredTable>,
+    pub next_table: usize,
 }
 
 impl Default for SchemaCtx {
@@ -72,6 +78,8 @@ impl SchemaCtx {
             next_contact_handle: 1,
             drafts: Vec::new(),
             allowed_bots: Vec::new(),
+            tables: BTreeMap::new(),
+            next_table: 1,
         }
     }
 
@@ -190,6 +198,18 @@ impl SchemaCtx {
     pub fn remove_handle_by_path(&mut self, path: &VPath) {
         self.handles.retain(|_, rec| &rec.path != path);
     }
+
+    pub fn register_table(&mut self, mut table: StoredTable) -> StoredTable {
+        let id = format!("t{}", self.next_table);
+        self.next_table += 1;
+        table.id = id.clone();
+        self.tables.insert(id, table.clone());
+        table
+    }
+
+    pub fn table_handle_enum(&self) -> Option<Vec<String>> {
+        sorted_prefixed_handles(&self.tables, 't')
+    }
 }
 
 fn sorted_prefixed_handles<V>(map: &BTreeMap<String, V>, prefix: char) -> Option<Vec<String>> {
@@ -260,6 +280,12 @@ pub enum PreparedAction {
     EmailSend {
         draft_id: String,
     },
+    Archive {
+        batch: Box<Batch>,
+        archive_vp: VPath,
+        source_count: usize,
+        remove_originals: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +337,16 @@ pub static RING_FS_TOOLS: &[RingToolSpec] = &[
         schema: schema_trash_files,
     },
     RingToolSpec {
+        name: "archive_files",
+        effect: Effect::LocalWrite,
+        schema: schema_archive_files,
+    },
+    RingToolSpec {
+        name: "find_duplicates",
+        effect: Effect::Read,
+        schema: schema_find_duplicates,
+    },
+    RingToolSpec {
         name: "undo_last",
         effect: Effect::Meta,
         schema: schema_undo_last,
@@ -350,6 +386,21 @@ pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
         name: "read_document",
         effect: Effect::Read,
         schema: schema_read_document,
+    },
+    RingToolSpec {
+        name: "extract_table",
+        effect: Effect::Read,
+        schema: schema_extract_table,
+    },
+    RingToolSpec {
+        name: "extract_fields",
+        effect: Effect::Read,
+        schema: schema_extract_fields,
+    },
+    RingToolSpec {
+        name: "table_to_xlsx",
+        effect: Effect::Artifact,
+        schema: schema_table_to_xlsx,
     },
     RingToolSpec {
         name: "ask_agent",
@@ -659,6 +710,100 @@ fn schema_read_document(ctx: &SchemaCtx) -> Value {
     })
 }
 
+fn schema_find_duplicates(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["root"],
+        "additionalProperties": false,
+        "properties": {
+            "root": { "type": "string" },
+            "recursive": { "type": "boolean" },
+            "min_size_kb": { "type": "integer", "minimum": 0 }
+        }
+    })
+}
+
+fn schema_archive_files(ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["files", "archive"],
+        "additionalProperties": false,
+        "properties": {
+            "files": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 200,
+                "items": file_ref_schema(ctx)
+            },
+            "archive": { "type": "string" },
+            "remove_originals": { "type": "boolean" }
+        }
+    })
+}
+
+fn schema_extract_table(ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["file"],
+        "additionalProperties": false,
+        "properties": {
+            "file": file_ref_schema(ctx),
+            "sheet_or_page": { "type": "integer", "minimum": 1 },
+            "header_hint": { "type": "string", "maxLength": 120 },
+            "table": { "type": "string", "maxLength": 80 }
+        }
+    })
+}
+
+fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["files", "fields"],
+        "additionalProperties": false,
+        "properties": {
+            "files": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 40,
+                "items": file_ref_schema(ctx)
+            },
+            "fields": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "items": {
+                    "type": "object",
+                    "required": ["name", "type"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
+                        "type": { "enum": ["string", "number", "money", "date"] },
+                        "description": { "type": "string", "maxLength": 120 }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn schema_table_to_xlsx(ctx: &SchemaCtx) -> Value {
+    let table_prop = match ctx.table_handle_enum() {
+        Some(tables) => json!({ "type": "string", "enum": tables }),
+        None => json!({ "type": "string" }),
+    };
+    json!({
+        "type": "object",
+        "required": ["table"],
+        "additionalProperties": false,
+        "properties": {
+            "table": table_prop,
+            "sheet_name": { "type": "string", "maxLength": 31 },
+            "file_stem": { "type": "string", "maxLength": 48 },
+            "add_totals": { "type": "boolean" }
+        }
+    })
+}
+
 fn schema_ask_agent(ctx: &SchemaCtx) -> Value {
     let bot_enum: Vec<Value> = if ctx.allowed_bots.is_empty() {
         DEFAULT_DELEGATION_BOTS
@@ -890,6 +1035,13 @@ pub async fn preview_with_mail(
     preview_with_extra(name, args, ctx, mail_ctx, None).await
 }
 
+pub struct ExtractRunCtx<'a> {
+    pub llm: &'a dyn AgentLlm,
+    pub model_calls: &'a mut usize,
+    pub model_used: &'a mut String,
+    pub progress_tx: Option<&'a mpsc::UnboundedSender<Value>>,
+}
+
 pub async fn preview_with_extra(
     name: &str,
     args: Value,
@@ -897,15 +1049,31 @@ pub async fn preview_with_extra(
     mail_ctx: Option<&MailToolCtx<'_>>,
     doc_ctx: Option<&DocToolCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
+    preview_with_extract(name, args, ctx, mail_ctx, doc_ctx, None).await
+}
+
+pub async fn preview_with_extract(
+    name: &str,
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+    extract_ctx: Option<&mut ExtractRunCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
     match name {
         "list_dir" => preview_list_dir(args, ctx).await,
         "search_files" => preview_search_files(args, ctx).await,
+        "find_duplicates" => preview_find_duplicates(args, ctx).await,
         "read_document" => preview_read_document(args, ctx, doc_ctx).await,
-        "move_files" => preview_move_or_copy(args, ctx, BatchOpKind::Move).await,
-        "copy_files" => preview_move_or_copy(args, ctx, BatchOpKind::Copy).await,
+        "extract_table" => preview_extract_table(args, ctx, doc_ctx).await,
+        "extract_fields" => preview_extract_fields(args, ctx, doc_ctx, extract_ctx).await,
+        "table_to_xlsx" => preview_table_to_xlsx(args, ctx, mail_ctx, doc_ctx).await,
+        "move_files" => preview_move_or_copy(args, ctx, mail_ctx, doc_ctx, BatchOpKind::Move).await,
+        "copy_files" => preview_move_or_copy(args, ctx, mail_ctx, doc_ctx, BatchOpKind::Copy).await,
         "rename_files" => preview_rename_files(args, ctx).await,
         "make_dir" => preview_make_dir(args, ctx).await,
         "trash_files" => preview_trash_files(args, ctx).await,
+        "archive_files" => preview_archive_files(args, ctx).await,
         "undo_last" => preview_undo_last(args, ctx).await,
         "email_search" => preview_email_search(args, ctx, mail_ctx).await,
         "email_read" => preview_email_read(args, ctx, mail_ctx).await,
@@ -931,6 +1099,16 @@ pub async fn apply(
     exclude_ops: &[usize],
     ctx: &mut ToolRunCtx<'_>,
 ) -> RingResult<Value> {
+    apply_with_artifacts(name, prepared, exclude_ops, ctx, None).await
+}
+
+pub async fn apply_with_artifacts(
+    name: &str,
+    prepared: PreparedAction,
+    exclude_ops: &[usize],
+    ctx: &mut ToolRunCtx<'_>,
+    artifacts: Option<&ArtifactRegistry>,
+) -> RingResult<Value> {
     match (name, prepared) {
         (
             "move_files" | "copy_files" | "rename_files" | "make_dir" | "trash_files",
@@ -944,8 +1122,10 @@ pub async fn apply(
                 is_mkdir,
             },
         ) => {
-            let res = apply_batch(
+            let res = apply_batch_with_artifacts(
                 ctx.host,
+                Some(ctx.roots),
+                artifacts,
                 ctx.store,
                 &batch,
                 exclude_ops,
@@ -1032,6 +1212,62 @@ pub async fn apply(
                 "ok": true,
                 "journal_id": res.journal_id,
                 "undone": res.undone,
+                "failed": res.failed,
+            }))
+        }
+        (
+            "archive_files",
+            PreparedAction::Archive {
+                batch,
+                archive_vp,
+                source_count,
+                remove_originals,
+            },
+        ) => {
+            let label = format!("Archive {source_count} file(s) to {archive_vp}");
+            let res = apply_batch(
+                ctx.host,
+                ctx.store,
+                &batch,
+                exclude_ops,
+                BatchApplyMeta {
+                    run_id: ctx.run_id,
+                    step_id: ctx.step_id,
+                    user_id: ctx.user_id,
+                    label: &label,
+                },
+            )
+            .await?;
+            let actual_archive = res
+                .moved
+                .first()
+                .map(|m| m.to.clone())
+                .unwrap_or(archive_vp);
+            let archive_meta = ctx.host.stat(&actual_archive).await?;
+            let zip_size = archive_meta.as_ref().map(|m| m.size).unwrap_or(0);
+            if let Some(meta) = archive_meta {
+                ctx.schema_ctx.register_file(meta);
+            }
+            if remove_originals {
+                for item in &batch.ops {
+                    if let Some(from) = item.op.from_vpath() {
+                        if !exclude_ops.contains(&item.op.idx())
+                            && !res.failed.iter().any(|f| f.idx == item.op.idx())
+                        {
+                            ctx.schema_ctx.remove_handle_by_path(from);
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "ok": res.failed.is_empty(),
+                "journal_id": res.journal_id,
+                "archive": actual_archive,
+                "file_count": source_count,
+                "size": zip_size,
+                "removed_originals": remove_originals,
+                "applied": res.applied,
+                "skipped": res.skipped,
                 "failed": res.failed,
             }))
         }
@@ -1169,6 +1405,8 @@ async fn preview_search_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResu
 async fn preview_move_or_copy(
     args: Value,
     ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
     kind: BatchOpKind,
 ) -> RingResult<PreviewOutcome> {
     let parsed: MoveOrCopyArgs =
@@ -1196,6 +1434,12 @@ async fn preview_move_or_copy(
         return Err(RingError::invalid_input("groups must have 1..=40 entries"));
     }
 
+    let artifacts_reg = mail_ctx.and_then(|m| m.artifacts).or_else(|| {
+        doc_ctx
+            .and_then(|d| d.tool_deps)
+            .map(|td| td.artifacts.as_ref())
+    });
+
     let in_scope_handles: Vec<String> = ctx.schema_ctx.handles.keys().cloned().collect();
     let mut seen_refs: HashSet<String> = HashSet::new();
     let mut duplicates_ignored: Vec<String> = Vec::new();
@@ -1209,6 +1453,22 @@ async fn preview_move_or_copy(
             dest_vp.join(&folder)?
         };
         for fref in group.files {
+            if kind == BatchOpKind::Copy {
+                if let FileRef::VPath(vp) = &fref {
+                    if vp.root() == "artifact" {
+                        let key = vp.as_str().to_owned();
+                        if !seen_refs.insert(key.clone()) {
+                            duplicates_ignored.push(key);
+                            continue;
+                        }
+                        requests.push(BatchRequest::Copy {
+                            from: vp.clone(),
+                            dest_dir: target_dir.clone(),
+                        });
+                        continue;
+                    }
+                }
+            }
             let (key, vp) = resolve_file_ref(&fref, ctx)?;
             if !seen_refs.insert(key.clone()) {
                 duplicates_ignored.push(key);
@@ -1234,8 +1494,10 @@ async fn preview_move_or_copy(
         ));
     }
 
-    let batch = plan_batch(ctx.host, kind, requests, parsed.on_conflict).await?;
-    check_pins(ctx.pins, &batch)?;
+    let batch =
+        plan_batch_with_artifacts(ctx.host, artifacts_reg, kind, requests, parsed.on_conflict)
+            .await?;
+    check_batch_pins_allowing_artifacts(ctx.pins, &batch)?;
 
     let verb = if kind == BatchOpKind::Move {
         "Move"
@@ -1258,6 +1520,26 @@ async fn preview_move_or_copy(
             is_mkdir: false,
         }),
     })
+}
+
+fn check_batch_pins_allowing_artifacts(pins: &PlanPins, batch: &Batch) -> RingResult<()> {
+    let mut non_artifact = batch.clone();
+    non_artifact
+        .ops
+        .retain(|p| p.op.from_vpath().is_none_or(|vp| vp.root() != "artifact"));
+    check_pins(pins, &non_artifact)?;
+    if !pins.dest_root.is_empty() {
+        for planned in &batch.ops {
+            if let Some(to) = planned.op.to_vpath() {
+                if !pins.dest_root.iter().any(|p| vpath_matches_pin(to, p)) {
+                    return Err(RingError::pin_violation(format!(
+                        "destination '{to}' is outside pinned dest_root"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn preview_rename_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
@@ -2209,4 +2491,1061 @@ async fn preview_reused_tool(
     };
 
     Ok(PreviewOutcome::Result { value, taint_added })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindDuplicatesArgs {
+    root: String,
+    #[serde(default = "default_true")]
+    recursive: bool,
+    #[serde(default)]
+    min_size_kb: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn preview_find_duplicates(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: FindDuplicatesArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let root_vp = ctx.roots.parse(&parsed.root)?;
+    if !ctx.pins.source_root.is_empty()
+        && !ctx
+            .pins
+            .source_root
+            .iter()
+            .any(|p| vpath_matches_pin(&root_vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "source '{root_vp}' is outside pinned source_root"
+        )));
+    }
+
+    let depth = if parsed.recursive { 8 } else { 1 };
+    let min_bytes = parsed.min_size_kb.saturating_mul(1024);
+    let entries = ctx.host.list(&root_vp, depth, 20_000).await?;
+
+    let mut by_size: BTreeMap<u64, Vec<FileMeta>> = BTreeMap::new();
+    for meta in entries {
+        if !meta.is_dir && meta.size >= min_bytes {
+            by_size.entry(meta.size).or_default().push(meta);
+        }
+    }
+
+    let mut by_hash: BTreeMap<(u64, String), Vec<FileMeta>> = BTreeMap::new();
+    for (size, candidates) in by_size {
+        if candidates.len() < 2 {
+            continue;
+        }
+        for meta in candidates {
+            let sha = ctx.host.hash(&meta.path).await?;
+            by_hash.entry((size, sha)).or_default().push(meta);
+        }
+    }
+
+    let mut dup_groups: Vec<(u64, String, Vec<FileMeta>)> = by_hash
+        .into_iter()
+        .filter_map(|((size, sha), mut items)| {
+            if items.len() < 2 {
+                return None;
+            }
+            items.sort_by(|a, b| {
+                a.modified_ns
+                    .cmp(&b.modified_ns)
+                    .then_with(|| a.modified.cmp(&b.modified))
+                    .then_with(|| a.path.as_str().len().cmp(&b.path.as_str().len()))
+                    .then_with(|| a.path.as_str().cmp(b.path.as_str()))
+            });
+            Some((size, sha, items))
+        })
+        .collect();
+
+    dup_groups.sort_by(|a, b| {
+        let ra = a.0.saturating_mul((a.2.len() - 1) as u64);
+        let rb = b.0.saturating_mul((b.2.len() - 1) as u64);
+        rb.cmp(&ra).then_with(|| a.1.cmp(&b.1))
+    });
+
+    let group_count = dup_groups.len();
+    let mut extra_count = 0usize;
+    let mut reclaim_bytes = 0u64;
+    let mut groups_json = Vec::new();
+    let mut flat_extras = Vec::new();
+
+    for (idx, (size, sha, items)) in dup_groups.into_iter().enumerate() {
+        let mut iter = items.into_iter();
+        let keep_meta = iter.next().expect("group has >=2 entries");
+        let keep_rec = ctx.schema_ctx.register_file(keep_meta);
+        let mut extra_handles = Vec::new();
+        for ext_meta in iter {
+            let rec = ctx.schema_ctx.register_file(ext_meta);
+            extra_handles.push(rec.h.clone());
+            flat_extras.push(rec.h);
+            extra_count += 1;
+            reclaim_bytes = reclaim_bytes.saturating_add(size);
+        }
+        if idx < 50 {
+            groups_json.push(json!({
+                "sha256": sha,
+                "size": size,
+                "keep": keep_rec.h,
+                "extra": extra_handles,
+            }));
+        }
+    }
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "groups": groups_json,
+            "group_count": group_count,
+            "extra_count": extra_count,
+            "reclaim_bytes": reclaim_bytes,
+            "extras": flat_extras,
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveFilesArgs {
+    files: Vec<FileRef>,
+    archive: String,
+    #[serde(default)]
+    remove_originals: bool,
+}
+
+async fn preview_archive_files(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: ArchiveFilesArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    if parsed.files.is_empty() || parsed.files.len() > 200 {
+        return Err(RingError::invalid_input("files must have 1..=200 entries"));
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut src_vpaths: Vec<VPath> = Vec::new();
+    for fref in parsed.files {
+        let (key, vp) = resolve_file_ref(&fref, ctx)?;
+        if seen.insert(key) {
+            src_vpaths.push(vp);
+        }
+    }
+
+    let first_parent = src_vpaths[0]
+        .parent()
+        .ok_or_else(|| RingError::invalid_input("first source missing parent directory"))?;
+    let archive_vp = if parsed.archive.contains(":/") {
+        ctx.roots.parse(&parsed.archive)?
+    } else {
+        let clean = validate_entry_name(parsed.archive.trim(), false)?;
+        let fname = if clean.to_ascii_lowercase().ends_with(".zip") {
+            clean
+        } else {
+            format!("{clean}.zip")
+        };
+        first_parent.join(&fname)?
+    };
+    let archive_name = archive_vp
+        .file_name()
+        .ok_or_else(|| RingError::invalid_input("archive must include a filename"))?;
+    if !archive_name.to_ascii_lowercase().ends_with(".zip") {
+        return Err(RingError::invalid_input("archive path must end with .zip"));
+    }
+
+    if !ctx.pins.source_root.is_empty() {
+        for src in &src_vpaths {
+            if !ctx
+                .pins
+                .source_root
+                .iter()
+                .any(|p| vpath_matches_pin(src, p))
+            {
+                return Err(RingError::pin_violation(format!(
+                    "source '{src}' is outside pinned source_root"
+                )));
+            }
+        }
+    }
+    if !ctx.pins.dest_root.is_empty()
+        && !ctx
+            .pins
+            .dest_root
+            .iter()
+            .any(|p| vpath_matches_pin(&archive_vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "destination '{archive_vp}' is outside pinned dest_root"
+        )));
+    }
+
+    let mut requests = vec![BatchRequest::Archive {
+        to: archive_vp.clone(),
+        sources: src_vpaths.clone(),
+    }];
+    if parsed.remove_originals {
+        for src in &src_vpaths {
+            requests.push(BatchRequest::Trash { from: src.clone() });
+        }
+    }
+
+    let batch = plan_batch(
+        ctx.host,
+        BatchOpKind::Archive,
+        requests,
+        ConflictPolicy::Rename,
+    )
+    .await?;
+    check_pins(ctx.pins, &batch)?;
+    let preview = serde_json::to_value(&batch.preview)
+        .map_err(|e| RingError::internal(format!("failed serializing preview: {e}")))?;
+
+    Ok(PreviewOutcome::Approval {
+        preview,
+        prepared: Box::new(PreparedAction::Archive {
+            batch: Box::new(batch),
+            archive_vp,
+            source_count: src_vpaths.len(),
+            remove_originals: parsed.remove_originals,
+        }),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractTableArgs {
+    file: FileRef,
+    #[serde(default)]
+    sheet_or_page: Option<usize>,
+    #[serde(default)]
+    header_hint: Option<String>,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+async fn preview_extract_table(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: ExtractTableArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    if let Some(hint) = parsed.header_hint.as_deref() {
+        if hint.chars().count() > 120 {
+            return Err(RingError::invalid_input("header_hint exceeds 120 chars"));
+        }
+    }
+    let dctx = doc_ctx
+        .ok_or_else(|| RingError::new("unavailable", "document extractor context unavailable"))?;
+    let extractor = dctx
+        .extractor
+        .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
+
+    let (_, vp) = resolve_file_ref(&parsed.file, ctx)?;
+    if !ctx.pins.source_root.is_empty()
+        && !ctx
+            .pins
+            .source_root
+            .iter()
+            .any(|p| vpath_matches_pin(&vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "source '{vp}' is outside pinned source_root"
+        )));
+    }
+    let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+    let extracted = extractor
+        .extract_for_agent(bytes, &name, dctx.allow_vision)
+        .await?;
+
+    let doc_table = if let Some(tname) = parsed.table.as_deref() {
+        extracted
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(tname))
+            .ok_or_else(|| {
+                RingError::not_found("not_found", format!("table '{tname}' not found in '{vp}'"))
+            })?
+            .clone()
+    } else if let Some(sp) = parsed.sheet_or_page {
+        extracted
+            .tables
+            .iter()
+            .find(|t| t.page == Some(sp as u32))
+            .or_else(|| extracted.tables.get(sp.saturating_sub(1)))
+            .ok_or_else(|| {
+                RingError::not_found(
+                    "not_found",
+                    format!("no table found at sheet/page {sp} in '{vp}'"),
+                )
+            })?
+            .clone()
+    } else {
+        extracted
+            .tables
+            .into_iter()
+            .next()
+            .ok_or_else(|| RingError::invalid_input(format!("no table found in '{vp}'")))?
+    };
+
+    let cell_verified = !extracted.requires_review;
+    let rows: Vec<Vec<StoredCell>> = doc_table
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|val| StoredCell {
+                    raw: val.as_text(),
+                    value: val,
+                    verified: cell_verified,
+                    quote: None,
+                })
+                .collect()
+        })
+        .collect();
+    let stored = ctx.schema_ctx.register_table(StoredTable {
+        id: String::new(),
+        name: doc_table.name,
+        headers: doc_table.header,
+        rows,
+        requires_review: extracted.requires_review,
+        source: vp.as_str().to_owned(),
+    });
+
+    let numeric_cols: Vec<bool> = (0..stored.headers.len())
+        .map(|c| {
+            let mut has_num = false;
+            for row in &stored.rows {
+                match row.get(c).map(|cell| &cell.value) {
+                    Some(TableCellValue::Number(_)) => has_num = true,
+                    Some(TableCellValue::Empty) | None => {}
+                    Some(TableCellValue::Text(s)) => {
+                        if parse_numeric_claim(s).is_some() {
+                            has_num = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Some(TableCellValue::Date(_)) => return false,
+                }
+            }
+            has_num
+        })
+        .collect();
+
+    let facts = compute_table_facts(&stored, &numeric_cols);
+    let preview_rows: Vec<Vec<String>> = stored
+        .rows
+        .iter()
+        .take(5)
+        .map(|r| r.iter().map(StoredCell::display_text).collect())
+        .collect();
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "table": stored.id,
+            "name": stored.name,
+            "headers": stored.headers,
+            "row_count": stored.rows.len(),
+            "preview_rows": preview_rows,
+            "requires_review": stored.requires_review,
+            "source": vp.as_str(),
+            "facts": facts,
+        }),
+        taint_added: vec![Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::File,
+            source_ref: vp.as_str().to_owned(),
+            step_id: ctx.step_id.to_owned(),
+        }],
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractFieldInput {
+    name: String,
+    #[serde(rename = "type")]
+    field_type: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractFieldsArgs {
+    files: Vec<FileRef>,
+    fields: Vec<ExtractFieldInput>,
+}
+
+async fn preview_extract_fields(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+    extract_ctx: Option<&mut ExtractRunCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: ExtractFieldsArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    if parsed.files.is_empty() || parsed.files.len() > 40 {
+        return Err(RingError::invalid_input("files must have 1..=40 entries"));
+    }
+    if parsed.fields.is_empty() || parsed.fields.len() > 12 {
+        return Err(RingError::invalid_input("fields must have 1..=12 entries"));
+    }
+
+    let name_re = Regex::new(r"^[a-z][a-z0-9_]{0,31}$").expect("valid regex");
+    let mut specs = Vec::with_capacity(parsed.fields.len());
+    for f in parsed.fields {
+        if !name_re.is_match(&f.name) {
+            return Err(RingError::invalid_input(format!(
+                "invalid field name '{}'",
+                f.name
+            )));
+        }
+        if !matches!(
+            f.field_type.as_str(),
+            "string" | "number" | "money" | "date"
+        ) {
+            return Err(RingError::invalid_input(format!(
+                "invalid field type '{}'",
+                f.field_type
+            )));
+        }
+        if let Some(desc) = f.description.as_deref() {
+            if desc.chars().count() > 120 {
+                return Err(RingError::invalid_input(
+                    "field description exceeds 120 chars",
+                ));
+            }
+        }
+        specs.push(ExtractFieldClaimSpec {
+            name: f.name,
+            field_type: f.field_type,
+            description: f.description,
+        });
+    }
+
+    let dctx = doc_ctx
+        .ok_or_else(|| RingError::new("unavailable", "document extractor context unavailable"))?;
+    let extractor = dctx
+        .extractor
+        .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
+    let ectx = extract_ctx.ok_or_else(|| {
+        RingError::new("unavailable", "LLM context unavailable for extract_fields")
+    })?;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut targets: Vec<VPath> = Vec::new();
+    for fref in parsed.files {
+        let (key, vp) = resolve_file_ref(&fref, ctx)?;
+        if !ctx.pins.source_root.is_empty()
+            && !ctx
+                .pins
+                .source_root
+                .iter()
+                .any(|p| vpath_matches_pin(&vp, p))
+        {
+            return Err(RingError::pin_violation(format!(
+                "source '{vp}' is outside pinned source_root"
+            )));
+        }
+        if seen.insert(key) {
+            targets.push(vp);
+        }
+    }
+
+    let mut rows: Vec<Vec<StoredCell>> = Vec::with_capacity(targets.len());
+    let mut verified_cells = 0usize;
+    let mut unverified_cells = 0usize;
+    let mut unverified_rows: Vec<String> = Vec::new();
+    let mut any_requires_review = false;
+    let mut taint_added = Vec::new();
+
+    for (idx, vp) in targets.iter().enumerate() {
+        let display_name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+        if let Some(tx) = ectx.progress_tx {
+            let _ = tx.send(json!({
+                "run_id": ctx.run_id,
+                "id": format!("tc_ext_{idx}"),
+                "name": "extract_fields",
+                "arguments": { "file": vp.as_str(), "index": idx + 1, "total": targets.len() },
+                "step_id": ctx.step_id,
+            }));
+        }
+
+        let extracted_res = match ctx.host.read(vp, READ_DOCUMENT_MAX_BYTES).await {
+            Ok(bytes) => {
+                extractor
+                    .extract_for_agent(bytes, &display_name, dctx.allow_vision)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+
+        let mut row = Vec::with_capacity(specs.len() + 1);
+        row.push(StoredCell {
+            value: TableCellValue::Text(display_name.clone()),
+            verified: true,
+            quote: None,
+            raw: display_name.clone(),
+        });
+
+        let extracted = match extracted_res {
+            Ok(doc) => doc,
+            Err(_) => {
+                any_requires_review = true;
+                unverified_rows.push(vp.as_str().to_owned());
+                for _ in &specs {
+                    unverified_cells += 1;
+                    row.push(StoredCell {
+                        value: TableCellValue::Text("unreadable".to_owned()),
+                        verified: false,
+                        quote: None,
+                        raw: "unreadable".to_owned(),
+                    });
+                }
+                rows.push(row);
+                continue;
+            }
+        };
+
+        taint_added.push(Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::File,
+            source_ref: vp.as_str().to_owned(),
+            step_id: ctx.step_id.to_owned(),
+        });
+        if extracted.requires_review {
+            any_requires_review = true;
+        }
+
+        let full_text = extracted.pages.join("\n\n");
+        let claims = call_extract_fields(
+            ectx.llm,
+            &display_name,
+            &full_text,
+            &specs,
+            ectx.model_calls,
+            ectx.model_used,
+        )
+        .await?;
+
+        let mut row_has_unverified = false;
+        for f in &specs {
+            let claim = claims.get(&f.name);
+            let cell = verify_extracted_cell(&full_text, f, claim);
+            if cell.verified {
+                verified_cells += 1;
+            } else {
+                unverified_cells += 1;
+                row_has_unverified = true;
+                any_requires_review = true;
+            }
+            row.push(cell);
+        }
+        if row_has_unverified {
+            unverified_rows.push(vp.as_str().to_owned());
+        }
+        rows.push(row);
+    }
+
+    let mut headers = Vec::with_capacity(specs.len() + 1);
+    headers.push("file".to_owned());
+    for f in &specs {
+        headers.push(f.name.clone());
+    }
+    let source_label = if targets.len() == 1 {
+        targets[0].as_str().to_owned()
+    } else {
+        format!("{} files", targets.len())
+    };
+    let stored = ctx.schema_ctx.register_table(StoredTable {
+        id: String::new(),
+        name: "extracted".to_owned(),
+        headers,
+        rows,
+        requires_review: any_requires_review,
+        source: source_label,
+    });
+
+    let mut numeric_cols = Vec::with_capacity(specs.len() + 1);
+    numeric_cols.push(false);
+    for f in &specs {
+        numeric_cols.push(matches!(f.field_type.as_str(), "number" | "money"));
+    }
+    let facts = compute_table_facts(&stored, &numeric_cols);
+    let preview_rows: Vec<Vec<String>> = stored
+        .rows
+        .iter()
+        .take(5)
+        .map(|r| r.iter().map(StoredCell::display_text).collect())
+        .collect();
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "table": stored.id,
+            "headers": stored.headers,
+            "row_count": stored.rows.len(),
+            "verified_cells": verified_cells,
+            "unverified_cells": unverified_cells,
+            "unverified": unverified_rows,
+            "requires_review": stored.requires_review,
+            "preview_rows": preview_rows,
+            "facts": facts,
+        }),
+        taint_added,
+    })
+}
+
+fn verify_extracted_cell(
+    full_text: &str,
+    field: &ExtractFieldClaimSpec,
+    claim: Option<&ExtractedFieldClaim>,
+) -> StoredCell {
+    let raw_val = claim
+        .and_then(|c| c.value.as_deref())
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_quote = claim
+        .and_then(|c| c.quote.as_deref())
+        .map(str::trim)
+        .unwrap_or("");
+
+    if raw_val.is_empty() || raw_quote.is_empty() {
+        return StoredCell {
+            value: TableCellValue::Text(raw_val.to_owned()),
+            verified: false,
+            quote: if raw_quote.is_empty() {
+                None
+            } else {
+                Some(raw_quote.to_owned())
+            },
+            raw: if raw_val.is_empty() {
+                "missing".to_owned()
+            } else {
+                raw_val.to_owned()
+            },
+        };
+    }
+
+    let norm_text = normalize_whitespace_lower(full_text);
+    let norm_quote = normalize_whitespace_lower(raw_quote);
+    if !norm_text.contains(&norm_quote) {
+        return StoredCell {
+            value: TableCellValue::Text(raw_val.to_owned()),
+            verified: false,
+            quote: Some(raw_quote.to_owned()),
+            raw: raw_val.to_owned(),
+        };
+    }
+
+    match field.field_type.as_str() {
+        "number" | "money" => {
+            let Some(val_num) = parse_numeric_claim(raw_val) else {
+                return StoredCell {
+                    value: TableCellValue::Text(raw_val.to_owned()),
+                    verified: false,
+                    quote: Some(raw_quote.to_owned()),
+                    raw: raw_val.to_owned(),
+                };
+            };
+            let quote_nums = extract_numbers_in_quote(raw_quote);
+            let value_in_quote = quote_nums.iter().any(|&qn| (qn - val_num).abs() < 1e-6);
+            if !value_in_quote {
+                return StoredCell {
+                    value: TableCellValue::Text(raw_val.to_owned()),
+                    verified: false,
+                    quote: Some(raw_quote.to_owned()),
+                    raw: raw_val.to_owned(),
+                };
+            }
+            if has_conflicting_label_values(
+                full_text,
+                &field.name,
+                field.description.as_deref(),
+                val_num,
+            ) {
+                return StoredCell {
+                    value: TableCellValue::Text(raw_val.to_owned()),
+                    verified: false,
+                    quote: Some(raw_quote.to_owned()),
+                    raw: raw_val.to_owned(),
+                };
+            }
+            StoredCell {
+                value: TableCellValue::Number(val_num),
+                verified: true,
+                quote: Some(raw_quote.to_owned()),
+                raw: raw_val.to_owned(),
+            }
+        }
+        "date" => {
+            let norm_val = normalize_alnum_lower(raw_val);
+            let norm_q = normalize_alnum_lower(raw_quote);
+            let ok = !norm_val.is_empty() && norm_q.contains(&norm_val);
+            StoredCell {
+                value: if ok {
+                    TableCellValue::Date(raw_val.to_owned())
+                } else {
+                    TableCellValue::Text(raw_val.to_owned())
+                },
+                verified: ok,
+                quote: Some(raw_quote.to_owned()),
+                raw: raw_val.to_owned(),
+            }
+        }
+        _ => {
+            let norm_val = normalize_whitespace_lower(raw_val);
+            let ok = !norm_val.is_empty() && norm_quote.contains(&norm_val);
+            StoredCell {
+                value: TableCellValue::Text(raw_val.to_owned()),
+                verified: ok,
+                quote: Some(raw_quote.to_owned()),
+                raw: raw_val.to_owned(),
+            }
+        }
+    }
+}
+
+fn normalize_whitespace_lower(s: &str) -> String {
+    s.split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn parse_numeric_claim(raw: &str) -> Option<f64> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '$' | '€' | '£' | '¥' | '₹' | ' '));
+    let stripped = trimmed
+        .strip_prefix("USD")
+        .or_else(|| trimmed.strip_prefix("EUR"))
+        .or_else(|| trimmed.strip_prefix("GBP"))
+        .or_else(|| trimmed.strip_prefix("CHF"))
+        .or_else(|| trimmed.strip_prefix("INR"))
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '$' | '€' | '£' | '¥' | '₹' | ' '));
+    if stripped.is_empty() {
+        return None;
+    }
+    let clean = stripped.replace([',', ' '], "");
+    let n = clean.parse::<f64>().ok()?;
+    if n.is_finite() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn extract_numbers_in_quote(quote: &str) -> Vec<f64> {
+    let re = Regex::new(r"-?\d[\d,]*(?:\.\d+)?").expect("valid regex");
+    re.find_iter(quote)
+        .filter_map(|m| m.as_str().replace(',', "").parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .collect()
+}
+
+fn has_conflicting_label_values(
+    full_text: &str,
+    field_name: &str,
+    description: Option<&str>,
+    claimed: f64,
+) -> bool {
+    let mut labels = vec![field_name.replace('_', " ")];
+    if let Some(last) = field_name.rsplit('_').next() {
+        if last.len() >= 3 && !labels.iter().any(|l| l.eq_ignore_ascii_case(last)) {
+            labels.push(last.to_owned());
+        }
+    }
+    if let Some(desc) = description {
+        let low = desc.trim();
+        if !low.is_empty() && low.split_whitespace().count() <= 3 {
+            labels.push(low.to_owned());
+        }
+    }
+    for label in labels {
+        let pattern = format!(
+            r"(?i)\b{}\b\s*[:=\-]?\s*(?:USD|EUR|GBP|CHF|INR)?\s*[\$€£₹]?\s*(-?\d[\d,]*(?:\.\d+)?)",
+            regex::escape(&label)
+        );
+        if let Ok(re) = Regex::new(&pattern) {
+            let mut vals: Vec<f64> = Vec::new();
+            for cap in re.captures_iter(full_text) {
+                if let Some(m) = cap.get(1) {
+                    if let Ok(n) = m.as_str().replace(',', "").parse::<f64>() {
+                        if n.is_finite() {
+                            vals.push(n);
+                        }
+                    }
+                }
+            }
+            if vals.iter().any(|&v| (v - claimed).abs() > 1e-4) {
+                return true;
+            }
+            if vals.len() >= 2 {
+                let first = vals[0];
+                if vals.iter().any(|&v| (v - first).abs() > 1e-4) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn sanitize_fact_col_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "col".to_owned()
+    } else {
+        out
+    }
+}
+
+fn compute_table_facts(table: &StoredTable, numeric_cols: &[bool]) -> Map<String, Value> {
+    let mut facts = Map::new();
+    facts.insert(
+        format!("{}.count", table.id),
+        Value::String(table.rows.len().to_string()),
+    );
+
+    for (c_idx, is_num) in numeric_cols.iter().enumerate() {
+        if !*is_num {
+            continue;
+        }
+        let col_name = table
+            .headers
+            .get(c_idx)
+            .map(|h| sanitize_fact_col_name(h))
+            .unwrap_or_else(|| format!("col_{c_idx}"));
+
+        let mut sum = 0.0f64;
+        let mut min: Option<f64> = None;
+        let mut max: Option<f64> = None;
+        let mut verified_count = 0usize;
+        let mut incomplete = false;
+
+        for row in &table.rows {
+            let Some(cell) = row.get(c_idx) else {
+                incomplete = true;
+                continue;
+            };
+            if !cell.verified {
+                incomplete = true;
+                continue;
+            }
+            let num = match &cell.value {
+                TableCellValue::Number(n) => Some(*n),
+                TableCellValue::Text(s) => parse_numeric_claim(s),
+                _ => None,
+            };
+            if let Some(n) = num {
+                sum += n;
+                min = Some(min.map_or(n, |cur| cur.min(n)));
+                max = Some(max.map_or(n, |cur| cur.max(n)));
+                verified_count += 1;
+            }
+        }
+
+        facts.insert(
+            format!("{}.sum.{col_name}", table.id),
+            Value::String(format_compact_number(sum)),
+        );
+        if verified_count > 0 {
+            if let Some(mn) = min {
+                facts.insert(
+                    format!("{}.min.{col_name}", table.id),
+                    Value::String(format_compact_number(mn)),
+                );
+            }
+            if let Some(mx) = max {
+                facts.insert(
+                    format!("{}.max.{col_name}", table.id),
+                    Value::String(format_compact_number(mx)),
+                );
+            }
+        }
+        if incomplete {
+            facts.insert(
+                format!("{}.sum.{col_name}.complete", table.id),
+                Value::Bool(false),
+            );
+        }
+    }
+    facts
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableToXlsxArgs {
+    table: String,
+    #[serde(default)]
+    sheet_name: Option<String>,
+    #[serde(default)]
+    file_stem: Option<String>,
+    #[serde(default = "default_true")]
+    add_totals: bool,
+}
+
+async fn preview_table_to_xlsx(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: TableToXlsxArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let stored = ctx
+        .schema_ctx
+        .tables
+        .get(&parsed.table)
+        .ok_or_else(|| {
+            RingError::not_found("not_found", format!("table '{}' not found", parsed.table))
+        })?
+        .clone();
+
+    let dctx = doc_ctx
+        .ok_or_else(|| RingError::new("unavailable", "document tool context unavailable"))?;
+    let deps = dctx
+        .tool_deps
+        .ok_or_else(|| RingError::new("unavailable", "daemon tool dependencies unavailable"))?;
+    let artifacts_ref = mail_ctx
+        .and_then(|m| m.artifacts)
+        .unwrap_or(deps.artifacts.as_ref());
+    let office = deps.office.clone();
+
+    let mut rows: Vec<Vec<Value>> = stored
+        .rows
+        .iter()
+        .map(|r| r.iter().map(StoredCell::to_xlsx_value).collect())
+        .collect();
+
+    if parsed.add_totals && !stored.rows.is_empty() && !stored.headers.is_empty() {
+        let mut total_row: Vec<Value> = vec![Value::String(String::new()); stored.headers.len()];
+        let mut any_total = false;
+        for (col_idx, cell_slot) in total_row.iter_mut().enumerate().take(stored.headers.len()) {
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            let mut non_numeric_verified = false;
+            for r in &stored.rows {
+                if let Some(cell) = r.get(col_idx) {
+                    if !cell.verified {
+                        continue;
+                    }
+                    match &cell.value {
+                        TableCellValue::Number(n) => {
+                            sum += *n;
+                            count += 1;
+                        }
+                        TableCellValue::Empty => {}
+                        _ => {
+                            non_numeric_verified = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !non_numeric_verified && count > 0 {
+                *cell_slot = json!(sum);
+                any_total = true;
+            }
+        }
+        if any_total {
+            if total_row[0] == Value::String(String::new()) {
+                total_row[0] = Value::String("TOTAL".to_owned());
+            }
+            rows.push(total_row);
+        }
+    }
+
+    let raw_sheet = parsed
+        .sheet_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&stored.name);
+    let sheet_name: String = raw_sheet
+        .chars()
+        .map(|c| {
+            if matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(31)
+        .collect();
+    let sheet_name = if sheet_name.trim().is_empty() {
+        "Table".to_owned()
+    } else {
+        sheet_name
+    };
+    let stem = parsed
+        .file_stem
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&sheet_name)
+        .to_owned();
+    let row_count = rows.len();
+    let spec = XlsxSpec {
+        sheet_name,
+        headers: stored.headers.clone(),
+        rows,
+        chart: None,
+    };
+
+    let (assigned_id, out_path) = artifacts_ref
+        .allocate_output_path(&stem, "xlsx")
+        .map_err(RingError::from)?;
+    let raw_art: Artifact = tokio::task::spawn_blocking(move || -> RingResult<Artifact> {
+        office.write_xlsx(&spec, &out_path).map_err(RingError::from)
+    })
+    .await
+    .map_err(|e| RingError::internal(format!("table_to_xlsx join error: {e}")))??;
+    let artifact = artifacts_ref
+        .register(raw_art, Some(assigned_id))
+        .map_err(RingError::from)?;
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "artifact_id": artifact.id,
+            "rows": row_count,
+            "path": format!("artifact:/{}", artifact.id),
+            "created_artifacts": [artifact],
+        }),
+        taint_added: Vec::new(),
+    })
 }

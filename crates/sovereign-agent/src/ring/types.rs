@@ -678,6 +678,11 @@ pub enum FileOp {
         #[serde(default)]
         sha256: Option<String>,
     },
+    Archive {
+        idx: usize,
+        to: VPath,
+        sources: Vec<VPath>,
+    },
 }
 
 impl FileOp {
@@ -687,7 +692,8 @@ impl FileOp {
             | FileOp::Move { idx, .. }
             | FileOp::Copy { idx, .. }
             | FileOp::Rename { idx, .. }
-            | FileOp::Trash { idx, .. } => *idx,
+            | FileOp::Trash { idx, .. }
+            | FileOp::Archive { idx, .. } => *idx,
         }
     }
 
@@ -698,12 +704,13 @@ impl FileOp {
             FileOp::Copy { .. } => OpKind::Copy,
             FileOp::Rename { .. } => OpKind::Rename,
             FileOp::Trash { .. } => OpKind::Trash,
+            FileOp::Archive { .. } => OpKind::Archive,
         }
     }
 
     pub fn from_vpath(&self) -> Option<&VPath> {
         match self {
-            FileOp::Mkdir { .. } => None,
+            FileOp::Mkdir { .. } | FileOp::Archive { .. } => None,
             FileOp::Move { from, .. }
             | FileOp::Copy { from, .. }
             | FileOp::Rename { from, .. }
@@ -716,7 +723,8 @@ impl FileOp {
             FileOp::Mkdir { to, .. }
             | FileOp::Move { to, .. }
             | FileOp::Copy { to, .. }
-            | FileOp::Rename { to, .. } => Some(to),
+            | FileOp::Rename { to, .. }
+            | FileOp::Archive { to, .. } => Some(to),
             FileOp::Trash { .. } => None,
         }
     }
@@ -783,6 +791,8 @@ pub struct FileOpsCounts {
     pub rename: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub trash: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive: usize,
     pub mkdir: usize,
     pub conflicts: usize,
     pub skipped: usize,
@@ -1090,6 +1100,10 @@ pub struct RunState {
     pub user_attachments: Vec<String>,
     #[serde(default)]
     pub delegations_count: usize,
+    #[serde(default)]
+    pub tables: BTreeMap<String, StoredTable>,
+    #[serde(default = "default_next_handle")]
+    pub next_table: usize,
 }
 
 impl Default for RunState {
@@ -1118,6 +1132,8 @@ impl Default for RunState {
             run_artifacts: Vec::new(),
             user_attachments: Vec::new(),
             delegations_count: 0,
+            tables: BTreeMap::new(),
+            next_table: default_next_handle(),
         }
     }
 }
@@ -1341,4 +1357,107 @@ pub struct AgentReport {
     pub facts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<AgentReportError>,
+}
+
+/// Cell value extracted from structured documents or verified by code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum TableCellValue {
+    Text(String),
+    Number(f64),
+    Date(String),
+    Empty,
+}
+
+impl TableCellValue {
+    /// Human/spreadsheet representation without verification suffix.
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::Text(s) | Self::Date(s) => s.clone(),
+            Self::Number(n) => format_compact_number(*n),
+            Self::Empty => String::new(),
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Text(s) | Self::Date(s) => serde_json::Value::String(s.clone()),
+            Self::Number(n) => serde_json::json!(*n),
+            Self::Empty => serde_json::Value::String(String::new()),
+        }
+    }
+}
+
+/// Format finite numbers cleanly for facts, spreadsheets, and previews.
+pub fn format_compact_number(n: f64) -> String {
+    if !n.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = if n.abs() < 1e-12 { 0.0 } else { n };
+    if (rounded.fract()).abs() < 1e-9 {
+        format!("{}", rounded as i64)
+    } else {
+        let s = format!("{rounded:.6}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        trimmed.to_owned()
+    }
+}
+
+/// Table extracted directly from a CSV/XLSX/DOCX/PDF document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocTable {
+    pub name: String,
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<TableCellValue>>,
+    #[serde(default)]
+    pub page: Option<u32>,
+}
+
+/// Single cell stored inside a `RunState` table with verification metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredCell {
+    pub value: TableCellValue,
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub raw: String,
+}
+
+impl StoredCell {
+    /// Text representation for previews and spreadsheets; appends `" (review)"` if unverified.
+    pub fn display_text(&self) -> String {
+        let base = if !self.raw.trim().is_empty() && !self.verified {
+            self.raw.trim().to_owned()
+        } else {
+            self.value.as_text()
+        };
+        if self.verified || base.ends_with(" (review)") {
+            base
+        } else if base.is_empty() {
+            " (review)".to_owned()
+        } else {
+            format!("{base} (review)")
+        }
+    }
+
+    pub fn to_xlsx_value(&self) -> serde_json::Value {
+        if self.verified {
+            self.value.to_json_value()
+        } else {
+            serde_json::Value::String(self.display_text())
+        }
+    }
+}
+
+/// Verified or layout-extracted table persisted inside [`RunState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredTable {
+    pub id: String,
+    pub name: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<StoredCell>>,
+    #[serde(default)]
+    pub requires_review: bool,
+    pub source: String,
 }

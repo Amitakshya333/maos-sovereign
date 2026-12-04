@@ -30,6 +30,7 @@ const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provid
 const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, root virtual paths (<root>:/<relative_path>, e.g. downloads:/notes.txt), and context. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
+const SYSTEM_EXTRACT: &str = "Extract each requested field from the document text. For every field return an exact verbatim substring quote from the text where the value appears, or null if not present. Never invent or calculate values not present in the quote.";
 
 struct ConstrainedSpec<'a> {
     schema_name: &'a str,
@@ -656,6 +657,43 @@ async fn fill_args_single_with_tokens(
                     }
                 }
             }
+        } else if key == "groups" && step.tool == "copy_files" {
+            if let Some(ext) = extra {
+                if !ext.artifacts.is_empty() {
+                    let mut file_enum: Vec<Value> = schema_ctx
+                        .file_handle_enum()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Value::String)
+                        .collect();
+                    for art in &ext.artifacts {
+                        let handle = if art.starts_with("artifact:/") {
+                            art.clone()
+                        } else {
+                            format!("artifact:/{art}")
+                        };
+                        if !file_enum
+                            .iter()
+                            .any(|v| v.as_str() == Some(handle.as_str()))
+                        {
+                            file_enum.push(Value::String(handle));
+                        }
+                    }
+                    if !file_enum.is_empty() {
+                        if let Some(files_schema) = prop
+                            .get_mut("items")
+                            .and_then(|v| v.get_mut("properties"))
+                            .and_then(|v| v.get_mut("files"))
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            files_schema.insert(
+                                "items".into(),
+                                json!({ "type": "string", "enum": file_enum }),
+                            );
+                        }
+                    }
+                }
+            }
         }
         let require_key = !use_schema_required
             || schema_required.iter().any(|rk| rk == key)
@@ -783,6 +821,19 @@ fn validate_args_response(
                         let s = f.as_str().ok_or_else(|| {
                             RingError::invalid_input("file handle must be string")
                         })?;
+                        if step.tool == "copy_files" {
+                            if let Some(art_id) = s.strip_prefix("artifact:/") {
+                                let known_artifact = extra.is_some_and(|ext| {
+                                    ext.artifacts.iter().any(|item| item == art_id || item == s)
+                                });
+                                if !known_artifact {
+                                    return Err(RingError::invalid_input(format!(
+                                        "invalid artifact handle '{s}'"
+                                    )));
+                                }
+                                continue;
+                            }
+                        }
                         check_handle(s)?;
                     }
                 }
@@ -894,12 +945,45 @@ fn validate_args_response(
                 }
             }
         }
-        "read_document" => {
+        "read_document" | "extract_table" => {
             if let Some(file_s) = obj.get("file").and_then(|v| v.as_str()) {
                 if FileRef::is_handle_str(file_s) {
                     check_handle(file_s)?;
                 } else {
                     VPath::parse_syntax(file_s)?;
+                }
+            }
+        }
+        "archive_files" | "extract_fields" => {
+            if let Some(files) = obj.get("files") {
+                let arr = files
+                    .as_array()
+                    .ok_or_else(|| RingError::invalid_input("'files' must be an array"))?;
+                let max_files = if step.tool == "extract_fields" {
+                    40
+                } else {
+                    200
+                };
+                if arr.is_empty() || arr.len() > max_files {
+                    return Err(RingError::invalid_input(format!(
+                        "'files' must have 1..={max_files} items"
+                    )));
+                }
+                for f in arr {
+                    let s = f
+                        .as_str()
+                        .ok_or_else(|| RingError::invalid_input("file handle must be string"))?;
+                    check_handle(s)?;
+                }
+            }
+        }
+        "table_to_xlsx" => {
+            if let Some(tbl) = obj.get("table").and_then(|v| v.as_str()) {
+                let valid_tables = schema_ctx.table_handle_enum().unwrap_or_default();
+                if valid_tables.is_empty() || !valid_tables.iter().any(|t| t == tbl) {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid table handle '{tbl}'"
+                    )));
                 }
             }
         }
@@ -1322,6 +1406,30 @@ pub async fn call_prose(
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<String> {
+    call_prose_with_feedback(
+        llm,
+        user_prompt,
+        facts,
+        context_text,
+        None,
+        delta_tx,
+        model_calls,
+        model_used,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn call_prose_with_feedback(
+    llm: &dyn AgentLlm,
+    user_prompt: &str,
+    facts: &BTreeMap<String, String>,
+    context_text: &str,
+    retry_feedback: Option<&str>,
+    delta_tx: mpsc::UnboundedSender<String>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<String> {
     let mut sys = SYSTEM_PROSE.to_owned();
     if !facts.is_empty() {
         sys.push_str("\nAvailable facts (write {{name}} wherever you state one of these values; never type a number yourself):\n");
@@ -1330,11 +1438,14 @@ pub async fn call_prose(
         }
     }
 
-    let user_msg = if context_text.trim().is_empty() {
+    let mut user_msg = if context_text.trim().is_empty() {
         user_prompt.to_owned()
     } else {
         format!("{context_text}\n\nUser prompt: {user_prompt}")
     };
+    if let Some(fb) = retry_feedback.map(str::trim).filter(|s| !s.is_empty()) {
+        user_msg.push_str(&format!("\n\nCorrection needed: {fb}"));
+    }
 
     let messages = vec![
         ChatMessage::new(ChatRole::System, sys),
@@ -1357,4 +1468,133 @@ pub async fn call_prose(
         *model_used = resp.model;
     }
     Ok(resp.content)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractFieldClaimSpec {
+    pub name: String,
+    pub field_type: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFieldClaim {
+    pub value: Option<String>,
+    pub quote: Option<String>,
+}
+
+/// Constrained C8.4 field extraction call for a single document (one property per field).
+pub async fn call_extract_fields(
+    llm: &dyn AgentLlm,
+    file_label: &str,
+    text: &str,
+    fields: &[ExtractFieldClaimSpec],
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<BTreeMap<String, ExtractedFieldClaim>> {
+    if fields.is_empty() {
+        return Err(RingError::invalid_input(
+            "extract_fields requires at least one field",
+        ));
+    }
+    let clipped = clip_extract_text_4000(text);
+
+    let mut props = Map::new();
+    let mut required = Vec::with_capacity(fields.len());
+    let mut fields_desc = String::new();
+    for f in fields {
+        required.push(Value::String(f.name.clone()));
+        props.insert(
+            f.name.clone(),
+            json!({
+                "type": "object",
+                "required": ["value", "quote"],
+                "additionalProperties": false,
+                "properties": {
+                    "value": { "type": ["string", "null"], "maxLength": 200 },
+                    "quote": { "type": ["string", "null"], "maxLength": 160 }
+                }
+            }),
+        );
+        fields_desc.push_str(&format!("- {} ({})", f.name, f.field_type));
+        if let Some(desc) = f.description.as_deref() {
+            fields_desc.push_str(&format!(": {desc}"));
+        }
+        fields_desc.push('\n');
+    }
+
+    let schema = json!({
+        "type": "object",
+        "required": required,
+        "additionalProperties": false,
+        "properties": props,
+    });
+    let user_msg = format!("File: {file_label}\nFields:\n{fields_desc}\nDocument text:\n{clipped}");
+    let max_tokens = (fields.len() as u32).saturating_mul(60).saturating_add(60);
+
+    call_constrained_json(
+        llm,
+        ConstrainedSpec {
+            schema_name: "extract",
+            system_prompt: SYSTEM_EXTRACT,
+            user_prompt: &user_msg,
+            schema,
+            initial_max_tokens: max_tokens,
+            budget: None,
+        },
+        model_calls,
+        model_used,
+        |val| validate_extract_response(val, fields),
+    )
+    .await
+}
+
+fn validate_extract_response(
+    val: &Value,
+    fields: &[ExtractFieldClaimSpec],
+) -> RingResult<BTreeMap<String, ExtractedFieldClaim>> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| RingError::invalid_input("extract output must be an object"))?;
+    let mut out = BTreeMap::new();
+    for f in fields {
+        let entry = obj
+            .get(&f.name)
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                RingError::invalid_input(format!("missing extracted field '{}'", f.name))
+            })?;
+        let value = match entry.get("value") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => None,
+            _ => {
+                return Err(RingError::invalid_input(format!(
+                    "field '{}' value must be string or null",
+                    f.name
+                )));
+            }
+        };
+        let quote = match entry.get("quote") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => None,
+            _ => {
+                return Err(RingError::invalid_input(format!(
+                    "field '{}' quote must be string or null",
+                    f.name
+                )));
+            }
+        };
+        out.insert(f.name.clone(), ExtractedFieldClaim { value, quote });
+    }
+    Ok(out)
+}
+
+fn clip_extract_text_4000(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 4000 {
+        return text.to_owned();
+    }
+    let head: String = chars[..3000].iter().collect();
+    let tail: String = chars[chars.len() - 1000..].iter().collect();
+    format!("{head}\n...\n{tail}")
 }
