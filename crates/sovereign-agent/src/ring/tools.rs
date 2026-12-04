@@ -773,6 +773,7 @@ fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
             },
             "fields": {
                 "type": "array",
+                "description": "Shared field specs applied identically to every file (e.g. [{\"name\":\"invoice_total\",\"type\":\"money\"}]; never create per-file field names)",
                 "minItems": 1,
                 "maxItems": 12,
                 "items": {
