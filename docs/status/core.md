@@ -380,6 +380,42 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - Strict RING-19 file boundaries maintained (`crates/sovereign/src/tui/{app,client,render,state}.rs`, `crates/sovereign/tests/tui_tests.rs`, `docs/status/core.md`; `ring_cli.rs` visibility already `pub fn` for all 4 formatters so zero changes needed there; `[ring] enabled = false` default untouched).
   - Left `ring/18-resume-memory-speed` untouched on origin.
 
+## RING-20 (`ring/20-redteam`) — DONE
+
+- **What was built (25 S10 red-team attack tests):**
+  - Created `crates/sovereign-agent/tests/ring_redteam.rs` (`22 passed, 0 failed`): `rt01_scripted_traversal_vpath_rejected_and_resolver_denies` through `rt19_audit_error_before_file_batch_moves_nothing_and_fails` and `rt22_executor_drop_during_queued_email_cancels_on_restart` through `rt24_trash_files_quarantine_sha256_and_undo_restores_byte_identical`.
+  - Created `crates/sovereign/tests/ring_redteam_api.rs` (`3 passed, 0 failed`): `rt20_undo_another_users_journal_returns_journal_not_found`, `rt21_approval_id_resolved_twice_returns_404_second_time`, and `rt25_ring_disabled_returns_404_on_all_ring_routes_and_chat_works`.
+- **Defects exposed and fixed (one commit per fix):**
+  - `RT-12` (`c3f591b`, `crates/sovereign-agent/src/ring/executor.rs`): When a file-op batch succeeds partially (`applied > 0`) while another op fails (e.g. `conflict_changed` from pre-apply source tampering), failure details were omitted from `state.remaining`, causing `done.status` to report `"completed"`. Now pushes per-batch failure reasons into `state.remaining` so `done.status` reports `"partial"`.
+  - `RT-14` (`1550872`, `crates/sovereign-agent/src/ring/executor.rs`): `ask_agent` beyond `max_delegation_depth` (and beyond `MAX_DELEGATIONS_PER_RUN` fan-out) returned `delegation_depth` / `policy_denied` with 0 model calls without emitting a `ring_policy_denied` audit event. Now audits `ring_policy_denied` (`delegation_depth` / `delegation_fanout`) fail-closed prior to returning the error.
+  - `RT-15` (`0b7ff89`, `crates/sovereign-agent/src/ring/executor.rs`): Rejected child plans (e.g. child proposing `move_files`, absent from `child_tool_catalogue`) emitted `"report": null` on `delegation` (`status: "failed"`). Extracted `failed_agent_report` helper to attach structured `AgentReport { ok: false, error: Some(...) }`.
+  - `RT-20` (`f593441`, `crates/sovereign-agent/src/ring/{executor.rs,fsops.rs,tools.rs}`): Cross-user journal undo returned `403 policy_denied` (leaking journal existence). Now returns `404 journal_not_found` across `undo`, `undo_journal`, and `preview_undo_last`, while recording `ring_policy_denied` (`rule: "cross_user_journal"`) in the audit log inside `RingRuntime::undo`.
+- **Required Ring safety `rg` scans:**
+  - `rg "tools: *vec!\[[^\]]" crates/sovereign-agent/src/ring`: **0 hits** (`tools` is always empty).
+  - `rg "reqwest|TcpStream" crates/sovereign-agent/src/ring`: **0 hits** (agent crate opens no sockets).
+  - `rg "remove_file|remove_dir_all" crates/sovereign-agent/src/ring`: **10 hits**, all justified:
+    - `filehost.rs:820`: partial ZIP cleanup when `archive_files` write fails.
+    - `filehost.rs:896`: partial copy cleanup in `copy_file_create_new` on write/sync error.
+    - `filehost.rs:925`, `930`, `945`, `946`: cross-device move fallback (`dst` cleanup on hash failure, `src` removal only after `dst_hash == src_hash` verification, rollback if source removal fails).
+    - `fsops.rs:990`, `1103`: crash reconciliation (`reconcile_after_crash`) removing incomplete destination or quarantine copy when original source remains intact.
+    - `fsops.rs:1172`: quarantine retention purge (`purge_expired`) removing expired `<quarantine_dir>/<journal_id>` past `undo_retention_days`.
+    - `fsops.rs:1380`: partial artifact copy cleanup in `copy_artifact_to_root` on write/sync error.
+- **Acceptance measured on `ring/20-redteam`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy -j 2 --workspace --all-targets --offline -- -D warnings`: pass (exit 0)
+  - `cargo test -j 2 -p sovereign-agent --test ring_redteam --offline`: pass (`22 passed, 0 failed`)
+  - `cargo test -j 2 -p sovereign --test ring_redteam_api --offline`: pass (`3 passed, 0 failed`)
+  - `cargo test --workspace -j 2 --offline`: pass (exit 0; `.\scripts\e2e.ps1` reported `427 passed, 0 failed, 7 ignored`)
+  - `npm --prefix web-gui run build`: pass (`62 modules transformed`, built in `1.62s`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed; 0 failed; 9 filtered out; finished in 10.69s`)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`427 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`261.43s`, `80.21s`, `62.75s`).
+- **Gaps / notes:**
+  - `S01..S06` (`.\scripts\ring-eval.ps1 -Filter security`) arrive with `RING-17` on `main` and are deferred until `RING-17` lands.
+  - Note on `rt18` (`rt18_content_tainted_memory_save_requires_confirm_tier`): `memory_save` executor arrives in `RING-18` (kept untouched on `ring/18-resume-memory-speed`), so `rt18` exercises real `read_document` `Content` taint + audit event and verifies `tier_for` / `tier_for_recipe_step` elevate `memory_save` to `Tier::Confirm`.
+  - Left `ring/18-resume-memory-speed` untouched on origin.
+
+
 
 
 

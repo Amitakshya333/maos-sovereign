@@ -38,11 +38,11 @@ use crate::ring::tools::{
     PreviewOutcome, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
-    now_utc_rfc3339, AgentReport, ApprovalId, AutoApprove, DecisionExtras, DelegationId,
-    DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect, FileRecord, JournalId, JournalKind,
-    JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins, PlanSource, PlanStep,
-    PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId, RunMode, RunRow,
-    RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, Tier,
+    now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove, DecisionExtras,
+    DelegationId, DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect, FileRecord,
+    JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins,
+    PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId,
+    RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, Tier,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -549,7 +549,20 @@ impl RingRuntime {
             ));
         };
         if journal.user_id != user_id {
-            return Err(RingError::policy_denied("journal belongs to another user"));
+            let _ = self.audit.record_event(json!({
+                "kind": "ring_policy_denied",
+                "run_id": "",
+                "user": user_id,
+                "client": "api",
+                "step_id": "",
+                "tool": "undo",
+                "rule": "cross_user_journal",
+                "detail": format!("cross-user access denied for journal '{journal_id}'"),
+            }));
+            return Err(RingError::not_found(
+                "journal_not_found",
+                format!("journal '{journal_id}' not found"),
+            ));
         }
 
         if journal.kind == JournalKind::Email {
@@ -3353,6 +3366,24 @@ impl RingRuntime {
                         if applied_cnt > 0 || dirs_cnt > 0 {
                             state.undo_journals.push(jid.to_owned());
                         }
+                        if failed_cnt > 0 {
+                            let reasons: Vec<String> = applied_val
+                                .get("failed")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|f| f.get("reason").and_then(|r| r.as_str()))
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let detail = if reasons.is_empty() {
+                                format!("{failed_cnt} op(s) failed")
+                            } else {
+                                reasons.join(", ")
+                            };
+                            state.remaining.push(format!("{step_title}: {detail}"));
+                        }
                     }
 
                     plan.steps[step_idx].status = StepStatus::Done;
@@ -5247,18 +5278,40 @@ impl RingRuntime {
     ) -> DelegationFuture<'a> {
         Box::pin(async move {
             if depth > self.config.max_delegation_depth {
-                return Err(RingError::new(
-                    "delegation_depth",
-                    format!(
-                        "delegation depth {depth} exceeds max {}",
-                        self.config.max_delegation_depth
-                    ),
-                ));
+                let msg = format!(
+                    "delegation depth {depth} exceeds max {}",
+                    self.config.max_delegation_depth
+                );
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_policy_denied",
+                    json!({
+                        "step_id": parent_step_id,
+                        "tool": "ask_agent",
+                        "rule": "delegation_depth",
+                        "detail": &msg,
+                    }),
+                )?;
+                return Err(RingError::new("delegation_depth", msg));
             }
             if parent_state.delegations_count >= MAX_DELEGATIONS_PER_RUN {
-                return Err(RingError::policy_denied(format!(
-                    "maximum of {MAX_DELEGATIONS_PER_RUN} ask_agent calls per run reached"
-                )));
+                let msg =
+                    format!("maximum of {MAX_DELEGATIONS_PER_RUN} ask_agent calls per run reached");
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_policy_denied",
+                    json!({
+                        "step_id": parent_step_id,
+                        "tool": "ask_agent",
+                        "rule": "delegation_fanout",
+                        "detail": &msg,
+                    }),
+                )?;
+                return Err(RingError::policy_denied(msg));
             }
             let persona = self
                 .personas
@@ -5888,6 +5941,7 @@ impl RingRuntime {
                 }
                 Ok(Err(e)) => {
                     let spent = child_budget.spent();
+                    let report = failed_agent_report(&e);
                     self.record_audit(
                         run_id,
                         &req.user_id,
@@ -5914,7 +5968,7 @@ impl RingRuntime {
                             "status": "failed",
                             "depth": depth,
                             "tokens_used": spent,
-                            "report": Value::Null,
+                            "report": report,
                         }),
                     );
                     Err(e)
@@ -5922,6 +5976,7 @@ impl RingRuntime {
                 Err(_) => {
                     let spent = child_budget.spent();
                     let err = RingError::new("timeout", "sub-agent exceeded 120s wall clock limit");
+                    let report = failed_agent_report(&err);
                     self.record_audit(
                         run_id,
                         &req.user_id,
@@ -5948,13 +6003,30 @@ impl RingRuntime {
                             "status": "failed",
                             "depth": depth,
                             "tokens_used": spent,
-                            "report": Value::Null,
+                            "report": report,
                         }),
                     );
                     Err(err)
                 }
             }
         })
+    }
+}
+
+/// Build a structured failed `AgentReport` (`ok: false`) for delegation plan/execution errors.
+fn failed_agent_report(err: &RingError) -> AgentReport {
+    AgentReport {
+        ok: false,
+        summary: err.message.clone(),
+        findings: Vec::new(),
+        tables: Vec::new(),
+        artifacts: Vec::new(),
+        remaining: vec![err.message.clone()],
+        facts: BTreeMap::new(),
+        error: Some(AgentReportError {
+            code: err.code.to_owned(),
+            message: err.message.clone(),
+        }),
     }
 }
 
