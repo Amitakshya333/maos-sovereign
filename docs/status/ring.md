@@ -12,7 +12,7 @@
 | RING-07 | `lead` | `ring/07-eval-slice` | merged | `7569a3f` | 2026-12-04 | scripted 5/5; live slice 5/5 (p50 14.48s, p90 15.48s); CLI dry-run 14.43s, run+approve 5.17s, undo ok; Overlay 15.47s, undo ok; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
 | RING-08 | `core` | `ring/08-mail` | merged | `5203113` (`+c01e70a`) | 2026-12-04 | workspace 332 passed (7 ignored); ring_api_tests 15/15; ring_cli_tests 11/11; scripted 2.88s; ring recipes 10; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3; P5 ring-mail.secret + C12 mail_unavailable & 3 1-line exports documented |
 | RING-09 | `ingest` | `ring/09-mail-pack-gui` | merged | `30d39b7` | 2026-12-04 | Mailpit binary missing -> fallback: pack -MailpitBin (temp placeholder pack-diff ok), INSTALL.md §8, email_summarize mock ok; workspace 332 passed (7 ignored); npm build 61 modules; scripted 3.67s; e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3 |
-| RING-10 | `lead` | `ring/10-eval-mail` | todo | — | — | — |
+| RING-10 | `lead` | `ring/10-eval-mail` | merged | `9ffe192` | 2026-12-04 | workspace 336 passed (7 ignored); npm build 61 modules; scripted ok; live email 7/9 (E01-E03 3/3, p50 15.02s, p90 20.20s; E04 expected fail until RING-12; E07 miss queued for ring/10b-email-latest); Mailpit-bin skipped (missing); e2e 15/15 (1 skip); demo-rehearsal battery 19/20, rehearsal 3/3; tagged `ring-mail` |
 | RING-11 | `core` | `ring/11-delegation` | todo | — | — | — |
 | RING-12 | `core` | `ring/12-planner` | todo | — | — | — |
 | RING-13 | `ingest` | `ring/13-workspace-gui` | todo | — | — | — |
