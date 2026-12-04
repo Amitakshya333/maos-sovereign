@@ -40,7 +40,7 @@ Smaller risks, each handled where noted: OCR quality on real scans (cells marked
 | Clarifying questions inside a run | Needs a dialogue state machine; a second prompt is enough | `I need to know: …` in the result |
 | Detecting deleted files in "what changed" | Needs a stored snapshot or a file watcher | Lists new and modified files |
 | File watching, scheduled or triggered runs | Background autonomy without a person present | Runs start only from a person's prompt |
-| Learning from use without being told | Memory poisoning | Memory only through "remember …" |
+| Learning from use without being told | Memory poisoning | Memory only through "remember …" (`fact | project_folder | preference`; contact-write via memory deferred post-SIH, contacts live in `ring_contacts`) |
 | Installers for Linux and macOS; netmon on macOS | Existing gaps, unchanged | Builds and CI on all three; Windows is the demo platform |
 | Netmon allow-list for a LAN SMTP host | Only needed in organisation mode | Loopback mail server in the demo |
 | More than one run at a time per user; `--parallel` above 1 | One model slot at 8192 tokens | Runs queue behind `run_active` |

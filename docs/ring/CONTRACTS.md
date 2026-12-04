@@ -886,9 +886,9 @@ In all three cases the system prompt lists the available **facts** as `name = va
 
 Schema = AgentReport (C6.3 #19) with `summary` ≤ 600, `findings` ≤ 8, `remaining` ≤ 5. `tables` and `artifacts` are filled by code, not by the model. `max_tokens` 500.
 
-### C8.7 `claims` (advisory verifier, cut first if time runs out)
+### C8.7 `claims` (advisory verifier, deferred post-`ring-rc1` / cut first)
 
-Input: the prose and the evidence snippets. Schema `{ "unsupported": [ string ≤ 160 ] (max 5) }`. `max_tokens` 200. Result is merged into the `verifier` event with `reason: "model_check"`. It never blocks by itself.
+Skipped in `RING-18`. If implemented later, first amend C4 (`verifier`) to add optional `reason: "model_check"` (do not add `advisory`). Input: the prose and the evidence snippets. Schema `{ "unsupported": [ string ≤ 160 ] (max 5) }`. `max_tokens` 200. It never blocks by itself.
 
 ---
 
