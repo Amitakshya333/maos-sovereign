@@ -364,6 +364,9 @@ export function RingOverlay() {
             agent_names={agentNames}
             editable={editable}
             collapsed={state.done !== null}
+            run_id={state.run_id}
+            canEdit={active}
+            onEditableChange={setEditable}
           />
         )}
         <DelegationTree
