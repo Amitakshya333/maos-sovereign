@@ -86,6 +86,10 @@ export function useRingRun() {
         setState(s);
         if (snap.run.status === 'running' || snap.run.status === 'waiting_approval') {
           void subscribe(run_id, s.last_seq);
+        } else {
+          // Finished runs replay the full log (G4). The reducer replaces the
+          // seeded plan/delegations/artifacts idempotently; the feed fills in.
+          void subscribe(run_id, 0);
         }
       } catch (err) {
         if (isRingDisabled(err)) {
