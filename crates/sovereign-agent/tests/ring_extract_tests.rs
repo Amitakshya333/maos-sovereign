@@ -5,12 +5,13 @@ mod scripted_llm;
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign_agent::ring::{
-    apply_with_artifacts, check_numerals, create_contact, fill_args, find_tool, load_recipes_dir,
-    preview_with_extract, undo_journal, AutoApprove, DocExtractor, DocTable, DocToolCtx,
-    ExtractFuture, ExtractRunCtx, ExtractedText, LocalFileHost, MailPolicyConfig,
-    PlainTextExtractor, PlanPins, PreviewOutcome, RecipeStepDef, RingError, RingEvent, RingRoots,
-    RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx, StartRun, TableCellValue,
-    ToolRunCtx, VPath, UNVERIFIED_PROSE_FALLBACK,
+    apply_batch_with_artifacts, apply_with_artifacts, check_numerals, create_contact, fill_args,
+    find_tool, load_recipes_dir, preview_with_extract, undo_journal, AutoApprove, Batch,
+    BatchApplyMeta, BatchOpKind, DocExtractor, DocTable, DocToolCtx, ExtractFuture, ExtractRunCtx,
+    ExtractedText, FileOp, FileOpsCounts, FileOpsPreview, JournalId, JournalStatus, LocalFileHost,
+    MailPolicyConfig, PlainTextExtractor, PlanPins, PlannedOp, PreviewOutcome, RecipeStepDef,
+    RingError, RingEvent, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx,
+    StartRun, TableCellValue, ToolRunCtx, VPath, UNVERIFIED_PROSE_FALLBACK,
 };
 use sovereign_agent::{AgentAuditSink, ApprovalHub, ArtifactRegistry, ToolDependencies};
 use sovereign_kb::SqliteKbStore;
@@ -1181,5 +1182,207 @@ async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading()
     assert!(!doc_xml.contains("88"));
     assert!(!doc_xml.contains("99"));
     assert!(doc_xml.contains("Clean detail."));
+    assert!(doc_xml.contains(UNVERIFIED_PROSE_FALLBACK));
+}
+
+#[tokio::test]
+async fn archive_failure_before_trash_leaves_originals_intact() {
+    let env = ExtractEnv::new("archive_fail_safe");
+    let intact = env.downloads.join("intact.txt");
+    fs::write(&intact, b"keep me safe").unwrap();
+
+    let jid = JournalId::new().0;
+    let missing_vp = VPath::parse_syntax("downloads:/missing_src.txt").unwrap();
+    let intact_vp = VPath::parse_syntax("downloads:/intact.txt").unwrap();
+    let zip_vp = VPath::parse_syntax("downloads:/fail_bundle.zip").unwrap();
+    let batch = Batch {
+        journal_id: jid.clone(),
+        kind: BatchOpKind::Archive,
+        ops: vec![
+            PlannedOp {
+                op: FileOp::Archive {
+                    idx: 0,
+                    to: zip_vp,
+                    sources: vec![missing_vp],
+                },
+                expected_size: Some(10),
+                expected_mtime_ns: None,
+                expected_modified: None,
+                conflict: None,
+                pre_skipped: false,
+            },
+            PlannedOp {
+                op: FileOp::Trash {
+                    idx: 1,
+                    journal_id: jid,
+                    from: intact_vp,
+                    sha256: None,
+                },
+                expected_size: Some(12),
+                expected_mtime_ns: None,
+                expected_modified: None,
+                conflict: None,
+                pre_skipped: false,
+            },
+        ],
+        preview: FileOpsPreview {
+            kind: "file_ops".to_owned(),
+            journal_id: String::new(),
+            counts: FileOpsCounts::default(),
+            ops: Vec::new(),
+            truncated: false,
+        },
+    };
+
+    let res = apply_batch_with_artifacts(
+        env.host.as_ref(),
+        Some(&env.roots),
+        Some(&env.tool_deps.artifacts),
+        &env.store,
+        &batch,
+        &[],
+        BatchApplyMeta {
+            run_id: "run_fail_test",
+            step_id: "pack",
+            user_id: "local:test",
+            label: "Archive with failure",
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.status, JournalStatus::Partial);
+    assert_eq!(res.applied, 0);
+    assert_eq!(res.failed.len(), 2);
+    assert_eq!(res.failed[0].idx, 0);
+    assert_eq!(res.failed[1].idx, 1);
+    assert_eq!(res.failed[1].reason, "archive skipped or failed");
+    assert!(!env.downloads.join("fail_bundle.zip").exists());
+    assert!(intact.is_file());
+    assert_eq!(fs::read(&intact).unwrap(), b"keep me safe");
+}
+
+#[tokio::test]
+async fn make_docx_sanitizes_unclosed_placeholder() {
+    let env = ExtractEnv::new("docx_unclosed_ph");
+    fs::write(env.documents.join("source.txt"), b"Pump output stable.").unwrap();
+    let domains = vec!["plant.local".to_owned()];
+    create_contact(
+        &env.store,
+        "local:test",
+        "Priya Nair",
+        "priya@plant.local",
+        "supervisor",
+        "",
+        "manual",
+        &domains,
+    )
+    .unwrap();
+
+    let recipes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let recipes = load_recipes_dir(&recipes_dir).unwrap();
+
+    let bad_docx = json!({
+        "filename": "weekly_unclosed",
+        "title": "Status {{fact",
+        "subtitle": "Clean subtitle.",
+        "sections": [{
+            "heading": "Heading {{fact",
+            "paragraphs": ["Clean paragraph.", "Broken line {{fact"]
+        }]
+    })
+    .to_string();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "source": { "root": "documents", "rel": "" }, "recipient": "priya@plant.local" })
+            .to_string(),
+        json!({ "name_filter": "source" }).to_string(),
+        json!({ "file": "f1" }).to_string(),
+        bad_docx.clone(),
+        bad_docx,
+        json!({
+            "subject": "Weekly report",
+            "body": "Please find the weekly report attached.",
+            "attachments": []
+        })
+        .to_string(),
+    ]));
+    let llm_dyn: Arc<dyn sovereign_agent::AgentLlm> = llm.clone();
+    let runtime = Arc::new(
+        RingRuntime::new(
+            Arc::clone(&env.store),
+            env.host.clone(),
+            Arc::clone(&env.roots),
+            env.quarantine.clone(),
+            recipes,
+            llm_dyn,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(NullAuditSink),
+            RingRuntimeConfig {
+                approval_timeout_secs: 1,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_tool_deps(Arc::clone(&env.tool_deps))
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_mail(
+            MailPolicyConfig {
+                allowed_recipient_domains: vec!["plant.local".to_owned()],
+                ..MailPolicyConfig::default()
+            },
+            None,
+            None,
+        ),
+    );
+
+    let run_id = runtime
+        .start_run(StartRun {
+            prompt: "Create weekly report from Documents for priya@plant.local".to_owned(),
+            attachments: Vec::new(),
+            mode: RunMode::DryRun,
+            auto_approve: AutoApprove::None,
+            user_id: "local:test".to_owned(),
+            client: "cli".to_owned(),
+        })
+        .unwrap();
+
+    let mut rx = runtime.subscribe(&run_id, 0).unwrap();
+    let mut events: Vec<RingEvent> = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let terminal = ev.event == "done" || ev.event == "error";
+        events.push(ev);
+        if terminal {
+            break;
+        }
+    }
+
+    let verifier_ev = events
+        .iter()
+        .find(|e| {
+            e.event == "verifier"
+                && e.data["step_id"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("doc"))
+        })
+        .expect("verifier event for make_docx");
+    assert_eq!(verifier_ev.data["ok"], false);
+
+    let art_ev = events
+        .iter()
+        .find(|e| e.event == "artifact" && e.data["kind"] == "docx")
+        .expect("docx artifact event");
+    let art_id = art_ev.data["id"].as_str().unwrap();
+    let loaded = env.tool_deps.artifacts.get_bytes(art_id).unwrap().unwrap();
+    let mut za = ZipArchive::new(std::io::Cursor::new(&loaded.bytes)).unwrap();
+    let mut doc_xml = String::new();
+    za.by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+
+    assert!(!doc_xml.contains("{{fact"));
+    assert!(!doc_xml.contains("{{"));
+    assert!(doc_xml.contains("Clean subtitle."));
+    assert!(doc_xml.contains("Clean paragraph."));
     assert!(doc_xml.contains(UNVERIFIED_PROSE_FALLBACK));
 }
