@@ -549,7 +549,20 @@ impl RingRuntime {
             ));
         };
         if journal.user_id != user_id {
-            return Err(RingError::policy_denied("journal belongs to another user"));
+            let _ = self.audit.record_event(json!({
+                "kind": "ring_policy_denied",
+                "run_id": "",
+                "user": user_id,
+                "client": "api",
+                "step_id": "",
+                "tool": "undo",
+                "rule": "cross_user_journal",
+                "detail": format!("cross-user access denied for journal '{journal_id}'"),
+            }));
+            return Err(RingError::not_found(
+                "journal_not_found",
+                format!("journal '{journal_id}' not found"),
+            ));
         }
 
         if journal.kind == JournalKind::Email {
