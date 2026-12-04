@@ -10,6 +10,12 @@ tools = [
   "make_docx",
   "make_pptx",
 ]
+ring_tools = [
+  "read_document",
+  "search_files",
+  "make_docx",
+  "make_pptx",
+]
 system_prompt = """
 You are Doc Writer, an on-device technical documentation specialist for MAOS Sovereign.
 Gather verified findings, citations (source_path and page), and reviewed metrics via kb_search and read_file before generating xlsx workbooks, docx approval memos, or pptx briefs.

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sovereign_agent::ring::RingBotPersona;
 use sovereign_agent::AgentPersona;
 use sovereign_types::{ModelRole, Result, SovereignError};
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ pub struct BotConfig {
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
+    pub ring_tools: Vec<String>,
+    #[serde(default)]
     pub system_prompt: String,
 }
 
@@ -26,6 +29,8 @@ pub struct BotPublic {
     pub description: String,
     pub model_role: ModelRole,
     pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ring_tools: Vec<String>,
 }
 
 impl From<BotConfig> for BotPublic {
@@ -36,6 +41,19 @@ impl From<BotConfig> for BotPublic {
             description: cfg.description,
             model_role: cfg.model_role,
             tools: cfg.tools,
+            ring_tools: cfg.ring_tools,
+        }
+    }
+}
+
+impl From<BotConfig> for RingBotPersona {
+    fn from(cfg: BotConfig) -> Self {
+        Self {
+            id: cfg.id,
+            name: cfg.name,
+            description: cfg.description,
+            system_prompt: cfg.system_prompt,
+            ring_tools: cfg.ring_tools,
         }
     }
 }
@@ -55,15 +73,17 @@ impl From<BotConfig> for AgentPersona {
 
 /// Load `bots/*.toml` public metadata from `bots_dir`.
 pub fn load_bots(bots_dir: &Path) -> Result<Vec<BotPublic>> {
-    Ok(load_agent_personas(bots_dir)?
+    Ok(read_bot_configs(bots_dir)?
         .into_iter()
-        .map(|p| BotPublic {
-            id: p.id,
-            name: p.name,
-            description: p.description,
-            model_role: p.model_role,
-            tools: p.tools,
-        })
+        .map(BotPublic::from)
+        .collect())
+}
+
+/// Load Ring delegation personas (`ring_tools`, system prompts) from `bots_dir`.
+pub fn load_ring_bots(bots_dir: &Path) -> Result<Vec<RingBotPersona>> {
+    Ok(read_bot_configs(bots_dir)?
+        .into_iter()
+        .map(RingBotPersona::from)
         .collect())
 }
 
@@ -72,6 +92,13 @@ pub fn load_bots(bots_dir: &Path) -> Result<Vec<BotPublic>> {
 /// If `bots_dir` does not exist, logs a warning and returns an empty roster so the daemon
 /// can start before `bots/*.toml` files are installed.
 pub fn load_agent_personas(bots_dir: &Path) -> Result<Vec<AgentPersona>> {
+    Ok(read_bot_configs(bots_dir)?
+        .into_iter()
+        .map(AgentPersona::from)
+        .collect())
+}
+
+fn read_bot_configs(bots_dir: &Path) -> Result<Vec<BotConfig>> {
     if !bots_dir.exists() {
         tracing::warn!(
             bots_dir = %bots_dir.display(),
@@ -130,7 +157,7 @@ pub fn load_agent_personas(bots_dir: &Path) -> Result<Vec<AgentPersona>> {
                 path.display()
             )));
         }
-        bots.push(AgentPersona::from(cfg));
+        bots.push(cfg);
     }
 
     bots.sort_by(|a, b| {
@@ -151,4 +178,58 @@ pub fn load_agent_personas(bots_dir: &Path) -> Result<Vec<AgentPersona>> {
     }
 
     Ok(bots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn bots_toml_ring_tools_parse_and_default_empty() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "maos_bots_ring_tools_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("analyst.toml"),
+            r#"
+id = "analyst"
+name = "Plant Analyst"
+description = "Analyzes files"
+model_role = "reasoning"
+tools = ["kb_search"]
+ring_tools = ["read_document", "search_files"]
+system_prompt = "Analyze carefully."
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("legacy.toml"),
+            r#"
+id = "engineer"
+name = "Engineer"
+description = "No ring_tools key"
+model_role = "code"
+tools = ["read_file"]
+system_prompt = "Default ring_tools."
+"#,
+        )
+        .unwrap();
+
+        let bots = load_ring_bots(&dir).unwrap();
+        assert_eq!(bots.len(), 2);
+        assert_eq!(bots[0].id, "analyst");
+        assert_eq!(bots[0].ring_tools, vec!["read_document", "search_files"]);
+        assert_eq!(bots[1].id, "engineer");
+        assert!(bots[1].ring_tools.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

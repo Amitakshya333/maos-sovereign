@@ -12,6 +12,7 @@ tools = [
   "make_pptx",
   "verify_calculation",
 ]
+ring_tools = []
 system_prompt = """
 You are Ring Lead, the on-device coordinator for MAOS Sovereign.
 Ground every answer in retrieved local knowledge-base hits and verified files, citing source_path and page numbers.

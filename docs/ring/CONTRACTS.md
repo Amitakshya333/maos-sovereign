@@ -297,7 +297,7 @@ Stream: `GET /api/ring/runs/{run_id}/events`. Every `data` object also carries `
 | `tool_call` | yes | `{ "id", "name", "arguments", "step_id" }` — same three leading fields as `/api/chat` |
 | `step_result` | yes | `{ "step_id", "status", "summary", "output_preview", "artifacts": [ids], "taint_added": [Taint], "duration_ms", "error": {code,message}\|null }` |
 | `checkpoint` | yes | `{ "step_id", "seq" }` — sent after the run state for that step is committed to SQLite |
-| `delegation` | yes | `{ "delegation_id", "parent_step_id", "agent_path": ["lead","analyst"], "bot_id", "task", "status": "started"\|"finished"\|"failed", "depth", "report": AgentReport\|null }` |
+| `delegation` | yes | `{ "delegation_id", "parent_step_id", "agent_path": ["lead","analyst"], "bot_id", "task", "status": "started"\|"finished"\|"failed", "depth", "tokens_used"?, "report": AgentReport\|null }` — `tokens_used` is optional for backward compatibility; clients default it when absent (`serde(default)`) and show it when present. |
 | `approval_required` | yes | see below |
 | `approval_resolved` | yes | `{ "id", "decision": "allowed"\|"denied"\|"timed_out"\|"auto_allowed", "by": "<user>"\|"policy" }` |
 | `artifact` | yes | existing shape `{ "id", "kind", "path", "sha256" }` plus `"step_id"` |
@@ -662,6 +662,8 @@ Flow: policy re-check → approval (tier `strict`, `email` preview) → status `
   "tables": ["t1"], "artifacts": ["art_xlsx_…"], "remaining": [] }
 ```
 
+`facts` is an optional `map<string, string>`; it uses `serde(default)` and is omitted when empty (`skip_serializing_if = "BTreeMap::is_empty"`). `error` is an optional `{ "code", "message" }` object; it uses `serde(default)` and is omitted when absent (`skip_serializing_if = "Option::is_none"`). Older reports deserialize with these defaults.
+
 #### 20. `notify_user`
 ```json
 { "type": "object", "required": ["title"], "additionalProperties": false, "properties": {
@@ -884,9 +886,9 @@ In all three cases the system prompt lists the available **facts** as `name = va
 
 Schema = AgentReport (C6.3 #19) with `summary` ≤ 600, `findings` ≤ 8, `remaining` ≤ 5. `tables` and `artifacts` are filled by code, not by the model. `max_tokens` 500.
 
-### C8.7 `claims` (advisory verifier, cut first if time runs out)
+### C8.7 `claims` (advisory verifier, deferred post-`ring-rc1` / cut first)
 
-Input: the prose and the evidence snippets. Schema `{ "unsupported": [ string ≤ 160 ] (max 5) }`. `max_tokens` 200. Result is merged into the `verifier` event with `reason: "model_check"`. It never blocks by itself.
+Skipped in `RING-18`. If implemented later, first amend C4 (`verifier`) to add optional `reason: "model_check"` (do not add `advisory`). Input: the prose and the evidence snippets. Schema `{ "unsupported": [ string ≤ 160 ] (max 5) }`. `max_tokens` 200. It never blocks by itself.
 
 ---
 

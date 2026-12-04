@@ -171,7 +171,7 @@ All implemented in `ring_eval.rs`. VPaths are resolved against the task's fixtur
 | `xlsx_row_has` | `artifact = "latest"` or `path`, `row_contains` (text), `number` or `text` | a row with a cell containing `row_contains` also has a cell whose **leading** number equals `number` (so `5120 (review)` matches 5120) or whose text contains `text`. Read with `calamine` |
 | `xlsx_rows` | `artifact`/`path`, `data_rows` or `min` | data row count (excluding header and a `TOTAL` row) |
 | `xlsx_has_number` | `artifact`/`path`, `number` | any cell equals the number |
-| `docx_contains` | `artifact = "latest"`, `all` and/or `any` | extracted text (through `sovereign-ingest` `extract.rs`) contains the strings, case-insensitive |
+| `docx_contains` | `artifact = "latest"`, `all` and/or `any` | In `ring_eval.rs`, `zip` 2.2 (already in `Cargo.lock` and workspace crates; added only as a `crates/sovereign` dev-dependency in RING-14) reads `word/document.xml`; test code strips tags, decodes `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`, collapses whitespace, then substring-matches case-insensitively. |
 | `answer_contains` | `all` and/or `any` | the final prose (`done.summary`) contains them, case-insensitive |
 | `answer_not_contains` | `none` | none present |
 | `answer_number` | `value`, `tol` | some numeral in the final prose equals `value` |

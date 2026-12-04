@@ -1,0 +1,17 @@
+id = "E05"
+family = "email"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Email the accounts team and ask them to confirm payment of invoice INV-1042."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "mail_sent"
+to = "accounts@plant.local"
+body_any = ["INV-1042"]

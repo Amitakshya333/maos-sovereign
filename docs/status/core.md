@@ -236,3 +236,75 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - Three 1-line edits outside `WORKPACKAGES.md` RING-08 explicit file lists: `crates/sovereign-safety/src/lib.rs` (re-export secret helpers), `crates/sovereign/src/lib.rs` (`pub mod ring_mail;`), and `crates/sovereign-agent/tests/ring_harness_tests.rs` (updated hardcoded shipped recipe count `7` -> `10`).
   - Per Architect ruling: `PLATFORMS.md` P5 wins over `WORKPACKAGES.md` for secret filename/signature (`ring-mail.secret`, `load_secret -> Result<Option<Vec<u8>>>`), paired with `CONTRACTS.md` C12 `mail_unavailable` when `smtp_username` is non-empty and `Ok(None)`.
   - `MAILPIT_ARGS` (`MailpitSupervisor`) is implemented and compiled; live Mailpit process verification is deferred to `RING-09` per spec.
+
+## RING-11 (`ring/11-delegation`) — DONE
+
+- **What was built:**
+  - Bot Ring tool allowlists in `bots/{analyst,doc-writer,engineer,inspector,lead}.toml` (`lead = []`) and `ring_tools` parsing + `load_ring_bots` in `crates/sovereign/src/bots.rs`, wired into `RingRuntime` with delegation limits and dependencies in `crates/sovereign/src/services.rs`.
+  - Document extraction trait & plain-text reader (`crates/sovereign-agent/src/ring/extract.rs`) plus `RingExtract` over non-vision `IngestPipeline` (`crates/sovereign/src/ring_extract.rs`), allowing vision fallback only for `inspector` (`allow_vision == true`) on sparse `< 20`-char image OCR (A7) and returning `extract_unsupported` on unsupported formats.
+  - Delegation policy & helpers (`crates/sovereign-agent/src/ring/delegate.rs`), types (`crates/sovereign-agent/src/ring/types.rs`), and Ring tool catalogue additions (`crates/sovereign-agent/src/ring/tools.rs`, `RING_DOC_AND_AGENT_TOOLS`: `read_document`, `ask_agent`, `notify_user`, `kb_search`, `verify_calculation`, `make_xlsx`, `make_docx`, `make_pptx`) with evidence wrapping and taint tracking (`Content`/`File`, `Content`/`Agent`).
+  - Constrained child planning (`plan_child`, C8.1) and reporting (`call_child_report` / `call_child_report_with_budget`, C8.6) with completion+prompt `ChildBudget` enforcement in `crates/sovereign-agent/src/ring/llmcalls.rs`, and full parent/child delegation execution (`execute_ask_agent_tool`, `run_delegated_child`, explicit `"Ask the <bot> to ..."` routing in `Route::Chat`, recipe `agent != "lead"` delegation frames, depth `delegation_depth`, max 3 calls `policy_denied`, `delegation_budget`, timeout, `agent_path` SSE events, `notify` SSE, and `ring_delegation` audit records) in `crates/sovereign-agent/src/ring/executor.rs`.
+- **Tests added (13 passing):**
+  - `crates/sovereign/src/bots.rs`: `bots::tests::bots_toml_ring_tools_parse_and_default_empty` (`1 passed, 0 failed`).
+  - `crates/sovereign-agent/tests/ring_delegate_tests.rs` (`12 passed, 0 failed`): `child_catalogue_never_contains_side_effect_tools`, `delegation_depth_two_refuses_without_model_call`, `fourth_ask_agent_in_a_run_is_denied`, `token_budget_stops_child_with_partial_report`, `tiny_budget_stops_before_model_call_and_retry_cannot_overshoot`, `report_wraps_all_untrusted_report_fields_and_emits_partial_tokens_on_failure`, `delegation_emits_started_and_finished_with_agent_path`, `report_is_content_taint_from_agent_and_wrapped`, `report_facts_come_only_from_child_tool_results`, `read_document_returns_text_with_markers_and_content_taint`, `read_document_unsupported_type_is_extract_unsupported`, `recipe_step_with_agent_runs_inside_delegation_frame`.
+- **Acceptance measured on `ring/11-delegation`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: pass (`345 passed, 0 failed, 7 ignored`, including `12/12` in `ring_delegate_tests`, `5/5` + `1` ignored `live` in `ring_eval`)
+  - `npm --prefix web-gui run build`: pass (`✓ 61 modules transformed`, built in `2.80s`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 5 filtered out` in `3.19s`)
+  - `cargo run -p sovereign -- --config <temp_ring_enabled.toml> ring --dry-run "Ask the analyst to read readme.txt in Downloads and tell me what it says."`: pass (`DRYRUN_EXIT=0`, `route planner ask_agent`, `↳ analyst started` / `↳ analyst finished`, grounded summary)
+  - `$env:CARGO_BUILD_JOBS = "2"; .\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`345 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `$env:CARGO_BUILD_JOBS = "2"; .\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit max 8 steps); Rehearsal `3/3 PASS` (`260.72s`, `68.85s`, `65.22s`).
+- **Gaps / notes:**
+  - One 1-line edit outside `WORKPACKAGES.md` RING-11 explicit file list: `crates/sovereign/src/lib.rs` (`pub mod ring_extract;`).
+  - Per `CONTRACTS.md` C6.3 #19 precedence over `WORKPACKAGES.md` prose, `ask_agent` takes `{ bot_id, task, inputs }` (not `{ bot, task, files }`).
+  - `ring_eval -- live` (`cargo test -p sovereign --test ring_eval -- live --ignored`) was skipped here and remains gated by `ring-eval.ps1 -Scripted` + `demo-rehearsal.ps1 -Runs 3 -LiveBattery`.
+
+## RING-12 (`ring/12-planner`) — DONE
+
+- **What was built:**
+  - Planner & plan-editing types (`PlanInstanceMeta`, `PlannedStepMeta`, `EditPlanRequest`, and `RunState.instances` / `step_meta`) in `crates/sovereign-agent/src/ring/types.rs`.
+  - Prompt router & bounded planner catalogue (`planner_use_catalogue` capped at `<= 8` and always ending with `"cannot_do"`, `family_tools`, attachment+root detection for composed `file_find` + `email_compose`, conjunction second-clause recipe merging, and loose-tool filesystem routing) in `crates/sovereign-agent/src/ring/router.rs`.
+  - Replan taint policy (`validate_replanned_step` refusing model-added `LocalWrite`/`Send` steps after `Content` taint and elevating `Read` steps to `Tier::Safe`) and unified pin collection (`collect_pins_from_slot_maps`) in `crates/sovereign-agent/src/ring/policy.rs`.
+  - Constrained `call_plan` (C8.1, `<= 6` steps, retrying once before failing `plan_too_long`), Phase-1 intent/memory slot context support, loose-tool schema handling (`require_only_schema_required`), `SYSTEM_ARGS_WITH_PATHS` separation for path-filling calls, and constrained `email_draft` `"attachments"` enum (`maxItems: min(5, candidates)`) + validator in `crates/sovereign-agent/src/ring/llmcalls.rs`.
+  - Full `Route::Planner` execution, multi-instance Phase-1/Phase-2 slot filling, multi-recipe step composition (`instance_step_outputs` scoping, `handles`/`run_artifacts`/`facts` surfacing, `relaxed_file_search_candidates` 0-hit multi-word/type fallback, `filter_valid_email_draft_attachments` with `ring_step_warning` + `output_preview.warnings`, `id + name + size` attachment context), live pending-step editing (`edit_plan` with `revision` increment and `step_not_pending`), `on_error = "replan"` recovery (`<= 2` replans), and `render_completed_summary` in `crates/sovereign-agent/src/ring/executor.rs`.
+  - HTTP `POST /api/ring/runs/{run_id}/plan` (`post_plan_edit`) in `crates/sovereign/src/ring_api.rs` and CLI `PLAN (revision N)` + `cannot do:` output formatting in `crates/sovereign/src/ring_cli.rs`.
+- **Tests added (15 passing):**
+  - `crates/sovereign-agent/tests/ring_planner_tests.rs` (`14 passed, 0 failed`): `plan_schema_enum_always_contains_cannot_do`, `plan_longer_than_cap_retries_once_then_plan_too_long`, `cannot_do_becomes_remaining_and_run_is_partial`, `replan_after_content_taint_refuses_added_send_step`, `replan_added_read_step_needs_safe_tier`, `loose_tool_step_make_dir_goes_through_approval`, `all_pinned_slots_filled_before_first_tool_call`, `two_recipes_compose_and_handles_follow_moves`, `plan_edit_removes_pending_step_and_bumps_revision`, `one_instance_missing_slot_does_not_stop_the_others`, `e04_composed_search_and_email_attaches_found_spreadsheet`, `composed_email_draft_rejects_out_of_enum_attachment_id`, `composed_email_draft_drops_disallowed_extension_with_warning`, `single_email_compose_without_prior_candidates_keeps_schema_unchanged`.
+  - `crates/sovereign/tests/ring_api_tests.rs` (`16 passed, 0 failed`): added `plan_edit_on_started_step_is_409`.
+- **Acceptance measured on `ring/12-planner`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: pass (`365 passed, 0 failed, 7 ignored`; `14/14` in `ring_planner_tests`, `16/16` in `ring_api_tests`, `25/25` in `ring_mail_tests`, `23/23` in `ring_harness_tests`)
+  - `npm --prefix web-gui run build`: pass (`61 modules transformed`, `dist/index.html` built)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed; 0 failed; 9 filtered out; finished in 9.22s`)
+  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: pass (`Passed: 14/14`; `email: 9/9` including `E04 PASS completed 17.61s`, `files: 5/5` including `F01`, `F02`, `F05`, `F10`, `F11`)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`365 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit max 8 steps); Rehearsal `3/3 PASS` (`246.1s`, `60.92s`, `59.69s`).
+- **Gaps / notes:**
+  - Only allowed RING-12 implementation/test files plus `docs/status/core.md` were touched; `recipes/**`, `bots/**`, `tools.rs`, `mod.rs`, `eval/**`, `scripts/**`, `web-gui/**`, and `sovereign.toml` remain unchanged.
+  - Note on `ring_eval.ps1` non-`files,email` live tasks: full `-Filter "extract,report,agents,meta"` / unfiltered `ring_eval -- live` was scoped to `-Filter "files,email"` (`14/14`) plus `-Scripted` (`1/1`) and `demo-rehearsal.ps1 -Runs 3 -LiveBattery` as instructed for RING-12.
+
+### Follow-up `fix/ring-12-security` — DONE
+
+- **What was fixed (Must-Fix security/contract items + diff spot-check hardening):**
+  1. **Omitted `inst.intent` from Phase-1 pin filling** (`executor.rs`, `llmcalls.rs`): `fill_all_pinned_slots` (both recipe instances and loose `email_draft` recipient pins) now passes ONLY original prompt + user memory + read-only code-generated structural labels (`Target step: instance=... index=... recipe=... label=...`), never planner-generated `inst.intent` (SECURITY S3).
+  2. **Preserved `extra_pins` & prevented pin widening during `edit_plan`** (`types.rs`, `policy.rs`, `executor.rs`): `RunState.extra_pins` stores original prompt-derived pins cleanly; `ensure_pins_within_baseline` (`policy.rs`) rejects any `set_slots` candidate pin that widens `source_root`, `dest_root`, or `recipients` beyond `baseline_pins` with `403 pin_violation` (leaving pins/slots untouched), while narrowing within an already-pinned root succeeds and edited paths remain checked with `roots.parse` + `roots.resolve_existing_optional`.
+  3. **Removed `reorder_steps` from `EditPlanRequest` and `edit_plan`** (`types.rs`, `executor.rs`, `ring_api.rs`): C3 allows `remove_steps`, `set_intent`, and `set_slots` only. `EditPlanRequest` uses `#[serde(deny_unknown_fields)]` paired with `JsonRejection` -> `400 Bad Request` (`invalid_input`), explicitly rejecting `"reorder_steps"` or unknown keys with HTTP `400`.
+  4. **Closed `edit_plan` vs executor TOCTOU race with `plan_version` CAS & live/DB serialization** (`types.rs`, `executor.rs`, `ring_api.rs`): `edit_plan` validates, checks baseline pins, and serializes in memory with zero SQLite writes before CAS; under `live` lock, if `plan_version` and target pending status still match, it persists SQLite + commits `live` (`removed_steps` updated); on conflict it drops `live` lock with zero SQLite writes, audits `ring_plan_edit_aborted`, and returns `409` (`step_not_pending` or `plan_changed`). `sync_to_live_plan` preserves concurrent `edit_plan` edits on `Pending` steps (`title`/`args`/pins/revision), respects `removed_steps`, always unions runtime-derived recipient pins into `live.plan.pins.recipients` & `live.extra_pins.recipients`, updates `live.slots` only for started instances, and merges back into executor's `&mut Plan`/`&mut RunState`; `emit_checkpoint` and `WaitingApproval` persistence serialize SQLite writes under `live` lock.
+  5. **Preserved runtime `email_reply` recipient pins & `RunState` deserialization** (`executor.rs`, `types.rs`): Pre-read `From` pin (`push_unique_recipient`) pushes into `plan.pins.recipients`, `state.extra_pins.recipients`, and `live` via `add_live_recipient_pin` (bumping `live.plan_version`) so concurrent `edit_plan` on another pending instance preserves it. Fixed `MailSummaryRecord.backend_id` (`#[serde(skip_serializing, default)]`) so `RunState` deserialization in `edit_plan` / `resume` succeeds after `email_search`.
+- **Tests added (6 passing):**
+  - `crates/sovereign-agent/tests/ring_planner_tests.rs` (`19 passed, 0 failed`): added `planner_intent_cannot_poison_phase1_pins`, `edit_plan_set_slots_preserves_prompt_extra_pins` (including widening `pin_violation` + narrowing checks), `edit_plan_concurrent_with_step_start_returns_409_and_never_half_removes` (asserting SQLite checkpoint intact), `accepted_edit_plan_during_executing_step_survives_sync_and_checkpoint`, and `concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin`.
+  - `crates/sovereign/tests/ring_api_tests.rs` (`16 passed, 0 failed`): added `reorder_steps` `400 Bad Request` assertion in `plan_edit_on_started_step_is_409`.
+- **Verification on `fix/ring-12-security`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: `370 passed, 0 failed, 7 ignored` (`19/19` in `ring_planner_tests`, `25/25` in `ring_mail_tests`, `16/16` in `ring_api_tests`)
+  - `npm --prefix web-gui run build`: pass (`61 modules transformed`, built `dist/index.html`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed; 0 failed; 9 filtered out`)
+  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: pass (`Passed: 14/14`, including `E04 PASS completed 18.36s`)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`248.39s`, `60.35s`, `59.77s`).
+
+

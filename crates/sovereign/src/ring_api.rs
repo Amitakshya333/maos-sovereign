@@ -1,6 +1,7 @@
 use crate::server::AppState;
 use crate::services::workstation_user_id;
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -11,6 +12,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, upsert_memory,
     AutoApprove, JournalKind, Plan, RingError, RingEvent, RingRuntime, RunMode, RunRow, RunStatus,
@@ -26,6 +28,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/runs", post(post_runs).get(get_runs))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(get_run_events))
+        .route("/runs/{run_id}/plan", post(post_plan_edit))
         .route("/runs/{run_id}/cancel", post(post_cancel))
         .route("/runs/{run_id}/resume", post(post_resume))
         .route("/undo", get(get_undo_list))
@@ -61,9 +64,8 @@ async fn fallback_not_found() -> Response {
 fn ring_err_response(err: RingError) -> Response {
     let status = match err.code {
         "ring_disabled" | "run_not_found" | "journal_not_found" => StatusCode::NOT_FOUND,
-        "run_active" | "not_resumable" | "run_finished" | "step_not_pending" | "not_undoable" => {
-            StatusCode::CONFLICT
-        }
+        "run_active" | "not_resumable" | "run_finished" | "step_not_pending" | "plan_changed"
+        | "not_undoable" => StatusCode::CONFLICT,
         "invalid_input" | "root_unavailable" => StatusCode::BAD_REQUEST,
         "policy_denied" | "pin_violation" => StatusCode::FORBIDDEN,
         "unavailable" | "mail_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
@@ -373,6 +375,26 @@ fn ring_event_to_sse(ev: RingEvent) -> Event {
             .id(ev.seq.to_string())
             .event(ev.event)
             .data(data)
+    }
+}
+
+async fn post_plan_edit(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    payload: Result<Json<EditPlanRequest>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let user_id = workstation_user_id();
+    match ring.edit_plan(&run_id, &user_id, body) {
+        Ok(plan) => Json(json!({ "ok": true, "plan": plan })).into_response(),
+        Err(e) => ring_err_response(e),
     }
 }
 

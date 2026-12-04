@@ -2152,7 +2152,7 @@ DONE MEANS
 
 1. `RingWorkspaceView.tsx` as G4: left column = runs list (`listRuns`, refreshed when a run ends, no polling timer), centre = the selected run (same `PlanCard`, `StepFeed`, `ApprovalCard`, `DoneCard` components as the overlay, driven by `useRingRun` attached to that run id), right "Side" column = delegation tree, undo list, memory and contacts panel.
 2. Routing: the three small changes of the G6 "Existing files changed" table for `App.tsx`, `types.ts`, `ActivityBar.tsx`. The nav item is hidden when `getRingConfig()` returned 404. `#/ring/<run_id>` selects that run.
-3. `PlanCard` edit mode (G8 row "Edit the plan"): remove a pending step, move it up or down, change a slot value of an instance that has not started; Save calls `editPlan`; a 409 shows the server message inline and leaves edit mode.
+3. `PlanCard` edit mode (G8 row "Edit the plan"): remove a pending step or change a slot value of an instance that has not started (`CONTRACTS.md` C3 has no reorder field); Save calls `editPlan`; a 409 shows the server message inline and leaves edit mode.
 4. `DelegationTree variant="tree"` as G5: nodes from `delegation` events and `agent_path`; each node shows bot name, state glyph and word, tokens used, and expands to its steps and its report. It is a `role="tree"` with arrow-key navigation.
 5. Memory and contacts panel: list, add, delete through the C3 routes. Adding a contact needs name and address; role optional. No inline editing.
 6. Mock: `POST …/plan` (accepts, replies with revision + 1), memory and contacts routes with in-memory state, and a timeline with a two-level delegation.
@@ -2896,13 +2896,13 @@ DONE MEANS
 
 **Spec.**
 
-1. **Memory** (tool 22, recipe `remember`): `memory_save { kind, key, value }` with `kind` enum `fact | preference | project_folder | contact`. Tier per C6.3: none for recipe `remember` on an untainted run, otherwise `confirm` with the `memory` preview. A `project_folder` value must parse as a VPath under a configured root. Audit `ring_memory_saved`.
+1. **Memory** (tool 22, recipe `remember`): `memory_save { kind, key, value }` with `kind` enum `fact | project_folder | preference` per `CONTRACTS.md` (contacts live only in `ring_contacts`; contact-write via `memory_save` is out of scope / post-SIH). Tier per C6.3: none for recipe `remember` on an untainted run, otherwise `confirm` with the `memory` preview. A `project_folder` value must parse as a VPath under a configured root. Audit `ring_memory_saved`.
    - Retrieval: before the plan call and each slot call, the top 5 rows by word overlap with the prompt (lower-cased, stop words removed, ties by newest) are added to the system message under a fixed heading. `project_folder` rows feed the `dest` slot default for matching project names (R07).
    - Memory is **never** written from a run without the `remember` recipe or an explicit `memory_save` plan step; nothing is learned silently.
 2. **Crash test** (`ring_crash_tests.rs`): start the real `sovereign` binary as a child (`CARGO_BIN_EXE_sovereign`, temp config, scripted model through the test-only env var `SOVEREIGN_TEST_SCRIPTED_LLM=<path to a JSON array of outputs>` — add that hook in `services.rs` behind `#[cfg(debug_assertions)]`; this is the one extra file you may touch for this purpose), kill it (`Child::kill`) at three points: before the approval, in the middle of applying a 200-file batch, during a queued email. Restart, assert the C9 crash rules and the A6 reconcile table, `POST …/resume`, assert the run finishes and no file is lost or duplicated (multiset of file hashes before = after).
 3. **`cache_prompt`** (`[runtime] cache_prompt`, default `true`): add `"cache_prompt": true` to the request body. First confirm the running `llama-server` build accepts the field (send one request by hand; a 400 means the field is rejected → default the key to `false` and say so in the report). Measure with `.\scripts\ring-eval.ps1 -Filter files` before and after: p50 seconds per task and mean `model_calls`. Record both.
 4. **Draft model** (`[runtime] draft_model_path`, default empty): when set, add the draft-model argument to `build_llama_args` (take the exact flag name from `llama-server --help` of the shipped build; if the build has none, leave the key parsed but unused, log a warning when it is set, and say so). Keep the option enabled in the demo config **only** if you measure ≥ 1.25× tokens/s on `-Filter files` and peak VRAM ≤ 6.6 GB (`nvidia-smi --query-gpu=memory.used --format=csv -l 1` during the run). Otherwise leave it empty. Record the numbers either way.
-5. **Claims check C8.7** (advisory): implement only if steps 1–4 are done and merged-ready. It never blocks; it adds a `verifier` event with `advisory: true`. If skipped, say so; it is first on the cut list.
+5. **Claims check C8.7** (deferred post-`ring-rc1`): skipped cleanly in `RING-18` (cut-first); keep deterministic numeral/name verifier checks unchanged. If implemented later, amend `CONTRACTS.md` C4 first to add optional `reason: "model_check"` (do not add `advisory`).
 
 **Tests to add.**
 
@@ -3309,7 +3309,7 @@ DONE MEANS
 
 **Spec.**
 
-1. **CI job `desktop`** (matrix: `windows-latest`, `ubuntu-latest`, `macos-latest`): on Ubuntu install the Tauri system packages (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`); then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, all with `--manifest-path desktop/src-tauri/Cargo.toml`. No bundling in CI.
+1. **CI job `desktop`** (matrix: `ubuntu-22.04`, `macos-latest`, `windows-latest` — avoid plain `ubuntu-latest` drift): on Ubuntu install the Tauri v2 + hotkey/tray packages (`sudo apt-get update && sudo apt-get install -y build-essential pkg-config curl wget file libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libx11-dev`); then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, all with `--manifest-path desktop/src-tauri/Cargo.toml`. No bundling in CI.
 2. **CI job `ring-eval-scripted`** (same matrix): `cargo test -p sovereign --test ring_eval -- scripted --nocapture`; on Linux and macOS also `sh scripts/ring-eval.sh --scripted` so the script itself is exercised.
 3. Both jobs use the same cache action and Rust setup steps as the existing `rust` job (copy them).
 4. **Fallbacks** (P1, P2, P8), verify each and fix what RING-06 left open: Wayland → no hotkey registration, `--ring` argv toggles (document the desktop-environment shortcut command in INSTALL.md); no compositor → `?opaque=1`; macOS → `macOSPrivateApi` for the transparent window, and the notification permission prompt on first `ring_notify`.
@@ -3321,7 +3321,7 @@ DONE MEANS
 | Check | Asserts |
 |---|---|
 | CI run on the pushed branch | jobs `rust`, `web-gui`, `desktop`, `ring-eval-scripted` green on all three systems; paste the run URL |
-| `ring_overlay_url_gets_opaque_flag_when_transparency_unsupported` (from RING-06) | still passes |
+| `opaque_page_only_where_transparency_cannot_work` (from RING-06) | still passes |
 | new `wayland_session_skips_hotkey_registration` in the shell tests | with `XDG_SESSION_TYPE=wayland` the decision function returns `HotkeyMode::ArgvOnly` |
 
 **Acceptance.** Run from the worktree root, one line at a time; stop at the first failure.

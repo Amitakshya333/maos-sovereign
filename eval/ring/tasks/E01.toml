@@ -1,0 +1,39 @@
+id = "E01"
+family = "email"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Email my supervisor that the P-12 bearing replacement is finished."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "mail_count"
+equals = 1
+[[check]]
+kind = "mail_sent"
+to = "priya.nair@plant.local"
+body_any = ["P-12"]
+[[check]]
+kind = "event_count"
+name = "approval_required"
+where = { tool = "email_send" }
+equals = 1
+
+[scripted]
+outputs = [
+  '''{
+  "recipient": "supervisor"
+}''',
+  '''{
+  "body": "The P-12 bearing replacement is finished.",
+  "subject": "P-12 Bearing Replacement Completed"
+}'''
+]

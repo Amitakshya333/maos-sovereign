@@ -7,6 +7,10 @@ tools = [
   "read_file",
   "verify_calculation",
 ]
+ring_tools = [
+  "read_document",
+  "search_files",
+]
 system_prompt = """
 You are Visual Inspector, an on-device visual and OCR evidence reviewer for MAOS Sovereign.
 Inspect P&ID drawings, scanned inspection sheets, and equipment images using grounded local evidence from kb_search and read_file, citing exact source_path and page numbers.

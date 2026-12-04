@@ -1,11 +1,12 @@
 use crate::audit::AuditStore;
-use crate::bots::{load_agent_personas, BotPublic};
+use crate::bots::{load_agent_personas, load_ring_bots, BotPublic};
 use crate::config::SovereignConfig;
+use crate::ring_extract::RingExtract;
 use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::AppServices;
 use sovereign_agent::ring::{
-    load_recipes_dir, LocalFileHost, MailPolicyConfig, MailReader, MailTransport, RingRoots,
-    RingRuntime, RingRuntimeConfig, RingStore,
+    load_recipes_dir, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader, MailTransport,
+    RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
 };
 use sovereign_agent::{
     AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
@@ -175,9 +176,10 @@ pub fn build_app_services(
     let llm_runtime = build_gpu_coordinator(cfg);
     let vision = vision_client_from_llm(llm_runtime.as_ref());
     let pipeline = Arc::new(
-        build_ingest_pipeline_with_vision(cfg, vision).with_deny_roots(deny_roots.clone()),
+        build_ingest_pipeline_with_vision(cfg, vision.clone()).with_deny_roots(deny_roots.clone()),
     );
     let personas = load_agent_personas(&cfg.bots_dir)?;
+    let ring_bots = load_ring_bots(&cfg.bots_dir)?;
     let bots: Vec<BotPublic> = personas
         .iter()
         .map(|p| BotPublic {
@@ -186,6 +188,11 @@ pub fn build_app_services(
             description: p.description.clone(),
             model_role: p.model_role,
             tools: p.tools.clone(),
+            ring_tools: ring_bots
+                .iter()
+                .find(|rb| rb.id == p.id)
+                .map(|rb| rb.ring_tools.clone())
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -211,6 +218,15 @@ pub fn build_app_services(
     }
 
     let artifacts = Arc::new(ArtifactRegistry::open(&cfg.data_dir)?);
+    let tool_deps = Arc::new(ToolDependencies {
+        workspace_root: cfg.workspace_root.clone(),
+        sandbox_root,
+        deny_roots: deny_roots.clone(),
+        kb: kb.clone(),
+        office: Arc::new(SovereignOfficeWriter::new(&cfg.templates_dir)),
+        sandbox: Arc::new(SovereignSandbox::new()),
+        artifacts: Arc::clone(&artifacts),
+    });
     let approvals = Arc::new(ApprovalHub::new());
     let ring = if cfg.ring.enabled {
         let roots = Arc::new(
@@ -284,6 +300,10 @@ pub fn build_app_services(
         } else {
             (None, None)
         };
+        let no_vision_pipeline =
+            Arc::new(build_ingest_pipeline(cfg).with_deny_roots(deny_roots.clone()));
+        let extractor =
+            Arc::new(RingExtract::new(no_vision_pipeline, vision)) as Arc<dyn DocExtractor>;
         Some(Arc::new(
             RingRuntime::new(
                 store,
@@ -298,25 +318,20 @@ pub fn build_app_services(
                     approval_timeout_secs: cfg.ring.approval_timeout_secs,
                     undo_retention_days: cfg.ring.undo_retention_days,
                     max_plan_steps: cfg.ring.max_plan_steps,
+                    max_delegation_depth: cfg.ring.max_delegation_depth,
+                    delegation_max_tokens: cfg.ring.delegation_max_tokens,
                     ..RingRuntimeConfig::default()
                 },
             )
             .with_artifacts(Arc::clone(&artifacts))
+            .with_tool_deps(Arc::clone(&tool_deps))
+            .with_extractor(extractor)
+            .with_personas(ring_bots)
             .with_mail(mail_policy_cfg, mail_transport, mail_reader),
         ))
     } else {
         None
     };
-
-    let tool_deps = Arc::new(ToolDependencies {
-        workspace_root: cfg.workspace_root.clone(),
-        sandbox_root,
-        deny_roots,
-        kb: kb.clone(),
-        office: Arc::new(SovereignOfficeWriter::new(&cfg.templates_dir)),
-        sandbox: Arc::new(SovereignSandbox::new()),
-        artifacts: Arc::clone(&artifacts),
-    });
 
     Ok(AppServices {
         kb,

@@ -987,6 +987,61 @@ pub struct Plan {
     pub steps: Vec<PlanStep>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanInstanceMeta {
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_slot_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedStepMeta {
+    pub step_id: String,
+    pub instance: String,
+    pub recipe_step_id: String,
+    #[serde(default = "default_on_error_str")]
+    pub on_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub context: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    pub planned_before_taint: bool,
+    #[serde(default)]
+    pub is_loose: bool,
+}
+
+fn default_on_error_str() -> String {
+    "abort".to_owned()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_one_u64() -> u64 {
+    1
+}
+
+/// User-submitted plan modification payload for `POST /api/ring/runs/{run_id}/plan` (C3).
+/// Unknown fields (such as `reorder_steps`) are rejected with `400 Bad Request`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditPlanRequest {
+    #[serde(default)]
+    pub remove_steps: Vec<String>,
+    #[serde(default)]
+    pub set_intent: BTreeMap<String, String>,
+    #[serde(default)]
+    pub set_slots: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunState {
     #[serde(default)]
@@ -997,6 +1052,14 @@ pub struct RunState {
     pub taint: Vec<Taint>,
     #[serde(default)]
     pub slots: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub instances: Vec<PlanInstanceMeta>,
+    #[serde(default)]
+    pub step_meta: BTreeMap<String, PlannedStepMeta>,
+    #[serde(default = "default_one_u64")]
+    pub plan_version: u64,
+    #[serde(default)]
+    pub extra_pins: PlanPins,
     #[serde(default)]
     pub step_outputs: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -1025,6 +1088,8 @@ pub struct RunState {
     pub run_artifacts: Vec<String>,
     #[serde(default)]
     pub user_attachments: Vec<String>,
+    #[serde(default)]
+    pub delegations_count: usize,
 }
 
 impl Default for RunState {
@@ -1034,6 +1099,10 @@ impl Default for RunState {
             next_handle: default_next_handle(),
             taint: Vec::new(),
             slots: BTreeMap::new(),
+            instances: Vec::new(),
+            step_meta: BTreeMap::new(),
+            plan_version: default_one_u64(),
+            extra_pins: PlanPins::default(),
             step_outputs: BTreeMap::new(),
             facts: BTreeMap::new(),
             undo_journals: Vec::new(),
@@ -1048,6 +1117,7 @@ impl Default for RunState {
             next_contact_handle: default_next_handle(),
             run_artifacts: Vec::new(),
             user_attachments: Vec::new(),
+            delegations_count: 0,
         }
     }
 }
@@ -1144,7 +1214,7 @@ pub struct ContactRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailSummaryRecord {
     pub h: String,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, default)]
     pub backend_id: String,
     pub from: String,
     pub to: Vec<String>,
@@ -1218,4 +1288,57 @@ pub struct DraftRow {
     pub send_after: Option<String>,
     pub sent_at: Option<String>,
     pub message_id: Option<String>,
+}
+
+/// Ring delegation persona loaded from `bots/*.toml` (`ring_tools` separate from legacy `tools`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingBotPersona {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    #[serde(default)]
+    pub ring_tools: Vec<String>,
+}
+
+/// One grounded finding inside [`AgentReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFinding {
+    pub claim: String,
+    pub source: String,
+}
+
+/// Error payload inside [`AgentReport`] when a child delegation stops early (e.g. `delegation_budget`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReportError {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<&RingError> for AgentReportError {
+    fn from(err: &RingError) -> Self {
+        Self {
+            code: err.code.to_owned(),
+            message: err.message.clone(),
+        }
+    }
+}
+
+/// Structured report returned by `ask_agent` (CONTRACTS C6.3 #19, C8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub ok: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<AgentFinding>,
+    #[serde(default)]
+    pub tables: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AgentReportError>,
 }
