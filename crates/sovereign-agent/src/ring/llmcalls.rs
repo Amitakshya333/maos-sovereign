@@ -1141,7 +1141,7 @@ fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, St
             "search_files" => "- search_files (tool): find files under a folder root (downloads:/, documents:/, desktop:/)\n".to_owned(),
             "list_dir" => "- list_dir (tool): list entries inside a folder\n".to_owned(),
             "read_document" => "- read_document (tool): read text from a PDF, DOCX, CSV, image, or text file\n".to_owned(),
-            "extract_fields" => "- extract_fields (tool): extract ONE shared field per attribute (e.g. invoice_total) across all listed files and deterministically sum/min/max into t1.sum.<field> (no extra sum step needed)\n".to_owned(),
+            "extract_fields" => "- extract_fields (tool): extract ONE shared field per attribute (e.g. invoice_total) across MULTIPLE documents at once in 1 step and deterministically sum/min/max into t1.sum.<field> (prefer over repeated read_document calls; no extra sum step needed)\n".to_owned(),
             "extract_table" => "- extract_table (tool): extract multi-row tables/columns from CSV, XLSX, PDF, or DOCX and deterministically compute column sum/min/max (use this for CSV max/min/sum)\n".to_owned(),
             "table_to_xlsx" => "- table_to_xlsx (tool): export an extracted table handle to an .xlsx artifact\n".to_owned(),
             "kb_search" => "- kb_search (tool): search local indexed knowledge base / SOP documents\n".to_owned(),

@@ -21,6 +21,8 @@ context_size = 8192
 parallel_slots = 1
 gpu_layers = 99
 vlm_image_min_tokens = 1024
+# cache_prompt = false
+# draft_model_path = ""
 
 [pdf]
 pdfium_lib_dir = "./pdfium/bin"
