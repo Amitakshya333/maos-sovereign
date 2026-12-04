@@ -330,5 +330,30 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - Per `CONTRACTS.md` precedence over `WORKPACKAGES.md` prose: `find_duplicates` takes `"root"` and returns `"extra"` per group (plus flat `"extras"` for convenience), `archive_files` takes `{ files, archive, remove_originals }` (also accepting bare relative `.zip` names), and `table_to_xlsx` uses `{ table, sheet_name, file_stem, add_totals }` (`TOTAL` row label).
   - Live `ring_eval` extract/report family tasks (`X`/`R`/`F06–F09`/`S`) arrive in RING-17 (`eval/ring/tasks` currently holds the 14 `files,email` tasks).
 
+### Audit Must-Fix + `A03` Root Placeholder Fixes (`ring/16-extraction`) — DONE
+
+- **What was fixed:**
+  1. **`archive_files` `remove_originals` + `exclude_ops` guard (`fsops.rs`):** `apply_batch_with_artifacts` tracks `archive_ok` across the batch; if any `FileOp::Archive` op is skipped (including via `exclude_ops`) or fails, any subsequent `FileOp::Trash` op in that journal is refused with `OpStatus::Failed` (`"archive skipped or failed"`) without touching originals.
+  2. **Literal C8.5 `check_numerals` (`verify.rs`):** Removed the `digit_count >= 3 || '.' || '%'` exemption so every `\d[\d,]*(\.\d+)?%?` token is checked; added `strip_leading_list_markers` (`(?m)^[ \t]*\d+[.)][ \t]+`) prior to matching so markdown list prefixes pass without exempting small numbers in prose or evidence. Updated `ring_api_tests::http_mail_undo_and_cancel_cancel_queued_drafts` scripted subject `"Update 2"` → `"Follow-up update"` (since the prompt contained no `"2"`).
+  3. **`make_docx` placeholder & header sanitization (`executor.rs`):** Extracted shared `apply_docx_text_fields` helper; `substitute_and_check_docx_args` records unknown/unclosed placeholder failures as `UnsupportedClaim`s (forcing `report.ok = false`) instead of swallowing errors, and `sanitize_on_fail` runs `replace_unsupported_sentences` across `title`, `subtitle`, section `heading`, and `paragraphs`.
+  4. **`extract_table` contract schema cleanup (`tools.rs`):** Removed `table` from `ExtractTableArgs` and `schema_extract_table` (`CONTRACTS` C6.3 #11 allows `{ file, sheet_or_page, header_hint }` with `additionalProperties: false`) and added `select_table_deterministically` (best `header_hint` match, else largest table).
+  5. **`A03` `<root>:/` placeholder trap (`llmcalls.rs`, `tools.rs`, `executor.rs`):** Added `SchemaCtx.available_roots` (`self.roots.available_names()`), replaced `<root>:/<relative_path>` in `SYSTEM_ARGS_WITH_PATHS` with dynamic `Available roots: downloads:/, ...` banner when `needs_paths` is true (including `"file"` and `"files"`), and added `reject_angle_placeholder` in `validate_args_response` to reject `<...>` placeholders so retry resolves cleanly.
+- **Tests added (5 new, `17 passed, 0 failed` in `ring_extract_tests.rs`):**
+  - `archive_files_remove_originals_skips_trash_when_archive_excluded`
+  - `check_numerals_catches_small_ungrounded_integers_and_allows_list_markers`
+  - `extract_table_rejects_table_arg_and_picks_by_hint_or_largest`
+  - `fill_args_rejects_angle_placeholder_root_and_retries_cleanly`
+  - `make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading`
+- **Acceptance re-verified on `ring/16-extraction`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: pass (`387 passed, 0 failed, 7 ignored` reported by `e2e.ps1`; `17/17` in `ring_extract_tests`, `16/16` in `ring_api_tests`)
+  - `npm --prefix web-gui run build`: pass (`61 modules transformed`, built in `1.14s`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `8.55s`)
+  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: `14/14` before C8.5 fix → **`14/14` after C8.5 fix** (`email: 9/9`, `files: 5/5`, 0 flaky, `212.46s`)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`387 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit `max_steps=8`); Rehearsal `3/3 PASS` (`245.09s`, `54.49s`, `56.13s`).
+
+
 
 
