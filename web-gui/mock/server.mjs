@@ -1399,7 +1399,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/ring/undo') {
       return sendJson(res, 200, {
-        journals: RING_JOURNALS.filter((j) => !RING_UNDONE.has(j.journal_id)),
+        journals: [...RING_JOURNALS, ...[...RING_RUNS.values()].flatMap((r) => r.journals)].filter(
+          (j) => !RING_UNDONE.has(j.journal_id) && (j.kind !== 'email' || Date.parse(j.expires_at) > Date.now()),
+        ),
       });
     }
 
