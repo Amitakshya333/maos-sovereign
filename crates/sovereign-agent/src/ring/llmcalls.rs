@@ -777,6 +777,11 @@ fn reject_angle_placeholder(field: &str, val: &str) -> RingResult<()> {
             "placeholder brackets are not allowed in '{field}'; use a real handle or root like downloads:/"
         )));
     }
+    if trimmed.matches(':').count() > 1 {
+        return Err(RingError::invalid_input(format!(
+            "'{field}' must be ONE single handle or virtual path (never multiple paths separated by spaces or commas)"
+        )));
+    }
     Ok(())
 }
 
@@ -1137,10 +1142,10 @@ fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, St
             "list_dir" => "- list_dir (tool): list entries inside a folder\n".to_owned(),
             "read_document" => "- read_document (tool): read text from a PDF, DOCX, CSV, image, or text file\n".to_owned(),
             "extract_fields" => "- extract_fields (tool): extract single named fields (number, money, date, string) from one or more documents and auto-compute sum/min/max\n".to_owned(),
-            "extract_table" => "- extract_table (tool): extract multi-row tables/columns from CSV, XLSX, PDF, or DOCX and auto-compute column sum/min/max\n".to_owned(),
+            "extract_table" => "- extract_table (tool): extract multi-row tables/columns from CSV, XLSX, PDF, or DOCX and deterministically compute column sum/min/max (use this for CSV max/min/sum)\n".to_owned(),
             "table_to_xlsx" => "- table_to_xlsx (tool): export an extracted table handle to an .xlsx artifact\n".to_owned(),
             "kb_search" => "- kb_search (tool): search local indexed knowledge base / SOP documents\n".to_owned(),
-            "verify_calculation" => "- verify_calculation (tool): check RMS telemetry statistics and warning/critical thresholds on CSV data\n".to_owned(),
+            "verify_calculation" => "- verify_calculation (tool): verify caller-provided RMS summary & SOP threshold verdict against CSV (NOT for finding min/max)\n".to_owned(),
             "make_xlsx" => "- make_xlsx (tool): create an .xlsx spreadsheet artifact\n".to_owned(),
             "make_docx" => "- make_docx (tool): create a .docx Word artifact\n".to_owned(),
             "make_pptx" => "- make_pptx (tool): create a .pptx presentation artifact\n".to_owned(),
@@ -1233,7 +1238,7 @@ pub async fn plan_child_with_budget(
 
     let tools_desc = format_plan_catalogue(&enum_vals, &[]);
     let ctx_text = if inputs_summary.trim().is_empty() {
-        "none (use search_files/list_dir on roots like downloads:/, documents:/, desktop:/, or read_document on virtual paths like downloads:/example.txt)"
+        "No file handles are attached yet — NEVER use cannot_do for local files. Step 1 MUST call search_files on a single folder root (downloads:/, documents:/, or desktop:/) to get file handles (f1, f2, ...), then subsequent steps read or extract from those handles."
     } else {
         inputs_summary
     };

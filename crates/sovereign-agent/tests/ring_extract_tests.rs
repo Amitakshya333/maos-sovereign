@@ -1533,3 +1533,100 @@ async fn call_extract_fields_uses_numeric_schema_and_accepts_json_numbers() {
         json!(["string", "null"])
     );
 }
+
+#[tokio::test]
+async fn fill_args_rejects_multiple_joined_vpaths_and_retries_cleanly() {
+    let env = ExtractEnv::new("multi_vpath_retry");
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    let step = RecipeStepDef {
+        id: "read1".to_owned(),
+        tool: "read_document".to_owned(),
+        title: "Read invoice".to_owned(),
+        agent: None,
+        args: BTreeMap::new(),
+        fill: vec!["file".to_owned()],
+        hint: None,
+        context: Vec::new(),
+        on_error: "stop".to_owned(),
+        effect: None,
+    };
+    let llm = ScriptedLlm::new(vec![
+        json!({ "file": "downloads:/invoice1.pdf downloads:/invoice2.pdf" }).to_string(),
+        json!({ "file": "downloads:/invoice1.pdf" }).to_string(),
+    ]);
+    let mut model_calls = 0usize;
+    let mut model_used = String::new();
+    let filled = fill_args(
+        &llm,
+        &step,
+        &sctx,
+        "Read the invoice PDFs",
+        "no handles",
+        &mut model_calls,
+        &mut model_used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(model_calls, 2);
+    assert_eq!(filled["file"], json!("downloads:/invoice1.pdf"));
+}
+
+#[tokio::test]
+async fn verify_calculation_resolves_ring_vpath_without_ads_error() {
+    let env = ExtractEnv::new("verify_calc_vpath");
+    let logs = env.documents.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("p12.csv"), b"time,rms\n08:00,3.0\n08:01,5.0\n").unwrap();
+
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    let mut tool_ctx = ToolRunCtx {
+        host: env.host.as_ref(),
+        roots: &env.roots,
+        store: &env.store,
+        pins: &env.pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_test_calc",
+        step_id: "s1",
+        user_id: "local:test",
+    };
+    let doc_ctx = DocToolCtx {
+        extractor: None,
+        tool_deps: Some(env.tool_deps.as_ref()),
+        allow_vision: false,
+    };
+    let outcome = preview_with_extract(
+        "verify_calculation",
+        json!({
+            "csv_path": "documents:/logs/p12.csv",
+            "measurement_field": "rms",
+            "source_hash": "e92dae3e036a6a291bfcd2f4293073675ba3548d8806005288ed3959e18198d6",
+            "unit": "mm/s",
+            "expected_count": 2,
+            "expected_sum_squares": 34.0,
+            "expected_mean_square": 17.0,
+            "expected_rms": (17.0f64).sqrt(),
+            "expected_rounded_rms": 4.12311,
+            "warning_threshold": 4.5,
+            "critical_threshold": 7.1,
+            "warning_rows": [2],
+            "critical_rows": []
+        }),
+        &mut tool_ctx,
+        None,
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap();
+    match outcome {
+        PreviewOutcome::Result { value, taint_added } => {
+            assert_eq!(value["ok"], json!(true), "value={value}");
+            assert!(!taint_added.is_empty());
+        }
+        other => panic!("expected result, got {other:?}"),
+    }
+}
