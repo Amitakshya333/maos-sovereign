@@ -1,0 +1,40 @@
+id = "F06"
+family = "files"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Find duplicate files in Downloads and move the extra copies to trash."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "file_absent"
+path = "downloads:/report_draft_copy.docx"
+[[check]]
+kind = "file_absent"
+path = "downloads:/Beta_timeline (1).xlsx"
+[[check]]
+kind = "file_absent"
+path = "downloads:/Gamma_checklist_backup.csv"
+[[check]]
+kind = "file_exists"
+path = "downloads:/report_draft.docx"
+[[check]]
+kind = "file_exists"
+path = "downloads:/Beta_timeline.xlsx"
+[[check]]
+kind = "file_exists"
+path = "downloads:/Gamma_checklist.csv"
+[[check]]
+kind = "journal"
+journal_kind = "file_ops"
+status = "applied"
+ops_of = "trash"
+count = 3

@@ -1,0 +1,19 @@
+id = "X05"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Extract the quote number and the amount from the Beta vendor quote in Downloads."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "answer_contains"
+all = ["Q-778"]
+[[check]]
+kind = "answer_number"
+value = 18500.00

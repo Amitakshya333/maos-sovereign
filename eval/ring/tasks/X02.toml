@@ -1,0 +1,32 @@
+id = "X02"
+family = "extract"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Extract the invoice number, vendor and total from all invoices in Downloads, including the scanned ones, into a spreadsheet."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "xlsx_rows"
+artifact = "latest"
+min = 5
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1044"
+number = 5120.00
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1045"
+number = 9875.25
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1041"
+number = 12450.00

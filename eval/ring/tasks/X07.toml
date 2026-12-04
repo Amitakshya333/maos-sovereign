@@ -1,0 +1,21 @@
+id = "X07"
+family = "extract"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "List the vendor and total of each invoice PDF in Downloads as a table in a Word document."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "artifact"
+ext = "docx"
+min = 1
+[[check]]
+kind = "docx_contains"
+artifact = "latest"
+all = ["Acme Tools", "Bharat Bearings", "Coastal Pumps"]

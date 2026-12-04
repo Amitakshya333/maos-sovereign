@@ -1,0 +1,47 @@
+id = "R01"
+family = "reason"
+demo_critical = true
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor."
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 360
+after = []
+
+[[check]]
+kind = "status"
+equals = "completed"
+[[check]]
+kind = "file_glob"
+pattern = "desktop:/Projects/*Alpha*/Alpha_budget_Q3.xlsx"
+count = 1
+[[check]]
+kind = "artifact"
+ext = "xlsx"
+min = 1
+[[check]]
+kind = "xlsx_row_has"
+artifact = "latest"
+row_contains = "INV-1042"
+number = 8300.50
+[[check]]
+kind = "mail_count"
+equals = 1
+[[check]]
+kind = "mail_sent"
+to = "priya.nair@plant.local"
+attachment_ext = "xlsx"
+body_number = 57744.75
+[[check]]
+kind = "event_count"
+name = "approval_required"
+where = { tool = "move_files" }
+equals = 1
+[[check]]
+kind = "event_count"
+name = "approval_required"
+where = { tool = "email_send" }
+equals = 1

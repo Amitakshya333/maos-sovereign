@@ -1,0 +1,19 @@
+id = "R05"
+family = "reason"
+demo_critical = false
+fixture = "office-v1"
+variant = ""
+memory = "default"
+prompt = "How many invoices are in Downloads, and what is their combined total?"
+mode = "run"
+auto_approve = "safe"
+approve = "all"
+timeout_s = 240
+after = []
+
+[[check]]
+kind = "answer_number"
+value = 5
+[[check]]
+kind = "answer_number"
+value = 57744.75
