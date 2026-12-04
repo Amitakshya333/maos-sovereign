@@ -185,3 +185,22 @@ sha256 = "<sha256 printed by package-model-pack.ps1>"
 With `bin` set, the daemon verifies the binary's SHA-256 and supervises Mailpit as a child process; without it, the daemon starts nothing and uses whatever `smtp_host` says. Open the inbox page at `http://127.0.0.1:8025`.
 
 Mailpit keeps mail in memory only, and both its SMTP and web UI ports listen on loopback only, so no mail ever leaves the machine.
+
+---
+
+## 9. Ring on Linux and macOS
+
+Ring runs on Linux and macOS from a source build (there are no installers for these systems yet; the Windows NSIS/MSI installers are unchanged). What differs per system:
+
+| Area | Linux | macOS |
+|---|---|---|
+| Tray icon | Yes, with an Open Ring item | Yes, with an Open Ring item |
+| Global hotkey (Ctrl+Shift+Space) | X11 only; GNOME asks for permission the first time | Asks for permission the first time |
+| Wayland hotkey | Not possible; bind a desktop shortcut to `maos-sovereign-desktop --ring` instead | n/a |
+| Transparent overlay | Yes, except on old X11 setups without blur (then the shell falls back to an opaque page) | Yes |
+| Notifications | Permission is automatic | The system asks once the first time Ring notifies |
+| Second copy | Opening a second copy toggles the running overlay | Same |
+| Netmon | Yes | Unavailable |
+
+What does not work: installers for Linux and macOS, a global hotkey under Wayland, and netmon on macOS. Everything else in this guide (daemon, web GUI, model pack) works the same on all three systems.
+
