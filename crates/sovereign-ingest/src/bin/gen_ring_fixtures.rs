@@ -55,7 +55,7 @@ fn text_pdf(lines: &[String]) -> Vec<u8> {
         content.push_str(&format!("({}) Tj\n", escape(line)));
     }
     content.push_str("ET");
-    let objects = vec![
+    let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),

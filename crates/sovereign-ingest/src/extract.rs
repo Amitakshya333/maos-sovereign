@@ -440,10 +440,8 @@ fn extract_docx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
                         }
                         table_depth += 1;
                     }
-                    b"w:tr" => {
-                        if table_depth == 1 {
-                            current_row.clear();
-                        }
+                    b"w:tr" if table_depth == 1 => {
+                        current_row.clear();
                     }
                     b"w:tc" => {
                         current_cell.clear();
@@ -453,15 +451,11 @@ fn extract_docx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
                         current_para.clear();
                         in_para = true;
                     }
-                    b"w:tab" => {
-                        if in_para {
-                            current_para.push('\t');
-                        }
+                    b"w:tab" if in_para => {
+                        current_para.push('\t');
                     }
-                    b"w:br" | b"w:cr" => {
-                        if in_para {
-                            current_para.push('\n');
-                        }
+                    b"w:br" | b"w:cr" if in_para => {
+                        current_para.push('\n');
                     }
                     b"w:t" => {
                         in_t = true;
@@ -505,10 +499,8 @@ fn extract_docx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
                 b"w:tc" => {
                     flush_cell(&mut current_cell, &mut in_cell, &mut current_row);
                 }
-                b"w:tr" => {
-                    if table_depth == 1 && !current_row.is_empty() {
-                        current_rows.push(std::mem::take(&mut current_row));
-                    }
+                b"w:tr" if table_depth == 1 && !current_row.is_empty() => {
+                    current_rows.push(std::mem::take(&mut current_row));
                 }
                 b"w:tbl" => {
                     if table_depth == 1 && !current_rows.is_empty() {
@@ -538,13 +530,11 @@ fn extract_docx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
                 }
                 _ => {}
             },
-            quick_xml::events::Event::Text(e) => {
-                if in_para && in_t {
-                    let text = e.unescape().map_err(|e| {
-                        SovereignError::InvalidInput(format!("malformed document.xml: {e}"))
-                    })?;
-                    current_para.push_str(&text);
-                }
+            quick_xml::events::Event::Text(e) if in_para && in_t => {
+                let text = e.unescape().map_err(|e| {
+                    SovereignError::InvalidInput(format!("malformed document.xml: {e}"))
+                })?;
+                current_para.push_str(&text);
             }
             _ => {}
         }
