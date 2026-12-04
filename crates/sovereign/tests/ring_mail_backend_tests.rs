@@ -5,11 +5,13 @@ use serde_json::{json, Value};
 use sovereign::config::{IpCidr, RingMailConfig, RingMailDemoServerConfig};
 use sovereign::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use sovereign_agent::ring::{
-    EmailAttachmentMeta, MailReader, MailSearchQuery, MailTransport, OutgoingMail,
+    sha256_file, EmailAttachmentMeta, MailReader, MailSearchQuery, MailTransport, OutgoingMail,
 };
 use sovereign_safety::{load_secret, store_secret};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -137,7 +139,7 @@ async fn lettre_transport_delivers_to_local_listener() {
             name: "report.txt".to_owned(),
             abs_path: att_path.to_string_lossy().into_owned(),
             size: 24,
-            sha256: "00".repeat(32),
+            sha256: sha256_file(&att_path).unwrap(),
             source: "downloads:/report.txt".to_owned(),
         }],
         in_reply_to: None,
@@ -305,4 +307,149 @@ fn demo_server_sha_mismatch_refuses_start() {
     });
     let err = MailpitSupervisor::start(&cfg, &tmp.path).err().unwrap();
     assert!(err.contains("sha256 mismatch"), "err={err}");
+}
+
+#[tokio::test]
+async fn lettre_transport_rejects_attachment_toctou_and_symlink() {
+    let tmp = TempDir::new("att_toctou");
+    let att_path = tmp.path.join("report.txt");
+    fs::write(&att_path, b"modified-after-approval!!").unwrap();
+
+    let cfg = base_mail_cfg("127.0.0.1", 25, "http://127.0.0.1:8025");
+    let transport = LettreTransport::new(cfg.clone(), tmp.path.join("ring-mail.secret"));
+
+    // Size/SHA mismatch fails closed before SMTP send with mail_policy.
+    let mismatch_msg = OutgoingMail {
+        from: "ring@plant.local".to_owned(),
+        to: vec!["priya.nair@plant.local".to_owned()],
+        cc: Vec::new(),
+        subject: "Tampered".to_owned(),
+        body: "Body".to_owned(),
+        attachments: vec![EmailAttachmentMeta {
+            name: "report.txt".to_owned(),
+            abs_path: att_path.to_string_lossy().into_owned(),
+            size: 24,
+            sha256: "00".repeat(32),
+            source: "downloads:/report.txt".to_owned(),
+        }],
+        in_reply_to: None,
+    };
+    let err = transport.send(&mismatch_msg).await.unwrap_err();
+    assert_eq!(err.code, "mail_policy");
+
+    // Non-regular file (directory or symlink) also fails closed with mail_policy.
+    let dir_att = tmp.path.join("subdir");
+    fs::create_dir_all(&dir_att).unwrap();
+    let dir_msg = OutgoingMail {
+        attachments: vec![EmailAttachmentMeta {
+            name: "subdir".to_owned(),
+            abs_path: dir_att.to_string_lossy().into_owned(),
+            size: 0,
+            sha256: "00".repeat(32),
+            source: "downloads:/subdir".to_owned(),
+        }],
+        ..mismatch_msg.clone()
+    };
+    assert_eq!(
+        transport.send(&dir_msg).await.unwrap_err().code,
+        "mail_policy"
+    );
+
+    let link_path = tmp.path.join("link.txt");
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(&att_path, &link_path);
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&att_path, &link_path);
+    if link_res.is_ok() {
+        let link_msg = OutgoingMail {
+            attachments: vec![EmailAttachmentMeta {
+                name: "link.txt".to_owned(),
+                abs_path: link_path.to_string_lossy().into_owned(),
+                size: 25,
+                sha256: "00".repeat(32),
+                source: "downloads:/link.txt".to_owned(),
+            }],
+            ..mismatch_msg
+        };
+        assert_eq!(
+            transport.send(&link_msg).await.unwrap_err().code,
+            "mail_policy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mailpit_reader_blocks_redirects_and_resolves_hostname() {
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let target_app = Router::new().route(
+        "/secret",
+        get(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "messages": [] }))
+            }
+        }),
+    );
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_srv = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
+    });
+
+    let redirect_target = format!("http://{target_addr}/secret");
+    let redir_app = Router::new().route(
+        "/api/v1/messages",
+        get(move || {
+            let loc = redirect_target.clone();
+            async move { axum::response::Redirect::temporary(&loc) }
+        }),
+    );
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_srv = tokio::spawn(async move {
+        let _ = axum::serve(redir_listener, redir_app).await;
+    });
+
+    let cfg = base_mail_cfg("127.0.0.1", 1025, &format!("http://{redir_addr}"));
+    let reader = MailpitReader::new(cfg).unwrap();
+    let err = reader
+        .search(&MailSearchQuery {
+            query: String::new(),
+            from: None,
+            since: None,
+            limit: 5,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "mail_unavailable");
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
+    // Hostname URL (`localhost`) resolves and pins SocketAddr via ClientBuilder::resolve.
+    let host_app = Router::new().route(
+        "/api/v1/messages",
+        get(|| async { Json(json!({ "messages": [] })) }),
+    );
+    let host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
+    let host_srv = tokio::spawn(async move {
+        let _ = axum::serve(host_listener, host_app).await;
+    });
+    let host_cfg = base_mail_cfg("127.0.0.1", 1025, &format!("http://localhost:{host_port}"));
+    let host_reader = MailpitReader::new(host_cfg).unwrap();
+    let items = host_reader
+        .search(&MailSearchQuery {
+            query: String::new(),
+            from: None,
+            since: None,
+            limit: 5,
+        })
+        .await
+        .unwrap();
+    assert!(items.is_empty());
+
+    target_srv.abort();
+    redir_srv.abort();
+    host_srv.abort();
 }
