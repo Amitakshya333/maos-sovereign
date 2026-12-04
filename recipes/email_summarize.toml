@@ -1,0 +1,38 @@
+id = "email_summarize"
+title = "Summarize or read an email"
+description = "Search for matching emails, read the message text, and summarize the answer without sending."
+family = "email"
+priority = 65
+
+[match]
+any = [
+  '\b(summarize|summarise|summary)\b.*\b(email|mail|thread|messages?)\b',
+  '\bwhat\s+did\b.*\b(email|mail)\b',
+  '\b(find|check)\b.*\b(email|mail)\b',
+]
+all = []
+none = ['\b(reply|respond|send)\b']
+verbs = ["summarize", "summarise", "find", "check"]
+examples = [
+  "Summarize the email thread about the Q3 budget review.",
+  "What did my supervisor ask for in her latest email?",
+]
+
+[slots.query]
+type = "string"
+required = true
+description = "Keywords to find the email or thread"
+
+[[steps]]
+id = "search"
+tool = "email_search"
+title = "Search emails matching {{slots.query}}"
+args = { query = "{{slots.query}}", limit = 5 }
+
+[[steps]]
+id = "read"
+tool = "email_read"
+title = "Read selected email"
+fill = ["message"]
+context = ["search.messages"]
+hint = "Select the message handle to read."

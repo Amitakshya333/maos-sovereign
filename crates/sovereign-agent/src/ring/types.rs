@@ -1013,6 +1013,18 @@ pub struct RunState {
     pub replans: u32,
     #[serde(default)]
     pub waiting_step_id: Option<String>,
+    #[serde(default)]
+    pub messages: BTreeMap<String, MailSummaryRecord>,
+    #[serde(default = "default_next_handle")]
+    pub next_msg_handle: usize,
+    #[serde(default)]
+    pub contacts: BTreeMap<String, ContactRecord>,
+    #[serde(default = "default_next_handle")]
+    pub next_contact_handle: usize,
+    #[serde(default)]
+    pub run_artifacts: Vec<String>,
+    #[serde(default)]
+    pub user_attachments: Vec<String>,
 }
 
 impl Default for RunState {
@@ -1030,6 +1042,12 @@ impl Default for RunState {
             model_used: String::new(),
             replans: 0,
             waiting_step_id: None,
+            messages: BTreeMap::new(),
+            next_msg_handle: default_next_handle(),
+            contacts: BTreeMap::new(),
+            next_contact_handle: default_next_handle(),
+            run_artifacts: Vec::new(),
+            user_attachments: Vec::new(),
         }
     }
 }
@@ -1091,4 +1109,113 @@ pub struct DecisionExtras {
     pub edits: Option<EmailEdits>,
     #[serde(default)]
     pub exclude_ops: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryItem {
+    pub id: i64,
+    pub kind: String,
+    pub key: String,
+    pub value: String,
+    pub source_run_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRow {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub aliases: String,
+    pub source: String,
+    pub use_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRecord {
+    pub h: String,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailSummaryRecord {
+    pub h: String,
+    #[serde(skip_serializing)]
+    pub backend_id: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub date: String,
+    pub snippet: String,
+    pub has_attachments: bool,
+    pub thread_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+    Draft,
+    Blocked,
+    Queued,
+    Sent,
+    Cancelled,
+    Failed,
+}
+
+impl DraftStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DraftStatus::Draft => "draft",
+            DraftStatus::Blocked => "blocked",
+            DraftStatus::Queued => "queued",
+            DraftStatus::Sent => "sent",
+            DraftStatus::Cancelled => "cancelled",
+            DraftStatus::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(s: &str) -> RingResult<Self> {
+        match s {
+            "draft" => Ok(DraftStatus::Draft),
+            "blocked" => Ok(DraftStatus::Blocked),
+            "queued" => Ok(DraftStatus::Queued),
+            "sent" => Ok(DraftStatus::Sent),
+            "cancelled" => Ok(DraftStatus::Cancelled),
+            "failed" => Ok(DraftStatus::Failed),
+            other => Err(RingError::internal(format!(
+                "unknown draft status '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailAttachmentMeta {
+    pub name: String,
+    pub abs_path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftRow {
+    pub draft_id: String,
+    pub run_id: String,
+    pub user_id: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<EmailAttachmentMeta>,
+    pub in_reply_to: Option<String>,
+    pub status: DraftStatus,
+    pub created_at: String,
+    pub send_after: Option<String>,
+    pub sent_at: Option<String>,
+    pub message_id: Option<String>,
 }
