@@ -519,3 +519,259 @@
     opacity: 0.1;
   }
 }
+
+/* Workspace view (G4): runs | run | side. */
+.ring-workspace {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 260px;
+  gap: 12px;
+  align-items: start;
+  padding: 12px;
+  color: var(--text);
+  user-select: text;
+}
+
+.ring-ws-runs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ring-ws-new {
+  width: 100%;
+}
+
+.ring-ws-run-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ring-ws-run {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.ring-ws-run-active {
+  border-color: var(--focus-ring);
+}
+
+.ring-ws-run-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ring-ws-centre {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ring-ws-run-head {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ring-ws-empty {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.ring-ws-side {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ring-side-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ring-mem-row,
+.ring-contact-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.ring-side-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ring-side-form input {
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  padding: 6px 8px;
+  min-height: 28px;
+}
+
+/* Delegation tree (G5). */
+.ring-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ring-tree-node {
+  border-radius: var(--radius-control);
+}
+
+.ring-tree-node:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.ring-tree-row {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  background: none;
+  border: none;
+  color: var(--text);
+  padding: 4px 2px;
+  cursor: pointer;
+}
+
+.ring-tree-caret {
+  width: 14px;
+  color: var(--text-muted);
+}
+
+.ring-tree-name {
+  font-weight: 700;
+}
+
+.ring-tree-state {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.ring-tree-children {
+  margin-left: 16px;
+  border-left: 1px solid var(--border);
+  padding-left: 8px;
+}
+
+.ring-tree-detail {
+  margin: 2px 0 6px 22px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ring-tree-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ring-tree-report {
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+
+/* Plan edit mode. */
+.ring-plan-edit-btn {
+  float: right;
+}
+
+.ring-plan-intent {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  padding: 4px 6px;
+}
+
+.ring-plan-remove {
+  padding: 2px 8px;
+  min-height: 28px;
+}
+
+.ring-plan-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.ring-plan-slot-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+}
+
+.ring-plan-slot-key {
+  min-width: 90px;
+  color: var(--text-muted);
+}
+
+.ring-plan-slot-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  padding: 4px 6px;
+}
+
+.ring-plan-edit-btns {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+/* Ring nav is hidden in both bars when the daemon reports Ring off (G6).
+   NavigationSidebar is outside RING-13's file list, hence the CSS rule. */
+[data-ring='off'] [data-testid='sidebar-nav-ring'],
+[data-ring='off'] [data-testid='activity-btn-ring'] {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .ring-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

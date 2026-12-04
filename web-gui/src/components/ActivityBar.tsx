@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ActiveView } from '../types';
+import { RingMark } from '../ring/RingMark';
 import {
   ApprovalsIcon,
   ArtifactsIcon,
@@ -24,21 +25,23 @@ export interface ViewNavItem {
 }
 
 export const VIEW_NAV_ITEMS: readonly ViewNavItem[] = [
-  { id: 'chat', label: 'Team Chat', shortLabel: 'Chat', group: 'Operations', shortcut: 'Alt+1', icon: <ChatIcon size={17} /> },
-  { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: 'Alt+2', icon: <CockpitIcon size={17} /> },
-  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+3', icon: <EvidenceIcon size={17} /> },
-  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: 'Alt+4', icon: <KnowledgeIcon size={17} /> },
-  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: 'Alt+5', icon: <ModelsIcon size={17} /> },
-  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: 'Alt+6', icon: <ApprovalsIcon size={17} /> },
-  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: 'Alt+7', icon: <ArtifactsIcon size={17} /> },
-  { id: 'audit', label: 'Audit Trail', shortLabel: 'Audit', group: 'Governance', shortcut: 'Alt+8', icon: <AuditIcon size={17} /> },
-  { id: 'monitor', label: 'Network Monitor', shortLabel: 'Monitor', group: 'Governance', shortcut: 'Alt+9', icon: <MonitorIcon size={17} /> },
+  { id: 'ring', label: 'Ring', shortLabel: 'Ring', group: 'Operations', shortcut: 'Alt+1', icon: <RingMark state="idle" size={17} /> },
+  { id: 'chat', label: 'Team Chat', shortLabel: 'Chat', group: 'Operations', shortcut: 'Alt+2', icon: <ChatIcon size={17} /> },
+  { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: 'Alt+3', icon: <CockpitIcon size={17} /> },
+  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+4', icon: <EvidenceIcon size={17} /> },
+  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: 'Alt+5', icon: <KnowledgeIcon size={17} /> },
+  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: 'Alt+6', icon: <ModelsIcon size={17} /> },
+  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: 'Alt+7', icon: <ApprovalsIcon size={17} /> },
+  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: 'Alt+8', icon: <ArtifactsIcon size={17} /> },
+  { id: 'audit', label: 'Audit Trail', shortLabel: 'Audit', group: 'Governance', shortcut: 'Alt+9', icon: <AuditIcon size={17} /> },
+  { id: 'monitor', label: 'Network Monitor', shortLabel: 'Monitor', group: 'Governance', shortcut: 'Alt+0', icon: <MonitorIcon size={17} /> },
 ];
 
 interface ActivityBarProps {
   activeView: ActiveView;
   onSelectView: (view: ActiveView) => void;
   pendingApprovalCount: number;
+  ringAvailable: boolean;
   isDrawerOpen: boolean;
   onToggleDrawer: () => void;
 }
@@ -47,6 +50,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   activeView,
   onSelectView,
   pendingApprovalCount,
+  ringAvailable,
   isDrawerOpen,
   onToggleDrawer,
 }) => {
@@ -142,7 +146,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
         onScroll={updateScrollState}
       >
         <div className="activity-group">
-          {VIEW_NAV_ITEMS.map((item) => {
+          {VIEW_NAV_ITEMS.filter((item) => item.id !== 'ring' || ringAvailable).map((item) => {
             const isActive = activeView === item.id;
             return (
               <button

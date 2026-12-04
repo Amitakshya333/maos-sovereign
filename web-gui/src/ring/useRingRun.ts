@@ -14,13 +14,17 @@ import {
   undoJournal,
   RingApiError,
 } from './ringClient';
-import { initialRingState, reduceRingEvent, RingViewState, visualState } from './ringReducer';
+import { initialRingState, mergeDelegation, reduceRingEvent, RingViewState, visualState } from './ringReducer';
 import type { RingRunSummary, RingStreamEvent, UndoResult } from './ringTypes';
 
 export interface UndoOutcome {
   journal_id: string;
   result: UndoResult;
 }
+
+// Only these statuses replay the full log; anything else (live or unknown)
+// tails from the snapshot seq.
+const TERMINAL_RING_STATUSES: readonly string[] = ['completed', 'partial', 'failed', 'cancelled', 'interrupted'];
 
 export function useRingRun() {
   const [state, setState] = useState<RingViewState>(() => initialRingState());
@@ -31,6 +35,9 @@ export function useRingRun() {
   const abortRef = useRef<AbortController | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const seenSeq = useRef(0);
+  const attachSeq = useRef(0);
+  const subSeq = useRef(0);
 
   const stopStream = useCallback(() => {
     abortRef.current?.abort();
@@ -40,22 +47,38 @@ export function useRingRun() {
   useEffect(() => stopStream, [stopStream]);
 
   const subscribe = useCallback(
-    async (run_id: string, after: number) => {
+    async (run_id: string, after: number, emptyMsg?: string) => {
       stopStream();
       const ctrl = new AbortController();
       abortRef.current = ctrl;
+      const mySub = ++subSeq.current;
+      seenSeq.current = after;
+      let count = 0;
+      const onEvent = (evt: RingStreamEvent) => {
+        // Superseded subscription: a run switch already moved on; drop this.
+        if (mySub !== subSeq.current) return;
+        // Dedupe by seq: a re-attach or a redelivering reconnect must never
+        // duplicate events. Unsequenced frames (live tokens) always apply.
+        if (evt.seq != null) {
+          if (evt.seq <= seenSeq.current) return;
+          seenSeq.current = evt.seq;
+        }
+        count++;
+        setState((s) => reduceRingEvent(s, evt));
+      };
       let cursor = after;
       for (let attempt = 0; ; attempt++) {
         try {
-          cursor = await streamRunEvents(
-            run_id,
-            cursor,
-            (evt: RingStreamEvent) => setState((s) => reduceRingEvent(s, evt)),
-            ctrl.signal,
-          );
+          cursor = await streamRunEvents(run_id, cursor, onEvent, ctrl.signal);
+          if (ctrl.signal.aborted || mySub !== subSeq.current) return;
+          if (count === 0 && emptyMsg) setOpError(emptyMsg);
           return;
         } catch (err) {
-          if (ctrl.signal.aborted) return;
+          if (ctrl.signal.aborted || mySub !== subSeq.current) return;
+          if (err instanceof RingApiError && err.status === 404 && emptyMsg) {
+            setOpError(emptyMsg);
+            return;
+          }
           if (attempt >= 3) {
             setOpError(err instanceof Error ? err.message : 'The event stream broke and did not recover.');
             return;
@@ -70,40 +93,58 @@ export function useRingRun() {
 
   const attach = useCallback(
     async (run_id: string) => {
+      const mySeq = ++attachSeq.current;
+      // Kill the old stream BEFORE awaiting: its late events must never leak
+      // into the newly selected run.
+      stopStream();
+      subSeq.current++;
       setBusy(true);
       setOpError(null);
       try {
         const snap = await getRun(run_id);
+        if (mySeq !== attachSeq.current) return;
         let s = initialRingState();
         s.run_id = snap.run.run_id;
         s.prompt = snap.run.prompt;
         s.plan = snap.plan;
-        s.delegations = snap.delegations ?? [];
+        s.delegations = (snap.delegations ?? []).reduce(mergeDelegation, []);
         s.artifacts = snap.artifacts ?? [];
         s.last_seq = snap.last_seq ?? 0;
         if (snap.pending_approval) s.pending_approval = snap.pending_approval;
         if (snap.run.status === 'interrupted') s.interrupted = true;
         setState(s);
-        if (snap.run.status === 'running' || snap.run.status === 'waiting_approval') {
+        if (!TERMINAL_RING_STATUSES.includes(snap.run.status)) {
           void subscribe(run_id, s.last_seq);
+        } else {
+          // Finished runs replay the full log (G4). The reducer replaces the
+          // seeded plan/delegations/artifacts idempotently; the feed fills in.
+          void subscribe(run_id, 0, 'history not available');
         }
       } catch (err) {
+        if (mySeq !== attachSeq.current) return;
         if (isRingDisabled(err)) {
           setState((s) => ({ ...s, disabled: true }));
+        } else if (err instanceof RingApiError && err.status === 404) {
+          stopStream();
+          setState(initialRingState());
+          setOpError('history not available');
         } else {
           setOpError(err instanceof Error ? err.message : 'Could not load the run.');
         }
       } finally {
-        setBusy(false);
+        if (mySeq === attachSeq.current) setBusy(false);
       }
     },
-    [subscribe],
+    [stopStream, subscribe],
   );
 
   const start = useCallback(
     async (prompt: string) => {
       const text = prompt.trim();
       if (!text || busy) return;
+      attachSeq.current++;
+      stopStream();
+      subSeq.current++;
       setBusy(true);
       setOpError(null);
       setUndoOutcomes([]);
@@ -122,7 +163,7 @@ export function useRingRun() {
         setBusy(false);
       }
     },
-    [attach, busy, subscribe],
+    [attach, busy, stopStream, subscribe],
   );
 
   const decide = useCallback(
@@ -183,7 +224,9 @@ export function useRingRun() {
   }, []);
 
   const reset = useCallback(() => {
+    attachSeq.current++;
     stopStream();
+    subSeq.current++;
     setState(initialRingState());
     setOpError(null);
     setUndoOutcomes([]);
@@ -219,6 +262,7 @@ export function useRingRun() {
     reset,
     markDisabled,
     refreshLastRun,
+    reportError: (msg: string) => setOpError(msg),
     clearOpError: () => setOpError(null),
   };
 }
