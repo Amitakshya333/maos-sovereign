@@ -2,7 +2,10 @@ use crate::audit::AuditStore;
 use crate::config::SovereignConfig;
 use crate::server::{start_embedded_daemon, EmbeddedDaemon};
 use crate::services::build_app_services;
-use crate::tui::client::{ChatStreamUpdate, DaemonSnapshot, IngestReportResponse, TuiDaemonClient};
+use crate::tui::client::{
+    ChatStreamUpdate, DaemonSnapshot, IngestReportResponse, RingStreamEvent, RingStreamUpdate,
+    TuiDaemonClient,
+};
 use crate::tui::render::{render_frame, TerminalCaps};
 use crate::tui::state::{SystemLevel, TuiAction, TuiState};
 use console::{Key, Term};
@@ -46,6 +49,20 @@ enum AsyncEvent {
     },
     AuditVerified(std::result::Result<AuditVerifyReport, String>),
     AuditExported(std::result::Result<(PathBuf, usize), String>),
+    RingStarted {
+        seq: u64,
+        result: std::result::Result<String, String>,
+    },
+    RingCancelled(std::result::Result<(), String>),
+    RingUndone {
+        journal_id: String,
+        result: std::result::Result<serde_json::Value, String>,
+    },
+    RingResumed {
+        seq: u64,
+        run_id: String,
+        result: std::result::Result<(), String>,
+    },
 }
 
 struct TerminalGuard {
@@ -302,9 +319,13 @@ async fn run_tui_loop(
 ) -> Result<()> {
     let (async_tx, mut async_rx) = mpsc::unbounded_channel::<AsyncEvent>();
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<(u64, ChatStreamUpdate)>();
+    let (ring_sse_tx, mut ring_sse_rx) = mpsc::unbounded_channel::<(u64, RingStreamUpdate)>();
     let mut chat_task: Option<JoinHandle<()>> = None;
     let mut active_chat_run_id: u64 = 0;
     let mut next_chat_run_id: u64 = 1;
+    let mut ring_task: Option<JoinHandle<()>> = None;
+    let mut active_ring_seq: u64 = 0;
+    let mut next_ring_seq: u64 = 1;
     let mut snapshot_in_flight = false;
 
     trigger_snapshot(
@@ -358,6 +379,9 @@ async fn run_tui_loop(
                     &mut chat_task,
                     &mut active_chat_run_id,
                     &mut next_chat_run_id,
+                    &mut ring_task,
+                    &mut active_ring_seq,
+                    &mut next_ring_seq,
                     &mut snapshot_in_flight,
                 );
                 let _ = keys.ack.send(!should_quit);
@@ -390,6 +414,42 @@ async fn run_tui_loop(
                     &mut chat_task,
                     &mut active_chat_run_id,
                     &mut next_chat_run_id,
+                    &mut ring_task,
+                    &mut active_ring_seq,
+                    &mut next_ring_seq,
+                    &mut snapshot_in_flight,
+                ) {
+                    break;
+                }
+            }
+            Some((seq, update)) = ring_sse_rx.recv() => {
+                if seq != active_ring_seq {
+                    continue;
+                }
+                let is_terminal = matches!(
+                    update,
+                    RingStreamUpdate::Event(
+                        RingStreamEvent::Done { .. } | RingStreamEvent::Error { .. }
+                    ) | RingStreamUpdate::StreamEndedUnexpectedly
+                );
+                if is_terminal {
+                    ring_task = None;
+                }
+                let actions = state.apply_ring_update(update);
+                dirty = true;
+                if dispatch_actions(
+                    actions,
+                    cfg,
+                    &mut client,
+                    state,
+                    &async_tx,
+                    &sse_tx,
+                    &mut chat_task,
+                    &mut active_chat_run_id,
+                    &mut next_chat_run_id,
+                    &mut ring_task,
+                    &mut active_ring_seq,
+                    &mut next_ring_seq,
                     &mut snapshot_in_flight,
                 ) {
                     break;
@@ -449,6 +509,59 @@ async fn run_tui_loop(
                             }
                         }
                     }
+                    AsyncEvent::RingStarted { seq, result } => {
+                        if seq != active_ring_seq {
+                            continue;
+                        }
+                        match result {
+                            Ok(run_id) => {
+                                state.apply_ring_started(&run_id);
+                                ring_task = Some(spawn_ring_stream(
+                                    client.clone(),
+                                    run_id,
+                                    None,
+                                    seq,
+                                    ring_sse_tx.clone(),
+                                ));
+                            }
+                            Err(err) => state.apply_ring_start_failed(&err),
+                        }
+                    }
+                    AsyncEvent::RingResumed { seq, run_id, result } => {
+                        if seq != active_ring_seq {
+                            continue;
+                        }
+                        match result {
+                            Ok(()) => {
+                                state.apply_ring_started(&run_id);
+                                ring_task = Some(spawn_ring_stream(
+                                    client.clone(),
+                                    run_id,
+                                    Some(0),
+                                    seq,
+                                    ring_sse_tx.clone(),
+                                ));
+                            }
+                            Err(err) => state.apply_ring_start_failed(&err),
+                        }
+                    }
+                    AsyncEvent::RingCancelled(result) => {
+                        if let Err(err) = result {
+                            state.set_status(
+                                SystemLevel::Error,
+                                format!("Ring cancel failed: {err}"),
+                            );
+                        }
+                    }
+                    AsyncEvent::RingUndone { journal_id, result } => {
+                        state.apply_ring_undo_result(&journal_id, result);
+                        trigger_snapshot(
+                            &client,
+                            state.last_audit_seq(),
+                            &async_tx,
+                            &mut snapshot_in_flight,
+                        );
+                    }
                 }
                 dirty = true;
             }
@@ -460,6 +573,9 @@ async fn run_tui_loop(
     }
 
     if let Some(handle) = chat_task.take() {
+        handle.abort();
+    }
+    if let Some(handle) = ring_task.take() {
         handle.abort();
     }
     Ok(())
@@ -476,6 +592,9 @@ fn dispatch_actions(
     chat_task: &mut Option<JoinHandle<()>>,
     active_chat_run_id: &mut u64,
     next_chat_run_id: &mut u64,
+    ring_task: &mut Option<JoinHandle<()>>,
+    active_ring_seq: &mut u64,
+    next_ring_seq: &mut u64,
     snapshot_in_flight: &mut bool,
 ) -> bool {
     for action in actions {
@@ -577,9 +696,82 @@ fn dispatch_actions(
                 client.set_token(token);
                 trigger_snapshot(client, state.last_audit_seq(), async_tx, snapshot_in_flight);
             }
+            TuiAction::StartRingRun {
+                prompt,
+                mode,
+                auto_approve,
+            } => {
+                if let Some(handle) = ring_task.take() {
+                    handle.abort();
+                }
+                let seq = *next_ring_seq;
+                *next_ring_seq = next_ring_seq.saturating_add(1);
+                *active_ring_seq = seq;
+                let c = client.clone();
+                let tx = async_tx.clone();
+                tokio::spawn(async move {
+                    let result = c.ring_start(&prompt, mode, auto_approve).await;
+                    let _ = tx.send(AsyncEvent::RingStarted { seq, result });
+                });
+            }
+            TuiAction::CancelRingRun { run_id } => {
+                let c = client.clone();
+                let tx = async_tx.clone();
+                tokio::spawn(async move {
+                    let result = c.ring_cancel(&run_id).await;
+                    let _ = tx.send(AsyncEvent::RingCancelled(result));
+                });
+            }
+            TuiAction::RingUndo { journal_id } => {
+                let c = client.clone();
+                let tx = async_tx.clone();
+                tokio::spawn(async move {
+                    let result = c.ring_undo(&journal_id).await;
+                    let _ = tx.send(AsyncEvent::RingUndone { journal_id, result });
+                });
+            }
+            TuiAction::RingResume { run_id } => {
+                if let Some(handle) = ring_task.take() {
+                    handle.abort();
+                }
+                let seq = *next_ring_seq;
+                *next_ring_seq = next_ring_seq.saturating_add(1);
+                *active_ring_seq = seq;
+                let c = client.clone();
+                let tx = async_tx.clone();
+                tokio::spawn(async move {
+                    let result = c.ring_resume(&run_id).await;
+                    let _ = tx.send(AsyncEvent::RingResumed {
+                        seq,
+                        run_id,
+                        result,
+                    });
+                });
+            }
         }
     }
     false
+}
+
+fn spawn_ring_stream(
+    client: TuiDaemonClient,
+    run_id: String,
+    after: Option<i64>,
+    seq: u64,
+    out_tx: mpsc::UnboundedSender<(u64, RingStreamUpdate)>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(async move {
+            while let Some(ev) = inner_rx.recv().await {
+                if out_tx.send((seq, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        client.ring_stream(&run_id, after, inner_tx).await;
+        let _ = forward.await;
+    })
 }
 
 fn trigger_snapshot(

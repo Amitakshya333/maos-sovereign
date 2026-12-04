@@ -1,11 +1,14 @@
 use crate::bots::BotPublic;
+use crate::ring_cli::format_step_result;
 use crate::tui::client::{
     ChatStreamUpdate, DaemonSnapshot, DaemonStatusInfo, HealthInfo, IngestReportResponse,
-    KbStatusInfo, ModelsInfo, NetmonInfo,
+    KbStatusInfo, ModelsInfo, NetmonInfo, RingApprovalPayload, RingConfigInfo, RingStreamEvent,
+    RingStreamUpdate, RingUndoSummary,
 };
 use console::Key;
+use sovereign_agent::ring::{AutoApprove, Plan, RunMode, StepStatus, Tier};
 use sovereign_safety::AuditVerifyReport;
-use sovereign_types::{ApprovalRequest, Artifact, AuditEvent, KbHit, ModelRole};
+use sovereign_types::{ApprovalRequest, Artifact, AuditEvent, KbHit, ModelRole, NetStatus};
 use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 12;
@@ -21,10 +24,11 @@ pub enum TuiTab {
     Models = 4,
     Monitor = 5,
     Audit = 6,
+    Ring = 7,
 }
 
 impl TuiTab {
-    pub const ALL: [TuiTab; 7] = [
+    pub const ALL: [TuiTab; 8] = [
         TuiTab::Chat,
         TuiTab::Knowledge,
         TuiTab::Approvals,
@@ -32,6 +36,7 @@ impl TuiTab {
         TuiTab::Models,
         TuiTab::Monitor,
         TuiTab::Audit,
+        TuiTab::Ring,
     ];
 
     pub fn index(self) -> usize {
@@ -55,6 +60,7 @@ impl TuiTab {
             "5" | "models" | "model" | "gpu" | "vram" => Some(TuiTab::Models),
             "6" | "monitor" | "netmon" | "net" | "airgap" => Some(TuiTab::Monitor),
             "7" | "audit" | "trail" | "log" => Some(TuiTab::Audit),
+            "8" | "ring" => Some(TuiTab::Ring),
             _ => None,
         }
     }
@@ -68,15 +74,8 @@ impl TuiTab {
             TuiTab::Models => "Models & GPU",
             TuiTab::Monitor => "Net Monitor",
             TuiTab::Audit => "Audit Trail",
+            TuiTab::Ring => "Ring",
         }
-    }
-
-    pub fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
@@ -183,6 +182,62 @@ pub enum TuiAction {
     SetToken {
         token: String,
     },
+    StartRingRun {
+        prompt: String,
+        mode: RunMode,
+        auto_approve: AutoApprove,
+    },
+    CancelRingRun {
+        run_id: String,
+    },
+    RingUndo {
+        journal_id: String,
+    },
+    RingResume {
+        run_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingFeedLine {
+    pub level: SystemLevel,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RingTabState {
+    pub enabled: bool,
+    pub config_loaded: bool,
+    pub config: Option<RingConfigInfo>,
+    pub dry_run: bool,
+    pub running: bool,
+    pub run_id: Option<String>,
+    pub run_user: String,
+    pub route_line: Option<String>,
+    pub plan: Option<Plan>,
+    pub feed: Vec<RingFeedLine>,
+    pub prose_buf: String,
+    pub prose_header_shown: bool,
+    pub pending_approval: Option<RingApprovalPayload>,
+    pub done_summary: Option<String>,
+    pub done_status: Option<String>,
+    pub done_remaining: Vec<String>,
+    pub undo_journals: Vec<RingUndoSummary>,
+    pub scroll_from_bottom: usize,
+    pub last_viewport_rows: usize,
+    pub last_total_rows: usize,
+}
+
+pub fn is_ring_strict_approval(req: &ApprovalRequest) -> bool {
+    if req.args.get("tier").and_then(|v| v.as_str()) == Some("strict") {
+        return true;
+    }
+    req.tool == "email_send"
+        && req
+            .args
+            .get("ring")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
 }
 
 /// Strip ANSI escape sequences and non-printable control characters from untrusted strings
@@ -276,6 +331,7 @@ pub struct TuiState {
     pub artifact_selected: usize,
     pub artifact_last_saved: Option<String>,
     pub audit_scroll: usize,
+    pub ring: RingTabState,
 }
 
 impl TuiState {
@@ -339,7 +395,36 @@ impl TuiState {
             artifact_selected: 0,
             artifact_last_saved: None,
             audit_scroll: 0,
+            ring: RingTabState::default(),
         }
+    }
+
+    /// Tabs currently visible (`[8] Ring` hidden when `/api/ring/config` returns 404).
+    pub fn visible_tabs(&self) -> Vec<TuiTab> {
+        if self.ring.enabled {
+            TuiTab::ALL.to_vec()
+        } else {
+            TuiTab::ALL[..7].to_vec()
+        }
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let tabs = self.visible_tabs();
+        let cur = tabs.iter().position(|&t| t == self.active_tab).unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % tabs.len()
+        } else {
+            (cur + tabs.len() - 1) % tabs.len()
+        };
+        self.active_tab = tabs[next];
+        self.set_status(
+            SystemLevel::Info,
+            format!(
+                "Switched to [{}] {}.",
+                self.active_tab.number(),
+                self.active_tab.label()
+            ),
+        );
     }
 
     pub fn active_bot(&self) -> Option<&BotPublic> {
@@ -502,6 +587,33 @@ impl TuiState {
         }
 
         self.auth_required = saw_401;
+        match snap.ring_config {
+            Ok(Some(cfg)) => {
+                self.ring.config_loaded = true;
+                self.ring.enabled = cfg.enabled;
+                if !cfg.user.is_empty() && self.ring.run_user.is_empty() {
+                    self.ring.run_user = cfg.user.clone();
+                }
+                self.ring.config = Some(cfg);
+                if !self.ring.enabled && self.active_tab == TuiTab::Ring {
+                    self.active_tab = TuiTab::Chat;
+                }
+            }
+            Ok(None) => {
+                self.ring.config_loaded = true;
+                self.ring.enabled = false;
+                self.ring.config = None;
+                if self.active_tab == TuiTab::Ring {
+                    self.active_tab = TuiTab::Chat;
+                }
+            }
+            Err(_) => {}
+        }
+        if let Ok(journals) = snap.ring_undo {
+            if self.ring.enabled {
+                self.ring.undo_journals = journals;
+            }
+        }
         if self.status_message.starts_with("Connecting to daemon") && self.api_online == Some(true)
         {
             if self.auth_required {
@@ -761,6 +873,14 @@ impl TuiState {
             {
                 self.approval_selected = self.pending_approvals.len() - 1;
             }
+            if self
+                .ring
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| p.id == id)
+            {
+                self.ring.pending_approval = None;
+            }
         }
         for entry in &mut self.transcript {
             if let TranscriptEntry::Assistant { approvals, .. } = entry {
@@ -975,36 +1095,17 @@ impl TuiState {
 
         match key {
             Key::Tab => {
-                self.active_tab = self.active_tab.next();
-                self.set_status(
-                    SystemLevel::Info,
-                    format!(
-                        "Switched to [{}] {}.",
-                        self.active_tab.number(),
-                        self.active_tab.label()
-                    ),
-                );
+                self.cycle_tab(true);
                 Vec::new()
             }
             Key::BackTab => {
-                self.active_tab = self.active_tab.prev();
-                self.set_status(
-                    SystemLevel::Info,
-                    format!(
-                        "Switched to [{}] {}.",
-                        self.active_tab.number(),
-                        self.active_tab.label()
-                    ),
-                );
+                self.cycle_tab(false);
                 Vec::new()
             }
-            _ => {
-                if self.active_tab == TuiTab::Chat {
-                    self.handle_chat_key(key)
-                } else {
-                    self.handle_panel_key(key)
-                }
-            }
+            _ => match self.active_tab {
+                TuiTab::Chat | TuiTab::Ring => self.handle_prompt_tab_key(key),
+                _ => self.handle_panel_key(key),
+            },
         }
     }
 
@@ -1061,15 +1162,16 @@ impl TuiState {
         }
     }
 
-    fn handle_chat_key(&mut self, key: Key) -> Vec<TuiAction> {
+    fn handle_prompt_tab_key(&mut self, key: Key) -> Vec<TuiAction> {
+        let in_ring = self.active_tab == TuiTab::Ring;
         match key {
-            Key::Char('\x02') => {
+            Key::Char('\x02') if !in_ring => {
                 // Ctrl+B cycles active bot persona cleanly
                 self.cycle_bot();
                 Vec::new()
             }
             Key::Char('\x19') => {
-                // Ctrl+Y approves top pending approval
+                // Ctrl+Y approves top pending non-strict approval
                 self.decide_top_pending(true)
             }
             Key::Char('\x0e') => {
@@ -1082,19 +1184,32 @@ impl TuiState {
                 vec![TuiAction::RefreshSnapshot]
             }
             Key::Char('\x18') => {
-                // Ctrl+X cancels active streaming chat
-                if self.chat_streaming {
+                // Ctrl+X cancels active streaming chat or Ring run
+                if in_ring {
+                    self.cancel_active_ring()
+                } else if self.chat_streaming {
                     self.cancel_active_chat()
                 } else {
                     Vec::new()
                 }
             }
             Key::Char('\x0c') => {
-                // Ctrl+L clears transcript
-                self.transcript.clear();
-                self.chat_scroll_from_bottom = 0;
-                self.set_status(SystemLevel::Info, "Transcript cleared.");
+                if in_ring {
+                    self.ring.feed.clear();
+                    self.ring.prose_buf.clear();
+                    self.ring.scroll_from_bottom = 0;
+                    self.set_status(SystemLevel::Info, "Ring feed cleared.");
+                } else {
+                    self.transcript.clear();
+                    self.chat_scroll_from_bottom = 0;
+                    self.set_status(SystemLevel::Info, "Transcript cleared.");
+                }
                 Vec::new()
+            }
+            Key::Char('u') | Key::Char('U')
+                if in_ring && self.prompt_input.is_empty() && !self.ring.running =>
+            {
+                self.trigger_newest_undo()
             }
             Key::Escape => {
                 if !self.prompt_input.is_empty() {
@@ -1102,9 +1217,11 @@ impl TuiState {
                     self.history_cursor = None;
                     self.set_status(SystemLevel::Info, "Input cleared.");
                     Vec::new()
-                } else if self.chat_streaming {
+                } else if in_ring && self.ring.running {
+                    self.cancel_active_ring()
+                } else if !in_ring && self.chat_streaming {
                     self.cancel_active_chat()
-                } else if !self.transcript.is_empty() {
+                } else if !in_ring && !self.transcript.is_empty() {
                     self.transcript.clear();
                     self.chat_scroll_from_bottom = 0;
                     self.set_status(SystemLevel::Info, "Returned to Mission Control home.");
@@ -1162,28 +1279,55 @@ impl TuiState {
                 Vec::new()
             }
             Key::PageUp => {
-                let step = self.chat_last_viewport_rows.saturating_sub(1).max(1);
-                let max_scroll = self
-                    .chat_last_total_rows
-                    .saturating_sub(self.chat_last_viewport_rows);
-                self.chat_scroll_from_bottom =
-                    (self.chat_scroll_from_bottom + step).min(max_scroll);
+                if in_ring {
+                    let step = self.ring.last_viewport_rows.saturating_sub(1).max(1);
+                    let max_scroll = self
+                        .ring
+                        .last_total_rows
+                        .saturating_sub(self.ring.last_viewport_rows);
+                    self.ring.scroll_from_bottom =
+                        (self.ring.scroll_from_bottom + step).min(max_scroll);
+                } else {
+                    let step = self.chat_last_viewport_rows.saturating_sub(1).max(1);
+                    let max_scroll = self
+                        .chat_last_total_rows
+                        .saturating_sub(self.chat_last_viewport_rows);
+                    self.chat_scroll_from_bottom =
+                        (self.chat_scroll_from_bottom + step).min(max_scroll);
+                }
                 Vec::new()
             }
             Key::PageDown => {
-                let step = self.chat_last_viewport_rows.saturating_sub(1).max(1);
-                self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(step);
+                if in_ring {
+                    let step = self.ring.last_viewport_rows.saturating_sub(1).max(1);
+                    self.ring.scroll_from_bottom =
+                        self.ring.scroll_from_bottom.saturating_sub(step);
+                } else {
+                    let step = self.chat_last_viewport_rows.saturating_sub(1).max(1);
+                    self.chat_scroll_from_bottom =
+                        self.chat_scroll_from_bottom.saturating_sub(step);
+                }
                 Vec::new()
             }
             Key::Home => {
-                let max_scroll = self
-                    .chat_last_total_rows
-                    .saturating_sub(self.chat_last_viewport_rows);
-                self.chat_scroll_from_bottom = max_scroll;
+                if in_ring {
+                    self.ring.scroll_from_bottom = self
+                        .ring
+                        .last_total_rows
+                        .saturating_sub(self.ring.last_viewport_rows);
+                } else {
+                    self.chat_scroll_from_bottom = self
+                        .chat_last_total_rows
+                        .saturating_sub(self.chat_last_viewport_rows);
+                }
                 Vec::new()
             }
             Key::End => {
-                self.chat_scroll_from_bottom = 0;
+                if in_ring {
+                    self.ring.scroll_from_bottom = 0;
+                } else {
+                    self.chat_scroll_from_bottom = 0;
+                }
                 Vec::new()
             }
             Key::Char(ch) if !ch.is_control() => {
@@ -1204,13 +1348,16 @@ impl TuiState {
                 self.set_status(SystemLevel::Info, "Command prompt focused.");
                 Vec::new()
             }
-            Key::Char(c) if ('1'..='7').contains(&c) => {
-                if let Some(tab) = TuiTab::from_number((c as u8 - b'0') as usize) {
-                    self.active_tab = tab;
-                    self.set_status(
-                        SystemLevel::Info,
-                        format!("Switched to [{}] {}.", tab.number(), tab.label()),
-                    );
+            Key::Char(c) if ('1'..='8').contains(&c) => {
+                let n = (c as u8 - b'0') as usize;
+                if let Some(tab) = TuiTab::from_number(n) {
+                    if self.visible_tabs().contains(&tab) {
+                        self.active_tab = tab;
+                        self.set_status(
+                            SystemLevel::Info,
+                            format!("Switched to [{}] {}.", tab.number(), tab.label()),
+                        );
+                    }
                 }
                 Vec::new()
             }
@@ -1333,18 +1480,74 @@ impl TuiState {
             self.set_status(SystemLevel::Warn, "No pending approval selected.");
             return Vec::new();
         };
-        self.submit_approval_decision(&item.id, allow)
+        if allow && is_ring_strict_approval(&item) {
+            self.set_status(SystemLevel::Warn, "type /send to send this email");
+            return Vec::new();
+        }
+        self.submit_approval_decision_inner(&item.id, allow, false)
     }
 
     fn decide_top_pending(&mut self, allow: bool) -> Vec<TuiAction> {
+        if self.active_tab == TuiTab::Ring {
+            if let Some(apr) = self.ring.pending_approval.clone() {
+                if allow && apr.tier == Tier::Strict {
+                    self.set_status(SystemLevel::Warn, "type /send to send this email");
+                    return Vec::new();
+                }
+                return self.submit_approval_decision_inner(&apr.id, allow, false);
+            }
+        }
         let Some(item) = self.pending_approvals.first().cloned() else {
             self.set_status(SystemLevel::Warn, "No pending approvals right now.");
             return Vec::new();
         };
-        self.submit_approval_decision(&item.id, allow)
+        if allow && is_ring_strict_approval(&item) {
+            self.set_status(SystemLevel::Warn, "type /send to send this email");
+            return Vec::new();
+        }
+        self.submit_approval_decision_inner(&item.id, allow, false)
     }
 
     fn submit_approval_decision(&mut self, id: &str, allow: bool) -> Vec<TuiAction> {
+        if allow {
+            let strict_ring = self
+                .ring
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| p.id == id && p.tier == Tier::Strict)
+                || self
+                    .pending_approvals
+                    .iter()
+                    .any(|p| p.id == id && is_ring_strict_approval(p));
+            if strict_ring {
+                self.set_status(SystemLevel::Warn, "type /send to send this email");
+                return Vec::new();
+            }
+        }
+        self.submit_approval_decision_inner(id, allow, false)
+    }
+
+    fn submit_approval_decision_inner(
+        &mut self,
+        id: &str,
+        allow: bool,
+        allow_strict_ring: bool,
+    ) -> Vec<TuiAction> {
+        if allow && !allow_strict_ring {
+            let strict = self
+                .ring
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| p.id == id && p.tier == Tier::Strict)
+                || self
+                    .pending_approvals
+                    .iter()
+                    .any(|p| p.id == id && is_ring_strict_approval(p));
+            if strict {
+                self.set_status(SystemLevel::Warn, "type /send to send this email");
+                return Vec::new();
+            }
+        }
         if self.submitting_approvals.contains(id) {
             return Vec::new();
         }
@@ -1393,6 +1596,9 @@ impl TuiState {
             return Vec::new();
         }
         if !trimmed.starts_with('/') {
+            if self.active_tab == TuiTab::Ring {
+                return self.start_ring_prompt(trimmed);
+            }
             if self.chat_streaming {
                 self.set_status(
                     SystemLevel::Warn,
@@ -1461,6 +1667,10 @@ impl TuiState {
             }
             "tab" | "view" => {
                 if let Some(tab) = TuiTab::from_name(rest) {
+                    if !self.visible_tabs().contains(&tab) {
+                        self.set_status(SystemLevel::Warn, "Ring is disabled on the daemon.");
+                        return Vec::new();
+                    }
                     self.active_tab = tab;
                     self.set_status(
                         SystemLevel::Info,
@@ -1469,9 +1679,84 @@ impl TuiState {
                 } else {
                     self.push_transcript(TranscriptEntry::System {
                         level: SystemLevel::Warn,
-                        text: "Usage: /tab <1..7 | chat | knowledge | approvals | artifacts | models | monitor | audit>".to_owned(),
+                        text: "Usage: /tab <1..8 | chat | knowledge | approvals | artifacts | models | monitor | audit | ring>".to_owned(),
                     });
                 }
+                Vec::new()
+            }
+            "ring" => {
+                if rest.is_empty() {
+                    if self.ring.config_loaded && !self.ring.enabled {
+                        self.set_status(SystemLevel::Warn, "Ring is disabled on the daemon.");
+                        return Vec::new();
+                    }
+                    self.active_tab = TuiTab::Ring;
+                    self.set_status(SystemLevel::Info, "Switched to [8] Ring.");
+                    Vec::new()
+                } else {
+                    self.start_ring_prompt(rest)
+                }
+            }
+            "send" => {
+                if self.active_tab != TuiTab::Ring {
+                    self.set_status(
+                        SystemLevel::Warn,
+                        "Switch to [8] Ring to use /send for a pending email.",
+                    );
+                    return Vec::new();
+                }
+                let Some(apr) = self.ring.pending_approval.clone() else {
+                    self.set_status(SystemLevel::Warn, "No strict email approval waiting.");
+                    return Vec::new();
+                };
+                if apr.tier != Tier::Strict {
+                    self.set_status(
+                        SystemLevel::Warn,
+                        "Current Ring approval is not tier strict (use Ctrl+Y).",
+                    );
+                    return Vec::new();
+                }
+                self.submit_approval_decision_inner(&apr.id, true, true)
+            }
+            "undo" => {
+                if rest.is_empty() {
+                    self.trigger_newest_undo()
+                } else {
+                    self.set_status(SystemLevel::Info, format!("Undoing journal {rest}..."));
+                    vec![TuiAction::RingUndo {
+                        journal_id: rest.to_owned(),
+                    }]
+                }
+            }
+            "resume" => {
+                if rest.is_empty() {
+                    self.set_status(SystemLevel::Warn, "Usage: /resume <run_id>");
+                    Vec::new()
+                } else {
+                    self.active_tab = TuiTab::Ring;
+                    self.set_status(SystemLevel::Info, format!("Resuming Ring run {rest}..."));
+                    vec![TuiAction::RingResume {
+                        run_id: rest.to_owned(),
+                    }]
+                }
+            }
+            "dry" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "on" => self.ring.dry_run = true,
+                    "off" => self.ring.dry_run = false,
+                    "" => self.ring.dry_run = !self.ring.dry_run,
+                    _ => {
+                        self.set_status(SystemLevel::Warn, "Usage: /dry [on|off]");
+                        return Vec::new();
+                    }
+                }
+                self.set_status(
+                    SystemLevel::Info,
+                    format!(
+                        "Ring dry-run mode: {}.",
+                        if self.ring.dry_run { "ON" } else { "OFF" }
+                    ),
+                );
                 Vec::new()
             }
             "bot" | "persona" => {
@@ -1609,11 +1894,15 @@ impl TuiState {
             }
             other => {
                 if let Some(tab) = TuiTab::from_name(other) {
-                    self.active_tab = tab;
-                    self.set_status(
-                        SystemLevel::Info,
-                        format!("Switched to [{}] {}.", tab.number(), tab.label()),
-                    );
+                    if self.visible_tabs().contains(&tab) {
+                        self.active_tab = tab;
+                        self.set_status(
+                            SystemLevel::Info,
+                            format!("Switched to [{}] {}.", tab.number(), tab.label()),
+                        );
+                    } else {
+                        self.set_status(SystemLevel::Warn, "Ring is disabled on the daemon.");
+                    }
                 } else {
                     self.push_transcript(TranscriptEntry::System {
                         level: SystemLevel::Warn,
@@ -1677,6 +1966,483 @@ impl TuiState {
         } else {
             self.bots.iter().map(|b| b.id.clone()).collect()
         }
+    }
+
+    fn start_ring_prompt(&mut self, prompt: &str) -> Vec<TuiAction> {
+        if self.ring.config_loaded && !self.ring.enabled {
+            self.set_status(SystemLevel::Warn, "Ring is disabled on the daemon.");
+            return Vec::new();
+        }
+        if self.ring.running {
+            self.set_status(
+                SystemLevel::Warn,
+                "A Ring run is already active. Press Ctrl+X to cancel it first.",
+            );
+            return Vec::new();
+        }
+        self.active_tab = TuiTab::Ring;
+        self.ring.running = true;
+        self.ring.run_id = None;
+        self.ring.route_line = None;
+        self.ring.plan = None;
+        self.ring.feed.clear();
+        self.ring.prose_buf.clear();
+        self.ring.prose_header_shown = false;
+        self.ring.pending_approval = None;
+        self.ring.done_summary = None;
+        self.ring.done_status = None;
+        self.ring.done_remaining.clear();
+        self.ring.scroll_from_bottom = 0;
+
+        let mode = if self.ring.dry_run {
+            RunMode::DryRun
+        } else {
+            RunMode::Run
+        };
+        // Rule 2: for Ring, TUI `--yes` behaves strictly like `--yes-safe` (never confirms `confirm`/`strict`).
+        let auto_approve = if self.auto_approve {
+            AutoApprove::Safe
+        } else {
+            AutoApprove::None
+        };
+        self.set_status(
+            SystemLevel::Info,
+            format!(
+                "Starting Ring run ({})...",
+                if self.ring.dry_run { "dry-run" } else { "run" }
+            ),
+        );
+        vec![TuiAction::StartRingRun {
+            prompt: prompt.to_owned(),
+            mode,
+            auto_approve,
+        }]
+    }
+
+    fn cancel_active_ring(&mut self) -> Vec<TuiAction> {
+        let Some(run_id) = self.ring.run_id.clone() else {
+            self.ring.running = false;
+            return Vec::new();
+        };
+        self.set_status(
+            SystemLevel::Warn,
+            format!("Cancelling Ring run {run_id}..."),
+        );
+        self.ring.feed.push(RingFeedLine {
+            level: SystemLevel::Warn,
+            text: "cancelling...".to_owned(),
+        });
+        vec![TuiAction::CancelRingRun { run_id }]
+    }
+
+    fn trigger_newest_undo(&mut self) -> Vec<TuiAction> {
+        if let Some(first) = self.ring.undo_journals.first() {
+            let jid = first.journal_id.clone();
+            self.set_status(SystemLevel::Info, format!("Undoing journal {jid}..."));
+            vec![TuiAction::RingUndo { journal_id: jid }]
+        } else {
+            self.set_status(SystemLevel::Warn, "No undoable Ring journals right now.");
+            Vec::new()
+        }
+    }
+
+    pub fn apply_ring_started(&mut self, run_id: &str) {
+        self.ring.run_id = Some(run_id.to_owned());
+        self.ring.running = true;
+    }
+
+    pub fn apply_ring_start_failed(&mut self, err: &str) {
+        self.ring.running = false;
+        self.ring.feed.push(RingFeedLine {
+            level: SystemLevel::Error,
+            text: format!("[error] {err}"),
+        });
+        self.set_status(SystemLevel::Error, format!("Ring start failed: {err}"));
+    }
+
+    pub fn apply_ring_undo_result(
+        &mut self,
+        journal_id: &str,
+        res: Result<serde_json::Value, String>,
+    ) {
+        match res {
+            Ok(val) => {
+                let undone = val.get("undone").and_then(|v| v.as_u64()).unwrap_or(0);
+                let msg = format!("Undid {undone} operation(s) for journal {journal_id}.");
+                self.ring
+                    .undo_journals
+                    .retain(|u| u.journal_id != journal_id);
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Ok,
+                    text: msg.clone(),
+                });
+                self.set_status(SystemLevel::Ok, msg);
+            }
+            Err(err) => {
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Error,
+                    text: format!("Undo failed: {err}"),
+                });
+                self.set_status(SystemLevel::Error, format!("Undo failed: {err}"));
+            }
+        }
+    }
+
+    pub fn apply_ring_update(&mut self, update: RingStreamUpdate) -> Vec<TuiAction> {
+        match update {
+            RingStreamUpdate::Event(ev) => self.apply_ring_event(ev),
+            RingStreamUpdate::StreamEndedUnexpectedly => {
+                self.ring.running = false;
+                self.ring.pending_approval = None;
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Error,
+                    text: "Ring event stream ended unexpectedly.".to_owned(),
+                });
+                self.set_status(SystemLevel::Error, "Ring stream ended unexpectedly.");
+                vec![TuiAction::RefreshSnapshot]
+            }
+        }
+    }
+
+    pub fn apply_ring_event(&mut self, ev: RingStreamEvent) -> Vec<TuiAction> {
+        let mut actions = Vec::new();
+        match ev {
+            RingStreamEvent::RunStarted { run_id, user, .. } => {
+                self.ring.run_id = Some(run_id.clone());
+                self.ring.run_user = user.clone();
+                self.ring.running = true;
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Info,
+                    text: format!("ring {run_id} · {user} · air-gapped"),
+                });
+            }
+            RingStreamEvent::Route { kind, recipes, .. } => {
+                let route_txt = if recipes.is_empty() {
+                    format!("route  {kind}")
+                } else {
+                    format!("route  {kind} {}", recipes.join(", "))
+                };
+                self.ring.route_line = Some(route_txt.clone());
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Info,
+                    text: route_txt,
+                });
+            }
+            RingStreamEvent::Plan { plan, .. } => {
+                self.ring.plan = Some(*plan);
+            }
+            RingStreamEvent::StepStarted { step_id, title, .. } => {
+                if let Some(ref mut plan) = self.ring.plan {
+                    if let Some(st) = plan.steps.iter_mut().find(|s| s.id == step_id) {
+                        st.status = StepStatus::Running;
+                    }
+                }
+                self.set_status(
+                    SystemLevel::Info,
+                    format!("Ring step running: {}", sanitize_terminal_text(&title)),
+                );
+            }
+            RingStreamEvent::Token { delta, .. } => {
+                if !self.ring.prose_header_shown {
+                    self.ring.prose_header_shown = true;
+                    self.ring.feed.push(RingFeedLine {
+                        level: SystemLevel::Info,
+                        text: "ANSWER".to_owned(),
+                    });
+                }
+                self.ring
+                    .prose_buf
+                    .push_str(&sanitize_multiline_text(&delta));
+            }
+            RingStreamEvent::ToolCall { .. } | RingStreamEvent::Checkpoint { .. } => {}
+            RingStreamEvent::StepResult {
+                step_id,
+                status,
+                summary,
+                duration_ms,
+                error,
+                ..
+            } => {
+                let mut formatted = format!("  ? {summary}");
+                if let Some(ref mut plan) = self.ring.plan {
+                    if let Some((idx, st)) = plan
+                        .steps
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, s)| s.id == step_id)
+                    {
+                        st.status = status;
+                        formatted =
+                            format_step_result(idx + 1, status, &st.title, &summary, duration_ms);
+                    }
+                }
+                let lvl = match status {
+                    StepStatus::Done => SystemLevel::Ok,
+                    StepStatus::Failed | StepStatus::Denied => SystemLevel::Error,
+                    _ => SystemLevel::Warn,
+                };
+                self.ring.feed.push(RingFeedLine {
+                    level: lvl,
+                    text: formatted,
+                });
+                if let Some(err_val) = error {
+                    self.ring.feed.push(RingFeedLine {
+                        level: SystemLevel::Error,
+                        text: format!(
+                            "    error: {}",
+                            sanitize_terminal_text(&err_val.to_string())
+                        ),
+                    });
+                }
+            }
+            RingStreamEvent::Delegation {
+                bot_id,
+                status,
+                task,
+                ..
+            } => {
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Info,
+                    text: format!(
+                        "    ↳ {}  {}  {}",
+                        sanitize_terminal_text(&bot_id),
+                        sanitize_terminal_text(&status),
+                        sanitize_terminal_text(&task)
+                    ),
+                });
+            }
+            RingStreamEvent::ApprovalRequired(payload) => {
+                let tier = payload.tier;
+                let req = ApprovalRequest {
+                    id: payload.id.clone(),
+                    tool: payload.tool.clone(),
+                    args: serde_json::json!({
+                        "ring": true,
+                        "run_id": payload.run_id,
+                        "step_id": payload.step_id,
+                        "tier": tier,
+                        "summary": payload.summary,
+                        "preview": payload.preview,
+                    }),
+                    risk: payload.risk.clone(),
+                };
+                if !self.pending_approvals.iter().any(|p| p.id == req.id) {
+                    self.pending_approvals.push(req);
+                }
+                // Spec rules 1 & 2: --yes only covers Safe tier in Ring (never Confirm or Strict).
+                if self.auto_approve && tier == Tier::Safe {
+                    self.set_status(
+                        SystemLevel::Info,
+                        format!("auto-allowed (safe)  {}", payload.tool),
+                    );
+                    self.ring.feed.push(RingFeedLine {
+                        level: SystemLevel::Ok,
+                        text: format!("auto-allowed (safe)  {}", payload.tool),
+                    });
+                    actions.push(TuiAction::DecideApproval {
+                        id: payload.id,
+                        allow: true,
+                    });
+                } else {
+                    if tier == Tier::Strict {
+                        self.set_status(SystemLevel::Warn, "type /send to send this email");
+                    } else {
+                        self.set_status(
+                            SystemLevel::Warn,
+                            format!(
+                                "Ring approval required ({}): Ctrl+Y Allow / Ctrl+N Deny.",
+                                payload.tool
+                            ),
+                        );
+                    }
+                    self.ring.pending_approval = Some(*payload);
+                }
+            }
+            RingStreamEvent::ApprovalResolved {
+                id, decision, by, ..
+            } => {
+                if self
+                    .ring
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|p| p.id == id)
+                {
+                    self.ring.pending_approval = None;
+                }
+                self.pending_approvals.retain(|p| p.id != id);
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Info,
+                    text: format!("  approval {id}: {decision} ({by})"),
+                });
+            }
+            RingStreamEvent::Artifact {
+                run_id,
+                id,
+                kind,
+                path,
+                sha256,
+                ..
+            } => {
+                let r_id = run_id
+                    .as_deref()
+                    .or(self.ring.run_id.as_deref())
+                    .unwrap_or("<run_id>");
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Ok,
+                    text: format!(
+                        "  artifact {kind} {id}   save: sovereign ring show {r_id} --save <dir>"
+                    ),
+                });
+                let mapped_kind = match kind.as_str() {
+                    "xlsx" => sovereign_types::ArtifactKind::Xlsx,
+                    "docx" => sovereign_types::ArtifactKind::Docx,
+                    "pptx" => sovereign_types::ArtifactKind::Pptx,
+                    "png" => sovereign_types::ArtifactKind::Png,
+                    _ => sovereign_types::ArtifactKind::Text,
+                };
+                if !self.artifacts.iter().any(|a| a.id == id) {
+                    self.artifacts.push(Artifact {
+                        id,
+                        kind: mapped_kind,
+                        path,
+                        sha256,
+                    });
+                }
+            }
+            RingStreamEvent::Verifier {
+                ok, unsupported, ..
+            } => {
+                if !ok {
+                    for u in unsupported {
+                        let txt = u.get("text").and_then(|v| v.as_str()).unwrap_or("?");
+                        let reason = u
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unverified");
+                        self.ring.feed.push(RingFeedLine {
+                            level: SystemLevel::Warn,
+                            text: format!("  ! unsupported: {txt} ({reason})"),
+                        });
+                    }
+                }
+            }
+            RingStreamEvent::UndoAvailable {
+                run_id,
+                journal_id,
+                kind,
+                label,
+                op_count,
+                expires_at,
+            } => {
+                if !self
+                    .ring
+                    .undo_journals
+                    .iter()
+                    .any(|j| j.journal_id == journal_id)
+                {
+                    self.ring.undo_journals.insert(
+                        0,
+                        RingUndoSummary {
+                            journal_id: journal_id.clone(),
+                            run_id,
+                            kind,
+                            label,
+                            op_count,
+                            created_at: String::new(),
+                            expires_at,
+                        },
+                    );
+                }
+            }
+            RingStreamEvent::Notify {
+                title, body, level, ..
+            } => {
+                let lvl = match level.as_str() {
+                    "warning" => SystemLevel::Warn,
+                    "success" => SystemLevel::Ok,
+                    _ => SystemLevel::Info,
+                };
+                self.ring.feed.push(RingFeedLine {
+                    level: lvl,
+                    text: if body.is_empty() {
+                        format!("  notify: {title}")
+                    } else {
+                        format!("  notify: {title} — {body}")
+                    },
+                });
+            }
+            RingStreamEvent::Done {
+                status,
+                summary,
+                remaining,
+                undo,
+                duration_ms,
+                ..
+            } => {
+                self.ring.running = false;
+                self.ring.pending_approval = None;
+                let net_desc = match self.netmon.as_ref().map(|n| &n.net_status) {
+                    Some(NetStatus::Clean) => "0 external connections".to_owned(),
+                    Some(NetStatus::Violation(v)) => {
+                        format!("{} external connections", v.len())
+                    }
+                    Some(NetStatus::MonitorError(_)) | None => "netmon unavailable".to_owned(),
+                };
+                let secs = (duration_ms as f64 / 1000.0).round() as u64;
+                self.ring.feed.push(RingFeedLine {
+                    level: if status == "completed" {
+                        SystemLevel::Ok
+                    } else {
+                        SystemLevel::Warn
+                    },
+                    text: format!("DONE  {status} · {secs}s · {net_desc}"),
+                });
+                if !summary.trim().is_empty() {
+                    self.ring.feed.push(RingFeedLine {
+                        level: SystemLevel::Info,
+                        text: format!("  {}", sanitize_terminal_text(&summary)),
+                    });
+                }
+                for rem in &remaining {
+                    self.ring.feed.push(RingFeedLine {
+                        level: SystemLevel::Warn,
+                        text: format!("  not done: {}", sanitize_terminal_text(rem)),
+                    });
+                }
+                for jid in &undo {
+                    self.ring.feed.push(RingFeedLine {
+                        level: SystemLevel::Info,
+                        text: format!("  undo: sovereign ring undo {jid}"),
+                    });
+                }
+                self.ring.done_status = Some(status.clone());
+                self.ring.done_summary = Some(summary);
+                self.ring.done_remaining = remaining;
+                self.set_status(
+                    if status == "completed" {
+                        SystemLevel::Ok
+                    } else {
+                        SystemLevel::Warn
+                    },
+                    format!("Ring run finished: {status}."),
+                );
+                actions.push(TuiAction::RefreshSnapshot);
+            }
+            RingStreamEvent::Error { code, message, .. } => {
+                self.ring.running = false;
+                self.ring.pending_approval = None;
+                self.ring.feed.push(RingFeedLine {
+                    level: SystemLevel::Error,
+                    text: format!("ERROR [{code}] {message}"),
+                });
+                self.set_status(
+                    SystemLevel::Error,
+                    format!("Ring error [{code}]: {message}"),
+                );
+                actions.push(TuiAction::RefreshSnapshot);
+            }
+        }
+        actions
     }
 }
 

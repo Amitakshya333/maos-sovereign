@@ -354,6 +354,33 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed, 0 failed, 9 filtered out` in `8.93s`)
   - Earlier on identical production code (`af535ab`): `npm --prefix web-gui run build` (`61 modules transformed`), `.\scripts\ring-eval.ps1 -Filter "files,email"` (`14/14` before C8.5 fix → `14/14` after C8.5 fix, `212.46s`), `.\scripts\e2e.ps1` (`15 PASS, 0 FAIL, 1 SKIP`, `387 passed, 0 failed, 7 ignored`), `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery` (Battery `19/20`, Rehearsal `3/3 PASS`).
 
+## RING-19 (`ring/19-tui`) — DONE
+
+- **What was built:**
+  - **Ring client & C4 SSE decoding (`crates/sovereign/src/tui/client.rs`):** Added `RingConfigInfo`, `RingUndoSummary`, `RingApprovalPayload`, `RingStreamEvent` (all 17 C4 SSE variants), `RingStreamUpdate`, `decode_ring_event`, and `TuiDaemonClient` methods (`ring_config`, `fetch_ring_undo`, `ring_start`, `ring_cancel`, `ring_resume`, `ring_undo`, `ring_stream` sharing `drive_sse_stream` with `stream_chat`). Extended `DaemonSnapshot` with `ring_config` and `ring_undo`.
+  - **Ring state machine & Rule 1/2 enforcement (`crates/sovereign/src/tui/state.rs`):** Added `TuiTab::Ring` (key `8`, `"Ring"`), `TuiState::visible_tabs()` (hides `[8] Ring` and ignores key `8` when `GET /api/ring/config` returns `404`), `RingFeedLine`, `RingTabState`, `is_ring_strict_approval`, and `TuiAction::{StartRingRun, CancelRingRun, RingUndo, RingResume}`. Enforced Spec Rule 1 (`Ctrl+Y`, Approvals `y`/`Enter`, `/allow`, and `--yes` never allow `Tier::Strict` — sets `"type /send to send this email"`; only `/send` in Ring tab allows it) and Spec Rule 2 (`--yes` on Ring maps strictly to `AutoApprove::Safe`, never confirming `confirm`/`strict`). Added `/ring <prompt>`, `/undo [journal_id]`, `/resume <run_id>`, `/dry [on|off]`, `/send`, `Ctrl+X` cancel, empty-prompt `u` undo newest, `PgUp`/`PgDn` scroll, and shared `handle_prompt_tab_key` across Chat and Ring.
+  - **Ring tab renderer & async event loop (`crates/sovereign/src/tui/render.rs`, `crates/sovereign/src/tui/app.rs`):** Rendered tab `[8] Ring` conditionally via `visible_tabs()`, with left 60% plan checklist (`crate::ring_cli::format_plan_line`) + scrollable event/prose feed, right 40% approval preview (`format_file_ops_preview` / `format_email_preview` / memory/undo/step) or result/undo list, shared `render_prompt_box`, strict approval annotations in global bar and `[3] Approvals`, and Ring run/resume/cancel/undo SSE task management in `run_tui_loop` / `dispatch_actions`.
+- **Tests added (6 new, `12 passed, 0 failed` in `crates/sovereign/tests/tui_tests.rs`):**
+  - `tui_ring_strict_approval_ignores_ctrl_y`
+  - `tui_ring_send_command_allows_strict_approval`
+  - `tui_yes_flag_does_not_allow_ring_confirm_tier`
+  - `tui_ring_tab_hidden_when_ring_disabled`
+  - `decode_ring_event_parses_every_contract_event` (all 17 C4 SSE events + unknown `None`)
+  - `tui_slash_ring_starts_run_and_switches_tab`
+- **Acceptance measured on `ring/19-tui`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy -j 2 --workspace --all-targets --offline -- -D warnings`: pass (exit 0)
+  - `cargo test -j 2 -p sovereign --test tui_tests --offline`: pass (`12 passed, 0 failed`)
+  - `cargo test --workspace -j 2 --offline`: pass (exit 0; `.\scripts\e2e.ps1` reported `400 passed, 0 failed, 7 ignored`)
+  - `npm --prefix web-gui run build`: pass (`62 modules transformed`, built in `2.07s`)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed; 0 failed; 9 filtered out; finished in 10.11s`)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`400 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit max 8 steps); Rehearsal `3/3 PASS` (`315.94s`, `53.46s`, `47.77s`).
+- **Gaps / notes:**
+  - Strict RING-19 file boundaries maintained (`crates/sovereign/src/tui/{app,client,render,state}.rs`, `crates/sovereign/tests/tui_tests.rs`, `docs/status/core.md`; `ring_cli.rs` visibility already `pub fn` for all 4 formatters so zero changes needed there; `[ring] enabled = false` default untouched).
+  - Left `ring/18-resume-memory-speed` untouched on origin.
+
+
 
 
 
