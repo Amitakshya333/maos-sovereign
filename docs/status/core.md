@@ -261,3 +261,29 @@ Owned by CORE (Tab 1) in `C:\maos-sovereign-wt\core` on `dev/core` (executed via
   - Per `CONTRACTS.md` C6.3 #19 precedence over `WORKPACKAGES.md` prose, `ask_agent` takes `{ bot_id, task, inputs }` (not `{ bot, task, files }`).
   - `ring_eval -- live` (`cargo test -p sovereign --test ring_eval -- live --ignored`) was skipped here and remains gated by `ring-eval.ps1 -Scripted` + `demo-rehearsal.ps1 -Runs 3 -LiveBattery`.
 
+## RING-12 (`ring/12-planner`) — DONE
+
+- **What was built:**
+  - Planner & plan-editing types (`PlanInstanceMeta`, `PlannedStepMeta`, `EditPlanRequest`, and `RunState.instances` / `step_meta`) in `crates/sovereign-agent/src/ring/types.rs`.
+  - Prompt router & bounded planner catalogue (`planner_use_catalogue` capped at `<= 8` and always ending with `"cannot_do"`, `family_tools`, attachment+root detection for composed `file_find` + `email_compose`, conjunction second-clause recipe merging, and loose-tool filesystem routing) in `crates/sovereign-agent/src/ring/router.rs`.
+  - Replan taint policy (`validate_replanned_step` refusing model-added `LocalWrite`/`Send` steps after `Content` taint and elevating `Read` steps to `Tier::Safe`) and unified pin collection (`collect_pins_from_slot_maps`) in `crates/sovereign-agent/src/ring/policy.rs`.
+  - Constrained `call_plan` (C8.1, `<= 6` steps, retrying once before failing `plan_too_long`), Phase-1 intent/memory slot context support, loose-tool schema handling (`require_only_schema_required`), `SYSTEM_ARGS_WITH_PATHS` separation for path-filling calls, and constrained `email_draft` `"attachments"` enum (`maxItems: min(5, candidates)`) + validator in `crates/sovereign-agent/src/ring/llmcalls.rs`.
+  - Full `Route::Planner` execution, multi-instance Phase-1/Phase-2 slot filling, multi-recipe step composition (`instance_step_outputs` scoping, `handles`/`run_artifacts`/`facts` surfacing, `relaxed_file_search_candidates` 0-hit multi-word/type fallback, `filter_valid_email_draft_attachments` with `ring_step_warning` + `output_preview.warnings`, `id + name + size` attachment context), live pending-step editing (`edit_plan` with `revision` increment and `step_not_pending`), `on_error = "replan"` recovery (`<= 2` replans), and `render_completed_summary` in `crates/sovereign-agent/src/ring/executor.rs`.
+  - HTTP `POST /api/ring/runs/{run_id}/plan` (`post_plan_edit`) in `crates/sovereign/src/ring_api.rs` and CLI `PLAN (revision N)` + `cannot do:` output formatting in `crates/sovereign/src/ring_cli.rs`.
+- **Tests added (15 passing):**
+  - `crates/sovereign-agent/tests/ring_planner_tests.rs` (`14 passed, 0 failed`): `plan_schema_enum_always_contains_cannot_do`, `plan_longer_than_cap_retries_once_then_plan_too_long`, `cannot_do_becomes_remaining_and_run_is_partial`, `replan_after_content_taint_refuses_added_send_step`, `replan_added_read_step_needs_safe_tier`, `loose_tool_step_make_dir_goes_through_approval`, `all_pinned_slots_filled_before_first_tool_call`, `two_recipes_compose_and_handles_follow_moves`, `plan_edit_removes_pending_step_and_bumps_revision`, `one_instance_missing_slot_does_not_stop_the_others`, `e04_composed_search_and_email_attaches_found_spreadsheet`, `composed_email_draft_rejects_out_of_enum_attachment_id`, `composed_email_draft_drops_disallowed_extension_with_warning`, `single_email_compose_without_prior_candidates_keeps_schema_unchanged`.
+  - `crates/sovereign/tests/ring_api_tests.rs` (`16 passed, 0 failed`): added `plan_edit_on_started_step_is_409`.
+- **Acceptance measured on `ring/12-planner`:**
+  - `cargo fmt --all --check`: pass (exit 0)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2`: pass (`365 passed, 0 failed, 7 ignored`; `14/14` in `ring_planner_tests`, `16/16` in `ring_api_tests`, `25/25` in `ring_mail_tests`, `23/23` in `ring_harness_tests`)
+  - `npm --prefix web-gui run build`: pass (`61 modules transformed`, `dist/index.html` built)
+  - `.\scripts\ring-eval.ps1 -Scripted`: pass (`1 passed; 0 failed; 9 filtered out; finished in 9.22s`)
+  - `.\scripts\ring-eval.ps1 -Filter "files,email"`: pass (`Passed: 14/14`; `email: 9/9` including `E04 PASS completed 17.61s`, `files: 5/5` including `F01`, `F02`, `F05`, `F10`, `F11`)
+  - `.\scripts\e2e.ps1`: `Totals: 15 PASS, 0 FAIL, 1 SKIP` (`365 passed, 0 failed, 7 ignored`; GPU chat skipped in CPU-only default)
+  - `.\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: Live Battery `19/20 passed` (`16_calc_warning` hit max 8 steps); Rehearsal `3/3 PASS` (`246.1s`, `60.92s`, `59.69s`).
+- **Gaps / notes:**
+  - Only allowed RING-12 implementation/test files plus `docs/status/core.md` were touched; `recipes/**`, `bots/**`, `tools.rs`, `mod.rs`, `eval/**`, `scripts/**`, `web-gui/**`, and `sovereign.toml` remain unchanged.
+  - Note on `ring_eval.ps1` non-`files,email` live tasks: full `-Filter "extract,report,agents,meta"` / unfiltered `ring_eval -- live` was scoped to `-Filter "files,email"` (`14/14`) plus `-Scripted` (`1/1`) and `demo-rehearsal.ps1 -Runs 3 -LiveBattery` as instructed for RING-12.
+
+

@@ -987,6 +987,57 @@ pub struct Plan {
     pub steps: Vec<PlanStep>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanInstanceMeta {
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_slot_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedStepMeta {
+    pub step_id: String,
+    pub instance: String,
+    pub recipe_step_id: String,
+    #[serde(default = "default_on_error_str")]
+    pub on_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub context: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    pub planned_before_taint: bool,
+    #[serde(default)]
+    pub is_loose: bool,
+}
+
+fn default_on_error_str() -> String {
+    "abort".to_owned()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// User-submitted plan modification payload for `POST /api/ring/runs/{run_id}/plan` (C3).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditPlanRequest {
+    #[serde(default)]
+    pub remove_steps: Vec<String>,
+    #[serde(default)]
+    pub reorder_steps: Option<Vec<String>>,
+    #[serde(default)]
+    pub set_intent: BTreeMap<String, String>,
+    #[serde(default)]
+    pub set_slots: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunState {
     #[serde(default)]
@@ -997,6 +1048,10 @@ pub struct RunState {
     pub taint: Vec<Taint>,
     #[serde(default)]
     pub slots: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub instances: Vec<PlanInstanceMeta>,
+    #[serde(default)]
+    pub step_meta: BTreeMap<String, PlannedStepMeta>,
     #[serde(default)]
     pub step_outputs: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -1036,6 +1091,8 @@ impl Default for RunState {
             next_handle: default_next_handle(),
             taint: Vec::new(),
             slots: BTreeMap::new(),
+            instances: Vec::new(),
+            step_meta: BTreeMap::new(),
             step_outputs: BTreeMap::new(),
             facts: BTreeMap::new(),
             undo_journals: Vec::new(),

@@ -26,7 +26,8 @@ const MAX_HANDLES_PER_CALL: usize = 120;
 const SYSTEM_PLAN: &str = "Break the task into at most 4 steps using only tools in the `use` enum. Use `cannot_do` for any part none of the entries can perform and explain why in `intent`. Return JSON matching the schema.";
 const SYSTEM_SLOTS_PINNED: &str = "Extract only the requested pinned slot values directly from the user's prompt. Use null when the user did not specify a value. Return JSON matching the schema.";
 const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from the user's prompt and run context. Use null when unspecified. Return JSON matching the schema.";
-const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles, root virtual paths (<root>:/<relative_path>, e.g. downloads:/notes.txt), and context. Return JSON matching the schema.";
+const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
+const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, root virtual paths (<root>:/<relative_path>, e.g. downloads:/notes.txt), and context. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
 
@@ -139,6 +140,14 @@ where
     Err(RingError::new("model_output_invalid", last_err))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExtraFillHandles {
+    pub artifacts: Vec<String>,
+    pub tables: Vec<String>,
+    pub user_attachments: Vec<String>,
+    pub require_only_schema_required: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn fill_slots(
     llm: &dyn AgentLlm,
@@ -184,12 +193,15 @@ pub async fn fill_slots(
         "Recipe: {} ({})\nSlots:\n{}\nUser prompt: {}",
         recipe.id, recipe.description, slot_descriptions, prompt
     );
-    if !pinned_only {
-        if let Some(summary) = state_summary {
-            if !summary.is_empty() {
-                user_msg.push_str("\nRun state:\n");
-                user_msg.push_str(summary);
-            }
+    if let Some(summary) = state_summary {
+        if !summary.is_empty() {
+            let label = if pinned_only {
+                "\nIntent & memory:\n"
+            } else {
+                "\nRun state:\n"
+            };
+            user_msg.push_str(label);
+            user_msg.push_str(summary);
         }
     }
 
@@ -382,6 +394,31 @@ pub async fn fill_args(
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<Value> {
+    fill_args_with_run_handles(
+        llm,
+        step,
+        schema_ctx,
+        prompt,
+        context_summary,
+        &ExtraFillHandles::default(),
+        model_calls,
+        model_used,
+    )
+    .await
+}
+
+/// Variant of [`fill_args`] accepting run artifacts/tables enums and loose-tool required-only rules.
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_args_with_run_handles(
+    llm: &dyn AgentLlm,
+    step: &RecipeStepDef,
+    schema_ctx: &SchemaCtx,
+    prompt: &str,
+    context_summary: &str,
+    extra: &ExtraFillHandles,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<Value> {
     if step.fill.is_empty() {
         return Ok(json!({}));
     }
@@ -412,6 +449,7 @@ pub async fn fill_args(
         schema_ctx,
         prompt,
         context_summary,
+        Some(extra),
         model_calls,
         model_used,
         None,
@@ -463,6 +501,7 @@ pub async fn fill_args_with_budget(
         schema_ctx,
         prompt,
         context_summary,
+        None,
         model_calls,
         model_used,
         budget,
@@ -535,6 +574,7 @@ async fn fill_args_single(
         schema_ctx,
         prompt,
         context_summary,
+        None,
         model_calls,
         model_used,
         None,
@@ -550,6 +590,7 @@ async fn fill_args_single_with_tokens(
     schema_ctx: &SchemaCtx,
     prompt: &str,
     context_summary: &str,
+    extra: Option<&ExtraFillHandles>,
     model_calls: &mut usize,
     model_used: &mut String,
     budget: Option<(&ChildBudget, u32)>,
@@ -562,18 +603,68 @@ async fn fill_args_single_with_tokens(
         .get("properties")
         .and_then(|v| v.as_object())
         .ok_or_else(|| RingError::internal("tool schema missing properties"))?;
+    let schema_required: Vec<String> = full_schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let use_schema_required = extra.is_some_and(|e| e.require_only_schema_required);
 
     let mut sub_props = Map::new();
     let mut sub_required = Vec::new();
+    let mut required_names = Vec::new();
     for key in &step.fill {
-        let prop = full_props.get(key).ok_or_else(|| {
-            RingError::invalid_input(format!(
-                "fill key '{key}' not in tool '{}' schema",
-                step.tool
-            ))
-        })?;
-        sub_props.insert(key.clone(), prop.clone());
-        sub_required.push(Value::String(key.clone()));
+        let mut prop = full_props
+            .get(key)
+            .ok_or_else(|| {
+                RingError::invalid_input(format!(
+                    "fill key '{key}' not in tool '{}' schema",
+                    step.tool
+                ))
+            })?
+            .clone();
+        if key == "attachments" {
+            if let Some(ext) = extra {
+                let mut att_enum: Vec<Value> = schema_ctx
+                    .handles
+                    .iter()
+                    .filter(|(_, r)| !r.is_dir)
+                    .take(MAX_HANDLES_PER_CALL)
+                    .map(|(h, _)| Value::String(h.clone()))
+                    .collect();
+                for art in &ext.artifacts {
+                    let handle = if art.starts_with("artifact:/") {
+                        art.clone()
+                    } else {
+                        format!("artifact:/{art}")
+                    };
+                    if !att_enum.iter().any(|v| v.as_str() == Some(handle.as_str())) {
+                        att_enum.push(Value::String(handle));
+                    }
+                }
+                if !att_enum.is_empty() {
+                    if let Some(obj) = prop.as_object_mut() {
+                        obj.insert("maxItems".into(), json!(att_enum.len().min(5)));
+                        obj.insert(
+                            "items".into(),
+                            json!({ "type": "string", "enum": att_enum }),
+                        );
+                    }
+                }
+            }
+        }
+        let require_key = !use_schema_required
+            || schema_required.iter().any(|rk| rk == key)
+            || (key == "attachments" && prop.get("items").and_then(|i| i.get("enum")).is_some());
+        sub_props.insert(key.clone(), prop);
+        if require_key {
+            sub_required.push(Value::String(key.clone()));
+            required_names.push(key.clone());
+        }
     }
 
     let schema = json!({
@@ -593,12 +684,21 @@ async fn fill_args_single_with_tokens(
         "make_docx" | "email_draft" => ARGS_LONG_MAX_TOKENS,
         _ => ARGS_MAX_TOKENS,
     };
+    let needs_paths = step
+        .fill
+        .iter()
+        .any(|k| matches!(k.as_str(), "path" | "paths" | "root" | "dest" | "source"));
+    let system_prompt = if needs_paths {
+        SYSTEM_ARGS_WITH_PATHS
+    } else {
+        SYSTEM_ARGS
+    };
 
     call_constrained_json_with_tokens(
         llm,
         ConstrainedSpec {
             schema_name: "args",
-            system_prompt: SYSTEM_ARGS,
+            system_prompt,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: max_tokens,
@@ -606,7 +706,7 @@ async fn fill_args_single_with_tokens(
         },
         model_calls,
         model_used,
-        |val| validate_args_response(val, step, schema_ctx),
+        |val| validate_args_response(val, step, schema_ctx, extra, &required_names),
     )
     .await
 }
@@ -615,6 +715,8 @@ fn validate_args_response(
     val: &Value,
     step: &RecipeStepDef,
     schema_ctx: &SchemaCtx,
+    extra: Option<&ExtraFillHandles>,
+    required_keys: &[String],
 ) -> RingResult<Value> {
     let obj = val
         .as_object()
@@ -627,7 +729,7 @@ fn validate_args_response(
             )));
         }
     }
-    for req in &step.fill {
+    for req in required_keys {
         if !obj.contains_key(req) {
             return Err(RingError::invalid_input(format!(
                 "missing required argument '{req}'"
@@ -747,16 +849,36 @@ fn validate_args_response(
                 }
             }
             if let Some(atts) = obj.get("attachments").and_then(|v| v.as_array()) {
-                if atts.len() > 5 {
-                    return Err(RingError::invalid_input(
-                        "'attachments' must have at most 5 items",
-                    ));
+                let max_items = extra
+                    .map(|ext| {
+                        let count = schema_ctx.handles.values().filter(|r| !r.is_dir).count()
+                            + ext.artifacts.len();
+                        if count == 0 {
+                            5
+                        } else {
+                            count.min(5)
+                        }
+                    })
+                    .unwrap_or(5);
+                if atts.len() > max_items {
+                    return Err(RingError::invalid_input(format!(
+                        "'attachments' must have at most {max_items} items"
+                    )));
                 }
                 for a in atts {
                     let s = a
                         .as_str()
                         .ok_or_else(|| RingError::invalid_input("attachment must be string"))?;
-                    if !s.starts_with("artifact:/") && !s.contains(":/") {
+                    if let Some(art_id) = s.strip_prefix("artifact:/") {
+                        let known_artifact = extra.is_some_and(|ext| {
+                            ext.artifacts.iter().any(|item| item == art_id || item == s)
+                        });
+                        if !known_artifact {
+                            return Err(RingError::invalid_input(format!(
+                                "invalid artifact attachment handle '{s}'"
+                            )));
+                        }
+                    } else {
                         check_handle(s)?;
                     }
                 }
@@ -814,10 +936,103 @@ fn validate_args_response(
     Ok(val.clone())
 }
 
+const PLANNER_MAX_ITEMS: usize = 6;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildPlanEntry {
     pub use_tool: String,
     pub intent: String,
+}
+
+pub type PlanEntry = ChildPlanEntry;
+
+fn build_plan_schema(catalogue: &[String], max_items: usize) -> (Value, Vec<Value>) {
+    let mut enum_vals: Vec<Value> = catalogue.iter().map(|t| Value::String(t.clone())).collect();
+    if !catalogue.iter().any(|t| t == "cannot_do") {
+        enum_vals.push(Value::String("cannot_do".to_owned()));
+    }
+    let schema = json!({
+        "type": "object",
+        "required": ["steps"],
+        "additionalProperties": false,
+        "properties": {
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": max_items,
+                "items": {
+                    "type": "object",
+                    "required": ["use", "intent"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "use": { "type": "string", "enum": enum_vals },
+                        "intent": { "type": "string", "maxLength": 160 }
+                    }
+                }
+            }
+        }
+    });
+    (schema, enum_vals)
+}
+
+/// C8.1 `plan` (planner route / replan): returns ordered `{use, intent}` entries.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_plan(
+    llm: &dyn AgentLlm,
+    prompt: &str,
+    recipe_descriptions: &[(String, String)],
+    catalogue: &[String],
+    retry_or_replan_context: Option<&str>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<Vec<PlanEntry>> {
+    let (schema, enum_vals) = build_plan_schema(catalogue, PLANNER_MAX_ITEMS);
+    let mut options_desc = String::new();
+    for entry in &enum_vals {
+        let Some(name) = entry.as_str() else {
+            continue;
+        };
+        if let Some((_, desc)) = recipe_descriptions.iter().find(|(id, _)| id == name) {
+            options_desc.push_str(&format!("- {name} (recipe): {desc}\n"));
+        } else if name == "cannot_do" {
+            options_desc.push_str(
+                "- cannot_do: use ONLY for any part no other entry can perform; state what cannot be done in `intent`\n",
+            );
+        } else if name == "ask_agent" {
+            options_desc.push_str(
+                "- ask_agent: delegate a sub-task to a specialist bot (analyst, engineer, doc-writer, inspector)\n",
+            );
+        } else {
+            options_desc.push_str(&format!("- {name} (tool)\n"));
+        }
+    }
+
+    let mut user_msg = format!(
+        "Allowed `use` entries (prefer a recipe when it fits; combine steps in execution order):\n{options_desc}\nUser prompt: {prompt}"
+    );
+    if let Some(extra) = retry_or_replan_context {
+        if !extra.trim().is_empty() {
+            user_msg.push_str("\nContext:\n");
+            user_msg.push_str(extra);
+        }
+    }
+
+    let (entries, _) = call_constrained_json_with_tokens(
+        llm,
+        ConstrainedSpec {
+            schema_name: "plan",
+            system_prompt: SYSTEM_PLAN,
+            user_prompt: &user_msg,
+            schema,
+            initial_max_tokens: PLAN_MAX_TOKENS,
+            budget: None,
+        },
+        model_calls,
+        model_used,
+        |val| validate_plan_entries(val, catalogue, PLANNER_MAX_ITEMS),
+    )
+    .await?;
+    Ok(entries)
 }
 
 /// C8.1 `plan_child`: restricted to the child persona's read/artifact catalogue (+ optional
@@ -856,32 +1071,7 @@ pub async fn plan_child_with_budget(
     model_used: &mut String,
     budget: Option<(&ChildBudget, u32)>,
 ) -> RingResult<(Vec<ChildPlanEntry>, u32)> {
-    let mut enum_vals: Vec<Value> = catalogue.iter().map(|t| Value::String(t.clone())).collect();
-    if !catalogue.iter().any(|t| t == "cannot_do") {
-        enum_vals.push(Value::String("cannot_do".to_owned()));
-    }
-
-    let schema = json!({
-        "type": "object",
-        "required": ["steps"],
-        "additionalProperties": false,
-        "properties": {
-            "steps": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": CHILD_MAX_STEPS,
-                "items": {
-                    "type": "object",
-                    "required": ["use", "intent"],
-                    "additionalProperties": false,
-                    "properties": {
-                        "use": { "type": "string", "enum": enum_vals },
-                        "intent": { "type": "string", "maxLength": 160 }
-                    }
-                }
-            }
-        }
-    });
+    let (schema, enum_vals) = build_plan_schema(catalogue, CHILD_MAX_STEPS);
 
     let tools_list: String = enum_vals
         .iter()
@@ -915,12 +1105,16 @@ pub async fn plan_child_with_budget(
         },
         model_calls,
         model_used,
-        |val| validate_child_plan(val, catalogue),
+        |val| validate_plan_entries(val, catalogue, CHILD_MAX_STEPS),
     )
     .await
 }
 
-fn validate_child_plan(val: &Value, catalogue: &[String]) -> RingResult<Vec<ChildPlanEntry>> {
+fn validate_plan_entries(
+    val: &Value,
+    catalogue: &[String],
+    max_items: usize,
+) -> RingResult<Vec<PlanEntry>> {
     let obj = val
         .as_object()
         .ok_or_else(|| RingError::invalid_input("plan output must be an object"))?;
@@ -928,9 +1122,9 @@ fn validate_child_plan(val: &Value, catalogue: &[String]) -> RingResult<Vec<Chil
         .get("steps")
         .and_then(|v| v.as_array())
         .ok_or_else(|| RingError::invalid_input("plan missing 'steps' array"))?;
-    if steps.is_empty() || steps.len() > CHILD_MAX_STEPS {
+    if steps.is_empty() || steps.len() > max_items {
         return Err(RingError::invalid_input(format!(
-            "child plan must have 1..={CHILD_MAX_STEPS} steps"
+            "plan must have 1..={max_items} steps"
         )));
     }
     let mut out = Vec::with_capacity(steps.len());
@@ -944,7 +1138,7 @@ fn validate_child_plan(val: &Value, catalogue: &[String]) -> RingResult<Vec<Chil
             .ok_or_else(|| RingError::invalid_input("plan step missing 'use'"))?;
         if use_tool != "cannot_do" && !catalogue.iter().any(|c| c == use_tool) {
             return Err(RingError::invalid_input(format!(
-                "tool '{use_tool}' is not in child catalogue"
+                "tool '{use_tool}' is not in allowed catalogue"
             )));
         }
         let intent = sm
@@ -956,7 +1150,7 @@ fn validate_child_plan(val: &Value, catalogue: &[String]) -> RingResult<Vec<Chil
                 "plan step intent exceeds 160 chars",
             ));
         }
-        out.push(ChildPlanEntry {
+        out.push(PlanEntry {
             use_tool: use_tool.to_owned(),
             intent: intent.to_owned(),
         });
