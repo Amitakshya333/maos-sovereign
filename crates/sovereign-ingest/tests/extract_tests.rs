@@ -85,6 +85,11 @@ fn para(text: &str) -> String {
 fn test_docx() -> Vec<u8> {
     let cell = |t: &str| format!("<w:tc>{}</w:tc>", para(t));
     let row = |cells: &[String]| format!("<w:tr>{}</w:tr>", cells.join(""));
+    let table = format!(
+        "<w:tbl>{}{}</w:tbl>",
+        row(&[cell("Alpha"), cell("Beta")]),
+        row(&[cell("1"), cell("2")]),
+    );
     let document = format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -94,11 +99,7 @@ fn test_docx() -> Vec<u8> {
         ),
         para("First paragraph."),
         para("Second paragraph."),
-        format!(
-            "<w:tbl>{}{}</w:tbl>",
-            row(&[cell("Alpha"), cell("Beta")]),
-            row(&[cell("1"), cell("2")]),
-        ),
+        table,
     );
     let content_types = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
     stored_zip(&[

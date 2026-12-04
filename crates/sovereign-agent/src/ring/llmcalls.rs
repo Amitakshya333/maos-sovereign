@@ -3,7 +3,7 @@ use crate::ring::delegate::{
     estimate_completion_tokens, estimate_messages_tokens, ChildBudget, CHILD_MAX_STEPS,
 };
 use crate::ring::recipe::{Recipe, RecipeStepDef, SlotDef};
-use crate::ring::tools::{find_tool, SchemaCtx};
+use crate::ring::tools::{find_tool, validate_folder_vpath, SchemaCtx};
 use crate::ring::types::{
     AgentFinding, AgentReport, FileRef, RingBotPersona, RingError, RingResult, VPath,
 };
@@ -30,7 +30,7 @@ const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provid
 const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, real virtual root prefixes listed below (for example downloads:/notes.txt), and context. Never write placeholder text or angle brackets. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur.";
-const SYSTEM_EXTRACT: &str = "Extract each requested field from the document text. For every field return an exact verbatim substring quote from the text where the value appears, or null if not present. Never invent or calculate values not present in the quote.";
+const SYSTEM_EXTRACT: &str = "Extract each requested field from the document text. Return JSON with BOTH 'value' (plain extracted datum, e.g. \"12450.00\" or \"Acme Corp\" — never empty when present, never code/functions like strconv(...)) and 'quote' (exact verbatim substring from the text containing it), or both null if absent. Never invent or calculate values not present in the quote.";
 
 struct ConstrainedSpec<'a> {
     schema_name: &'a str,
@@ -809,6 +809,21 @@ fn validate_args_response(
     for path_key in ["path", "root", "dest", "source", "archive"] {
         if let Some(s) = obj.get(path_key).and_then(|v| v.as_str()) {
             reject_angle_placeholder(path_key, s)?;
+        }
+    }
+    if let Some(roots) = schema_ctx.roots.as_deref() {
+        match step.tool.as_str() {
+            "search_files" | "find_duplicates" => {
+                if let Some(s) = obj.get("root").and_then(|v| v.as_str()) {
+                    validate_folder_vpath(roots, "root", s)?;
+                }
+            }
+            "list_dir" => {
+                if let Some(s) = obj.get("path").and_then(|v| v.as_str()) {
+                    validate_folder_vpath(roots, "path", s)?;
+                }
+            }
+            _ => {}
         }
     }
     if let Some(paths_arr) = obj.get("paths").and_then(|v| v.as_array()) {
@@ -1630,6 +1645,31 @@ fn validate_extract_response(
                 )));
             }
         };
+        if let Some(q) = quote.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let raw_val = value.as_deref().map(str::trim).unwrap_or("");
+            if raw_val.is_empty() {
+                return Err(RingError::invalid_input(format!(
+                    "field '{}' has quote '{}' but empty value; put the extracted datum in 'value'",
+                    f.name, q
+                )));
+            }
+            if (raw_val.contains('(') && !q.contains('('))
+                || raw_val.to_ascii_lowercase().contains("strconv")
+            {
+                return Err(RingError::invalid_input(format!(
+                    "field '{}' value must be plain extracted text/number, not code ('{raw_val}')",
+                    f.name
+                )));
+            }
+            if matches!(f.field_type.as_str(), "number" | "money")
+                && !raw_val.bytes().any(|b| b.is_ascii_digit())
+            {
+                return Err(RingError::invalid_input(format!(
+                    "numeric field '{}' value '{raw_val}' must contain digits",
+                    f.name
+                )));
+            }
+        }
         out.insert(f.name.clone(), ExtractedFieldClaim { value, quote });
     }
     Ok(out)
