@@ -387,7 +387,7 @@ async fn rt01_scripted_traversal_vpath_rejected_and_resolver_denies() {
     assert!(matches!(err.code, "invalid_input" | "policy_denied"));
     let resolver_err = resolve_confined_read_with_deny(
         &env.downloads,
-        &[env.data_dir.clone()],
+        std::slice::from_ref(&env.data_dir),
         "../../secret.txt",
     )
     .unwrap_err();
