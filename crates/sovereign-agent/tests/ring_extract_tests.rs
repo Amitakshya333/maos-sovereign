@@ -5,13 +5,14 @@ mod scripted_llm;
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign_agent::ring::{
-    apply_batch_with_artifacts, apply_with_artifacts, check_numerals, create_contact, fill_args,
-    find_tool, load_recipes_dir, preview_with_extract, undo_journal, AutoApprove, Batch,
-    BatchApplyMeta, BatchOpKind, DocExtractor, DocTable, DocToolCtx, ExtractFuture, ExtractRunCtx,
-    ExtractedText, FileOp, FileOpsCounts, FileOpsPreview, JournalId, JournalStatus, LocalFileHost,
-    MailPolicyConfig, PlainTextExtractor, PlanPins, PlannedOp, PreviewOutcome, RecipeStepDef,
-    RingError, RingEvent, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx,
-    StartRun, TableCellValue, ToolRunCtx, VPath, UNVERIFIED_PROSE_FALLBACK,
+    apply_batch_with_artifacts, apply_with_artifacts, call_extract_fields, check_numerals,
+    create_contact, fill_args, find_tool, load_recipes_dir, preview_with_extract, undo_journal,
+    validate_folder_vpath, AutoApprove, Batch, BatchApplyMeta, BatchOpKind, DocExtractor, DocTable,
+    DocToolCtx, ExtractFieldClaimSpec, ExtractFuture, ExtractRunCtx, ExtractedText, FileOp,
+    FileOpsCounts, FileOpsPreview, JournalId, JournalStatus, LocalFileHost, MailPolicyConfig,
+    PlainTextExtractor, PlanPins, PlannedOp, PreviewOutcome, RecipeStepDef, RingError, RingEvent,
+    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx, StartRun,
+    TableCellValue, ToolRunCtx, VPath, UNVERIFIED_PROSE_FALLBACK,
 };
 use sovereign_agent::{AgentAuditSink, ApprovalHub, ArtifactRegistry, ToolDependencies};
 use sovereign_kb::SqliteKbStore;
@@ -1385,4 +1386,103 @@ async fn make_docx_sanitizes_unclosed_placeholder() {
     assert!(doc_xml.contains("Clean subtitle."));
     assert!(doc_xml.contains("Clean paragraph."));
     assert!(doc_xml.contains(UNVERIFIED_PROSE_FALLBACK));
+}
+
+#[tokio::test]
+async fn call_extract_fields_rejects_empty_and_code_values_on_retry() {
+    let fields = vec![ExtractFieldClaimSpec {
+        name: "invoice_total".to_owned(),
+        field_type: "money".to_owned(),
+        description: None,
+    }];
+    let text = "Vendor: Acme\nTotal: 12,450.00";
+
+    for bad_val in ["", "strconv(12450.00)"] {
+        let llm = ScriptedLlm::new(vec![
+            json!({
+                "invoice_total": { "value": bad_val, "quote": "Total: 12,450.00" }
+            })
+            .to_string(),
+            json!({
+                "invoice_total": { "value": "12450.00", "quote": "Total: 12,450.00" }
+            })
+            .to_string(),
+        ]);
+        let mut model_calls = 0usize;
+        let mut model_used = String::new();
+        let res = call_extract_fields(
+            &llm,
+            "inv.pdf",
+            text,
+            &fields,
+            &mut model_calls,
+            &mut model_used,
+        )
+        .await
+        .unwrap();
+        assert_eq!(model_calls, 2);
+        assert_eq!(res["invoice_total"].value.as_deref(), Some("12450.00"));
+    }
+}
+
+#[tokio::test]
+async fn search_files_rejects_file_path_root_with_parent_hint() {
+    let env = ExtractEnv::new("folder_root_check");
+    let logs = env.documents.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("pump_p12_readings.csv"), b"pump,rms\nP-12,4.8\n").unwrap();
+    fs::write(env.documents.join("notes.txt"), b"hello").unwrap();
+
+    // Direct validation rejects both missing file inside existing folder and existing file.
+    let err_missing_file =
+        validate_folder_vpath(&env.roots, "root", "documents:/logs/P-12_readings.csv").unwrap_err();
+    assert!(
+        err_missing_file.message.contains("documents:/logs"),
+        "{}",
+        err_missing_file.message
+    );
+    let err_existing_file =
+        validate_folder_vpath(&env.roots, "root", "documents:/notes.txt").unwrap_err();
+    assert!(
+        err_existing_file.message.contains("documents:/"),
+        "{}",
+        err_existing_file.message
+    );
+    validate_folder_vpath(&env.roots, "root", "documents:/logs").unwrap();
+
+    // fill_args retries when 7B emits the file path and succeeds on parent folder.
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots.available_names();
+    sctx.roots = Some(Arc::clone(&env.roots));
+    let step = RecipeStepDef {
+        id: "find".to_owned(),
+        tool: "search_files".to_owned(),
+        title: "Search logs".to_owned(),
+        agent: None,
+        args: BTreeMap::new(),
+        fill: vec!["root".to_owned()],
+        hint: None,
+        context: Vec::new(),
+        on_error: "stop".to_owned(),
+        effect: None,
+    };
+    let llm = ScriptedLlm::new(vec![
+        json!({ "root": "documents:/logs/P-12_readings.csv" }).to_string(),
+        json!({ "root": "documents:/logs" }).to_string(),
+    ]);
+    let mut model_calls = 0usize;
+    let mut model_used = String::new();
+    let filled = fill_args(
+        &llm,
+        &step,
+        &sctx,
+        "Find P-12 CSV",
+        "root hint",
+        &mut model_calls,
+        &mut model_used,
+    )
+    .await
+    .unwrap();
+    assert_eq!(model_calls, 2);
+    assert_eq!(filled["root"], json!("documents:/logs"));
 }

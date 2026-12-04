@@ -6,11 +6,11 @@ use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
-    child_tool_catalogue, parse_recipe_str, preview_with_extra, wrap_untrusted_context_value,
-    AgentFinding, AgentReport, AgentReportError, AutoApprove, DocToolCtx, LocalFileHost,
-    PlainTextExtractor, PlanPins, PreviewOutcome, RingBotPersona, RingEvent, RingRoots,
-    RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunState, SchemaCtx, StartRun, TaintLevel,
-    TaintSource, ToolRunCtx, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
+    child_tool_catalogue, match_explicit_delegation, parse_recipe_str, preview_with_extra, route,
+    wrap_untrusted_context_value, AgentFinding, AgentReport, AgentReportError, AutoApprove,
+    DocToolCtx, LocalFileHost, PlainTextExtractor, PlanPins, PreviewOutcome, RingBotPersona,
+    RingEvent, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, Route, RunMode, RunState,
+    SchemaCtx, StartRun, TaintLevel, TaintSource, ToolRunCtx, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, ToolDependencies};
 use sovereign_kb::SqliteKbStore;
@@ -980,4 +980,72 @@ args = { file = "downloads:/brief.txt" }
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 1);
     assert!(reqs[0].json_schema.is_none());
+}
+
+#[tokio::test]
+async fn explicit_delegation_prefix_outranks_recipe_and_ignores_mid_sentence() {
+    let personas = default_bots();
+    assert_eq!(
+        match_explicit_delegation(
+            "Ask the analyst to extract the totals from the three invoice PDFs in Downloads and tell me the sum.",
+            &personas
+        )
+        .map(|(id, _)| id),
+        Some("analyst".to_owned())
+    );
+    assert_eq!(
+        match_explicit_delegation(
+            "Please have the doc writer summarize the status report.",
+            &personas
+        )
+        .map(|(id, _)| id),
+        Some("doc-writer".to_owned())
+    );
+    assert_eq!(
+        match_explicit_delegation(
+            "Email my manager and ask the analyst to check P-12.",
+            &personas
+        ),
+        None
+    );
+
+    let env = DelegateEnv::new("delegation_beats_recipe");
+    let extract_toml = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes/extract_to_xlsx.toml"),
+    )
+    .unwrap();
+    let extract_recipe = parse_recipe_str("extract_to_xlsx.toml", &extract_toml).unwrap();
+    let recipes = vec![extract_recipe.clone()];
+
+    // Prompt matching extract_to_xlsx regex still routes to extract_to_xlsx without delegation prefix.
+    assert_eq!(
+        route("Extract the invoice totals in Downloads to Excel", &recipes),
+        Route::Recipe("extract_to_xlsx".to_owned())
+    );
+
+    // Explicit delegation prefix overrides extract_to_xlsx in RingRuntime and executes ask_agent("analyst").
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "steps": [{ "use": "kb_search", "intent": "Check invoice total policy" }] })
+            .to_string(),
+        json!({ "query": "invoice total" }).to_string(),
+        json!({ "summary": "Total is 100.", "findings": [], "remaining": [] }).to_string(),
+        "The analyst reports 100.".to_owned(),
+    ]));
+    let rt = make_runtime(
+        &env,
+        vec![extract_recipe],
+        personas,
+        llm,
+        Arc::new(MemAuditSink::new()),
+        RingRuntimeConfig::default(),
+    );
+    let rid = rt
+        .start_run(default_req(
+            "Ask the analyst to extract the totals from the three invoice PDFs in Downloads and tell me the sum.",
+        ))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let route_ev = events.iter().find(|e| e.event == "route").unwrap();
+    assert_eq!(route_ev.data["recipes"], json!(["ask_agent"]));
+    assert_ne!(route_ev.data["kind"], json!("recipe"));
 }

@@ -61,9 +61,9 @@ pub use router::{route, Route};
 pub use store::RingStore;
 pub use tools::{
     apply, apply_with_artifacts, find_tool, format_tool_output_for_model, preview,
-    preview_with_extra, preview_with_extract, preview_with_mail, DocToolCtx, ExtractRunCtx,
-    MailToolCtx, PreparedAction, PreviewOutcome, RingToolSpec, SchemaCtx, ToolRunCtx,
-    RING_DOC_AND_AGENT_TOOLS, RING_FS_TOOLS, RING_MAIL_TOOLS,
+    preview_with_extra, preview_with_extract, preview_with_mail, validate_folder_vpath, DocToolCtx,
+    ExtractRunCtx, MailToolCtx, PreparedAction, PreviewOutcome, RingToolSpec, SchemaCtx,
+    ToolRunCtx, RING_DOC_AND_AGENT_TOOLS, RING_FS_TOOLS, RING_MAIL_TOOLS,
 };
 pub use types::{
     format_compact_number, generate_prefixed_id, is_valid_root_name, now_utc_rfc3339,
