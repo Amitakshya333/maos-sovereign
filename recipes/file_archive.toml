@@ -1,0 +1,62 @@
+id = "file_archive"
+title = "Archive files into a zip"
+description = "Compress matching files into a new deflated .zip archive, optionally quarantining originals."
+family = "files"
+priority = 60
+
+[match]
+any = [
+  '\b(archive|zip|compress|bundle)\b.*\b(files?|logs?|pdfs?|documents?|downloads|desktop|reports?)\b',
+  '\bcreate\s+(?:a\s+)?zip\b',
+]
+all = []
+none = ['\bundo\b']
+verbs = ["archive", "zip", "compress", "bundle"]
+examples = [
+  "Archive the log files in Downloads to old_logs.zip",
+  "Zip all reports in Documents into downloads:/reports.zip",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder containing files to archive"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Only include files whose name contains this text"
+
+[slots.archive]
+type = "vpath_file"
+required = true
+default = "downloads:/archive.zip"
+description = "Destination .zip virtual path"
+pin = "dest_root"
+
+[slots.remove_originals]
+type = "bool"
+required = false
+default = false
+description = "Move originals to quarantine after verifying the archive"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find files to archive in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = false, limit = 200 }
+
+[[steps]]
+id = "pack"
+tool = "archive_files"
+title = "Create archive {{slots.archive}}"
+args = { archive = "{{slots.archive}}", remove_originals = "{{slots.remove_originals}}" }
+fill = ["files"]
+hint = "Select only the matching file handles to include in the zip archive."
+context = ["scan.files"]
+
+[finish]
+summary = "Archived {{steps.pack.file_count}} file(s) into {{steps.pack.archive}}."
+notify = true

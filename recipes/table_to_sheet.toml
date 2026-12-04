@@ -1,0 +1,64 @@
+id = "table_to_sheet"
+title = "Convert a document table to Excel"
+description = "Pull an existing table from a CSV, Excel, PDF, or Word document and export it to a formatted spreadsheet."
+family = "extract"
+priority = 70
+
+[match]
+any = [
+  '\bextract\s+table\b',
+  '\b(convert|turn|export)\b.*\b(table|csv)\b.*\b(excel|xlsx|spreadsheet|sheet)\b',
+  '\btable\b.*\bto\b.*\b(excel|xlsx|spreadsheet|sheet)\b',
+]
+all = []
+none = []
+verbs = ["convert", "export"]
+examples = [
+  "Convert the readings CSV in Downloads to an Excel spreadsheet",
+  "Extract table from the PDF in Documents to Excel sheet",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder containing the file with the table"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Optional substring to identify the target file"
+
+[slots.sheet_or_page]
+type = "int"
+required = false
+description = "Optional 1-based sheet or page number"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find table file in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = true, limit = 50 }
+
+[[steps]]
+id = "pull"
+tool = "extract_table"
+title = "Read structured table"
+args = { sheet_or_page = "{{slots.sheet_or_page}}" }
+fill = ["file"]
+hint = "Select the file handle that holds the requested table."
+context = ["scan.files"]
+
+[[steps]]
+id = "sheet"
+tool = "table_to_xlsx"
+title = "Write table to Excel"
+args = { table = "{{steps.pull.table}}", add_totals = true }
+fill = ["sheet_name", "file_stem"]
+hint = "Provide a short sheet_name (<= 31 chars) and file_stem."
+context = ["pull.headers", "facts"]
+
+[finish]
+summary = "Exported table ({{steps.pull.row_count}} rows) to {{steps.sheet.path}}."
+notify = true

@@ -1,0 +1,44 @@
+id = "file_dedupe"
+title = "Find and clean duplicate files"
+description = "Find byte-identical duplicate files in a folder and move extra newer copies to quarantine."
+family = "files"
+priority = 65
+
+[match]
+any = [
+  '\b(dedupe|deduplicate)\b',
+  '\bduplicates?\b',
+]
+all = []
+none = ['\bundo\b']
+verbs = ["dedupe", "deduplicate", "clean"]
+examples = [
+  "Find duplicate files in Downloads and trash the extra copies",
+  "Deduplicate files in Documents",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder to scan for duplicate files"
+pin = "source_root"
+
+[[steps]]
+id = "scan"
+tool = "find_duplicates"
+title = "Find duplicate files in {{slots.source}}"
+args = { root = "{{slots.source}}", recursive = true }
+
+[[steps]]
+id = "trash"
+tool = "trash_files"
+title = "Move duplicate copies to quarantine"
+args = { reason = "duplicate file cleanup" }
+fill = ["files"]
+hint = "Select ONLY the handles listed in scan.extras; never include any handle listed as scan.keep."
+context = ["scan.groups", "scan.extras"]
+
+[finish]
+summary = "Moved {{steps.trash.applied}} duplicate file(s) to quarantine."
+notify = true
