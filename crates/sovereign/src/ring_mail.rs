@@ -5,8 +5,9 @@ use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::Deserialize;
 use sovereign_agent::ring::{
-    verify_and_read_attachment_bytes, MailAttachmentInfo, MailFuture, MailMessage, MailReader,
-    MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail, RingError, RingResult,
+    parse_strict_email_address, verify_and_read_attachment_bytes, MailAttachmentInfo, MailFuture,
+    MailMessage, MailReader, MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail,
+    RingError, RingResult,
 };
 use sovereign_llm::{ChildProcessGuard, ShaCacheStore};
 use sovereign_safety::load_secret;
@@ -93,6 +94,40 @@ fn resolve_checked_addrs(host: &str, port: u16, allowed: &[IpCidr]) -> RingResul
     Ok(addrs)
 }
 
+fn smtp_addresses_ready(addrs: &[SocketAddr], deadline: Instant) -> bool {
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if TcpStream::connect_timeout(addr, remaining.min(Duration::from_millis(50))).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod smtp_probe_tests {
+    use super::*;
+
+    #[test]
+    fn smtp_probe_requires_a_successful_connect_before_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+        assert!(smtp_addresses_ready(
+            &[live],
+            Instant::now() + Duration::from_millis(200)
+        ));
+        drop(listener);
+
+        assert!(!smtp_addresses_ready(
+            &[live],
+            Instant::now() + Duration::from_millis(150)
+        ));
+    }
+}
+
 pub struct MailpitSupervisor {
     guard: Mutex<Option<ChildProcessGuard>>,
 }
@@ -141,7 +176,21 @@ impl MailpitSupervisor {
             .map_err(|e| format!("failed wrapping mailpit in job guard: {e}"))?;
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let smtp_probe = smtp_addr.parse::<SocketAddr>().ok();
+        let smtp_host = cfg
+            .smtp_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let smtp_probe: Vec<SocketAddr> = (smtp_host, cfg.smtp_port)
+            .to_socket_addrs()
+            .map_err(|e| format!("failed resolving Mailpit SMTP address '{smtp_addr}': {e}"))?
+            .collect();
+        if smtp_probe.is_empty() {
+            return Err(format!(
+                "Mailpit SMTP address '{smtp_addr}' resolved to no addresses"
+            ));
+        }
+        let mut smtp_ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = guard.try_wait() {
                 let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -161,12 +210,16 @@ impl MailpitSupervisor {
                 );
                 return Err(format!("mailpit exited prematurely ({status}): {snippet}"));
             }
-            if let Some(addr) = smtp_probe {
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-                    break;
-                }
+            if smtp_addresses_ready(&smtp_probe, deadline) {
+                smtp_ready = true;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if !smtp_ready {
+            return Err(format!(
+                "Mailpit SMTP readiness timed out for '{smtp_addr}' after 2 seconds"
+            ));
         }
 
         Ok(Self {
@@ -248,6 +301,26 @@ impl MailTransport for LettreTransport {
 
     fn send<'a>(&'a self, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move {
+            for raw in msg.to.iter().chain(&msg.cc) {
+                let (_, domain) = parse_strict_email_address(raw).map_err(|err| {
+                    RingError::new(
+                        "mail_policy",
+                        format!("invalid mail recipient '{raw}': {err}"),
+                    )
+                })?;
+                if !self
+                    .cfg
+                    .allowed_recipient_domains
+                    .iter()
+                    .any(|allowed| allowed.trim().eq_ignore_ascii_case(&domain))
+                {
+                    return Err(RingError::new(
+                        "mail_policy",
+                        format!("recipient domain '{domain}' is not allowed"),
+                    ));
+                }
+            }
+
             let resolved = resolve_and_check_host_cidrs(
                 &self.cfg.smtp_host,
                 self.cfg.smtp_port,
@@ -392,6 +465,7 @@ impl MailpitReader {
         let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
         let addrs = resolve_checked_addrs(host_clean, port, &self.cfg.allowed_host_cidrs)?;
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none());
         if host_clean.parse::<IpAddr>().is_err() {

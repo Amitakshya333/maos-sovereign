@@ -26,8 +26,8 @@ use sovereign_types::{
     KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
 };
 use std::convert::Infallible;
-use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{IsTerminal, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -341,6 +341,31 @@ impl EmbeddedDaemon {
     }
 }
 
+fn configured_bind_addr(host: &str, port: u16) -> sovereign_types::Result<SocketAddr> {
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse::<IpAddr>()
+            .map_err(|e| SovereignError::InvalidInput(format!("invalid bind host '{host}': {e}")))?
+    };
+    if !ip.is_loopback() {
+        return Err(SovereignError::PolicyDenied(format!(
+            "bind host '{host}' is not loopback; use --lan for explicit LAN access"
+        )));
+    }
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn daemon_bind_error(addr: SocketAddr, error: std::io::Error) -> SovereignError {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        SovereignError::Unavailable(format!(
+            "a daemon is already running or owns bind address {addr}; refusing a second daemon"
+        ))
+    } else {
+        SovereignError::Io(format!("failed binding daemon on {addr}: {error}"))
+    }
+}
+
 /// Start a silent loopback daemon in the background (for `sovereign tui`) and return a handle
 /// that shuts down `axum`, `netmon`, `GpuCoordinator`, and cleans up `daemon.token`.
 pub async fn start_embedded_daemon(
@@ -349,17 +374,10 @@ pub async fn start_embedded_daemon(
     services: AppServices,
 ) -> sovereign_types::Result<EmbeddedDaemon> {
     let port = port_override.unwrap_or(config.port);
-    let addr: SocketAddr = format!("{}:{port}", config.bind_host)
-        .parse()
-        .map_err(|e| {
-            SovereignError::InvalidInput(format!(
-                "invalid bind address '{}:{port}': {e}",
-                config.bind_host
-            ))
-        })?;
-    let listener = TcpListener::bind(addr).await.map_err(|e| {
-        sovereign_types::SovereignError::Io(format!("failed binding daemon on {addr}: {e}"))
-    })?;
+    let addr = configured_bind_addr(&config.bind_host, port)?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| daemon_bind_error(addr, e))?;
     let actual_addr = listener.local_addr().map_err(|e| {
         sovereign_types::SovereignError::Io(format!("failed reading local bind addr: {e}"))
     })?;
@@ -422,14 +440,11 @@ pub async fn run_daemon(
     }
 
     let port = port_override.unwrap_or(config.port);
-    let bind_ip = if lan_mode {
-        "0.0.0.0"
+    let addr = if lan_mode {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
     } else {
-        config.bind_host.as_str()
+        configured_bind_addr(&config.bind_host, port)?
     };
-    let addr: SocketAddr = format!("{bind_ip}:{port}").parse().map_err(|e| {
-        SovereignError::InvalidInput(format!("invalid bind address '{bind_ip}:{port}': {e}"))
-    })?;
 
     if lan_mode {
         tracing::warn!(
@@ -442,9 +457,9 @@ pub async fn run_daemon(
         );
     }
 
-    let listener = TcpListener::bind(addr).await.map_err(|e| {
-        sovereign_types::SovereignError::Io(format!("failed binding daemon on {addr}: {e}"))
-    })?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| daemon_bind_error(addr, e))?;
     let actual_addr = listener.local_addr().map_err(|e| {
         sovereign_types::SovereignError::Io(format!("failed reading local bind addr: {e}"))
     })?;
@@ -479,8 +494,13 @@ pub async fn run_daemon(
         actual_addr.ip().to_string()
     };
     println!(
-        "MAOS Sovereign daemon listening on http://{display_host}:{}/?token={token}",
-        actual_addr.port()
+        "MAOS Sovereign daemon listening on {}",
+        format_daemon_url(
+            &display_host,
+            actual_addr.port(),
+            &token,
+            std::io::stdout().is_terminal(),
+        )
     );
     let _ = std::io::stdout().flush();
 
@@ -1166,9 +1186,10 @@ async fn post_approval(
                     .unwrap_or(false)
         });
         if is_ring_approval {
-            let edits = body
-                .edits
-                .and_then(|v| serde_json::from_value::<EmailEdits>(v).ok());
+            let edits = match parse_approval_edits(body.edits.clone()) {
+                Ok(edits) => edits,
+                Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+            };
             let exclude_ops = body.exclude_ops.into_iter().map(|i| i as usize).collect();
             ring.set_decision_extras(&id, DecisionExtras { edits, exclude_ops });
         }
@@ -1257,6 +1278,23 @@ fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
+fn parse_approval_edits(
+    edits: Option<serde_json::Value>,
+) -> std::result::Result<Option<EmailEdits>, String> {
+    edits
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("invalid_edits: {e}"))
+}
+
+fn format_daemon_url(host: &str, port: u16, token: &str, include_token: bool) -> String {
+    if include_token {
+        format!("http://{host}:{port}/?token={token}")
+    } else {
+        format!("http://{host}:{port}/")
+    }
+}
+
 /// Format a deterministic summary of ingestion results for CLI output and `e2e.ps1`.
 pub fn format_ingest_summary(
     ingested_docs: usize,
@@ -1275,4 +1313,46 @@ pub fn format_ingest_summary(
         ));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod bind_address_tests {
+    use super::*;
+
+    #[test]
+    fn configured_localhost_binds_to_loopback_and_rejects_lan_addresses() {
+        assert_eq!(
+            configured_bind_addr("localhost", 7341).unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 7341))
+        );
+        assert_eq!(
+            configured_bind_addr("::1", 7341).unwrap(),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 7341))
+        );
+        assert!(configured_bind_addr("0.0.0.0", 7341).is_err());
+    }
+
+    #[test]
+    fn address_in_use_reports_existing_daemon_without_ephemeral_fallback() {
+        let err = daemon_bind_error(
+            SocketAddr::from(([127, 0, 0, 1], 7341)),
+            std::io::Error::new(std::io::ErrorKind::AddrInUse, "occupied"),
+        );
+        assert!(err.to_string().contains("daemon is already running"));
+    }
+
+    #[test]
+    fn malformed_approval_edits_are_rejected() {
+        let err = parse_approval_edits(Some(serde_json::json!({ "subject": 42 }))).unwrap_err();
+        assert!(err.starts_with("invalid_edits:"));
+    }
+
+    #[test]
+    fn startup_url_omits_token_when_output_is_not_a_terminal() {
+        assert_eq!(
+            format_daemon_url("127.0.0.1", 7341, "secret", false),
+            "http://127.0.0.1:7341/"
+        );
+        assert!(format_daemon_url("127.0.0.1", 7341, "secret", true).contains("?token=secret"));
+    }
 }
