@@ -35,7 +35,10 @@ function readViewFromHash(valid: readonly ActiveView[]): ActiveView {
 
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>(() => readViewFromHash(VALID_VIEWS));
-  const [ringOn, setRingOn] = useState<boolean>(true);
+  // Optimistic nav visibility was wrong (C3-16): start hidden, show only
+  // after the daemon confirms Ring is enabled.
+  const [ringOn, setRingOn] = useState<boolean>(false);
+  const [ringChecked, setRingChecked] = useState<boolean>(false);
   const navItems = useMemo(() => (ringOn ? VIEW_NAV_ITEMS : VIEW_NAV_ITEMS.filter((v) => v.id !== 'ring')), [ringOn]);
   const navIds = useMemo<readonly ActiveView[]>(() => navItems.map((v) => v.id), [navItems]);
   const [isMobile, setIsMobile] = useState<boolean>(() =>
@@ -82,9 +85,32 @@ export function App() {
     [isMobile],
   );
 
+  // Re-fetch when auth completes (a token save swaps the client), so the
+  // pre-auth failure doesn't stick for the session (C3-16).
   useEffect(() => {
-    getRingConfig().then((cfg) => setRingOn(cfg !== null)).catch(() => {});
-  }, []);
+    if (authNeeded) return;
+    let cancelled = false;
+    getRingConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setRingOn(cfg !== null);
+        setRingChecked(true);
+      })
+      .catch(() => {
+        if (!cancelled) setRingChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authNeeded]);
+
+  // Once the check has resolved, a disabled Ring must not strand the user
+  // on the ring view.
+  useEffect(() => {
+    if (ringChecked && !ringOn && activeView === 'ring') {
+      selectView('chat');
+    }
+  }, [ringChecked, ringOn, activeView, selectView]);
 
   useEffect(() => {
     const onHash = () => setActiveView(readViewFromHash(navIds));

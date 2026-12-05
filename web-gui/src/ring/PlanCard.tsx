@@ -14,7 +14,6 @@ function glyph(status: string): string {
   if (status === 'skipped' || status === 'skipped_dry_run') return '–';
   return '○';
 }
-
 // Instance letter of a "<letter>.<step>" id, or null for loose "s<N>" steps.
 function instanceOf(stepId: string): string | null {
   const m = /^([a-z])\./.exec(stepId);
@@ -27,36 +26,45 @@ interface SlotField {
   value: string;
 }
 
-// Editable slot fields (GUI.md:200): only recipe slots that are pins — an
-// arg named as a pin, or a string arg whose value names a pinned root
-// ("root:/...") or a pinned recipient. Never arbitrary step args keys.
-// Only in instances where every step is still pending; first value wins
-// per (letter, key).
-function slotFields(plan: RingPlan): SlotField[] {
+/** Editable slot values come from the daemon's resolved per-instance slot
+ * map (`plan.slots`, C3 CONTRACTS Plan fields): the keys ARE the recipe slot
+ * names `set_slots` accepts, so no args-name guessing is needed (C3-14).
+ * An instance is editable only while every one of its steps is still
+ * pending; older daemons without `plan.slots` simply offer no fields. */
+export function selfCheckPlanSlots(): { ok: boolean; diff: string } {
+  const plan = {
+    plan_id: 'pln_selfcheck',
+    run_id: 'rr_selfcheck',
+    revision: 1,
+    source: 'planner',
+    goal: 'g',
+    pins: { source_root: [], dest_root: [], recipients: [] },
+    steps: [
+      { id: 'a.scan', recipe: 'file_organize', tool: 'search_files', title: 'Scan', agent: 'lead', effect: 'read', tier: 'none', args: { root: 'downloads:/' }, fill: [], status: 'pending' },
+    ],
+    slots: { a: { source: { value: 'downloads:/', slot_type: 'string', required: true } } },
+  } as unknown as RingPlan;
+  const fields = slotFields(plan);
+  const ok = fields.length === 1 && fields[0].key === 'source' && fields[0].value === 'downloads:/';
+  return { ok, diff: ok ? '' : `plan.slots fields failed: ${JSON.stringify(fields)}` };
+}
+
+export function slotFields(plan: RingPlan): SlotField[] {
+  if (!plan.slots) return [];
   const started = new Set<string>();
-  for (const s of plan.steps) {
+  plan.steps.forEach((s) => {
     const letter = instanceOf(s.id);
     if (letter && s.status !== 'pending') started.add(letter);
-  }
-  const pinKeys = new Set(['source_root', 'dest_root', 'recipients']);
-  const pinRoots = new Set([...plan.pins.source_root, ...plan.pins.dest_root]);
-  const pinRecipients = new Set(plan.pins.recipients);
-  const isPinSlot = (key: string, value: string): boolean => {
-    if (pinKeys.has(key) || pinRecipients.has(value)) return true;
-    const cut = value.indexOf(':/');
-    return cut > 0 && pinRoots.has(value.slice(0, cut));
-  };
-  const seen = new Set<string>();
+  });
   const out: SlotField[] = [];
-  for (const s of plan.steps) {
-    const letter = instanceOf(s.id);
-    if (!letter || started.has(letter)) continue;
-    const args = s.args as Record<string, unknown>;
-    for (const k of Object.keys(args)) {
-      const v = args[k];
-      if (typeof v !== 'string' || !isPinSlot(k, v) || seen.has(`${letter}:${k}`)) continue;
-      seen.add(`${letter}:${k}`);
-      out.push({ letter, key: k, value: v });
+  for (const [letter, slots] of Object.entries(plan.slots)) {
+    if (started.has(letter)) continue;
+    for (const [key, info] of Object.entries(slots)) {
+      out.push({
+        letter,
+        key,
+        value: info.value == null ? '' : String(info.value),
+      });
     }
   }
   return out;
@@ -165,11 +173,17 @@ export function PlanCard({
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               e.preventDefault();
+              // Don't let the overlay's window-level Esc-to-hide see this.
+              e.stopPropagation();
               onEditableChange(false);
             } else if (e.key === 'Enter' && e.ctrlKey) {
               e.preventDefault();
               void save();
             } else if (e.key === 'Delete') {
+              // Delete inside a text field edits text; it must not remove
+              // the enclosing step (C4-02).
+              const tgt = e.target as HTMLElement;
+              if (tgt.closest('input, textarea, select, [contenteditable="true"]')) return;
               const li = (e.target as HTMLElement).closest('[data-step-id]');
               const id = li?.getAttribute('data-step-id');
               const step = plan.steps.find((s) => s.id === id);

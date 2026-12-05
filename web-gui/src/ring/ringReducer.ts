@@ -241,7 +241,11 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     case 'checkpoint':
       return next;
     case 'delegation': {
-      next.delegations = mergeDelegation(next.delegations, as<DelegationPayload>(evt.data));
+      // Daemon frames omit `ts` (C3-32): stamp client arrival so the tree's
+      // elapsed badge can render for live delegations.
+      const p = as<DelegationPayload>(evt.data);
+      const stamped = p.ts ? p : { ...p, ts: new Date().toISOString() };
+      next.delegations = mergeDelegation(next.delegations, stamped);
       return next;
     }
     case 'approval_required': {
@@ -372,11 +376,21 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     dg?.started_ts === '2026-01-01T00:00:00.000Z' &&
     dg?.ts === '2026-01-01T00:00:21.000Z' &&
     (dg ? delegationElapsedSecs(dg) : -1) === 21;
-  const ok = visualsOk && tsOk;
+  // C3-32: daemon delegation frames omit ts; client arrival stamping must
+  // still produce a started_ts and a computable elapsed.
+  let s2 = initialRingState();
+  const dgBase = { run_id, delegation_id: 'dg_nots', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', depth: 1, report: null };
+  s2 = reduceRingEvent(s2, ev('delegation', { ...dgBase, status: 'started' }));
+  s2 = reduceRingEvent(s2, ev('delegation', { ...dgBase, status: 'finished' }));
+  const dg2 = s2.delegations.find((d) => d.delegation_id === 'dg_nots');
+  const stampOk = !!dg2?.ts && !!dg2?.started_ts && (dg2 ? delegationElapsedSecs(dg2) !== null : false);
+  const ok = visualsOk && tsOk && stampOk;
   const diff = !visualsOk
     ? `expected ${expected.join(',')} got ${actual.join(',')}`
     : !tsOk
       ? `delegation ts merge failed: ${JSON.stringify(dg)}`
-      : '';
+      : !stampOk
+        ? `delegation arrival stamp failed: ${JSON.stringify(dg2)}`
+        : '';
   return { ok, diff };
 }

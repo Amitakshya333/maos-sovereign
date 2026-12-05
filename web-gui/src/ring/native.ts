@@ -26,7 +26,8 @@ export const ringNative = {
     try {
       const c = core();
       if (!c) return false;
-      await c.invoke('ring_expand', { run_id: run_id ?? null });
+      // Tauri maps Rust `run_id` from a camelCase JS key.
+      await c.invoke('ring_expand', { runId: run_id ?? null });
       return true;
     } catch {
       return false;

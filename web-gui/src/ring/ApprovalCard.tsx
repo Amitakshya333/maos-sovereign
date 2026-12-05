@@ -174,6 +174,47 @@ function EmailPreviewView({
   );
 }
 
+/** Send gating for email approvals (C3-15): blocked for any policy/verifier
+ * failure, except when the ONLY policy violation is `unsupported_numbers`
+ * and the user has edited subject or body (the daemon re-verifies the edit). */
+export function emailSendBlocked(
+  email: EmailPreview | null,
+  subject: string,
+  body: string,
+): boolean {
+  if (!email) return false;
+  if (email.policy.ok && email.verifier.unsupported.length === 0) return false;
+  const onlyUnsupported =
+    !email.policy.ok &&
+    email.policy.violations.length > 0 &&
+    email.policy.violations.every((v) => v === 'unsupported_numbers');
+  const edited = subject !== email.subject || body !== email.body;
+  return !(onlyUnsupported && edited);
+}
+
+export function selfCheckEmailSendGate(): { ok: boolean; diff: string } {
+  const email = {
+    kind: 'email',
+    draft_id: 'd_selfcheck',
+    from: 'ring@plant.local',
+    to: ['priya.nair@plant.local'],
+    cc: [],
+    subject: 'Report 2026-13-45',
+    body: 'Total 42',
+    attachments: [],
+    policy: { ok: false, violations: ['unsupported_numbers'] },
+    verifier: { ok: false, unsupported: [{ text: '2026-13-45', reason: 'bad date' }] },
+    redaction_findings: [],
+    send_delay_secs: 10,
+    editable: ['subject', 'body'],
+  } as unknown as EmailPreview;
+  const ok =
+    emailSendBlocked(email, email.subject, email.body) === true &&
+    emailSendBlocked(email, 'Report', email.body) === false &&
+    emailSendBlocked(email, email.subject, 'Total 43') === false;
+  return { ok, diff: ok ? '' : 'email send gate failed' };
+}
+
 export function ApprovalCard({
   approval,
   busy,
@@ -222,8 +263,12 @@ export function ApprovalCard({
     ? fileOps.ops.filter((o) => o.op !== 'mkdir' && !excluded.has(o.idx)).length
     : 0;
 
-  const sendBlocked =
-    email !== null && (!email.policy.ok || email.verifier.unsupported.length > 0);
+  const sendBlocked = emailSendBlocked(email, subject, body);
+
+  const handleDeny = () => {
+    if (busy) return;
+    onDeny();
+  };
 
   const handleAllow = () => {
     if (busy) return;
@@ -261,7 +306,7 @@ export function ApprovalCard({
         }
         if (!isEmail && e.altKey && (e.key === 'd' || e.key === 'D')) {
           e.preventDefault();
-          onDeny();
+          handleDeny();
           return;
         }
         // Minimal focus trap.
@@ -318,7 +363,7 @@ export function ApprovalCard({
       {fileOps && <div className="ring-muted">You can undo this afterwards.</div>}
 
       <div className="ring-approval-btns">
-        <button ref={denyRef} type="button" disabled={busy} onClick={onDeny} className="ring-btn">
+        <button ref={denyRef} type="button" disabled={busy} onClick={handleDeny} className="ring-btn">
           Deny
         </button>
         <button

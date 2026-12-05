@@ -111,10 +111,12 @@ impl RingHttp {
     fn new(base_url: String, token: String) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .no_proxy()
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
         let stream_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
             .build()
             .map_err(|e| format!("failed to build SSE HTTP client: {e}"))?;
         Ok(Self {
@@ -1017,9 +1019,12 @@ async fn follow_run(
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = Term::stdout().is_term();
 
-    let mut json_stdin_rx: Option<mpsc::UnboundedReceiver<Option<Result<String, String>>>> = None;
-    let mut json_stdin_eof = stdin_already_consumed;
-    if json_mode && !stdin_already_consumed {
+    // One stdin-reader thread for the whole follow (L-05): JSON mode reads
+    // approval commands from it; human TTY mode forwards lines to the active
+    // approval prompt's own channel, so no prompt ever blocks on stdin itself.
+    let mut stdin_rx: Option<mpsc::UnboundedReceiver<Option<Result<String, String>>>> = None;
+    let mut stdin_eof = stdin_already_consumed;
+    if !stdin_already_consumed && (json_mode || stdin_is_tty) {
         let (tx, rx) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
             let stdin = io::stdin();
@@ -1038,7 +1043,7 @@ async fn follow_run(
             }
             let _ = tx.send(None);
         });
-        json_stdin_rx = Some(rx);
+        stdin_rx = Some(rx);
     }
 
     let mut last_seq: i64 = 0;
@@ -1057,7 +1062,15 @@ async fn follow_run(
     let mut pending_strict_delay: Option<u64> = None;
 
     let (apr_done_tx, mut apr_done_rx) = mpsc::unbounded_channel::<ApprovalTaskResult>();
-    let mut active_prompt_abort: Option<tokio::task::AbortHandle> = None;
+    // The one human approval prompt currently waiting for input, if any.
+    // `tx` feeds lines to its blocking thread; dropping it wakes that thread
+    // with EOF when the approval is resolved elsewhere (L-05).
+    struct ActivePrompt {
+        id: String,
+        tx: Option<std::sync::mpsc::Sender<Option<String>>>,
+        abort: tokio::task::AbortHandle,
+    }
+    let mut active_prompt: Option<ActivePrompt> = None;
 
     'reconnect: loop {
         let resp = match http.open_sse(run_id, last_seq).await {
@@ -1101,7 +1114,11 @@ async fn follow_run(
                     }
                 }
                 Some(res) = apr_done_rx.recv() => {
-                    active_prompt_abort = None;
+                    // Clear the active prompt only when this result is its own
+                    // (C5-N03): a stale result must not disarm a newer prompt.
+                    if active_prompt.as_ref().is_some_and(|ap| ap.id == res.approval_id) {
+                        active_prompt = None;
+                    }
                     if pending_approvals.remove(&res.approval_id) {
                         if res.allow {
                             pending_strict_delay = res.send_delay_secs;
@@ -1120,13 +1137,23 @@ async fn follow_run(
                     }
                 }
                 stdin_msg = async {
-                    match json_stdin_rx.as_mut() {
+                    match stdin_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
                 } => {
                     match stdin_msg {
                         Some(Some(Ok(line))) => {
+                            if !json_mode {
+                                // Human mode: the line belongs to the active
+                                // approval prompt, never to a stale reader.
+                                if let Some(ap) = active_prompt.as_mut() {
+                                    if let Some(tx) = &ap.tx {
+                                        let _ = tx.send(Some(line));
+                                    }
+                                }
+                                continue;
+                            }
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
@@ -1157,16 +1184,25 @@ async fn follow_run(
                         }
                         Some(Some(Err(e))) => {
                             eprintln!("Stdin read error: {e}");
-                            json_stdin_eof = true;
-                            json_stdin_rx = None;
+                            stdin_eof = true;
+                            stdin_rx = None;
+                            // Wake any active prompt with EOF (fail closed).
+                            if let Some(ap) = active_prompt.as_mut() {
+                                ap.tx = None;
+                            }
                         }
                         Some(None) | None => {
-                            json_stdin_eof = true;
-                            json_stdin_rx = None;
-                            let to_deny: Vec<String> = pending_approvals.drain().collect();
-                            for id in to_deny {
-                                let path = format!("/api/approvals/{}", encode_query_component(&id));
-                                let _ = http.post_json(&path, json!({ "allow": false })).await;
+                            stdin_eof = true;
+                            stdin_rx = None;
+                            if json_mode {
+                                let to_deny: Vec<String> = pending_approvals.drain().collect();
+                                for id in to_deny {
+                                    let path = format!("/api/approvals/{}", encode_query_component(&id));
+                                    let _ = http.post_json(&path, json!({ "allow": false })).await;
+                                }
+                            } else if let Some(ap) = active_prompt.as_mut() {
+                                // EOF: the active prompt reads None and denies.
+                                ap.tx = None;
                             }
                         }
                     }
@@ -1204,7 +1240,7 @@ async fn follow_run(
                                         if let Some(apr_id) = data["id"].as_str().map(str::to_owned) {
                                             pending_approvals.insert(apr_id.clone());
                                             if json_mode {
-                                                if json_stdin_eof {
+                                                if stdin_eof {
                                                     pending_approvals.remove(&apr_id);
                                                     let path = format!("/api/approvals/{}", encode_query_component(&apr_id));
                                                     let _ = http.post_json(&path, json!({ "allow": false })).await;
@@ -1218,20 +1254,40 @@ async fn follow_run(
                                             } else {
                                                 let data_clone = data.clone();
                                                 let tx = apr_done_tx.clone();
+                                                let (ptx, prx) = std::sync::mpsc::channel::<Option<String>>();
+                                                let prompt_lines = PromptLines { rx: prx };
                                                 let handle = tokio::task::spawn_blocking(move || {
-                                                    let res = prompt_user_for_approval(&data_clone, stdout_is_tty);
+                                                    let res = prompt_user_for_approval(&data_clone, stdout_is_tty, prompt_lines);
                                                     let _ = tx.send(res);
                                                 });
-                                                active_prompt_abort = Some(handle.abort_handle());
+                                                let mut ap = ActivePrompt {
+                                                    id: apr_id.clone(),
+                                                    tx: Some(ptx),
+                                                    abort: handle.abort_handle(),
+                                                };
+                                                if stdin_eof {
+                                                    // No more input can arrive: close
+                                                    // the channel so the prompt denies.
+                                                    ap.tx = None;
+                                                }
+                                                active_prompt = Some(ap);
                                             }
                                         }
                                     }
                                     "approval_resolved" => {
                                         if let Some(apr_id) = data["id"].as_str() {
-                                            if pending_approvals.remove(apr_id) {
-                                                if let Some(ah) = active_prompt_abort.take() {
-                                                    ah.abort();
-                                                }
+                                            if pending_approvals.remove(apr_id)
+                                                && active_prompt
+                                                    .as_ref()
+                                                    .is_some_and(|ap| ap.id == apr_id)
+                                            {
+                                                // Resolved elsewhere: drop the line
+                                                // channel so the blocked prompt wakes
+                                                // with EOF; its deny result is then
+                                                // discarded as no longer pending.
+                                                let ap = active_prompt.take().unwrap();
+                                                drop(ap.tx);
+                                                ap.abort.abort();
                                             }
                                         }
                                         if !json_mode
@@ -1595,7 +1651,32 @@ async fn run_send_countdown(http: &RingHttp, journal_id: &str, secs: u64) {
     println!("sent");
 }
 
-fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskResult {
+/// Line source for approval prompts: fed by the single stdin-reader thread
+/// owned by `follow_run` (L-05). A closed channel (EOF, or the prompt was
+/// resolved elsewhere and its sender dropped) reads as EOF, so prompts fail
+/// closed and never block on the process stdin directly.
+struct PromptLines {
+    rx: std::sync::mpsc::Receiver<Option<String>>,
+}
+
+impl PromptLines {
+    fn read_line(&self, buf: &mut String) -> bool {
+        match self.rx.recv() {
+            Ok(Some(line)) => {
+                buf.clear();
+                buf.push_str(&line);
+                true
+            }
+            Ok(None) | Err(_) => false,
+        }
+    }
+}
+
+fn prompt_user_for_approval(
+    data: &Value,
+    stdout_is_tty: bool,
+    lines: PromptLines,
+) -> ApprovalTaskResult {
     let approval_id = data["id"].as_str().unwrap_or("").to_owned();
     let tool = data["tool"].as_str().unwrap_or("");
     let tier = data["tier"].as_str().unwrap_or("confirm");
@@ -1608,8 +1689,6 @@ fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskRe
     } else {
         Box::new(io::stderr())
     };
-    let stdin = io::stdin();
-
     match tier {
         "safe" => {
             let reason = preview["reason"]
@@ -1621,8 +1700,7 @@ fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskRe
             let _ = write!(out, "[a]llow  [d]eny  > ");
             let _ = out.flush();
             let mut line = String::new();
-            let allow =
-                stdin.lock().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("a");
+            let allow = lines.read_line(&mut line) && line.trim().eq_ignore_ascii_case("a");
             ApprovalTaskResult {
                 approval_id,
                 allow,
@@ -1651,7 +1729,7 @@ fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskRe
                 let _ = write!(out, "[d]eny  > ");
                 let _ = out.flush();
                 let mut line = String::new();
-                let _ = stdin.lock().read_line(&mut line);
+                let _ = lines.read_line(&mut line);
                 return ApprovalTaskResult {
                     approval_id,
                     allow: false,
@@ -1664,7 +1742,7 @@ fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskRe
             let _ = write!(out, "type \"send\" to send, [e]dit, or [d]eny  > ");
             let _ = out.flush();
             let mut line = String::new();
-            if stdin.lock().read_line(&mut line).is_err() {
+            if !lines.read_line(&mut line) {
                 return ApprovalTaskResult {
                     approval_id,
                     allow: false,
@@ -1722,7 +1800,7 @@ fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskRe
                 let _ = out.flush();
 
                 let mut line = String::new();
-                if stdin.lock().read_line(&mut line).is_err() {
+                if !lines.read_line(&mut line) {
                     return ApprovalTaskResult {
                         approval_id,
                         allow: false,
@@ -1750,7 +1828,7 @@ fn prompt_user_for_approval(data: &Value, stdout_is_tty: bool) -> ApprovalTaskRe
                         let _ = write!(out, "exclude which? (numbers, e.g. 3 7-9) > ");
                         let _ = out.flush();
                         let mut spec = String::new();
-                        if stdin.lock().read_line(&mut spec).is_ok() {
+                        if lines.read_line(&mut spec) {
                             for idx in parse_exclude_numbers(&spec) {
                                 excluded.insert(idx);
                             }
@@ -1791,6 +1869,48 @@ fn parse_exclude_numbers(spec: &str) -> Vec<usize> {
     out
 }
 
+/// Split an `$EDITOR` value into program + args, honouring single/double
+/// quotes (C4-11): `"code --wait"` and `"\"C:\\Program Files\\ed.exe\" -f"`.
+fn split_editor_command(editor: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_cur = false;
+    for ch in editor.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                has_cur = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_cur || !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                has_cur = true;
+            }
+        }
+    }
+    if has_cur || !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// Deletes the draft temp file on every exit path (C4-11).
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn edit_email_in_editor(preview: &Value) -> Option<Value> {
     let subj = preview["subject"].as_str().unwrap_or("");
     let body = preview["body"].as_str().unwrap_or("");
@@ -1798,6 +1918,7 @@ fn edit_email_in_editor(preview: &Value) -> Option<Value> {
         std::env::temp_dir().join(format!("maos_ring_edit_{}.txt", uuid::Uuid::new_v4()));
     let initial = format!("Subject: {subj}\n\n{body}");
     std::fs::write(&tmp_path, initial).ok()?;
+    let _tmp_guard = TempFileGuard(tmp_path.clone());
 
     let editor = std::env::var("EDITOR")
         .ok()
@@ -1809,9 +1930,15 @@ fn edit_email_in_editor(preview: &Value) -> Option<Value> {
                 "vi".to_owned()
             }
         });
-    let status = std::process::Command::new(editor).arg(&tmp_path).status();
+    let parts = split_editor_command(&editor);
+    let status = match parts.split_first() {
+        Some((prog, args)) => std::process::Command::new(prog)
+            .args(args)
+            .arg(&tmp_path)
+            .status(),
+        None => return None,
+    };
     let edited_text = std::fs::read_to_string(&tmp_path).ok();
-    let _ = std::fs::remove_file(&tmp_path);
     if !status.map(|s| s.success()).unwrap_or(false) {
         return None;
     }
@@ -2117,6 +2244,49 @@ pub fn format_email_preview(preview: &Value) -> String {
 mod tests {
     use super::*;
     use sovereign_agent::ring::Effect;
+
+    fn safe_prompt_lines(lines: &[&str]) -> PromptLines {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        for l in lines {
+            tx.send(Some((*l).to_owned())).unwrap();
+        }
+        drop(tx);
+        PromptLines { rx }
+    }
+
+    fn safe_approval_data() -> Value {
+        json!({
+            "id": "apr_test1",
+            "tool": "read_document",
+            "tier": "safe",
+            "summary": "Read a file",
+            "preview": { "reason": "added after untrusted content was read" }
+        })
+    }
+
+    #[test]
+    fn prompt_reads_lines_from_channel_not_stdin() {
+        // Preloaded "a" must allow without touching the real stdin.
+        let res = prompt_user_for_approval(&safe_approval_data(), false, safe_prompt_lines(&["a"]));
+        assert!(res.allow);
+        assert_eq!(res.approval_id, "apr_test1");
+        // Deny answer and EOF (channel closed) both fail closed.
+        let res = prompt_user_for_approval(&safe_approval_data(), false, safe_prompt_lines(&["d"]));
+        assert!(!res.allow);
+        let res = prompt_user_for_approval(&safe_approval_data(), false, safe_prompt_lines(&[]));
+        assert!(!res.allow);
+    }
+
+    #[test]
+    fn split_editor_command_handles_flags_and_quotes() {
+        assert_eq!(split_editor_command("notepad"), vec!["notepad"]);
+        assert_eq!(split_editor_command("code --wait"), vec!["code", "--wait"]);
+        assert_eq!(
+            split_editor_command("\"C:\\Program Files\\ed.exe\" -f"),
+            vec!["C:\\Program Files\\ed.exe", "-f"]
+        );
+        assert!(split_editor_command("  ").is_empty());
+    }
 
     #[test]
     fn formatters_return_plain_strings_without_ansi() {

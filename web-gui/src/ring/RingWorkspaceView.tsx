@@ -123,9 +123,10 @@ export function RingWorkspaceView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
 
-  // When a run ends: refresh the runs list, undo list and netmon.
+  // When a run ends (done or errored): refresh the runs list, undo list
+  // and netmon (C3-28).
   useEffect(() => {
-    if (!state.done) return;
+    if (!state.terminal) return;
     listRuns(50).then(setRuns).catch(() => {});
     listUndo().then(setJournals).catch(() => {});
     fetchNetmon()
@@ -140,7 +141,7 @@ export function RingWorkspaceView() {
       })
       .catch(() => setNetmon(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.done]);
+  }, [state.terminal]);
 
   // G8: Alt+P toggles plan edit mode; Ctrl+. stops the run.
   useEffect(() => {
@@ -182,12 +183,12 @@ export function RingWorkspaceView() {
     (async () => {
       try {
         const res = await startRun({ prompt: text, client: 'gui' });
-        await run.attach(res.run_id);
+        // selectRun alone: the [selectedId] effect attaches exactly once
+        // (attaching here too would double-subscribe, C3-28).
         selectRun(res.run_id);
       } catch (err) {
         // One run at a time: a 409 attaches to the active run, not an error.
         if (err instanceof RingApiError && err.status === 409 && err.run_id) {
-          await run.attach(err.run_id);
           selectRun(err.run_id);
         } else {
           run.reportError(err instanceof Error ? err.message : 'Could not start the run.');
@@ -230,7 +231,15 @@ export function RingWorkspaceView() {
   };
 
   const summary: RingRunSummary | undefined = runs.find((r) => r.run_id === state.run_id);
-  const status: RingRunStatus = summary?.status ?? (state.done ? state.done.status : active ? 'running' : 'completed');
+  const status: RingRunStatus =
+    summary?.status ??
+    (state.terminal === 'error'
+      ? 'failed'
+      : state.done
+        ? state.done.status
+        : active
+          ? 'running'
+          : 'completed');
   let duration = '';
   if (summary?.finished_at && summary.created_at) {
     const secs = Math.max(0, Math.round((Date.parse(summary.finished_at) - Date.parse(summary.created_at)) / 1000));
@@ -305,7 +314,7 @@ export function RingWorkspaceView() {
                 editable={editable}
                 collapsed={false}
                 run_id={state.run_id}
-                canEdit={true}
+                canEdit={active}
                 onEditableChange={setEditable}
               />
             )}
@@ -409,7 +418,10 @@ export function RingWorkspaceView() {
               </span>
               <button
                 type="button"
-                onClick={() => void deleteMemory(m.id).then(refreshPanels).catch((err: unknown) => setPanelError(err instanceof Error ? err.message : 'Could not delete the memory.'))}
+                onClick={() => {
+                  if (!window.confirm(`Delete memory "${m.key}"? This cannot be undone.`)) return;
+                  void deleteMemory(m.id).then(refreshPanels).catch((err: unknown) => setPanelError(err instanceof Error ? err.message : 'Could not delete the memory.'));
+                }}
                 aria-label={`Delete memory ${m.key}`}
                 className="ring-btn"
               >
@@ -435,7 +447,10 @@ export function RingWorkspaceView() {
               </span>
               <button
                 type="button"
-                onClick={() => void deleteContact(c.id).then(refreshPanels).catch((err: unknown) => setPanelError(err instanceof Error ? err.message : 'Could not delete the contact.'))}
+                onClick={() => {
+                  if (!window.confirm(`Delete contact "${c.name}"? This cannot be undone.`)) return;
+                  void deleteContact(c.id).then(refreshPanels).catch((err: unknown) => setPanelError(err instanceof Error ? err.message : 'Could not delete the contact.'));
+                }}
                 aria-label={`Delete contact ${c.name}`}
                 className="ring-btn"
               >

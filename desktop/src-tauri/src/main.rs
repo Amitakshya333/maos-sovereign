@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
@@ -597,8 +597,38 @@ fn decide_ring_fetch(status: u16, body: &str) -> RingFetch {
     }
 }
 
+/// Resolve a daemon address, accepting hostnames like `localhost:7341`
+/// (a bare `SocketAddr` parse rejects those).
+fn resolve_socket_addr(addr: &str) -> Option<SocketAddr> {
+    addr.to_socket_addrs().ok()?.next()
+}
+
+/// Session token from a daemon-spawned URL (`http://host:port/?token=...`).
+fn token_from_url(url: &str) -> Option<String> {
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("token=") {
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// `host:port` authority of a daemon-spawned URL, if it has one.
+fn addr_from_url(url: &str) -> Option<String> {
+    let after_scheme = url.split("://").nth(1)?;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    if authority.contains(':') && !authority.is_empty() {
+        Some(authority.to_owned())
+    } else {
+        None
+    }
+}
+
 fn fetch_ring_shell_config_once(addr: &str, token: &str) -> RingFetch {
-    let Ok(sock) = addr.parse::<SocketAddr>() else {
+    let Some(sock) = resolve_socket_addr(addr) else {
         return RingFetch::Transient;
     };
     let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(1500)) else {
@@ -642,16 +672,27 @@ fn fetch_ring_shell_config_once(addr: &str, token: &str) -> RingFetch {
     decide_ring_fetch(status, payload)
 }
 
+/// Bounded retries (L-04): a daemon that accepts TCP but never answers
+/// /api/ring/config must not hang shell startup forever.
+const RING_CONFIG_MAX_ATTEMPTS: usize = 6;
+
 fn fetch_ring_shell_config(addr: &str, token: &str) -> RingShellConfig {
-    loop {
+    for attempt in 1..=RING_CONFIG_MAX_ATTEMPTS {
         match fetch_ring_shell_config_once(addr, token) {
             RingFetch::Answered(cfg) => return cfg,
             RingFetch::Transient => {
+                if attempt == RING_CONFIG_MAX_ATTEMPTS {
+                    eprintln!(
+                        "[ring] daemon did not answer /api/ring/config after {RING_CONFIG_MAX_ATTEMPTS} attempts; Ring off"
+                    );
+                    return RingShellConfig::disabled();
+                }
                 eprintln!("[ring] daemon did not answer /api/ring/config; retrying in 5 s");
                 thread::sleep(Duration::from_secs(5));
             }
         }
     }
+    RingShellConfig::disabled()
 }
 
 /// Ring config, resolved before the builder. A down daemon means Ring off
@@ -851,7 +892,7 @@ fn build_ring_window(
 ) -> tauri::Result<()> {
     let (mx, my, mw, mh) = pick_ring_monitor(app);
     let (x, y) = ring_overlay_position(mx, my, mw, mh);
-    let window = WebviewWindowBuilder::new(app, RING_WINDOW_LABEL, url)
+    let mut ring_builder = WebviewWindowBuilder::new(app, RING_WINDOW_LABEL, url)
         .title("Ring")
         .inner_size(RING_WINDOW_W, RING_WINDOW_H)
         .min_inner_size(RING_WINDOW_MIN_W, RING_WINDOW_MIN_H)
@@ -863,8 +904,14 @@ fn build_ring_window(
         .resizable(true)
         .visible(false)
         .visible_on_all_workspaces(true)
-        .position(x, y)
-        .build()?;
+        .position(x, y);
+    // WebView2: no SmartScreen phone-home from the shell (C5-15).
+    #[cfg(windows)]
+    {
+        ring_builder =
+            ring_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
+    }
+    let window = ring_builder.build()?;
     let handle = window.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -940,16 +987,31 @@ fn ring_hide(app: tauri::AppHandle) {
     }
 }
 
+/// A daemon run id is `[A-Za-z0-9_]+` (`rr_...`); anything else (quotes,
+/// spaces, JS) falls back to the plain Ring view (L-02).
+fn ring_expand_hash(run_id: Option<&str>) -> String {
+    match run_id {
+        Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+            format!("#/ring/{id}")
+        }
+        _ => "#/ring".to_owned(),
+    }
+}
+
+/// JS assignment for the expand deep link, built from a JSON-serialised
+/// string so no run_id can break out of the literal.
+fn ring_expand_js(run_id: Option<&str>) -> String {
+    let hash = ring_expand_hash(run_id);
+    let lit = serde_json::to_string(&hash).unwrap_or_else(|_| "\"#/ring\"".to_owned());
+    format!("location.hash = {lit}")
+}
+
 #[tauri::command]
 fn ring_expand(app: tauri::AppHandle, run_id: Option<String>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
-        let hash = match run_id {
-            Some(id) if !id.is_empty() => format!("#/ring/{id}"),
-            _ => "#/ring".to_owned(),
-        };
-        let _ = w.eval(format!("location.hash = '{hash}'"));
+        let _ = w.eval(ring_expand_js(run_id.as_deref()));
     }
 }
 
@@ -967,8 +1029,18 @@ fn main() {
     // Daemon spawn, URL and Ring config resolve before the builder so that a
     // Ring-off daemon yields byte-identical behaviour (no plugins at all).
     let (spawned, spawned_url) = spawn_daemon_if_needed(&daemon_addr);
-    let token = find_daemon_token().unwrap_or_default();
-    let ring = ring_shell_config(&daemon_addr, &token);
+    // Prefer the token/address the daemon itself printed on spawn (L-04);
+    // the on-disk token file is only a fallback.
+    let token = spawned_url
+        .as_deref()
+        .and_then(token_from_url)
+        .or_else(find_daemon_token)
+        .unwrap_or_default();
+    let ring_addr = spawned_url
+        .as_deref()
+        .and_then(addr_from_url)
+        .unwrap_or_else(|| daemon_addr.clone());
+    let ring = ring_shell_config(&ring_addr, &token);
     let target = resolve_target_url(&daemon_addr, spawned_url.as_deref());
 
     let mut builder = tauri::Builder::default();
@@ -996,14 +1068,29 @@ fn main() {
             if let Ok(mut guard) = child_for_setup.lock() {
                 *guard = spawned;
             }
-            WebviewWindowBuilder::new(app, "main", target)
+            let mut main_builder = WebviewWindowBuilder::new(app, "main", target)
                 .title("MAOS Sovereign")
                 .inner_size(1280.0, 840.0)
-                .min_inner_size(960.0, 640.0)
-                .build()?;
+                .min_inner_size(960.0, 640.0);
+            // WebView2: no SmartScreen phone-home from the shell (C5-15).
+            #[cfg(windows)]
+            {
+                main_builder =
+                    main_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
+            }
+            let main_window = main_builder.build()?;
             if ring.enabled {
+                // Closing "main" hides it while Ring runs (C3-27); destroying
+                // it would strand the tray/hotkey with no window to show.
+                let main_handle = main_window.clone();
+                main_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = main_handle.hide();
+                    }
+                });
                 let opaque = overlay_opaque();
-                let ring_url = ring_overlay_url(&daemon_addr, &token, opaque);
+                let ring_url = ring_overlay_url(&ring_addr, &token, opaque);
                 match tauri::Url::parse(&ring_url) {
                     Ok(parsed) => {
                         match build_ring_window(app.app_handle(), WebviewUrl::External(parsed), !opaque) {
@@ -1554,5 +1641,39 @@ mod tests {
             HotkeyMode::Register
         );
         assert_eq!(hotkey_mode_for_session(None), HotkeyMode::Register);
+    }
+
+    #[test]
+    fn ring_expand_hash_validates_run_id() {
+        assert_eq!(
+            ring_expand_hash(Some("rr_3fa9c2d41b07")),
+            "#/ring/rr_3fa9c2d41b07"
+        );
+        assert_eq!(ring_expand_hash(None), "#/ring");
+        assert_eq!(ring_expand_hash(Some("")), "#/ring");
+        // Quote / JS-breakout attempts fall back to the plain ring view.
+        assert_eq!(ring_expand_hash(Some("x';alert(1);//")), "#/ring");
+        assert_eq!(ring_expand_hash(Some("a b")), "#/ring");
+        // The JS assignment is built from a JSON-serialised string.
+        assert_eq!(
+            ring_expand_js(Some("rr_1")),
+            "location.hash = \"#/ring/rr_1\""
+        );
+    }
+
+    #[test]
+    fn spawned_url_yields_token_and_addr() {
+        let url = "http://127.0.0.1:8123/?token=fresh_token_1";
+        assert_eq!(token_from_url(url).as_deref(), Some("fresh_token_1"));
+        assert_eq!(addr_from_url(url).as_deref(), Some("127.0.0.1:8123"));
+        assert_eq!(token_from_url("http://127.0.0.1:8123/"), None);
+        assert_eq!(addr_from_url("not a url"), None);
+    }
+
+    #[test]
+    fn resolve_socket_addr_accepts_localhost() {
+        assert!(resolve_socket_addr("127.0.0.1:7341").is_some());
+        assert!(resolve_socket_addr("localhost:7341").is_some());
+        assert!(resolve_socket_addr("256.256.256.256:1").is_none());
     }
 }

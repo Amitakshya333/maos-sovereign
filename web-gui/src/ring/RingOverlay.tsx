@@ -2,10 +2,10 @@
 // approval dialogs, done card with undo. No SessionProvider above it.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchNetmon } from '../api/client';
-import { ApprovalCard } from './ApprovalCard';
+import { ApprovalCard, selfCheckEmailSendGate } from './ApprovalCard';
 import { DelegationTree } from './DelegationTree';
 import { DoneCard } from './DoneCard';
-import { PlanCard } from './PlanCard';
+import { PlanCard, selfCheckPlanSlots } from './PlanCard';
 import { RingMark } from './RingMark';
 import { StepFeed } from './StepFeed';
 import { ringNative } from './native';
@@ -59,6 +59,10 @@ export function RingOverlay() {
       selfChecked = true;
       const r = selfCheckRingReducer();
       if (!r.ok) console.error('ring reducer self-check failed', r.diff);
+      const p = selfCheckPlanSlots();
+      if (!p.ok) console.error('plan slots self-check failed', p.diff);
+      const m = selfCheckEmailSendGate();
+      if (!m.ok) console.error('email send gate self-check failed', m.diff);
     }
   }, []);
 
