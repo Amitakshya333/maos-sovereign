@@ -443,6 +443,33 @@ try {
         Add-StepResult -Step 'cargo test --workspace' -Status 'FAIL' -Detail $_.Exception.Message
     }
 
+    # (a2) ring scripted eval
+    $ringEvalScript = Join-Path $PSScriptRoot 'ring-eval.ps1'
+    $psHostExe = (Get-Process -Id $PID).Path
+    try {
+        $ringEvalRes = Invoke-NativeCommand -FilePath $psHostExe -Arguments @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $ringEvalScript,
+            '-Scripted',
+            '-SkipBuild'
+        ) -WorkingDirectory $repoRoot -StreamOutput
+        if ($ringEvalRes.ExitCode -eq 0) {
+            $detail = if ($ringEvalRes.Output -match 'Passed:\s*[^\r\n]+') {
+                $Matches[0]
+            } elseif ($ringEvalRes.Output -match 'test result:[^\r\n]+') {
+                $Matches[0]
+            } else {
+                'exit 0'
+            }
+            Add-StepResult -Step 'ring scripted eval' -Status 'PASS' -Detail $detail
+        } else {
+            Add-StepResult -Step 'ring scripted eval' -Status 'FAIL' -Detail ("exit {0}" -f $ringEvalRes.ExitCode)
+        }
+    } catch {
+        Add-StepResult -Step 'ring scripted eval' -Status 'FAIL' -Detail $_.Exception.Message
+    }
+
     $env:SOVEREIGN_CONFIG = $tempConfigPath
     $env:MAOS_DATA_DIR = $dataDir
 

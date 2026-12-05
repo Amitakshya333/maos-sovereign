@@ -181,7 +181,7 @@ Returns `{ "root_pid": 1234, "net_status": { "status": "clean" }, "observations"
 
 ### Ring (optional, off by default)
 
-Available only when `[ring] enabled = true` in `sovereign.toml`; otherwise every route below returns `404 { "error": "ring_disabled" }`. All routes require the Bearer [REDACTED] Schemas, event frames, and error codes are defined in `docs/ring/CONTRACTS.md` (C3 HTTP endpoints, C4 SSE events):
+Available only when `[ring] enabled = true` in `sovereign.toml`; otherwise every route below returns `404 { "error": "ring_disabled" }`. All routes require `Authorization: Bearer` session auth and loopback `Host`/`Origin` headers. Schemas, event frames, and error codes are defined in `docs/ring/CONTRACTS.md` (C3 HTTP endpoints, C4 SSE events):
 
 - `GET /api/ring/config`
 - `POST /api/ring/runs`, `GET /api/ring/runs`
