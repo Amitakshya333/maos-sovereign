@@ -251,9 +251,15 @@ pub fn planner_use_catalogue(
         }
     }
 
+    let has_email_send_recipe = out
+        .iter()
+        .any(|c| c == "email_compose" || c == "email_reply");
     let reserve_tail = if include_ask_agent { 2 } else { 1 };
     let tool_cap = PLANNER_MAX_ENUM.saturating_sub(reserve_tail);
     for tool in prioritized_tools {
+        if tool == "email_send" && has_email_send_recipe {
+            continue;
+        }
         if out.len() >= tool_cap {
             break;
         }
@@ -760,7 +766,9 @@ fn pin_recipe_specific_slots(
                 out.insert("name_filter".to_owned(), Value::String("inv".to_owned()));
             }
         }
-        "demo_organize_extract_email" if prompt.to_ascii_lowercase().contains("supervisor") => {
+        "demo_organize_extract_email" | "email_compose"
+            if prompt.to_ascii_lowercase().contains("supervisor") =>
+        {
             // Role pin; resolves to the seeded supervisor contact via the
             // store (mail tasks seed contacts), like email_compose.
             out.insert(

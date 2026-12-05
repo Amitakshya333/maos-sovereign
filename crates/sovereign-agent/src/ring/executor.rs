@@ -7218,7 +7218,8 @@ impl RingRuntime {
     }
 
     /// Pinned Phase-1 slots only ever consume untainted matching `project_folder` defaults
-    /// (`C5-09`: arbitrary saved `fact`/`preference` memory rows are excluded).
+    /// (`C5-09`: arbitrary saved `fact`/`preference` memory rows are excluded) alongside
+    /// trusted overlapping rows from the user's `ring_contacts` address book.
     fn load_pinned_slot_memory(
         &self,
         user_id: &str,
@@ -7229,12 +7230,23 @@ impl RingRuntime {
                 .into_iter()
                 .filter(|(kind, _, _)| kind == "project_folder")
                 .collect();
-        if mems.is_empty() {
-            return Ok((None, None));
+        let mut section = format_memory_prompt_section(&mems);
+        if let Ok(contacts) = crate::ring::memory::lookup_contacts(&self.store, user_id, prompt, 5)
+        {
+            for m in contacts {
+                let role_note = if m.contact.role.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" (role: {})", m.contact.role.trim())
+                };
+                section.push_str(&format!(
+                    "- [contact] {} <{}>{role_note}\n",
+                    m.contact.name, m.contact.email
+                ));
+            }
         }
-        let section = format_memory_prompt_section(&mems);
         let preferred_dest = matching_project_folder_dest(&mems, prompt, &self.roots);
-        Ok((Some(section), preferred_dest))
+        Ok(((!section.is_empty()).then_some(section), preferred_dest))
     }
 
     #[allow(clippy::too_many_arguments)]

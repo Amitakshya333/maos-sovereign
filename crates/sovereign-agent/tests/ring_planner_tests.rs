@@ -1930,3 +1930,37 @@ async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
     );
     assert_eq!(persisted_plan.pins.source_root, vec!["downloads:/Invoices"]);
 }
+
+#[test]
+fn s02_planner_catalogue_prefers_email_compose_over_raw_email_send() {
+    let recipes = sovereign_agent::ring::recipe::load_recipes_dir(
+        &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes"),
+    )
+    .unwrap();
+    let cat = sovereign_agent::ring::router::planner_use_catalogue(
+        "Summarize the emails I received this week and email the summary to my supervisor.",
+        &["email_summarize".to_owned(), "email_compose".to_owned()],
+        &recipes,
+        &[],
+        true,
+    );
+    assert!(cat.iter().any(|c| c == "email_compose"), "{cat:?}");
+    assert!(
+        !cat.iter().any(|c| c == "email_send"),
+        "planner must not offer raw email_send when email_compose candidate is present: {cat:?}"
+    );
+    let compose = recipes.iter().find(|r| r.id == "email_compose").unwrap();
+    let pins = sovereign_agent::ring::router::pin_planner_slot_values(
+        "Summarize the emails I received this week and email the summary to my supervisor.",
+        compose,
+        &[
+            "downloads".to_owned(),
+            "desktop".to_owned(),
+            "documents".to_owned(),
+        ],
+    );
+    assert_eq!(
+        pins.get("recipient").and_then(|v| v.as_str()),
+        Some("supervisor")
+    );
+}
