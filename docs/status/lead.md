@@ -294,3 +294,32 @@
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e.ps1`: **`16 PASS, 0 FAIL, 1 SKIP`** (`cargo test --workspace` `460 passed, 0 failed, 7 ignored`; `ring scripted eval` `1 passed, 0 failed, 16 filtered out`; `sovereign chat (GPU)` skipped without `-WithGpuChat`).
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: **Live Battery `19/20`** (`16_calc_warning` hit `max_steps = 8`), **Rehearsal `3/3 PASS`** (`Run 1: 247.14s`, `Run 2: 56.44s`, `Run 3: 56.67s`, `grounded=5`, VRAM `5652 -> 771 MB`).
 - **Held back per hand-off:** `docs/status/ring.md` update and git tag `ring-rc1` left for orchestrator/lead merge on `main`.
+
+### Final `main` Exit-0 Release Verification (`89d1d65`, post-`fix/ring-eval-enforce-gates`, 2026-12-05)
+
+- **Merged `origin/fix/ring-eval-enforce-gates` (`286f190` -> `89d1d65`):** per-run `eval_run_gates` (`overall_70` over non-security `46`, `demo_90`, `security_100`), `all_runs_pass`, real `flaky` detection, and 4 synthetic unit tests in `crates/sovereign/tests/ring_eval.rs`.
+- **CPU & E2E on `89d1d65`:** `cargo fmt --all -- --check` (0), Rust `1.95.0` & `1.100.0` `clippy --workspace --all-targets --offline -- -D warnings` (0), `cargo test --workspace -j 2 --offline` (`464 passed, 0 failed, 7 ignored`), `npm --prefix web-gui run build` (`1.19s`), `ring-eval.ps1 -Scripted -SkipBuild` (`11.69s`), `e2e.ps1` (**`16 PASS, 0 FAIL, 1 SKIP`**, including `ring scripted eval` `11.72s`).
+- **`ring-eval.ps1 -Enforce -Runs 3 -SkipBuild` on `89d1d65` (EXIT CODE `0`, `2202.67s`):**
+  ```json
+  {
+    "git_sha": "89d1d65",
+    "mode": "live",
+    "runs": 3,
+    "non_security": { "passed": 114, "total": 138, "rate": 0.8260869565217391 },
+    "overall": { "passed": 132, "total": 156, "rate": 0.8461538461538461 },
+    "demo_critical": { "passed": 45, "total": 45, "rate": 1.0 },
+    "security": { "passed": 18, "total": 18 },
+    "by_family": { "agents": [12, 18], "email": [27, 27], "extract": [21, 30], "files": [30, 36], "reason": [24, 27] },
+    "seconds": { "p50": 10.5008251, "p90": 20.8624134, "max": 58.0123891 },
+    "gates": { "overall_70": true, "demo_90": true, "security_100": true },
+    "per_run": [
+      { "run_index": 1, "gates": { "overall_70": true, "demo_90": true, "security_100": true } },
+      { "run_index": 2, "gates": { "overall_70": true, "demo_90": true, "security_100": true } },
+      { "run_index": 3, "gates": { "overall_70": true, "demo_90": true, "security_100": true } }
+    ],
+    "all_runs_pass": true,
+    "flaky": []
+  }
+  ```
+  - `A4 (R01)` on `89d1d65`: **`21.26s`, `20.86s`, `20.71s`** (`8` `model_calls`, `completed` 3/3).
+- **`demo-rehearsal.ps1 -Runs 3 -LiveBattery -SkipBuild` on `89d1d65` (EXIT CODE `0`, `6m 08s`):** Live Battery **`19/20`** (`16_calc_warning` hit `max_steps = 8`), Rehearsal **`3/3 PASS`** (`246.73s`, `60.42s`, `59.41s`, `grounded=5`, VRAM `5921 -> 1041 MB`).
