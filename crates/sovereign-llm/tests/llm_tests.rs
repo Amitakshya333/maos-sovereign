@@ -251,6 +251,8 @@ fn llama_args_support_paths_with_spaces_and_vlm_flags() {
         parallel_slots: 1,
         gpu_layers: 99,
         vlm_image_min_tokens: 1024,
+        cache_prompt: true,
+        draft_model_path: None,
         startup_timeout_ms: 5000,
         registry: sample_registry(&tmp.path().join("models dir")),
     };
@@ -933,4 +935,70 @@ async fn reasoning_model_routes_docs_summaries_and_unattached_kb_with_at_most_on
         "docx-heavy workflow must perform at most 1 swap into Reasoning model: {events:?}"
     );
     coord.shutdown().await;
+}
+
+#[test]
+fn request_body_has_cache_prompt_when_enabled() {
+    let msgs = vec![ChatMessage::new(ChatRole::User, "Hello")];
+    let opts = CompletionOptions::default();
+
+    let enabled_body = OpenAiCompatClient::build_request_body_with_cache(
+        "qwen2.5-7b-instruct",
+        &msgs,
+        &opts,
+        false,
+        true,
+    );
+    assert_eq!(enabled_body["cache_prompt"], serde_json::json!(true));
+
+    let disabled_body = OpenAiCompatClient::build_request_body_with_cache(
+        "qwen2.5-7b-instruct",
+        &msgs,
+        &opts,
+        false,
+        false,
+    );
+    assert!(disabled_body.get("cache_prompt").is_none());
+
+    // Default helper & TOML config default cache_prompt to true and allow explicit false.
+    let default_body =
+        OpenAiCompatClient::build_request_body("qwen2.5-7b-instruct", &msgs, &opts, false);
+    assert_eq!(default_body["cache_prompt"], serde_json::json!(true));
+
+    let tmp = TempDirGuard::new("cache_prompt_cfg");
+    let cfg_default = LlmRuntimeConfig::from_toml_str("", tmp.path(), None).unwrap();
+    assert!(cfg_default.cache_prompt);
+    let cfg_disabled =
+        LlmRuntimeConfig::from_toml_str("[runtime]\ncache_prompt = false\n", tmp.path(), None)
+            .unwrap();
+    assert!(!cfg_disabled.cache_prompt);
+}
+
+#[test]
+fn llama_args_include_draft_model_only_when_set() {
+    let tmp = TempDirGuard::new("draft_model");
+    let base_toml = r#"
+[models.reasoning]
+id = "qwen2.5-7b-instruct"
+model_path = "./main.gguf"
+"#;
+    let cfg_none = LlmRuntimeConfig::from_toml_str(base_toml, tmp.path(), None).unwrap();
+    assert!(cfg_none.draft_model_path.is_none());
+    let sup_none = LlamaServerSupervisor::new(cfg_none.clone());
+    let args_none = sup_none.build_llama_args(cfg_none.registry.reasoning.as_ref().unwrap(), 18080);
+    assert!(!args_none.iter().any(|a| a == "--spec-draft-model"));
+
+    let with_draft = format!("[runtime]\ndraft_model_path = \"./draft.gguf\"\n{base_toml}");
+    let cfg_set = LlmRuntimeConfig::from_toml_str(&with_draft, tmp.path(), None).unwrap();
+    let expected_draft = cfg_set
+        .draft_model_path
+        .as_ref()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let sup_set = LlamaServerSupervisor::new(cfg_set.clone());
+    let args_set = sup_set.build_llama_args(cfg_set.registry.reasoning.as_ref().unwrap(), 18080);
+    assert!(args_set
+        .windows(2)
+        .any(|w| w == ["--spec-draft-model", expected_draft.as_str()]));
 }

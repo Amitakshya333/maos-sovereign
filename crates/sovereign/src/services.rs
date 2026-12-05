@@ -197,7 +197,7 @@ pub fn build_app_services(
         .collect();
 
     let gpu = llm_runtime.map(|l| l.coordinator);
-    let agent_llm = llm_override.or_else(|| {
+    let agent_llm = llm_override.or_else(debug_scripted_ring_llm).or_else(|| {
         gpu.as_ref()
             .map(|coord| Arc::new(CoordinatorAgentLlm::new(Arc::clone(coord))) as Arc<dyn AgentLlm>)
     });
@@ -379,6 +379,88 @@ impl AgentLlm for UnavailableAgentLlm {
             ))
         })
     }
+}
+
+#[cfg(debug_assertions)]
+struct ScriptedFileEntry {
+    content: String,
+    delay_ms: u64,
+}
+
+#[cfg(debug_assertions)]
+struct ScriptedFileAgentLlm {
+    outputs: std::sync::Mutex<std::collections::VecDeque<ScriptedFileEntry>>,
+}
+
+#[cfg(debug_assertions)]
+impl AgentLlm for ScriptedFileAgentLlm {
+    fn stream_completion<'life0, 'async_trait>(
+        &'life0 self,
+        _role: ModelRole,
+        _messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<CompletionResponse>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let next = self.outputs.lock().ok().and_then(|mut q| q.pop_front());
+        Box::pin(async move {
+            let entry = next.ok_or_else(|| {
+                SovereignError::Internal("SOVEREIGN_TEST_SCRIPTED_LLM outputs exhausted".to_owned())
+            })?;
+            if entry.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(entry.delay_ms)).await;
+            }
+            let _ = delta_tx.send(entry.content.clone());
+            Ok(CompletionResponse {
+                content: entry.content,
+                tool_calls: Vec::new(),
+                model: "scripted-7b".to_owned(),
+                finish_reason: Some("stop".to_owned()),
+            })
+        })
+    }
+}
+
+/// Test-only debug hook reading scripted Ring model outputs from `SOVEREIGN_TEST_SCRIPTED_LLM`.
+#[cfg(debug_assertions)]
+fn debug_scripted_ring_llm() -> Option<Arc<dyn AgentLlm>> {
+    let raw_path = std::env::var("SOVEREIGN_TEST_SCRIPTED_LLM").ok()?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(trimmed).ok()?;
+    let items: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+    let mut entries = std::collections::VecDeque::with_capacity(items.len());
+    for item in items {
+        match item {
+            serde_json::Value::String(content) => entries.push_back(ScriptedFileEntry {
+                content,
+                delay_ms: 0,
+            }),
+            serde_json::Value::Object(map) => {
+                let content = map
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let delay_ms = map.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                entries.push_back(ScriptedFileEntry { content, delay_ms });
+            }
+            _ => {}
+        }
+    }
+    Some(Arc::new(ScriptedFileAgentLlm {
+        outputs: std::sync::Mutex::new(entries),
+    }))
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_scripted_ring_llm() -> Option<Arc<dyn AgentLlm>> {
+    None
 }
 
 fn build_optional_pdf(cfg: &SovereignConfig) -> Option<Arc<dyn PdfExtractor>> {

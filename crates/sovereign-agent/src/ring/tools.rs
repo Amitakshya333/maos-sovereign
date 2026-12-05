@@ -12,8 +12,8 @@ use crate::ring::mail::{
     wrap_evidence, DraftAttachmentCheck, DraftCheckInput, MailPolicy, MailPolicyConfig, MailReader,
     MailSearchItem, MailSearchQuery, MailTransport, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
-use crate::ring::memory::lookup_contacts;
-use crate::ring::policy::{check_pins, vpath_matches_pin};
+use crate::ring::memory::{lookup_contacts, upsert_memory};
+use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
 use crate::ring::types::{
@@ -291,6 +291,11 @@ pub enum PreparedAction {
         source_count: usize,
         remove_originals: bool,
     },
+    MemorySave {
+        kind: String,
+        key: String,
+        value: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +421,11 @@ pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
         name: "notify_user",
         effect: Effect::Meta,
         schema: schema_notify_user,
+    },
+    RingToolSpec {
+        name: "memory_save",
+        effect: Effect::Meta,
+        schema: schema_memory_save,
     },
     RingToolSpec {
         name: "kb_search",
@@ -847,6 +857,19 @@ fn schema_notify_user(_ctx: &SchemaCtx) -> Value {
     })
 }
 
+fn schema_memory_save(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["kind", "key", "value"],
+        "additionalProperties": false,
+        "properties": {
+            "kind": { "enum": ["fact", "project_folder", "preference"] },
+            "key": { "type": "string", "minLength": 1, "maxLength": 60 },
+            "value": { "type": "string", "minLength": 1, "maxLength": 300 }
+        }
+    })
+}
+
 fn schema_kb_search(_ctx: &SchemaCtx) -> Value {
     json!({
         "type": "object",
@@ -1121,6 +1144,7 @@ pub async fn preview_with_extract(
         "email_draft" => preview_email_draft(args, ctx, mail_ctx).await,
         "email_send" => preview_email_send(args, ctx, mail_ctx).await,
         "notify_user" => preview_notify_user(args).await,
+        "memory_save" => preview_memory_save(args, ctx).await,
         "kb_search" | "verify_calculation" | "make_xlsx" | "make_docx" | "make_pptx" => {
             preview_reused_tool(name, args, ctx, doc_ctx).await
         }
@@ -1309,6 +1333,23 @@ pub async fn apply_with_artifacts(
                 "applied": res.applied,
                 "skipped": res.skipped,
                 "failed": res.failed,
+            }))
+        }
+        ("memory_save", PreparedAction::MemorySave { kind, key, value }) => {
+            let row_id = upsert_memory(
+                ctx.store,
+                ctx.user_id,
+                &kind,
+                &key,
+                &value,
+                Some(ctx.run_id),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "id": row_id,
+                "kind": kind,
+                "key": key,
+                "value": value,
             }))
         }
         _ => Err(RingError::invalid_input(format!(
@@ -1568,16 +1609,8 @@ fn check_batch_pins_allowing_artifacts(pins: &PlanPins, batch: &Batch) -> RingRe
         .ops
         .retain(|p| p.op.from_vpath().is_none_or(|vp| vp.root() != "artifact"));
     check_pins(pins, &non_artifact)?;
-    if !pins.dest_root.is_empty() {
-        for planned in &batch.ops {
-            if let Some(to) = planned.op.to_vpath() {
-                if !pins.dest_root.iter().any(|p| vpath_matches_pin(to, p)) {
-                    return Err(RingError::pin_violation(format!(
-                        "destination '{to}' is outside pinned dest_root"
-                    )));
-                }
-            }
-        }
+    for planned in &batch.ops {
+        check_op_dest_pin(pins, &planned.op)?;
     }
     Ok(())
 }
@@ -2478,6 +2511,82 @@ async fn preview_notify_user(args: Value) -> RingResult<PreviewOutcome> {
         }),
         taint_added: Vec::new(),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemorySaveArgs {
+    kind: String,
+    key: String,
+    value: String,
+}
+
+async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
+    let parsed: MemorySaveArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    if !matches!(
+        parsed.kind.as_str(),
+        "fact" | "project_folder" | "preference"
+    ) {
+        return Err(RingError::invalid_input(format!(
+            "invalid memory_save kind '{}'",
+            parsed.kind
+        )));
+    }
+    let key = parsed.key.trim();
+    if key.is_empty() || key.chars().count() > 60 {
+        return Err(RingError::invalid_input(
+            "memory_save key must be 1..=60 chars",
+        ));
+    }
+    let raw_value = parsed.value.trim();
+    if raw_value.is_empty() || raw_value.chars().count() > 300 {
+        return Err(RingError::invalid_input(
+            "memory_save value must be 1..=300 chars",
+        ));
+    }
+    let value = if parsed.kind == "project_folder" {
+        normalize_project_folder_vpath(ctx.roots, raw_value)?
+    } else {
+        raw_value.to_owned()
+    };
+
+    let preview = json!({
+        "kind": "memory",
+        "items": [{
+            "kind": parsed.kind,
+            "key": key,
+            "value": value,
+        }],
+    });
+    Ok(PreviewOutcome::Approval {
+        preview,
+        prepared: Box::new(PreparedAction::MemorySave {
+            kind: parsed.kind,
+            key: key.to_owned(),
+            value,
+        }),
+    })
+}
+
+fn normalize_project_folder_vpath(roots: &RingRoots, raw: &str) -> RingResult<String> {
+    match roots.parse(raw) {
+        Ok(vp) => Ok(vp.as_str().to_owned()),
+        Err(orig_err) => {
+            let slashed = raw.trim().replace('\\', "/");
+            let (head, rest) = slashed.split_once('/').unwrap_or((&slashed, ""));
+            let head_root = head.strip_suffix(':').unwrap_or(head);
+            let matched = roots
+                .available_names()
+                .into_iter()
+                .find(|avail| avail.eq_ignore_ascii_case(head_root));
+            if let Some(root_name) = matched {
+                let candidate = format!("{root_name}:/{}", rest.trim_start_matches('/'));
+                return Ok(roots.parse(&candidate)?.as_str().to_owned());
+            }
+            Err(orig_err)
+        }
+    }
 }
 
 async fn preview_reused_tool(

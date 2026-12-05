@@ -192,6 +192,7 @@ impl OpenAiSseAssembler {
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatClient {
     http: Client,
+    cache_prompt: bool,
 }
 
 impl Default for OpenAiCompatClient {
@@ -206,7 +207,15 @@ impl OpenAiCompatClient {
             .no_proxy()
             .build()
             .unwrap_or_else(|_| Client::new());
-        Self { http }
+        Self {
+            http,
+            cache_prompt: true,
+        }
+    }
+
+    pub fn with_cache_prompt(mut self, cache_prompt: bool) -> Self {
+        self.cache_prompt = cache_prompt;
+        self
     }
 
     pub fn build_request_body(
@@ -215,6 +224,16 @@ impl OpenAiCompatClient {
         opts: &CompletionOptions,
         stream: bool,
     ) -> serde_json::Value {
+        Self::build_request_body_with_cache(model, messages, opts, stream, true)
+    }
+
+    pub fn build_request_body_with_cache(
+        model: &str,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+        stream: bool,
+        cache_prompt: bool,
+    ) -> serde_json::Value {
         let encoded_messages: Vec<serde_json::Value> =
             messages.iter().map(encode_message).collect();
         let mut body = serde_json::json!({
@@ -222,6 +241,9 @@ impl OpenAiCompatClient {
             "messages": encoded_messages,
             "stream": stream,
         });
+        if cache_prompt {
+            body["cache_prompt"] = serde_json::json!(true);
+        }
         if let Some(max_tokens) = opts.max_tokens {
             body["max_tokens"] = serde_json::json!(max_tokens);
         }
@@ -253,7 +275,8 @@ impl OpenAiCompatClient {
     ) -> Result<CompletionResponse> {
         let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
         let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(120_000));
-        let body = Self::build_request_body(model, messages, opts, false);
+        let body =
+            Self::build_request_body_with_cache(model, messages, opts, false, self.cache_prompt);
 
         let resp = self
             .http
@@ -288,7 +311,8 @@ impl OpenAiCompatClient {
     ) -> Result<CompletionResponse> {
         let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
         let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(120_000));
-        let body = Self::build_request_body(model, messages, opts, true);
+        let body =
+            Self::build_request_body_with_cache(model, messages, opts, true, self.cache_prompt);
 
         let resp = self
             .http

@@ -66,10 +66,11 @@ impl LlamaServerSupervisor {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let cache_prompt = config.cache_prompt;
         Self {
             config,
             sha_cache,
-            client: OpenAiCompatClient::new(),
+            client: OpenAiCompatClient::new().with_cache_prompt(cache_prompt),
             health_http,
             running: Arc::new(Mutex::new(None)),
         }
@@ -105,6 +106,10 @@ impl LlamaServerSupervisor {
             args.push("--image-min-tokens".to_owned());
             args.push(self.config.vlm_image_min_tokens.to_string());
         }
+        if let Some(ref draft) = self.config.draft_model_path {
+            args.push("--spec-draft-model".to_owned());
+            args.push(draft.to_string_lossy().into_owned());
+        }
         args
     }
 
@@ -124,6 +129,9 @@ impl LlamaServerSupervisor {
                 model.mmproj_size_bytes,
                 model.mmproj_sha256.as_deref(),
             )?;
+        }
+        if let Some(ref draft) = self.config.draft_model_path {
+            self.sha_cache.verify_file(draft, None, None)?;
         }
         Ok(bin.clone())
     }
@@ -161,7 +169,7 @@ impl LlamaServerSupervisor {
                         ..cfg_clone
                     },
                     sha_cache: cache,
-                    client: OpenAiCompatClient::new(),
+                    client: OpenAiCompatClient::new().with_cache_prompt(cfg_clone.cache_prompt),
                     health_http: Client::new(),
                     running: Arc::new(Mutex::new(None)),
                 };
