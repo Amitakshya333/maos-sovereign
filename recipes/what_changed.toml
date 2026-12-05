@@ -25,9 +25,8 @@ examples = [
 [slots.since]
 type = "enum"
 values = ["today", "yesterday", "this_week", "last_week", "this_month"]
-required = true
-default = "last_week"
-description = "Time window to check for modified files"
+required = false
+description = "Time window to check; leave null to rank all files by recency with no window"
 
 [slots.limit]
 type = "int"
@@ -45,3 +44,6 @@ id = "scan"
 tool = "search_files"
 title = "Search files modified since {{slots.since}}"
 args = { root = "downloads:/", modified_after = "{{slots.since}}", recursive = true, sort = "modified_desc", limit = "{{slots.limit}}", roots = "{{slots.roots}}" }
+
+[finish]
+summary = "{{steps.scan.summary}}"

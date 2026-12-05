@@ -17,10 +17,11 @@ none = [
   '\bin\s+a\s+word\s+document\b',
   '\banalyst\b',
   '\bask\s+the\s+(bot|agent|writer)\b',
+  '\b(spreadsheet|xlsx|csv|sheet)\b',
 ]
 verbs = ["extract", "answer"]
 examples = [
-  "What is the total cost in the Alpha budget spreadsheet in Downloads?",
+  "What is the total cost in the Alpha budget document in Downloads?",
   "Extract the quote number and the amount from the Beta vendor quote in Downloads.",
   "How many invoices are in Downloads, and what is their combined total?",
 ]

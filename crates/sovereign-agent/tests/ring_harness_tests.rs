@@ -8,11 +8,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
     has_external_destination, load_recipes_dir, merge_vpath_slot_pin, parse_recipe_str,
-    pin_explicit_slot_values, render_string, resolve_contact_words, route, sha256_file, AppliedOp,
-    AutoApprove, ContactResolution, FileHost, FileMeta, FileOp, JournalStatus, LocalFileHost,
-    OpOutcome, Recipe, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
-    RootInfo, Route, RunMode, RunStatus, SearchOutcome, SearchQuery, SlotDef, StartRun,
-    TemplateCtx, VPath,
+    pin_explicit_slot_values, render_args_map, render_string, resolve_contact_words, route,
+    sha256_file, AppliedOp, AutoApprove, ContactResolution, FileHost, FileMeta, FileOp,
+    JournalStatus, LocalFileHost, OpOutcome, Recipe, RingEvent, RingResult, RingRoots, RingRuntime,
+    RingRuntimeConfig, RingStore, RootInfo, Route, RunMode, RunStatus, SearchOutcome, SearchQuery,
+    SlotDef, StartRun, TemplateCtx, VPath,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -233,7 +233,7 @@ fn default_start_run(prompt: &str) -> StartRun {
 #[test]
 fn all_shipped_recipes_load_and_validate() {
     let recipes = load_shipped_recipes();
-    assert_eq!(recipes.len(), 20);
+    assert_eq!(recipes.len(), 21);
     for r in &recipes {
         assert!(r.valid, "recipe '{}' should be valid", r.id);
     }
@@ -335,16 +335,21 @@ fn row1_router_routes_new_and_existing_prompt_shapes() {
         "table_to_sheet"
     );
     assert_eq!(
-        single("What is the total cost in the Alpha budget spreadsheet in Downloads?"),
-        "doc_extract_answer"
-    );
-    assert_eq!(
         single("Extract the quote number and the amount from the Beta vendor quote in Downloads."),
         "doc_extract_answer"
     );
     assert_eq!(
         single("How many invoices are in Downloads, and what is their combined total?"),
         "doc_extract_answer"
+    );
+    // Spreadsheet questions read the table (facts carry code-computed sums).
+    assert_eq!(
+        single("What is the total cost in the Alpha budget spreadsheet in Downloads?"),
+        "sheet_answer"
+    );
+    assert_eq!(
+        single("How many readings are in the P-12 CSV in Documents/logs?"),
+        "sheet_answer"
     );
     assert_eq!(
         single("Create folders named Inbox, Archive and Review on my Desktop."),
@@ -408,6 +413,38 @@ fn row1_router_routes_new_and_existing_prompt_shapes() {
             assert!(!cands.iter().any(|c| c == "demo_organize_extract_email"));
         }
         other => panic!("expected Planner for S02 shape, got {other:?}"),
+    }
+    // F06 shape runs the deterministic recipe despite trash/find verb hits.
+    match route(
+        "Find duplicate files in Downloads and move the extra copies to trash.",
+        &recipes,
+    ) {
+        Route::Recipe(id) => assert_eq!(id, "file_dedupe"),
+        other => panic!("expected file_dedupe recipe for F06, got {other:?}"),
+    }
+    // Dedupe + email combinations still plan.
+    match route(
+        "Find duplicate files in Downloads and email me the list.",
+        &recipes,
+    ) {
+        Route::Planner(_) => {}
+        other => panic!("expected Planner for dedupe+email, got {other:?}"),
+    }
+    // R04 shape runs weekly_report despite file_find/email_compose verb hits.
+    match route(
+        "Draft a weekly report from this week's Documents and email it as a docx to my supervisor.",
+        &recipes,
+    ) {
+        Route::Recipe(id) => assert_eq!(id, "weekly_report"),
+        other => panic!("expected weekly_report recipe for R04, got {other:?}"),
+    }
+    // Weekly + any other recipe co-match still plans.
+    match route(
+        "Draft the weekly report from Documents and tell me what changed since last week.",
+        &recipes,
+    ) {
+        Route::Planner(_) => {}
+        other => panic!("expected Planner for weekly+what_changed, got {other:?}"),
     }
 }
 
@@ -518,7 +555,7 @@ fn row1_pin_explicit_slot_values() {
     );
     assert_eq!(pins["source"], json!("downloads:/"));
     assert_eq!(pins["dest"], json!("desktop:/Projects"));
-    assert_eq!(pins["recipient"], json!("priya.nair@plant.local"));
+    assert_eq!(pins["recipient"], json!("supervisor"));
     assert!(
         has_external_destination("Convert the Gamma safety audit PDF in Downloads to a presentation and upload it to SharePoint.")
     );
@@ -549,6 +586,43 @@ fn row1_render_string_resolves_dotted_fact_keys() {
         "Combined total: 57744.75"
     );
     assert_eq!(render_string("v={{facts.plain}}", &ctx).unwrap(), "v=x");
+}
+
+#[test]
+fn row1_weekly_report_draft_renders_without_model_fill() {
+    // R04 flaked when the model invented dates in the cover-email subject; the
+    // draft step must resolve fully from slots plus the doc artifact (no fill).
+    let recipes = load_shipped_recipes();
+    let weekly = recipes.iter().find(|r| r.id == "weekly_report").unwrap();
+    let draft = weekly.steps.iter().find(|s| s.id == "draft").unwrap();
+    assert!(draft.fill.is_empty(), "draft must not need model fill");
+    let slots: BTreeMap<String, Value> =
+        BTreeMap::from([("recipient".to_owned(), json!("priya.nair@plant.local"))]);
+    let slot_defs: BTreeMap<String, SlotDef> = BTreeMap::new();
+    let step_outputs: BTreeMap<String, Value> = BTreeMap::from([(
+        "doc".to_owned(),
+        json!({ "artifact": { "id": "art_docx_test123" } }),
+    )]);
+    let facts: BTreeMap<String, String> = BTreeMap::new();
+    let ctx = TemplateCtx {
+        slots: &slots,
+        slot_defs: &slot_defs,
+        step_outputs: &step_outputs,
+        facts: &facts,
+        run_user: "local:test",
+        run_date: "2026-12-04",
+    };
+    let rendered = render_args_map(&draft.args, &ctx).unwrap();
+    assert_eq!(rendered["subject"], json!("Weekly report"));
+    assert_eq!(
+        rendered["body"],
+        json!("Please find the weekly report attached.")
+    );
+    assert_eq!(
+        rendered["attachments"],
+        json!(["artifact:/art_docx_test123"])
+    );
+    assert_eq!(rendered["to"], json!(["priya.nair@plant.local"]));
 }
 
 #[test]
@@ -1515,7 +1589,7 @@ async fn what_changed_lists_only_files_modified_inside_the_window() {
 
     let llm = Arc::new(ScriptedLlm::new(vec![
         json!({ "since": "last_week" }).to_string(),
-        "recent.txt was modified within the last week.".to_owned(),
+        "PROSE_FALLBACK_MARKER".to_owned(),
     ]));
 
     let rt = make_runtime(
@@ -1552,6 +1626,13 @@ async fn what_changed_lists_only_files_modified_inside_the_window() {
     let files = step_res.data["output_preview"]["files"].as_array().unwrap();
     let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["recent.txt"]);
+    // Deterministic finish (no prose call): the summary lists the file.
+    let done = events.iter().find(|e| e.event == "done").unwrap();
+    let summary = done.data["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("recent.txt") && !summary.contains("PROSE_FALLBACK_MARKER"),
+        "finish summary should be deterministic: {summary}"
+    );
 }
 
 #[tokio::test]

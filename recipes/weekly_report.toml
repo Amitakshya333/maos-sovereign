@@ -68,10 +68,9 @@ args = { query = "{{slots.recipient}}", limit = 5 }
 id = "draft"
 tool = "email_draft"
 title = "Draft email with weekly report attached"
-args = { to = ["{{slots.recipient}}"] }
-fill = ["subject", "body", "attachments"]
-hint = "Write a brief cover email and attach the generated .docx artifact."
-context = ["lookup.contacts", "facts"]
+# Fully deterministic cover email: a model-written subject invents dates the
+# verifier blocks (R04 flake), so pin subject/body/attachment in the recipe.
+args = { to = ["{{slots.recipient}}"], subject = "Weekly report", body = "Please find the weekly report attached.", attachments = ["artifact:/{{steps.doc.artifact.id}}"] }
 
 [[steps]]
 id = "send"

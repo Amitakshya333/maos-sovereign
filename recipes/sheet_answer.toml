@@ -1,0 +1,49 @@
+id = "sheet_answer"
+title = "Answer from a spreadsheet table"
+description = "Read a spreadsheet or CSV table and answer a question about its rows, totals, or counts in prose."
+family = "extract"
+priority = 60
+
+[match]
+any = [
+  '\bwhat\s+is\s+the\b.*\b(total|cost|sum|average|mean|count|maximum|minimum)\b.*\b(spreadsheet|xlsx|csv|sheet|table)\b',
+  '\bhow\s+(much|many)\b.*\b(spreadsheet|xlsx|csv|sheet|table)\b',
+]
+all = []
+none = [
+  '\binto\b.*\b(spreadsheet|sheet|excel|xlsx|table|csv)\b',
+  '\b(put|make|create|build|convert|export|turn)\b',
+  '\banalyst\b',
+]
+verbs = []
+examples = [
+  "What is the total cost in the Alpha budget spreadsheet in Downloads?",
+  "How many readings are in the P-12 CSV in Documents/logs?",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder holding the spreadsheet file"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Optional substring to identify the target file"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find table file in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = true, limit = 50 }
+
+[[steps]]
+id = "pull"
+tool = "extract_table"
+title = "Read structured table"
+args = { }
+fill = ["file"]
+hint = "Select the file handle that holds the requested table."
+context = ["scan.files"]

@@ -3715,6 +3715,23 @@ impl RingRuntime {
             .clamp(1, 200) as usize;
         all_files.truncate(limit);
         let count = all_files.len();
+        let summary = if all_files.is_empty() {
+            "No changed files found.".to_owned()
+        } else {
+            let items: Vec<String> = all_files
+                .iter()
+                .map(|f| {
+                    let path = f.get("path").and_then(Value::as_str).unwrap_or("?");
+                    let modified = f.get("modified").and_then(Value::as_str).unwrap_or("?");
+                    format!("{path} ({modified})")
+                })
+                .collect();
+            format!(
+                "Changed files, newest first ({}): {}",
+                count,
+                items.join("; ")
+            )
+        };
         Ok(PreviewOutcome::Result {
             value: json!({
                 "ok": true,
@@ -3722,6 +3739,7 @@ impl RingRuntime {
                 "count": count,
                 "truncated": any_truncated,
                 "scanned": total_scanned,
+                "summary": summary,
             }),
             taint_added: all_taint,
         })

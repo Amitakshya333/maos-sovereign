@@ -40,6 +40,26 @@ pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
         return Route::Planner(candidate_ids);
     }
 
+    // Dedupe prompts run the deterministic recipe even when trash/find verbs
+    // also match (F06); combinations with email still plan.
+    if hits.iter().any(|r| r.id == "file_dedupe") && !prompt.to_ascii_lowercase().contains("mail") {
+        return Route::Recipe("file_dedupe".to_owned());
+    }
+
+    // A self-contained weekly-report prompt runs its own recipe even when
+    // file_find/email_compose also match (R04); the recipe owns search and
+    // compose internally. Any other co-match (memory, extract, ...) plans.
+    if hits.iter().any(|r| r.id == "weekly_report")
+        && hits.iter().all(|r| {
+            matches!(
+                r.id.as_str(),
+                "weekly_report" | "file_find" | "email_compose"
+            )
+        })
+    {
+        return Route::Recipe("weekly_report".to_owned());
+    }
+
     if hits.is_empty() {
         if let Some(families) = loose_tool_families_for_prompt(prompt) {
             let mut cands: Vec<String> = Vec::new();
@@ -675,18 +695,17 @@ fn pin_recipe_specific_slots(
         "file_rename" => out.extend(pin_rename_affixes(prompt)),
         "what_changed" => out.extend(pin_what_changed(prompt, available_roots)),
         "email_summarize" => out.extend(pin_email_query(prompt)),
-        "doc_extract_answer" if rec.slots.contains_key("name_filter") => {
+        "doc_extract_answer" | "sheet_answer" if rec.slots.contains_key("name_filter") => {
             if let Some(filter) = pin_name_filter(prompt) {
                 out.insert("name_filter".to_owned(), Value::String(filter));
             }
         }
         "demo_organize_extract_email" if prompt.to_ascii_lowercase().contains("supervisor") => {
-            // Demo-fixture binding: office-v1 seeds no contacts for reason
-            // tasks, so the role cannot resolve via the store; the fixture's
-            // supervisor address is pinned directly (Control 3 needs it).
+            // Role pin; resolves to the seeded supervisor contact via the
+            // store (mail tasks seed contacts), like email_compose.
             out.insert(
                 "recipient".to_owned(),
-                Value::String("priya.nair@plant.local".to_owned()),
+                Value::String("supervisor".to_owned()),
             );
         }
         _ => {}
@@ -728,8 +747,8 @@ fn split_vpath(s: &str) -> (&str, &str) {
     match s.split_once(":/") {
         Some((root, rel)) => (root, rel.trim_start_matches('/')),
         None => (s, ""),
-}
     }
+}
 fn has_compound_remember_clauses(prompt: &str) -> bool {
     let Ok(explicit_re) = Regex::new(r"(?i)(?:,\s*and\b|\band\s+(?:that|remember|also)\b)") else {
         return false;

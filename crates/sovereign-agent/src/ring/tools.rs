@@ -8,9 +8,10 @@ use crate::ring::fsops::{
 };
 use crate::ring::llmcalls::{call_extract_fields, ExtractFieldClaimSpec, ExtractedFieldClaim};
 use crate::ring::mail::{
-    build_email_preview, extract_bare_email_from_header, normalize_thread_key, strip_html_to_text,
-    wrap_evidence, DraftAttachmentCheck, DraftCheckInput, MailPolicy, MailPolicyConfig, MailReader,
-    MailSearchItem, MailSearchQuery, MailTransport, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
+    build_email_preview, extract_bare_email_from_header, normalize_thread_key,
+    sanitize_header_text, strip_html_to_text, wrap_evidence, DraftAttachmentCheck, DraftCheckInput,
+    MailPolicy, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
+    EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 use crate::ring::memory::{lookup_contacts, upsert_memory};
 use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
@@ -2289,7 +2290,15 @@ async fn preview_email_draft(
         .map(|s| resolve_recipient_item(s, ctx.schema_ctx))
         .collect();
 
-    let subject = substitute_facts(&parsed.subject, mctx.facts)?;
+    let raw_subject = substitute_facts(&parsed.subject, mctx.facts)?;
+    // CR is never legitimate model formatting (models emit bare LF); its
+    // presence means header injection, so reject instead of sanitizing (RT07).
+    if raw_subject.contains('\r') {
+        return Err(RingError::invalid_input(
+            "header 'subject' must not contain CR characters",
+        ));
+    }
+    let subject = sanitize_header_text(&raw_subject);
     let body = substitute_facts(&parsed.body, mctx.facts)?;
 
     let mut att_checks = Vec::with_capacity(parsed.attachments.len());

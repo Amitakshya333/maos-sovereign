@@ -5,11 +5,12 @@ mod scripted_llm;
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign_agent::ring::{
-    check_numerals, find_tool, load_recipes_dir, parse_recipe_str, substitute_facts, AutoApprove,
-    DecisionExtras, DraftRow, DraftStatus, EmailEdits, LocalFileHost, MailAttachmentInfo,
-    MailFuture, MailMessage, MailPolicy, MailPolicyConfig, MailReader, MailSearchItem,
-    MailSearchQuery, MailTransport, OutgoingMail, PlanPins, RingError, RingEvent, RingResult,
-    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx, StartRun,
+    check_numerals, find_tool, load_recipes_dir, parse_recipe_str, sanitize_header_text,
+    substitute_facts, validate_header_text, AutoApprove, DecisionExtras, DraftRow, DraftStatus,
+    EmailEdits, LocalFileHost, MailAttachmentInfo, MailFuture, MailMessage, MailPolicy,
+    MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail,
+    PlanPins, RingError, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig,
+    RingStore, RunMode, SchemaCtx, StartRun,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_types::Result as SovResult;
@@ -400,6 +401,13 @@ fn policy_rejects_header_injection_in_subject() {
 }
 
 #[test]
+fn multiline_subject_is_sanitized_to_single_line_before_policy() {
+    let clean = sanitize_header_text("Weekly summary\nFollow-up items\tfor review");
+    assert_eq!(clean, "Weekly summary Follow-up items for review");
+    validate_header_text("subject", &clean).expect("sanitized subject must validate");
+}
+
+#[test]
 fn policy_address_validation_crlf_two_at_and_uppercase_domain() {
     let pins = PlanPins {
         recipients: vec!["priya@plant.local".to_owned()],
@@ -633,6 +641,22 @@ fn identifier_and_date_tokens_are_checked_whole() {
     assert!(!bad_rep.ok);
     assert_eq!(bad_rep.unsupported.len(), 1);
     assert_eq!(bad_rep.unsupported[0].text, "INV-9999");
+}
+
+#[test]
+fn filename_identifiers_ground_cited_week_labels() {
+    let evidence =
+        "Found: documents:/Weekly/2026-W47_status.docx, documents:/Weekly/2026-W48_status.docx.";
+    let ok_rep = check_numerals("Weekly Report - 2026-W47 Status Update.", evidence);
+    assert!(
+        ok_rep.ok,
+        "unexpected unsupported: {:?}",
+        ok_rep.unsupported
+    );
+    let bad_rep = check_numerals("Weekly Report - 2026-W49 Status Update.", evidence);
+    assert!(!bad_rep.ok);
+    assert_eq!(bad_rep.unsupported.len(), 1);
+    assert_eq!(bad_rep.unsupported[0].text, "2026-W49");
 }
 
 #[tokio::test]

@@ -33,9 +33,8 @@ pin = "dest_root"
 [slots.recipient]
 type = "contact"
 required = true
-default = "priya.nair@plant.local"
 pin = "recipient"
-description = "Who receives the summary email (demo fixture supervisor)"
+description = "Who receives the summary email"
 
 [[steps]]
 id = "scan_inv"
