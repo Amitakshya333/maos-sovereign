@@ -550,6 +550,11 @@ fn row1_pin_explicit_slot_values() {
     );
     assert_eq!(pins["name_filter"], json!("budget"));
     let pins = pins_for(
+        "doc_extract_answer",
+        "How many invoices are in Downloads, and what is their combined total?",
+    );
+    assert_eq!(pins["name_filter"], json!("inv"));
+    let pins = pins_for(
         "demo_organize_extract_email",
         "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor.",
     );
@@ -1772,4 +1777,126 @@ async fn file_find_filters_by_file_type_and_summarizes_with_call_prose() {
         .unwrap();
     assert_eq!(sr2.data["output_preview"]["count"], json!(2));
     assert_eq!(llm_all.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn f08_archive_defaults_inside_source_folder() {
+    let env = HarnessEnv::new();
+    let reports_dir = env.documents.join("Reports");
+    fs::create_dir_all(&reports_dir).unwrap();
+    fs::write(reports_dir.join("2026-09_monthly.docx"), b"sep").unwrap();
+    fs::write(reports_dir.join("2026-10_monthly.docx"), b"oct").unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Phase-1 pinned slots: model leaves archive null -> code anchors it inside documents:/Reports.
+        json!({ "source": { "root": "documents", "rel": "Reports" }, "archive": null }).to_string(),
+        // Phase-2 other slots
+        json!({ "name_filter": "monthly", "remove_originals": false }).to_string(),
+        // Fill pack files
+        json!({ "files": ["f1", "f2"] }).to_string(),
+        // Finish prose isn't used since file_archive has [finish]; no 4th call expected.
+    ]));
+    let rt = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        llm,
+        Arc::new(MemAuditSink::new()),
+        30,
+    );
+    let run_id = rt
+        .start_run(default_start_run(
+            "Archive the monthly reports in Documents/Reports into a zip file.",
+        ))
+        .unwrap();
+    let evs = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    let done = evs.last().unwrap();
+    assert_eq!(done.data["status"], json!("completed"));
+    assert!(reports_dir.join("archive.zip").is_file());
+    assert!(reports_dir.join("2026-09_monthly.docx").is_file());
+    assert!(!env.downloads.join("archive.zip").exists());
+}
+
+#[tokio::test]
+async fn r05_doc_extract_answer_counts_and_sums_invoices() {
+    use sovereign_agent::ring::extract::PlainTextExtractor;
+    use sovereign_agent::ring::DocExtractor;
+
+    let env = HarnessEnv::new();
+    for (name, text) in [
+        (
+            "invoice_INV-1041.txt",
+            "Invoice No: INV-1041 Total: 12,450.00",
+        ),
+        (
+            "invoice_INV-1042.txt",
+            "Invoice No: INV-1042 Total: 8,300.50",
+        ),
+        (
+            "invoice_INV-1043.txt",
+            "Invoice No: INV-1043 Total: 21,999.00",
+        ),
+        ("scan_INV-1044.txt", "Invoice No: INV-1044 Total: 5,120.00"),
+        ("scan_INV-1045.txt", "Invoice No: INV-1045 Total: 9,875.25"),
+        ("z_other_notes.txt", "Unrelated note"),
+    ] {
+        fs::write(env.downloads.join(name), text).unwrap();
+    }
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Phase-1 pinned slots (source)
+        json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
+        // Phase-2 other slots (name_filter ignored/overridden to "" by code pin)
+        json!({ "name_filter": "invoice" }).to_string(),
+        // Deliberately simulate partial selection (`f1..f3`) + spurious `invoice_count` field;
+        // executor normalizes `files` to all 5 `inv` handles and drops `invoice_count`.
+        json!({
+            "files": ["f1", "f2", "f3"],
+            "fields": [
+                { "name": "invoice_count", "type": "number" },
+                { "name": "total", "type": "money" }
+            ]
+        })
+        .to_string(),
+        // Per-file extractions
+        json!({ "total": { "value": "12450.00", "quote": "Total: 12,450.00" } }).to_string(),
+        json!({ "total": { "value": "8300.50", "quote": "Total: 8,300.50" } }).to_string(),
+        json!({ "total": { "value": "21999.00", "quote": "Total: 21,999.00" } }).to_string(),
+        json!({ "total": { "value": "5120.00", "quote": "Total: 5,120.00" } }).to_string(),
+        json!({ "total": { "value": "9875.25", "quote": "Total: 9,875.25" } }).to_string(),
+        // call_verified_prose citing code-computed table facts
+        "There are {{t1.count}} invoices in Downloads with a combined total of {{t1.sum.total}}."
+            .to_owned(),
+    ]));
+    let rt = Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            load_shipped_recipes(),
+            llm,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAuditSink::new()),
+            RingRuntimeConfig {
+                approval_timeout_secs: 30,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_extractor(Arc::new(PlainTextExtractor) as Arc<dyn DocExtractor>),
+    );
+    let run_id = rt
+        .start_run(default_start_run(
+            "How many invoices are in Downloads, and what is their combined total?",
+        ))
+        .unwrap();
+    let evs = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    let done = evs.last().unwrap();
+    assert_eq!(done.event, "done", "unexpected terminal event: {evs:?}");
+    assert_eq!(done.data["status"], json!("completed"));
+    let summary = done.data["summary"].as_str().unwrap();
+    assert!(summary.contains("5"), "summary missing count 5: {summary}");
+    assert!(
+        summary.contains("57744.75"),
+        "summary missing sum 57744.75: {summary}"
+    );
 }

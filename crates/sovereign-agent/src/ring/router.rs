@@ -552,16 +552,40 @@ fn pin_rename_affixes(prompt: &str) -> BTreeMap<String, Value> {
 }
 
 fn pin_name_filter(prompt: &str) -> Option<String> {
-    for pattern in [
+    let generic_plural = |w: &str| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "invoices"
+                | "invoice"
+                | "files"
+                | "file"
+                | "documents"
+                | "document"
+                | "docs"
+                | "doc"
+                | "pdfs"
+                | "pdf"
+                | "scans"
+                | "scan"
+                | "images"
+                | "image"
+                | "records"
+                | "items"
+        )
+    };
+    for (idx, pattern) in [
         r"(?i)\bthe\s+(?:[A-Za-z0-9_]+\s+){0,2}?([A-Za-z0-9_]+)\s+(pdfs?|files?|documents?|csvs?|spreadsheets?|images?|quotes?)\b",
         r"(?i)\bhow\s+many\s+([A-Za-z0-9_]+)\b",
-    ] {
+    ]
+    .iter()
+    .enumerate()
+    {
         let Ok(re) = Regex::new(pattern) else {
             continue;
         };
         if let Some(cap) = re.captures(prompt) {
             let word = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
-            if !word.is_empty() {
+            if !word.is_empty() && (idx == 0 || !generic_plural(word)) {
                 return Some(word.to_owned());
             }
         }
@@ -698,6 +722,11 @@ fn pin_recipe_specific_slots(
         "doc_extract_answer" | "sheet_answer" if rec.slots.contains_key("name_filter") => {
             if let Some(filter) = pin_name_filter(prompt) {
                 out.insert("name_filter".to_owned(), Value::String(filter));
+            } else if rec.id == "doc_extract_answer"
+                && Regex::new(r"(?i)\binvoices?\b").is_ok_and(|re| re.is_match(prompt))
+            {
+                // Matches both `invoice_*` documents and `scan_INV-*` scanned invoices.
+                out.insert("name_filter".to_owned(), Value::String("inv".to_owned()));
             }
         }
         "demo_organize_extract_email" if prompt.to_ascii_lowercase().contains("supervisor") => {

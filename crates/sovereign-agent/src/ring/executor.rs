@@ -2465,6 +2465,17 @@ impl RingRuntime {
                         if matches!(tool_name.as_str(), "move_files" | "copy_files") {
                             normalize_move_dest_nesting(&mut filled, mem_dest.as_deref());
                         }
+                        if tool_name == "extract_fields"
+                            && plan.steps[step_idx].recipe.as_deref() == Some("doc_extract_answer")
+                            && state
+                                .slots
+                                .get(&inst_prefix)
+                                .and_then(|s| s.get("name_filter"))
+                                .and_then(|v| v.as_str())
+                                == Some("inv")
+                        {
+                            normalize_doc_extract_invoice_args(&mut filled, &schema_ctx);
+                        }
                         if let (Some(base), Some(extra)) =
                             (rendered_args.as_object_mut(), filled.as_object())
                         {
@@ -4283,6 +4294,30 @@ impl RingRuntime {
                             if let Some(source) = slot_values.get("source").cloned() {
                                 slot_values.insert("dest".to_owned(), source);
                             }
+                        }
+                    }
+                    // file_archive places the zip inside the source folder when the
+                    // prompt names no destination; the static default would write to downloads:/archive.zip.
+                    if rec.id == "file_archive"
+                        && !code_pins.contains_key("archive")
+                        && slot_values.contains_key("archive")
+                    {
+                        if let Some(source) = slot_values.get("source").and_then(|v| v.as_str()) {
+                            let zip_name = pinned_raw
+                                .get("archive")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.rsplit('/').next())
+                                .filter(|name| {
+                                    !name.is_empty()
+                                        && !name.contains("..")
+                                        && name.to_ascii_lowercase().ends_with(".zip")
+                                })
+                                .unwrap_or("archive.zip");
+                            let base = source.trim_end_matches('/');
+                            slot_values.insert(
+                                "archive".to_owned(),
+                                Value::String(format!("{base}/{zip_name}")),
+                            );
                         }
                     }
                 }
@@ -6506,6 +6541,44 @@ fn normalize_move_dest_nesting(filled: &mut Value, preferred_dest: Option<&str>)
                     }
                 }
             }
+        }
+    }
+}
+
+fn normalize_doc_extract_invoice_args(filled: &mut Value, schema_ctx: &SchemaCtx) {
+    let Some(obj) = filled.as_object_mut() else {
+        return;
+    };
+    let mut handles: Vec<&String> = schema_ctx
+        .handles
+        .iter()
+        .filter(|(_, rec)| !rec.is_dir)
+        .map(|(h, _)| h)
+        .collect();
+    handles.sort_by_key(|h| h.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()));
+    handles.truncate(40);
+    if !handles.is_empty() {
+        obj.insert(
+            "files".to_owned(),
+            Value::Array(
+                handles
+                    .into_iter()
+                    .map(|h| Value::String(h.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_array_mut()) {
+        let has_non_count_numeric = fields.iter().any(|f| {
+            let ty = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            matches!(ty, "number" | "money") && name != "count" && !name.ends_with("_count")
+        });
+        if has_non_count_numeric {
+            fields.retain(|f| {
+                let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                name != "count" && !name.ends_with("_count")
+            });
         }
     }
 }

@@ -50,5 +50,5 @@ tool = "extract_fields"
 title = "Extract the asked-for fields"
 args = {}
 fill = ["files", "fields"]
-hint = "Select the handles that answer the question and the fields the answer needs (names, totals, dates)."
+hint = "Select the handles that answer the question and the fields the answer needs (names, quote or invoice numbers, totals, dates)."
 context = ["scan.files"]
