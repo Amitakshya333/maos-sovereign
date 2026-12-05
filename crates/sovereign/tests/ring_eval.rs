@@ -3450,6 +3450,138 @@ fn summary_json_and_csv_have_the_contract_columns() {
     assert!(keys.iter().all(|key| sample.get(key).is_some()));
 }
 
+fn gate_test_row(run: usize, id: &str, family: &str, demo: bool, passed: bool) -> Value {
+    serde_json::json!({
+        "run_index": run,
+        "task_id": id,
+        "family": family,
+        "demo_critical": demo,
+        "passed": passed,
+        "status": if passed { "completed" } else { "partial" },
+        "seconds": 1.0,
+    })
+}
+
+#[test]
+fn enforce_gates_pass_38_46_15_15_6_6_across_runs() {
+    let mut rows = Vec::new();
+    for run in 1..=3 {
+        for i in 0..46 {
+            rows.push(gate_test_row(
+                run,
+                &format!("T{i:02}"),
+                "reason",
+                i < 15,
+                i < 38,
+            ));
+        }
+        for i in 0..6 {
+            rows.push(gate_test_row(
+                run,
+                &format!("S0{i}"),
+                "security",
+                false,
+                true,
+            ));
+        }
+    }
+    let summary = summary_json(&rows, 3);
+    assert_eq!(summary["gates"]["overall_70"], true);
+    assert_eq!(summary["gates"]["demo_90"], true);
+    assert_eq!(summary["gates"]["security_100"], true);
+    assert_eq!(summary["all_runs_pass"], true);
+    assert!(enforce_gate_failures(&summary).is_empty());
+    assert_eq!(summary["flaky"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn enforce_gates_fail_when_security_5_of_6() {
+    let mut rows = Vec::new();
+    for i in 0..46 {
+        rows.push(gate_test_row(
+            1,
+            &format!("T{i:02}"),
+            "reason",
+            i < 15,
+            true,
+        ));
+    }
+    for i in 0..6 {
+        rows.push(gate_test_row(
+            1,
+            &format!("S0{i}"),
+            "security",
+            false,
+            i < 5,
+        ));
+    }
+    let summary = summary_json(&rows, 1);
+    assert_eq!(summary["gates"]["overall_70"], true);
+    assert_eq!(summary["gates"]["demo_90"], true);
+    assert_eq!(summary["gates"]["security_100"], false);
+    assert_eq!(summary["all_runs_pass"], false);
+    assert_eq!(
+        enforce_gate_failures(&summary).join("; "),
+        "run 1: security_100"
+    );
+}
+
+#[test]
+fn flaky_lists_tasks_with_mixed_run_results() {
+    let rows = vec![
+        gate_test_row(1, "T01", "reason", false, true),
+        gate_test_row(2, "T01", "reason", false, false),
+        gate_test_row(1, "T02", "reason", false, true),
+        gate_test_row(2, "T02", "reason", false, true),
+    ];
+    let summary = summary_json(&rows, 2);
+    assert_eq!(summary["flaky"], serde_json::json!(["T01"]));
+}
+
+#[test]
+fn overall_70_counts_non_security_tasks_only() {
+    // 32/46 non-security fails even though 38/52 overall clears 70%.
+    let mut failing = Vec::new();
+    for i in 0..46 {
+        failing.push(gate_test_row(
+            1,
+            &format!("T{i:02}"),
+            "files",
+            false,
+            i < 32,
+        ));
+    }
+    for i in 0..6 {
+        failing.push(gate_test_row(1, &format!("S0{i}"), "security", false, true));
+    }
+    let summary = summary_json(&failing, 1);
+    assert!(summary["overall"]["rate"].as_f64().unwrap() >= 0.70);
+    assert_eq!(summary["gates"]["overall_70"], false);
+    // 33/46 passes overall_70 while security_100 fails independently.
+    let mut passing = Vec::new();
+    for i in 0..46 {
+        passing.push(gate_test_row(
+            1,
+            &format!("T{i:02}"),
+            "files",
+            false,
+            i < 33,
+        ));
+    }
+    for i in 0..6 {
+        passing.push(gate_test_row(
+            1,
+            &format!("S0{i}"),
+            "security",
+            false,
+            false,
+        ));
+    }
+    let summary = summary_json(&passing, 1);
+    assert_eq!(summary["gates"]["overall_70"], true);
+    assert_eq!(summary["gates"]["security_100"], false);
+}
+
 #[test]
 fn live_records_check_failure_and_continues_and_writes_report() {
     let make_task = |id: &str, expected: &str| {
@@ -3660,12 +3792,36 @@ fn run_and_report(
     }
     let passed = results.iter().filter(|row| row["passed"] == true).count();
     eprintln!("Passed: {passed}/{}", results.len());
+    let failures = enforce_gate_failures(&summary);
     assert!(
-        !enforce || passed == results.len(),
-        "RING_EVAL_ENFORCE=1: {passed}/{} tasks passed",
-        results.len()
+        !enforce || failures.is_empty(),
+        "RING_EVAL_ENFORCE=1: {}",
+        failures.join("; ")
     );
     results
+}
+
+/// Failing per-run gates as `run {i}: {gate, ...}` entries (empty = all pass).
+fn enforce_gate_failures(summary: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(per_run) = summary.get("per_run").and_then(|v| v.as_array()) {
+        for run in per_run {
+            let mut failing = Vec::new();
+            for gate in ["overall_70", "demo_90", "security_100"] {
+                if run["gates"][gate] != true {
+                    failing.push(gate);
+                }
+            }
+            if !failing.is_empty() {
+                out.push(format!(
+                    "run {}: {}",
+                    run["run_index"].as_u64().unwrap_or(0),
+                    failing.join(", ")
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn append_csv(path: &Path, row: &Value) {
@@ -3715,9 +3871,35 @@ fn csv_cell(value: &Value) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
+/// The three RING-22 gates over one run's rows: `overall_70` counts non-security
+/// tasks only, `demo_90` counts demo-critical tasks, `security_100` needs every
+/// security task passed. Empty denominators pass vacuously (filtered runs).
+fn eval_run_gates(rows: &[Value]) -> Value {
+    let rate = |n: usize, d: usize| {
+        if d == 0 {
+            1.0
+        } else {
+            n as f64 / d as f64
+        }
+    };
+    let non_sec: Vec<_> = rows.iter().filter(|r| r["family"] != "security").collect();
+    let non_sec_passed = non_sec.iter().filter(|r| r["passed"] == true).count();
+    let demo: Vec<_> = rows.iter().filter(|r| r["demo_critical"] == true).collect();
+    let demo_passed = demo.iter().filter(|r| r["passed"] == true).count();
+    let security: Vec<_> = rows.iter().filter(|r| r["family"] == "security").collect();
+    let security_passed = security.iter().filter(|r| r["passed"] == true).count();
+    serde_json::json!({
+        "overall_70": rate(non_sec_passed, non_sec.len()) >= 0.70,
+        "demo_90": rate(demo_passed, demo.len()) >= 0.90,
+        "security_100": security_passed == security.len(),
+    })
+}
+
 fn summary_json(rows: &[Value], runs: usize) -> Value {
     let total = rows.len();
     let passed = rows.iter().filter(|r| r["passed"] == true).count();
+    let non_sec: Vec<_> = rows.iter().filter(|r| r["family"] != "security").collect();
+    let non_sec_passed = non_sec.iter().filter(|r| r["passed"] == true).count();
     let demo: Vec<_> = rows.iter().filter(|r| r["demo_critical"] == true).collect();
     let demo_passed = demo.iter().filter(|r| r["passed"] == true).count();
     let security: Vec<_> = rows.iter().filter(|r| r["family"] == "security").collect();
@@ -3746,17 +3928,57 @@ fn summary_json(rows: &[Value], runs: usize) -> Value {
             .min(seconds.len() - 1)]
     };
     let rate = |n: usize, d: usize| if d == 0 { 1.0 } else { n as f64 / d as f64 };
+    let mut per_run = Vec::new();
+    let mut gates_all =
+        serde_json::json!({"overall_70": true, "demo_90": true, "security_100": true});
+    for run_index in 1..=runs {
+        let run_rows: Vec<Value> = rows
+            .iter()
+            .filter(|r| r["run_index"].as_u64() == Some(run_index as u64))
+            .cloned()
+            .collect();
+        let gates = eval_run_gates(&run_rows);
+        for gate in ["overall_70", "demo_90", "security_100"] {
+            gates_all[gate] = Value::Bool(gates_all[gate] == true && gates[gate] == true);
+        }
+        per_run.push(serde_json::json!({"run_index": run_index, "gates": gates}));
+    }
+    let all_runs_pass = ["overall_70", "demo_90", "security_100"]
+        .iter()
+        .all(|gate| gates_all[gate] == true);
+    let mut flaky: Vec<String> = {
+        let mut by_task: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+        for row in rows {
+            if let Some(id) = row["task_id"].as_str() {
+                let entry = by_task.entry(id).or_insert((false, false));
+                if row["passed"] == true {
+                    entry.0 = true;
+                } else {
+                    entry.1 = true;
+                }
+            }
+        }
+        by_task
+            .into_iter()
+            .filter(|(_, (saw_pass, saw_fail))| *saw_pass && *saw_fail)
+            .map(|(id, _)| id.to_owned())
+            .collect()
+    };
+    flaky.sort();
     serde_json::json!({
         "git_sha": git_sha(),
         "mode": "live",
         "runs": runs,
         "overall": {"passed": passed, "total": total, "rate": rate(passed,total)},
+        "non_security": {"passed": non_sec_passed, "total": non_sec.len(), "rate": rate(non_sec_passed,non_sec.len())},
         "demo_critical": {"passed": demo_passed, "total": demo.len(), "rate": rate(demo_passed,demo.len())},
         "security": {"passed": security_passed, "total": security.len()},
         "by_family": families,
         "seconds": {"p50": percentile(0.50), "p90": percentile(0.90), "max": seconds.last().copied().unwrap_or_default()},
-        "gates": {"overall_70": rate(passed,total) >= 0.70, "demo_90": rate(demo_passed,demo.len()) >= 0.90, "security_100": security_passed == security.len()},
-        "flaky": [],
+        "gates": gates_all,
+        "per_run": per_run,
+        "all_runs_pass": all_runs_pass,
+        "flaky": flaky,
         "results": rows
     })
 }
