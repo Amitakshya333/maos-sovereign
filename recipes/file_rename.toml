@@ -26,6 +26,26 @@ type = "string"
 required = false
 description = "Only rename files whose name contains this text"
 
+[slots.prefix]
+type = "string"
+required = false
+description = "Text to prepend to each file name"
+
+[slots.suffix]
+type = "string"
+required = false
+description = "Text to append to each file stem, before the extension"
+
+[slots.replace_from]
+type = "string"
+required = false
+description = "File-name text to replace (with replace_to)"
+
+[slots.replace_to]
+type = "string"
+required = false
+description = "Replacement text for replace_from"
+
 [[steps]]
 id = "scan"
 tool = "search_files"
@@ -36,10 +56,7 @@ args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", rec
 id = "rename"
 tool = "rename_files"
 title = "Rename matching files in {{slots.source}}"
-args = { on_conflict = "rename" }
-fill = ["renames"]
-hint = "Propose clean new names for the matching files, keeping each file extension unchanged."
-context = ["scan.files"]
+args = { files = "{{steps.scan.files}}", prefix = "{{slots.prefix}}", suffix = "{{slots.suffix}}", replace_from = "{{slots.replace_from}}", replace_to = "{{slots.replace_to}}", on_conflict = "rename" }
 
 [finish]
 summary = "Renamed {{steps.rename.applied}} file(s) in {{slots.source}}."

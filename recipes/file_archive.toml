@@ -10,7 +10,7 @@ any = [
   '\bcreate\s+(?:a\s+)?zip\b',
 ]
 all = []
-none = ['\bundo\b']
+none = ['\bundo\b', '\b(create|make)\b.*\b(folder|folders|dir|dirs|directory|directories)\b']
 verbs = ["archive", "zip", "compress", "bundle"]
 examples = [
   "Archive the log files in Downloads to old_logs.zip",

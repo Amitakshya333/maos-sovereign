@@ -86,6 +86,9 @@ pub struct RecipeStepDef {
     pub on_error: String,
     #[serde(default)]
     pub effect: Option<Effect>,
+    /// Skip this step as done (not failed) when the named slot is unset/empty.
+    #[serde(default)]
+    pub only_when_slot: Option<String>,
 }
 
 fn default_on_error() -> String {
@@ -282,6 +285,13 @@ pub fn parse_recipe_str(source_name: &str, raw_toml: &str) -> RingResult<Recipe>
             return Err(RingError::invalid_input(format!(
                 "{source_name}: field 'steps[{idx}].on_error': must be 'abort' or 'continue'"
             )));
+        }
+        if let Some(slot) = step.only_when_slot.as_deref() {
+            if !raw.slots.contains_key(slot) {
+                return Err(RingError::invalid_input(format!(
+                    "{source_name}: field 'steps[{idx}].only_when_slot': unknown slot '{slot}'"
+                )));
+            }
         }
         if let Some(hint) = step.hint.as_deref() {
             if hint.chars().count() > 300 {
@@ -508,7 +518,7 @@ fn validate_template_expr(
             Ok(())
         }
         (Some("run"), Some("user" | "date")) if parts.next().is_none() => Ok(()),
-        (Some("facts"), Some(_)) if parts.next().is_none() => Ok(()),
+        (Some("facts"), Some(_)) => Ok(()),
         (Some("memory"), Some(_)) if parts.next().is_none() => Ok(()),
         _ => Err(RingError::invalid_input(format!(
             "{source_name}: field '{field}': invalid template expression '{{{{{expr}}}}}'"
@@ -639,8 +649,10 @@ fn lookup_ref(expr: &str, ctx: &TemplateCtx<'_>) -> RingResult<RefLookup> {
         }
         ["run", "user"] => Ok(RefLookup::Value(Value::String(ctx.run_user.to_owned()))),
         ["run", "date"] => Ok(RefLookup::Value(Value::String(ctx.run_date.to_owned()))),
-        ["facts", name] => {
-            let v = ctx.facts.get(*name).ok_or_else(|| {
+        ["facts", rest @ ..] if !rest.is_empty() => {
+            // Table fact keys embed dots (e.g. `t1.sum.total`); rejoin them.
+            let name = rest.join(".");
+            let v = ctx.facts.get(&name).ok_or_else(|| {
                 RingError::new("template_unresolved", format!("fact '{name}' not found"))
             })?;
             Ok(RefLookup::Value(Value::String(v.clone())))

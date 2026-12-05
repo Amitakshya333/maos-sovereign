@@ -34,10 +34,7 @@ args = { root = "{{slots.source}}", recursive = true }
 id = "trash"
 tool = "trash_files"
 title = "Move duplicate copies to quarantine"
-args = { reason = "duplicate file cleanup" }
-fill = ["files"]
-hint = "Select ONLY the handles listed in scan.extras; never include any handle listed as scan.keep."
-context = ["scan.groups", "scan.extras"]
+args = { files = "{{steps.scan.extras}}", reason = "duplicate file cleanup" }
 
 [finish]
 summary = "Moved {{steps.trash.applied}} duplicate file(s) to quarantine."

@@ -9,10 +9,12 @@ any = [
   '\bextract\s+table\b',
   '\b(convert|turn|export)\b.*\b(table|csv)\b.*\b(excel|xlsx|spreadsheet|sheet)\b',
   '\btable\b.*\bto\b.*\b(excel|xlsx|spreadsheet|sheet)\b',
+  '\b(put|make|create|build)\b.*\b(csv|table)\b.*\b(spreadsheet|sheet|excel|xlsx)\b',
+  '\b(put|make|create|build)\b.*\bspreadsheet\b.*\bfrom\b.*\b(csv|table|log)\b',
 ]
 all = []
 none = []
-verbs = ["convert", "export"]
+verbs = ["convert", "export", "put", "make", "create", "build"]
 examples = [
   "Convert the readings CSV in Downloads to an Excel spreadsheet",
   "Extract table from the PDF in Documents to Excel sheet",

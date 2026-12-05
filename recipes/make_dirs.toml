@@ -1,0 +1,33 @@
+id = "make_dirs"
+title = "Create folders"
+description = "Create named folders under a parent folder on Desktop, Downloads, or Documents."
+family = "files"
+priority = 60
+
+[match]
+any = [
+  '\b(create|make)\b.*\b(folder|folders|dir|dirs|directory|directories)\b',
+]
+all = []
+none = ['\bundo\b']
+verbs = ["create", "make"]
+examples = [
+  "Create folders named Inbox, Archive and Review on my Desktop",
+  "Make a folder called Receipts in Downloads",
+]
+
+[slots.parent]
+type = "vpath_dir"
+required = true
+default = "desktop:/"
+description = "Parent folder for the new folders"
+pin = "dest_root"
+
+[[steps]]
+id = "mkdir"
+tool = "make_dir"
+title = "Create folders in {{slots.parent}}"
+args = {}
+fill = ["paths"]
+hint = "List one vpath per requested folder, directly under the pinned parent (e.g. desktop:/Inbox)."
+context = []

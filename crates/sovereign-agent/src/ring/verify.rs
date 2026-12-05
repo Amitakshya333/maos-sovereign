@@ -154,8 +154,12 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         .find_iter(&evidence_clean)
         .map(|m| m.as_str())
         .collect();
+    // Filenames join grounded identifiers with separators (`2026-W47_status.docx`):
+    // scan a separator-split copy too so labels cited from observed file names
+    // verify (R04). Only verbatim evidence tokens are added; absent ones still fail.
+    let evidence_id_scan = evidence_clean.replace(&['_', '.'][..], " ");
     let ev_ids: HashSet<&str> = id_re()
-        .find_iter(&evidence_clean)
+        .find_iter(&evidence_id_scan)
         .map(|m| m.as_str())
         .filter(|s| has_letter_and_digit(s))
         .collect();
