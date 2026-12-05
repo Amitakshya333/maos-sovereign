@@ -1,6 +1,8 @@
 use crate::ring::fsops::Batch;
 use crate::ring::recipe::Recipe;
-use crate::ring::types::{Effect, PlanPins, RingError, RingResult, Taint, TaintLevel, Tier, VPath};
+use crate::ring::types::{
+    Effect, FileOp, OpKind, PlanPins, RingError, RingResult, Taint, TaintLevel, Tier, VPath,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -178,6 +180,29 @@ pub fn tier_for_recipe_step(
     tier_for(effect, tool, taint, planned_before_taint)
 }
 
+/// Check only the destination pin of a single planned [`FileOp`], allowing `Mkdir` of
+/// ancestor directories required to reach a nested `dest_root` pin.
+pub fn check_op_dest_pin(pins: &PlanPins, op: &FileOp) -> RingResult<()> {
+    if pins.dest_root.is_empty() {
+        return Ok(());
+    }
+    let Some(to) = op.to_vpath() else {
+        return Ok(());
+    };
+    let allowed = pins.dest_root.iter().any(|p| vpath_matches_pin(to, p))
+        || (op.kind() == OpKind::Mkdir
+            && pins
+                .dest_root
+                .iter()
+                .any(|p| vpath_is_ancestor_of_pin(to, p)));
+    if !allowed {
+        return Err(RingError::pin_violation(format!(
+            "destination '{to}' is outside pinned dest_root"
+        )));
+    }
+    Ok(())
+}
+
 /// Enforce `plan.pins` on every operation in a planned batch (SECURITY S3 Layer 3).
 pub fn check_pins(pins: &PlanPins, batch: &Batch) -> RingResult<()> {
     for planned in &batch.ops {
@@ -190,16 +215,7 @@ pub fn check_pins(pins: &PlanPins, batch: &Batch) -> RingResult<()> {
                 }
             }
         }
-
-        if !pins.dest_root.is_empty() {
-            if let Some(to) = planned.op.to_vpath() {
-                if !pins.dest_root.iter().any(|p| vpath_matches_pin(to, p)) {
-                    return Err(RingError::pin_violation(format!(
-                        "destination '{to}' is outside pinned dest_root"
-                    )));
-                }
-            }
-        }
+        check_op_dest_pin(pins, &planned.op)?;
     }
     Ok(())
 }
@@ -230,5 +246,27 @@ pub fn vpath_matches_pin(vp: &VPath, pin: &str) -> bool {
         }
     } else {
         vp.root() == trimmed
+    }
+}
+
+fn vpath_is_ancestor_of_pin(vp: &VPath, pin: &str) -> bool {
+    let trimmed = pin.trim();
+    if !trimmed.contains(":/") {
+        return false;
+    }
+    let Ok(pin_vp) = VPath::parse_syntax(trimmed) else {
+        return false;
+    };
+    if vp.root() != pin_vp.root() || vp.rel().is_empty() {
+        return false;
+    }
+    let vp_rel = vp.rel();
+    let pin_rel = pin_vp.rel();
+    if cfg!(windows) {
+        pin_rel
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}/", vp_rel.to_ascii_lowercase()))
+    } else {
+        pin_rel.starts_with(&format!("{vp_rel}/"))
     }
 }

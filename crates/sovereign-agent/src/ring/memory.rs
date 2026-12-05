@@ -1,5 +1,8 @@
+use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
 use crate::ring::types::{ContactRow, MemoryItem, RingError, RingResult};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactMatch {
@@ -230,4 +233,101 @@ pub fn list_memory(store: &RingStore, user_id: &str) -> RingResult<Vec<MemoryIte
 
 pub fn delete_memory(store: &RingStore, user_id: &str, id: i64) -> RingResult<bool> {
     store.delete_memory_item(user_id, id)
+}
+
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "had", "has", "have",
+    "he", "her", "his", "i", "in", "into", "is", "it", "its", "me", "my", "no", "not", "of", "on",
+    "or", "our", "out", "she", "so", "that", "the", "their", "them", "then", "there", "these",
+    "they", "this", "to", "too", "up", "us", "was", "we", "were", "what", "when", "where", "which",
+    "who", "will", "with", "you", "your",
+];
+
+/// Extract lowercased non-stopword alphanumeric tokens for memory overlap scoring.
+fn content_words(text: &str) -> HashSet<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && !STOP_WORDS.contains(w))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Rank stored `ring_memory` rows by prompt word overlap (ties broken by `updated_at DESC`) and
+/// return up to `limit` rows as `(kind, key, value)`.
+pub fn retrieve_top_memory_rows(
+    store: &RingStore,
+    user_id: &str,
+    prompt: &str,
+    limit: usize,
+) -> RingResult<Vec<(String, String, String)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = store.list_memory_rows(user_id, 200)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prompt_words = content_words(prompt);
+    let mut ranked: Vec<(usize, usize, (String, String, String))> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let mut row_words = content_words(&row.1);
+            row_words.extend(content_words(&row.2));
+            let overlap = prompt_words.intersection(&row_words).count();
+            (overlap, idx, row)
+        })
+        .collect();
+    ranked.sort_by_key(|(overlap, idx, _)| (Reverse(*overlap), *idx));
+    Ok(ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, row)| row)
+        .collect())
+}
+
+/// Format retrieved memory rows cleanly for system message injection.
+pub fn format_memory_prompt_section(rows: &[(String, String, String)]) -> String {
+    let mut out = String::new();
+    for (kind, key, value) in rows {
+        out.push_str(&format!("- [{kind}] {key}: {value}\n"));
+    }
+    out
+}
+
+/// Find the highest-overlap `project_folder` VPath default matching the prompt under configured roots.
+pub fn matching_project_folder_dest(
+    rows: &[(String, String, String)],
+    prompt: &str,
+    roots: &RingRoots,
+) -> Option<String> {
+    let prompt_words = content_words(prompt);
+    if prompt_words.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize, String)> = None;
+    for (idx, (kind, key, value)) in rows.iter().enumerate() {
+        if kind != "project_folder" {
+            continue;
+        }
+        let Ok(vp) = roots.parse(value) else {
+            continue;
+        };
+        let mut row_words = content_words(key);
+        row_words.extend(content_words(value));
+        let overlap = prompt_words.intersection(&row_words).count();
+        if overlap == 0 {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_ov, best_idx, _)) => {
+                (overlap, Reverse(idx)) > (*best_ov, Reverse(*best_idx))
+            }
+        };
+        if replace {
+            best = Some((overlap, idx, vp.as_str().to_owned()));
+        }
+    }
+    best.map(|(_, _, dest)| dest)
 }

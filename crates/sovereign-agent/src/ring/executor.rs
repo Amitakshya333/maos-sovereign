@@ -21,7 +21,10 @@ use crate::ring::mail::{
     extract_bare_email_from_header, verify_and_read_attachment_bytes, wrap_evidence,
     MailPolicyConfig, MailReader, MailTransport, OutgoingMail, ALLOWED_ATTACHMENT_EXTENSIONS,
 };
-use crate::ring::memory::{resolve_contact_words, ContactResolution};
+use crate::ring::memory::{
+    format_memory_prompt_section, matching_project_folder_dest, resolve_contact_words,
+    retrieve_top_memory_rows, ContactResolution,
+};
 use crate::ring::policy::{
     collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
     validate_replanned_step,
@@ -1699,16 +1702,21 @@ impl RingRuntime {
                         .map(|r| (r.id.clone(), r.description.clone()))
                         .collect();
 
-                    plan_entries = call_plan(
-                        self.llm.as_ref(),
-                        &req.prompt,
-                        &recipe_descs,
-                        &catalogue,
-                        None,
-                        &mut state.model_calls,
-                        &mut state.model_used,
-                    )
-                    .await?;
+                    plan_entries = {
+                        let (mem_section, _) =
+                            self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                        call_plan(
+                            self.llm.as_ref(),
+                            &req.prompt,
+                            &recipe_descs,
+                            &catalogue,
+                            None,
+                            Some(&mem_section),
+                            &mut state.model_calls,
+                            &mut state.model_used,
+                        )
+                        .await?
+                    };
 
                     let tentative = self.expand_plan_entries_with_recipes(
                         &plan_entries,
@@ -1728,16 +1736,21 @@ impl RingRuntime {
                             self.config.max_plan_steps,
                             self.config.max_plan_steps
                         );
-                        plan_entries = call_plan(
-                            self.llm.as_ref(),
-                            &req.prompt,
-                            &recipe_descs,
-                            &catalogue,
-                            Some(&feedback),
-                            &mut state.model_calls,
-                            &mut state.model_used,
-                        )
-                        .await?;
+                        plan_entries = {
+                            let (mem_section, _) =
+                                self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                            call_plan(
+                                self.llm.as_ref(),
+                                &req.prompt,
+                                &recipe_descs,
+                                &catalogue,
+                                Some(&feedback),
+                                Some(&mem_section),
+                                &mut state.model_calls,
+                                &mut state.model_used,
+                            )
+                            .await?
+                        };
                     }
                     if crate::ring::router::has_external_destination(&req.prompt)
                         && !plan_entries.iter().any(|e| e.use_tool == "cannot_do")
@@ -1843,11 +1856,7 @@ impl RingRuntime {
                                 "family": "chat",
                             }),
                         )?;
-                        let mems = self.store.list_memory_rows(&req.user_id, 5)?;
-                        let mut mem_ctx = String::new();
-                        for (k, key, val) in mems {
-                            mem_ctx.push_str(&format!("[{k}] {key}: {val}\n"));
-                        }
+                        let (mem_ctx, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
                         let evidence =
                             build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
                         let summary = self
@@ -2403,13 +2412,37 @@ impl RingRuntime {
             }
 
             if !recipe_step.fill.is_empty() {
-                let ctx_summary = build_fill_context_summary(
+                let mut ctx_summary = build_fill_context_summary(
                     &recipe_step,
                     &inst_prefix,
                     plan.source == PlanSource::Planner,
                     &schema_ctx,
                     &state,
                 );
+                let mem_dest = if matches!(
+                    tool_name.as_str(),
+                    "move_files" | "copy_files" | "make_dir" | "search_files" | "memory_save"
+                ) {
+                    let (mem_section, preferred_dest) =
+                        self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                    if !mem_section.trim().is_empty() {
+                        ctx_summary.push_str("Memory:\n");
+                        ctx_summary.push_str(&mem_section);
+                        if !mem_section.ends_with('\n') {
+                            ctx_summary.push('\n');
+                        }
+                    }
+                    if let Some(ref dest_vp) = preferred_dest {
+                        if recipe_step.fill.iter().any(|k| k == "dest") {
+                            ctx_summary.push_str(&format!(
+                                "Preferred destination directory from memory: {dest_vp} (set dest=\"{dest_vp}\" and group folder=\"\" to move files directly into {dest_vp})\n"
+                            ));
+                        }
+                    }
+                    preferred_dest
+                } else {
+                    None
+                };
                 let extra_handles = ExtraFillHandles {
                     artifacts: state.run_artifacts.clone(),
                     tables: schema_ctx.tables.keys().cloned().collect(),
@@ -2428,7 +2461,10 @@ impl RingRuntime {
                 )
                 .await
                 {
-                    Ok(filled) => {
+                    Ok(mut filled) => {
+                        if matches!(tool_name.as_str(), "move_files" | "copy_files") {
+                            normalize_move_dest_nesting(&mut filled, mem_dest.as_deref());
+                        }
                         if let (Some(base), Some(extra)) =
                             (rendered_args.as_object_mut(), filled.as_object())
                         {
@@ -2973,10 +3009,10 @@ impl RingRuntime {
                     prepared,
                 }) => {
                     if req.mode == RunMode::DryRun
-                        && matches!(
+                        && (matches!(
                             plan.steps[step_idx].effect,
                             Effect::LocalWrite | Effect::Send
-                        )
+                        ) || tool_name == "memory_save")
                     {
                         plan.steps[step_idx].status = StepStatus::SkippedDryRun;
                         state
@@ -3303,6 +3339,7 @@ impl RingRuntime {
                                 }),
                             )?;
                         }
+                        PreparedAction::MemorySave { .. } => {}
                         PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     }
 
@@ -3314,12 +3351,16 @@ impl RingRuntime {
                             ..
                         } => format!("Archive {source_count} file(s) to {archive_vp}"),
                         PreparedAction::Undo { .. } => "Undo file batch".to_owned(),
+                        PreparedAction::MemorySave { kind, key, .. } => {
+                            format!("Save {kind} memory '{key}'")
+                        }
                         PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     };
                     let planned_op_count = match prepared.as_ref() {
                         PreparedAction::Batch { batch, .. } => batch.ops.len(),
                         PreparedAction::Archive { batch, .. } => batch.ops.len(),
                         PreparedAction::Undo { .. } => 0,
+                        PreparedAction::MemorySave { .. } => 0,
                         PreparedAction::EmailSend { .. } => 0,
                     };
 
@@ -3373,6 +3414,27 @@ impl RingRuntime {
                                 "journal_id": jid,
                                 "undone": undone,
                                 "failed_count": failed_cnt,
+                            }),
+                        )?;
+                    } else if tool_name == "memory_save" {
+                        let m_kind = applied_val
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let m_key = applied_val
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let m_source = step_recipe_id.as_deref().unwrap_or("planner");
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_memory_saved",
+                            json!({
+                                "memory_kind": m_kind,
+                                "key": m_key,
+                                "source": m_source,
                             }),
                         )?;
                     } else if let Some(jid) = applied_val.get("journal_id").and_then(|v| v.as_str())
@@ -3805,12 +3867,14 @@ impl RingRuntime {
             taint_summary,
             state.step_outputs.len()
         );
+        let (mem_section, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
         let entries = call_plan(
             self.llm.as_ref(),
             &req.prompt,
             &recipe_descs,
             &catalogue,
             Some(&replan_ctx),
+            Some(&mem_section),
             &mut state.model_calls,
             &mut state.model_used,
         )
@@ -4100,11 +4164,7 @@ impl RingRuntime {
         state: &mut RunState,
         steps: &mut [PlanStep],
     ) -> RingResult<PlanPins> {
-        let mems = self.store.list_memory_rows(&req.user_id, 5)?;
-        let mut mem_lines = String::new();
-        for (k, key, val) in mems {
-            mem_lines.push_str(&format!("[{k}] {key}: {val}\n"));
-        }
+        let (mem_section, preferred_dest) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
         let today_str = Local::now().format("%Y-%m-%d").to_string();
 
         for (idx, inst) in state.instances.iter_mut().enumerate() {
@@ -4128,8 +4188,8 @@ impl RingRuntime {
                 let has_pinned = rec.slots.values().any(|s| s.pin.is_some());
                 if has_pinned {
                     let mut p1_ctx = String::new();
-                    // S3: Phase-1 pins see ONLY original prompt, memory, and code-generated
-                    // structural labels (instance/index/recipe/TOML title) — never planner intent.
+                    // S3: Phase-1 pins see ONLY original prompt, memory (via system heading), and
+                    // code-generated structural labels (instance/index/recipe/TOML title) — never planner intent.
                     if is_planner {
                         let step_label = rec
                             .steps
@@ -4140,9 +4200,6 @@ impl RingRuntime {
                             "Target step: instance={} index={} recipe={} label={}\n",
                             inst.prefix, inst_pos, rec.id, step_label
                         ));
-                    }
-                    if !mem_lines.is_empty() {
-                        p1_ctx.push_str(&mem_lines);
                     }
                     let summary_opt = if p1_ctx.is_empty() {
                         None
@@ -4156,6 +4213,7 @@ impl RingRuntime {
                         available_roots,
                         true,
                         summary_opt,
+                        Some(&mem_section),
                         &mut state.model_calls,
                         &mut state.model_used,
                     )
@@ -4182,6 +4240,7 @@ impl RingRuntime {
                                 sname,
                                 sdef,
                                 model_val_owned.as_ref(),
+                                preferred_dest.as_deref(),
                                 &mut missing_msg,
                             );
                             let resolved = resolve_contact_slot_if_needed(
@@ -4282,14 +4341,10 @@ impl RingRuntime {
                         compiled_all: Vec::new(),
                         compiled_none: Vec::new(),
                     };
-                    let mut p1_ctx = String::new();
-                    p1_ctx.push_str(&format!(
+                    let p1_ctx = format!(
                         "Target step: instance={} index={} recipe=loose_email_draft label=Draft email\n",
                         inst.prefix, inst_pos
-                    ));
-                    if !mem_lines.is_empty() {
-                        p1_ctx.push_str(&mem_lines);
-                    }
+                    );
                     let pinned_raw = fill_slots(
                         self.llm.as_ref(),
                         &synth_recipe,
@@ -4297,14 +4352,20 @@ impl RingRuntime {
                         available_roots,
                         true,
                         Some(p1_ctx.as_str()),
+                        Some(&mem_section),
                         &mut state.model_calls,
                         &mut state.model_used,
                     )
                     .await?;
                     let mut missing_msg = None;
                     let sdef = &synth_recipe.slots["to"];
-                    let val =
-                        resolve_slot_value("to", sdef, pinned_raw.get("to"), &mut missing_msg);
+                    let val = resolve_slot_value(
+                        "to",
+                        sdef,
+                        pinned_raw.get("to"),
+                        None,
+                        &mut missing_msg,
+                    );
                     let resolved = resolve_contact_slot_if_needed(
                         &self.store,
                         &req.user_id,
@@ -4409,8 +4470,13 @@ impl RingRuntime {
                     .unwrap_or(false)
         });
         if has_unfilled {
-            let state_summary = build_instance_state_summary(schema_ctx, state);
+            let mut state_summary = build_instance_state_summary(schema_ctx, state);
+            if plan.source == PlanSource::Planner {
+                append_planner_instance_context(&mut state_summary, prefix, state);
+            }
             let available_roots = self.roots.available_names();
+            let (mem_section, preferred_dest) =
+                self.load_prompt_memory(&req.user_id, &req.prompt)?;
             let other_raw = fill_slots(
                 self.llm.as_ref(),
                 rec,
@@ -4422,6 +4488,7 @@ impl RingRuntime {
                 } else {
                     Some(state_summary.as_str())
                 },
+                Some(&mem_section),
                 &mut state.model_calls,
                 &mut state.model_used,
             )
@@ -4441,7 +4508,13 @@ impl RingRuntime {
                     } else if let Some(pinned) = code_pins.get(sname) {
                         pinned.clone()
                     } else {
-                        resolve_slot_value(sname, sdef, other_raw.get(sname), &mut missing_msg)
+                        resolve_slot_value(
+                            sname,
+                            sdef,
+                            other_raw.get(sname),
+                            preferred_dest.as_deref(),
+                            &mut missing_msg,
+                        )
                     };
                     let resolved = resolve_contact_slot_if_needed(
                         &self.store,
@@ -6265,11 +6338,17 @@ fn resolve_slot_value(
     sname: &str,
     sdef: &SlotDef,
     model_val: Option<&Value>,
+    preferred_dest: Option<&str>,
     missing_required_msg: &mut Option<String>,
 ) -> Value {
     match model_val {
         Some(v) if !v.is_null() => v.clone(),
         _ => {
+            if sname == "dest" && sdef.slot_type == "vpath_dir" {
+                if let Some(mem_dest) = preferred_dest {
+                    return Value::String(mem_dest.to_owned());
+                }
+            }
             if let Some(default_val) = &sdef.default {
                 default_val.clone()
             } else {
@@ -6347,6 +6426,70 @@ fn build_instance_state_summary(schema_ctx: &SchemaCtx, state: &RunState) -> Str
         }
     }
     lines
+}
+
+fn append_planner_instance_context(out: &mut String, prefix: &str, state: &RunState) {
+    if let Some(inst) = state.instances.iter().find(|i| i.prefix == prefix) {
+        if !inst.intent.trim().is_empty() {
+            out.push_str(&format!(
+                "Target sub-step ({prefix}): {}\n",
+                inst.intent.trim()
+            ));
+        }
+    }
+    for inst in &state.instances {
+        if inst.prefix == prefix {
+            continue;
+        }
+        let Some(slot_map) = state.slots.get(&inst.prefix) else {
+            continue;
+        };
+        let pairs: Vec<String> = slot_map
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| match v.as_str() {
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={v}"),
+            })
+            .collect();
+        if !pairs.is_empty() {
+            out.push_str(&format!(
+                "Earlier step ({}) already used slots: {}\n",
+                inst.prefix,
+                pairs.join(", ")
+            ));
+        }
+    }
+}
+
+fn normalize_move_dest_nesting(filled: &mut Value, preferred_dest: Option<&str>) {
+    let Some(pref) = preferred_dest.map(|s| s.trim_end_matches('/')) else {
+        return;
+    };
+    let Some(leaf) = pref.rsplit('/').next().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(dest_str) = filled
+        .get("dest")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('/'))
+    else {
+        return;
+    };
+    if !dest_str.eq_ignore_ascii_case(pref) {
+        return;
+    }
+    if let Some(groups) = filled.get_mut("groups").and_then(|v| v.as_array_mut()) {
+        for group in groups {
+            if let Some(folder) = group.get("folder").and_then(|v| v.as_str()) {
+                if folder.trim().eq_ignore_ascii_case(leaf) {
+                    if let Some(obj) = group.as_object_mut() {
+                        obj.insert("folder".into(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn render_best_effort_args(
@@ -6819,6 +6962,17 @@ fn relaxed_file_search_candidates(args: &Value) -> Vec<Value> {
 }
 
 impl RingRuntime {
+    fn load_prompt_memory(
+        &self,
+        user_id: &str,
+        prompt: &str,
+    ) -> RingResult<(String, Option<String>)> {
+        let mems = retrieve_top_memory_rows(&self.store, user_id, prompt, 5)?;
+        let section = format_memory_prompt_section(&mems);
+        let preferred_dest = matching_project_folder_dest(&mems, prompt, &self.roots);
+        Ok((section, preferred_dest))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn call_verified_prose(
         &self,

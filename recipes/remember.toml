@@ -1,0 +1,41 @@
+id = "remember"
+title = "Remember a fact, folder, or preference"
+description = "Save a fact, project folder path, or preference to Ring memory."
+family = "meta"
+priority = 75
+
+[match]
+any = ['\b(remember|save\s+(that|this)\s+to\s+memory|keep\s+in\s+mind)\b']
+all = []
+none = []
+verbs = ["remember"]
+examples = [
+  "Remember that Alpha files belong in desktop:/Projects/Alpha",
+  "Remember my weekly report format preference is brief bullets",
+]
+
+[slots.kind]
+type = "enum"
+values = ["fact", "project_folder", "preference"]
+required = true
+description = "Memory kind: fact, project_folder, or preference"
+
+[slots.key]
+type = "string"
+required = true
+description = "Short memory key (at most 60 characters)"
+
+[slots.value]
+type = "string"
+required = true
+description = "Value to store (for project_folder, a virtual path like desktop:/Projects/Alpha)"
+
+[[steps]]
+id = "save"
+tool = "memory_save"
+title = "Save {{slots.kind}} '{{slots.key}}' to memory"
+args = { kind = "{{slots.kind}}", key = "{{slots.key}}", value = "{{slots.value}}" }
+
+[finish]
+summary = "Saved {{steps.save.kind}} '{{steps.save.key}}': {{steps.save.value}}."
+notify = false

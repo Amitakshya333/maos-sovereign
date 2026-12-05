@@ -233,7 +233,7 @@ fn default_start_run(prompt: &str) -> StartRun {
 #[test]
 fn all_shipped_recipes_load_and_validate() {
     let recipes = load_shipped_recipes();
-    assert_eq!(recipes.len(), 19);
+    assert_eq!(recipes.len(), 20);
     for r in &recipes {
         assert!(r.valid, "recipe '{}' should be valid", r.id);
     }
