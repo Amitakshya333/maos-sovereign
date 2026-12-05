@@ -359,11 +359,12 @@ $runtimeSectionLines = if ($IncludeLlamaRuntime) {
 $packTomlLines = @(
     '# Portable MAOS Sovereign model pack config (relative paths inside pack directory).'
     '# web_gui_dist, bots_dir, and templates_dir are omitted so installed sovereign.exe resolves them from <exe_dir>.'
+    '# IMPORTANT: Keep [server].workspace_root outside %LOCALAPPDATA%\MAOS-Sovereign (data_dir), outside <install_dir>, and outside <pack_dir>.'
     ''
     '[server]'
     'bind_host = "127.0.0.1"'
     'port = 7341'
-    'workspace_root = "."'
+    'workspace_root = "../MAOS-Workspace"'
     ''
     '[runtime]'
 ) + $runtimeSectionLines + @(

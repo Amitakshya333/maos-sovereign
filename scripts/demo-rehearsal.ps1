@@ -111,9 +111,21 @@ function Build-TempConfigFromExample {
         'templates_dir'  = ('"{0}"' -f (Format-TomlPath $TemplatesDirPath))
     }
 
+    $exampleDir = Split-Path -Parent (Resolve-Path -LiteralPath $ExamplePath).Path
+    $pathKeysBySection = @{
+        'runtime'               = @('llama_server_bin')
+        'pdf'                   = @('pdfium_lib_dir')
+        'ocr'                   = @('det_model_path', 'rec_model_path', 'dict_path')
+        'embeddings'            = @('model_onnx_path', 'tokenizer_json_path')
+        'models'                = @('model_path', 'mmproj_path', 'draft_model_path')
+        'ring'                  = @('recipes_dir')
+        'ring.mail.demo_server' = @('bin')
+    }
+
     $lines = [System.IO.File]::ReadAllLines($ExamplePath, [System.Text.Encoding]::UTF8)
     $outLines = [System.Collections.Generic.List[string]]::new()
     $inServer = $false
+    $currentSection = ''
     $seenKeys = [System.Collections.Generic.HashSet[string]]::new()
 
     foreach ($line in $lines) {
@@ -128,6 +140,7 @@ function Build-TempConfigFromExample {
                     }
                 }
             }
+            $currentSection = $sectionName
             $inServer = ($sectionName -eq 'server')
             $outLines.Add($line)
             continue
@@ -137,6 +150,19 @@ function Build-TempConfigFromExample {
             if ($replacements.Contains($key)) {
                 $outLines.Add(("{0} = {1}" -f $key, $replacements[$key]))
                 [void]$seenKeys.Add($key)
+                continue
+            }
+        } elseif (-not $inServer -and $line -match '^(\s*)([A-Za-z0-9_]+)\s*=\s*"([^"]+)"(\s*(?:#.*)?)$') {
+            $indent = $Matches[1]
+            $key = $Matches[2]
+            $rawVal = $Matches[3]
+            $suffix = $Matches[4]
+            $normSection = if ($currentSection.StartsWith('models.')) { 'models' } else { $currentSection }
+            $isPathKey = ($normSection -eq 'ring.roots' -and $rawVal.ToLowerInvariant() -ne 'auto') -or
+                ($pathKeysBySection.ContainsKey($normSection) -and ($pathKeysBySection[$normSection] -contains $key))
+            if ($isPathKey -and -not [System.IO.Path]::IsPathRooted($rawVal)) {
+                $absVal = [System.IO.Path]::GetFullPath((Join-Path $exampleDir $rawVal))
+                $outLines.Add(('{0}{1} = "{2}"{3}' -f $indent, $key, (Format-TomlPath $absVal), $suffix))
                 continue
             }
         }
