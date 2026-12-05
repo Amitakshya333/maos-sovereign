@@ -140,6 +140,11 @@ id_newtype!(DelegationId, "dg_", 8);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VPath(String);
 
+pub(crate) const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 impl VPath {
     /// Validate and normalize C2 virtual path syntax without checking root availability.
     pub fn parse_syntax(raw: &str) -> RingResult<Self> {
@@ -190,6 +195,20 @@ impl VPath {
                 if seg.contains(':') {
                     return Err(RingError::invalid_input(format!(
                         "colon or drive letter rejected in virtual path '{trimmed}'"
+                    )));
+                }
+                if seg.ends_with('.') || seg.ends_with(' ') {
+                    return Err(RingError::invalid_input(format!(
+                        "segment '{seg}' in virtual path '{trimmed}' must not end with '.' or space"
+                    )));
+                }
+                let stem = seg.split('.').next().unwrap_or(seg);
+                if RESERVED_WINDOWS_NAMES
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(stem))
+                {
+                    return Err(RingError::invalid_input(format!(
+                        "reserved device name '{seg}' is not allowed in virtual path '{trimmed}'"
                     )));
                 }
             }
@@ -987,6 +1006,22 @@ pub struct PlanStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanSlotInfo {
+    #[serde(default)]
+    pub value: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    #[serde(default = "default_slot_type_str")]
+    pub slot_type: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+fn default_slot_type_str() -> String {
+    "string".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub plan_id: String,
     pub run_id: String,
@@ -995,6 +1030,8 @@ pub struct Plan {
     pub goal: String,
     pub pins: PlanPins,
     pub steps: Vec<PlanStep>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<String, BTreeMap<String, PlanSlotInfo>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1247,6 +1284,7 @@ pub enum DraftStatus {
     Draft,
     Blocked,
     Queued,
+    Sending,
     Sent,
     Cancelled,
     Failed,
@@ -1258,6 +1296,7 @@ impl DraftStatus {
             DraftStatus::Draft => "draft",
             DraftStatus::Blocked => "blocked",
             DraftStatus::Queued => "queued",
+            DraftStatus::Sending => "sending",
             DraftStatus::Sent => "sent",
             DraftStatus::Cancelled => "cancelled",
             DraftStatus::Failed => "failed",
@@ -1269,6 +1308,7 @@ impl DraftStatus {
             "draft" => Ok(DraftStatus::Draft),
             "blocked" => Ok(DraftStatus::Blocked),
             "queued" => Ok(DraftStatus::Queued),
+            "sending" => Ok(DraftStatus::Sending),
             "sent" => Ok(DraftStatus::Sent),
             "cancelled" => Ok(DraftStatus::Cancelled),
             "failed" => Ok(DraftStatus::Failed),

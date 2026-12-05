@@ -704,3 +704,37 @@ fn write_docx_and_pptx_render_grounded_sources_and_requires_review_notices() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rejects_zip_bomb_entry_exceeding_decompressed_cap() {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated);
+        zw.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zw,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#,
+        )
+        .unwrap();
+        zw.start_file("_rels/.rels", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zw,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        )
+        .unwrap();
+        zw.start_file("word/document.xml", opts).unwrap();
+        let chunk = vec![b' '; 64 * 1024];
+        for _ in 0..(17 * 16) {
+            std::io::Write::write_all(&mut zw, &chunk).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let err = validate_ooxml_bytes(&cursor.into_inner())
+        .expect_err("oversized compressed ZIP entry must fail within decompressed limit");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("limit"),
+        "{err}"
+    );
+}

@@ -1059,3 +1059,305 @@ async fn retention_purge_removes_only_expired_quarantine() {
         JournalStatus::Applied
     );
 }
+
+#[test]
+fn vpath_rejects_trailing_dots_spaces_and_reserved_windows_names() {
+    for bad in [
+        "documents:/Invoices.",
+        "documents:/Invoices /file.txt",
+        "documents:/sub./file.txt",
+        "documents:/CON",
+        "documents:/sub/nul.txt",
+        "downloads:/LPT1",
+    ] {
+        assert!(
+            VPath::parse_syntax(bad).is_err(),
+            "expected VPath syntax rejection for '{bad}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_batch_persists_hash_before_apply_for_crash_reconcile_and_handles_per_op_errors() {
+    use async_trait::async_trait;
+    use sovereign_agent::ring::{FileMeta, FileOp, OpOutcome, RingError, RingResult, RootInfo};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    struct PauseAfterCopyHost {
+        inner: LocalFileHost,
+        moved_on_disk: Arc<AtomicBool>,
+        entered_apply: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl FileHost for PauseAfterCopyHost {
+        async fn roots(&self) -> RingResult<Vec<RootInfo>> {
+            self.inner.roots().await
+        }
+        async fn list(&self, dir: &VPath, depth: u8, limit: usize) -> RingResult<Vec<FileMeta>> {
+            self.inner.list(dir, depth, limit).await
+        }
+        async fn search(
+            &self,
+            q: &SearchQuery,
+        ) -> RingResult<sovereign_agent::ring::SearchOutcome> {
+            self.inner.search(q).await
+        }
+        async fn stat(&self, path: &VPath) -> RingResult<Option<FileMeta>> {
+            self.inner.stat(path).await
+        }
+        async fn hash(&self, path: &VPath) -> RingResult<String> {
+            self.inner.hash(path).await
+        }
+        async fn read(&self, path: &VPath, max_bytes: u64) -> RingResult<Vec<u8>> {
+            self.inner.read(path, max_bytes).await
+        }
+        async fn apply(&self, op: &FileOp) -> RingResult<OpOutcome> {
+            let res = self.inner.apply(op).await?;
+            if matches!(op, FileOp::Move { .. }) {
+                self.moved_on_disk.store(true, Ordering::SeqCst);
+                self.entered_apply.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(res)
+        }
+        async fn undo(&self, op: &sovereign_agent::ring::AppliedOp) -> RingResult<OpOutcome> {
+            self.inner.undo(op).await
+        }
+    }
+
+    // 1. C5-16: Real `apply_batch` crash right after moving file -> Pending row already has sha256!
+    let env1 = TempEnv::new();
+    let store1 = env1.store();
+    fs::write(env1.downloads.join("real.txt"), b"real-payload").unwrap();
+    let batch1 = plan_batch(
+        &env1.host(),
+        BatchOpKind::Move,
+        vec![BatchRequest::Move {
+            from: VPath::parse_syntax("downloads:/real.txt").unwrap(),
+            dest_dir: VPath::parse_syntax("desktop:/").unwrap(),
+        }],
+        ConflictPolicy::Rename,
+    )
+    .await
+    .unwrap();
+    let jid1 = batch1.journal_id.clone();
+    let host1 = Arc::new(PauseAfterCopyHost {
+        inner: env1.host(),
+        moved_on_disk: Arc::new(AtomicBool::new(false)),
+        entered_apply: Arc::new(Notify::new()),
+    });
+    let host1_run = Arc::clone(&host1);
+    let store1_run = env1.store();
+    let h = tokio::spawn(async move {
+        let _ = apply_batch(
+            host1_run.as_ref(),
+            &store1_run,
+            &batch1,
+            &[],
+            BatchApplyMeta {
+                run_id: "rr_crash_real",
+                step_id: "s1",
+                user_id: "local:test",
+                label: "real crash",
+            },
+        )
+        .await;
+    });
+    host1.entered_apply.notified().await;
+    h.abort();
+    let _ = h.await;
+    assert!(host1.moved_on_disk.load(Ordering::SeqCst));
+
+    let count1 = reconcile_after_crash(&env1.host(), &store1, &env1.quarantine)
+        .await
+        .unwrap();
+    assert_eq!(count1, 1);
+    let (j1_after, ops1_after) = store1.load_journal(&jid1).unwrap().unwrap();
+    assert_eq!(
+        ops1_after[0].status,
+        OpStatus::Done,
+        "op error: {:?}",
+        ops1_after[0].error
+    );
+    assert_eq!(j1_after.status, JournalStatus::Applied);
+
+    // 2. C5-17: Per-op error inside `apply_batch` marks op failed and finalizes journal Partial.
+    let env2 = TempEnv::new();
+    let store2 = env2.store();
+    fs::write(env2.downloads.join("a.txt"), b"aaa").unwrap();
+    fs::write(env2.downloads.join("b.txt"), b"bbb").unwrap();
+    let batch2 = plan_batch(
+        &env2.host(),
+        BatchOpKind::Move,
+        vec![
+            BatchRequest::Move {
+                from: VPath::parse_syntax("downloads:/a.txt").unwrap(),
+                dest_dir: VPath::parse_syntax("desktop:/").unwrap(),
+            },
+            BatchRequest::Move {
+                from: VPath::parse_syntax("downloads:/b.txt").unwrap(),
+                dest_dir: VPath::parse_syntax("desktop:/").unwrap(),
+            },
+        ],
+        ConflictPolicy::Rename,
+    )
+    .await
+    .unwrap();
+    let jid2 = batch2.journal_id.clone();
+
+    struct ErrOnBHost(LocalFileHost);
+    #[async_trait]
+    impl FileHost for ErrOnBHost {
+        async fn roots(&self) -> RingResult<Vec<RootInfo>> {
+            self.0.roots().await
+        }
+        async fn list(&self, dir: &VPath, depth: u8, limit: usize) -> RingResult<Vec<FileMeta>> {
+            self.0.list(dir, depth, limit).await
+        }
+        async fn search(
+            &self,
+            q: &SearchQuery,
+        ) -> RingResult<sovereign_agent::ring::SearchOutcome> {
+            self.0.search(q).await
+        }
+        async fn stat(&self, path: &VPath) -> RingResult<Option<FileMeta>> {
+            self.0.stat(path).await
+        }
+        async fn hash(&self, path: &VPath) -> RingResult<String> {
+            if path.as_str().ends_with("b.txt") {
+                return Err(RingError::io("simulated sharing violation"));
+            }
+            self.0.hash(path).await
+        }
+        async fn read(&self, path: &VPath, max_bytes: u64) -> RingResult<Vec<u8>> {
+            self.0.read(path, max_bytes).await
+        }
+        async fn apply(&self, op: &FileOp) -> RingResult<OpOutcome> {
+            self.0.apply(op).await
+        }
+        async fn undo(&self, op: &sovereign_agent::ring::AppliedOp) -> RingResult<OpOutcome> {
+            self.0.undo(op).await
+        }
+    }
+
+    let apply_res = apply_batch(
+        &ErrOnBHost(env2.host()),
+        &store2,
+        &batch2,
+        &[],
+        BatchApplyMeta {
+            run_id: "rr_partial",
+            step_id: "s1",
+            user_id: "local:test",
+            label: "partial err",
+        },
+    )
+    .await
+    .expect("per-op error must not abort apply_batch");
+    assert_eq!(apply_res.applied, 1);
+    assert_eq!(apply_res.failed.len(), 1);
+    assert_eq!(
+        store2.load_journal(&jid2).unwrap().unwrap().0.status,
+        JournalStatus::Partial
+    );
+    let undo_res = undo_journal(&env2.host(), &store2, &jid2, "local:test")
+        .await
+        .unwrap();
+    assert_eq!(undo_res.undone, 1);
+    assert!(env2.downloads.join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn crash_reconcile_handles_artifact_copy_and_unavailable_root_without_aborting_startup() {
+    let env = TempEnv::new();
+    let store = env.store();
+
+    let out_xlsx = env.desktop.join("report.xlsx");
+    fs::write(&out_xlsx, b"xlsx-bytes").unwrap();
+    let h = sha256_file(&out_xlsx).unwrap();
+
+    store
+        .insert_pending_journal(
+            &JournalRow {
+                journal_id: "jr_art0000001".into(),
+                run_id: "rr_art1".into(),
+                step_id: "s1".into(),
+                user_id: "local:test".into(),
+                kind: JournalKind::FileOps,
+                label: "artifact copy".into(),
+                status: JournalStatus::Pending,
+                created_at: "2026-12-03T00:00:00Z".into(),
+                undone_at: None,
+            },
+            &[JournalOpRow {
+                journal_id: "jr_art0000001".into(),
+                idx: 0,
+                op: OpKind::Copy,
+                src: None,
+                dst: None,
+                src_vpath: Some(VPath::parse_syntax("artifact:/art_123").unwrap()),
+                dst_vpath: Some(VPath::parse_syntax("desktop:/report.xlsx").unwrap()),
+                size_bytes: Some(10),
+                sha256: Some(h),
+                status: OpStatus::Pending,
+                error: None,
+            }],
+        )
+        .unwrap();
+
+    // Missing/unconfigured root (`downloads` vs host with only `desktop`): C5-N02
+    let limited_host = LocalFileHost::new(
+        RingRoots::from_config(
+            &BTreeMap::from([("desktop".into(), env.desktop.to_string_lossy().into_owned())]),
+            &env.workspace,
+            &[],
+        )
+        .unwrap(),
+        env.quarantine.clone(),
+    );
+    store
+        .insert_pending_journal(
+            &JournalRow {
+                journal_id: "jr_missroot01".into(),
+                run_id: "rr_miss".into(),
+                step_id: "s1".into(),
+                user_id: "local:test".into(),
+                kind: JournalKind::FileOps,
+                label: "missing root".into(),
+                status: JournalStatus::Pending,
+                created_at: "2026-12-03T00:00:00Z".into(),
+                undone_at: None,
+            },
+            &[JournalOpRow {
+                journal_id: "jr_missroot01".into(),
+                idx: 0,
+                op: OpKind::Move,
+                src: None,
+                dst: None,
+                src_vpath: Some(VPath::parse_syntax("downloads:/gone.txt").unwrap()),
+                dst_vpath: Some(VPath::parse_syntax("desktop:/gone.txt").unwrap()),
+                size_bytes: Some(4),
+                sha256: Some("abc".into()),
+                status: OpStatus::Pending,
+                error: None,
+            }],
+        )
+        .unwrap();
+
+    let count = reconcile_after_crash(&limited_host, &store, &env.quarantine)
+        .await
+        .expect("reconcile_after_crash must never abort startup on artifact:/ or root_unavailable");
+    assert_eq!(count, 2);
+
+    let (j_art, ops_art) = store.load_journal("jr_art0000001").unwrap().unwrap();
+    assert_eq!(j_art.status, JournalStatus::Applied);
+    assert_eq!(ops_art[0].status, OpStatus::Done);
+
+    let (j_miss, ops_miss) = store.load_journal("jr_missroot01").unwrap().unwrap();
+    assert_eq!(j_miss.status, JournalStatus::Partial);
+    assert_eq!(ops_miss[0].status, OpStatus::Failed);
+    assert_eq!(ops_miss[0].error.as_deref(), Some("root_unavailable"));
+}

@@ -1,6 +1,4 @@
-use crate::ring::mail::{
-    wrap_email_context_value, wrap_evidence, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
-};
+use crate::ring::mail::{is_wrapped_evidence, wrap_email_context_value, wrap_evidence};
 use crate::ring::tools::find_tool;
 use crate::ring::types::{AgentReport, Effect, RingBotPersona};
 use serde_json::Value;
@@ -87,9 +85,10 @@ impl ChildBudget {
     }
 
     /// Compute the clamped `max_tokens` before calling the model, or `None` if budget is exhausted.
+    /// Budget tracks completion tokens only per S6 (`prompt_tokens` does not shrink output allowance).
     pub fn reserve_for_call(
         &self,
-        prompt_tokens: u32,
+        _prompt_tokens: u32,
         configured_max: u32,
         reserve: u32,
     ) -> Option<u32> {
@@ -102,15 +101,15 @@ impl ChildBudget {
         if rem < min_required {
             return None;
         }
-        let available_output = rem.saturating_sub(prompt_tokens).saturating_sub(reserve);
+        let available_output = rem.saturating_sub(reserve);
         if available_output == 0 {
             return None;
         }
         Some(configured_max.min(available_output))
     }
 
-    pub fn charge(&self, prompt_tokens: u32, completion_content: &str) -> u32 {
-        let delta = prompt_tokens.saturating_add(estimate_completion_tokens(completion_content));
+    pub fn charge(&self, _prompt_tokens: u32, completion_content: &str) -> u32 {
+        let delta = estimate_completion_tokens(completion_content);
         let mut cur = self.spent.load(Ordering::Relaxed);
         loop {
             let next = cur.saturating_add(delta);
@@ -289,7 +288,7 @@ pub fn match_explicit_delegation(
 }
 
 fn is_wrapped(s: &str) -> bool {
-    s.starts_with(EVIDENCE_PREFIX) && s.ends_with(EVIDENCE_SUFFIX)
+    is_wrapped_evidence(s)
 }
 
 fn wrap_string_if_needed(v: &Value) -> Value {
@@ -299,9 +298,8 @@ fn wrap_string_if_needed(v: &Value) -> Value {
     }
 }
 
-/// Wrap untrusted delegation report fields (`summary`, `findings[].claim`, `findings[].source`,
-/// `remaining[]`, `facts.*`, `error.message`) and email fields with evidence markers before
-/// sending context JSON to the model, keeping raw `step_outputs`.
+/// Wrap untrusted delegation report fields, KB hits, and extracted table text/headers
+/// with evidence markers before sending context JSON to the model, keeping raw `step_outputs`.
 pub fn wrap_untrusted_context_value(val: &Value) -> Value {
     let email_wrapped = wrap_email_context_value(val);
     wrap_agent_reports_recursive(&email_wrapped)
@@ -315,12 +313,62 @@ fn wrap_agent_reports_recursive(val: &Value) -> Value {
         Value::Object(map) => {
             let is_agent_finding = map.contains_key("claim") && map.contains_key("source");
             let is_agent_report = map.contains_key("findings") && map.contains_key("remaining");
+            let is_table_result = map.contains_key("headers")
+                && (map.contains_key("preview_rows") || map.contains_key("rows"));
+            let has_kb_hits = map.contains_key("hits");
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 let next_v = if (is_agent_finding && (k == "claim" || k == "source"))
                     || (is_agent_report && k == "summary")
+                    || (is_table_result && k == "source")
                 {
                     wrap_string_if_needed(v)
+                } else if has_kb_hits && k == "hits" {
+                    match v {
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| match item {
+                                    Value::Object(hmap) => Value::Object(
+                                        hmap.iter()
+                                            .map(|(hk, hv)| {
+                                                let wrapped_hv =
+                                                    if hk == "text" || hk == "source_path" {
+                                                        wrap_string_if_needed(hv)
+                                                    } else {
+                                                        wrap_agent_reports_recursive(hv)
+                                                    };
+                                                (hk.clone(), wrapped_hv)
+                                            })
+                                            .collect(),
+                                    ),
+                                    other => wrap_agent_reports_recursive(other),
+                                })
+                                .collect(),
+                        ),
+                        _ => wrap_agent_reports_recursive(v),
+                    }
+                } else if is_table_result && k == "headers" {
+                    match v {
+                        Value::Array(items) => {
+                            Value::Array(items.iter().map(wrap_string_if_needed).collect())
+                        }
+                        _ => wrap_agent_reports_recursive(v),
+                    }
+                } else if is_table_result && (k == "preview_rows" || k == "rows") {
+                    match v {
+                        Value::Array(rows) => Value::Array(
+                            rows.iter()
+                                .map(|row| match row {
+                                    Value::Array(cells) => Value::Array(
+                                        cells.iter().map(wrap_string_if_needed).collect(),
+                                    ),
+                                    other => wrap_string_if_needed(other),
+                                })
+                                .collect(),
+                        ),
+                        _ => wrap_agent_reports_recursive(v),
+                    }
                 } else if is_agent_report && k == "remaining" {
                     match v {
                         Value::Array(items) => {

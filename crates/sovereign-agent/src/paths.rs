@@ -453,21 +453,17 @@ fn disk_letter(path: &Path) -> Option<u8> {
 }
 
 fn reject_symlinks_along_path(canon_root: &Path, candidate: &Path) -> Result<()> {
-    let Ok(rel) = candidate.strip_prefix(canon_root) else {
-        // When an absolute path was supplied that shares only disk/prefix, verify
-        // existing prefixes above or at candidate directly before canonicalization.
+    let norm_root = comparable_path(canon_root);
+    let norm_cand = comparable_path(candidate);
+    let Ok(rel) = norm_cand.strip_prefix(&norm_root) else {
+        // When an absolute path was supplied outside canon_root, inspect the deepest
+        // existing metadata entry without dereferencing symlink leaves.
         let mut cur = candidate;
-        while !cur.exists() {
+        while fs::symlink_metadata(cur).is_err() {
             let Some(parent) = cur.parent() else { break };
             cur = parent;
         }
-        if cur.exists() {
-            let meta = fs::symlink_metadata(cur).map_err(|e| {
-                SovereignError::InvalidInput(format!(
-                    "failed inspecting path '{}': {e}",
-                    cur.display()
-                ))
-            })?;
+        if let Ok(meta) = fs::symlink_metadata(cur) {
             if meta.file_type().is_symlink() {
                 return Err(SovereignError::PolicyDenied(format!(
                     "symbolic link rejected at '{}'",
@@ -502,4 +498,65 @@ fn reject_symlinks_along_path(canon_root: &Path, candidate: &Path) -> Result<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_symlinks_along_path_catches_intermediate_when_root_is_verbatim_windows_style() {
+        let tmp = std::env::temp_dir().join(format!(
+            "maos_paths_c3_13_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root = tmp.join("ws");
+        let outside = tmp.join("outside");
+        let _ = fs::create_dir_all(&root);
+        let _ = fs::create_dir_all(&outside);
+        fs::write(outside.join("secret.txt"), b"x").unwrap();
+
+        let link = root.join("sub_link");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+
+        if linked {
+            let canon_root = canonical_root(&root, false).unwrap();
+            let plain_cand = root.join("sub_link").join("secret.txt");
+            let err = reject_symlinks_along_path(&canon_root, &plain_cand).expect_err(
+                "intermediate symlink must be rejected even with plain non-verbatim path",
+            );
+            assert!(matches!(err, SovereignError::PolicyDenied(_)), "{err:?}");
+        }
+
+        // Verify normalized relative traversal directly handles verbatim vs non-verbatim prefixes.
+        let fake_canon = Path::new(r"\\?\C:\Temp\Ws");
+        let fake_plain = Path::new(r"c:\temp\ws\sub\file.txt");
+        assert_eq!(
+            comparable_path(fake_plain)
+                .strip_prefix(comparable_path(fake_canon))
+                .ok(),
+            Some(Path::new(r"sub\file.txt"))
+        );
+        // Existing bug check: raw strip_prefix fails, and must not bypass reject_symlinks_along_path
+        // when `reject_symlinks_along_path` receives a dangling/existing leaf inside a plain path.
+        let dangling = root.join("dangling_leaf");
+        #[cfg(windows)]
+        let dangling_ok =
+            std::os::windows::fs::symlink_file(root.join("missing_target.txt"), &dangling).is_ok();
+        #[cfg(unix)]
+        let dangling_ok =
+            std::os::unix::fs::symlink(root.join("missing_target.txt"), &dangling).is_ok();
+        if dangling_ok {
+            let canon_root = canonical_root(&root, false).unwrap();
+            let err = reject_symlinks_along_path(&canon_root, &dangling)
+                .expect_err("dangling symlink leaf must be rejected");
+            assert!(matches!(err, SovereignError::PolicyDenied(_)), "{err:?}");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

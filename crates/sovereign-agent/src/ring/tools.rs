@@ -13,7 +13,7 @@ use crate::ring::mail::{
     MailPolicy, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
     EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
-use crate::ring::memory::{lookup_contacts, upsert_memory};
+use crate::ring::memory::{lookup_contacts, upsert_memory_with_taint};
 use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
@@ -296,6 +296,7 @@ pub enum PreparedAction {
         kind: String,
         key: String,
         value: String,
+        tainted: bool,
     },
 }
 
@@ -1390,14 +1391,23 @@ pub async fn apply_with_artifacts(
                 "failed": res.failed,
             }))
         }
-        ("memory_save", PreparedAction::MemorySave { kind, key, value }) => {
-            let row_id = upsert_memory(
+        (
+            "memory_save",
+            PreparedAction::MemorySave {
+                kind,
+                key,
+                value,
+                tainted,
+            },
+        ) => {
+            let row_id = upsert_memory_with_taint(
                 ctx.store,
                 ctx.user_id,
                 &kind,
                 &key,
                 &value,
                 Some(ctx.run_id),
+                tainted,
             )?;
             Ok(json!({
                 "ok": true,
@@ -1417,6 +1427,18 @@ async fn preview_list_dir(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<P
     let parsed: ListDirArgs =
         serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
     let vp = ctx.roots.parse(&parsed.path)?;
+    if !ctx.pins.source_root.is_empty()
+        && !ctx
+            .pins
+            .source_root
+            .iter()
+            .chain(ctx.pins.dest_root.iter())
+            .any(|p| vpath_matches_pin(&vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "source '{vp}' is outside pinned source_root"
+        )));
+    }
     let depth = parsed.depth.clamp(1, 3);
     let limit = parsed.limit.clamp(1, 200);
     let mut entries = match ctx.host.stat(&vp).await? {
@@ -1486,6 +1508,17 @@ async fn preview_search_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResu
     let parsed: RawSearchArgs =
         serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
     let root_vp = ctx.roots.parse(&parsed.root)?;
+    if !ctx.pins.source_root.is_empty()
+        && !ctx
+            .pins
+            .source_root
+            .iter()
+            .any(|p| vpath_matches_pin(&root_vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "source '{root_vp}' is outside pinned source_root"
+        )));
+    }
     let has_content_query = parsed
         .content_query
         .as_deref()
@@ -2398,6 +2431,9 @@ async fn preview_email_send(
     if draft.user_id != ctx.user_id {
         return Err(RingError::policy_denied("draft belongs to another user"));
     }
+    if draft.run_id != ctx.run_id {
+        return Err(RingError::policy_denied("draft belongs to another run"));
+    }
     if draft.status == DraftStatus::Blocked {
         return Err(RingError::new(
             "mail_policy",
@@ -2513,6 +2549,17 @@ async fn preview_read_document(
         .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
 
     let (_, vp) = resolve_file_ref(&parsed.file, ctx)?;
+    if !ctx.pins.source_root.is_empty()
+        && !ctx
+            .pins
+            .source_root
+            .iter()
+            .any(|p| vpath_matches_pin(&vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "source '{vp}' is outside pinned source_root"
+        )));
+    }
     let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
     let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
     let extracted = extractor
@@ -2663,6 +2710,7 @@ async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResul
             kind: parsed.kind,
             key: key.to_owned(),
             value,
+            tainted: false,
         }),
     })
 }
@@ -2705,37 +2753,40 @@ async fn preview_reused_tool(
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.is_empty());
             if !has_csv {
-                if let Some(raw_ref) = obj
-                    .get("csv_path")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && (FileRef::is_handle_str(s) || s.contains(":/")))
-                    .map(ToOwned::to_owned)
-                {
-                    let fref = if FileRef::is_handle_str(&raw_ref) {
-                        FileRef::Handle(raw_ref)
-                    } else {
-                        FileRef::VPath(VPath::parse_syntax(&raw_ref)?)
-                    };
-                    let (_, vp) = resolve_file_ref(&fref, ctx)?;
-                    if !ctx.pins.source_root.is_empty()
-                        && !ctx
-                            .pins
-                            .source_root
-                            .iter()
-                            .any(|p| vpath_matches_pin(&vp, p))
-                    {
-                        return Err(RingError::pin_violation(format!(
-                            "source '{vp}' is outside pinned source_root"
-                        )));
+                if let Some(raw_path_val) = obj.get("csv_path").and_then(|v| v.as_str()) {
+                    let trimmed_ref = raw_path_val.trim();
+                    if !trimmed_ref.is_empty() {
+                        if !FileRef::is_handle_str(trimmed_ref) && !trimmed_ref.contains(":/") {
+                            return Err(RingError::invalid_input(format!(
+                                "verify_calculation csv_path '{trimmed_ref}' must be a file handle (fN) or virtual path"
+                            )));
+                        }
+                        let raw_ref = trimmed_ref.to_owned();
+                        let fref = if FileRef::is_handle_str(&raw_ref) {
+                            FileRef::Handle(raw_ref)
+                        } else {
+                            FileRef::VPath(VPath::parse_syntax(&raw_ref)?)
+                        };
+                        let (_, vp) = resolve_file_ref(&fref, ctx)?;
+                        if !ctx.pins.source_root.is_empty()
+                            && !ctx
+                                .pins
+                                .source_root
+                                .iter()
+                                .any(|p| vpath_matches_pin(&vp, p))
+                        {
+                            return Err(RingError::pin_violation(format!(
+                                "source '{vp}' is outside pinned source_root"
+                            )));
+                        }
+                        let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+                        let text = String::from_utf8(bytes).map_err(|e| {
+                            RingError::invalid_input(format!("CSV '{vp}' is not valid UTF-8: {e}"))
+                        })?;
+                        obj.insert("csv".to_owned(), Value::String(text));
+                        obj.remove("csv_path");
+                        resolved_csv_vp = Some(vp);
                     }
-                    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
-                    let text = String::from_utf8(bytes).map_err(|e| {
-                        RingError::invalid_input(format!("CSV '{vp}' is not valid UTF-8: {e}"))
-                    })?;
-                    obj.insert("csv".to_owned(), Value::String(text));
-                    obj.remove("csv_path");
-                    resolved_csv_vp = Some(vp);
                 }
             }
         }

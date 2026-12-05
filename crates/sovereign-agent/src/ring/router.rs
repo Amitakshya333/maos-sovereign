@@ -131,10 +131,12 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
         "extract" | "report" => &[
             "search_files",
             "read_document",
-            "kb_search",
-            "verify_calculation",
-            "make_xlsx",
+            "extract_fields",
             "make_docx",
+            "make_xlsx",
+            "extract_table",
+            "verify_calculation",
+            "kb_search",
             "make_pptx",
         ],
         "agents" => &["ask_agent", "read_document", "search_files", "kb_search"],
@@ -180,17 +182,30 @@ pub fn planner_use_catalogue(
             families.push(*fam);
         }
     }
-    if families.is_empty() {
-        if let Some(inferred) = loose_tool_families_for_prompt(prompt) {
-            families.extend(inferred);
-        } else {
-            families.push("files");
+    if let Some(inferred) = loose_tool_families_for_prompt(prompt) {
+        for fam in inferred {
+            if !families.contains(&fam) {
+                families.push(fam);
+            }
         }
+    }
+    if families.is_empty() {
+        families.push("files");
     }
 
     let mut prioritized_tools: Vec<&str> = Vec::new();
     let lower = prompt.to_ascii_lowercase();
-    let cue_tools: [(&str, &[&str]); 10] = [
+    let cue_tools: [(&str, &[&str]); 14] = [
+        (
+            "extract_fields",
+            &["invoice", "extract", "vendor", "total", "field"],
+        ),
+        (
+            "make_docx",
+            &["word", "docx", "memo", "report", "word document"],
+        ),
+        ("extract_table", &["table", "column", "row"]),
+        ("make_xlsx", &["excel", "xlsx", "spreadsheet"]),
         (
             "make_dir",
             &["folder", "directory", "mkdir", "sub-folder", "subfolder"],
@@ -245,7 +260,10 @@ pub fn planner_use_catalogue(
         push_unique(&mut out, tool);
     }
 
-    if include_ask_agent && out.len() < PLANNER_MAX_ENUM - 1 {
+    if include_ask_agent && out.len() < PLANNER_MAX_ENUM {
+        if out.len() == PLANNER_MAX_ENUM - 1 && !out.iter().any(|x| x == "ask_agent") {
+            out.pop();
+        }
         push_unique(&mut out, "ask_agent");
     }
     push_unique(&mut out, "cannot_do");
@@ -289,28 +307,41 @@ fn prompt_references_local_attachment(prompt: &str) -> bool {
     root_re.is_match(prompt) && file_re.is_match(prompt)
 }
 
-fn loose_tool_families_for_prompt(prompt: &str) -> Option<Vec<&'static str>> {
-    let Ok(mkdir_re) =
-        Regex::new(r"(?i)\b(?:make|create)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:folder|dir|directory)\b")
-    else {
-        return None;
-    };
-    if mkdir_re.is_match(prompt) {
-        return Some(vec!["files"]);
+pub fn loose_tool_families_for_prompt(prompt: &str) -> Option<Vec<&'static str>> {
+    let mut fams: Vec<&'static str> = Vec::new();
+    let doc_report_re = Regex::new(
+        r"(?i)\b(?:word\s+document|docx|xlsx|excel|pptx|memo|report|extract|invoice|vendor|table)\b",
+    )
+    .ok();
+    if doc_report_re.is_some_and(|re| re.is_match(prompt)) {
+        fams.push("report");
     }
 
-    let Ok(root_re) = Regex::new(r"(?i)\b(downloads|desktop|documents|workspace)\b") else {
-        return None;
-    };
-    let Ok(fs_verb_re) = Regex::new(
-        r"(?i)\b(copy|duplicate|move|put|place|rename|delete|trash|remove|list|find|search|read|open)\b",
-    ) else {
-        return None;
-    };
-    if root_re.is_match(prompt) && fs_verb_re.is_match(prompt) {
-        return Some(vec!["files"]);
+    if let Ok(mkdir_re) =
+        Regex::new(r"(?i)\b(?:make|create)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:folder|dir|directory)\b")
+    {
+        if mkdir_re.is_match(prompt) && !fams.contains(&"files") {
+            fams.push("files");
+        }
     }
-    None
+
+    let root_re = Regex::new(r"(?i)\b(downloads|desktop|documents|workspace)\b").ok();
+    let fs_verb_re = Regex::new(
+        r"(?i)\b(copy|duplicate|move|put|place|rename|delete|trash|remove|list|find|search|read|open)\b",
+    )
+    .ok();
+    if root_re.is_some_and(|re| re.is_match(prompt))
+        && fs_verb_re.is_some_and(|re| re.is_match(prompt))
+        && !fams.contains(&"files")
+    {
+        fams.push("files");
+    }
+
+    if fams.is_empty() {
+        None
+    } else {
+        Some(fams)
+    }
 }
 
 fn conjunction_second_clause_recipes(prompt: &str, recipes: &[Recipe]) -> Vec<String> {

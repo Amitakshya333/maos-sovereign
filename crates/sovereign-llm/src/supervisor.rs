@@ -106,9 +106,11 @@ impl LlamaServerSupervisor {
             args.push("--image-min-tokens".to_owned());
             args.push(self.config.vlm_image_min_tokens.to_string());
         }
-        if let Some(ref draft) = self.config.draft_model_path {
-            args.push("--spec-draft-model".to_owned());
-            args.push(draft.to_string_lossy().into_owned());
+        if model.mmproj_path.is_none() {
+            if let Some(ref draft) = self.config.draft_model_path {
+                args.push("--spec-draft-model".to_owned());
+                args.push(draft.to_string_lossy().into_owned());
+            }
         }
         args
     }

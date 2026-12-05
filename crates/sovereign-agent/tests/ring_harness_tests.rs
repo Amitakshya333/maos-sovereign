@@ -1900,3 +1900,37 @@ async fn r05_doc_extract_answer_counts_and_sums_invoices() {
         "summary missing sum 57744.75: {summary}"
     );
 }
+
+#[tokio::test]
+async fn plan_event_populates_recipe_slots_with_types_pins_and_values() {
+    let env = HarnessEnv::new();
+    fs::write(env.downloads.join("a.pdf"), b"pdf").unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_contains": null, "file_type": "pdf" }).to_string(),
+        "Found a.pdf.".to_owned(),
+    ]));
+    let rt = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        llm,
+        Arc::new(MemAuditSink::new()),
+        30,
+    );
+    let rid = rt
+        .start_run(default_start_run("Find PDFs in Downloads"))
+        .unwrap();
+    let evs = collect_events_auto_approve(&rt, &rid, None).await;
+    let plan_ev = evs.iter().find(|e| e.event == "plan").expect("plan event");
+    let plan: sovereign_agent::ring::Plan =
+        serde_json::from_value(plan_ev.data["plan"].clone()).expect("deserialize Plan");
+    let a_slots = plan.slots.get("a").expect("plan.slots['a'] missing");
+    let root_slot = a_slots
+        .get("root")
+        .expect("slot 'root' missing in file_find");
+    assert_eq!(root_slot.slot_type, "vpath_dir");
+    assert_eq!(root_slot.pin.as_deref(), Some("source_root"));
+    assert!(root_slot.required);
+    assert_eq!(root_slot.value, json!("downloads:/"));
+}

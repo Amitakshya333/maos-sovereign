@@ -333,7 +333,7 @@ fn calamine_cell_to_cell(data: &calamine::Data) -> Cell {
             Cell::Date(format!("{y:04}-{m:02}-{d:02}"))
         }
         Data::DateTimeIso(s) => {
-            if s.len() >= 10 && s.as_bytes()[4] == b'-' {
+            if s.len() >= 10 && s.is_char_boundary(10) && s.as_bytes()[4] == b'-' {
                 Cell::Date(s[..10].to_owned())
             } else {
                 Cell::Text(s.clone())
@@ -404,14 +404,29 @@ fn extract_xlsx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
 
 /// Minimal `word/document.xml` walk: body paragraphs plus one table per
 /// `w:tbl` (first row = header). Table paragraphs stay out of the page text.
-fn extract_docx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec<Table>)> {
+fn extract_docx(
+    bytes: &[u8],
+    max_xml_bytes: u64,
+    budget: &mut Budget,
+) -> Result<(Vec<PageText>, Vec<Table>)> {
     let cursor = Cursor::new(bytes);
     let mut zip = zip::ZipArchive::new(cursor)
         .map_err(|e| SovereignError::InvalidInput(format!("not a readable docx: {e}")))?;
-    let mut xml = String::new();
-    zip.by_name("word/document.xml")
-        .map_err(|_| SovereignError::InvalidInput("docx without word/document.xml".to_owned()))?
-        .read_to_string(&mut xml)
+    let entry = zip
+        .by_name("word/document.xml")
+        .map_err(|_| SovereignError::InvalidInput("docx without word/document.xml".to_owned()))?;
+    let cap = (entry.size() as usize).min(max_xml_bytes.min(16 * 1024 * 1024) as usize);
+    let mut xml_bytes = Vec::with_capacity(cap);
+    entry
+        .take(max_xml_bytes.saturating_add(1))
+        .read_to_end(&mut xml_bytes)
+        .map_err(|e| SovereignError::InvalidInput(format!("unreadable document.xml: {e}")))?;
+    if (xml_bytes.len() as u64) > max_xml_bytes {
+        return Err(SovereignError::InvalidInput(format!(
+            "docx word/document.xml exceeds {max_xml_bytes}-byte decompression limit"
+        )));
+    }
+    let xml = String::from_utf8(xml_bytes)
         .map_err(|e| SovereignError::InvalidInput(format!("unreadable document.xml: {e}")))?;
 
     let mut reader = quick_xml::Reader::from_str(&xml);
@@ -666,7 +681,7 @@ impl IngestPipeline {
                 (DocKind::Image, pages, Vec::new())
             }
             "docx" => {
-                let (pages, tables) = extract_docx(bytes, &mut budget)?;
+                let (pages, tables) = extract_docx(bytes, limits.max_bytes, &mut budget)?;
                 (DocKind::Docx, pages, tables)
             }
             "xlsx" => {
@@ -745,5 +760,18 @@ impl IngestPipeline {
         let dir = TempWorkDir::new("ring_extract_img")?;
         let path = spill_to_temp_file(bytes, file_name, &dir)?;
         Ok(ocr.extract_text(&path)?.full_text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datetime_iso_multibyte_utf8_at_byte_ten_does_not_panic() {
+        let s = "2026-01-9\u{00E9}1".to_owned();
+        assert!(s.len() >= 10 && s.as_bytes()[4] == b'-' && !s.is_char_boundary(10));
+        let cell = calamine_cell_to_cell(&calamine::Data::DateTimeIso(s.clone()));
+        assert_eq!(cell, Cell::Text(s));
     }
 }

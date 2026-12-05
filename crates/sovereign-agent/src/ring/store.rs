@@ -73,6 +73,7 @@ CREATE TABLE ring_memory (
   key           TEXT NOT NULL,
   value         TEXT NOT NULL,
   source_run_id TEXT,
+  tainted       INTEGER NOT NULL DEFAULT 0,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   UNIQUE (user_id, kind, key)
@@ -137,6 +138,29 @@ impl RingStore {
             tx.execute_batch("PRAGMA user_version = 1;")
                 .map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
+        }
+        // Idempotent column migration for existing ring.sqlite databases from v1.
+        let has_tainted = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(ring_memory)")
+                .map_err(sql_err)?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(sql_err)?;
+            let mut found = false;
+            for n in names {
+                if n.map_err(sql_err)? == "tainted" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_tainted {
+            conn.execute_batch(
+                "ALTER TABLE ring_memory ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(sql_err)?;
         }
 
         Ok(Self {
@@ -341,16 +365,30 @@ impl RingStore {
         value: &str,
         source_run_id: Option<&str>,
     ) -> RingResult<i64> {
+        self.upsert_memory_with_taint(user_id, kind, key, value, source_run_id, false)
+    }
+
+    pub fn upsert_memory_with_taint(
+        &self,
+        user_id: &str,
+        kind: &str,
+        key: &str,
+        value: &str,
+        source_run_id: Option<&str>,
+        tainted: bool,
+    ) -> RingResult<i64> {
         let conn = self.lock()?;
         let now = now_utc_rfc3339();
+        let tainted_flag: i64 = if tainted { 1 } else { 0 };
         conn.execute(
-            "INSERT INTO ring_memory (user_id, kind, key, value, source_run_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+            "INSERT INTO ring_memory (user_id, kind, key, value, source_run_id, tainted, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
              ON CONFLICT(user_id, kind, key) DO UPDATE SET
                value = excluded.value,
                source_run_id = COALESCE(excluded.source_run_id, ring_memory.source_run_id),
+               tainted = excluded.tainted,
                updated_at = excluded.updated_at",
-            params![user_id, kind, key, value, source_run_id, now],
+            params![user_id, kind, key, value, source_run_id, tainted_flag, now],
         )
         .map_err(sql_err)?;
         let id: i64 = conn
@@ -561,6 +599,17 @@ impl RingStore {
         Ok(())
     }
 
+    pub fn transition_queued_draft_to_sending(&self, draft_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE ring_drafts SET status = 'sending' WHERE draft_id = ?1 AND status = 'queued'",
+                params![draft_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
     pub fn transition_queued_draft_to_cancelled(&self, draft_id: &str) -> RingResult<bool> {
         let conn = self.lock()?;
         let n = conn
@@ -634,6 +683,37 @@ impl RingStore {
             .map_err(sql_err)?;
             tx.execute(
                 "UPDATE ring_journal SET status = 'expired' WHERE kind = 'email' AND status IN ('applied', 'partial')",
+                [],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(drafts)
+    }
+
+    /// Any draft left in `sending` across a daemon restart had an SMTP send in flight whose
+    /// outcome is unknown; fail it rather than wrongly marking it `cancelled`.
+    pub fn fail_sending_drafts_on_startup(&self) -> RingResult<Vec<DraftRow>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT draft_id, run_id, user_id, to_json, cc_json, subject, body, attachments_json,
+                        in_reply_to, status, created_at, send_after, sent_at, message_id
+                 FROM ring_drafts
+                 WHERE status = 'sending'
+                 ORDER BY created_at ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt.query_map([], row_to_draft).map_err(sql_err)?;
+        let mut drafts = Vec::new();
+        for r in rows {
+            drafts.push(r.map_err(sql_err)?);
+        }
+        drop(stmt);
+        if !drafts.is_empty() {
+            tx.execute(
+                "UPDATE ring_drafts SET status = 'failed' WHERE status = 'sending'",
                 [],
             )
             .map_err(sql_err)?;
@@ -958,10 +1038,23 @@ impl RingStore {
         user_id: &str,
         limit: usize,
     ) -> RingResult<Vec<(String, String, String)>> {
+        Ok(self
+            .list_memory_rows_with_taint(user_id, limit)?
+            .into_iter()
+            .filter(|(_, _, _, tainted)| !*tainted)
+            .map(|(k, key, v, _)| (k, key, v))
+            .collect())
+    }
+
+    pub fn list_memory_rows_with_taint(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> RingResult<Vec<(String, String, String, bool)>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT kind, key, value FROM ring_memory
+                "SELECT kind, key, value, tainted FROM ring_memory
                  WHERE user_id = ?1
                  ORDER BY updated_at DESC, id DESC
                  LIMIT ?2",
@@ -969,7 +1062,8 @@ impl RingStore {
             .map_err(sql_err)?;
         let rows = stmt
             .query_map(params![user_id, limit as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                let tainted_i: i64 = row.get(3)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, tainted_i != 0))
             })
             .map_err(sql_err)?;
         let mut out = Vec::new();

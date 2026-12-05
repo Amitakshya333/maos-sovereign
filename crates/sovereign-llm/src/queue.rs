@@ -216,10 +216,29 @@ impl GpuCoordinator {
             guard.closed = true;
             guard.heap.clear();
         }
-        self.notify.notify_waiters();
+        // `notify_one` stores a permit even if the worker has not yet parked on `notified().await`.
+        self.notify.notify_one();
         let handle = self.worker.lock().ok().and_then(|mut g| g.take());
         if let Some(h) = handle {
             let _ = h.await;
+        }
+    }
+}
+
+async fn sync_resident_info(
+    backend: &dyn LlmBackend,
+    state: &StdMutex<QueueState>,
+    clear_on_none: bool,
+) {
+    if let Some(info) = backend.resident_info().await {
+        if let Ok(mut guard) = state.lock() {
+            guard.resident_model = Some(info.model_id);
+            guard.resident_role = Some(info.role);
+        }
+    } else if clear_on_none {
+        if let Ok(mut guard) = state.lock() {
+            guard.resident_model = None;
+            guard.resident_role = None;
         }
     }
 }
@@ -274,6 +293,7 @@ async fn run_worker_loop(
                     biased;
                     _ = job.reply.closed() => {
                         tracing::debug!(model = %entry.id, "caller cancelled GPU job");
+                        sync_resident_info(backend.as_ref(), &state, true).await;
                         Err(SovereignError::Timeout("GPU job cancelled by caller".into()))
                     }
                     res = async move {
@@ -282,17 +302,7 @@ async fn run_worker_loop(
                             None => backend_ref.complete(&entry_clone, &messages, &opts).await,
                         }
                     } => {
-                        if let Some(info) = backend.resident_info().await {
-                            if let Ok(mut guard) = state.lock() {
-                                guard.resident_model = Some(info.model_id);
-                                guard.resident_role = Some(info.role);
-                            }
-                        } else if res.is_err() {
-                            if let Ok(mut guard) = state.lock() {
-                                guard.resident_model = None;
-                                guard.resident_role = None;
-                            }
-                        }
+                        sync_resident_info(backend.as_ref(), &state, res.is_err()).await;
                         res
                     }
                 }

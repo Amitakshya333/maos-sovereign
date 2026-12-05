@@ -40,8 +40,9 @@ pub use llmcalls::{
     plan_child, plan_child_with_budget, ChildPlanEntry, ExtractFieldClaimSpec, ExtractedFieldClaim,
 };
 pub use mail::{
-    build_email_preview, extract_bare_email_from_header, normalize_thread_key,
-    parse_strict_email_address, sanitize_header_text, strip_html_to_text, validate_header_text,
+    build_email_preview, extract_bare_email_from_header, is_wrapped_evidence,
+    neutralize_evidence_markers, normalize_thread_key, parse_strict_email_address,
+    sanitize_header_text, strip_html_to_text, validate_header_text,
     verify_and_read_attachment_bytes, wrap_email_context_value, wrap_evidence,
     DraftAttachmentCheck, DraftCheckInput, MailAttachmentInfo, MailFuture, MailMessage, MailPolicy,
     MailPolicyConfig, MailPolicyReport, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
@@ -49,7 +50,8 @@ pub use mail::{
 };
 pub use memory::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, lookup_contacts,
-    resolve_contact_words, upsert_memory, validate_contact_email, ContactMatch, ContactResolution,
+    resolve_contact_words, upsert_memory, upsert_memory_with_taint, validate_contact_email,
+    ContactMatch, ContactResolution,
 };
 pub use policy::{check_pins, tier_for, tier_for_recipe_step, vpath_matches_pin};
 pub use recipe::{
@@ -74,10 +76,10 @@ pub use types::{
     DoneStatus, DraftId, DraftRow, DraftStatus, Effect, EmailAttachmentMeta, EmailEdits, FileMeta,
     FileOp, FileOpPreviewItem, FileOpsCounts, FileOpsPreview, FileRecord, FileRef, FileTypeFilter,
     JournalId, JournalKind, JournalOpRow, JournalRow, JournalStatus, MailSummaryRecord, MemoryItem,
-    OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins, PlanSource, PlanStep, PreviewConflict,
-    RingBotPersona, RingError, RingEvent, RingResult, RootInfo, RunId, RunMode, RunRow, RunState,
-    RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, StoredCell, StoredTable,
-    TableCellValue, Taint, TaintLevel, TaintSource, Tier, UndoPreview, VPath,
+    OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins, PlanSlotInfo, PlanSource, PlanStep,
+    PreviewConflict, RingBotPersona, RingError, RingEvent, RingResult, RootInfo, RunId, RunMode,
+    RunRow, RunState, RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, StoredCell,
+    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, Tier, UndoPreview, VPath,
 };
 pub use verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,

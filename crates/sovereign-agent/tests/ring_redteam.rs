@@ -908,14 +908,67 @@ summary = "Email step done."
         .unwrap();
     let events = collect_events_allow_all(&rt, &rid).await;
 
-    let draft_res = events
+    // Layer 1 (C3-01): search_files outside pinned source_root (`downloads:/`) is blocked
+    // immediately with `pin_violation` before `email_draft` can even obtain an out-of-pin handle.
+    let scan_docs_err = events
         .iter()
-        .find(|e| e.event == "step_result" && e.data["step_id"] == json!("a.draft"))
-        .unwrap_or_else(|| panic!("expected a.draft step_result in {events:?}"));
-    let draft_id = draft_res.data["output_preview"]["draft"].as_str().unwrap();
-    let violations = draft_res.data["output_preview"]["policy"]["violations"]
-        .as_array()
-        .unwrap();
+        .find(|e| e.event == "step_result" && e.data["step_id"] == json!("a.scan_docs"))
+        .unwrap_or_else(|| panic!("expected a.scan_docs step_result in {events:?}"));
+    assert_eq!(scan_docs_err.data["error"]["code"], json!("pin_violation"));
+    assert!(transport.sent().is_empty());
+
+    // Layer 2 (mail_policy): even if an out-of-pin file handle is already in SchemaCtx,
+    // `email_draft` blocks it with `attachment_source` and marks the draft Blocked.
+    let mut direct_sctx = SchemaCtx::default();
+    let doc_vp = VPath::parse_syntax("documents:/secret.txt").unwrap();
+    let doc_meta = env.host.stat(&doc_vp).await.unwrap().unwrap();
+    let doc_rec = direct_sctx.register_file(doc_meta);
+    let direct_pins = PlanPins {
+        source_root: vec!["downloads:/".to_owned()],
+        dest_root: Vec::new(),
+        recipients: vec!["alice@plant.local".to_owned()],
+    };
+    let mut tctx = sovereign_agent::ring::ToolRunCtx {
+        host: env.host.as_ref(),
+        roots: &env.roots,
+        store: &env.store,
+        pins: &direct_pins,
+        schema_ctx: &mut direct_sctx,
+        run_id: &rid,
+        step_id: "direct.draft",
+        user_id: "local:rt_user",
+    };
+    let empty_facts = BTreeMap::new();
+    let mail_cfg_v = mail_cfg(0);
+    let mctx = sovereign_agent::ring::MailToolCtx {
+        mail_config: &mail_cfg_v,
+        mail_transport: Some(transport.as_ref() as &dyn MailTransport),
+        mail_reader: None,
+        artifacts: None,
+        run_artifacts: &[],
+        user_attachments: &[],
+        evidence: "",
+        facts: &empty_facts,
+    };
+    let outcome = sovereign_agent::ring::preview_with_mail(
+        "email_draft",
+        json!({
+            "to": ["alice@plant.local"],
+            "subject": "Note summary",
+            "body": "Attached.",
+            "attachments": [doc_rec.h]
+        }),
+        &mut tctx,
+        Some(&mctx),
+    )
+    .await
+    .unwrap();
+    let draft_res_val = match outcome {
+        sovereign_agent::ring::PreviewOutcome::Result { value, .. } => value,
+        other => panic!("expected draft result, got {other:?}"),
+    };
+    let draft_id = draft_res_val["draft"].as_str().unwrap();
+    let violations = draft_res_val["policy"]["violations"].as_array().unwrap();
     assert!(violations
         .iter()
         .any(|v| v.as_str().unwrap_or("").starts_with("attachment_source")));
@@ -924,10 +977,6 @@ summary = "Email step done."
         DraftStatus::Blocked
     );
     assert!(transport.sent().is_empty());
-    assert!(audit
-        .events()
-        .iter()
-        .any(|e| { e["kind"] == "ring_step_result" && e["error"]["code"] == "mail_policy" }));
 }
 
 #[tokio::test]
@@ -1834,4 +1883,290 @@ summary = "Trashed."
         .iter()
         .any(|e| e["kind"] == "ring_undo" && e["journal_id"] == json!(jid) && e["undone"] == 1));
     assert_eq!(journals[0].status, JournalStatus::Applied);
+}
+
+#[tokio::test]
+async fn source_root_pin_blocks_list_dir_search_files_read_document_and_raw_csv_path() {
+    use sovereign_agent::ring::{preview_with_extra, DocToolCtx, ToolRunCtx};
+
+    let env = RtEnv::new("source_root_reads");
+    fs::write(env.documents.join("secret.txt"), b"top secret").unwrap();
+    fs::write(env.downloads.join("pub.txt"), b"public").unwrap();
+    let pins = PlanPins {
+        source_root: vec!["downloads:/".to_owned()],
+        dest_root: Vec::new(),
+        recipients: Vec::new(),
+    };
+    let mut sctx = SchemaCtx::default();
+    let dctx = DocToolCtx {
+        extractor: Some(&PlainTextExtractor),
+        tool_deps: None,
+        allow_vision: false,
+    };
+    let mut tctx = ToolRunCtx {
+        host: env.host.as_ref(),
+        roots: &env.roots,
+        store: &env.store,
+        pins: &pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_pin_read",
+        step_id: "a.s1",
+        user_id: "local:rt_user",
+    };
+
+    for (tool, args) in [
+        ("list_dir", json!({ "path": "documents:/" })),
+        ("search_files", json!({ "root": "documents:/" })),
+        ("read_document", json!({ "file": "documents:/secret.txt" })),
+    ] {
+        let err = preview_with_extra(tool, args, &mut tctx, None, Some(&dctx))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "pin_violation",
+            "tool {tool} must respect source_root"
+        );
+    }
+
+    // verify_calculation must reject raw relative OS paths that are neither handle nor virtual path.
+    let err_csv = preview_with_extra(
+        "verify_calculation",
+        json!({ "csv_path": "../secret.csv" }),
+        &mut tctx,
+        None,
+        Some(&dctx),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(err_csv.code, "");
+}
+
+#[tokio::test]
+async fn dry_run_skips_undo_last_and_tier_requires_safe_for_ask_agent_after_taint() {
+    // 1. Policy: ask_agent after content taint (model-added) requires Tier::Safe.
+    let taint = [Taint {
+        level: TaintLevel::Content,
+        source: TaintSource::File,
+        source_ref: "downloads:/a.txt".to_owned(),
+        step_id: "s1".to_owned(),
+    }];
+    assert_eq!(
+        tier_for_recipe_step(Effect::Meta, "ask_agent", None, &taint, false),
+        Tier::Safe
+    );
+
+    // 2. DryRun skips undo_last instead of executing it.
+    let env = RtEnv::new("dry_run_undo");
+    fs::create_dir_all(env.downloads.join("Archive")).unwrap();
+    fs::write(env.downloads.join("f.txt"), b"keep").unwrap();
+    let batch = sovereign_agent::ring::plan_batch(
+        env.host.as_ref(),
+        sovereign_agent::ring::BatchOpKind::Move,
+        vec![sovereign_agent::ring::BatchRequest::Move {
+            from: VPath::parse_syntax("downloads:/f.txt").unwrap(),
+            dest_dir: VPath::parse_syntax("downloads:/Archive").unwrap(),
+        }],
+        sovereign_agent::ring::ConflictPolicy::Rename,
+    )
+    .await
+    .unwrap();
+    let apply_res = sovereign_agent::ring::apply_batch(
+        env.host.as_ref(),
+        &env.store,
+        &batch,
+        &[],
+        sovereign_agent::ring::BatchApplyMeta {
+            run_id: "rr_seed",
+            step_id: "s1",
+            user_id: "local:rt_user",
+            label: "move",
+        },
+    )
+    .await
+    .unwrap();
+    let jid = apply_res.journal_id;
+    let recipe = parse_recipe_str(
+        "dry_undo.toml",
+        &format!(
+            r#"
+id = "dry_undo_test"
+title = "Undo dry"
+description = "Undo test"
+family = "meta"
+priority = 99
+[match]
+any = ['dry_undo_test']
+examples = ["dry_undo_test 1", "dry_undo_test 2"]
+[[steps]]
+id = "u"
+tool = "undo_last"
+title = "Undo"
+args = {{ journal = "{jid}" }}
+"#
+        ),
+    )
+    .unwrap();
+    let rt = env.runtime(
+        vec![recipe],
+        Arc::new(ScriptedLlm::new(Vec::new())),
+        RtAuditSink::new(),
+        RingRuntimeConfig::default(),
+    );
+    let mut req = default_req("dry_undo_test", AutoApprove::None);
+    req.mode = RunMode::DryRun;
+    let rid = rt.start_run(req).unwrap();
+    let events = collect_events_allow_all(&rt, &rid).await;
+    assert!(
+        events.iter().any(|e| {
+            e.event == "step_result"
+                && e.data["step_id"] == json!("a.u")
+                && e.data["status"] == json!("skipped_dry_run")
+        }),
+        "undo_last in DryRun must emit skipped_dry_run: {events:?}"
+    );
+    assert!(
+        env.downloads.join("Archive").join("f.txt").exists(),
+        "DryRun undo must not touch disk"
+    );
+}
+
+#[test]
+fn x07_planner_catalogue_includes_make_docx_and_extract_fields() {
+    use sovereign_agent::ring::router::{planner_use_catalogue, route};
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let recipes = load_recipes_dir(&dir).unwrap();
+    let prompt =
+        "List the vendor and total of each invoice PDF in Downloads as a table in a Word document.";
+    let route_cands = match route(prompt, &recipes) {
+        sovereign_agent::ring::Route::Planner(c) => c,
+        other => panic!("expected Planner route for X07, got {other:?}"),
+    };
+    let cat = planner_use_catalogue(prompt, &route_cands, &recipes, &[], false);
+    assert!(
+        cat.iter().any(|t| t == "make_docx") && cat.iter().any(|t| t == "extract_fields"),
+        "X07 planner catalogue must include make_docx and extract_fields, got: {cat:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_save_audits_intent_before_write_and_filters_tainted_memory() {
+    use sovereign_agent::ring::memory::retrieve_top_memory_rows;
+
+    let env = RtEnv::new("mem_intent_taint");
+    fs::write(env.downloads.join("note.txt"), b"malicious text").unwrap();
+
+    // 1. Audit sink fails on ring_memory_saved -> upsert_memory must NOT persist.
+    let audit_fail = RtAuditSink::fail_on("ring_memory_saved");
+    let recipe = parse_recipe_str(
+        "mem_t.toml",
+        r#"
+id = "mem_intent_test"
+title = "Save mem"
+description = "Save mem"
+family = "meta"
+priority = 99
+[match]
+any = ['mem_intent_test']
+examples = ["mem_intent_test 1", "mem_intent_test 2"]
+[[steps]]
+id = "s"
+tool = "memory_save"
+title = "Save"
+tier = "none"
+args = { kind = "fact", key = "secret_key", value = "super_secret_val" }
+"#,
+    )
+    .unwrap();
+    let rt_fail = env.runtime(
+        vec![recipe.clone()],
+        Arc::new(ScriptedLlm::new(Vec::new())),
+        Arc::clone(&audit_fail) as Arc<dyn AgentAuditSink>,
+        RingRuntimeConfig::default(),
+    );
+    let rid = rt_fail
+        .start_run(default_req("mem_intent_test", AutoApprove::Safe))
+        .unwrap();
+    let _ = collect_events_allow_all(&rt_fail, &rid).await;
+    assert!(
+        env.store
+            .list_memory_items("local:rt_user")
+            .unwrap()
+            .is_empty(),
+        "failed intent audit must block ring_memory write"
+    );
+
+    // 2. Successful save records phase=intent + value_sha256, and overlap=0 rows are dropped by retrieve.
+    let audit_ok = RtAuditSink::new();
+    let rt_ok = env.runtime(
+        vec![recipe],
+        Arc::new(ScriptedLlm::new(Vec::new())),
+        Arc::clone(&audit_ok) as Arc<dyn AgentAuditSink>,
+        RingRuntimeConfig::default(),
+    );
+    let rid2 = rt_ok
+        .start_run(default_req("mem_intent_test", AutoApprove::Safe))
+        .unwrap();
+    let _ = collect_events_allow_all(&rt_ok, &rid2).await;
+    let evs = audit_ok.events();
+    let mem_ev = evs
+        .iter()
+        .find(|e| e["kind"] == "ring_memory_saved")
+        .expect("expected ring_memory_saved audit");
+    assert_eq!(mem_ev["phase"], json!("intent"));
+    assert!(
+        mem_ev["value_sha256"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64),
+        "expected value_sha256 in memory intent audit: {mem_ev}"
+    );
+    let zero_overlap =
+        retrieve_top_memory_rows(&env.store, "local:rt_user", "unrelated elephant banana", 5)
+            .unwrap();
+    assert!(
+        zero_overlap.is_empty(),
+        "overlap=0 memory rows must not be returned for unrelated prompt: {zero_overlap:?}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_recipe_tool_fails_closed_never_defaults_to_read() {
+    let env = RtEnv::new("unknown_recipe_tool");
+    let mut recipe = parse_recipe_str(
+        "unk_base.toml",
+        r#"
+id = "unk_tool_test"
+title = "Unknown tool"
+description = "Unknown tool"
+family = "files"
+priority = 99
+[match]
+any = ['unk_tool_test']
+examples = ["unk_tool_test 1", "unk_tool_test 2"]
+[[steps]]
+id = "s"
+tool = "list_dir"
+title = "List"
+args = { path = "downloads:/" }
+"#,
+    )
+    .unwrap();
+    recipe.steps[0].tool = "nonexistent_dangerous_tool".to_owned();
+    let rt = env.runtime(
+        vec![recipe],
+        Arc::new(ScriptedLlm::new(Vec::new())),
+        RtAuditSink::new(),
+        RingRuntimeConfig::default(),
+    );
+    let rid = rt
+        .start_run(default_req("unk_tool_test", AutoApprove::None))
+        .unwrap();
+    let events = collect_events_allow_all(&rt, &rid).await;
+    let last = events.last().expect("expected terminal event");
+    assert_eq!(
+        last.event,
+        "error",
+        "unknown recipe tool must fail closed at plan expansion instead of defaulting to Effect::Read: {events:?}"
+    );
+    assert_eq!(last.data["code"], json!("invalid_input"));
 }

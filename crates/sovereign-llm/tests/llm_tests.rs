@@ -1002,3 +1002,283 @@ model_path = "./main.gguf"
         .windows(2)
         .any(|w| w == ["--spec-draft-model", expected_draft.as_str()]));
 }
+
+#[tokio::test]
+async fn cancelled_swap_syncs_resident_info_and_rapid_shutdown_completes() {
+    struct CancelMockBackend {
+        resident: Arc<Mutex<Option<ResidentModelInfo>>>,
+    }
+    #[async_trait]
+    impl LlmBackend for CancelMockBackend {
+        async fn ensure_loaded(&self, model: &ModelEntry) -> Result<()> {
+            *self.resident.lock().unwrap() = Some(ResidentModelInfo {
+                model_id: model.id.clone(),
+                role: model.role,
+            });
+            Ok(())
+        }
+        async fn complete(
+            &self,
+            model: &ModelEntry,
+            _messages: &[ChatMessage],
+            _opts: &CompletionOptions,
+        ) -> Result<CompletionResponse> {
+            if model.role == ModelRole::Vision {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            self.ensure_loaded(model).await?;
+            Ok(CompletionResponse {
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                model: model.id.clone(),
+                finish_reason: Some("stop".into()),
+            })
+        }
+        async fn stream_complete(
+            &self,
+            model: &ModelEntry,
+            messages: &[ChatMessage],
+            opts: &CompletionOptions,
+            _tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+        ) -> Result<CompletionResponse> {
+            self.complete(model, messages, opts).await
+        }
+        async fn unload(&self) -> Result<()> {
+            *self.resident.lock().unwrap() = None;
+            Ok(())
+        }
+        async fn resident_info(&self) -> Option<ResidentModelInfo> {
+            self.resident.lock().unwrap().clone()
+        }
+    }
+
+    let tmp = TempDirGuard::new("cancel_sync");
+    let backend = Arc::new(CancelMockBackend {
+        resident: Arc::new(Mutex::new(None)),
+    });
+    let coord = GpuCoordinator::new(sample_registry(tmp.path()), backend);
+    coord
+        .complete(
+            ModelRole::Code,
+            JobPriority::Interactive,
+            vec![ChatMessage::new(ChatRole::User, "hi")],
+            CompletionOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        coord.status().model_resident.as_deref(),
+        Some("qwen2.5-coder-7b")
+    );
+
+    let timed = tokio::time::timeout(
+        Duration::from_millis(30),
+        coord.complete(
+            ModelRole::Vision,
+            JobPriority::Interactive,
+            vec![ChatMessage::new(ChatRole::User, "swap")],
+            CompletionOptions::default(),
+        ),
+    )
+    .await;
+    assert!(timed.is_err());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = coord.status();
+    assert_eq!(snap.model_resident.as_deref(), Some("qwen2.5-coder-7b"));
+    assert_eq!(snap.model_role, Some(ModelRole::Code));
+    coord.shutdown().await;
+
+    for _ in 0..25 {
+        let fast = GpuCoordinator::new(sample_registry(tmp.path()), Arc::new(MockBackend::new(0)));
+        tokio::time::timeout(Duration::from_secs(2), fast.shutdown())
+            .await
+            .expect("GpuCoordinator::shutdown deadlocked on immediate shutdown");
+    }
+}
+
+#[test]
+fn draft_model_path_preserves_case_and_omitted_for_vision_mmproj() {
+    let tmp = TempDirGuard::new("draft_case");
+    let toml = r#"
+[runtime]
+draft_model_path = "./MyDraftModel.GGUF"
+
+[models.vision]
+id = "qwen2.5-vl-7b"
+model_path = "./vl.gguf"
+mmproj_path = "./mmproj.gguf"
+"#;
+    let cfg = LlmRuntimeConfig::from_toml_str(toml, tmp.path(), None).unwrap();
+    let draft = cfg.draft_model_path.as_ref().unwrap().to_string_lossy();
+    assert!(
+        draft.contains("MyDraftModel.GGUF"),
+        "expected preserved case in draft_model_path, got {draft}"
+    );
+    let sup = LlamaServerSupervisor::new(cfg.clone());
+    let args = sup.build_llama_args(cfg.registry.vision.as_ref().unwrap(), 18081);
+    assert!(
+        !args.iter().any(|a| a == "--spec-draft-model"),
+        "vision model with mmproj must not receive --spec-draft-model: {args:?}"
+    );
+}
+
+#[tokio::test]
+async fn sse_stream_handles_split_utf8_chunks_and_errors_on_empty_stream() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let split_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let mut c1 = br#"data: {"model":"m","choices":[{"delta":{"content":""#.to_vec();
+            c1.extend_from_slice(&[0xE2, 0x82]);
+            let mut c2 = vec![0xAC];
+            c2.extend_from_slice(br#""}}]}"#);
+            c2.extend_from_slice(b"\n\ndata: [DONE]\n\n");
+            let chunks = vec![Ok::<_, std::convert::Infallible>(c1), Ok(c2)];
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, split_app).await;
+    });
+
+    let client = OpenAiCompatClient::new();
+    let resp = client
+        .stream_complete(
+            &format!("http://{addr}"),
+            "m",
+            &[ChatMessage::new(ChatRole::User, "euro")],
+            &CompletionOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(resp.content, "€");
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let empty_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let h = Arc::clone(&hits_srv);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        }),
+    );
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, empty_app).await;
+    });
+    let err = client
+        .stream_complete(
+            &format!("http://{addr2}"),
+            "m",
+            &[ChatMessage::new(ChatRole::User, "empty")],
+            &CompletionOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("empty SSE stream must return an error without silent replay");
+    server2.abort();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "must not double-POST on {err}"
+    );
+}
+
+#[test]
+fn sha_cache_concurrent_saves_do_not_fail_on_shared_tmp() {
+    let tmp = TempDirGuard::new("concurrent_sha");
+    let data_dir = tmp.path().join("data");
+    let files: Vec<PathBuf> = (0..8)
+        .map(|i| {
+            let p = tmp.path().join(format!("f_{i}.bin"));
+            fs::write(&p, format!("payload-{i}").as_bytes()).unwrap();
+            p
+        })
+        .collect();
+
+    std::thread::scope(|s| {
+        for f in &files {
+            let dir = &data_dir;
+            s.spawn(move || {
+                let store = ShaCacheStore::in_data_dir(dir);
+                for _ in 0..5 {
+                    store.verify_file(f, None, None).unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn tif_attachment_not_routed_to_unsupported_vision() {
+    assert_ne!(
+        route_task(
+            "check file",
+            &["scan.tif".into()],
+            Some(ModelRole::Reasoning)
+        ),
+        TaskKind::Vision
+    );
+}
+
+#[tokio::test]
+async fn supervisor_early_process_exit_returns_unavailable() {
+    let tmp = TempDirGuard::new("sup_early_exit");
+    let model_path = tmp.path().join("fake.gguf");
+    fs::write(&model_path, b"gguf").unwrap();
+    let bin = if cfg!(windows) {
+        PathBuf::from(r"C:\Windows\System32\where.exe")
+    } else {
+        PathBuf::from("/usr/bin/false")
+    };
+    if !bin.is_file() {
+        return;
+    }
+    let cfg = LlmRuntimeConfig {
+        data_dir: tmp.path().join("data"),
+        llama_server_bin: Some(bin),
+        llama_server_sha256: None,
+        context_size: 2048,
+        parallel_slots: 1,
+        gpu_layers: 0,
+        vlm_image_min_tokens: 1024,
+        cache_prompt: true,
+        draft_model_path: None,
+        startup_timeout_ms: 5000,
+        registry: ModelRegistry {
+            code: Some(ModelEntry {
+                id: "test-code".into(),
+                role: ModelRole::Code,
+                model_path,
+                size_bytes: None,
+                sha256: None,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
+                mmproj_sha256: None,
+            }),
+            reasoning: None,
+            vision: None,
+        },
+    };
+    let sup = LlamaServerSupervisor::new(cfg.clone());
+    let err = sup
+        .ensure_loaded(cfg.registry.code.as_ref().unwrap())
+        .await
+        .expect_err("early-exiting llama-server binary must report Unavailable");
+    assert!(matches!(err, SovereignError::Unavailable(_)), "{err:?}");
+}
