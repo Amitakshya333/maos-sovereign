@@ -170,3 +170,7 @@ jobs:
         if: ${{ runner.os != 'Windows' }}
         run: sh scripts/ring-eval.sh --scripted
 
+      - name: Ring eval PowerShell wrapper (scripted model)
+        if: ${{ runner.os == 'Windows' }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/ring-eval.ps1 -Scripted -SkipBuild
+

@@ -144,6 +144,16 @@ pub fn build_app_services(
     audit: Arc<AuditStore>,
     llm_override: Option<Arc<dyn AgentLlm>>,
 ) -> Result<AppServices> {
+    build_app_services_with_ring_extractor(cfg, audit, llm_override, None)
+}
+
+/// Build [`AppServices`] with an optional custom Ring [`DocExtractor`] override (used by hermetic scripted eval tests).
+pub fn build_app_services_with_ring_extractor(
+    cfg: &SovereignConfig,
+    audit: Arc<AuditStore>,
+    llm_override: Option<Arc<dyn AgentLlm>>,
+    ring_extractor: Option<Arc<dyn DocExtractor>>,
+) -> Result<AppServices> {
     let kb = open_kb_store(cfg)?;
     if cfg.kb_mode() == "hybrid" && tokio::runtime::Handle::try_current().is_ok() {
         let kb_backfill = Arc::clone(&kb);
@@ -300,10 +310,11 @@ pub fn build_app_services(
         } else {
             (None, None)
         };
-        let no_vision_pipeline =
-            Arc::new(build_ingest_pipeline(cfg).with_deny_roots(deny_roots.clone()));
-        let extractor =
-            Arc::new(RingExtract::new(no_vision_pipeline, vision)) as Arc<dyn DocExtractor>;
+        let extractor = ring_extractor.unwrap_or_else(|| {
+            let no_vision_pipeline =
+                Arc::new(build_ingest_pipeline(cfg).with_deny_roots(deny_roots.clone()));
+            Arc::new(RingExtract::new(no_vision_pipeline, vision)) as Arc<dyn DocExtractor>
+        });
         Some(Arc::new(
             RingRuntime::new(
                 store,
