@@ -171,7 +171,11 @@ Before running an air-gapped demonstration:
 
 ## 8. Ring email (optional)
 
-Ring can send and read mail through the Mailpit demo mail server, staged into the model pack with `scripts/package-model-pack.ps1 -MailpitBin <path>` (see `docs/ASSETS.md` for the pinned version and SHA-256). Enable it in `sovereign.toml`:
+Ring can send and read mail through the Mailpit demo mail server, staged into the model pack with `scripts/package-model-pack.ps1 -MailpitBin <path>` (see `docs/ASSETS.md` for the pinned version and SHA-256).
+
+Demo packaging enables Ring automatically: `package-model-pack.ps1` and `scripts/offline-install-e2e.ps1` default `-EnableRingDemo` to on, so `sovereign.pack.toml` and the installed `sovereign.toml` get `[ring] enabled = true`, `[ring.mail]` loopback/Mailpit settings, and `[ring.mail.demo_server]` (`bin` + verified `sha256`) with no manual edits. Pass `-EnableRingDemo:$false` for a pack without Ring. The repo `sovereign.example.toml` keeps `[ring] enabled = false` as the baseline non-demo default.
+
+To enable mail manually in `sovereign.toml` instead:
 
 ```toml
 [ring.mail]

@@ -18,7 +18,9 @@
       6. Executes installed `<installed>\sovereign.exe` CLI (`ingest --no-vision`, `search`,
          `audit verify`) and daemon (`/api/health`, `/api/status` hybrid+audit_ok, `/api/bots` 5 bots,
          `/api/netmon` clean + 0 external connections, `/api/kb/search`, `/api/audit/verify`, `/`,
-         401/403 security & ingest confinement checks).
+         401/403 security & ingest confinement checks), plus Ring demo checks when
+         `-EnableRingDemo` (`/api/ring/config` enabled, Mailpit UI `:8025`,
+         `sovereign ring --dry-run` plan, overlay markers in the desktop binary).
       7. Runs `cargo test -p sovereign-netmon --offline` canary/socket snapshot verification and
          records host NIC/elevation status (including Windows 11 Home unelevated Admin NIC-disable
          prerequisite when physical adapters remain Up).
@@ -50,6 +52,18 @@
 .PARAMETER SkipLlamaRuntimeInPack
     Do not pass `-IncludeLlamaRuntime` to `scripts/package-model-pack.ps1`.
 
+.PARAMETER EnableRingDemo
+    Stage the demo Ring config (`[ring] enabled = true`, `[ring.mail]`, and
+    `[ring.mail.demo_server]` from `-MailpitBin`) into the model pack and
+    installed `sovereign.toml`, and run the Ring install checks (config
+    endpoint, Mailpit UI, `sovereign ring --dry-run`, overlay registration).
+    Defaults to $true; pass `-EnableRingDemo:$false` to skip Ring entirely.
+
+.PARAMETER MailpitBin
+    Path to the Mailpit demo mail server binary, staged into the model pack
+    when `-EnableRingDemo` is set (defaults to the staged
+    `C:\maos-sovereign\mail\mailpit.exe`).
+
 .PARAMETER ReuseExistingPack
     If `-ModelPackDir` already contains `pack-manifest.json` and `sovereign.pack.toml`, skip staging.
 
@@ -68,6 +82,8 @@ param(
     [string]$SourceConfig = '',
     [int]$Port = 0,
     [switch]$SkipLlamaRuntimeInPack,
+    [bool]$EnableRingDemo = $true,
+    [string]$MailpitBin = 'C:\maos-sovereign\mail\mailpit.exe',
     [switch]$ReuseExistingPack,
     [switch]$SkipRepoE2e,
     [switch]$KeepTemp
@@ -390,7 +406,8 @@ function Build-InstalledConfigFromPackToml {
         if ($currentSection -ne 'server' -and $trimmed -match '^([A-Za-z0-9_]+)\s*=\s*"((?:[^"\\]|\\.)*)"(?:\s*#.*)?$') {
             $k = $Matches[1]
             $rawVal = ($Matches[2] -replace '\\\\', '\' -replace '\\"', '"')
-            if ($pathKeys.Contains($k) -and -not [string]::IsNullOrWhiteSpace($rawVal)) {
+            $isDemoBin = ($currentSection -eq 'ring.mail.demo_server' -and $k -eq 'bin')
+            if (($pathKeys.Contains($k) -or $isDemoBin) -and -not [string]::IsNullOrWhiteSpace($rawVal)) {
                 $absVal = if ([System.IO.Path]::IsPathRooted($rawVal)) {
                     [System.IO.Path]::GetFullPath($rawVal)
                 } else {
@@ -667,6 +684,14 @@ try {
             if (-not $SkipLlamaRuntimeInPack) {
                 $packArgs += '-IncludeLlamaRuntime'
             }
+            if ($EnableRingDemo) {
+                if (-not (Test-Path -LiteralPath $MailpitBin -PathType Leaf)) {
+                    throw "Ring demo install needs Mailpit at '$MailpitBin' (missing). Stage it per docs/ASSETS.md, pass -MailpitBin <path>, or use -EnableRingDemo:`$false."
+                }
+                $packArgs += @('-MailpitBin', (Resolve-CallerPath -RawPath $MailpitBin))
+            } else {
+                $packArgs += '-EnableRingDemo:$false'
+            }
             if (-not [string]::IsNullOrWhiteSpace($SourceConfig)) {
                 $packArgs += @('-SourceConfig', (Resolve-CallerPath -RawPath $SourceConfig))
             }
@@ -881,6 +906,33 @@ try {
                     throw "Security check mismatch: unauth=$($unauthResp.StatusCode) origin=$($evilOrigResp.StatusCode) ingest=$($rForeign.StatusCode)/$($rData.StatusCode)/$($rTrav.StatusCode)"
                 }
 
+                if (-not $EnableRingDemo) {
+                    Add-StepResult -Step 'Installed Ring API & Mailpit UI' -Status 'SKIP' -Detail 'Skipped via -EnableRingDemo:$false'
+                } else {
+                    try {
+                        $ringCfgResp = Invoke-HttpProbe -Client $httpClient -Url "$baseUrl/api/ring/config" -Token $daemonToken
+                        if ($ringCfgResp.StatusCode -ne 200) { throw "/api/ring/config returned HTTP $($ringCfgResp.StatusCode)" }
+                        $ringCfg = $ringCfgResp.Body | ConvertFrom-Json
+                        if ($ringCfg.enabled -ne $true) { throw "/api/ring/config enabled=$($ringCfg.enabled), expected true" }
+                        $mpUp = $false
+                        $mpDeadline = (Get-Date).AddSeconds(15)
+                        $mpLast = 'no response'
+                        while ((Get-Date) -lt $mpDeadline -and -not $mpUp) {
+                            try {
+                                $mpResp = Invoke-HttpProbe -Client $httpClient -Url 'http://127.0.0.1:8025/'
+                                if ($mpResp.StatusCode -eq 200) { $mpUp = $true } else { $mpLast = "HTTP $($mpResp.StatusCode)" }
+                            } catch {
+                                $mpLast = $_.Exception.Message
+                            }
+                            if (-not $mpUp) { Start-Sleep -Milliseconds 500 }
+                        }
+                        if (-not $mpUp) { throw "Mailpit UI did not answer HTTP 200: $mpLast" }
+                        Add-StepResult -Step 'Installed Ring API & Mailpit UI' -Status 'PASS' -Detail 'ring enabled=true, Mailpit UI HTTP 200'
+                    } catch {
+                        Add-StepResult -Step 'Installed Ring API & Mailpit UI' -Status 'FAIL' -Detail $_.Exception.Message
+                    }
+                }
+
                 Write-Host ("  [NETMON] Live daemon pid={0}: net_status.status={1}, external_connections={2}" -f $netJson.root_pid, $netJson.net_status.status, $obsCount)
                 Add-StepResult -Step 'Installed daemon API & /api/netmon' -Status 'PASS' -Detail ("health={0}, kb_mode=hybrid, audit_ok=true, bots=5, netmon=clean (0 external connections), 401/403 ok" -f $healthVersion)
             } catch {
@@ -896,6 +948,30 @@ try {
             }
         } else {
             Add-StepResult -Step 'Installed daemon API & /api/netmon' -Status 'FAIL' -Detail 'Skipped because installed CLI ingest/search/audit failed'
+        }
+    }
+
+    # 5b. Installed `sovereign ring --dry-run` plan + desktop overlay registration
+    if (-not $EnableRingDemo) {
+        Add-StepResult -Step 'Installed Ring dry-run CLI & overlay' -Status 'SKIP' -Detail 'Skipped via -EnableRingDemo:$false'
+    } elseif (-not $verifyOk) {
+        Add-StepResult -Step 'Installed Ring dry-run CLI & overlay' -Status 'FAIL' -Detail 'Skipped because verify-pack failed'
+    } else {
+        try {
+            $ringRes = Invoke-NativeCommand -FilePath $installedSovereignExe -Arguments @('ring', '--dry-run', 'Find all PDF files in Downloads.') -WorkingDirectory $TempRoot -StreamOutput
+            if ($ringRes.ExitCode -ne 0 -or $ringRes.Output -notmatch 'ring rr_' -or $ringRes.Output -notmatch '(?i)done') {
+                throw ("ring --dry-run failed (exit=$($ringRes.ExitCode)); expected a plan ending in done")
+            }
+            $deskBytes = [System.IO.File]::ReadAllBytes($installedDesktopExe)
+            $deskText = [System.Text.Encoding]::ASCII.GetString($deskBytes)
+            foreach ($marker in @('#/ring-overlay', '[ring] overlay window created')) {
+                if ($deskText -notmatch [regex]::Escape($marker)) {
+                    throw "Installed desktop binary lacks overlay registration marker: $marker"
+                }
+            }
+            Add-StepResult -Step 'Installed Ring dry-run CLI & overlay' -Status 'PASS' -Detail 'dry-run plan completed, overlay markers present in desktop binary'
+        } catch {
+            Add-StepResult -Step 'Installed Ring dry-run CLI & overlay' -Status 'FAIL' -Detail $_.Exception.Message
         }
     }
 

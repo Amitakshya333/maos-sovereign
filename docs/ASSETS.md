@@ -17,6 +17,9 @@ All binary executables, DLLs, ONNX weights, and GGUF model files live outside gi
 | `Qwen2.5-7B-Instruct-Q4_K_M.gguf` | Standalone Reasoning / Tool-calling model (~5.3 GB VRAM) | `C:\Users\AMITAKSHYA SUTAR\.cache\maos-models\gguf\Qwen2.5-7B-Instruct-Q4_K_M.gguf` | `4683074240` | `65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423` |
 | `all-MiniLM-L6-v2` (`model.onnx`) | CPU ONNX MiniLM 384-d KB embedder (enables `hybrid` mode) | `C:\Users\AMITAKSHYA SUTAR\.cache\maos-models\embeddings\all-MiniLM-L6-v2\model.onnx` | `90405214` | `6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452` |
 | `all-MiniLM-L6-v2` (`tokenizer.json`) | Tokenizer for CPU ONNX MiniLM embedder | `C:\Users\AMITAKSHYA SUTAR\.cache\maos-models\embeddings\all-MiniLM-L6-v2\tokenizer.json` | `466247` | `be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037` |
+| `mailpit.exe` | Mailpit `v1.34.1` demo mail server (`windows/amd64`; staged into the model pack as `mail/mailpit.exe` via `package-model-pack.ps1 -MailpitBin`) | `C:\maos-sovereign\mail\mailpit.exe` | `29758464` | `1651e3ce0fb6a4c3dea7278da48a07d56bf012f5eefcb63d510c2e44a4b53cf5` |
+
+Upstream Mailpit zip: `https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip` (`11348991` bytes, zip SHA-256 `6a562cb4d37d5806fa024e0614de7513e0b132934d47bd9b249bed1ff31eced3`).
 
 ## Companion CUDA/llama DLLs
 `llama-server.exe` depends on sibling DLLs (`cublas64_13.dll`, `cublasLt64_13.dll`, `cudart64_13.dll`, `ggml-cuda.dll`, `ggml.dll`, `llama.dll`, `mtmd.dll`, etc.) residing in the same directory as `llama-server.exe`.
