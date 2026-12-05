@@ -50,5 +50,5 @@ tool = "extract_fields"
 title = "Extract the asked-for fields"
 args = {}
 fill = ["files", "fields"]
-hint = "Select every matching file handle (PDFs, documents, and scanned images) needed to answer the question, and extract the requested fields (use type 'money' or 'number' when asking for totals, amounts, or counts)."
+hint = "Select ALL matching file handles returned by scan (including .pdf AND scan_*.png images), and use fields like [{ name = 'total', type = 'money' }] for totals/amounts (never invent a count field)."
 context = ["scan.files"]

@@ -553,7 +553,7 @@ fn row1_pin_explicit_slot_values() {
         "doc_extract_answer",
         "How many invoices are in Downloads, and what is their combined total?",
     );
-    assert_eq!(pins["name_filter"], json!(""));
+    assert_eq!(pins["name_filter"], json!("inv"));
     let pins = pins_for(
         "demo_organize_extract_email",
         "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor.",
@@ -1847,10 +1847,14 @@ async fn r05_doc_extract_answer_counts_and_sums_invoices() {
         json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
         // Phase-2 other slots (name_filter ignored/overridden to "" by code pin)
         json!({ "name_filter": "invoice" }).to_string(),
-        // Fill extract_fields arguments
+        // Deliberately simulate partial selection (`f1..f3`) + spurious `invoice_count` field;
+        // executor normalizes `files` to all 5 `inv` handles and drops `invoice_count`.
         json!({
-            "files": ["f1", "f2", "f3", "f4", "f5"],
-            "fields": [{ "name": "total", "type": "money" }]
+            "files": ["f1", "f2", "f3"],
+            "fields": [
+                { "name": "invoice_count", "type": "number" },
+                { "name": "total", "type": "money" }
+            ]
         })
         .to_string(),
         // Per-file extractions

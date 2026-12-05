@@ -725,9 +725,8 @@ fn pin_recipe_specific_slots(
             } else if rec.id == "doc_extract_answer"
                 && Regex::new(r"(?i)\binvoices?\b").is_ok_and(|re| re.is_match(prompt))
             {
-                // Invoices span PDFs (`invoice_INV-*.pdf`) and scans (`scan_INV-*.png`),
-                // so never narrow `name_filter` to "invoice".
-                out.insert("name_filter".to_owned(), Value::String(String::new()));
+                // Matches both `invoice_*` documents and `scan_INV-*` scanned invoices.
+                out.insert("name_filter".to_owned(), Value::String("inv".to_owned()));
             }
         }
         "demo_organize_extract_email" if prompt.to_ascii_lowercase().contains("supervisor") => {
