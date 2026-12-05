@@ -531,14 +531,7 @@ fn cmd_search(cfg: &SovereignConfig, query: &str, limit: usize) -> sovereign_typ
 }
 
 fn cmd_audit_verify(cfg: &SovereignConfig) -> ExitCode {
-    let audit = match AuditStore::open(&cfg.data_dir) {
-        Ok(store) => store,
-        Err(err) => {
-            eprintln!("Audit store open error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let result = audit.verify();
+    let result = sovereign_safety::verify_audit_dir(&cfg.data_dir);
     if result.ok {
         println!(
             "Audit chain OK ({} event(s) verified)",
@@ -555,8 +548,35 @@ fn cmd_audit_verify(cfg: &SovereignConfig) -> ExitCode {
     }
 }
 
+#[cfg(test)]
+mod audit_cli_tests {
+    use super::*;
+
+    #[test]
+    fn audit_verify_works_while_daemon_holds_writer_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign-audit-cli-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("sovereign.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let cfg = SovereignConfig::load(Some(&config_path), None).unwrap();
+        let daemon_audit = AuditStore::open(&cfg.data_dir).unwrap();
+        assert_eq!(cmd_audit_verify(&cfg), ExitCode::SUCCESS);
+        drop(daemon_audit);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 async fn cmd_status(cfg: &SovereignConfig, watch: bool) -> sovereign_types::Result<()> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|e| sovereign_types::SovereignError::Internal(format!("http client init: {e}")))?;

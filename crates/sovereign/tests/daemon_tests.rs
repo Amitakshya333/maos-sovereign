@@ -15,7 +15,8 @@ use sovereign_llm::{
     ModelRegistry, ResidentModelInfo, StreamChunk,
 };
 use sovereign_types::{
-    Artifact, ArtifactKind, ChatMessage, ChatRole, KbDocInput, KbStore, ModelRole, ToolCall,
+    ApprovalRequest, Artifact, ArtifactKind, ChatMessage, ChatRole, KbDocInput, KbStore, ModelRole,
+    ToolCall,
 };
 use std::collections::VecDeque;
 use std::fs;
@@ -1092,14 +1093,23 @@ fn config_rejects_overlapping_data_dir_and_workspace_root() {
         &ok_cfg.workspace_root
     ));
 
-    // 5. Repo sovereign.example.toml does not overlap workspace_root
+    // 5. Example resources stay outside a separate workspace.
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("sovereign.example.toml");
-    let example_cfg =
-        SovereignConfig::load(Some(&example_path), Some(&tmp.path().join("explicit_data")))
-            .unwrap();
+    let isolated_example = tmp.path().join("isolated_example.toml");
+    let example_text = fs::read_to_string(example_path).unwrap();
+    fs::write(
+        &isolated_example,
+        example_text.replace("workspace_root = \".\"", "workspace_root = \"./workspace\""),
+    )
+    .unwrap();
+    let example_cfg = SovereignConfig::load(
+        Some(&isolated_example),
+        Some(&tmp.path().join("explicit_data")),
+    )
+    .unwrap();
     assert!(!sovereign_agent::paths_overlap(
         &example_cfg.data_dir,
         &example_cfg.workspace_root
@@ -1417,6 +1427,61 @@ async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
     assert_eq!(after_json["pending"].as_array().unwrap().len(), 0);
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn ring_approval_rejects_malformed_edits_without_resolving() {
+    let mut tmp = TempDirGuard::new("invalid_ring_edits");
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("workspace");
+    let bots = tmp.path().join("bots");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&bots).unwrap();
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\n[ring]\nenabled = true\n[ring.roots]\ndesktop = \"./roots/desktop\"\ndownloads = \"./roots/downloads\"\ndocuments = \"./roots/documents\"\n",
+    )
+    .unwrap();
+    for root in ["desktop", "downloads", "documents"] {
+        fs::create_dir_all(tmp.path().join("roots").join(root)).unwrap();
+    }
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
+    tmp.track_cleanup(audit.key_path().to_path_buf());
+    let services = build_app_services(&cfg, audit, None).unwrap();
+    services
+        .approvals
+        .register_request(ApprovalRequest {
+            id: "apr_ring_bad_edits".to_owned(),
+            tool: "email_send".to_owned(),
+            args: serde_json::json!({ "ring": true }),
+            risk: "high".to_owned(),
+        })
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = generate_session_token();
+    let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
+    assert!(state.ring.is_some());
+    let app = build_router(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/approvals/apr_ring_bad_edits"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "allow": true, "edits": { "subject": 42 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(state.approvals.pending_count(), 1);
+    handle.abort();
+    let _ = handle.await;
+    drop(state);
 }
 
 #[cfg(unix)]

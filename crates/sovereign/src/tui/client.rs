@@ -722,10 +722,12 @@ impl TuiDaemonClient {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, String> {
         let base = base_url.into().trim().trim_end_matches('/').to_owned();
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
         let stream_http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("failed to build SSE HTTP client: {e}"))?;
@@ -1231,6 +1233,74 @@ fn format_http_error(status: StatusCode, path: &str, body: &str) -> String {
         return "Another KB ingestion is already in progress (409 Busy); retry shortly.".to_owned();
     }
     format!("HTTP {}: {detail}", status.as_u16())
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::ffi::OsString;
+    use tokio::net::TcpListener;
+
+    struct ProxyEnv(Vec<(&'static str, Option<OsString>)>);
+
+    impl ProxyEnv {
+        fn set() -> Self {
+            let keys = ["HTTP_PROXY", "NO_PROXY", "no_proxy"];
+            let old = keys
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+            std::env::remove_var("NO_PROXY");
+            std::env::remove_var("no_proxy");
+            Self(old)
+        }
+    }
+
+    impl Drop for ProxyEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                if let Some(value) = value {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_tui_clients_ignore_http_proxy() {
+        let _proxy = ProxyEnv::set();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/health",
+            get(|| async {
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "version": "test",
+                    "mode": "test"
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = TuiDaemonClient::new(format!("http://{addr}"), "").unwrap();
+
+        assert_eq!(client.fetch_health().await.unwrap().status, "ok");
+        assert!(client
+            .stream_http
+            .get(client.url("/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+
+        server.abort();
+    }
 }
 
 fn parse_content_disposition_filename(header: &str) -> Option<String> {

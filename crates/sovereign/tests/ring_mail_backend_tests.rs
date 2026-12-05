@@ -20,6 +20,34 @@ struct TempDir {
     path: PathBuf,
 }
 
+struct HttpProxyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl HttpProxyEnv {
+    fn set() -> Self {
+        let keys = ["HTTP_PROXY", "NO_PROXY", "no_proxy"];
+        let old = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+        std::env::remove_var("NO_PROXY");
+        std::env::remove_var("no_proxy");
+        Self(old)
+    }
+}
+
+impl Drop for HttpProxyEnv {
+    fn drop(&mut self) {
+        for (key, value) in self.0.drain(..) {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+}
+
 impl TempDir {
     fn new(label: &str) -> Self {
         let nanos = SystemTime::now()
@@ -178,7 +206,27 @@ async fn transport_refuses_host_outside_allowed_cidrs() {
 }
 
 #[tokio::test]
+async fn transport_rechecks_recipient_domains_before_connecting() {
+    let tmp = TempDir::new("recipient_domain");
+    let cfg = base_mail_cfg("127.0.0.1", 1, "http://127.0.0.1:8025");
+    let transport = LettreTransport::new(cfg, tmp.path.join("ring-mail.secret"));
+    let msg = OutgoingMail {
+        from: "ring@plant.local".to_owned(),
+        to: vec!["priya@plant.local".to_owned()],
+        cc: vec!["outside@example.com".to_owned()],
+        subject: "Test".to_owned(),
+        body: "Hello".to_owned(),
+        attachments: Vec::new(),
+        in_reply_to: None,
+    };
+
+    let err = transport.send(&msg).await.unwrap_err();
+    assert_eq!(err.code, "mail_policy");
+}
+
+#[tokio::test]
 async fn mailpit_reader_parses_list_search_and_message() {
+    let _proxy = HttpProxyEnv::set();
     async fn handle_messages() -> Json<Value> {
         Json(json!({
             "messages": [{

@@ -277,24 +277,42 @@ pub(crate) async fn connect_or_start_daemon(
         return Ok((probe, None));
     }
 
-    if probe.fetch_health().await.is_ok() && probe.has_token() && probe.fetch_status().await.is_ok()
+    if probe_existing_daemon(&probe)
+        .await
+        .map_err(SovereignError::Unavailable)?
     {
         return Ok((probe, None));
     }
 
     let audit = Arc::new(AuditStore::open(&cfg.data_dir)?);
     let services = build_app_services(cfg, audit, None)?;
-    let daemon =
-        match start_embedded_daemon(cfg.clone(), Some(configured_port), services.clone()).await {
-            Ok(d) => d,
-            Err(_) if opts.port.is_none() => {
-                start_embedded_daemon(cfg.clone(), Some(0), services).await?
-            }
-            Err(err) => return Err(err),
-        };
+    let daemon = start_embedded_daemon(cfg.clone(), Some(configured_port), services).await?;
     let client =
         TuiDaemonClient::new(&daemon.base_url, &daemon.token).map_err(SovereignError::Internal)?;
     Ok((client, Some(daemon)))
+}
+
+async fn probe_existing_daemon(probe: &TuiDaemonClient) -> std::result::Result<bool, String> {
+    match probe.fetch_health().await {
+        Ok(_) => {}
+        Err(err) if err.contains("401 Unauthorized") || err.contains("403 Forbidden") => {
+            return Err(format!(
+                "a daemon is already responding but rejected access; token authentication failed: {err}"
+            ));
+        }
+        Err(_) => return Ok(false),
+    }
+    if !probe.has_token() {
+        return Err(
+            "a daemon is already running but no token is available; token authentication failed"
+                .to_owned(),
+        );
+    }
+    probe.fetch_status().await.map(|_| true).map_err(|err| {
+        format!(
+            "a daemon is already running but its status request failed; token authentication failed or the daemon is unavailable: {err}"
+        )
+    })
 }
 
 struct KeyChannel {
@@ -860,5 +878,42 @@ fn sanitize_download_filename(raw: &str, id: &str) -> String {
         format!("{id}.bin")
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod daemon_probe_tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn healthy_daemon_with_rejected_token_is_not_treated_as_absent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/api/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "version": "test",
+                        "mode": "test"
+                    }))
+                }),
+            )
+            .route(
+                "/api/status",
+                get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = TuiDaemonClient::new(format!("http://{addr}"), "wrong-token").unwrap();
+
+        let err = probe_existing_daemon(&client).await.unwrap_err();
+        assert!(err.contains("daemon is already running"));
+        assert!(err.contains("authentication failed"));
+
+        server.abort();
     }
 }
