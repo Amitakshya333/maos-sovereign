@@ -160,6 +160,13 @@ pub fn tier_for(effect: Effect, tool: &str, taint: &[Taint], planned_before_tain
                 }
             }
             "memory_save" => Tier::Confirm,
+            "ask_agent" => {
+                if has_content_taint && !planned_before_taint {
+                    Tier::Safe
+                } else {
+                    Tier::None
+                }
+            }
             _ => Tier::None,
         },
     }

@@ -2,7 +2,7 @@ use crate::config::{ModelEntry, ModelRegistry};
 use sovereign_types::{ModelRole, Result, TaskKind};
 use std::path::Path;
 
-const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "tif"];
+const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
 
 /// Deterministic rule-based task router (zero LLM calls in the router, called once per task).
 ///

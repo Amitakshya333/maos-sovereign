@@ -54,8 +54,18 @@ pub fn validate_ooxml_bytes(bytes: &[u8]) -> Result<()> {
     validate_archive(archive)
 }
 
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
 fn validate_archive<R: Read + std::io::Seek>(mut archive: ZipArchive<R>) -> Result<()> {
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(SovereignError::InvalidInput(format!(
+            "OOXML archive exceeds {MAX_ZIP_ENTRIES} entry limit"
+        )));
+    }
     let mut entries: HashMap<String, Vec<u8>> = HashMap::with_capacity(archive.len());
+    let mut total_bytes: usize = 0;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| {
@@ -87,10 +97,29 @@ fn validate_archive<R: Read + std::io::Seek>(mut archive: ZipArchive<R>) -> Resu
             }
         }
 
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|e| {
-            SovereignError::Io(format!("failed decompressing ZIP entry '{norm}': {e}"))
-        })?;
+        let cap = usize::try_from(entry.size())
+            .unwrap_or(MAX_ZIP_ENTRY_BYTES)
+            .min(MAX_ZIP_ENTRY_BYTES);
+        let mut buf = Vec::with_capacity(cap);
+        (&mut entry)
+            .take((MAX_ZIP_ENTRY_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                SovereignError::Io(format!("failed decompressing ZIP entry '{norm}': {e}"))
+            })?;
+        if buf.len() > MAX_ZIP_ENTRY_BYTES {
+            return Err(SovereignError::InvalidInput(format!(
+                "ZIP entry '{norm}' exceeds {MAX_ZIP_ENTRY_BYTES}-byte decompression limit"
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(buf.len())
+            .filter(|t| *t <= MAX_ZIP_TOTAL_BYTES)
+            .ok_or_else(|| {
+                SovereignError::InvalidInput(format!(
+                    "OOXML archive exceeds {MAX_ZIP_TOTAL_BYTES}-byte total decompression limit"
+                ))
+            })?;
         entries.insert(norm, buf);
     }
 

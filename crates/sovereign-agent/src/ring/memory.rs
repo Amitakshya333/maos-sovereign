@@ -214,6 +214,18 @@ pub fn upsert_memory(
     value: &str,
     source_run_id: Option<&str>,
 ) -> RingResult<i64> {
+    upsert_memory_with_taint(store, user_id, kind, key, value, source_run_id, false)
+}
+
+pub fn upsert_memory_with_taint(
+    store: &RingStore,
+    user_id: &str,
+    kind: &str,
+    key: &str,
+    value: &str,
+    source_run_id: Option<&str>,
+    tainted: bool,
+) -> RingResult<i64> {
     if !matches!(kind, "fact" | "project_folder" | "preference") {
         return Err(RingError::invalid_input(format!(
             "invalid memory kind '{kind}'"
@@ -224,7 +236,14 @@ pub fn upsert_memory(
             "memory key and value must be non-empty",
         ));
     }
-    store.upsert_memory(user_id, kind, key.trim(), value.trim(), source_run_id)
+    store.upsert_memory_with_taint(
+        user_id,
+        kind,
+        key.trim(),
+        value.trim(),
+        source_run_id,
+        tainted,
+    )
 }
 
 pub fn list_memory(store: &RingStore, user_id: &str) -> RingResult<Vec<MemoryItem>> {
@@ -263,19 +282,23 @@ pub fn retrieve_top_memory_rows(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let rows = store.list_memory_rows(user_id, 200)?;
+    let rows = store.list_memory_rows_with_taint(user_id, 200)?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let prompt_words = content_words(prompt);
+    if prompt_words.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut ranked: Vec<(usize, usize, (String, String, String))> = rows
         .into_iter()
         .enumerate()
-        .map(|(idx, row)| {
-            let mut row_words = content_words(&row.1);
-            row_words.extend(content_words(&row.2));
+        .filter(|(_, (_, _, _, tainted))| !*tainted)
+        .filter_map(|(idx, (kind, key, value, _))| {
+            let mut row_words = content_words(&key);
+            row_words.extend(content_words(&value));
             let overlap = prompt_words.intersection(&row_words).count();
-            (overlap, idx, row)
+            (overlap > 0).then_some((overlap, idx, (kind, key, value)))
         })
         .collect();
     ranked.sort_by_key(|(overlap, idx, _)| (Reverse(*overlap), *idx));

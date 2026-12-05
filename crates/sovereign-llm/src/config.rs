@@ -180,8 +180,13 @@ impl LlmRuntimeConfig {
             })
         };
 
-        let draft_model_path =
-            clean_opt(parsed.runtime.draft_model_path).map(|s| resolve_path(base_dir, &s));
+        let draft_model_path = parsed
+            .runtime
+            .draft_model_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| resolve_path(base_dir, s));
 
         Ok(Self {
             data_dir,
@@ -388,19 +393,34 @@ impl ShaCacheStore {
         }
         let body = serde_json::to_string_pretty(map)
             .map_err(|e| SovereignError::Internal(format!("serialize sha cache: {e}")))?;
-        let tmp = self.cache_path.with_extension("json.tmp");
+        let tmp = self.cache_path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::write(&tmp, body).map_err(|e| {
             SovereignError::Io(format!("failed writing sha cache '{}': {e}", tmp.display()))
         })?;
-        if self.cache_path.exists() {
-            let _ = std::fs::remove_file(&self.cache_path);
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match std::fs::rename(&tmp, &self.cache_path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
         }
-        std::fs::rename(&tmp, &self.cache_path).map_err(|e| {
-            SovereignError::Io(format!(
-                "failed committing sha cache '{}': {e}",
-                self.cache_path.display()
-            ))
-        })
+        let _ = std::fs::remove_file(&tmp);
+        let err = last_err.expect("rename failure");
+        Err(SovereignError::Io(format!(
+            "failed committing sha cache '{}': {err}",
+            self.cache_path.display()
+        )))
     }
 }
 

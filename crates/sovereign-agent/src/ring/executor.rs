@@ -18,8 +18,9 @@ use crate::ring::llmcalls::{
     fill_args_with_run_handles, fill_slots, plan_child_with_budget, ExtraFillHandles, PlanEntry,
 };
 use crate::ring::mail::{
-    extract_bare_email_from_header, verify_and_read_attachment_bytes, wrap_evidence,
-    MailPolicyConfig, MailReader, MailTransport, OutgoingMail, ALLOWED_ATTACHMENT_EXTENSIONS,
+    extract_bare_email_from_header, neutralize_evidence_markers, verify_and_read_attachment_bytes,
+    wrap_evidence, MailPolicyConfig, MailReader, MailTransport, OutgoingMail,
+    ALLOWED_ATTACHMENT_EXTENSIONS,
 };
 use crate::ring::memory::{
     format_memory_prompt_section, matching_project_folder_dest, resolve_contact_words,
@@ -27,13 +28,16 @@ use crate::ring::memory::{
 };
 use crate::ring::policy::{
     collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
-    validate_replanned_step,
+    validate_replanned_step, vpath_matches_pin,
 };
 use crate::ring::recipe::{
     render_args_map, render_string, Recipe, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
 };
 use crate::ring::roots::RingRoots;
-use crate::ring::router::{extract_prompt_source_roots, planner_use_catalogue, route, Route};
+use crate::ring::router::{
+    extract_prompt_source_roots, loose_tool_families_for_prompt, planner_use_catalogue, route,
+    Route,
+};
 use crate::ring::store::RingStore;
 use crate::ring::tools::{
     apply_with_artifacts, find_tool, preview, preview_with_extra, preview_with_extract,
@@ -44,8 +48,9 @@ use crate::ring::types::{
     now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove, DecisionExtras,
     DelegationId, DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect, FileRecord,
     JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins,
-    PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId,
-    RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, Tier,
+    PlanSlotInfo, PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent,
+    RingResult, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel,
+    TaintSource, Tier,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -247,6 +252,17 @@ impl RingRuntime {
                 "client": "daemon",
                 "draft_id": draft.draft_id,
                 "reason": "daemon_restart",
+            }));
+        }
+        let failed_sending = self.store.fail_sending_drafts_on_startup()?;
+        for draft in failed_sending {
+            let _ = self.audit.record_event(json!({
+                "kind": "ring_mail_failed",
+                "run_id": draft.run_id,
+                "user": draft.user_id,
+                "client": "daemon",
+                "draft_id": draft.draft_id,
+                "reason": "daemon_restart_while_sending",
             }));
         }
         fsops::reconcile_after_crash(self.host.as_ref(), &self.store, &self.quarantine_dir).await?;
@@ -985,6 +1001,13 @@ impl RingRuntime {
             if let Some(slot_vals) = local_slots {
                 live.slots.insert(inst_prefix.to_owned(), slot_vals.clone());
             }
+            live.plan.slots = build_plan_slots(
+                &live.instances,
+                &live.slots,
+                &self.recipes,
+                &BTreeMap::new(),
+                None,
+            );
             let live_ref = &mut *live;
             for st in &mut live_ref.plan.steps {
                 let belongs = live_ref
@@ -1339,6 +1362,13 @@ impl RingRuntime {
                 collect_pins_from_slot_maps(&inst_refs, &state.slots, &state.extra_pins);
             ensure_pins_within_baseline(&baseline_pins, &candidate_pins)?;
             plan.pins = candidate_pins;
+            plan.slots = build_plan_slots(
+                &state.instances,
+                &state.slots,
+                &self.recipes,
+                &BTreeMap::new(),
+                run.recipe_id.as_deref(),
+            );
         }
 
         plan.revision += 1;
@@ -1624,7 +1654,7 @@ impl RingRuntime {
             let route_decision = match route(&req.prompt, &self.recipes) {
                 r @ Route::Refusal(_) => r,
                 other => {
-                    if match_explicit_delegation(&req.prompt, &self.personas).is_some() {
+                    if should_use_direct_delegation(&req.prompt, &self.personas, &self.recipes) {
                         Route::Chat
                     } else {
                         other
@@ -1683,11 +1713,17 @@ impl RingRuntime {
                         || lower_p.contains("copy")
                         || lower_p.contains("desktop")
                         || lower_p.contains("documents"));
-                    let extra_fams: Vec<&str> = if needs_files_ext {
-                        vec!["files"]
-                    } else {
-                        Vec::new()
-                    };
+                    let mut extra_fams: Vec<&str> = Vec::new();
+                    if needs_files_ext {
+                        extra_fams.push("files");
+                    }
+                    if let Some(inferred_fams) = loose_tool_families_for_prompt(&req.prompt) {
+                        for fam in inferred_fams {
+                            if !extra_fams.contains(&fam) {
+                                extra_fams.push(fam);
+                            }
+                        }
+                    }
                     let catalogue = planner_use_catalogue(
                         &req.prompt,
                         &candidates,
@@ -1960,11 +1996,19 @@ impl RingRuntime {
                     &available_roots,
                     plan_source == PlanSource::Planner,
                     &extra_pins,
+                    0,
                     &mut state,
                     &mut steps,
                 )
                 .await?;
 
+            let plan_slots = build_plan_slots(
+                &state.instances,
+                &state.slots,
+                &self.recipes,
+                &adhoc_recipes,
+                routed_recipes.first().map(String::as_str),
+            );
             plan = Plan {
                 plan_id: PlanId::new().0,
                 run_id: run_id.to_owned(),
@@ -1973,6 +2017,7 @@ impl RingRuntime {
                 goal: req.prompt.clone(),
                 pins,
                 steps,
+                slots: plan_slots,
             };
 
             let audit_steps: Vec<Value> = plan
@@ -3017,13 +3062,13 @@ impl RingRuntime {
                 }
                 Ok(PreviewOutcome::Approval {
                     preview: preview_val,
-                    prepared,
+                    mut prepared,
                 }) => {
                     if req.mode == RunMode::DryRun
                         && (matches!(
                             plan.steps[step_idx].effect,
                             Effect::LocalWrite | Effect::Send
-                        ) || tool_name == "memory_save")
+                        ) || matches!(tool_name.as_str(), "memory_save" | "undo_last"))
                     {
                         plan.steps[step_idx].status = StepStatus::SkippedDryRun;
                         state
@@ -3259,7 +3304,7 @@ impl RingRuntime {
                     }
 
                     // Fail-closed audit intent BEFORE touching disk (W0.5, C10).
-                    match prepared.as_ref() {
+                    match prepared.as_mut() {
                         PreparedAction::Batch { batch, label, .. } => {
                             let ops_summary: Vec<Value> = batch
                                 .ops
@@ -3350,7 +3395,30 @@ impl RingRuntime {
                                 }),
                             )?;
                         }
-                        PreparedAction::MemorySave { .. } => {}
+                        PreparedAction::MemorySave {
+                            kind,
+                            key,
+                            value,
+                            tainted,
+                        } => {
+                            *tainted = state.taint.iter().any(|t| t.level == TaintLevel::Content);
+                            let value_sha256 = hex::encode(Sha256::digest(value.as_bytes()));
+                            let m_source = step_recipe_id.as_deref().unwrap_or("planner");
+                            self.record_audit(
+                                run_id,
+                                &req.user_id,
+                                &req.client,
+                                "ring_memory_saved",
+                                json!({
+                                    "phase": "intent",
+                                    "memory_kind": kind,
+                                    "key": key,
+                                    "value_sha256": value_sha256,
+                                    "source": m_source,
+                                    "tainted": *tainted,
+                                }),
+                            )?;
+                        }
                         PreparedAction::EmailSend { .. } => unreachable!("handled above"),
                     }
 
@@ -3425,27 +3493,6 @@ impl RingRuntime {
                                 "journal_id": jid,
                                 "undone": undone,
                                 "failed_count": failed_cnt,
-                            }),
-                        )?;
-                    } else if tool_name == "memory_save" {
-                        let m_kind = applied_val
-                            .get("kind")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let m_key = applied_val
-                            .get("key")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let m_source = step_recipe_id.as_deref().unwrap_or("planner");
-                        self.record_audit(
-                            run_id,
-                            &req.user_id,
-                            &req.client,
-                            "ring_memory_saved",
-                            json!({
-                                "memory_kind": m_kind,
-                                "key": m_key,
-                                "source": m_source,
                             }),
                         )?;
                     } else if let Some(jid) = applied_val.get("journal_id").and_then(|v| v.as_str())
@@ -3957,6 +4004,38 @@ impl RingRuntime {
             state.step_meta.insert(k, v);
         }
         plan.steps.extend(expanded.steps);
+
+        // C3-09: run Phase-1 pinned slot filling on any newly replanned instances and ensure
+        // pins stay strictly within the original baseline pins.
+        let mut combined_extra = state.extra_pins.clone();
+        for sp in expanded.extra_pins.source_root {
+            if !combined_extra.source_root.iter().any(|x| x == &sp) {
+                combined_extra.source_root.push(sp);
+            }
+        }
+        let baseline_pins = plan.pins.clone();
+        let replan_pins = self
+            .fill_all_pinned_slots(
+                req,
+                &BTreeMap::new(),
+                &available_roots,
+                true,
+                &combined_extra,
+                prefix_start,
+                state,
+                &mut plan.steps,
+            )
+            .await?;
+        ensure_pins_within_baseline(&baseline_pins, &replan_pins)?;
+        plan.pins = replan_pins;
+        state.extra_pins = combined_extra;
+        plan.slots = build_plan_slots(
+            &state.instances,
+            &state.slots,
+            &self.recipes,
+            &BTreeMap::new(),
+            None,
+        );
         plan.revision += 1;
 
         let audit_steps: Vec<Value> = plan
@@ -4030,9 +4109,9 @@ impl RingRuntime {
             {
                 let mut added_for_inst = false;
                 for rstep in &rec.steps {
-                    let effect = find_tool(&rstep.tool)
-                        .map(|t| t.effect)
-                        .unwrap_or(Effect::Read);
+                    let effect = find_tool(&rstep.tool).map(|t| t.effect).ok_or_else(|| {
+                        RingError::invalid_input(format!("unknown ring tool '{}'", rstep.tool))
+                    })?;
                     let tier = if validate_replan {
                         match validate_replanned_step(effect, &rstep.tool, Some(&rec.id), taint) {
                             Ok(t) => t,
@@ -4190,13 +4269,18 @@ impl RingRuntime {
         available_roots: &[String],
         is_planner: bool,
         extra_pins: &PlanPins,
+        start_inst_idx: usize,
         state: &mut RunState,
         steps: &mut [PlanStep],
     ) -> RingResult<PlanPins> {
-        let (mem_section, preferred_dest) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
+        let (pinned_mem_section, preferred_dest) =
+            self.load_pinned_slot_memory(&req.user_id, &req.prompt)?;
         let today_str = Local::now().format("%Y-%m-%d").to_string();
 
         for (idx, inst) in state.instances.iter_mut().enumerate() {
+            if idx < start_inst_idx {
+                continue;
+            }
             let inst_pos = idx + 1;
             if let Some(ref rid) = inst.recipe_id {
                 let Some(rec) = self
@@ -4242,7 +4326,7 @@ impl RingRuntime {
                         available_roots,
                         true,
                         summary_opt,
-                        Some(&mem_section),
+                        pinned_mem_section.as_deref(),
                         &mut state.model_calls,
                         &mut state.model_used,
                     )
@@ -4405,7 +4489,7 @@ impl RingRuntime {
                         available_roots,
                         true,
                         Some(p1_ctx.as_str()),
-                        Some(&mem_section),
+                        pinned_mem_section.as_deref(),
                         &mut state.model_calls,
                         &mut state.model_used,
                     )
@@ -5259,11 +5343,10 @@ impl RingRuntime {
             return Ok(EmailSendOutcome::RunCancelled);
         }
 
-        // Re-check DB status atomically in case undo/cancel raced right as timer fired.
-        if let Some(fresh) = self.store.get_draft(draft_id)? {
-            if fresh.status == DraftStatus::Cancelled {
-                return Ok(EmailSendOutcome::UserUndone);
-            }
+        // Re-check & claim DB status atomically (`queued` -> `sending`) so concurrent
+        // undo/cancel can never falsely mark an in-flight SMTP send as `cancelled`.
+        if !self.store.transition_queued_draft_to_sending(draft_id)? {
+            return Ok(EmailSendOutcome::UserUndone);
         }
 
         let outgoing = OutgoingMail {
@@ -5634,8 +5717,29 @@ impl RingRuntime {
             } else {
                 for inp in inputs {
                     if let Some(rec) = parent_schema_ctx.handles.get(inp) {
+                        if !parent_pins.source_root.is_empty()
+                            && !parent_pins
+                                .source_root
+                                .iter()
+                                .any(|p| vpath_matches_pin(&rec.path, p))
+                        {
+                            return Err(RingError::pin_violation(format!(
+                                "child input '{}' ({}) is outside pinned source_root",
+                                inp, rec.path
+                            )));
+                        }
                         child_schema_ctx.handles.insert(inp.clone(), rec.clone());
                     } else if let Ok(vp) = self.roots.parse(inp) {
+                        if !parent_pins.source_root.is_empty()
+                            && !parent_pins
+                                .source_root
+                                .iter()
+                                .any(|p| vpath_matches_pin(&vp, p))
+                        {
+                            return Err(RingError::pin_violation(format!(
+                                "child input '{vp}' is outside pinned source_root"
+                            )));
+                        }
                         if let Ok(Some(meta)) = self.host.stat(&vp).await {
                             let h = format!("f{}", child_schema_ctx.next_handle);
                             child_schema_ctx.next_handle += 1;
@@ -5659,6 +5763,23 @@ impl RingRuntime {
             let mut inputs_summary = String::new();
             for (h, rec) in &child_schema_ctx.handles {
                 inputs_summary.push_str(&format!("  {h}: {} ({})\n", rec.name, rec.path));
+            }
+            if !parent_schema_ctx.tables.is_empty() {
+                inputs_summary.push_str("Parent tables:\n");
+                for (th, tbl) in &parent_schema_ctx.tables {
+                    inputs_summary.push_str(&format!(
+                        "  table {th}: {} ({} rows, headers: {})\n",
+                        tbl.name,
+                        tbl.rows.len(),
+                        tbl.headers.join(", ")
+                    ));
+                }
+            }
+            if !parent_state.facts.is_empty() {
+                inputs_summary.push_str("Parent verified facts:\n");
+                for (fk, fv) in &parent_state.facts {
+                    inputs_summary.push_str(&format!("  fact {fk} = {fv}\n"));
+                }
             }
             if inputs_summary.is_empty() && !inputs.is_empty() {
                 inputs_summary = format!("inputs: {}", inputs.join(", "));
@@ -5696,7 +5817,7 @@ impl RingRuntime {
                 let mut child_findings = Vec::new();
                 let mut child_artifacts: Vec<String> = Vec::new();
                 let mut child_tables: Vec<String> = Vec::new();
-                let mut child_facts: BTreeMap<String, String> = BTreeMap::new();
+                let mut child_facts: BTreeMap<String, String> = parent_state.facts.clone();
                 let mut child_taint: Vec<Taint> = parent_state.taint.clone();
                 if child_budget.spent() >= budget {
                     budget_hit = true;
@@ -5812,7 +5933,7 @@ impl RingRuntime {
                             }
                         }
 
-                        let filled_args = match fill_args_with_budget(
+                        let mut filled_args = match fill_args_with_budget(
                             self.llm.as_ref(),
                             &synth_step,
                             &child_schema_ctx,
@@ -5898,7 +6019,33 @@ impl RingRuntime {
                             .await
                         } else {
                             let child_evidence =
-                                build_run_evidence(task, &child_facts, &BTreeMap::new());
+                                build_run_evidence(task, &child_facts, &parent_state.step_outputs);
+                            if entry.use_tool == "make_docx" {
+                                let verif = verify_or_retry_make_docx_args(
+                                    self.llm.as_ref(),
+                                    &synth_step,
+                                    &child_schema_ctx,
+                                    task,
+                                    &child_ctx_summary,
+                                    &ExtraFillHandles::default(),
+                                    &child_facts,
+                                    &child_evidence,
+                                    &mut filled_args,
+                                    &mut parent_state.model_calls,
+                                    &mut parent_state.model_used,
+                                )
+                                .await;
+                                let _ = self.emit_persisted(
+                                    run_id,
+                                    "verifier",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": c_step_id,
+                                        "ok": verif.ok,
+                                        "unsupported": verif.unsupported,
+                                    }),
+                                );
+                            }
                             let mail_ctx = MailToolCtx {
                                 mail_config: &self.mail_config,
                                 mail_transport: self.mail_transport.as_deref(),
@@ -5995,11 +6142,15 @@ impl RingRuntime {
                                         entry.use_tool, entry.intent, count
                                     ));
                                 } else {
-                                    let out_s = serde_json::to_string(&value).unwrap_or_default();
-                                    let clipped: String = out_s.chars().take(600).collect();
+                                    let clipped_val =
+                                        truncate_json_strings_for_summary(&value, 180);
+                                    let wrapped_val = wrap_untrusted_context_value(&clipped_val);
+                                    let out_s = serde_json::to_string(&wrapped_val).unwrap_or_default();
                                     step_outputs_summary.push_str(&format!(
                                         "- {} ({}): {}\n",
-                                        entry.use_tool, entry.intent, clipped
+                                        entry.use_tool,
+                                        neutralize_evidence_markers(&entry.intent),
+                                        out_s
                                     ));
                                 }
                                 if let Some(f) = value.get("file").and_then(|v| v.as_str()) {
@@ -6629,8 +6780,10 @@ fn format_file_context_lines(items: &[Value]) -> Option<String> {
     let mut lines = Vec::new();
     for item in items {
         let h = item.get("h").and_then(|v| v.as_str())?;
-        let name = item.get("name").and_then(|v| v.as_str())?;
-        let path = item.get("path").and_then(|v| v.as_str())?;
+        let name_raw = item.get("name").and_then(|v| v.as_str())?;
+        let path_raw = item.get("path").and_then(|v| v.as_str())?;
+        let name = neutralize_evidence_markers(&name_raw.replace(['\r', '\n'], " "));
+        let path = neutralize_evidence_markers(&path_raw.replace(['\r', '\n'], " "));
         let is_dir = item
             .get("is_dir")
             .and_then(|v| v.as_bool())
@@ -6660,7 +6813,7 @@ fn format_file_context_lines(items: &[Value]) -> Option<String> {
         }
         block.push_str(&line);
     }
-    Some(block)
+    Some(wrap_evidence(&block))
 }
 
 fn artifact_summary_info(state: &RunState, art_id: &str) -> (String, u64) {
@@ -7064,6 +7217,26 @@ impl RingRuntime {
         Ok((section, preferred_dest))
     }
 
+    /// Pinned Phase-1 slots only ever consume untainted matching `project_folder` defaults
+    /// (`C5-09`: arbitrary saved `fact`/`preference` memory rows are excluded).
+    fn load_pinned_slot_memory(
+        &self,
+        user_id: &str,
+        prompt: &str,
+    ) -> RingResult<(Option<String>, Option<String>)> {
+        let mems: Vec<(String, String, String)> =
+            retrieve_top_memory_rows(&self.store, user_id, prompt, 5)?
+                .into_iter()
+                .filter(|(kind, _, _)| kind == "project_folder")
+                .collect();
+        if mems.is_empty() {
+            return Ok((None, None));
+        }
+        let section = format_memory_prompt_section(&mems);
+        let preferred_dest = matching_project_folder_dest(&mems, prompt, &self.roots);
+        Ok((Some(section), preferred_dest))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn call_verified_prose(
         &self,
@@ -7308,4 +7481,138 @@ fn substitute_and_check_docx_args(
         });
     }
     report
+}
+
+fn build_plan_slots(
+    instances: &[PlanInstanceMeta],
+    slots_state: &BTreeMap<String, BTreeMap<String, Value>>,
+    recipes: &[Recipe],
+    adhoc_recipes: &BTreeMap<String, Recipe>,
+    fallback_recipe_id: Option<&str>,
+) -> BTreeMap<String, BTreeMap<String, PlanSlotInfo>> {
+    let mut out = BTreeMap::new();
+    for inst in instances {
+        let rid = inst.recipe_id.as_deref().or_else(|| {
+            if inst.prefix == "a" {
+                fallback_recipe_id
+            } else {
+                None
+            }
+        });
+        let rec = rid.and_then(|id| {
+            recipes
+                .iter()
+                .find(|r| r.id == id)
+                .or_else(|| adhoc_recipes.get(id))
+        });
+        let state_map = slots_state.get(&inst.prefix);
+        let mut inst_slots = BTreeMap::new();
+        if let Some(r) = rec {
+            for (sname, sdef) in &r.slots {
+                let val = state_map
+                    .and_then(|m| m.get(sname))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                inst_slots.insert(
+                    sname.clone(),
+                    PlanSlotInfo {
+                        value: val,
+                        pin: sdef.pin.clone(),
+                        slot_type: sdef.slot_type.clone(),
+                        required: sdef.required,
+                    },
+                );
+            }
+        }
+        if let Some(m) = state_map {
+            for (sname, val) in m {
+                inst_slots
+                    .entry(sname.clone())
+                    .or_insert_with(|| PlanSlotInfo {
+                        value: val.clone(),
+                        pin: None,
+                        slot_type: "string".to_owned(),
+                        required: false,
+                    });
+            }
+        }
+        if !inst_slots.is_empty() {
+            out.insert(inst.prefix.clone(), inst_slots);
+        }
+    }
+    out
+}
+
+fn should_use_direct_delegation(
+    prompt: &str,
+    personas: &[RingBotPersona],
+    _recipes: &[Recipe],
+) -> bool {
+    let Some((first_bot, _)) = match_explicit_delegation(prompt, personas) else {
+        return false;
+    };
+    if crate::ring::router::has_external_destination(prompt) {
+        return false;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    for bot_id in eligible_delegation_bots(personas) {
+        if bot_id == first_bot {
+            continue;
+        }
+        let spaced = bot_id.replace('-', " ").to_ascii_lowercase();
+        let pname = personas
+            .iter()
+            .find(|p| p.id == bot_id)
+            .map(|p| p.name.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let matches_alias = [bot_id.to_ascii_lowercase(), spaced, pname]
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .any(|alias| {
+                lower.match_indices(&alias).any(|(idx, _)| {
+                    let before_ok = idx == 0
+                        || !lower[..idx]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric());
+                    let end = idx + alias.len();
+                    let after_ok = end == lower.len()
+                        || !lower[end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphanumeric());
+                    before_ok && after_ok
+                })
+            });
+        if matches_alias {
+            return false;
+        }
+    }
+    true
+}
+
+fn truncate_json_strings_for_summary(val: &Value, max_chars: usize) -> Value {
+    match val {
+        Value::String(s) => {
+            if s.chars().count() <= max_chars {
+                Value::String(s.clone())
+            } else {
+                let mut clipped: String = s.chars().take(max_chars).collect();
+                clipped.push_str("...");
+                Value::String(clipped)
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| truncate_json_strings_for_summary(v, max_chars))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), truncate_json_strings_for_summary(v, max_chars)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }

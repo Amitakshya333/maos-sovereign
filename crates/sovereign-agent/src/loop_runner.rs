@@ -791,10 +791,30 @@ pub async fn run_agent_loop(
                 }
 
                 let approval_id = format!("apr_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let mut approval_args = redact_value(&normalized_call.arguments).sanitized;
+                if normalized_call.name == "write_file" {
+                    if let Some(raw_path) = normalized_call
+                        .arguments
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                    {
+                        if resolve_confined_read_with_deny(
+                            &tools.workspace_root,
+                            &tools.deny_roots,
+                            raw_path,
+                        )
+                        .is_ok()
+                        {
+                            if let Some(obj) = approval_args.as_object_mut() {
+                                obj.insert("exists".to_owned(), serde_json::Value::Bool(true));
+                            }
+                        }
+                    }
+                }
                 let req = ApprovalRequest {
                     id: approval_id.clone(),
                     tool: normalized_call.name.clone(),
-                    args: redact_value(&normalized_call.arguments).sanitized,
+                    args: approval_args,
                     risk: risk.to_owned(),
                 };
                 let rx = match approvals.register_request(req.clone()) {

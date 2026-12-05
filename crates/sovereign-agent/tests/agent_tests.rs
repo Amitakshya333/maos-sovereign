@@ -2538,3 +2538,70 @@ async fn verify_calculation_rejects_oversized_csv_file_over_10_mib() {
         reply.content
     );
 }
+
+#[tokio::test]
+async fn legacy_write_file_flags_exists_and_refuses_silent_overwrite() {
+    let mut tmp = TempDirGuard::new("write_no_overwrite");
+    let (deps, audit, _) = setup_deps(&mut tmp);
+    let target = deps.workspace_root.join("notes.md");
+    fs::write(&target, b"ORIGINAL_DATA").unwrap();
+
+    let llm = ScriptedLlm::from_responses(vec![
+        CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_overwrite".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({
+                    "path": "notes.md",
+                    "content": "WIPED"
+                }),
+            }],
+            model: "mock".into(),
+            finish_reason: Some("tool_calls".into()),
+        },
+        CompletionResponse {
+            content: "could not overwrite existing file".into(),
+            tool_calls: Vec::new(),
+            model: "mock".into(),
+            finish_reason: Some("stop".into()),
+        },
+    ]);
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let approver = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(run_agent_loop(
+        AgentRunConfig::new(AgentPersona::default(), "Write notes.md"),
+        llm.clone(),
+        deps,
+        approvals,
+        Arc::new(SafetyAuditSink(Arc::clone(&audit))),
+        tx,
+        CancelSignal::new(),
+    ));
+
+    let mut saw_exists = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ApprovalRequired(req) => {
+                saw_exists = req.args.get("exists") == Some(&serde_json::json!(true));
+                approver.resolve(&req.id, true).unwrap();
+            }
+            AgentEvent::Error { code, message } => panic!("unexpected error {code}: {message}"),
+            _ => {}
+        }
+    }
+    h.await.unwrap();
+
+    assert!(saw_exists, "ApprovalRequest must include exists: true");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ORIGINAL_DATA");
+    let msgs = llm.seen_messages.lock().unwrap();
+    let reply = msgs[1].iter().find(|m| m.tool_call_id.is_some()).unwrap();
+    assert!(
+        reply.content.contains(r#""ok":false"#)
+            && reply.content.to_ascii_lowercase().contains("exists"),
+        "expected exists refusal, got: {}",
+        reply.content
+    );
+}

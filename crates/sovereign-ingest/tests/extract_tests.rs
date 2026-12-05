@@ -384,6 +384,36 @@ fn unsupported_extension_is_an_error() {
 }
 
 #[test]
+fn docx_rejects_oversized_document_xml_read() {
+    let big_para = para(&"X".repeat(2048));
+    let document = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            "{}",
+            r#"</w:body></w:document>"#,
+        ),
+        big_para,
+    );
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+    let bytes = stored_zip(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+    ]);
+    let limits = ExtractLimits {
+        max_bytes: 512,
+        ..ExtractLimits::default()
+    };
+    let err = plain_pipeline()
+        .extract_document(&bytes, "bomb.docx", &limits)
+        .expect_err("oversized word/document.xml must be capped and rejected");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("limit"),
+        "{err}"
+    );
+}
+
+#[test]
 fn pdf_text_layer_is_returned() {
     let Some(dir) = pdfium_dir() else {
         eprintln!("skipping pdf_text_layer_is_returned: PDFium not configured");

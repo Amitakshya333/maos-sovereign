@@ -496,17 +496,7 @@ fn traverse_value(value: &Value, total_redacted: &mut usize) -> Value {
 
 fn redact_under_sensitive_key(v: &Value, total_redacted: &mut usize) -> Value {
     match v {
-        Value::String(s) => {
-            let res = redact_sensitive_string(s);
-            if res.redacted_count > 0 {
-                *total_redacted += res.redacted_count;
-                Value::String(res.sanitized)
-            } else {
-                *total_redacted += 1;
-                Value::String(REDACTED_MARKER.to_string())
-            }
-        }
-        Value::Number(_) | Value::Bool(_) | Value::Null => {
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {
             *total_redacted += 1;
             Value::String(REDACTED_MARKER.to_string())
         }
@@ -609,7 +599,8 @@ mod tests {
                 "apiKey": "sk-proj-supersecretkey12345678901234",
                 "model": "qwen2.5-coder",
                 "headers": {
-                    "Authorization": "Bearer auth_secret_token_123456789"
+                    "Authorization": "Bearer auth_secret_token_123456789",
+                    "X-Custom-Auth": "Bearer auth_secret_token_123456789"
                 }
             },
             "credentials": {
@@ -627,6 +618,10 @@ mod tests {
         assert_eq!(res.sanitized["params"]["model"], "qwen2.5-coder");
         assert_eq!(
             res.sanitized["params"]["headers"]["Authorization"],
+            REDACTED_MARKER
+        );
+        assert_eq!(
+            res.sanitized["params"]["headers"]["X-Custom-Auth"],
             "Bearer [REDACTED]"
         );
         assert_eq!(res.sanitized["credentials"]["password"], REDACTED_MARKER);
@@ -662,5 +657,23 @@ mod tests {
         assert!(!res3.sanitized.contains("CamelSecret1"));
         assert!(!res3.sanitized.contains("CamelTok2"));
         assert_eq!(res3.sanitized, "dbPassword=[REDACTED] myToken=[REDACTED]");
+    }
+
+    #[test]
+    fn redacts_full_scalar_under_sensitive_key_even_when_inline_pattern_matches() {
+        let payload = serde_json::json!({
+            "password": "Real! token=abc",
+            "credentials": {
+                "api_key": "prefix_secret Bearer tok_1234567890",
+                "authorization": "CustomRawSecret password=foo"
+            }
+        });
+        let res = redact_value(&payload);
+        assert_eq!(res.sanitized["password"], REDACTED_MARKER);
+        assert_eq!(res.sanitized["credentials"]["api_key"], REDACTED_MARKER);
+        assert_eq!(
+            res.sanitized["credentials"]["authorization"],
+            REDACTED_MARKER
+        );
     }
 }

@@ -353,15 +353,17 @@ impl OpenAiCompatClient {
         }
 
         let mut byte_stream = resp.bytes_stream();
-        let mut line_buf = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut assembler = OpenAiSseAssembler::default();
         let mut saw_done = false;
 
         while let Some(next_chunk) = byte_stream.next().await {
             let bytes = next_chunk.map_err(map_reqwest_err)?;
-            line_buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = line_buf.find('\n') {
-                let raw_line = line_buf[..pos].trim_end_matches('\r').to_owned();
+            line_buf.extend_from_slice(&bytes);
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line = String::from_utf8_lossy(&line_buf[..pos])
+                    .trim_end_matches('\r')
+                    .to_owned();
                 line_buf.drain(..=pos);
                 if process_sse_line(&raw_line, &mut assembler, tx.as_ref())? {
                     saw_done = true;
@@ -373,13 +375,18 @@ impl OpenAiCompatClient {
             }
         }
 
-        if !saw_done && !line_buf.trim().is_empty() {
-            let tail = line_buf.trim().to_owned();
-            let _ = process_sse_line(&tail, &mut assembler, tx.as_ref())?;
+        if !saw_done && !line_buf.is_empty() {
+            let tail_decoded = String::from_utf8_lossy(&line_buf);
+            let tail = tail_decoded.trim();
+            if !tail.is_empty() {
+                let _ = process_sse_line(tail, &mut assembler, tx.as_ref())?;
+            }
         }
 
         if !assembler.saw_chunk() {
-            return self.complete(base_url, model, messages, opts).await;
+            return Err(SovereignError::Internal(
+                "SSE completion stream closed without producing any chunks".into(),
+            ));
         }
 
         let mut final_resp = assembler.finish(model)?;

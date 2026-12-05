@@ -10,7 +10,10 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+
+static FILE_OP_MUTEX: Mutex<()> = Mutex::new(());
 
 const HASH_BUF_BYTES: usize = 1024 * 1024;
 const MAX_READ_CAP_BYTES: u64 = 25 * 1024 * 1024;
@@ -474,6 +477,9 @@ fn apply_sync(
     force_cross: bool,
     op: &FileOp,
 ) -> RingResult<OpOutcome> {
+    let _op_guard = FILE_OP_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match op {
         FileOp::Mkdir { to, .. } => {
             let target_abs = roots.resolve_target_no_create(to)?;
@@ -604,6 +610,9 @@ fn undo_sync(
     force_cross: bool,
     op: &AppliedOp,
 ) -> RingResult<OpOutcome> {
+    let _op_guard = FILE_OP_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match op.op {
         OpKind::Move | OpKind::Rename => {
             let (Some(from), Some(to)) = (op.from.as_ref(), op.to.as_ref()) else {
@@ -901,10 +910,36 @@ fn copy_file_create_new(src: &Path, dst: &Path) -> RingResult<Option<OpOutcome>>
 
 pub(crate) fn move_file_primitive(src: &Path, dst: &Path, force_cross: bool) -> RingResult<()> {
     if !force_cross {
-        match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                #[cfg(windows)]
+                if let Ok(mut perms) = fs::metadata(src).map(|m| m.permissions()) {
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(src, perms);
+                    }
+                }
+                if let Err(e) = fs::remove_file(src) {
+                    let _ = fs::remove_file(dst);
+                    return Err(map_io_err("remove source after link", e));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return Err(RingError::io("destination already exists"));
+            }
             Err(e) if is_cross_device_error(&e) => {}
-            Err(e) => return Err(map_io_err("rename", e)),
+            Err(_) => {
+                if fs::symlink_metadata(dst).is_ok() {
+                    return Err(RingError::io("destination already exists"));
+                }
+                match fs::rename(src, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_cross_device_error(&e) => {}
+                    Err(e) => return Err(map_io_err("rename", e)),
+                }
+            }
         }
     }
 
@@ -1044,5 +1079,34 @@ fn metadata_to_file_meta(path: VPath, meta: &fs::Metadata) -> FileMeta {
         modified,
         modified_ns,
         is_dir,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_file_primitive_never_overwrites_existing_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_c5_18_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        fs::write(&src, b"NEW_SRC").unwrap();
+        fs::write(&dst, b"KEEP_DST").unwrap();
+
+        let err = move_file_primitive(&src, &dst, false)
+            .expect_err("move_file_primitive must refuse replacing existing dst");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "KEEP_DST");
+        assert_eq!(fs::read_to_string(&src).unwrap(), "NEW_SRC");
+        assert!(
+            err.message.to_ascii_lowercase().contains("exist"),
+            "{err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

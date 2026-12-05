@@ -5,7 +5,7 @@ use crate::ring::store::RingStore;
 use crate::ring::types::{
     now_utc_rfc3339, AppliedOp, ConflictPolicy, FileOp, FileOpPreviewItem, FileOpsCounts,
     FileOpsPreview, JournalId, JournalKind, JournalOpRow, JournalRow, JournalStatus, OpKind,
-    OpOutcome, OpStatus, PreviewConflict, RingError, RingResult, VPath,
+    OpOutcome, OpStatus, PreviewConflict, RingError, RingResult, VPath, RESERVED_WINDOWS_NAMES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,11 +19,6 @@ const MAX_PREVIEW_OPS: usize = 200;
 const MAX_NAME_BYTES: usize = 200;
 const MAX_RENAME_CHARS: usize = 120;
 pub const MAX_ARCHIVE_INPUT_BYTES: u64 = 500 * 1024 * 1024;
-
-const RESERVED_WINDOWS_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchOpKind {
@@ -551,8 +546,8 @@ pub async fn apply_batch_with_artifacts(
         }
 
         if let FileOp::Mkdir { .. } = &item.op {
-            match host.apply(&item.op).await? {
-                OpOutcome::Applied { .. } => {
+            match host.apply(&item.op).await {
+                Ok(OpOutcome::Applied { .. }) => {
                     store.update_op_status(
                         &batch.journal_id,
                         idx,
@@ -563,7 +558,7 @@ pub async fn apply_batch_with_artifacts(
                     )?;
                     dirs_created += 1;
                 }
-                OpOutcome::Conflict { reason } | OpOutcome::UndoConflict { reason } => {
+                Ok(OpOutcome::Conflict { reason }) | Ok(OpOutcome::UndoConflict { reason }) => {
                     store.update_op_status(
                         &batch.journal_id,
                         idx,
@@ -574,7 +569,7 @@ pub async fn apply_batch_with_artifacts(
                     )?;
                     failed.push(OpFailure { idx, reason });
                 }
-                OpOutcome::Failed { reason, .. } => {
+                Ok(OpOutcome::Failed { reason, .. }) => {
                     store.update_op_status(
                         &batch.journal_id,
                         idx,
@@ -584,16 +579,68 @@ pub async fn apply_batch_with_artifacts(
                         Some(&reason),
                     )?;
                     failed.push(OpFailure { idx, reason });
+                }
+                Err(e) => {
+                    store.update_op_status(
+                        &batch.journal_id,
+                        idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some(e.code),
+                    )?;
+                    failed.push(OpFailure {
+                        idx,
+                        reason: e.message,
+                    });
                 }
             }
             continue;
         }
 
         if let FileOp::Archive { to, .. } = &item.op {
-            match host.apply(&item.op).await? {
-                OpOutcome::Applied { .. } => {
-                    let dst_meta = host.stat(to).await?;
-                    let dst_sha = host.hash(to).await?;
+            match host.apply(&item.op).await {
+                Ok(OpOutcome::Applied { .. }) => {
+                    let dst_meta = match host.stat(to).await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            store.update_op_status(
+                                &batch.journal_id,
+                                idx,
+                                OpStatus::Failed,
+                                None,
+                                None,
+                                Some(e.code),
+                            )?;
+                            failed.push(OpFailure {
+                                idx,
+                                reason: e.message,
+                            });
+                            archive_ok = false;
+                            abort_remaining_for_space = true;
+                            continue;
+                        }
+                    };
+                    let dst_sha = match host.hash(to).await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            store.update_op_status(
+                                &batch.journal_id,
+                                idx,
+                                OpStatus::Failed,
+                                None,
+                                None,
+                                Some(e.code),
+                            )?;
+                            failed.push(OpFailure {
+                                idx,
+                                reason: e.message,
+                            });
+                            archive_ok = false;
+                            abort_remaining_for_space = true;
+                            continue;
+                        }
+                    };
                     store.update_op_status(
                         &batch.journal_id,
                         idx,
@@ -609,9 +656,9 @@ pub async fn apply_batch_with_artifacts(
                         to: to.clone(),
                     });
                 }
-                OpOutcome::Conflict { reason }
-                | OpOutcome::UndoConflict { reason }
-                | OpOutcome::Failed { reason, .. } => {
+                Ok(OpOutcome::Conflict { reason })
+                | Ok(OpOutcome::UndoConflict { reason })
+                | Ok(OpOutcome::Failed { reason, .. }) => {
                     store.update_op_status(
                         &batch.journal_id,
                         idx,
@@ -621,6 +668,22 @@ pub async fn apply_batch_with_artifacts(
                         Some(&reason),
                     )?;
                     failed.push(OpFailure { idx, reason });
+                    archive_ok = false;
+                    abort_remaining_for_space = true;
+                }
+                Err(e) => {
+                    store.update_op_status(
+                        &batch.journal_id,
+                        idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some(e.code),
+                    )?;
+                    failed.push(OpFailure {
+                        idx,
+                        reason: e.message,
+                    });
                     archive_ok = false;
                     abort_remaining_for_space = true;
                 }
@@ -669,7 +732,24 @@ pub async fn apply_batch_with_artifacts(
                 continue;
             }
         }
-        let current_meta = host.stat(from_vp).await?;
+        let current_meta = match host.stat(from_vp).await {
+            Ok(m) => m,
+            Err(e) => {
+                store.update_op_status(
+                    &batch.journal_id,
+                    idx,
+                    OpStatus::Failed,
+                    None,
+                    None,
+                    Some(e.code),
+                )?;
+                failed.push(OpFailure {
+                    idx,
+                    reason: e.message,
+                });
+                continue;
+            }
+        };
         let changed = match current_meta {
             None => true,
             Some(meta) => {
@@ -697,11 +777,37 @@ pub async fn apply_batch_with_artifacts(
             continue;
         }
 
-        let sha256 = host.hash(from_vp).await?;
+        let sha256 = match host.hash(from_vp).await {
+            Ok(h) => h,
+            Err(e) => {
+                store.update_op_status(
+                    &batch.journal_id,
+                    idx,
+                    OpStatus::Failed,
+                    None,
+                    None,
+                    Some(e.code),
+                )?;
+                failed.push(OpFailure {
+                    idx,
+                    reason: e.message,
+                });
+                continue;
+            }
+        };
+        // Persist computed size + SHA-256 onto Pending row before host.apply (C5-16 crash recovery).
+        store.update_op_status(
+            &batch.journal_id,
+            idx,
+            OpStatus::Pending,
+            item.expected_size,
+            Some(&sha256),
+            None,
+        )?;
         let op_with_hash = with_sha256(&item.op, sha256.clone());
 
-        match host.apply(&op_with_hash).await? {
-            OpOutcome::Applied { .. } => {
+        match host.apply(&op_with_hash).await {
+            Ok(OpOutcome::Applied { .. }) => {
                 store.update_op_status(
                     &batch.journal_id,
                     idx,
@@ -720,7 +826,7 @@ pub async fn apply_batch_with_artifacts(
                     }
                 }
             }
-            OpOutcome::Conflict { reason } | OpOutcome::UndoConflict { reason } => {
+            Ok(OpOutcome::Conflict { reason } | OpOutcome::UndoConflict { reason }) => {
                 store.update_op_status(
                     &batch.journal_id,
                     idx,
@@ -731,7 +837,7 @@ pub async fn apply_batch_with_artifacts(
                 )?;
                 failed.push(OpFailure { idx, reason });
             }
-            OpOutcome::Failed { reason, .. } => {
+            Ok(OpOutcome::Failed { reason, .. }) => {
                 store.update_op_status(
                     &batch.journal_id,
                     idx,
@@ -744,6 +850,20 @@ pub async fn apply_batch_with_artifacts(
                     abort_remaining_for_space = true;
                 }
                 failed.push(OpFailure { idx, reason });
+            }
+            Err(e) => {
+                store.update_op_status(
+                    &batch.journal_id,
+                    idx,
+                    OpStatus::Failed,
+                    item.expected_size,
+                    Some(&sha256),
+                    Some(e.code),
+                )?;
+                failed.push(OpFailure {
+                    idx,
+                    reason: e.message,
+                });
             }
         }
     }
@@ -896,240 +1016,15 @@ pub async fn reconcile_after_crash(
                 continue;
             }
 
-            match op.op {
-                OpKind::Mkdir => {
-                    let exists_dir = match op.dst_vpath.as_ref() {
-                        Some(vp) => host.stat(vp).await?.map(|m| m.is_dir).unwrap_or(false),
-                        None => false,
-                    };
-                    if exists_dir {
-                        store.update_op_status(
-                            &journal.journal_id,
-                            op.idx,
-                            OpStatus::Done,
-                            None,
-                            None,
-                            None,
-                        )?;
-                    } else {
+            match reconcile_one_pending_op(host, store, quarantine_dir, &journal.journal_id, op)
+                .await
+            {
+                Ok(op_failed) => {
+                    if op_failed {
                         any_failed = true;
-                        store.update_op_status(
-                            &journal.journal_id,
-                            op.idx,
-                            OpStatus::Failed,
-                            None,
-                            None,
-                            Some("interrupted"),
-                        )?;
                     }
                 }
-                OpKind::Move | OpKind::Rename | OpKind::Copy => {
-                    let (Some(src_vp), Some(dst_vp)) =
-                        (op.src_vpath.as_ref(), op.dst_vpath.as_ref())
-                    else {
-                        any_failed = true;
-                        store.update_op_status(
-                            &journal.journal_id,
-                            op.idx,
-                            OpStatus::Failed,
-                            None,
-                            None,
-                            Some("missing"),
-                        )?;
-                        continue;
-                    };
-                    let src_meta = host.stat(src_vp).await?;
-                    let dst_meta = host.stat(dst_vp).await?;
-
-                    match (src_meta, dst_meta) {
-                        (Some(_), None) => {
-                            any_failed = true;
-                            store.update_op_status(
-                                &journal.journal_id,
-                                op.idx,
-                                OpStatus::Failed,
-                                None,
-                                None,
-                                Some("interrupted"),
-                            )?;
-                        }
-                        (None, Some(dm)) => {
-                            let dst_hash = host.hash(dst_vp).await?;
-                            let size_ok = op.size_bytes.map(|s| s == dm.size).unwrap_or(true);
-                            let hash_ok = op.sha256.as_deref() == Some(dst_hash.as_str());
-                            if size_ok && hash_ok {
-                                store.update_op_status(
-                                    &journal.journal_id,
-                                    op.idx,
-                                    OpStatus::Done,
-                                    Some(dm.size),
-                                    Some(&dst_hash),
-                                    None,
-                                )?;
-                            } else {
-                                any_failed = true;
-                                store.update_op_status(
-                                    &journal.journal_id,
-                                    op.idx,
-                                    OpStatus::Failed,
-                                    None,
-                                    None,
-                                    Some("checksum_mismatch"),
-                                )?;
-                            }
-                        }
-                        (Some(_), Some(_)) => {
-                            any_failed = true;
-                            let dst_hash = host.hash(dst_vp).await?;
-                            let matches_journal = op.sha256.as_deref() == Some(dst_hash.as_str());
-
-                            // Remove partial destination so source remains canonical (A6).
-                            if let Some(abs_dst) = op.dst.as_deref() {
-                                let p = PathBuf::from(abs_dst);
-                                let _ =
-                                    tokio::task::spawn_blocking(move || std::fs::remove_file(p))
-                                        .await;
-                            } else {
-                                let _ = host
-                                    .apply(&FileOp::Trash {
-                                        idx: op.idx,
-                                        journal_id: format!("{}_reconcile", journal.journal_id),
-                                        from: dst_vp.clone(),
-                                        sha256: Some(dst_hash),
-                                    })
-                                    .await;
-                            }
-
-                            let err_code = if matches_journal {
-                                "interrupted_after_copy"
-                            } else {
-                                "interrupted"
-                            };
-                            store.update_op_status(
-                                &journal.journal_id,
-                                op.idx,
-                                OpStatus::Failed,
-                                None,
-                                None,
-                                Some(err_code),
-                            )?;
-                        }
-                        (None, None) => {
-                            any_failed = true;
-                            store.update_op_status(
-                                &journal.journal_id,
-                                op.idx,
-                                OpStatus::Failed,
-                                None,
-                                None,
-                                Some("missing"),
-                            )?;
-                        }
-                    }
-                }
-                OpKind::Trash => {
-                    let Some(src_vp) = op.src_vpath.as_ref() else {
-                        any_failed = true;
-                        store.update_op_status(
-                            &journal.journal_id,
-                            op.idx,
-                            OpStatus::Failed,
-                            None,
-                            None,
-                            Some("missing"),
-                        )?;
-                        continue;
-                    };
-                    let src_exists = host.stat(src_vp).await?.is_some();
-                    let file_name = src_vp.file_name().unwrap_or("");
-                    let q_path = op.dst.as_deref().map(PathBuf::from).unwrap_or_else(|| {
-                        quarantine_dir
-                            .join(&journal.journal_id)
-                            .join(format!("{}__{file_name}", op.idx))
-                    });
-                    let q_check = q_path.clone();
-                    let dst_info = tokio::task::spawn_blocking(
-                        move || -> RingResult<Option<(u64, String)>> {
-                            let Ok(meta) = std::fs::symlink_metadata(&q_check) else {
-                                return Ok(None);
-                            };
-                            let h = sha256_file(&q_check)?;
-                            Ok(Some((meta.len(), h)))
-                        },
-                    )
-                    .await
-                    .map_err(|e| RingError::internal(format!("reconcile join error: {e}")))??;
-
-                    match (src_exists, dst_info) {
-                        (true, None) => {
-                            any_failed = true;
-                            store.update_op_status(
-                                &journal.journal_id,
-                                op.idx,
-                                OpStatus::Failed,
-                                None,
-                                None,
-                                Some("interrupted"),
-                            )?;
-                        }
-                        (false, Some((dsize, dhash))) => {
-                            let size_ok = op.size_bytes.map(|s| s == dsize).unwrap_or(true);
-                            let hash_ok = op.sha256.as_deref() == Some(dhash.as_str());
-                            if size_ok && hash_ok {
-                                store.update_op_status(
-                                    &journal.journal_id,
-                                    op.idx,
-                                    OpStatus::Done,
-                                    Some(dsize),
-                                    Some(&dhash),
-                                    None,
-                                )?;
-                            } else {
-                                any_failed = true;
-                                store.update_op_status(
-                                    &journal.journal_id,
-                                    op.idx,
-                                    OpStatus::Failed,
-                                    None,
-                                    None,
-                                    Some("checksum_mismatch"),
-                                )?;
-                            }
-                        }
-                        (true, Some((_, dhash))) => {
-                            any_failed = true;
-                            let matches_journal = op.sha256.as_deref() == Some(dhash.as_str());
-                            let q_rm = q_path.clone();
-                            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(q_rm))
-                                .await;
-                            let err_code = if matches_journal {
-                                "interrupted_after_copy"
-                            } else {
-                                "interrupted"
-                            };
-                            store.update_op_status(
-                                &journal.journal_id,
-                                op.idx,
-                                OpStatus::Failed,
-                                None,
-                                None,
-                                Some(err_code),
-                            )?;
-                        }
-                        (false, None) => {
-                            any_failed = true;
-                            store.update_op_status(
-                                &journal.journal_id,
-                                op.idx,
-                                OpStatus::Failed,
-                                None,
-                                None,
-                                Some("missing"),
-                            )?;
-                        }
-                    }
-                }
-                OpKind::Archive | OpKind::Restore => {
+                Err(err) => {
                     any_failed = true;
                     store.update_op_status(
                         &journal.journal_id,
@@ -1137,7 +1032,7 @@ pub async fn reconcile_after_crash(
                         OpStatus::Failed,
                         None,
                         None,
-                        Some("interrupted"),
+                        Some(err.code),
                     )?;
                 }
             }
@@ -1153,6 +1048,291 @@ pub async fn reconcile_after_crash(
     }
 
     Ok(reconciled_count)
+}
+
+async fn reconcile_one_pending_op(
+    host: &dyn FileHost,
+    store: &RingStore,
+    quarantine_dir: &Path,
+    journal_id: &str,
+    op: &JournalOpRow,
+) -> RingResult<bool> {
+    let mut failed = false;
+    match op.op {
+        OpKind::Mkdir => {
+            let exists_dir = match op.dst_vpath.as_ref() {
+                Some(vp) => host.stat(vp).await?.map(|m| m.is_dir).unwrap_or(false),
+                None => false,
+            };
+            if exists_dir {
+                store.update_op_status(journal_id, op.idx, OpStatus::Done, None, None, None)?;
+            } else {
+                failed = true;
+                store.update_op_status(
+                    journal_id,
+                    op.idx,
+                    OpStatus::Failed,
+                    None,
+                    None,
+                    Some("interrupted"),
+                )?;
+            }
+        }
+        OpKind::Move | OpKind::Rename | OpKind::Copy => {
+            let (Some(src_vp), Some(dst_vp)) = (op.src_vpath.as_ref(), op.dst_vpath.as_ref())
+            else {
+                store.update_op_status(
+                    journal_id,
+                    op.idx,
+                    OpStatus::Failed,
+                    None,
+                    None,
+                    Some("missing"),
+                )?;
+                return Ok(true);
+            };
+            // `artifact:/` is an in-memory registry rather than a FileHost root (C3-06).
+            if op.op == OpKind::Copy && src_vp.root() == "artifact" {
+                match host.stat(dst_vp).await? {
+                    Some(dm) => {
+                        let dst_hash = host.hash(dst_vp).await?;
+                        let size_ok = op.size_bytes.map(|s| s == dm.size).unwrap_or(true);
+                        let hash_ok = op.sha256.as_deref() == Some(dst_hash.as_str());
+                        if size_ok && hash_ok {
+                            store.update_op_status(
+                                journal_id,
+                                op.idx,
+                                OpStatus::Done,
+                                Some(dm.size),
+                                Some(&dst_hash),
+                                None,
+                            )?;
+                        } else {
+                            failed = true;
+                            store.update_op_status(
+                                journal_id,
+                                op.idx,
+                                OpStatus::Failed,
+                                None,
+                                None,
+                                Some("checksum_mismatch"),
+                            )?;
+                        }
+                    }
+                    None => {
+                        failed = true;
+                        store.update_op_status(
+                            journal_id,
+                            op.idx,
+                            OpStatus::Failed,
+                            None,
+                            None,
+                            Some("interrupted"),
+                        )?;
+                    }
+                }
+                return Ok(failed);
+            }
+
+            let src_meta = host.stat(src_vp).await?;
+            let dst_meta = host.stat(dst_vp).await?;
+
+            match (src_meta, dst_meta) {
+                (Some(_), None) => {
+                    failed = true;
+                    store.update_op_status(
+                        journal_id,
+                        op.idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some("interrupted"),
+                    )?;
+                }
+                (None, Some(dm)) => {
+                    let dst_hash = host.hash(dst_vp).await?;
+                    let size_ok = op.size_bytes.map(|s| s == dm.size).unwrap_or(true);
+                    let hash_ok = op.sha256.as_deref() == Some(dst_hash.as_str());
+                    if size_ok && hash_ok {
+                        store.update_op_status(
+                            journal_id,
+                            op.idx,
+                            OpStatus::Done,
+                            Some(dm.size),
+                            Some(&dst_hash),
+                            None,
+                        )?;
+                    } else {
+                        failed = true;
+                        store.update_op_status(
+                            journal_id,
+                            op.idx,
+                            OpStatus::Failed,
+                            None,
+                            None,
+                            Some("checksum_mismatch"),
+                        )?;
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    failed = true;
+                    let dst_hash = host.hash(dst_vp).await?;
+                    let matches_journal = op.sha256.as_deref() == Some(dst_hash.as_str());
+
+                    // Remove partial destination so source remains canonical (A6).
+                    if let Some(abs_dst) = op.dst.as_deref() {
+                        let p = PathBuf::from(abs_dst);
+                        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(p)).await;
+                    } else {
+                        let _ = host
+                            .apply(&FileOp::Trash {
+                                idx: op.idx,
+                                journal_id: format!("{journal_id}_reconcile"),
+                                from: dst_vp.clone(),
+                                sha256: Some(dst_hash),
+                            })
+                            .await;
+                    }
+
+                    let err_code = if matches_journal {
+                        "interrupted_after_copy"
+                    } else {
+                        "interrupted"
+                    };
+                    store.update_op_status(
+                        journal_id,
+                        op.idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some(err_code),
+                    )?;
+                }
+                (None, None) => {
+                    failed = true;
+                    store.update_op_status(
+                        journal_id,
+                        op.idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some("missing"),
+                    )?;
+                }
+            }
+        }
+        OpKind::Trash => {
+            let Some(src_vp) = op.src_vpath.as_ref() else {
+                store.update_op_status(
+                    journal_id,
+                    op.idx,
+                    OpStatus::Failed,
+                    None,
+                    None,
+                    Some("missing"),
+                )?;
+                return Ok(true);
+            };
+            let src_exists = host.stat(src_vp).await?.is_some();
+            let file_name = src_vp.file_name().unwrap_or("");
+            let q_path = op.dst.as_deref().map(PathBuf::from).unwrap_or_else(|| {
+                quarantine_dir
+                    .join(journal_id)
+                    .join(format!("{}__{file_name}", op.idx))
+            });
+            let q_check = q_path.clone();
+            let dst_info =
+                tokio::task::spawn_blocking(move || -> RingResult<Option<(u64, String)>> {
+                    let Ok(meta) = std::fs::symlink_metadata(&q_check) else {
+                        return Ok(None);
+                    };
+                    let h = sha256_file(&q_check)?;
+                    Ok(Some((meta.len(), h)))
+                })
+                .await
+                .map_err(|e| RingError::internal(format!("reconcile join error: {e}")))??;
+
+            match (src_exists, dst_info) {
+                (true, None) => {
+                    failed = true;
+                    store.update_op_status(
+                        journal_id,
+                        op.idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some("interrupted"),
+                    )?;
+                }
+                (false, Some((dsize, dhash))) => {
+                    let size_ok = op.size_bytes.map(|s| s == dsize).unwrap_or(true);
+                    let hash_ok = op.sha256.as_deref() == Some(dhash.as_str());
+                    if size_ok && hash_ok {
+                        store.update_op_status(
+                            journal_id,
+                            op.idx,
+                            OpStatus::Done,
+                            Some(dsize),
+                            Some(&dhash),
+                            None,
+                        )?;
+                    } else {
+                        failed = true;
+                        store.update_op_status(
+                            journal_id,
+                            op.idx,
+                            OpStatus::Failed,
+                            None,
+                            None,
+                            Some("checksum_mismatch"),
+                        )?;
+                    }
+                }
+                (true, Some((_, dhash))) => {
+                    failed = true;
+                    let matches_journal = op.sha256.as_deref() == Some(dhash.as_str());
+                    let q_rm = q_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(q_rm)).await;
+                    let err_code = if matches_journal {
+                        "interrupted_after_copy"
+                    } else {
+                        "interrupted"
+                    };
+                    store.update_op_status(
+                        journal_id,
+                        op.idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some(err_code),
+                    )?;
+                }
+                (false, None) => {
+                    failed = true;
+                    store.update_op_status(
+                        journal_id,
+                        op.idx,
+                        OpStatus::Failed,
+                        None,
+                        None,
+                        Some("missing"),
+                    )?;
+                }
+            }
+        }
+        OpKind::Archive | OpKind::Restore => {
+            failed = true;
+            store.update_op_status(
+                journal_id,
+                op.idx,
+                OpStatus::Failed,
+                None,
+                None,
+                Some("interrupted"),
+            )?;
+        }
+    }
+    Ok(failed)
 }
 
 pub async fn purge_expired(

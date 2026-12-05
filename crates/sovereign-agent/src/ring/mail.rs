@@ -365,12 +365,9 @@ pub fn parse_strict_email_address(raw: &str) -> RingResult<(String, String)> {
         || local.starts_with('.')
         || local.ends_with('.')
         || local.contains("..")
-        || local.bytes().any(|b| {
-            matches!(
-                b,
-                b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'\\' | b',' | b';' | b':' | b'"'
-            )
-        })
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
     {
         return Err(RingError::invalid_input(format!(
             "invalid local part in email address '{trimmed}'"
@@ -462,12 +459,30 @@ pub fn strip_html_to_text(html: &str) -> String {
     lines.join("\n")
 }
 
-pub fn wrap_evidence(text: &str) -> String {
-    format!("{EVIDENCE_PREFIX}\n{text}\n{EVIDENCE_SUFFIX}")
+/// Neutralize embedded evidence fence strings inside untrusted text before wrapping.
+pub fn neutralize_evidence_markers(text: &str) -> String {
+    text.replace(EVIDENCE_PREFIX, "[escaped-evidence-start]")
+        .replace(EVIDENCE_SUFFIX, "[escaped-evidence-end]")
+        .replace("--- EVIDENCE DATA", "--- escaped evidence data")
+        .replace("--- END EVIDENCE DATA", "--- escaped end evidence")
 }
 
-fn is_wrapped_evidence(text: &str) -> bool {
-    text.starts_with(EVIDENCE_PREFIX) && text.ends_with(EVIDENCE_SUFFIX)
+pub fn wrap_evidence(text: &str) -> String {
+    let safe = neutralize_evidence_markers(text);
+    format!("{EVIDENCE_PREFIX}\n{safe}\n{EVIDENCE_SUFFIX}")
+}
+
+pub fn is_wrapped_evidence(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(EVIDENCE_PREFIX) else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(EVIDENCE_SUFFIX) else {
+        return false;
+    };
+    !inner.contains(EVIDENCE_PREFIX)
+        && !inner.contains(EVIDENCE_SUFFIX)
+        && !inner.contains("--- EVIDENCE DATA")
+        && !inner.contains("--- END EVIDENCE DATA")
 }
 
 /// Recursively wrap untrusted email fields (`from`, `subject`, `snippet`) in context JSON
