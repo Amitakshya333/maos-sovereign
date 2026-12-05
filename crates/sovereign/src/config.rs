@@ -326,13 +326,17 @@ impl SovereignConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let cfg_candidate = cli_config
-            .map(|p| make_absolute(&cwd, p))
-            .or_else(|| env_cfg.map(|p| make_absolute(&cwd, &p)))
-            .or_else(|| {
-                let local = cwd.join("sovereign.toml");
-                local.is_file().then_some(local)
-            });
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let cfg_candidate = select_config_path(
+            cli_config,
+            env_cfg.as_deref(),
+            None,
+            platform_config_path().as_deref(),
+            exe_dir.as_deref(),
+            &cwd,
+        );
         if let Some(cfg_path) = cfg_candidate {
             if let Ok(text) = std::fs::read_to_string(&cfg_path) {
                 if let Ok(parsed) = toml::from_str::<RawConfig>(&text) {
@@ -376,44 +380,26 @@ impl SovereignConfig {
             SovereignError::Io(format!("failed to determine current directory: {e}"))
         })?;
 
-        let explicit_cfg = cli_config
-            .map(Path::to_path_buf)
-            .or_else(|| env_config.map(Path::to_path_buf));
-
-        let (config_path, raw) = match explicit_cfg {
-            Some(path) => {
-                let abs = make_absolute(&cwd, &path);
-                let text = std::fs::read_to_string(&abs).map_err(|e| {
-                    SovereignError::Io(format!("failed to read config '{}': {e}", abs.display()))
-                })?;
-                let parsed: RawConfig = toml::from_str(&text).map_err(|e| {
-                    SovereignError::InvalidInput(format!(
-                        "invalid TOML in config '{}': {e}",
-                        abs.display()
-                    ))
-                })?;
-                (Some(abs), parsed)
-            }
-            None => {
-                let local = cwd.join("sovereign.toml");
-                if local.is_file() {
-                    let text = std::fs::read_to_string(&local).map_err(|e| {
-                        SovereignError::Io(format!(
-                            "failed to read config '{}': {e}",
-                            local.display()
-                        ))
-                    })?;
-                    let parsed: RawConfig = toml::from_str(&text).map_err(|e| {
-                        SovereignError::InvalidInput(format!(
-                            "invalid TOML in config '{}': {e}",
-                            local.display()
-                        ))
-                    })?;
-                    (Some(local), parsed)
-                } else {
-                    (None, RawConfig::default())
-                }
-            }
+        let config_path = select_config_path(
+            cli_config,
+            env_config,
+            env_data_dir,
+            platform_config_path().as_deref(),
+            exe_dir,
+            &cwd,
+        );
+        let raw = if let Some(path) = config_path.as_deref() {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                SovereignError::Io(format!("failed to read config '{}': {e}", path.display()))
+            })?;
+            toml::from_str(&text).map_err(|e| {
+                SovereignError::InvalidInput(format!(
+                    "invalid TOML in config '{}': {e}",
+                    path.display()
+                ))
+            })?
+        } else {
+            RawConfig::default()
         };
 
         let base_dir = config_path
@@ -439,6 +425,11 @@ impl SovereignConfig {
         };
 
         let bind_host = non_empty_or(raw.server.bind_host, "127.0.0.1");
+        if !is_loopback_host_name(&bind_host) {
+            return Err(SovereignError::PolicyDenied(
+                "configuration rejected: bind_host must be localhost or a loopback IP (use --lan for explicit LAN access)".to_owned(),
+            ));
+        }
         let port = raw.server.port.unwrap_or(7341);
         let web_gui_dist = resolve_resource_dir(
             &base_dir,
@@ -516,6 +507,39 @@ impl SovereignConfig {
         };
 
         let ring = parse_and_validate_ring(&raw.ring, &base_dir, exe_dir, &data_dir)?;
+        let mut protected_paths = vec![
+            data_dir.clone(),
+            web_gui_dist.clone(),
+            bots_dir.clone(),
+            ring.recipes_dir.clone(),
+            templates_dir.clone(),
+        ];
+        protected_paths.extend(config_path.iter().cloned());
+        protected_paths.extend(exe_dir.map(Path::to_path_buf));
+        for anchor in [
+            cwd.as_path(),
+            config_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(&cwd),
+            exe_dir.unwrap_or(&cwd),
+        ] {
+            if let Some(git_dir) = find_git_metadata(anchor) {
+                if !protected_paths.contains(&git_dir) {
+                    protected_paths.push(git_dir);
+                }
+            }
+        }
+        if let Some(path) = protected_paths
+            .iter()
+            .find(|path| sovereign_agent::paths_overlap(&workspace_root, path))
+        {
+            return Err(SovereignError::PolicyDenied(format!(
+                "configuration rejected: workspace_root '{}' overlaps protected path '{}'",
+                workspace_root.display(),
+                path.display()
+            )));
+        }
 
         Ok(Self {
             config_path,
@@ -653,6 +677,93 @@ fn resolve_default_data_dir_for(
             .join("maos-sovereign");
     }
     temp_dir.join("maos-sovereign")
+}
+
+fn config_search_paths(
+    cli_config: Option<&Path>,
+    env_config: Option<&Path>,
+    env_data_dir: Option<&str>,
+    user_config: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    paths.extend(
+        [cli_config, env_config]
+            .into_iter()
+            .flatten()
+            .map(|path| make_absolute(cwd, path)),
+    );
+    if let Some(dir) = env_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        paths.push(make_absolute(cwd, Path::new(dir)).join("sovereign.toml"));
+    }
+    if let Some(path) = user_config {
+        paths.push(make_absolute(cwd, path));
+    }
+    if let Some(dir) = exe_dir {
+        paths.push(make_absolute(dir, Path::new("sovereign.toml")));
+    }
+    paths.push(cwd.join("sovereign.toml"));
+    paths
+}
+
+fn select_config_path(
+    cli_config: Option<&Path>,
+    env_config: Option<&Path>,
+    env_data_dir: Option<&str>,
+    user_config: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let explicit = cli_config.is_some() || env_config.is_some();
+    let paths = config_search_paths(
+        cli_config,
+        env_config,
+        env_data_dir,
+        user_config,
+        exe_dir,
+        cwd,
+    );
+    if explicit {
+        paths.into_iter().next()
+    } else {
+        paths.into_iter().find(|path| path.is_file())
+    }
+}
+
+fn platform_config_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|value| !value.is_empty())
+                    .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
+            })?;
+        Some(base.join("MAOS-Sovereign").join("sovereign.toml"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config"))
+            })
+            .map(|base| base.join("maos-sovereign").join("sovereign.toml"))
+    }
+}
+
+pub(crate) fn find_git_metadata(anchor: &Path) -> Option<PathBuf> {
+    let mut dir = anchor;
+    loop {
+        let git = dir.join(".git");
+        if git.exists() {
+            return Some(git);
+        }
+        dir = dir.parent()?;
+    }
 }
 
 fn non_empty_or(opt: Option<String>, fallback: &str) -> String {
@@ -933,6 +1044,24 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
         None => None,
     };
 
+    if demo_server.is_some() {
+        if !is_loopback_host_name(&smtp_host) {
+            return Err(SovereignError::PolicyDenied(
+                "ring.mail.demo_server requires a loopback smtp_host".to_owned(),
+            ));
+        }
+        let api_host = extract_url_host(&mailpit_api).ok_or_else(|| {
+            SovereignError::InvalidInput(format!(
+                "invalid ring.mail.mailpit_api URL '{mailpit_api}'"
+            ))
+        })?;
+        if !is_loopback_host_name(&api_host) {
+            return Err(SovereignError::PolicyDenied(
+                "ring.mail.demo_server requires a loopback mailpit_api host".to_owned(),
+            ));
+        }
+    }
+
     Ok(RingMailConfig {
         enabled,
         smtp_host,
@@ -1007,6 +1136,135 @@ fn extract_url_host(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_discovery_candidates_follow_cli_env_data_user_exe_cwd_order() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_paths_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cwd = root.join("cwd");
+        let exe = root.join("bin");
+        let data = root.join("data");
+        let user = root.join("user-config").join("sovereign.toml");
+        let cli = root.join("cli.toml");
+        let env = root.join("env.toml");
+        let expected = vec![
+            cli.clone(),
+            env.clone(),
+            data.join("sovereign.toml"),
+            user.clone(),
+            exe.join("sovereign.toml"),
+            cwd.join("sovereign.toml"),
+        ];
+        assert_eq!(
+            config_search_paths(
+                Some(&cli),
+                Some(&env),
+                Some(data.to_str().unwrap()),
+                Some(&user),
+                Some(&exe),
+                &cwd,
+            ),
+            expected
+        );
+        for path in [
+            data.join("sovereign.toml"),
+            user.clone(),
+            exe.join("sovereign.toml"),
+            cwd.join("sovereign.toml"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "[server]\n").unwrap();
+        }
+        assert_eq!(
+            select_config_path(
+                None,
+                None,
+                Some(data.to_str().unwrap()),
+                Some(&user),
+                Some(&exe),
+                &cwd
+            ),
+            Some(data.join("sovereign.toml"))
+        );
+        assert_eq!(
+            select_config_path(None, None, None, Some(&user), Some(&exe), &cwd),
+            Some(user.clone())
+        );
+        assert_eq!(
+            select_config_path(None, None, None, None, Some(&exe), &cwd),
+            Some(exe.join("sovereign.toml"))
+        );
+        assert_eq!(
+            select_config_path(None, None, None, None, None, &cwd),
+            Some(cwd.join("sovereign.toml"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn config_rejects_non_loopback_bind_host() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_bind_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = root.join("sovereign.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\nbind_host = \"0.0.0.0\"\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("bind_host"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn config_rejects_workspace_overlapping_asset_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_assets_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("workspace/gui")).unwrap();
+        let cfg = root.join("sovereign.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nweb_gui_dist = \"./workspace/gui\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("workspace_root"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn demo_server_requires_both_hosts_to_be_loopback() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_mail_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("mailpit"), b"").unwrap();
+        for (smtp, api) in [("0.0.0.0", "127.0.0.1"), ("127.0.0.1", "0.0.0.0")] {
+            let cfg = root.join("sovereign.toml");
+            std::fs::write(
+                &cfg,
+                format!(
+                    "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"{smtp}\"\nsmtp_tls = \"starttls\"\nreader = \"none\"\nmailpit_api = \"http://{api}:8025\"\nallowed_host_cidrs = [\"0.0.0.0/0\", \"::/0\"]\n[ring.mail.demo_server]\nbin = \"./mailpit\"\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n"
+                ),
+            )
+            .unwrap();
+            let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+            assert!(err.to_string().contains("loopback"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn default_data_dir_resolves_per_platform_outside_repo() {

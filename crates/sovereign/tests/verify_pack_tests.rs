@@ -201,12 +201,19 @@ fn config_parses_optional_sha_and_size_fields_and_defaults_cleanly() {
     assert_eq!(minimal.embeddings_tokenizer_sha256, None);
     assert_eq!(minimal.embeddings_tokenizer_size_bytes, None);
 
-    // Repo sovereign.example.toml must parse all new SHA/size fields cleanly.
+    // The example must parse all new SHA/size fields with an isolated workspace.
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("sovereign.example.toml");
-    let example = SovereignConfig::load(Some(&example_path), Some(&data)).unwrap();
+    let example_cfg_path = tmp.path().join("example.toml");
+    let example_text = fs::read_to_string(example_path).unwrap();
+    fs::write(
+        &example_cfg_path,
+        example_text.replace("workspace_root = \".\"", "workspace_root = \"./workspace\""),
+    )
+    .unwrap();
+    let example = SovereignConfig::load(Some(&example_cfg_path), Some(&data)).unwrap();
     assert_eq!(
         example.pdfium_sha256.as_deref(),
         Some("b9324fe77556753e24443b8ff1d03b39a3aa01ccd6e56e7debb82922438e8965")
@@ -245,11 +252,12 @@ fn installed_exe_dir_fallback_resolves_resources_without_overriding_explicit() {
     fs::create_dir_all(exe_dir.join("bots")).unwrap();
     fs::create_dir_all(exe_dir.join("assets").join("templates")).unwrap();
     fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(run_dir.join("workspace")).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
 
     // Omitted resource paths fall back to <exe_dir>/{web-gui/dist, bots, assets/templates}.
     let omitted_cfg = run_dir.join("omitted.toml");
-    fs::write(&omitted_cfg, "[server]\nworkspace_root = \".\"\n").unwrap();
+    fs::write(&omitted_cfg, "[server]\nworkspace_root = \"./workspace\"\n").unwrap();
     let loaded =
         SovereignConfig::load_with_exe_dir(Some(&omitted_cfg), Some(&data_dir), Some(&exe_dir))
             .unwrap();
@@ -264,7 +272,7 @@ fn installed_exe_dir_fallback_resolves_resources_without_overriding_explicit() {
     let explicit_cfg = run_dir.join("explicit.toml");
     fs::write(
         &explicit_cfg,
-        "[server]\nworkspace_root = \".\"\nweb_gui_dist = \"./custom-dist\"\nbots_dir = \"./custom-bots\"\ntemplates_dir = \"./custom-tpl\"\n",
+        "[server]\nworkspace_root = \"./workspace\"\nweb_gui_dist = \"./custom-dist\"\nbots_dir = \"./custom-bots\"\ntemplates_dir = \"./custom-tpl\"\n",
     )
     .unwrap();
     let explicit =
@@ -285,6 +293,7 @@ async fn installed_sovereign_binary_uses_exe_dir_fallback_for_bots_and_web_gui()
     fs::create_dir_all(install_dir.join("bots")).unwrap();
     fs::create_dir_all(install_dir.join("assets").join("templates")).unwrap();
     fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(run_dir.join("workspace")).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
 
     fs::write(
@@ -306,7 +315,7 @@ async fn installed_sovereign_binary_uses_exe_dir_fallback_for_bots_and_web_gui()
     fs::copy(sovereign_bin(), &installed_exe).unwrap();
 
     let cfg_path = run_dir.join("sovereign.toml");
-    fs::write(&cfg_path, "[server]\nworkspace_root = \".\"\n").unwrap();
+    fs::write(&cfg_path, "[server]\nworkspace_root = \"./workspace\"\n").unwrap();
 
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();

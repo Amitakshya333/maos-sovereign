@@ -1,6 +1,6 @@
 use crate::audit::AuditStore;
 use crate::bots::{load_agent_personas, load_ring_bots, BotPublic};
-use crate::config::SovereignConfig;
+use crate::config::{find_git_metadata, SovereignConfig};
 use crate::ring_extract::RingExtract;
 use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::AppServices;
@@ -26,6 +26,7 @@ use sovereign_safety::default_mail_secret_path;
 use sovereign_sandbox::{sweep_stale_sandbox_state, SovereignSandbox};
 use sovereign_types::{ChatMessage, ModelRole, OcrEngine, Result, SovereignError, VisionClient};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -41,6 +42,45 @@ fn ensure_shared_ort_env() {
     if let Ok(env) = shared_ort_environment() {
         let _ = install_ocr_ort_environment(env.clone());
     }
+}
+
+fn ingest_deny_roots(data_dir: &Path, key_path: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![data_dir.to_path_buf()];
+    if let Some(parent) = key_path.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    roots
+}
+
+fn agent_deny_roots(cfg: &SovereignConfig, ingest_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = ingest_roots.to_vec();
+    roots.extend([
+        cfg.web_gui_dist.clone(),
+        cfg.bots_dir.clone(),
+        cfg.ring.recipes_dir.clone(),
+        cfg.templates_dir.clone(),
+    ]);
+    roots.extend(cfg.config_path.iter().cloned());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let cwd = std::env::current_dir().ok();
+    roots.extend(exe_dir.iter().cloned());
+    for anchor in [
+        cfg.config_path.as_deref().and_then(Path::parent),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(git_dir) = find_git_metadata(anchor) {
+            if !roots.contains(&git_dir) {
+                roots.push(git_dir);
+            }
+        }
+    }
+    roots
 }
 
 /// Open `<data_dir>/kb.sqlite` with `SqliteKbStore` and configured embedding paths.
@@ -178,15 +218,14 @@ pub fn build_app_services_with_ring_extractor(
         });
     }
 
-    let mut deny_roots = vec![cfg.data_dir.clone()];
-    if let Some(key_parent) = audit.key_path().parent() {
-        deny_roots.push(key_parent.to_path_buf());
-    }
+    let ingest_deny_roots = ingest_deny_roots(&cfg.data_dir, audit.key_path());
+    let deny_roots = agent_deny_roots(cfg, &ingest_deny_roots);
 
     let llm_runtime = build_gpu_coordinator(cfg);
     let vision = vision_client_from_llm(llm_runtime.as_ref());
     let pipeline = Arc::new(
-        build_ingest_pipeline_with_vision(cfg, vision.clone()).with_deny_roots(deny_roots.clone()),
+        build_ingest_pipeline_with_vision(cfg, vision.clone())
+            .with_deny_roots(ingest_deny_roots.clone()),
     );
     let personas = load_agent_personas(&cfg.bots_dir)?;
     let ring_bots = load_ring_bots(&cfg.bots_dir)?;
@@ -312,7 +351,7 @@ pub fn build_app_services_with_ring_extractor(
         };
         let extractor = ring_extractor.unwrap_or_else(|| {
             let no_vision_pipeline =
-                Arc::new(build_ingest_pipeline(cfg).with_deny_roots(deny_roots.clone()));
+                Arc::new(build_ingest_pipeline(cfg).with_deny_roots(ingest_deny_roots.clone()));
             Arc::new(RingExtract::new(no_vision_pipeline, vision)) as Arc<dyn DocExtractor>
         });
         Some(Arc::new(
@@ -514,5 +553,53 @@ fn build_optional_ocr(cfg: &SovereignConfig) -> Option<Arc<dyn OcrEngine>> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod deny_root_tests {
+    use super::*;
+
+    #[test]
+    fn agent_file_deny_roots_cover_assets_but_ingest_keeps_existing_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_deny_roots_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        for dir in [
+            "workspace",
+            "data",
+            "gui",
+            "bots",
+            "recipes",
+            "templates",
+            ".git",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let config_path = root.join("sovereign.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nweb_gui_dist = \"./gui\"\nbots_dir = \"./bots\"\ntemplates_dir = \"./templates\"\n[ring]\nrecipes_dir = \"./recipes\"\n",
+        )
+        .unwrap();
+        let cfg = SovereignConfig::load(Some(&config_path), None).unwrap();
+        let key_path = root.join("key").join("audit.key");
+        let ingest = ingest_deny_roots(&cfg.data_dir, &key_path);
+        let agent = agent_deny_roots(&cfg, &ingest);
+
+        for path in [
+            &cfg.web_gui_dist,
+            &cfg.bots_dir,
+            &cfg.ring.recipes_dir,
+            &cfg.templates_dir,
+        ] {
+            assert!(agent.contains(path));
+            assert!(!ingest.contains(path));
+        }
+        assert!(agent.contains(&config_path));
+        assert!(agent.contains(&root.join(".git")));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
