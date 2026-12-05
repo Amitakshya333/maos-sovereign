@@ -54,9 +54,24 @@ try {
         Acquire-GpuLock -LockPath $lockPath
         $locked = $true
     }
+    $extraCargoArgs = @()
+    if ([string]::IsNullOrWhiteSpace($env:ORT_LIB_LOCATION)) {
+        $ortLib = $null
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $ortCacheRoot = Join-Path $env:LOCALAPPDATA 'ort.pyke.io\dfbin'
+            if (Test-Path -LiteralPath $ortCacheRoot) {
+                $ortLib = Get-ChildItem -LiteralPath $ortCacheRoot -Recurse -Filter 'onnxruntime.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+        }
+        if ($ortLib) {
+            $env:ORT_LIB_LOCATION = $ortLib.DirectoryName
+        } elseif ($Scripted) {
+            $extraCargoArgs = @('--features', 'sovereign-kb/ort-load-dynamic')
+        }
+    }
     if (-not $SkipBuild) {
         Push-Location $repo
-        try { cargo build -p sovereign --tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+        try { cargo build -p sovereign --tests @extraCargoArgs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
         finally { Pop-Location }
     }
     $env:RING_EVAL_CONFIG = $Config
@@ -68,8 +83,8 @@ try {
     if ($MailpitBin) { $env:RING_EVAL_MAILPIT_BIN = $MailpitBin }
     Push-Location $repo
     try {
-        if ($Scripted) { cargo test -p sovereign --test ring_eval -- scripted --nocapture }
-        else { cargo test -p sovereign --test ring_eval -- live --ignored --nocapture --test-threads=1 }
+        if ($Scripted) { cargo test -p sovereign --test ring_eval @extraCargoArgs -- scripted --nocapture }
+        else { cargo test -p sovereign --test ring_eval @extraCargoArgs -- live --ignored --nocapture --test-threads=1 }
         $code = $LASTEXITCODE
     } finally { Pop-Location }
     exit $code

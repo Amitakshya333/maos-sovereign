@@ -34,13 +34,17 @@ case "$runs" in ''|*[!0-9]*) echo "--runs must be a positive integer" >&2; exit 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
 if [ "$scripted" -eq 0 ] && [ ! -f "$config" ]; then echo "config not found: $config" >&2; exit 2; fi
-if [ "$skip_build" -eq 0 ]; then cargo build -p sovereign --tests; fi
+extra_features=
+if [ -z "${ORT_LIB_LOCATION:-}" ] && [ "$scripted" -eq 1 ]; then
+  extra_features='--features sovereign-kb/ort-load-dynamic'
+fi
+if [ "$skip_build" -eq 0 ]; then cargo build -p sovereign --tests $extra_features; fi
 export RING_EVAL_CONFIG=$config RING_EVAL_FILTER=$filter RING_EVAL_RUNS=$runs
 export RING_EVAL_OUT=$csv_path RING_EVAL_ENFORCE=$enforce RING_EVAL_KEEP=$keep_data
 if [ -n "$mailpit_bin" ]; then export RING_EVAL_MAILPIT_BIN=$mailpit_bin; fi
 run_test() {
-  if [ "$scripted" -eq 1 ]; then cargo test -p sovereign --test ring_eval -- scripted --nocapture
-  else cargo test -p sovereign --test ring_eval -- live --ignored --nocapture --test-threads=1
+  if [ "$scripted" -eq 1 ]; then cargo test -p sovereign --test ring_eval $extra_features -- scripted --nocapture
+  else cargo test -p sovereign --test ring_eval $extra_features -- live --ignored --nocapture --test-threads=1
   fi
 }
 if [ "$scripted" -eq 1 ]; then run_test; exit $?; fi

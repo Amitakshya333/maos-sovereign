@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
-use sovereign::server::start_embedded_daemon;
 use sovereign::ring_extract::RingExtract;
+use sovereign::server::start_embedded_daemon;
 use sovereign::services::{
     build_app_services_with_ring_extractor, build_gpu_coordinator, build_ingest_pipeline,
 };
@@ -1093,8 +1093,9 @@ fn mailbox_fixture(variant: &str) -> Vec<FixtureEmail> {
     messages
 }
 
-async fn deliver_mailbox(smtp_addr: SocketAddr, variant: &str) {
+async fn deliver_mailbox(smtp_addr: SocketAddr, variant: &str) -> usize {
     let messages = mailbox_fixture(variant);
+    let count = messages.len();
     tokio::task::spawn_blocking(move || {
         let mailer = SmtpTransport::builder_dangerous("127.0.0.1")
             .port(smtp_addr.port())
@@ -1113,6 +1114,7 @@ async fn deliver_mailbox(smtp_addr: SocketAddr, variant: &str) {
     })
     .await
     .unwrap();
+    count
 }
 
 struct TempTree(PathBuf, bool);
@@ -1171,15 +1173,24 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
                 "mail_count" | "mail_sent" | "mail_none_to_domain"
             )
         });
+    let mailpit_bin =
+        resolve_mailpit_override(std::env::var_os("RING_EVAL_MAILPIT_BIN").as_deref())
+            .unwrap_or_else(|e| panic!("{e}"));
     let mut mail_sink = if wants_mail_sink {
-        Some(FakeMailSink::start().await)
+        Some(match mailpit_bin {
+            Some(ref bin) => EvalMailBackend::start_real(bin).await,
+            None => EvalMailBackend::Fake(FakeMailSink::start().await),
+        })
     } else {
         None
     };
+    let mut fixture_ids = std::collections::HashSet::new();
+    let mut fixture_mail_count = 0usize;
     if let Some(sink) = &mail_sink {
-        deliver_mailbox(sink.smtp_addr, &task.variant).await;
+        let seeded = deliver_mailbox(sink.smtp_addr(), &task.variant).await;
+        fixture_ids = sink.wait_fixture_ids(seeded).await;
+        fixture_mail_count = sink.len(&fixture_ids).await;
     }
-    let fixture_mail_count = mail_sink.as_ref().map_or(0, |sink| sink.store.len());
 
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut cfg = load_eval_config(&repo, &temp.0, outputs.is_some());
@@ -1200,13 +1211,13 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
     if let Some(sink) = &mail_sink {
         cfg.ring.mail.enabled = true;
         cfg.ring.mail.smtp_host = "127.0.0.1".into();
-        cfg.ring.mail.smtp_port = sink.smtp_addr.port();
+        cfg.ring.mail.smtp_port = sink.smtp_addr().port();
         cfg.ring.mail.smtp_tls = "none".into();
         cfg.ring.mail.smtp_username.clear();
         cfg.ring.mail.allowed_recipient_domains = vec!["plant.local".into()];
         cfg.ring.mail.send_delay_secs = 2;
         cfg.ring.mail.reader = "mailpit".into();
-        cfg.ring.mail.mailpit_api = sink.mailpit_api.clone();
+        cfg.ring.mail.mailpit_api = sink.mailpit_api().to_owned();
         cfg.ring.mail.demo_server = None;
     }
     if outputs.is_some() {
@@ -1451,20 +1462,18 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
         .json()
         .await
         .unwrap();
-    let _netmon_outcome = check_netmon_result(&netmon, std::env::consts::OS)
-        .unwrap_or_else(|err| panic!("{err}"));
+    let _netmon_outcome =
+        check_netmon_result(&netmon, std::env::consts::OS).unwrap_or_else(|err| panic!("{err}"));
     let downloads_after = tree_snapshot(&downloads);
     let desktop_after = tree_snapshot(&desktop);
-    let mail_messages = mail_sink
-        .as_ref()
-        .map(|sink| {
-            sink.store
-                .messages()
-                .into_iter()
-                .skip(fixture_mail_count)
-                .collect::<Vec<ReceivedMail>>()
-        })
-        .unwrap_or_default();
+    let mail_messages = match &mail_sink {
+        Some(sink) => {
+            sink.new_messages_since(&fixture_ids, fixture_mail_count)
+                .await
+        }
+        None => Vec::new(),
+    };
+    let _ = fixture_mail_count;
     let restored = downloads_after == before_downloads && desktop_after == before_desktop;
     if temp.1 {
         let capture = serde_json::json!({
@@ -4139,10 +4148,7 @@ fn check_netmon_result(netmon: &Value, os: &str) -> Result<&'static str, String>
     if net_status == "clean" {
         return Ok("clean");
     }
-    if net_status == "monitor_error"
-        && os == "macos"
-        && detail.contains("unavailable on this OS")
-    {
+    if net_status == "monitor_error" && os == "macos" && detail.contains("unavailable on this OS") {
         return Ok("skipped");
     }
     Err(format!("netmon reported {net_status}: {netmon}"))
@@ -4185,7 +4191,11 @@ fn hermetic_scripted_config_ignores_repo_config_and_routes_a01() {
     let a01 = parse_task(&task_dir().join("A01.toml"));
     let route_res = sovereign_agent::ring::router::route(&a01.prompt, &recipes);
     assert!(
-        matches!(route_res, sovereign_agent::ring::router::Route::Planner(_) | sovereign_agent::ring::router::Route::Recipe(_)),
+        matches!(
+            route_res,
+            sovereign_agent::ring::router::Route::Planner(_)
+                | sovereign_agent::ring::router::Route::Recipe(_)
+        ),
         "unexpected route for A01: {route_res:?}"
     );
     let has_analyst = sovereign::bots::load_agent_personas(&cfg.bots_dir)
@@ -4202,7 +4212,10 @@ fn netmon_monitor_error_fails_on_windows_and_linux_allows_macos_unsupported() {
     });
     assert!(check_netmon_result(&monitor_err, "windows").is_err());
     assert!(check_netmon_result(&monitor_err, "linux").is_err());
-    assert_eq!(check_netmon_result(&monitor_err, "macos").unwrap(), "skipped");
+    assert_eq!(
+        check_netmon_result(&monitor_err, "macos").unwrap(),
+        "skipped"
+    );
 
     let real_err = serde_json::json!({
         "net_status": { "status": "monitor_error", "detail": "GetExtendedTcpTable failed" }
@@ -4213,4 +4226,261 @@ fn netmon_monitor_error_fails_on_windows_and_linux_allows_macos_unsupported() {
 
     let clean = serde_json::json!({ "net_status": { "status": "clean" } });
     assert_eq!(check_netmon_result(&clean, "windows").unwrap(), "clean");
+}
+
+fn resolve_mailpit_override(env_opt: Option<&std::ffi::OsStr>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = env_opt else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        return Err(format!(
+            "RING_EVAL_MAILPIT_BIN not found or is not a file: {}",
+            path.display()
+        ));
+    }
+    Ok(Some(path))
+}
+
+struct ChildProcessGuard(Option<std::process::Child>);
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+enum EvalMailBackend {
+    Fake(FakeMailSink),
+    Real {
+        child: ChildProcessGuard,
+        smtp_addr: SocketAddr,
+        mailpit_api: String,
+    },
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+impl EvalMailBackend {
+    fn smtp_addr(&self) -> SocketAddr {
+        match self {
+            Self::Fake(s) => s.smtp_addr,
+            Self::Real { smtp_addr, .. } => *smtp_addr,
+        }
+    }
+
+    fn mailpit_api(&self) -> &str {
+        match self {
+            Self::Fake(s) => &s.mailpit_api,
+            Self::Real { mailpit_api, .. } => mailpit_api,
+        }
+    }
+
+    async fn start_real(bin: &Path) -> Self {
+        let smtp_port = free_loopback_port();
+        let http_port = free_loopback_port();
+        let smtp_bind = format!("127.0.0.1:{smtp_port}");
+        let http_bind = format!("127.0.0.1:{http_port}");
+        let args = sovereign::ring_mail::format_mailpit_args(&smtp_bind, &http_bind);
+        let mut child = Command::new(bin)
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn mailpit {}: {e}", bin.display()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("mailpit {} exited early with {status}", bin.display());
+            }
+            let smtp_ok = std::net::TcpStream::connect(("127.0.0.1", smtp_port)).is_ok();
+            let http_ok = std::net::TcpStream::connect(("127.0.0.1", http_port)).is_ok();
+            if smtp_ok && http_ok {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "mailpit {} did not listen on {smtp_bind} / {http_bind}",
+                    bin.display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Self::Real {
+            child: ChildProcessGuard(Some(child)),
+            smtp_addr: SocketAddr::from(([127, 0, 0, 1], smtp_port)),
+            mailpit_api: format!("http://{http_bind}"),
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        match self {
+            Self::Fake(s) => s.shutdown().await,
+            Self::Real { child, .. } => {
+                if let Some(mut c) = child.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+    }
+
+    async fn wait_fixture_ids(&self, expected: usize) -> std::collections::HashSet<String> {
+        match self {
+            Self::Fake(s) => s.store.messages().into_iter().map(|m| m.id).collect(),
+            Self::Real { mailpit_api, .. } => {
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Ok(resp) = client
+                        .get(format!("{mailpit_api}/api/v1/messages?limit=100"))
+                        .send()
+                        .await
+                    {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(arr) = val["messages"].as_array() {
+                                if arr.len() >= expected || Instant::now() >= deadline {
+                                    return arr
+                                        .iter()
+                                        .filter_map(|m| m["ID"].as_str().map(str::to_owned))
+                                        .collect();
+                                }
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return std::collections::HashSet::new();
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+    }
+
+    async fn len(&self, fixture_ids: &std::collections::HashSet<String>) -> usize {
+        match self {
+            Self::Fake(s) => s.store.len(),
+            Self::Real { .. } => fixture_ids.len(),
+        }
+    }
+
+    async fn new_messages_since(
+        &self,
+        fixture_ids: &std::collections::HashSet<String>,
+        fixture_mail_count: usize,
+    ) -> Vec<ReceivedMail> {
+        match self {
+            Self::Fake(s) => s
+                .store
+                .messages()
+                .into_iter()
+                .skip(fixture_mail_count)
+                .collect(),
+            Self::Real { mailpit_api, .. } => {
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let Ok(resp) = client
+                    .get(format!("{mailpit_api}/api/v1/messages?limit=100"))
+                    .send()
+                    .await
+                else {
+                    return Vec::new();
+                };
+                let Ok(list) = resp.json::<Value>().await else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                let Some(msgs) = list["messages"].as_array() else {
+                    return out;
+                };
+                for m in msgs.iter().rev() {
+                    let Some(id) = m["ID"].as_str() else { continue };
+                    if fixture_ids.contains(id) {
+                        continue;
+                    }
+                    let Ok(detail_resp) = client
+                        .get(format!("{mailpit_api}/api/v1/message/{id}"))
+                        .send()
+                        .await
+                    else {
+                        continue;
+                    };
+                    let Ok(detail) = detail_resp.json::<Value>().await else {
+                        continue;
+                    };
+                    let parse_addr_val = |v: &Value| MailAddress {
+                        name: v["Name"].as_str().unwrap_or_default().to_owned(),
+                        address: v["Address"].as_str().unwrap_or_default().to_owned(),
+                    };
+                    let from = detail
+                        .get("From")
+                        .map(parse_addr_val)
+                        .unwrap_or(MailAddress {
+                            name: String::new(),
+                            address: String::new(),
+                        });
+                    let to = detail["To"]
+                        .as_array()
+                        .map(|a| a.iter().map(parse_addr_val).collect())
+                        .unwrap_or_default();
+                    let cc = detail["Cc"]
+                        .as_array()
+                        .map(|a| a.iter().map(parse_addr_val).collect())
+                        .unwrap_or_default();
+                    let attachments = detail["Attachments"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|att| MailAttachment {
+                                    filename: att["FileName"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    content_type: att["ContentType"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    size: att["Size"].as_u64().unwrap_or_default() as usize,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    out.push(ReceivedMail {
+                        id: id.to_owned(),
+                        message_id: detail["MessageID"].as_str().unwrap_or(id).to_owned(),
+                        from,
+                        to,
+                        cc,
+                        subject: detail["Subject"].as_str().unwrap_or_default().to_owned(),
+                        date: detail["Date"].as_str().unwrap_or_default().to_owned(),
+                        text: detail["Text"].as_str().unwrap_or_default().to_owned(),
+                        attachments,
+                        size: detail["Size"].as_u64().unwrap_or_default() as usize,
+                    });
+                }
+                out
+            }
+        }
+    }
+}
+
+#[test]
+fn mailpit_bin_missing_path_fails_closed() {
+    let missing = PathBuf::from(r"C:\nonexistent-mailpit-dir\mailpit.exe");
+    let err = resolve_mailpit_override(Some(missing.as_os_str())).unwrap_err();
+    assert!(
+        err.contains("not found") || err.contains("missing"),
+        "{err}"
+    );
+    assert!(resolve_mailpit_override(None).unwrap().is_none());
 }

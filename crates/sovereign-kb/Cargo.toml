@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 hex.workspace = true
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "copy-dylibs", "download-binaries", "tls-native"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "copy-dylibs"] }
 regex = "1.11"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
@@ -15,3 +15,7 @@ sha2.workspace = true
 sovereign-types.workspace = true
 tokenizers = { version = "0.23", default-features = false, features = ["progressbar", "onig"] }
 tracing.workspace = true
+
+[features]
+default = []
+ort-load-dynamic = ["ort/load-dynamic"]

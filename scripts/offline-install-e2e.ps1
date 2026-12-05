@@ -522,9 +522,17 @@ try {
         [void](New-Item -ItemType Directory -Path $dir -Force)
     }
 
-    # Preserve offline Cargo/Rustup/npm caches before isolating profile env vars.
-    # Note: do NOT inject CARGO_NET_OFFLINE=true into env because ort-sys build.rs treats it as SKIP_DOWNLOAD
-    # and skips linking the cached prebuilt onnxruntime.lib under %LOCALAPPDATA%\ort.pyke.io.
+    # Preserve offline Cargo/Rustup/npm/ORT caches before isolating profile env vars.
+    if ([string]::IsNullOrWhiteSpace($env:ORT_LIB_LOCATION) -and -not [string]::IsNullOrWhiteSpace($origLocalAppData)) {
+        $ortCacheRoot = Join-Path $origLocalAppData 'ort.pyke.io\dfbin'
+        if (Test-Path -LiteralPath $ortCacheRoot) {
+            $ortLib = Get-ChildItem -LiteralPath $ortCacheRoot -Recurse -Filter 'onnxruntime.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ortLib) {
+                $env:ORT_LIB_LOCATION = $ortLib.DirectoryName
+            }
+        }
+    }
+    $env:CARGO_NET_OFFLINE = 'true'
     if ([string]::IsNullOrWhiteSpace($savedEnv['CARGO_HOME']) -and -not [string]::IsNullOrWhiteSpace($origUserProfile)) {
         $env:CARGO_HOME = Join-Path $origUserProfile '.cargo'
     }

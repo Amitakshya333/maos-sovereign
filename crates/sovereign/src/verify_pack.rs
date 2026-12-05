@@ -87,6 +87,19 @@ struct RawTomlCheck {
     embeddings: RawEmbeddingsCheck,
     #[serde(default)]
     models: RawModelsCheck,
+    #[serde(default)]
+    ring: RawRingCheck,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRingCheck {
+    #[serde(default)]
+    mail: RawRingMailCheck,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRingMailCheck {
+    demo_server: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -788,6 +801,34 @@ fn verify_config_assets(
         ));
     }
 
+    // 6. [ring.mail.demo_server]
+    if let Some(ref demo_server) = cfg.ring.mail.demo_server {
+        out.push(verify_with_cache(
+            &store,
+            &cache_path,
+            "ring.mail.demo_server",
+            "ring.mail",
+            &demo_server.bin,
+            None,
+            Some(demo_server.sha256.as_str()),
+        ));
+    } else if raw_check.ring.mail.demo_server.is_some() {
+        out.push(failed_config_entry(
+            "ring.mail.demo_server",
+            "ring.mail",
+            "",
+            None,
+            None,
+            "[ring.mail.demo_server].bin is missing or empty".to_owned(),
+        ));
+    } else {
+        out.push(skipped_config_entry(
+            "ring.mail.demo_server",
+            "ring.mail",
+            "not configured",
+        ));
+    }
+
     Ok(())
 }
 
@@ -1071,5 +1112,40 @@ mod tests {
             root.join("pdfium").join("bin").join("pdfium.dll")
         );
         assert_eq!(parsed[1].expected_sha256.as_deref(), Some(sha_b.as_str()));
+    }
+
+    #[test]
+    fn verify_config_assets_checks_ring_mail_demo_server() {
+        let dir =
+            std::env::temp_dir().join(format!("verify-pack-mailpit-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("workspace");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let fake_mp = dir.join("mailpit.exe");
+        std::fs::write(&fake_mp, b"not-a-real-mailpit").unwrap();
+        let sha = sovereign_llm::compute_file_sha256_chunked(&fake_mp).unwrap();
+        let cfg_path = dir.join("sovereign.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[server]\nworkspace_root = \"./workspace\"\n\n[ring]\nenabled = true\n\n[ring.mail]\nenabled = true\n\n[ring.mail.demo_server]\nbin = \"./mailpit.exe\"\nsha256 = \"{sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data)).unwrap();
+        let args = VerifyPackArgs {
+            pack_dir: None,
+            manifest: None,
+            json: true,
+        };
+        let report = execute_verify(Some(&cfg), &data, true, &args).unwrap();
+        let entry = report
+            .assets
+            .iter()
+            .find(|a| a.id == "ring.mail.demo_server")
+            .expect("expected ring.mail.demo_server entry in verify_config_assets report");
+        assert_eq!(entry.status, "ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

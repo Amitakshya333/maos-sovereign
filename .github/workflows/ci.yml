@@ -53,10 +53,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features sovereign-kb/ort-load-dynamic -- -D warnings
 
       - name: Unit & integration tests (CPU / non-ignored only)
-        run: cargo test --workspace
+        run: cargo test --workspace --features sovereign-kb/ort-load-dynamic
 
   web-gui:
     name: Web GUI (${{ matrix.os }})
@@ -164,7 +164,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-
 
       - name: Ring eval (scripted model)
-        run: cargo test -p sovereign --test ring_eval -- scripted --nocapture
+        run: cargo test -p sovereign --test ring_eval --features sovereign-kb/ort-load-dynamic -- scripted --nocapture
 
       - name: Ring eval shell wrapper (scripted model)
         if: ${{ runner.os != 'Windows' }}

@@ -107,7 +107,7 @@ When `sovereign.exe` runs from an installed directory, omitted `[server]` resour
 To configure an installed host from `sovereign.pack.toml` (or `sovereign.example.toml`):
 1. Copy `sovereign.pack.toml` to `%LOCALAPPDATA%\MAOS-Sovereign\sovereign.toml` (or `<install_dir>\sovereign.toml` if writable).
 2. Update relative asset paths (`./gguf/...`, `./ocr/...`, `./embeddings/...`, `./pdfium/bin`, `./llama/llama-server.exe`) to point to the extracted model-pack directory.
-3. Set `[server].workspace_root` to a writable user workspace folder (for example `C:/Users/<user>/maos-workspace`) and leave `[server].data_dir` unset (defaults to `%LOCALAPPDATA%\MAOS-Sovereign`) or set it outside `workspace_root` and outside the read-only install directory.
+3. Set `[server].workspace_root` to a writable user workspace folder outside `data_dir`, `<install_dir>`, and `<pack_dir>` (for example `../MAOS-Workspace` in `sovereign.pack.toml` or `C:/Users/<user>/maos-workspace`; never `.` inside `%LOCALAPPDATA%\MAOS-Sovereign`). Leave `[server].data_dir` unset (defaults to `%LOCALAPPDATA%\MAOS-Sovereign`) or set it outside `workspace_root` and outside the read-only install directory.
 4. Optionally configure `[server].ingest_roots` if ingesting read-only document folders outside `workspace_root` via GUI/HTTP.
 
 ---
@@ -186,9 +186,9 @@ bin = "./mail/mailpit.exe"
 sha256 = "<sha256 printed by package-model-pack.ps1>"
 ```
 
-With `bin` set, the daemon verifies the binary's SHA-256 and supervises Mailpit as a child process; without it, the daemon starts nothing and uses whatever `smtp_host` says. Open the inbox page at `http://127.0.0.1:8025`.
+With `bin` set (`[ring.mail.demo_server]`), the daemon verifies the binary's SHA-256 and supervises Mailpit on loopback as a child process; without `bin`, the daemon starts nothing and connects to the configured `smtp_host` (if non-loopback `smtp_host` + STARTTLS/TLS is explicitly configured by an org admin, outbound mail reaches that configured relay after policy checks and explicit user approval).
 
-Mailpit keeps mail in memory only, and both its SMTP and web UI ports listen on loopback only, so no mail ever leaves the machine.
+In the bundled demo/Mailpit configuration, Mailpit keeps mail in memory only and listens on loopback only, so no mail ever leaves the machine.
 
 ---
 

@@ -62,6 +62,21 @@ foreach ($tool in @('cargo', 'node', 'npm')) {
     }
 }
 
+if ([string]::IsNullOrWhiteSpace($env:ORT_LIB_LOCATION)) {
+    $ortCacheRoot = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        Join-Path $env:LOCALAPPDATA 'ort.pyke.io\dfbin'
+    } else {
+        ''
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ortCacheRoot) -and (Test-Path -LiteralPath $ortCacheRoot)) {
+        $ortLib = Get-ChildItem -LiteralPath $ortCacheRoot -Recurse -Filter 'onnxruntime.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ortLib) {
+            $env:ORT_LIB_LOCATION = $ortLib.DirectoryName
+            Write-Host "Resolved ORT_LIB_LOCATION: $($env:ORT_LIB_LOCATION)"
+        }
+    }
+}
+
 $tauriVersionOut = & cargo tauri --version 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "cargo-tauri CLI is not installed (`cargo install tauri-cli --version ^2`). Output: $tauriVersionOut"
