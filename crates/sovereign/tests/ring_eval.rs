@@ -13,7 +13,10 @@ use serde_json::Value;
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
 use sovereign::server::start_embedded_daemon;
-use sovereign::services::{build_app_services, build_gpu_coordinator};
+use sovereign::ring_extract::RingExtract;
+use sovereign::services::{
+    build_app_services_with_ring_extractor, build_gpu_coordinator, build_ingest_pipeline,
+};
 use sovereign_agent::{AgentLlm, CoordinatorAgentLlm};
 use sovereign_ingest::PdfExtractor;
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -1179,11 +1182,7 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
     let fixture_mail_count = mail_sink.as_ref().map_or(0, |sink| sink.store.len());
 
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let config_path = std::env::var_os("RING_EVAL_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo.join("sovereign.toml"));
-    let config_path = config_path.is_file().then_some(config_path);
-    let mut cfg = SovereignConfig::load(config_path.as_deref(), None).unwrap();
+    let mut cfg = load_eval_config(&repo, &temp.0, outputs.is_some());
     cfg.data_dir = temp.0.join("data");
     cfg.workspace_root = temp.0.join("workspace");
     cfg.bind_host = "127.0.0.1".into();
@@ -1218,6 +1217,7 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
     let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
     let mut capture_gpu = None;
     let capture_outputs = Arc::new(Mutex::new(Vec::new()));
+    let is_scripted = outputs.is_some();
     let llm = if let Some(items) = outputs {
         Some(Arc::new(ScriptedLlm {
             outputs: Mutex::new(items.into()),
@@ -1235,7 +1235,15 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
     } else {
         None
     };
-    let services = build_app_services(&cfg, audit, llm).unwrap();
+    let scripted_extractor = if is_scripted && cfg.pdfium_lib_dir.is_none() {
+        Some(Arc::new(ScriptedPdfFallbackExtractor {
+            inner: RingExtract::new(Arc::new(build_ingest_pipeline(&cfg)), None),
+        }) as Arc<dyn sovereign_agent::ring::DocExtractor>)
+    } else {
+        None
+    };
+    let services =
+        build_app_services_with_ring_extractor(&cfg, audit, llm, scripted_extractor).unwrap();
     let daemon = start_embedded_daemon(cfg, Some(0), services).await.unwrap();
     let client = reqwest::Client::new();
     let auth = format!("Bearer {}", daemon.token);
@@ -1443,11 +1451,8 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
         .json()
         .await
         .unwrap();
-    let net_status = netmon["net_status"]["status"].as_str().unwrap_or_default();
-    assert!(
-        net_status == "clean" || net_status == "monitor_error",
-        "netmon reported {net_status}: {netmon}"
-    );
+    let _netmon_outcome = check_netmon_result(&netmon, std::env::consts::OS)
+        .unwrap_or_else(|err| panic!("{err}"));
     let downloads_after = tree_snapshot(&downloads);
     let desktop_after = tree_snapshot(&desktop);
     let mail_messages = mail_sink
@@ -4017,4 +4022,195 @@ fn utc_timestamp() -> String {
         second_of_day / 60 % 60,
         second_of_day % 60
     )
+}
+
+fn load_eval_config(repo: &Path, work_dir: &Path, is_scripted: bool) -> SovereignConfig {
+    let mut cfg = if is_scripted {
+        let cfg_dir = work_dir.join("hermetic-cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("scripted-sovereign.toml");
+        fs::write(&cfg_file, "[server]\nworkspace_root = \"../workspace\"\n").unwrap();
+        SovereignConfig::load(Some(&cfg_file), None).unwrap()
+    } else {
+        let config_path = std::env::var_os("RING_EVAL_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("sovereign.toml"));
+        let config_path = config_path.is_file().then_some(config_path);
+        SovereignConfig::load(config_path.as_deref(), None).unwrap()
+    };
+    if is_scripted {
+        cfg.bots_dir = repo.join("bots");
+        cfg.templates_dir = repo.join("assets/templates");
+        cfg.web_gui_dist = repo.join("web-gui/dist");
+        cfg.ring.recipes_dir = repo.join("recipes");
+        cfg.config_path = None;
+    }
+    cfg
+}
+
+struct ScriptedPdfFallbackExtractor {
+    inner: RingExtract,
+}
+
+fn extract_uncompressed_pdf_tj_text(bytes: &[u8]) -> Option<String> {
+    let raw = String::from_utf8_lossy(bytes);
+    let mut lines = Vec::new();
+    let mut chars = raw.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch != '(' {
+            continue;
+        }
+        let mut current = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        for (_, inner) in chars.by_ref() {
+            if escaped {
+                current.push(inner);
+                escaped = false;
+            } else if inner == '\\' {
+                escaped = true;
+            } else if inner == ')' {
+                closed = true;
+                break;
+            } else {
+                current.push(inner);
+            }
+        }
+        if !closed {
+            continue;
+        }
+        let mut rest = String::new();
+        while let Some(&(_, peeked)) = chars.peek() {
+            if peeked.is_ascii_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        for _ in 0..2 {
+            if let Some((_, c)) = chars.next() {
+                rest.push(c);
+            }
+        }
+        if rest == "Tj" && !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+impl sovereign_agent::ring::DocExtractor for ScriptedPdfFallbackExtractor {
+    fn extract<'a>(
+        &'a self,
+        bytes: Vec<u8>,
+        name: &'a str,
+    ) -> sovereign_agent::ring::ExtractFuture<'a, sovereign_agent::ring::ExtractedText> {
+        self.extract_for_agent(bytes, name, false)
+    }
+
+    fn extract_for_agent<'a>(
+        &'a self,
+        bytes: Vec<u8>,
+        name: &'a str,
+        allow_vision: bool,
+    ) -> sovereign_agent::ring::ExtractFuture<'a, sovereign_agent::ring::ExtractedText> {
+        Box::pin(async move {
+            if sovereign_agent::ring::file_ext_lower(name) == "pdf" {
+                if let Some(text) = extract_uncompressed_pdf_tj_text(&bytes) {
+                    return Ok(sovereign_agent::ring::ExtractedText {
+                        kind: "pdf".into(),
+                        pages: vec![text],
+                        tables: Vec::new(),
+                        truncated: false,
+                        requires_review: false,
+                    });
+                }
+            }
+            self.inner
+                .extract_for_agent(bytes, name, allow_vision)
+                .await
+        })
+    }
+}
+
+fn check_netmon_result(netmon: &Value, os: &str) -> Result<&'static str, String> {
+    let net_status = netmon["net_status"]["status"].as_str().unwrap_or_default();
+    let detail = netmon["net_status"]["detail"].as_str().unwrap_or_default();
+    if net_status == "clean" {
+        return Ok("clean");
+    }
+    if net_status == "monitor_error"
+        && os == "macos"
+        && detail.contains("unavailable on this OS")
+    {
+        return Ok("skipped");
+    }
+    Err(format!("netmon reported {net_status}: {netmon}"))
+}
+
+#[test]
+fn hermetic_scripted_config_ignores_repo_config_and_routes_a01() {
+    let tmp = TempTree(
+        std::env::temp_dir().join(format!("ring-eval-hermetic-{}", std::process::id())),
+        false,
+    );
+    let fake_repo = tmp.0.join("repo");
+    fs::create_dir_all(fake_repo.join("bots")).unwrap();
+    fs::create_dir_all(fake_repo.join("recipes")).unwrap();
+    fs::create_dir_all(fake_repo.join("assets/templates")).unwrap();
+    fs::create_dir_all(fake_repo.join("web-gui/dist")).unwrap();
+    fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bots/analyst.toml"),
+        fake_repo.join("bots/analyst.toml"),
+    )
+    .unwrap();
+    // Poisoned repo sovereign.toml that scripted mode MUST ignore.
+    fs::write(
+        fake_repo.join("sovereign.toml"),
+        "[server]\nbots_dir = \"./nonexistent-bots\"\n\n[ring]\nenabled = false\n",
+    )
+    .unwrap();
+
+    let cfg = load_eval_config(&fake_repo, &tmp.0, true);
+    assert_eq!(cfg.bots_dir, fake_repo.join("bots"));
+    let bots = sovereign::bots::load_ring_bots(&cfg.bots_dir).unwrap();
+    assert!(
+        bots.iter().any(|b| b.id == "analyst"),
+        "expected analyst bot from tracked repo bots/, got {bots:?}"
+    );
+    let recipes = sovereign_agent::ring::recipe::load_recipes_dir(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes"),
+    )
+    .unwrap();
+    let a01 = parse_task(&task_dir().join("A01.toml"));
+    let route_res = sovereign_agent::ring::router::route(&a01.prompt, &recipes);
+    assert!(
+        matches!(route_res, sovereign_agent::ring::router::Route::Planner(_) | sovereign_agent::ring::router::Route::Recipe(_)),
+        "unexpected route for A01: {route_res:?}"
+    );
+    let has_analyst = sovereign::bots::load_agent_personas(&cfg.bots_dir)
+        .unwrap()
+        .iter()
+        .any(|p| p.id == "analyst");
+    assert!(has_analyst);
+}
+
+#[test]
+fn netmon_monitor_error_fails_on_windows_and_linux_allows_macos_unsupported() {
+    let monitor_err = serde_json::json!({
+        "net_status": { "status": "monitor_error", "detail": "netmon unavailable on this OS" }
+    });
+    assert!(check_netmon_result(&monitor_err, "windows").is_err());
+    assert!(check_netmon_result(&monitor_err, "linux").is_err());
+    assert_eq!(check_netmon_result(&monitor_err, "macos").unwrap(), "skipped");
+
+    let real_err = serde_json::json!({
+        "net_status": { "status": "monitor_error", "detail": "GetExtendedTcpTable failed" }
+    });
+    assert!(check_netmon_result(&real_err, "windows").is_err());
+    assert!(check_netmon_result(&real_err, "linux").is_err());
+    assert!(check_netmon_result(&real_err, "macos").is_err());
+
+    let clean = serde_json::json!({ "net_status": { "status": "clean" } });
+    assert_eq!(check_netmon_result(&clean, "windows").unwrap(), "clean");
 }
