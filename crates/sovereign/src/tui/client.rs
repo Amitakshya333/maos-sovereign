@@ -1235,6 +1235,23 @@ fn format_http_error(status: StatusCode, path: &str, body: &str) -> String {
     format!("HTTP {}: {detail}", status.as_u16())
 }
 
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(raw) = trimmed.strip_prefix("filename=") {
+            let clean = raw.trim().trim_matches('"').trim_matches('\'');
+            let safe: String = clean
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .collect();
+            if !safe.is_empty() {
+                return Some(safe);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod proxy_tests {
     use super::*;
@@ -1301,21 +1318,4 @@ mod proxy_tests {
 
         server.abort();
     }
-}
-
-fn parse_content_disposition_filename(header: &str) -> Option<String> {
-    for part in header.split(';') {
-        let trimmed = part.trim();
-        if let Some(raw) = trimmed.strip_prefix("filename=") {
-            let clean = raw.trim().trim_matches('"').trim_matches('\'');
-            let safe: String = clean
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                .collect();
-            if !safe.is_empty() {
-                return Some(safe);
-            }
-        }
-    }
-    None
 }
