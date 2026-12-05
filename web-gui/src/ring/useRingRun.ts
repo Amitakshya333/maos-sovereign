@@ -22,8 +22,8 @@ export interface UndoOutcome {
   result: UndoResult;
 }
 
-// Only these statuses replay the full log; anything else (live or unknown)
-// tails from the snapshot seq.
+// Terminal statuses are distinguished for snapshot handling; both live and
+// finished runs subscribe from seq 0 so the feed is never truncated.
 const TERMINAL_RING_STATUSES: readonly string[] = ['completed', 'partial', 'failed', 'cancelled', 'interrupted'];
 
 export function useRingRun() {
@@ -114,7 +114,9 @@ export function useRingRun() {
         if (snap.run.status === 'interrupted') s.interrupted = true;
         setState(s);
         if (!TERMINAL_RING_STATUSES.includes(snap.run.status)) {
-          void subscribe(run_id, s.last_seq);
+          // Replay from 0 so the feed is whole; seq dedupe makes replay
+          // idempotent against the snapshot-seeded state (C3-28).
+          void subscribe(run_id, 0);
         } else {
           // Finished runs replay the full log (G4). The reducer replaces the
           // seeded plan/delegations/artifacts idempotently; the feed fills in.
@@ -202,7 +204,7 @@ export function useRingRun() {
     try {
       await resumeRun(run_id);
       setState((s) => ({ ...s, interrupted: false }));
-      void subscribe(run_id, stateRef.current.last_seq);
+      void subscribe(run_id, 0);
     } catch (err) {
       setOpError(err instanceof Error ? err.message : 'Resume did not reach the daemon.');
     } finally {

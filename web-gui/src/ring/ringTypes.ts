@@ -98,7 +98,28 @@ export interface RingPlan {
   goal: string;
   pins: RingPlanPins;
   steps: RingPlanStep[];
+  /** Real recipe slot values per instance letter (CONTRACTS Plan fields).
+   * Absent on daemons older than the council fix round. */
+  slots?: Record<string, Record<string, RingPlanSlotInfo>>;
 }
+
+export interface RingPlanSlotInfo {
+  value: unknown;
+  pin?: string | null;
+  slot_type: string;
+  required?: boolean;
+}
+
+/** Mirrors the daemon draft status enum (CONTRACTS C7), incl. the
+ * transitional `sending` state while the transport is delivering. */
+export type RingDraftStatus =
+  | 'draft'
+  | 'blocked'
+  | 'queued'
+  | 'sending'
+  | 'sent'
+  | 'cancelled'
+  | 'failed';
 
 export interface RingArtifact {
   id: string;

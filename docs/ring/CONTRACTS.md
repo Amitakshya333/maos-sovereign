@@ -394,6 +394,7 @@ At most 200 ops are listed; `truncated: true` means more exist and `counts` is a
 | `pins` | Targets fixed from the user's prompt **before** any untrusted content is read (SECURITY.md S3). `recipients` holds resolved email addresses |
 | `steps[].args` | Arguments already known. Keys listed in `fill` are missing until the step runs |
 | `steps[].fill` | Argument names the model fills at run time, under a schema (C8.3) |
+| `slots` | Resolved slot values by instance letter (C3-14): `{ "a": { "source": { "value": "downloads:/", "pin": "source_root", "slot_type": "string" } } }`. The front-end views/edits these keyed by the **real recipe slot names** (never `steps[].args` keys) and skips instances where any step has started |
 | `steps[].status` | `pending`, `running`, `waiting_approval`, `done`, `failed`, `skipped`, `skipped_dry_run`, `denied` |
 
 Hard limits enforced by code: `steps.length ≤ ring.max_plan_steps`; a plan with more is rejected and the run ends `failed` with code `plan_too_long`.
@@ -645,7 +646,7 @@ Matches name, email, role and aliases, case-insensitive. Result: `{ "ok", "conta
 { "type": "object", "required": ["draft"], "additionalProperties": false, "properties": {
   "draft": { "type": "string" } } }
 ```
-Flow: policy re-check → approval (tier `strict`, `email` preview) → status `queued`, `undo_available` with `expires_at = now + send_delay_secs` → after the delay, SMTP send → status `sent`. Result: `{ "ok", "draft", "status": "sent", "message_id", "to": [] }`. If the SMTP send fails the draft goes to `failed` and the step fails with `mail_send_failed`; nothing is retried automatically.
+Flow: policy re-check → approval (tier `strict`, `email` preview) → status `queued`, `undo_available` with `expires_at = now + send_delay_secs` → after the delay the draft is atomically claimed as `sending` (cancel/undo succeeds only before that claim) → SMTP send → status `sent`. Result: `{ "ok", "draft", "status": "sent", "message_id", "to": [] }`. If the SMTP send fails the draft goes to `failed` and the step fails with `mail_send_failed`; nothing is retried automatically.
 
 #### 19. `ask_agent`
 ```json
@@ -992,7 +993,7 @@ CREATE TABLE ring_drafts (
   body             TEXT NOT NULL,
   attachments_json TEXT NOT NULL,           -- [{name, abs_path, size, sha256, source}]
   in_reply_to      TEXT,
-  status           TEXT NOT NULL,           -- draft | blocked | queued | sent | cancelled | failed
+  status           TEXT NOT NULL,           -- draft | blocked | queued | sending | sent | cancelled | failed
   created_at       TEXT NOT NULL,
   send_after       TEXT,
   sent_at          TEXT,

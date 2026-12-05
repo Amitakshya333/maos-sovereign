@@ -102,6 +102,8 @@ Taint never decreases during a run.
 
 Every side effect shows a preview built by code from the real batch: every path, the full email with resolved recipients. The preview's hash is audited. What is applied is the previewed batch, re-validated (S7).
 
+Human approval input follows the same one-reader rule. The terminal client owns a single stdin-reader thread for the whole follow and forwards each line to the active prompt's private channel; a prompt never blocks on the process stdin itself (L-05). When an approval is resolved somewhere else, the prompt's channel is closed, its blocked read wakes as EOF (fail closed), and the late result is discarded. Approval-result handling also clears the active prompt only when the result's id matches the active prompt's id (C5-N03), so a stale result cannot disarm a newer prompt.
+
 ### What injection can still do, honestly
 
 - Change **wording** inside an email body or report. The user reads the body in the `strict` approval.
@@ -218,6 +220,7 @@ Fewer, better approvals.
 | Tauri plugins | global-shortcut, notification, single-instance: OS APIs only |
 | Notifications | local OS toast; body text is the run summary and is not sent anywhere |
 | Build time | crates and npm packages are fetched on the developer machine, never at run time. Packaging already builds with `--offline` |
+| Netmon scope | "0 external" is asserted over the **daemon process tree** (daemon, llama-server, Mailpit child). The desktop/WebView2 process itself is outside netmon's monitored tree; the shell therefore disables WebView2 SmartScreen (`--disable-features=msSmartScreenProtection`) and pins a loopback-only CSP in the Tauri config, but a stock WebView2 runtime is not itself governed by this guarantee (C5-15) |
 | Netmon | "0 external" is asserted by the eval for every task on Windows and Linux. macOS has no netmon implementation today; stated in PLATFORMS.md |
 
 In organisation mode a LAN SMTP host is not loopback, so today's netmon rule would flag it. That needs an allow-list in netmon for `allowed_host_cidrs`; it is listed as post-SIH work in RISKS.md.

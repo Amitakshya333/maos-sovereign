@@ -59,7 +59,7 @@ function UndoRow({
     return (
       <div className="ring-undo-row">
         <span>{journal.label}</span>
-        <span className="ring-muted">sent</span>
+        <span className="ring-muted">send window passed</span>
       </div>
     );
   }
