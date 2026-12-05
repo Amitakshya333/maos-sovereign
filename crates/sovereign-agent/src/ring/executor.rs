@@ -4285,6 +4285,30 @@ impl RingRuntime {
                             }
                         }
                     }
+                    // file_archive places the zip inside the source folder when the
+                    // prompt names no destination; the static default would write to downloads:/archive.zip.
+                    if rec.id == "file_archive"
+                        && !code_pins.contains_key("archive")
+                        && slot_values.contains_key("archive")
+                    {
+                        if let Some(source) = slot_values.get("source").and_then(|v| v.as_str()) {
+                            let zip_name = pinned_raw
+                                .get("archive")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.rsplit('/').next())
+                                .filter(|name| {
+                                    !name.is_empty()
+                                        && !name.contains("..")
+                                        && name.to_ascii_lowercase().ends_with(".zip")
+                                })
+                                .unwrap_or("archive.zip");
+                            let base = source.trim_end_matches('/');
+                            slot_values.insert(
+                                "archive".to_owned(),
+                                Value::String(format!("{base}/{zip_name}")),
+                            );
+                        }
+                    }
                 }
                 if let Some(msg) = missing_msg {
                     inst.missing_slot_reason = Some(msg.clone());

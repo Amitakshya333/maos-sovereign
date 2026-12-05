@@ -1773,3 +1773,40 @@ async fn file_find_filters_by_file_type_and_summarizes_with_call_prose() {
     assert_eq!(sr2.data["output_preview"]["count"], json!(2));
     assert_eq!(llm_all.requests().len(), 3);
 }
+
+#[tokio::test]
+async fn f08_archive_defaults_inside_source_folder() {
+    let env = HarnessEnv::new();
+    let reports_dir = env.documents.join("Reports");
+    fs::create_dir_all(&reports_dir).unwrap();
+    fs::write(reports_dir.join("2026-09_monthly.docx"), b"sep").unwrap();
+    fs::write(reports_dir.join("2026-10_monthly.docx"), b"oct").unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Phase-1 pinned slots: model leaves archive null -> code anchors it inside documents:/Reports.
+        json!({ "source": { "root": "documents", "rel": "Reports" }, "archive": null }).to_string(),
+        // Phase-2 other slots
+        json!({ "name_filter": "monthly", "remove_originals": false }).to_string(),
+        // Fill pack files
+        json!({ "files": ["f1", "f2"] }).to_string(),
+        // Finish prose isn't used since file_archive has [finish]; no 4th call expected.
+    ]));
+    let rt = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        llm,
+        Arc::new(MemAuditSink::new()),
+        30,
+    );
+    let run_id = rt
+        .start_run(default_start_run(
+            "Archive the monthly reports in Documents/Reports into a zip file.",
+        ))
+        .unwrap();
+    let evs = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    let done = evs.last().unwrap();
+    assert_eq!(done.data["status"], json!("completed"));
+    assert!(reports_dir.join("archive.zip").is_file());
+    assert!(reports_dir.join("2026-09_monthly.docx").is_file());
+    assert!(!env.downloads.join("archive.zip").exists());
+}
