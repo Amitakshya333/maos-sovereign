@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use sovereign_agent::ring::extract::PlainTextExtractor;
 use sovereign_agent::ring::memory::{list_memory, retrieve_top_memory_rows, upsert_memory};
 use sovereign_agent::ring::{
-    load_recipes_dir, AutoApprove, DocExtractor, LocalFileHost, RingEvent, RingRoots, RingRuntime,
-    RingRuntimeConfig, RingStore, RunMode, RunStatus, StartRun,
+    load_recipes_dir, AutoApprove, DocExtractor, LocalFileHost, Recipe, RingEvent, RingRoots,
+    RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunStatus, StartRun,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_types::{ChatRole, Result as SovResult};
@@ -108,6 +108,11 @@ impl MemAudit {
     }
 }
 
+fn test_recipes() -> Vec<Recipe> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    load_recipes_dir(&manifest_dir.join("..").join("..").join("recipes")).unwrap()
+}
+
 fn build_runtime(
     env: &MemTestEnv,
     store: Arc<RingStore>,
@@ -115,9 +120,7 @@ fn build_runtime(
     llm: Arc<dyn AgentLlm>,
     audit: Arc<MemAudit>,
 ) -> Arc<RingRuntime> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let recipes_dir = manifest_dir.join("..").join("..").join("recipes");
-    let recipes = load_recipes_dir(&recipes_dir).unwrap();
+    let recipes = test_recipes();
     let cfg = RingRuntimeConfig {
         max_plan_steps: 8,
         ..RingRuntimeConfig::default()
@@ -537,5 +540,188 @@ async fn project_folder_memory_sets_dest_default() {
         sys_msg.content.contains("Memory:") && sys_msg.content.contains("desktop:/Clients/Alpha"),
         "retrieved memory should be placed in system message under Memory heading, got: {}",
         sys_msg.content
+    );
+}
+
+#[tokio::test]
+async fn compound_remember_routes_to_planner_and_saves_both_items() {
+    let env = MemTestEnv::new();
+    let store = env.store();
+    let recipes = test_recipes();
+
+    assert_eq!(
+        sovereign_agent::ring::router::route(
+            "Remember that my manager is R. Mehta and that Alpha files belong in Desktop/Projects/Alpha.",
+            &recipes
+        ),
+        sovereign_agent::ring::router::Route::Planner(vec!["remember".to_owned()])
+    );
+    assert_eq!(
+        sovereign_agent::ring::router::route(
+            "Remember that Alpha and Beta files belong in Desktop/Projects/Alpha.",
+            &recipes
+        ),
+        sovereign_agent::ring::router::Route::Recipe("remember".to_owned())
+    );
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let audit = Arc::new(MemAudit::default());
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "steps": [
+                { "use": "remember", "intent": "Save manager fact: R. Mehta" },
+                { "use": "remember", "intent": "Save Alpha project folder: desktop:/Projects/Alpha" }
+            ]
+        })
+        .to_string(),
+        json!({
+            "kind": "fact",
+            "key": "manager",
+            "value": "R. Mehta"
+        })
+        .to_string(),
+        json!({
+            "kind": "project_folder",
+            "key": "alpha",
+            "value": "Desktop/Projects/Alpha"
+        })
+        .to_string(),
+    ]));
+    let rt = build_runtime(&env, store.clone(), approvals, llm.clone(), audit);
+
+    let run_id = rt
+        .start_run(start_req(
+            "Remember that my manager is R. Mehta and that Alpha files belong in Desktop/Projects/Alpha.",
+        ))
+        .unwrap();
+    wait_for_status(&store, &run_id, RunStatus::Completed).await;
+
+    let items = list_memory(&store, "local:user").unwrap();
+    assert!(
+        items.iter().any(|i| i.kind == "fact"
+            && i.key.to_ascii_lowercase().contains("manager")
+            && i.value.contains("Mehta")),
+        "expected manager fact in {:?}",
+        items
+    );
+    assert!(
+        items.iter().any(|i| i.kind == "project_folder"
+            && i.key.to_ascii_lowercase().contains("alpha")
+            && i.value.contains("Projects/Alpha")),
+        "expected alpha project_folder in {:?}",
+        items
+    );
+
+    let reqs = llm.requests();
+    assert!(reqs.len() >= 3);
+    let step_b_user = reqs[2]
+        .messages
+        .iter()
+        .find(|m| m.role == ChatRole::User)
+        .expect("step b user prompt")
+        .content
+        .clone();
+    assert!(
+        step_b_user.contains("Target sub-step (b):")
+            && step_b_user.contains("Earlier step (a) already used slots:"),
+        "expected step b slot prompt to include target intent and earlier slots, got: {}",
+        step_b_user
+    );
+}
+
+#[tokio::test]
+async fn put_where_files_belong_routes_and_avoids_double_leaf_nesting() {
+    let env = MemTestEnv::new();
+    fs::write(env.downloads.join("Alpha_budget_Q3.xlsx"), "alpha budget").unwrap();
+    fs::write(
+        env.downloads.join("Alpha_kickoff_notes.docx"),
+        "alpha notes",
+    )
+    .unwrap();
+    fs::write(env.downloads.join("Beta_vendor_quote.pdf"), "beta quote").unwrap();
+
+    let store = env.store();
+    let recipes = test_recipes();
+    let prompt = "Put the Alpha files from Downloads where Alpha files belong.";
+    let routed = sovereign_agent::ring::router::route(prompt, &recipes);
+    assert!(
+        matches!(routed, sovereign_agent::ring::router::Route::Planner(_)),
+        "expected planner route for put prompt, got {:?}",
+        routed
+    );
+    let catalogue = sovereign_agent::ring::router::planner_use_catalogue(
+        prompt,
+        &["file_find".to_owned()],
+        &recipes,
+        &[],
+        false,
+    );
+    assert!(
+        catalogue.iter().any(|u| u == "move_files"),
+        "expected move_files in planner catalogue {:?}",
+        catalogue
+    );
+
+    upsert_memory(
+        &store,
+        "local:user",
+        "project_folder",
+        "alpha",
+        "desktop:/Projects/Alpha",
+        None,
+    )
+    .unwrap();
+
+    let approvals = Arc::new(ApprovalHub::new());
+    let audit = Arc::new(MemAudit::default());
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "steps": [
+                { "use": "file_find", "intent": "Find Alpha files in downloads:/" },
+                { "use": "move_files", "intent": "Move the Alpha files to desktop:/Projects/Alpha" }
+            ]
+        })
+        .to_string(),
+        json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_contains": "Alpha", "file_type": null }).to_string(),
+        json!({
+            "dest": "desktop:/Projects/Alpha",
+            "groups": [{ "folder": "Alpha", "files": ["f1", "f2"] }]
+        })
+        .to_string(),
+    ]));
+    let rt = build_runtime(&env, store.clone(), approvals.clone(), llm.clone(), audit);
+
+    let run_id = rt.start_run(start_req(prompt)).unwrap();
+    let mut aid = None;
+    for _ in 0..160 {
+        let events = store.list_events_after(&run_id, 0).unwrap();
+        if let Some(ev) = events.iter().find(|e| e.event == "approval_required") {
+            aid = ev.data["id"].as_str().map(str::to_owned);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(approvals.resolve(&aid.unwrap(), true).unwrap());
+    wait_for_status(&store, &run_id, RunStatus::Completed).await;
+
+    let alpha_dir = env.desktop.join("Projects").join("Alpha");
+    assert!(alpha_dir.join("Alpha_budget_Q3.xlsx").exists());
+    assert!(alpha_dir.join("Alpha_kickoff_notes.docx").exists());
+    assert!(
+        !alpha_dir.join("Alpha").exists(),
+        "must not double-nest Alpha/Alpha"
+    );
+    assert!(env.downloads.join("Beta_vendor_quote.pdf").exists());
+
+    let reqs = llm.requests();
+    assert!(
+        reqs.iter().any(|r| r.messages.iter().any(|m| {
+            m.role == ChatRole::User
+                && m.content.contains(
+                    "Preferred destination directory from memory: desktop:/Projects/Alpha",
+                )
+        })),
+        "expected preferred dest memory hint in move_files prompt"
     );
 }

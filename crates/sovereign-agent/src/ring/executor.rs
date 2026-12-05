@@ -2351,13 +2351,37 @@ impl RingRuntime {
             }
 
             if !recipe_step.fill.is_empty() {
-                let ctx_summary = build_fill_context_summary(
+                let mut ctx_summary = build_fill_context_summary(
                     &recipe_step,
                     &inst_prefix,
                     plan.source == PlanSource::Planner,
                     &schema_ctx,
                     &state,
                 );
+                let mem_dest = if matches!(
+                    tool_name.as_str(),
+                    "move_files" | "copy_files" | "make_dir" | "search_files" | "memory_save"
+                ) {
+                    let (mem_section, preferred_dest) =
+                        self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                    if !mem_section.trim().is_empty() {
+                        ctx_summary.push_str("Memory:\n");
+                        ctx_summary.push_str(&mem_section);
+                        if !mem_section.ends_with('\n') {
+                            ctx_summary.push('\n');
+                        }
+                    }
+                    if let Some(ref dest_vp) = preferred_dest {
+                        if recipe_step.fill.iter().any(|k| k == "dest") {
+                            ctx_summary.push_str(&format!(
+                                "Preferred destination directory from memory: {dest_vp} (set dest=\"{dest_vp}\" and group folder=\"\" to move files directly into {dest_vp})\n"
+                            ));
+                        }
+                    }
+                    preferred_dest
+                } else {
+                    None
+                };
                 let extra_handles = ExtraFillHandles {
                     artifacts: state.run_artifacts.clone(),
                     tables: schema_ctx.tables.keys().cloned().collect(),
@@ -2376,7 +2400,10 @@ impl RingRuntime {
                 )
                 .await
                 {
-                    Ok(filled) => {
+                    Ok(mut filled) => {
+                        if matches!(tool_name.as_str(), "move_files" | "copy_files") {
+                            normalize_move_dest_nesting(&mut filled, mem_dest.as_deref());
+                        }
                         if let (Some(base), Some(extra)) =
                             (rendered_args.as_object_mut(), filled.as_object())
                         {
@@ -4311,7 +4338,10 @@ impl RingRuntime {
                     .unwrap_or(false)
         });
         if has_unfilled {
-            let state_summary = build_instance_state_summary(schema_ctx, state);
+            let mut state_summary = build_instance_state_summary(schema_ctx, state);
+            if plan.source == PlanSource::Planner {
+                append_planner_instance_context(&mut state_summary, prefix, state);
+            }
             let available_roots = self.roots.available_names();
             let (mem_section, preferred_dest) =
                 self.load_prompt_memory(&req.user_id, &req.prompt)?;
@@ -6255,6 +6285,70 @@ fn build_instance_state_summary(schema_ctx: &SchemaCtx, state: &RunState) -> Str
         }
     }
     lines
+}
+
+fn append_planner_instance_context(out: &mut String, prefix: &str, state: &RunState) {
+    if let Some(inst) = state.instances.iter().find(|i| i.prefix == prefix) {
+        if !inst.intent.trim().is_empty() {
+            out.push_str(&format!(
+                "Target sub-step ({prefix}): {}\n",
+                inst.intent.trim()
+            ));
+        }
+    }
+    for inst in &state.instances {
+        if inst.prefix == prefix {
+            continue;
+        }
+        let Some(slot_map) = state.slots.get(&inst.prefix) else {
+            continue;
+        };
+        let pairs: Vec<String> = slot_map
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| match v.as_str() {
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={v}"),
+            })
+            .collect();
+        if !pairs.is_empty() {
+            out.push_str(&format!(
+                "Earlier step ({}) already used slots: {}\n",
+                inst.prefix,
+                pairs.join(", ")
+            ));
+        }
+    }
+}
+
+fn normalize_move_dest_nesting(filled: &mut Value, preferred_dest: Option<&str>) {
+    let Some(pref) = preferred_dest.map(|s| s.trim_end_matches('/')) else {
+        return;
+    };
+    let Some(leaf) = pref.rsplit('/').next().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(dest_str) = filled
+        .get("dest")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('/'))
+    else {
+        return;
+    };
+    if !dest_str.eq_ignore_ascii_case(pref) {
+        return;
+    }
+    if let Some(groups) = filled.get_mut("groups").and_then(|v| v.as_array_mut()) {
+        for group in groups {
+            if let Some(folder) = group.get("folder").and_then(|v| v.as_str()) {
+                if folder.trim().eq_ignore_ascii_case(leaf) {
+                    if let Some(obj) = group.as_object_mut() {
+                        obj.insert("folder".into(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn render_best_effort_args(

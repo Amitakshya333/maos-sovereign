@@ -2546,7 +2546,7 @@ async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResul
         ));
     }
     let value = if parsed.kind == "project_folder" {
-        ctx.roots.parse(raw_value)?.as_str().to_owned()
+        normalize_project_folder_vpath(ctx.roots, raw_value)?
     } else {
         raw_value.to_owned()
     };
@@ -2567,6 +2567,26 @@ async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResul
             value,
         }),
     })
+}
+
+fn normalize_project_folder_vpath(roots: &RingRoots, raw: &str) -> RingResult<String> {
+    match roots.parse(raw) {
+        Ok(vp) => Ok(vp.as_str().to_owned()),
+        Err(orig_err) => {
+            let slashed = raw.trim().replace('\\', "/");
+            let (head, rest) = slashed.split_once('/').unwrap_or((&slashed, ""));
+            let head_root = head.strip_suffix(':').unwrap_or(head);
+            let matched = roots
+                .available_names()
+                .into_iter()
+                .find(|avail| avail.eq_ignore_ascii_case(head_root));
+            if let Some(root_name) = matched {
+                let candidate = format!("{root_name}:/{}", rest.trim_start_matches('/'));
+                return Ok(roots.parse(&candidate)?.as_str().to_owned());
+            }
+            Err(orig_err)
+        }
+    }
 }
 
 async fn preview_reused_tool(

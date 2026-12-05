@@ -63,7 +63,10 @@ pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
         }
     }
 
-    if hits.len() >= 2 || !second_clause_recipes.is_empty() {
+    if hits.len() >= 2
+        || !second_clause_recipes.is_empty()
+        || (hits.iter().any(|r| r.id == "remember") && has_compound_remember_clauses(prompt))
+    {
         return Route::Planner(candidate_ids);
     }
 
@@ -158,7 +161,7 @@ pub fn planner_use_catalogue(
             &["folder", "directory", "mkdir", "sub-folder", "subfolder"],
         ),
         ("copy_files", &["copy", "duplicate", "backup"]),
-        ("move_files", &["move", "organize", "sort"]),
+        ("move_files", &["move", "organize", "sort", "put", "place"]),
         ("rename_files", &["rename"]),
         ("trash_files", &["trash", "delete", "remove"]),
         (
@@ -265,7 +268,7 @@ fn loose_tool_families_for_prompt(prompt: &str) -> Option<Vec<&'static str>> {
         return None;
     };
     let Ok(fs_verb_re) = Regex::new(
-        r"(?i)\b(copy|duplicate|move|rename|delete|trash|remove|list|find|search|read|open)\b",
+        r"(?i)\b(copy|duplicate|move|put|place|rename|delete|trash|remove|list|find|search|read|open)\b",
     ) else {
         return None;
     };
@@ -350,4 +353,24 @@ fn conjunction_second_clause_recipes(prompt: &str, recipes: &[Recipe]) -> Vec<St
         }
     }
     extra_recipes
+}
+
+fn has_compound_remember_clauses(prompt: &str) -> bool {
+    let Ok(explicit_re) = Regex::new(r"(?i)(?:,\s*and\b|\band\s+(?:that|remember|also)\b)") else {
+        return false;
+    };
+    if explicit_re.is_match(prompt) {
+        return true;
+    }
+
+    let Ok(and_re) = Regex::new(r"(?i)\band\b") else {
+        return false;
+    };
+    let Ok(stmt_verb_re) = Regex::new(r"(?i)\b(?:is|are|belongs?|goes?|lives?|prefers?)\b") else {
+        return false;
+    };
+    let matched = and_re.find_iter(prompt).any(|m| {
+        stmt_verb_re.is_match(&prompt[..m.start()]) && stmt_verb_re.is_match(&prompt[m.end()..])
+    });
+    matched
 }
