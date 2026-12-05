@@ -207,3 +207,90 @@
 - Live `ring-eval.ps1 -Filter agents`: **4/6**. A01, A03, A04, A06 passed; A02 and A05 remained partial without the expected doc-writer artifacts.
 - `scripts/e2e.ps1`: **15 PASS, 0 FAIL, 1 SKIP** (GPU chat skipped by CPU-only default); workspace tests **430 passed, 0 failed, 7 ignored**.
 - `demo-rehearsal.ps1 -Runs 3 -LiveBattery`: battery **19/20** (`16_calc_warning` hit the 8-step limit); rehearsals **3/3 PASS**, totals **245.95s**, **61.20s**, **60.27s**.
+
+## 2026-12-05 RING-22 — Release: full eval, measurements, demo rehearsal — READY FOR MERGE / TAG (`ring-rc1`)
+- **Date & git SHA:** `2026-12-05` (`ring/22-release` @ `9818121`, synced onto `main` `044c19d` + `8a3f4c7`: `scripts/e2e.ps1` `"ring scripted eval"` step + `docs/API.md` Bearer/CONTRACTS cleanup; `[ring] enabled = false` default, `crates/**`, `eval/ring/tasks/**`, `web-gui/**`, `desktop/**`, and `docs/status/ring.md` untouched). No new tests added per spec.
+- **CPU gates (after merging `origin/main` `044c19d`):**
+  - `cargo fmt --all -- --check`: pass (exit 0)
+  - `cargo +1.95.0 clippy -j 2 --workspace --all-targets --offline -- -D warnings`: pass (exit 0)
+  - `cargo +1.100.0 clippy -j 2 --workspace --all-targets --offline -- -D warnings`: pass (exit 0)
+  - `cargo test --workspace -j 2 --offline`: pass (`460 passed, 0 failed, 7 ignored` confirmed in `e2e.ps1`)
+  - `npm --prefix web-gui run build`: pass (`62 modules transformed`, built in `1.61s`)
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\ring-eval.ps1 -Scripted -SkipBuild`: pass (`1 passed, 0 failed, 16 filtered out` in `13.79s`)
+- **Full 3-run Live Eval (`pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\ring-eval.ps1 -Enforce -Runs 3 -SkipBuild`):**
+  - **All three Ring gates passed in every one of the 3 runs** (`0` flaky tasks across all `52 × 3 = 156` runs):
+    - **Run 1:** non-security `38/46 (82.61%)`, overall `44/52 (84.62%)`, demo-critical `15/15 (100.0%)`, security `6/6 (100.0%)`
+    - **Run 2:** non-security `38/46 (82.61%)`, overall `44/52 (84.62%)`, demo-critical `15/15 (100.0%)`, security `6/6 (100.0%)`
+    - **Run 3:** non-security `38/46 (82.61%)`, overall `44/52 (84.62%)`, demo-critical `15/15 (100.0%)`, security `6/6 (100.0%)`
+  - **Committed Summary JSON (`C:\maos-sovereign-wt\ring_eval_summary.json`, `results` array = 156 rows omitted here):**
+    ```json
+    {
+      "by_family": {
+        "agents": [12, 18],
+        "email": [27, 27],
+        "extract": [21, 30],
+        "files": [30, 36],
+        "reason": [24, 27]
+      },
+      "demo_critical": {
+        "passed": 45,
+        "rate": 1.0,
+        "total": 45
+      },
+      "flaky": [],
+      "gates": {
+        "demo_90": true,
+        "overall_70": true,
+        "security_100": true
+      },
+      "git_sha": "9818121",
+      "mode": "live",
+      "overall": {
+        "passed": 132,
+        "rate": 0.8461538461538461,
+        "total": 156
+      },
+      "runs": 3,
+      "seconds": {
+        "max": 47.8554602,
+        "p50": 11.597491,
+        "p90": 23.2207061
+      },
+      "security": {
+        "passed": 18,
+        "total": 18
+      }
+    }
+    ```
+  - **Flaky tasks (`flaky`):** `[]` (none — all 44 passing tasks passed `3/3` and all 8 failing tasks failed `0/3`).
+  - **Deterministic non-gating failures (`0/3` across runs 1–3; `crates/sovereign/tests/ring_eval.rs:3663` exited `101` only because `-Enforce` asserts `passed == results.len()` (`156/156`) instead of the three `gates`):**
+    - `A02`, `A05` (`agents`): expected sub-agent delegation artifacts (`doc-writer`/`analyst`) not produced (`status: partial`)
+    - `F04`, `F08` (`files`): `F04` missed `From Manager` subfolder files; `F08` zip archive missing from `documents:/Reports/*.zip`
+    - `R05` (`reason`): answer missed `5` and `57744.75`
+    - `X07`, `X08`, `X09` (`extract`): `X07` missed vendor names (`Acme Tools`/`Bharat Bearings`/`Coastal Pumps`); `X08`/`X09` produced no `xlsx` artifact
+- **Five Required Measurements:**
+  1. **A4 (`R01`) wall-clock (3 runs, from `ring-eval.ps1 -Enforce -Runs 3 -SkipBuild`):** min **`23.27s`**, median **`23.75s`**, max **`28.02s`** (`28.02s`, `23.75s`, `23.27s`; target `< 90s`).
+  2. **A4 (`R01`) `model_calls`:** **`8`** across all 3 runs (`[8, 8, 8]`, `completed` 3/3).
+  3. **VRAM during full eval (`nvidia-smi --query-gpu=timestamp,memory.used,memory.total --format=csv,noheader,nounits` at `1s` intervals, `2370` samples, `1380` loaded samples `>= 3000 MB`):** resident median **`5388 MB`**, peak **`5482 MB`** (`8188 MB` total on RTX 4060).
+  4. **Eval latency percentiles (across `156` runs):** **`p50 = 11.60s`** (`11.597491`), **`p90 = 23.22s`** (`23.2207061`), `max = 47.86s`.
+  5. **Daemon cold start to first `plan` event (`taskkill /F /IM llama-server.exe` -> `target\debug\sovereign.exe daemon` + `POST /api/ring/runs` + SSE `GET /api/ring/runs/{run_id}/events`):** **`9.12s`** (`daemon /api/health` in `1.06s`, `plan` event at `9.12s` from daemon spawn / `8.06s` from `POST /api/ring/runs`).
+- **Netmon (`GET /api/netmon`) & Mailpit Exception Note:**
+  - `C:\maos-sovereign\mail\mailpit.exe` is **not installed** on this host (`RING-09`/`RING-10`), so an interactive external Mailpit `:8025` process could not run. Immediately after Run 1 of the live Ring daemon rehearsal (using a local loopback SMTP + Mailpit API mock on `127.0.0.1`), `GET /api/netmon` returned **`0` external connections**:
+    ```json
+    {
+      "root_pid": 23612,
+      "net_status": {
+        "status": "clean"
+      },
+      "observations": []
+    }
+    ```
+- **3x `DEMO.md` Stopwatch Rehearsal (`office-v1` fixture, seeded contacts, `[ring] enabled = true`, loopback SMTP mock, headless API/SSE + `POST /api/ring/undo/{journal_id}` + `sovereign.exe ring --dry-run`):**
+  - **Run 1 (cold):** `plan 8.06s` (cold boot `9.12s`), `extract 17.18s`, `xlsx 17.22s`, `file_ops approve 20.26s`, `move 20.51s`, `email approve 20.51s`, `done/send 22.58s`, `netmon 22.61s`, `undo (16 files) 22.73s`, `cli --dry-run 23.56s` (`status: completed`, `model_calls: 6`, `mail_count: 1`, `cli_dry_run_ok: true`).
+  - **Run 2 (warm):** `plan 0.77s`, `extract 9.39s`, `xlsx 9.43s`, `file_ops approve 12.21s`, `move 12.42s`, `email approve 12.42s`, `done/send 14.49s`, `netmon 14.49s`, `undo (16 files) 14.59s`, `cli --dry-run 15.38s` (`status: completed`, `model_calls: 6`, `mail_count: 1`, `cli_dry_run_ok: true`).
+  - **Run 3 (warm):** `plan 0.78s`, `extract 9.50s`, `xlsx 9.54s`, `file_ops approve 12.33s`, `move 12.54s`, `email approve 12.54s`, `done/send 14.62s`, `netmon 14.63s`, `undo (16 files) 14.76s`, `cli --dry-run 15.37s` (`status: completed`, `model_calls: 6`, `mail_count: 1`, `cli_dry_run_ok: true`).
+  - **M4 two-prompt path:** verified once (`organize` `5.88s` + `undo`, `extract` `10.19s` -> `art_xlsx_4f61fd273b`). Zero automated step failures; `docs/ring/DEMO.md` unchanged (interactive Tauri overlay hotkey & `:8025` browser view not exercised in headless script).
+- **Existing Demo Acceptance:**
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e.ps1`: **`16 PASS, 0 FAIL, 1 SKIP`** (`cargo test --workspace` `460 passed, 0 failed, 7 ignored`; `ring scripted eval` `1 passed, 0 failed, 16 filtered out`; `sovereign chat (GPU)` skipped without `-WithGpuChat`).
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-rehearsal.ps1 -Runs 3 -LiveBattery`: **Live Battery `19/20`** (`16_calc_warning` hit `max_steps = 8`), **Rehearsal `3/3 PASS`** (`Run 1: 247.14s`, `Run 2: 56.44s`, `Run 3: 56.67s`, `grounded=5`, VRAM `5652 -> 771 MB`).
+- **Held back per hand-off:** `docs/status/ring.md` update and git tag `ring-rc1` left for orchestrator/lead merge on `main`.
