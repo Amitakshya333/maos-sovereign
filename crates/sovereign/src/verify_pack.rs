@@ -821,12 +821,6 @@ fn verify_config_assets(
             None,
             "[ring.mail.demo_server].bin is missing or empty".to_owned(),
         ));
-    } else {
-        out.push(skipped_config_entry(
-            "ring.mail.demo_server",
-            "ring.mail",
-            "not configured",
-        ));
     }
 
     Ok(())
