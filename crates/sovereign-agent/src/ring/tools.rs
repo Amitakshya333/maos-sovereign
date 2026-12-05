@@ -567,7 +567,17 @@ fn schema_rename_files(ctx: &SchemaCtx) -> Value {
                     }
                 }
             },
-            "on_conflict": { "enum": ["rename", "skip"] }
+            "on_conflict": { "enum": ["rename", "skip"] },
+            "files": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": file_ref_schema(ctx)
+            },
+            "prefix": { "type": "string", "maxLength": 60 },
+            "suffix": { "type": "string", "maxLength": 60 },
+            "replace_from": { "type": "string", "maxLength": 60 },
+            "replace_to": { "type": "string", "maxLength": 60 }
         }
     })
 }
@@ -630,16 +640,19 @@ fn schema_email_search(_ctx: &SchemaCtx) -> Value {
 }
 
 fn schema_email_read(ctx: &SchemaCtx) -> Value {
-    let msg_prop = match ctx.message_handle_enum() {
-        Some(handles) => json!({ "type": "string", "enum": handles }),
-        None => json!({ "type": "string" }),
-    };
+    // Always an enum (possibly empty): only handles registered by a prior
+    // email_search validate, never an invented id (S02 hardening).
+    let handles = ctx.message_handle_enum().unwrap_or_default();
     json!({
         "type": "object",
         "required": ["message"],
         "additionalProperties": false,
         "properties": {
-            "message": msg_prop,
+            "message": {
+                "type": "string",
+                "enum": handles,
+                "description": "Handle from a prior email_search in this run; call email_search before email_read.",
+            },
             "max_chars": { "type": "integer", "minimum": 500, "maximum": 6000 }
         }
     })
@@ -997,9 +1010,50 @@ struct RenameItemArg {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RenameArgs {
+    #[serde(default)]
     renames: Vec<RenameItemArg>,
     #[serde(default)]
+    files: Vec<FileRef>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    suffix: Option<String>,
+    #[serde(default)]
+    replace_from: Option<String>,
+    #[serde(default)]
+    replace_to: Option<String>,
+    #[serde(default)]
     on_conflict: ConflictPolicy,
+}
+
+fn apply_rename_affixes(
+    name: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    replace_from: Option<&str>,
+    replace_to: Option<&str>,
+) -> String {
+    let mut renamed = name.to_owned();
+    if let (Some(from), Some(to)) = (replace_from, replace_to) {
+        if !from.is_empty() {
+            renamed = renamed.replace(from, to);
+        }
+    }
+    if let Some(prefix) = prefix {
+        if !prefix.is_empty() {
+            renamed = format!("{prefix}{renamed}");
+        }
+    }
+    if let Some(suffix) = suffix {
+        if !suffix.is_empty() {
+            if let Some((stem, ext)) = renamed.rsplit_once('.') {
+                renamed = format!("{stem}{suffix}.{ext}");
+            } else {
+                renamed = format!("{renamed}{suffix}");
+            }
+        }
+    }
+    renamed
 }
 
 #[derive(Deserialize)]
@@ -1585,15 +1639,48 @@ fn check_batch_pins_allowing_artifacts(pins: &PlanPins, batch: &Batch) -> RingRe
 async fn preview_rename_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
     let parsed: RenameArgs =
         serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
-    if parsed.renames.is_empty() || parsed.renames.len() > 100 {
+    let computed = !parsed.files.is_empty();
+    if computed && !parsed.renames.is_empty() {
+        return Err(RingError::invalid_input(
+            "provide renames or files+affix, not both",
+        ));
+    }
+    let renames: Vec<RenameItemArg> = if computed {
+        if parsed.files.len() > 100 {
+            return Err(RingError::invalid_input("files must have 1..=100 entries"));
+        }
+        let mut out = Vec::with_capacity(parsed.files.len());
+        for fref in &parsed.files {
+            let (_, vp) = resolve_file_ref(fref, ctx)?;
+            let old = vp.file_name().unwrap_or_default();
+            let new_name = apply_rename_affixes(
+                old,
+                parsed.prefix.as_deref(),
+                parsed.suffix.as_deref(),
+                parsed.replace_from.as_deref(),
+                parsed.replace_to.as_deref(),
+            );
+            if new_name.is_empty() || new_name == old {
+                continue;
+            }
+            out.push(RenameItemArg {
+                file: fref.clone(),
+                new_name,
+            });
+        }
+        out
+    } else {
+        parsed.renames
+    };
+    if renames.is_empty() || renames.len() > 100 {
         return Err(RingError::invalid_input(
             "renames must have 1..=100 entries",
         ));
     }
 
     let in_scope_handles: Vec<String> = ctx.schema_ctx.handles.keys().cloned().collect();
-    let mut requests = Vec::with_capacity(parsed.renames.len());
-    for item in parsed.renames {
+    let mut requests = Vec::with_capacity(renames.len());
+    for item in renames {
         let (_, vp) = resolve_file_ref(&item.file, ctx)?;
         requests.push(BatchRequest::Rename {
             from: vp,
@@ -1925,7 +2012,9 @@ async fn preview_email_search(
         limit: parsed.limit.clamp(1, 20),
     };
     let mut items = reader.search(&query).await?;
-    if query.query.trim().is_empty() {
+    // Empty query alone means "latest one"; with `since` it is a window
+    // listing (e.g. "emails this week") and must keep every match.
+    if query.query.trim().is_empty() && query.since.is_none() {
         items.sort_by(|a, b| {
             let a_date = chrono::DateTime::parse_from_rfc3339(&a.date).ok();
             let b_date = chrono::DateTime::parse_from_rfc3339(&b.date).ok();

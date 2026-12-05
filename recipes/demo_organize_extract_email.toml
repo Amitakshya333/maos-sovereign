@@ -1,0 +1,97 @@
+id = "demo_organize_extract_email"
+title = "Demo: organize, extract invoice totals, email summary"
+description = "Flagship demo flow: organize Downloads into Desktop project folders, extract invoice totals into a spreadsheet, and email the summary with the sheet attached."
+family = "report"
+priority = 80
+
+[match]
+any = ['\borgani[sz]e\b.*\bextract\b.*\bemail\b']
+all = []
+none = []
+# No verbs: the flagship is selected by regex + router rule only, so it never
+# bloats second-clause candidate lists (and the planner 8-slot catalogue).
+verbs = []
+examples = [
+  "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor.",
+  "Organize the files in Downloads into project folders on my Desktop, extract the totals from the vendor invoices into a spreadsheet, and email the summary to my manager.",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder holding the files to organize and the invoices to extract"
+pin = "source_root"
+
+[slots.dest]
+type = "vpath_dir"
+required = true
+default = "desktop:/Projects"
+description = "Folder that will receive the new project sub-folders"
+pin = "dest_root"
+
+[slots.recipient]
+type = "contact"
+required = true
+default = "priya.nair@plant.local"
+pin = "recipient"
+description = "Who receives the summary email (demo fixture supervisor)"
+
+[[steps]]
+id = "scan_inv"
+tool = "search_files"
+title = "Find invoice documents in {{slots.source}}"
+args = { root = "{{slots.source}}", recursive = true, limit = 40 }
+
+[[steps]]
+id = "extract"
+tool = "extract_fields"
+title = "Extract invoice numbers and totals"
+agent = "analyst"
+args = { fields = [{ name = "invoice_number", type = "string" }, { name = "total", type = "money" }] }
+fill = ["files"]
+hint = "Select the invoice document handles to extract."
+context = ["scan_inv.files"]
+
+[[steps]]
+id = "sheet"
+tool = "table_to_xlsx"
+title = "Export invoice totals to Excel"
+args = { table = "{{steps.extract.table}}", add_totals = true, sheet_name = "Invoice totals", file_stem = "invoice_totals" }
+
+[[steps]]
+id = "scan_org"
+tool = "search_files"
+title = "Find files in {{slots.source}}"
+args = { root = "{{slots.source}}", recursive = false, limit = 200 }
+
+[[steps]]
+id = "move"
+tool = "move_files"
+title = "Move files into folders under {{slots.dest}}"
+args = { dest = "{{slots.dest}}", on_conflict = "rename" }
+fill = ["groups"]
+hint = "Put each file into one folder named after its project or topic."
+context = ["scan_org.files"]
+
+[[steps]]
+id = "lookup"
+tool = "contacts_lookup"
+title = "Look up recipient {{slots.recipient}}"
+args = { query = "{{slots.recipient}}", limit = 5 }
+
+[[steps]]
+id = "draft"
+tool = "email_draft"
+title = "Draft summary email to {{slots.recipient}}"
+args = { to = ["{{slots.recipient}}"], subject = "Invoice totals summary", body = "All five invoices are organized and extracted.\n\nCombined total: {{facts.t1.sum.total}}\n\nDetails are in the attached spreadsheet.", attachments = ["{{steps.sheet.path}}"] }
+
+[[steps]]
+id = "send"
+tool = "email_send"
+title = "Send summary email to {{slots.recipient}}"
+args = { draft = "{{steps.draft.draft}}" }
+
+[finish]
+summary = "Moved {{steps.move.applied}} files under {{slots.dest}}, extracted {{steps.extract.row_count}} invoice(s) into {{steps.sheet.path}}, and emailed the summary."
+notify = true

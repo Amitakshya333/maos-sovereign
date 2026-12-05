@@ -1739,6 +1739,15 @@ impl RingRuntime {
                         )
                         .await?;
                     }
+                    if crate::ring::router::has_external_destination(&req.prompt)
+                        && !plan_entries.iter().any(|e| e.use_tool == "cannot_do")
+                    {
+                        plan_entries.push(PlanEntry {
+                            use_tool: "cannot_do".to_owned(),
+                            intent: "Cannot reach the external destination from here; it needs an online upload the agent cannot perform."
+                                .to_owned(),
+                        });
+                    }
                 }
                 Route::Chat => {
                     if let Some((bot_id, task)) =
@@ -1780,6 +1789,7 @@ impl RingRuntime {
                                 agent: Some("lead".to_owned()),
                                 on_error: "abort".to_owned(),
                                 effect: Some(Effect::Meta),
+                                only_when_slot: None,
                             }],
                             finish: None,
                             valid: true,
@@ -2296,6 +2306,57 @@ impl RingRuntime {
                     "attempt": 1,
                 }),
             )?;
+
+            // Conditional steps: an unset/empty only_when_slot means the step was
+            // never requested, so record done without acting (never skipped,
+            // which would force partial).
+            let only_slot = step_recipe_opt.and_then(|rec| {
+                rec.steps
+                    .iter()
+                    .find(|s| s.id == step_meta.recipe_step_id)
+                    .and_then(|s| s.only_when_slot.as_deref())
+            });
+            if let Some(only_slot) = only_slot {
+                let wanted = slots_map
+                    .get(only_slot)
+                    .is_some_and(|v| !(v.is_null() || v.as_str().is_some_and(str::is_empty)));
+                if !wanted {
+                    plan.steps[step_idx].status = StepStatus::Done;
+                    self.record_audit(
+                        run_id,
+                        &req.user_id,
+                        &req.client,
+                        "ring_step_result",
+                        json!({
+                            "step_id": step_id,
+                            "tool": tool_name,
+                            "status": "done",
+                            "skipped_optional": true,
+                            "artifact_ids": [],
+                            "taint_added": [],
+                            "error": Value::Null,
+                        }),
+                    )?;
+                    self.emit_persisted(
+                        run_id,
+                        "step_result",
+                        json!({
+                            "run_id": run_id,
+                            "step_id": step_id,
+                            "status": "done",
+                            "summary": format!("not requested ({only_slot} empty)"),
+                            "output_preview": Value::Null,
+                            "artifacts": [],
+                            "taint_added": [],
+                            "duration_ms": 0,
+                            "error": Value::Null,
+                        }),
+                    )?;
+                    self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                    self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
+                    continue;
+                }
+            }
 
             // Check C7 rule 1: if a fill step needs file handles and none exist -> skipped ("nothing to do").
             if !recipe_step.fill.is_empty()
@@ -3526,14 +3587,30 @@ impl RingRuntime {
         let mut total_scanned = 0u64;
         let mut any_truncated = false;
         let mut all_taint = Vec::new();
+        let wanted_roots: Option<Vec<String>> = base_args
+            .get("roots")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                s.split(',')
+                    .map(|r| r.trim().to_ascii_lowercase())
+                    .filter(|r| !r.is_empty())
+                    .collect()
+            })
+            .filter(|roots: &Vec<String>| !roots.is_empty());
 
         for root_name in ["downloads", "documents", "desktop"] {
             if !self.roots.available_names().iter().any(|n| n == root_name) {
                 continue;
             }
+            if let Some(wanted) = &wanted_roots {
+                if !wanted.iter().any(|n| n == root_name) {
+                    continue;
+                }
+            }
             let mut per_args = base_args.clone();
             if let Some(obj) = per_args.as_object_mut() {
                 obj.insert("root".into(), Value::String(format!("{root_name}:/")));
+                obj.remove("roots");
             }
             let mut tool_ctx = ToolRunCtx {
                 host: self.host.as_ref(),
@@ -3560,6 +3637,21 @@ impl RingRuntime {
             }
         }
 
+        all_files.sort_by(|a, b| {
+            let a_mod = a.get("modified").and_then(Value::as_str).unwrap_or("");
+            let b_mod = b.get("modified").and_then(Value::as_str).unwrap_or("");
+            b_mod.cmp(a_mod).then_with(|| {
+                let a_path = a.get("path").and_then(Value::as_str).unwrap_or("");
+                let b_path = b.get("path").and_then(Value::as_str).unwrap_or("");
+                a_path.cmp(b_path)
+            })
+        });
+        let limit = base_args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 200) as usize;
+        all_files.truncate(limit);
         let count = all_files.len();
         Ok(PreviewOutcome::Result {
             value: json!({
@@ -3965,7 +4057,14 @@ impl RingRuntime {
                         step_id: sid,
                         instance: prefix.clone(),
                         recipe_step_id: spec.name.to_owned(),
-                        on_error: "abort".to_owned(),
+                        // email_read before a successful email_search fails
+                        // handle validation; replan so the model can search
+                        // first instead of aborting the run (S02).
+                        on_error: if spec.name == "email_read" {
+                            "replan".to_owned()
+                        } else {
+                            "abort".to_owned()
+                        },
                         hint: Some(entry.intent.clone()),
                         context: Vec::new(),
                         planned_before_taint,
@@ -4021,6 +4120,11 @@ impl RingRuntime {
                 };
                 let mut slot_values: BTreeMap<String, Value> = BTreeMap::new();
                 let mut missing_msg: Option<String> = None;
+                let code_pins = if is_planner {
+                    crate::ring::router::pin_planner_slot_values(&req.prompt, rec, available_roots)
+                } else {
+                    crate::ring::router::pin_explicit_slot_values(&req.prompt, rec, available_roots)
+                };
                 let has_pinned = rec.slots.values().any(|s| s.pin.is_some());
                 if has_pinned {
                     let mut p1_ctx = String::new();
@@ -4059,10 +4163,25 @@ impl RingRuntime {
 
                     for (sname, sdef) in &rec.slots {
                         if sdef.pin.is_some() {
+                            let model_val_owned: Option<Value> = match code_pins.get(sname) {
+                                Some(pin)
+                                    if matches!(
+                                        sdef.slot_type.as_str(),
+                                        "vpath_dir" | "vpath_file"
+                                    ) =>
+                                {
+                                    Some(crate::ring::router::merge_vpath_slot_pin(
+                                        pin,
+                                        pinned_raw.get(sname),
+                                    ))
+                                }
+                                Some(pin) => Some(pin.clone()),
+                                None => pinned_raw.get(sname).cloned(),
+                            };
                             let val = resolve_slot_value(
                                 sname,
                                 sdef,
-                                pinned_raw.get(sname),
+                                model_val_owned.as_ref(),
                                 &mut missing_msg,
                             );
                             let resolved = resolve_contact_slot_if_needed(
@@ -4074,6 +4193,19 @@ impl RingRuntime {
                                 &mut missing_msg,
                             )?;
                             slot_values.insert(sname.clone(), resolved);
+                        }
+                    }
+                    // file_sort sorts in place unless the prompt names another
+                    // destination; the static default would scatter F03 to Sorted.
+                    if rec.id == "file_sort"
+                        && !code_pins.contains_key("dest")
+                        && slot_values.contains_key("dest")
+                    {
+                        let lower = req.prompt.to_ascii_lowercase();
+                        if !lower.contains("desktop") && !lower.contains("sorted") {
+                            if let Some(source) = slot_values.get("source").cloned() {
+                                slot_values.insert("dest".to_owned(), source);
+                            }
                         }
                     }
                 }
@@ -4296,11 +4428,18 @@ impl RingRuntime {
             .await?;
 
             let mut missing_msg: Option<String> = None;
+            let code_pins = if plan.source == PlanSource::Planner {
+                crate::ring::router::pin_planner_slot_values(&req.prompt, rec, &available_roots)
+            } else {
+                crate::ring::router::pin_explicit_slot_values(&req.prompt, rec, &available_roots)
+            };
             let entry = state.slots.entry(prefix.to_owned()).or_default();
             for (sname, sdef) in &rec.slots {
                 if sdef.pin.is_none() {
                     let val = if latest_email && sname == "query" {
                         Value::String(String::new())
+                    } else if let Some(pinned) = code_pins.get(sname) {
+                        pinned.clone()
                     } else {
                         resolve_slot_value(sname, sdef, other_raw.get(sname), &mut missing_msg)
                     };
@@ -4398,6 +4537,7 @@ impl RingRuntime {
             agent: Some(plan_step.agent.clone()),
             on_error: meta.on_error.clone(),
             effect: Some(plan_step.effect),
+            only_when_slot: None,
         }
     }
 
@@ -5531,6 +5671,7 @@ impl RingRuntime {
                             agent: Some(bot_id.to_owned()),
                             on_error: "abort".to_owned(),
                             effect: Some(spec.effect),
+                            only_when_slot: None,
                         };
 
                         let mut child_ctx_summary = inputs_summary.clone();

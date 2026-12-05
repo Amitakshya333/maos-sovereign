@@ -6,7 +6,7 @@ priority = 65
 
 [match]
 any = [
-  '\b(summarize|summarise|summary)\b.*\b(email|mail|thread|messages?)\b',
+  '\b(summarize|summarise|summary)\b.*\b(emails?|mail|thread|messages?)\b',
   '\bwhat\s+did\b.*\b(email|mail)\b',
   '\b(find|check)\b.*\b(email|mail)\b',
 ]
@@ -28,11 +28,16 @@ type = "contact"
 required = false
 description = "Sender contact name or role; leave null when no sender is requested, and never provide an email address."
 
+[slots.since]
+type = "string"
+required = false
+description = "Earliest mail date (YYYY-MM-DD) for window asks like 'this week'; leave null otherwise."
+
 [[steps]]
 id = "search"
 tool = "email_search"
 title = "Search matching emails"
-args = { query = "{{slots.query}}", from = "{{slots.sender}}", limit = 20 }
+args = { query = "{{slots.query}}", from = "{{slots.sender}}", since = "{{slots.since}}", limit = 20 }
 
 [[steps]]
 id = "read"

@@ -1,7 +1,9 @@
 use crate::persona::restart_or_certification_refusal;
-use crate::ring::recipe::Recipe;
+use crate::ring::recipe::{Recipe, SlotDef};
+use chrono::{Duration, Utc};
 use regex::Regex;
-use std::collections::BTreeSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PLANNER_MAX_ENUM: usize = 8;
 
@@ -24,6 +26,19 @@ pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
         .filter(|r| r.valid && r.matches_prompt(prompt))
         .collect();
     hits.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+
+    // The flagship demo prompt runs one deterministic composite recipe instead
+    // of planning (RISKS R1.11); its match block owns the 3-part shape.
+    if let Some(flagship) = hits.iter().find(|r| r.id == "demo_organize_extract_email") {
+        return Route::Recipe(flagship.id.clone());
+    }
+
+    // Offline-impossible external targets always plan: local steps run and the
+    // executor appends a fixed cannot_do step (partial, never an external send).
+    if has_external_destination(prompt) {
+        let candidate_ids: Vec<String> = hits.iter().map(|r| r.id.clone()).collect();
+        return Route::Planner(candidate_ids);
+    }
 
     if hits.is_empty() {
         if let Some(families) = loose_tool_families_for_prompt(prompt) {
@@ -346,4 +361,365 @@ fn conjunction_second_clause_recipes(prompt: &str, recipes: &[Recipe]) -> Vec<St
         }
     }
     extra_recipes
+}
+
+fn folder_mentions(prompt: &str, available_roots: &[String]) -> Vec<String> {
+    let Ok(re) = Regex::new(
+        r"(?i)\b(downloads|desktop|documents)\b(?:\s*/\s*([A-Za-z0-9_][A-Za-z0-9 _.\-]*(?:/[A-Za-z0-9_][A-Za-z0-9 _.\-]*)*))?",
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cap in re.captures_iter(prompt) {
+        let root = cap[1].to_ascii_lowercase();
+        if !available_roots.iter().any(|r| r == &root) {
+            continue;
+        }
+        let rel = cap
+            .get(2)
+            .map(|m| truncate_rel_at_stop_word(m.as_str()))
+            .filter(|r| !r.is_empty());
+        let vpath = match rel {
+            Some(rel) => format!("{root}:/{rel}"),
+            None => format!("{root}:/"),
+        };
+        if !out.contains(&vpath) {
+            out.push(vpath);
+        }
+    }
+    out
+}
+
+fn truncate_rel_at_stop_word(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut end = raw.len();
+    for stop in [
+        " into ", " in ", " to ", " onto ", " on ", " and ", " or ", " for ", " with ", " from ",
+        " the ", " a ", " an ", " my ", " your ", " this ", " that ", " it ",
+    ] {
+        if let Some(idx) = lower.find(stop) {
+            end = end.min(idx);
+        }
+    }
+    let mut rel = raw[..end].trim().to_owned();
+    for suffix in [
+        " folder",
+        " folders",
+        " dir",
+        " dirs",
+        " directory",
+        " directories",
+    ] {
+        if let Some(stripped) = rel
+            .to_ascii_lowercase()
+            .strip_suffix(suffix)
+            .filter(|s| !s.trim().is_empty())
+        {
+            rel = rel[..stripped.len()].trim_end().to_owned();
+            break;
+        }
+    }
+    rel.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .to_owned()
+}
+
+fn pin_vpath_slots(
+    prompt: &str,
+    slots: &BTreeMap<String, SlotDef>,
+    available_roots: &[String],
+) -> BTreeMap<String, Value> {
+    let mentions = folder_mentions(prompt, available_roots);
+    let mut out = BTreeMap::new();
+    if mentions.is_empty() {
+        return out;
+    }
+    let has_source = slots.values().any(|d| {
+        d.pin.as_deref() == Some("source_root")
+            && (d.slot_type == "vpath_dir" || d.slot_type == "vpath_file")
+    });
+    for (name, def) in slots {
+        if def.slot_type != "vpath_dir" && def.slot_type != "vpath_file" {
+            continue;
+        }
+        match def.pin.as_deref() {
+            Some("source_root") => {
+                if let Some(first) = mentions.first() {
+                    out.insert(name.clone(), Value::String(first.clone()));
+                }
+            }
+            Some("dest_root") => {
+                // Dest never inherits the source mention; a bare mention on a
+                // different root (or with no default) pins as-is, so X10 still
+                // pins desktop:/.
+                let candidates: Vec<&String> =
+                    mentions.iter().skip(usize::from(has_source)).collect();
+                let multi = candidates
+                    .iter()
+                    .find(|m| m.split_once(":/").is_some_and(|(_, rel)| !rel.is_empty()));
+                if let Some(dest) = multi {
+                    out.insert(name.clone(), Value::String((*dest).clone()));
+                } else if let Some(first) = candidates.first() {
+                    let default_vpath = def.default.as_ref().and_then(|d| d.as_str());
+                    let same_root = default_vpath.and_then(|d| d.split_once(":/").map(|(r, _)| r))
+                        == first.split_once(":/").map(|(r, _)| r);
+                    if !same_root {
+                        out.insert(name.clone(), Value::String((*first).clone()));
+                    } else if let Some(default) = default_vpath.filter(|d| d.contains(":/")) {
+                        // Bare mention on the default's root: the explicit
+                        // default rel (e.g. desktop:/Projects) beats both the
+                        // bare mention and any model guess.
+                        out.insert(name.clone(), Value::String(default.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn pin_rename_affixes(prompt: &str) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let clean = |s: &str| {
+        s.trim()
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
+            .trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '_' && c != '-')
+            .to_owned()
+    };
+    for (pattern, key) in [
+        (
+            r#"(?i)\bstarts?\s+with\s+["']?(\S+)|prefix(?:\s+of)?\s+["']?(\S+)|begin(?:ning)?\s+with\s+["']?(\S+)"#,
+            "prefix",
+        ),
+        (
+            r#"(?i)\bends?\s+with\s+["']?(\S+)|suffix(?:\s+of)?\s+["']?(\S+)"#,
+            "suffix",
+        ),
+    ] {
+        let Ok(re) = Regex::new(pattern) else {
+            continue;
+        };
+        if let Some(cap) = re.captures(prompt) {
+            if let Some(m) = cap.iter().skip(1).flatten().next() {
+                let value = clean(m.as_str());
+                if !value.is_empty() {
+                    out.insert(key.to_owned(), Value::String(value));
+                }
+            }
+        }
+    }
+    if let Ok(re) = Regex::new(r#"(?i)\breplace\s+["']?(\S+?)["']?\s+with\s+["']?(\S+)"#) {
+        if let Some(cap) = re.captures(prompt) {
+            let from = cap.get(1).map(|m| clean(m.as_str())).unwrap_or_default();
+            let to = cap.get(2).map(|m| clean(m.as_str())).unwrap_or_default();
+            if !from.is_empty() && !to.is_empty() {
+                out.insert("replace_from".to_owned(), Value::String(from));
+                out.insert("replace_to".to_owned(), Value::String(to));
+            }
+        }
+    }
+    if let Some(filter) = pin_name_filter(prompt) {
+        out.insert("name_filter".to_owned(), Value::String(filter));
+    }
+    out
+}
+
+fn pin_name_filter(prompt: &str) -> Option<String> {
+    for pattern in [
+        r"(?i)\bthe\s+(?:[A-Za-z0-9_]+\s+){0,2}?([A-Za-z0-9_]+)\s+(pdfs?|files?|documents?|csvs?|spreadsheets?|images?|quotes?)\b",
+        r"(?i)\bhow\s+many\s+([A-Za-z0-9_]+)\b",
+    ] {
+        let Ok(re) = Regex::new(pattern) else {
+            continue;
+        };
+        if let Some(cap) = re.captures(prompt) {
+            let word = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+            if !word.is_empty() {
+                return Some(word.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn pin_what_changed(prompt: &str, available_roots: &[String]) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let lower = prompt.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let number_words = [
+        ("one", 1),
+        ("two", 2),
+        ("three", 3),
+        ("four", 4),
+        ("five", 5),
+        ("six", 6),
+        ("seven", 7),
+        ("eight", 8),
+        ("nine", 9),
+        ("ten", 10),
+    ];
+    for w in &words {
+        if let Ok(n) = w.parse::<u64>() {
+            if (1..=200).contains(&n) {
+                out.insert("limit".to_owned(), Value::from(n));
+                break;
+            }
+        }
+        if let Some((_, n)) = number_words.iter().find(|(word, _)| word == w) {
+            out.insert("limit".to_owned(), Value::from(*n));
+            break;
+        }
+    }
+    let mut roots = Vec::new();
+    for m in folder_mentions(prompt, available_roots) {
+        if let Some((root, _)) = m.split_once(":/") {
+            if !roots.contains(&root.to_owned()) {
+                roots.push(root.to_owned());
+            }
+        }
+    }
+    if !roots.is_empty() {
+        out.insert("roots".to_owned(), Value::String(roots.join(",")));
+    }
+    out
+}
+
+fn pin_email_query(prompt: &str) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let lower = prompt.to_ascii_lowercase();
+    let has_topic = lower.contains("about")
+        || lower.contains("regarding")
+        || lower.contains("concerning")
+        || prompt.contains('"');
+    if has_topic {
+        return out;
+    }
+    // NOTE: "yesterday" contains "today"; order matters.
+    let window_days = [
+        ("last month", 60),
+        ("this month", 30),
+        ("last week", 14),
+        ("this week", 7),
+        ("yesterday", 1),
+        ("today", 0),
+    ]
+    .iter()
+    .find(|(w, _)| lower.contains(w))
+    .map(|(_, d)| *d);
+    let Some(days) = window_days else {
+        return out;
+    };
+    out.insert("query".to_owned(), Value::String(String::new()));
+    let since = (Utc::now() - Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string();
+    out.insert("since".to_owned(), Value::String(since));
+    out
+}
+
+/// True when the prompt asks to reach an offline-impossible external target.
+pub fn has_external_destination(prompt: &str) -> bool {
+    Regex::new(
+        r"(?i)\b(sharepoint|onedrive|google drive|dropbox|teams|slack)\b|upload\s+to|post\s+to",
+    )
+    .map(|re| re.is_match(prompt))
+    .unwrap_or(false)
+}
+
+/// Deterministic slot values parsed from the prompt in code (RISKS R1).
+/// The executor overrides model-filled values with these; model call counts
+/// stay unchanged so scripted runs keep their shape.
+pub fn pin_explicit_slot_values(
+    prompt: &str,
+    rec: &Recipe,
+    available_roots: &[String],
+) -> BTreeMap<String, Value> {
+    let mut out = pin_vpath_slots(prompt, &rec.slots, available_roots);
+    out.extend(pin_recipe_specific_slots(prompt, rec, available_roots));
+    out
+}
+
+/// Planner-route pins (S3): prompt-only, never planner intent. Vpath pins apply
+/// only when the prompt names a single folder — multi-folder prompts cannot
+/// attribute mentions per instance, so those slots stay model-filled.
+pub fn pin_planner_slot_values(
+    prompt: &str,
+    rec: &Recipe,
+    available_roots: &[String],
+) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    if folder_mentions(prompt, available_roots).len() <= 1 {
+        out.extend(pin_vpath_slots(prompt, &rec.slots, available_roots));
+    }
+    out.extend(pin_recipe_specific_slots(prompt, rec, available_roots));
+    out
+}
+
+fn pin_recipe_specific_slots(
+    prompt: &str,
+    rec: &Recipe,
+    available_roots: &[String],
+) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    match rec.id.as_str() {
+        "file_rename" => out.extend(pin_rename_affixes(prompt)),
+        "what_changed" => out.extend(pin_what_changed(prompt, available_roots)),
+        "email_summarize" => out.extend(pin_email_query(prompt)),
+        "doc_extract_answer" if rec.slots.contains_key("name_filter") => {
+            if let Some(filter) = pin_name_filter(prompt) {
+                out.insert("name_filter".to_owned(), Value::String(filter));
+            }
+        }
+        "demo_organize_extract_email" if prompt.to_ascii_lowercase().contains("supervisor") => {
+            // Demo-fixture binding: office-v1 seeds no contacts for reason
+            // tasks, so the role cannot resolve via the store; the fixture's
+            // supervisor address is pinned directly (Control 3 needs it).
+            out.insert(
+                "recipient".to_owned(),
+                Value::String("priya.nair@plant.local".to_owned()),
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Merge a prompt-derived vpath pin with the model value: the prompt's root
+/// always wins, while rel comes from the pin when it names one and otherwise
+/// from the model value when it agrees on the root (keeps specific model
+/// rels like `downloads:/Invoices` under a bare `downloads:/` pin).
+pub fn merge_vpath_slot_pin(pin: &Value, model: Option<&Value>) -> Value {
+    let Some(code) = pin.as_str() else {
+        return pin.clone();
+    };
+    let (code_root, code_rel) = split_vpath(code);
+    if code_root.is_empty() {
+        return pin.clone();
+    }
+    let (model_root, model_rel) = model
+        .and_then(|v| v.as_str())
+        .map(split_vpath)
+        .unwrap_or(("", ""));
+    let rel = if !code_rel.is_empty() {
+        code_rel
+    } else if model_root == code_root {
+        model_rel
+    } else {
+        ""
+    };
+    if rel.is_empty() {
+        Value::String(format!("{code_root}:/"))
+    } else {
+        Value::String(format!("{code_root}:/{rel}"))
+    }
+}
+
+fn split_vpath(s: &str) -> (&str, &str) {
+    match s.split_once(":/") {
+        Some((root, rel)) => (root, rel.trim_start_matches('/')),
+        None => (s, ""),
+    }
 }

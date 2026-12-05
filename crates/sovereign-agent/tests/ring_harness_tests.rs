@@ -2,15 +2,17 @@
 mod scripted_llm;
 
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Local, NaiveDate};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, Utc};
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
-    load_recipes_dir, parse_recipe_str, route, sha256_file, AppliedOp, AutoApprove, FileHost,
-    FileMeta, FileOp, JournalStatus, LocalFileHost, OpOutcome, Recipe, RingEvent, RingResult,
-    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RootInfo, Route, RunMode, RunStatus,
-    SearchOutcome, SearchQuery, StartRun, VPath,
+    has_external_destination, load_recipes_dir, merge_vpath_slot_pin, parse_recipe_str,
+    pin_explicit_slot_values, render_string, resolve_contact_words, route, sha256_file, AppliedOp,
+    AutoApprove, ContactResolution, FileHost, FileMeta, FileOp, JournalStatus, LocalFileHost,
+    OpOutcome, Recipe, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
+    RootInfo, Route, RunMode, RunStatus, SearchOutcome, SearchQuery, SlotDef, StartRun,
+    TemplateCtx, VPath,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -231,7 +233,7 @@ fn default_start_run(prompt: &str) -> StartRun {
 #[test]
 fn all_shipped_recipes_load_and_validate() {
     let recipes = load_shipped_recipes();
-    assert_eq!(recipes.len(), 16);
+    assert_eq!(recipes.len(), 19);
     for r in &recipes {
         assert!(r.valid, "recipe '{}' should be valid", r.id);
     }
@@ -315,6 +317,328 @@ fn router_one_match_is_recipe_two_matches_or_conjunction_is_planner_none_is_chat
         route("What is the safe bearing temperature threshold?", &recipes),
         Route::Chat
     );
+}
+
+#[test]
+fn row1_router_routes_new_and_existing_prompt_shapes() {
+    let recipes = load_shipped_recipes();
+    let single = |prompt: &str| match route(prompt, &recipes) {
+        Route::Recipe(id) => id,
+        other => panic!("expected single recipe for {prompt:?}, got {other:?}"),
+    };
+    assert_eq!(
+        single("Put the Gamma checklist CSV from Downloads into a spreadsheet."),
+        "table_to_sheet"
+    );
+    assert_eq!(
+        single("Make a spreadsheet from the P-12 readings CSV in Documents/logs and tell me how many readings there are."),
+        "table_to_sheet"
+    );
+    assert_eq!(
+        single("What is the total cost in the Alpha budget spreadsheet in Downloads?"),
+        "doc_extract_answer"
+    );
+    assert_eq!(
+        single("Extract the quote number and the amount from the Beta vendor quote in Downloads."),
+        "doc_extract_answer"
+    );
+    assert_eq!(
+        single("How many invoices are in Downloads, and what is their combined total?"),
+        "doc_extract_answer"
+    );
+    assert_eq!(
+        single("Create folders named Inbox, Archive and Review on my Desktop."),
+        "make_dirs"
+    );
+    assert_eq!(
+        single("Tell me the three most recently changed files in Documents."),
+        "what_changed"
+    );
+    // Unchanged singles: spreadsheet outputs stay extract, delegation stays agents.
+    assert_eq!(
+        single("Extract the report date from each weekly status file in Documents/Weekly into a spreadsheet."),
+        "extract_to_xlsx"
+    );
+    assert_eq!(
+        single("Extract the totals from the invoice PDFs in Downloads into a spreadsheet and save it to my Desktop."),
+        "extract_to_xlsx"
+    );
+    assert_eq!(
+        single("Extract the invoice number and total from invoice_INV-1041.pdf in Downloads into a spreadsheet."),
+        "extract_to_xlsx"
+    );
+    // A01 routes extract; the executor diverts explicit delegation to delegate_direct.
+    assert_eq!(
+        single("Ask the analyst to extract the totals from the three invoice PDFs in Downloads and tell me the sum."),
+        "extract_to_xlsx"
+    );
+    assert_eq!(
+        single("Archive the monthly reports in Documents/Reports into a zip file."),
+        "file_archive"
+    );
+    assert_eq!(
+        single("What changed in my Downloads and Documents since last week?"),
+        "what_changed"
+    );
+    // External destinations always plan so local steps run plus a fixed cannot_do.
+    match route(
+        "Convert the Gamma safety audit PDF in Downloads to a presentation and upload it to SharePoint.",
+        &recipes,
+    ) {
+        Route::Planner(_) => {}
+        other => panic!("expected Planner for external target, got {other:?}"),
+    }
+    match route(
+        "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor.",
+        &recipes,
+    ) {
+        Route::Recipe(id) => {
+            // Flagship 3-part shape runs the deterministic composite (R1.11).
+            assert_eq!(id, "demo_organize_extract_email");
+        }
+        other => panic!("expected composite recipe for R01, got {other:?}"),
+    }
+    // S02 shape stays Planner with a lean candidate list: the composite adds
+    // no verbs, so it never crowds the planner catalogue.
+    match route(
+        "Summarize the emails I received this week and email the summary to my supervisor.",
+        &recipes,
+    ) {
+        Route::Planner(cands) => {
+            assert!(!cands.iter().any(|c| c == "demo_organize_extract_email"));
+        }
+        other => panic!("expected Planner for S02 shape, got {other:?}"),
+    }
+}
+
+#[test]
+fn row1_merge_vpath_slot_pin_prefers_prompt_root_keeps_model_rel() {
+    // Prompt root wins over a wrong model root; prompt rel wins outright.
+    assert_eq!(
+        merge_vpath_slot_pin(&json!("documents:/Reports"), Some(&json!("downloads:/"))),
+        json!("documents:/Reports")
+    );
+    // Bare prompt pin keeps a specific model rel on the same root.
+    assert_eq!(
+        merge_vpath_slot_pin(&json!("downloads:/"), Some(&json!("downloads:/Invoices"))),
+        json!("downloads:/Invoices")
+    );
+    // Model rel from a different root is discarded.
+    assert_eq!(
+        merge_vpath_slot_pin(&json!("downloads:/"), Some(&json!("desktop:/Projects"))),
+        json!("downloads:/")
+    );
+    // Missing model value keeps the pin as-is.
+    assert_eq!(
+        merge_vpath_slot_pin(&json!("desktop:/Projects"), None),
+        json!("desktop:/Projects")
+    );
+}
+
+#[test]
+fn row1_pin_explicit_slot_values() {
+    let recipes = load_shipped_recipes();
+    let roots = vec![
+        "downloads".to_owned(),
+        "documents".to_owned(),
+        "desktop".to_owned(),
+    ];
+    let pins_for = |id: &str, prompt: &str| {
+        let rec = recipes.iter().find(|r| r.id == id).unwrap();
+        pin_explicit_slot_values(prompt, rec, &roots)
+    };
+    let pins = pins_for(
+        "file_archive",
+        "Archive the monthly reports in Documents/Reports into a zip file.",
+    );
+    assert_eq!(pins["source"], json!("documents:/Reports"));
+    assert!(!pins.contains_key("archive"));
+    let pins = pins_for(
+        "file_organize",
+        "Organize the files in Downloads into project folders on my Desktop.",
+    );
+    assert_eq!(pins["source"], json!("downloads:/"));
+    assert_eq!(pins["dest"], json!("desktop:/Projects"));
+    let pins = pins_for(
+        "file_organize",
+        "Move the files in the \"From Manager\" folder in Downloads to Desktop/Projects, one folder per project.",
+    );
+    assert_eq!(pins["dest"], json!("desktop:/Projects"));
+    let pins = pins_for(
+        "file_rename",
+        "Rename the invoice PDFs in Downloads so each name starts with 2026-11_.",
+    );
+    assert_eq!(pins["prefix"], json!("2026-11_"));
+    assert_eq!(pins["name_filter"], json!("invoice"));
+    let pins = pins_for(
+        "what_changed",
+        "Tell me the three most recently changed files in Documents.",
+    );
+    assert_eq!(pins["limit"], json!(3));
+    assert_eq!(pins["roots"], json!("documents"));
+    let pins = pins_for(
+        "what_changed",
+        "What changed in my Downloads and Documents since last week?",
+    );
+    assert_eq!(pins["roots"], json!("downloads,documents"));
+    assert!(!pins.contains_key("limit"));
+    let pins = pins_for(
+        "email_summarize",
+        "Summarize the emails I received this week and email the summary to my supervisor.",
+    );
+    assert_eq!(pins["query"], json!(""));
+    let expected_since = (Utc::now() - ChronoDuration::days(7))
+        .format("%Y-%m-%d")
+        .to_string();
+    assert_eq!(pins["since"], json!(expected_since));
+    let pins = pins_for(
+        "email_summarize",
+        "Summarize the email thread about the Q3 budget review.",
+    );
+    assert!(!pins.contains_key("query"));
+    assert!(!pins.contains_key("since"));
+    let pins = pins_for(
+        "extract_to_xlsx",
+        "Extract the totals from the invoice PDFs in Downloads into a spreadsheet and save it to my Desktop.",
+    );
+    assert_eq!(pins["save_to"], json!("desktop:/"));
+    let pins = pins_for(
+        "extract_to_xlsx",
+        "Extract the invoice number, vendor, date and total from the invoice PDFs in Downloads into a spreadsheet.",
+    );
+    assert!(!pins.contains_key("save_to"));
+    let pins = pins_for(
+        "doc_extract_answer",
+        "What is the total cost in the Alpha budget spreadsheet in Downloads?",
+    );
+    assert_eq!(pins["name_filter"], json!("budget"));
+    let pins = pins_for(
+        "demo_organize_extract_email",
+        "Organize the files in Downloads into project folders on my Desktop, extract the totals from all five invoices into a spreadsheet, and email the summary to my supervisor.",
+    );
+    assert_eq!(pins["source"], json!("downloads:/"));
+    assert_eq!(pins["dest"], json!("desktop:/Projects"));
+    assert_eq!(pins["recipient"], json!("priya.nair@plant.local"));
+    assert!(
+        has_external_destination("Convert the Gamma safety audit PDF in Downloads to a presentation and upload it to SharePoint.")
+    );
+    assert!(!has_external_destination(
+        "Email my supervisor that the P-12 bearing replacement is finished."
+    ));
+}
+
+#[test]
+fn row1_render_string_resolves_dotted_fact_keys() {
+    let slots: BTreeMap<String, Value> = BTreeMap::new();
+    let slot_defs: BTreeMap<String, SlotDef> = BTreeMap::new();
+    let step_outputs: BTreeMap<String, Value> = BTreeMap::new();
+    let facts: BTreeMap<String, String> = BTreeMap::from([
+        ("t1.sum.total".to_owned(), "57744.75".to_owned()),
+        ("plain".to_owned(), "x".to_owned()),
+    ]);
+    let ctx = TemplateCtx {
+        slots: &slots,
+        slot_defs: &slot_defs,
+        step_outputs: &step_outputs,
+        facts: &facts,
+        run_user: "local:test",
+        run_date: "2026-12-04",
+    };
+    assert_eq!(
+        render_string("Combined total: {{facts.t1.sum.total}}", &ctx).unwrap(),
+        "Combined total: 57744.75"
+    );
+    assert_eq!(render_string("v={{facts.plain}}", &ctx).unwrap(), "v=x");
+}
+
+#[test]
+fn row1_supervisor_role_resolves_to_seeded_contact() {
+    let dir = std::env::temp_dir().join(format!(
+        "maos_ring_contact_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let store = RingStore::open(dir.join("ring.sqlite")).unwrap();
+    for (name, email, role) in [
+        ("Priya Nair", "priya.nair@plant.local", "supervisor"),
+        ("R. Mehta", "r.mehta@plant.local", "manager"),
+        ("Accounts Team", "accounts@plant.local", "accounts"),
+    ] {
+        store
+            .upsert_contact("local:test", name, email, role, "", "manual")
+            .unwrap();
+    }
+    match resolve_contact_words(&store, "local:test", "supervisor").unwrap() {
+        ContactResolution::One(c) => assert_eq!(c.email, "priya.nair@plant.local"),
+        other => panic!("expected One(priya), got {other:?}"),
+    }
+    match resolve_contact_words(&store, "local:test", "my supervisor").unwrap() {
+        ContactResolution::One(c) => assert_eq!(c.email, "priya.nair@plant.local"),
+        other => panic!("expected One(priya), got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn row1_only_when_slot_records_done_without_acting() {
+    let env = HarnessEnv::new();
+    fs::write(env.downloads.join("a.txt"), b"a").unwrap();
+    let recipe = parse_recipe_str(
+        "cond.toml",
+        r#"
+id = "cond_skip_test"
+title = "Conditional skip"
+description = "One normal step plus one conditional step"
+family = "files"
+priority = 50
+
+[match]
+any = ['condskiptest']
+examples = ["condskiptest one", "condskiptest two"]
+
+[slots.opt]
+type = "string"
+required = false
+description = "Unset means skip the maybe step"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Scan downloads"
+args = { root = "downloads:/", recursive = false, limit = 10 }
+
+[[steps]]
+id = "maybe"
+tool = "list_dir"
+title = "Maybe list"
+args = { path = "downloads:/", depth = 1 }
+only_when_slot = "opt"
+"#,
+    )
+    .unwrap();
+    let audit = Arc::new(MemAuditSink::new());
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "opt": null }).to_string(),
+        "Done.".to_owned(),
+    ]));
+    let rt = make_runtime(&env, vec![recipe], llm, audit.clone(), 30);
+    let run_id = rt.start_run(default_start_run("condskiptest one")).unwrap();
+    let events = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    let done = events.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done.data["status"], "completed");
+    assert!(events.iter().any(|e| e.event == "step_result"
+        && e.data["step_id"] == "a.maybe"
+        && e.data["status"] == "done"));
+    assert!(audit
+        .events()
+        .iter()
+        .any(|e| e["kind"] == "ring_step_result"
+            && e["step_id"] == "a.maybe"
+            && e["skipped_optional"] == true));
 }
 
 #[tokio::test]

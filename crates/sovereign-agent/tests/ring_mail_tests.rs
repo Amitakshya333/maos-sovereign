@@ -5,11 +5,11 @@ mod scripted_llm;
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign_agent::ring::{
-    check_numerals, load_recipes_dir, parse_recipe_str, substitute_facts, AutoApprove,
+    check_numerals, find_tool, load_recipes_dir, parse_recipe_str, substitute_facts, AutoApprove,
     DecisionExtras, DraftRow, DraftStatus, EmailEdits, LocalFileHost, MailAttachmentInfo,
     MailFuture, MailMessage, MailPolicy, MailPolicyConfig, MailReader, MailSearchItem,
     MailSearchQuery, MailTransport, OutgoingMail, PlanPins, RingError, RingEvent, RingResult,
-    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, StartRun,
+    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, SchemaCtx, StartRun,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_types::Result as SovResult;
@@ -111,25 +111,32 @@ struct FakeMailReader {
 
 impl FakeMailReader {
     fn with_single_message(msg: MailMessage) -> Self {
-        let item = MailSearchItem {
-            backend_id: msg.backend_id.clone(),
-            from: msg.from.clone(),
-            to: msg.to.clone(),
-            subject: msg.subject.clone(),
-            date: msg.date.clone(),
-            snippet: msg
-                .body_text
-                .as_deref()
-                .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect(),
-            has_attachments: !msg.attachments.is_empty(),
-        };
+        Self::with_messages(vec![msg])
+    }
+
+    fn with_messages(msgs: Vec<MailMessage>) -> Self {
+        let mut items = Vec::with_capacity(msgs.len());
         let mut messages = BTreeMap::new();
-        messages.insert(msg.backend_id.clone(), msg);
+        for msg in msgs {
+            items.push(MailSearchItem {
+                backend_id: msg.backend_id.clone(),
+                from: msg.from.clone(),
+                to: msg.to.clone(),
+                subject: msg.subject.clone(),
+                date: msg.date.clone(),
+                snippet: msg
+                    .body_text
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect(),
+                has_attachments: !msg.attachments.is_empty(),
+            });
+            messages.insert(msg.backend_id.clone(), msg);
+        }
         Self {
-            items: vec![item],
+            items,
             messages,
             queries: Arc::new(Mutex::new(Vec::new())),
         }
@@ -1081,6 +1088,82 @@ async fn email_read_adds_content_taint_and_wraps_evidence() {
     let taint = &read_sr.data["taint_added"][0];
     assert_eq!(taint["level"], json!("content"));
     assert_eq!(taint["source"], json!("email"));
+}
+
+#[test]
+fn email_read_schema_message_is_always_a_search_handle_enum() {
+    let spec = find_tool("email_read").unwrap();
+    let schema = (spec.schema)(&SchemaCtx::new());
+    assert_eq!(schema["properties"]["message"]["enum"], json!([]));
+    let mut ctx = SchemaCtx::new();
+    ctx.register_message(MailSearchItem {
+        backend_id: "b1".to_owned(),
+        from: "a@plant.local".to_owned(),
+        to: Vec::new(),
+        subject: "s".to_owned(),
+        date: "2026-12-01T00:00:00Z".to_owned(),
+        snippet: "x".to_owned(),
+        has_attachments: false,
+    });
+    let schema = (spec.schema)(&ctx);
+    assert_eq!(schema["properties"]["message"]["enum"], json!(["m1"]));
+}
+
+#[tokio::test]
+async fn email_summarize_window_since_returns_all_matches() {
+    let env = MailEnv::new("summarize_window");
+    let mk_msg = |id: &str, subject: &str, body: &str| MailMessage {
+        backend_id: id.to_owned(),
+        from: "team@plant.local".to_owned(),
+        to: vec!["ring@plant.local".to_owned()],
+        cc: Vec::new(),
+        subject: subject.to_owned(),
+        date: "2026-12-03T10:00:00Z".to_owned(),
+        body_text: Some(body.to_owned()),
+        body_html: None,
+        attachments: Vec::new(),
+    };
+    let reader = Arc::new(FakeMailReader::with_messages(vec![
+        mk_msg("w1", "Alpha update", "Alpha is on track."),
+        mk_msg("w2", "Beta update", "Beta slipped a day."),
+        mk_msg("w3", "Gamma update", "Gamma needs review."),
+    ]));
+    let transport = Arc::new(FakeMailTransport::new());
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "query": "received this week" }).to_string(),
+        json!({ "message": "m1" }).to_string(),
+        "Alpha is on track; Beta slipped a day; Gamma needs review.".to_owned(),
+    ]));
+    let rt = make_mail_runtime(
+        &env,
+        llm,
+        Arc::new(MemAuditSink::new()),
+        default_mail_cfg(0),
+        transport,
+        Some(reader.clone()),
+    );
+
+    let run_id = rt
+        .start_run(default_req("Summarize the emails I received this week."))
+        .unwrap();
+    let events = collect_run_events(&rt, &run_id, None).await;
+    assert!(events.iter().any(|e| e.event == "done"));
+    // Code pin sends empty query + since; since disables latest-1 truncation.
+    let sent = reader.queries.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].query.trim().is_empty());
+    assert!(sent[0].since.is_some());
+    let search_sr = events
+        .iter()
+        .find(|e| e.event == "step_result" && e.data["step_id"] == json!("a.search"))
+        .unwrap();
+    assert_eq!(
+        search_sr.data["output_preview"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]

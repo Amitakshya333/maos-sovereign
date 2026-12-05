@@ -1,0 +1,53 @@
+id = "doc_extract_answer"
+title = "Answer from document contents"
+description = "Find documents, extract the asked-for fields, and answer in prose without writing files."
+family = "extract"
+priority = 60
+
+[match]
+any = [
+  '\bwhat\s+is\s+the\b.*\b(cost|total|amount|number|date|vendor|name|address|rate|price|quantity)\b',
+  '\bextract\b.*\bfrom\b.*\b(quote|invoice|pdf|document|spreadsheet|file)\b',
+  '\bhow\s+many\b.*\bcombined\s+total\b',
+]
+all = []
+none = [
+  '\binto\b.*\b(spreadsheet|sheet|excel|xlsx|table|csv)\b',
+  '\bas\s+a\s+table\b',
+  '\bin\s+a\s+word\s+document\b',
+  '\banalyst\b',
+  '\bask\s+the\s+(bot|agent|writer)\b',
+]
+verbs = ["extract", "answer"]
+examples = [
+  "What is the total cost in the Alpha budget spreadsheet in Downloads?",
+  "Extract the quote number and the amount from the Beta vendor quote in Downloads.",
+  "How many invoices are in Downloads, and what is their combined total?",
+]
+
+[slots.source]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Folder containing the documents to read"
+pin = "source_root"
+
+[slots.name_filter]
+type = "string"
+required = false
+description = "Only read files whose name contains this text"
+
+[[steps]]
+id = "scan"
+tool = "search_files"
+title = "Find documents in {{slots.source}}"
+args = { root = "{{slots.source}}", name_contains = "{{slots.name_filter}}", recursive = true, limit = 40 }
+
+[[steps]]
+id = "extract"
+tool = "extract_fields"
+title = "Extract the asked-for fields"
+args = {}
+fill = ["files", "fields"]
+hint = "Select the handles that answer the question and the fields the answer needs (names, totals, dates)."
+context = ["scan.files"]

@@ -1024,6 +1024,7 @@ async fn fill_args_rejects_angle_placeholder_root_and_retries_cleanly() {
         agent: None,
         on_error: "abort".to_owned(),
         effect: None,
+        only_when_slot: None,
     };
     let mut schema_ctx = SchemaCtx::new();
     schema_ctx.available_roots = vec!["downloads".to_owned(), "documents".to_owned()];
@@ -1465,6 +1466,7 @@ async fn search_files_rejects_file_path_root_with_parent_hint() {
         context: Vec::new(),
         on_error: "stop".to_owned(),
         effect: None,
+        only_when_slot: None,
     };
     let llm = ScriptedLlm::new(vec![
         json!({ "root": "documents:/logs/P-12_readings.csv" }).to_string(),
@@ -1551,6 +1553,7 @@ async fn fill_args_rejects_multiple_joined_vpaths_and_retries_cleanly() {
         context: Vec::new(),
         on_error: "stop".to_owned(),
         effect: None,
+        only_when_slot: None,
     };
     let llm = ScriptedLlm::new(vec![
         json!({ "file": "downloads:/invoice1.pdf downloads:/invoice2.pdf" }).to_string(),
@@ -1662,6 +1665,7 @@ async fn fill_args_rejects_per_file_and_string_amount_extract_fields_and_retries
         context: Vec::new(),
         on_error: "stop".to_owned(),
         effect: None,
+        only_when_slot: None,
     };
     let llm = ScriptedLlm::new(vec![
         json!({

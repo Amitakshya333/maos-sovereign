@@ -57,7 +57,9 @@ pub use recipe::{
     RecipeFinish, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
 };
 pub use roots::RingRoots;
-pub use router::{route, Route};
+pub use router::{
+    has_external_destination, merge_vpath_slot_pin, pin_explicit_slot_values, route, Route,
+};
 pub use store::RingStore;
 pub use tools::{
     apply, apply_with_artifacts, find_tool, format_tool_output_for_model, preview,
