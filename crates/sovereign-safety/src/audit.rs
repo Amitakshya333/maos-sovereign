@@ -1788,7 +1788,7 @@ mod tests {
         let first = AuditLog::open(&dir).unwrap();
         first.append(serde_json::json!({"kind": "test"})).unwrap();
 
-        let err = AuditLog::open(&dir).err().expect("second writer must fail");
+        let err = AuditLog::open(&dir).expect_err("second writer must fail");
         assert!(err
             .to_string()
             .contains("audit ledger is in use by the running daemon"));
