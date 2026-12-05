@@ -229,6 +229,7 @@ struct AuditLogInner {
     audit_path: PathBuf,
     head_path: PathBuf,
     key_path: PathBuf,
+    _lock_file: File,
     tx: Mutex<Option<Sender<WriterCmd>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -337,6 +338,26 @@ impl AuditLog {
                 ))
             })?;
         }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(parent_dir.join("audit.lock"))
+            .map_err(|e| SovereignError::Io(format!("failed opening audit lock: {e}")))?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(SovereignError::Unavailable(
+                    "audit ledger is in use by the running daemon".to_owned(),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(SovereignError::Io(format!(
+                    "failed locking audit ledger: {e}"
+                )));
+            }
+        }
         ensure_key_outside_dir(&key_path, &parent_dir)?;
 
         let has_existing_data =
@@ -404,6 +425,7 @@ impl AuditLog {
                 audit_path,
                 head_path,
                 key_path,
+                _lock_file: lock_file,
                 tx: Mutex::new(Some(tx)),
                 handle: Mutex::new(Some(handle)),
             }),
@@ -1758,6 +1780,24 @@ mod tests {
         std::fs::create_dir_all(&key_dir).unwrap();
         let key_path = key_dir.join("audit.key");
         (root, data_dir, key_path)
+    }
+
+    #[test]
+    fn writer_lock_excludes_second_writer_but_allows_read_only_verify() {
+        let (root, dir, _) = temp_audit_dir("lock");
+        let first = AuditLog::open(&dir).unwrap();
+        first.append(serde_json::json!({"kind": "test"})).unwrap();
+
+        let err = AuditLog::open(&dir).err().expect("second writer must fail");
+        assert!(err
+            .to_string()
+            .contains("audit ledger is in use by the running daemon"));
+        assert!(verify_audit_dir(&dir).ok);
+
+        drop(first);
+        let reopened = AuditLog::open(&dir).unwrap();
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn unkeyed_sha256_event(
