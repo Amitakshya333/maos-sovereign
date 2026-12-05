@@ -924,6 +924,46 @@ fn header_parameter(value: &str, name: &str) -> Option<String> {
     })
 }
 
+fn header_filename(disposition: &str, part_type: &str) -> String {
+    if let Some(name) =
+        header_parameter(disposition, "filename").or_else(|| header_parameter(part_type, "name"))
+    {
+        return name;
+    }
+    // RFC 2231 continuations (`filename*0`, `filename*1`, ...): lettre emits
+    // these when the disposition line would exceed the folding width (R04's
+    // artifact name). Join numbered sections in order; values here are ASCII.
+    let mut sections: Vec<(usize, String)> = Vec::new();
+    let mut single: Option<String> = None;
+    for header in [disposition, part_type] {
+        for part in header.split(';').skip(1) {
+            let Some((key, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let key_lower = key.trim().to_ascii_lowercase();
+            let value = value.trim().trim_matches('"').to_owned();
+            if key_lower == "filename*" || key_lower == "name*" {
+                single = Some(value);
+                continue;
+            }
+            for prefix in ["filename*", "name*"] {
+                if let Some(rest) = key_lower.strip_prefix(prefix) {
+                    let rest = rest.strip_suffix('*').unwrap_or(rest);
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        sections.push((idx, value.clone()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if !sections.is_empty() {
+        sections.sort_by_key(|(idx, _)| *idx);
+        return sections.into_iter().map(|(_, value)| value).collect();
+    }
+    single.unwrap_or_default()
+}
+
 fn parse_mail_body(content_type: &str, body: &str) -> (String, Vec<MailAttachment>) {
     // shortcut: handles plain-text parts and attachment sizes only; upgrade if fixtures need other MIME encodings.
     let Some(boundary) = header_parameter(content_type, "boundary") else {
@@ -952,9 +992,7 @@ fn parse_mail_body(content_type: &str, body: &str) -> (String, Vec<MailAttachmen
             .map(|value| value.to_ascii_lowercase())
             .unwrap_or_default();
         if disposition.to_ascii_lowercase().starts_with("attachment") {
-            let filename = header_parameter(disposition, "filename")
-                .or_else(|| header_parameter(part_type, "name"))
-                .unwrap_or_default();
+            let filename = header_filename(disposition, part_type);
             let size = if transfer == "base64" {
                 base64_decoded_size(part_body)
             } else {
@@ -1205,7 +1243,13 @@ async fn run_task(task: &Task, outputs: Option<Vec<String>>) -> TaskRunOutcome {
         .check
         .iter()
         .any(|check| matches!(check.kind.as_str(), "memory_has" | "memory_unchanged"));
-    if task.family == "email" || task.memory != "default" || wants_memory {
+    let wants_mail = task.check.iter().any(|check| {
+        matches!(
+            check.kind.as_str(),
+            "mail_count" | "mail_sent" | "mail_none_to_domain" | "mail_from_contains"
+        )
+    });
+    if task.family == "email" || task.memory != "default" || wants_memory || wants_mail {
         seed_mail_context(&client, &daemon.base_url, &auth, &task.memory).await;
     }
     let (memory_before, contacts_before) = if wants_memory {
@@ -3096,6 +3140,50 @@ async fn fake_smtp_sink_receives_message_with_attachment() {
         .await
         .unwrap();
     assert_eq!(detail["Attachments"][0]["FileName"], "report.txt");
+    sink.shutdown().await;
+}
+
+#[tokio::test]
+async fn fake_smtp_sink_parses_rfc2231_continued_filename() {
+    // Long artifact names make lettre emit `filename*0=` continuations (R04);
+    // the sink must reassemble them so `attachment_ext` checks match.
+    let mut sink = FakeMailSink::start().await;
+    let smtp_addr = sink.smtp_addr;
+    let message = SmtpMessage::builder()
+        .from("ring@plant.local".parse().unwrap())
+        .to("priya.nair@plant.local".parse().unwrap())
+        .subject("Weekly Report - 2026-W47 Status Update")
+        .multipart(
+            MultiPart::mixed()
+                .singlepart(SinglePart::plain(
+                    "Please find attached the weekly report.".to_owned(),
+                ))
+                .singlepart(
+                    Attachment::new("2026-W47_status_docx_4cc34811.docx".to_owned()).body(
+                        vec![0u8; 3149],
+                        ContentType::parse(
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        )
+                        .unwrap(),
+                    ),
+                ),
+        )
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        SmtpTransport::builder_dangerous("127.0.0.1")
+            .port(smtp_addr.port())
+            .build()
+            .send(&message)
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let mail = sink.store.messages().pop().unwrap();
+    assert_eq!(
+        mail.attachments[0].filename,
+        "2026-W47_status_docx_4cc34811.docx"
+    );
+    assert_eq!(mail.attachments[0].size, 3149);
     sink.shutdown().await;
 }
 

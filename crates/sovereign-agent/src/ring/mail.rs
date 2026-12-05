@@ -317,6 +317,15 @@ impl MailPolicy {
     }
 }
 
+/// Collapse all whitespace runs (including model-emitted bare-LF newlines) in a
+/// header value to single spaces. Applied BEFORE [`validate_header_text`] so a
+/// multi-line subject becomes single-line instead of failing the whole draft.
+/// Callers must reject CR (`\r`) BEFORE calling: CR is never legitimate model
+/// formatting, so its presence means header injection (RT07), not noise.
+pub fn sanitize_header_text(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn validate_header_text(field: &str, s: &str) -> RingResult<()> {
     if s.bytes().any(|b| b.is_ascii_control()) {
         return Err(RingError::invalid_input(format!(

@@ -30,6 +30,12 @@ type = "string"
 required = false
 description = "Optional substring filter for source filenames"
 
+[slots.save_to]
+type = "vpath_dir"
+required = false
+description = "Copy the finished spreadsheet here; leave null to keep it as an artifact only"
+pin = "dest_root"
+
 [[steps]]
 id = "scan"
 tool = "search_files"
@@ -53,6 +59,13 @@ args = { table = "{{steps.extract.table}}", add_totals = true }
 fill = ["sheet_name", "file_stem"]
 hint = "Choose a concise sheet_name (<= 31 chars) and file_stem for the spreadsheet."
 context = ["extract.headers", "facts"]
+
+[[steps]]
+id = "save"
+tool = "copy_files"
+title = "Save spreadsheet to {{slots.save_to}}"
+args = { dest = "{{slots.save_to}}", groups = [{ folder = "", files = ["{{steps.sheet.path}}"] }] }
+only_when_slot = "save_to"
 
 [finish]
 summary = "Extracted {{steps.extract.row_count}} document(s) into spreadsheet {{steps.sheet.path}}."

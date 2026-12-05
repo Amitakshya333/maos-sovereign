@@ -41,7 +41,7 @@ pub use llmcalls::{
 };
 pub use mail::{
     build_email_preview, extract_bare_email_from_header, normalize_thread_key,
-    parse_strict_email_address, strip_html_to_text, validate_header_text,
+    parse_strict_email_address, sanitize_header_text, strip_html_to_text, validate_header_text,
     verify_and_read_attachment_bytes, wrap_email_context_value, wrap_evidence,
     DraftAttachmentCheck, DraftCheckInput, MailAttachmentInfo, MailFuture, MailMessage, MailPolicy,
     MailPolicyConfig, MailPolicyReport, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
@@ -57,7 +57,9 @@ pub use recipe::{
     RecipeFinish, RecipeMatch, RecipeStepDef, SlotDef, TemplateCtx,
 };
 pub use roots::RingRoots;
-pub use router::{route, Route};
+pub use router::{
+    has_external_destination, merge_vpath_slot_pin, pin_explicit_slot_values, route, Route,
+};
 pub use store::RingStore;
 pub use tools::{
     apply, apply_with_artifacts, find_tool, format_tool_output_for_model, preview,

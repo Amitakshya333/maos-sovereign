@@ -11,6 +11,8 @@ any = [
   '\bmodified\s+(today|yesterday|this\s+week|last\s+week|this\s+month)\b',
   '\bfiles?\s+changed\b',
   '\bsince\s+(today|yesterday|this\s+week|last\s+week|this\s+month)\b',
+  '\bmost\s+recent(ly)?\s+(changed|modified|updated)\b',
+  '\bmost\s+recent(ly)?\b.*\bfiles?\b',
 ]
 all = []
 none = []
@@ -23,12 +25,25 @@ examples = [
 [slots.since]
 type = "enum"
 values = ["today", "yesterday", "this_week", "last_week", "this_month"]
-required = true
-default = "last_week"
-description = "Time window to check for modified files"
+required = false
+description = "Time window to check; leave null to rank all files by recency with no window"
+
+[slots.limit]
+type = "int"
+required = false
+default = 100
+description = "Max files to list, newest first"
+
+[slots.roots]
+type = "string"
+required = false
+description = "Comma-separated roots to scan; leave null for all roots"
 
 [[steps]]
 id = "scan"
 tool = "search_files"
 title = "Search files modified since {{slots.since}}"
-args = { root = "downloads:/", modified_after = "{{slots.since}}", recursive = true, sort = "modified_desc", limit = 100 }
+args = { root = "downloads:/", modified_after = "{{slots.since}}", recursive = true, sort = "modified_desc", limit = "{{slots.limit}}", roots = "{{slots.roots}}" }
+
+[finish]
+summary = "{{steps.scan.summary}}"

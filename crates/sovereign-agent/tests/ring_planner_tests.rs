@@ -522,7 +522,13 @@ async fn loose_tool_step_make_dir_goes_through_approval() {
         json!({ "paths": ["documents:/Clients"] }).to_string(),
     ]));
 
-    let (rt, apr, _audit) = build_runtime(&env, shipped_recipes(), llm, 8);
+    // This test covers the loose planner path; the make_dirs recipe now owns the
+    // single-shot phrasing, so exclude it to keep the Planner route.
+    let recipes: Vec<Recipe> = shipped_recipes()
+        .into_iter()
+        .filter(|r| r.id != "make_dirs")
+        .collect();
+    let (rt, apr, _audit) = build_runtime(&env, recipes, llm, 8);
     let run_id = rt
         .start_run(default_req(
             "Make a folder called Clients inside Documents",
@@ -632,6 +638,83 @@ on_error = "abort"
         .filter(|e| e["kind"] == "ring_policy_denied" && e["rule"] == "replan_taint_refusal")
         .collect();
     assert_eq!(denied_audits.len(), 1);
+}
+
+#[tokio::test]
+async fn planner_email_read_before_search_replans_search_first() {
+    let env = TestEnv::new();
+    let reader = Arc::new(DummyMailReader {
+        items: vec![MailSearchItem {
+            backend_id: "d1".to_owned(),
+            from: "boss@plant.local".to_owned(),
+            to: vec!["ring@plant.local".to_owned()],
+            subject: "Note".to_owned(),
+            date: "2026-12-03T10:00:00Z".to_owned(),
+            snippet: "hello".to_owned(),
+            has_attachments: false,
+        }],
+        messages: vec![MailMessage {
+            backend_id: "d1".to_owned(),
+            from: "boss@plant.local".to_owned(),
+            to: vec!["ring@plant.local".to_owned()],
+            cc: Vec::new(),
+            subject: "Note".to_owned(),
+            date: "2026-12-03T10:00:00Z".to_owned(),
+            body_text: Some("hello".to_owned()),
+            body_html: None,
+            attachments: Vec::new(),
+        }],
+    });
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "steps": [{ "use": "email_read", "intent": "Read the note" }] }).to_string(),
+        json!({ "message": "m9" }).to_string(),
+        json!({ "steps": [
+            { "use": "email_search", "intent": "Search mail first" },
+            { "use": "email_read", "intent": "Read the found note" },
+        ]})
+        .to_string(),
+        json!({ "query": "Note" }).to_string(),
+        json!({ "message": "m1" }).to_string(),
+        "The note says hello.".to_owned(),
+    ]));
+    let (rt, _apr, _) = build_mail_runtime_with_reader(
+        &env,
+        shipped_recipes(),
+        llm,
+        Arc::new(DummyMailTransport::default()),
+        Some(reader),
+    );
+    // email_summarize hit + email_compose second clause => Planner (S02 shape).
+    let run_id = rt
+        .start_run(default_req(
+            "Summarize the emails I received this week and email the summary to my supervisor.",
+            AutoApprove::Safe,
+        ))
+        .unwrap();
+    let events = collect_until_terminal(&rt, &run_id).await;
+    let done = events
+        .iter()
+        .find(|e| e.event == "done")
+        .unwrap_or_else(|| panic!("expected done event, got: {events:?}"));
+    // The first read attempt failed handle validation, so the run is partial
+    // by design; the replan still recovered search-first (S02 shape).
+    assert_eq!(done.data["status"], "partial");
+    let is_done_tool = |e: &RingEvent, tool: &str| {
+        e.event == "step_result"
+            && e.data["status"] == json!("done")
+            && e.data["step_id"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with(&format!(".{tool}"))
+    };
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| is_done_tool(e, "email_read"))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|e| is_done_tool(e, "email_search")));
 }
 
 #[tokio::test]
