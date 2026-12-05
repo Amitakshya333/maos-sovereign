@@ -19,10 +19,16 @@
 
 .PARAMETER MailpitBin
     Optional path to the Mailpit demo mail server binary. When given, it is
-    staged to `mail/mailpit.exe` in the pack, its SHA-256 is added to the pack
-    manifest the same way `llama-server` is listed, and the two
-    `[ring.mail.demo_server]` config lines to paste are printed. Without this
-    parameter the pack is identical to today.
+    staged to `mail/mailpit.exe` in the pack and its SHA-256 is added to the
+    pack manifest the same way `llama-server` is listed. Without this
+    parameter no `mail/` asset is staged.
+
+.PARAMETER EnableRingDemo
+    Write the demo Ring config (`[ring] enabled = true`, `[ring.mail]`
+    loopback/Mailpit settings, `[ring.mail.demo_server]` bin + sha256 when
+    `-MailpitBin` was staged) into `sovereign.pack.toml` automatically.
+    Defaults to $true; pass `-EnableRingDemo:$false` for a pack identical to
+    before (prints the two demo_server lines to paste instead).
 
 .PARAMETER VerifyWith
     Optional path to `sovereign.exe` to verify both `--pack-dir` and `--config sovereign.pack.toml`.
@@ -36,6 +42,7 @@ param(
     [ValidateSet('Copy', 'HardLink')][string]$Mode = 'Copy',
     [switch]$IncludeLlamaRuntime,
     [string]$MailpitBin = '',
+    [bool]$EnableRingDemo = $true,
     [string]$VerifyWith = '',
     [string]$SourceConfig = ''
 )
@@ -412,6 +419,35 @@ $packTomlLines = @(
     ('mmproj_size_bytes = {0}' -f $verifiedMap['models.vision.mmproj'].SizeBytes)
     ('mmproj_sha256 = "{0}"' -f $verifiedMap['models.vision.mmproj'].Sha256)
 )
+$wroteDemoServer = $false
+if ($EnableRingDemo) {
+    $packTomlLines += @(
+        ''
+        '[ring]'
+        'enabled = true'
+        ''
+        '[ring.mail]'
+        'enabled = true'
+        'smtp_host = "127.0.0.1"'
+        'smtp_port = 1025'
+        'smtp_tls = "none"'
+        'from_address = "ring@plant.local"'
+        'reader = "mailpit"'
+        'mailpit_api = "http://127.0.0.1:8025"'
+        ''
+        '[ring.mail.demo_server]'
+    )
+    if ($verifiedMap.ContainsKey('ring.mailpit')) {
+        $mp = $verifiedMap['ring.mailpit']
+        $packTomlLines += @(
+            ('bin = "{0}"' -f $mp.RelPath)
+            ('sha256 = "{0}"' -f $mp.Sha256)
+        )
+        $wroteDemoServer = $true
+    } else {
+        $packTomlLines += '# bin/sha256 omitted (pack staged without -MailpitBin)'
+    }
+}
 $packTomlPath = Join-Path $OutDir 'sovereign.pack.toml'
 [System.IO.File]::WriteAllText($packTomlPath, ($packTomlLines -join "`n") + "`n", $utf8NoBom)
 
@@ -439,7 +475,7 @@ if (-not [string]::IsNullOrWhiteSpace($VerifyWith)) {
     }
 }
 
-if ($verifiedMap.ContainsKey('ring.mailpit')) {
+if ($verifiedMap.ContainsKey('ring.mailpit') -and -not $wroteDemoServer) {
     $mp = $verifiedMap['ring.mailpit']
     Write-Host '[ring.mail.demo_server] config lines to paste into sovereign.toml:'
     Write-Host ('bin = "{0}"' -f $mp.RelPath)
