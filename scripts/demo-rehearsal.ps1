@@ -572,6 +572,13 @@ if (-not (Test-Path -LiteralPath (Join-Path $webGuiDist 'index.html'))) {
 }
 
 if (-not $SkipBuild) {
+    if ([string]::IsNullOrWhiteSpace($env:ORT_LIB_LOCATION) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $ortCacheRoot = Join-Path $env:LOCALAPPDATA 'ort.pyke.io\dfbin'
+        if (Test-Path -LiteralPath $ortCacheRoot) {
+            $ortLib = Get-ChildItem -LiteralPath $ortCacheRoot -Recurse -Filter 'onnxruntime.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ortLib) { $env:ORT_LIB_LOCATION = $ortLib.DirectoryName }
+        }
+    }
     Write-Host "Building sovereign binary offline..."
     Push-Location $repoRoot
     try {

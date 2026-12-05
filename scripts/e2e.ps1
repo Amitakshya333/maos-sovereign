@@ -459,6 +459,13 @@ try {
     # (a) cargo test --workspace runs cleanly without e2e env overrides (CI parity)
     Remove-Item Env:SOVEREIGN_CONFIG -ErrorAction SilentlyContinue
     Remove-Item Env:MAOS_DATA_DIR -ErrorAction SilentlyContinue
+    if ([string]::IsNullOrWhiteSpace($env:ORT_LIB_LOCATION) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $ortCacheRoot = Join-Path $env:LOCALAPPDATA 'ort.pyke.io\dfbin'
+        if (Test-Path -LiteralPath $ortCacheRoot) {
+            $ortLib = Get-ChildItem -LiteralPath $ortCacheRoot -Recurse -Filter 'onnxruntime.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ortLib) { $env:ORT_LIB_LOCATION = $ortLib.DirectoryName }
+        }
+    }
     try {
         $testRes = Invoke-NativeCommand -FilePath 'cargo' -Arguments @('test', '--workspace') -WorkingDirectory $repoRoot -StreamOutput
         if ($testRes.ExitCode -eq 0) {
