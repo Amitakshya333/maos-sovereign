@@ -477,6 +477,7 @@ impl LlmBackend for MockStatusBackend {
             tool_calls: Vec::new(),
             model: model.id.clone(),
             finish_reason: Some("stop".to_owned()),
+            usage: None,
         })
     }
 
@@ -664,6 +665,7 @@ async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
             ],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         // Run 1 step 2: final streamed answer
         CompletionResponse {
@@ -671,6 +673,7 @@ async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         // Run 2 step 1: approval wait that client will disconnect from
         CompletionResponse {
@@ -685,6 +688,7 @@ async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
             }],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
     ]);
 
@@ -1212,6 +1216,7 @@ async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
                 tool_calls: Vec::new(),
                 model: entry.id.clone(),
                 finish_reason: Some("stop".to_owned()),
+                usage: None,
             })
         }
 
@@ -1597,6 +1602,78 @@ async fn kb_ingest_records_started_completed_failed_and_fails_closed_when_audit_
         err_hits.is_empty(),
         "ingest must fail closed before indexing when pre-ingest audit fails"
     );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn kb_search_respects_optional_scope_filter_via_http() {
+    let (_tmp, base, token, state, handle) =
+        spawn_test_daemon_custom("kb_scope_http", false, false, None, None).await;
+
+    state
+        .kb
+        .ingest_scoped_text(
+            &KbDocInput {
+                title: "Plant A Log".to_owned(),
+                source_path: "plant_a/log.md".to_owned(),
+                text: "Pump P-12 vibration RMS 6.2 mm/s alpha_scope_marker".to_owned(),
+                page: None,
+                requires_review: false,
+            },
+            "plant_a",
+            Some("2026-12-07T09:00:00Z"),
+        )
+        .unwrap();
+    state
+        .kb
+        .ingest_scoped_text(
+            &KbDocInput {
+                title: "Plant B Log".to_owned(),
+                source_path: "plant_b/log.md".to_owned(),
+                text: "Pump P-12 vibration RMS 7.9 mm/s beta_scope_marker".to_owned(),
+                page: None,
+                requires_review: false,
+            },
+            "plant_b",
+            Some("2026-12-07T09:00:00Z"),
+        )
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let resp_a = client
+        .get(format!(
+            "{base}/api/kb/search?q=vibration&scope=plant_a&limit=5"
+        ))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), reqwest::StatusCode::OK);
+    let json_a: serde_json::Value = resp_a.json().await.unwrap();
+    let hits_a = json_a["hits"].as_array().unwrap();
+    assert_eq!(hits_a.len(), 1);
+    assert!(hits_a[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("alpha_scope_marker"));
+
+    let resp_b = client
+        .get(format!(
+            "{base}/api/kb/search?q=vibration&scope=plant_b&limit=5"
+        ))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), reqwest::StatusCode::OK);
+    let json_b: serde_json::Value = resp_b.json().await.unwrap();
+    let hits_b = json_b["hits"].as_array().unwrap();
+    assert_eq!(hits_b.len(), 1);
+    assert!(hits_b[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("beta_scope_marker"));
 
     handle.abort();
 }

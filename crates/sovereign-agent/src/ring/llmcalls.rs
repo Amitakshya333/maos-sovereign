@@ -202,9 +202,12 @@ pub async fn fill_slots(
     });
 
     let mut user_msg = format!(
-        "Recipe: {} ({})\nSlots:\n{}\nUser prompt: {}",
-        recipe.id, recipe.description, slot_descriptions, prompt
+        "Recipe: {} ({})\nSlots:\n{}",
+        recipe.id, recipe.description, slot_descriptions
     );
+    append_memory_to_user(&mut user_msg, memory_section);
+    user_msg.push_str("\nUser prompt: ");
+    user_msg.push_str(prompt);
     if let Some(summary) = state_summary {
         if !summary.is_empty() {
             let label = if pinned_only {
@@ -222,7 +225,6 @@ pub async fn fill_slots(
     } else {
         SYSTEM_SLOTS_OTHER
     };
-    append_memory_to_user(&mut user_msg, memory_section);
 
     call_constrained_json(
         llm,
@@ -1264,8 +1266,7 @@ pub async fn call_plan(
     let options_desc = format_plan_catalogue(&enum_vals, recipe_descriptions);
 
     let mut user_msg = format!(
-        "{}\nAllowed `use` entries (prefer a recipe when it fits; combine steps in execution order):\n{options_desc}\nUser prompt: {prompt}",
-        crate::ring::router::domain_tool_group_index()
+        "Allowed `use` entries (prefer a recipe when it fits; combine steps in execution order):\n{options_desc}\nUser prompt: {prompt}"
     );
     if let Some(extra) = retry_or_replan_context {
         if !extra.trim().is_empty() {
@@ -1273,13 +1274,16 @@ pub async fn call_plan(
             user_msg.push_str(extra);
         }
     }
-    append_memory_to_user(&mut user_msg, memory_section);
+    let system_prompt = match memory_section.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mem) => std::borrow::Cow::Owned(format!("{SYSTEM_PLAN}\n\nMemory:\n{mem}")),
+        None => std::borrow::Cow::Borrowed(SYSTEM_PLAN),
+    };
 
     let (entries, _) = call_constrained_json_with_tokens(
         llm,
         ConstrainedSpec {
             schema_name: "plan",
-            system_prompt: SYSTEM_PLAN,
+            system_prompt: &system_prompt,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: PLAN_MAX_TOKENS,

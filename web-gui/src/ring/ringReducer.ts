@@ -303,13 +303,13 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
         next.live_draft = false;
         next.live_verified = false;
       }
-      if (p.verified === true && !p.draft) {
-        // Final verified payload replaces provisional draft stream if provided.
+      if (p.draft === false) {
+        // Final verified or fallback payload replaces any provisional draft stream.
         if (p.delta) {
           next.live_text = p.delta;
         }
         next.live_draft = false;
-        next.live_verified = true;
+        next.live_verified = p.verified === true;
       } else {
         next.live_text += p.delta ?? '';
         if (p.draft === true) {

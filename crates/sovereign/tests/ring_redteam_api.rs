@@ -345,6 +345,7 @@ async fn rt25_ring_disabled_returns_404_on_all_ring_routes_and_chat_works() {
             content: "Chat works normally.".to_owned(),
             tool_calls: Vec::new(),
             finish_reason: Some("stop".to_owned()),
+            usage: None,
         },
     ]))));
     let srv = spawn_daemon("rt25", false, Some(mock_chat)).await;

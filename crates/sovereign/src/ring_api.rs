@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, upsert_memory,
-    AutoApprove, JournalKind, Plan, RingError, RingEvent, RingRuntime, RunMode, RunRow, RunStatus,
-    StartRun,
+    AutoApprove, InsertTelemetryInput, JournalKind, Plan, RingError, RingEvent, RingRuntime,
+    RunMode, RunRow, RunStatus, StartRun,
 };
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -31,6 +31,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/runs/{run_id}/plan", post(post_plan_edit))
         .route("/runs/{run_id}/cancel", post(post_cancel))
         .route("/runs/{run_id}/resume", post(post_resume))
+        .route("/runs/{run_id}/steer", post(post_steer))
+        .route("/threads", get(get_threads))
+        .route("/threads/{thread_id}", get(get_thread_detail))
+        .route("/telemetry", get(get_telemetry).post(post_telemetry))
+        .route("/profile", get(get_profile).put(put_profile))
+        .route("/profile/{id}", delete(delete_profile_route))
         .route("/undo", get(get_undo_list))
         .route("/undo/{journal_id}", post(post_undo))
         .route("/recipes", get(get_recipes))
@@ -163,6 +169,8 @@ struct PostRunBody {
     auto_approve: AutoApprove,
     #[serde(default = "default_client")]
     client: String,
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 fn default_client() -> String {
@@ -219,15 +227,23 @@ async fn post_runs(State(state): State<AppState>, Json(body): Json<PostRunBody>)
         auto_approve: body.auto_approve,
         user_id,
         client: body.client,
+        thread_id: body.thread_id,
     }) {
-        Ok(run_id) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "run_id": run_id,
-                "events_url": format!("/api/ring/runs/{run_id}/events"),
-            })),
-        )
-            .into_response(),
+        Ok(run_id) => {
+            let row_meta = ring.get_run(&run_id).ok().flatten();
+            let thread_id = row_meta.as_ref().and_then(|r| r.thread_id.clone());
+            let turn_index = row_meta.as_ref().map(|r| r.turn_index).unwrap_or(1);
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "run_id": run_id,
+                    "thread_id": thread_id,
+                    "turn_index": turn_index,
+                    "events_url": format!("/api/ring/runs/{run_id}/events"),
+                })),
+            )
+                .into_response()
+        }
         Err(e) => ring_err_response(e),
     }
 }
@@ -368,8 +384,8 @@ async fn get_run_events(
 
 fn ring_event_to_sse(ev: RingEvent) -> Event {
     let data = ev.data.to_string();
-    if ev.seq == 0 && ev.event == "token" {
-        Event::default().event("token").data(data)
+    if ev.seq == 0 && matches!(ev.event.as_str(), "token" | "thinking" | "agent_thought") {
+        Event::default().event(ev.event).data(data)
     } else {
         Event::default()
             .id(ev.seq.to_string())
@@ -424,6 +440,216 @@ async fn post_resume(
     let user_id = workstation_user_id();
     match ring.resume(&run_id, &user_id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SteerBody {
+    action: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn post_steer(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    payload: Result<Json<SteerBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let user_id = workstation_user_id();
+    match ring.steer(&run_id, &user_id, &body.action, body.note.as_deref()) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ThreadsQuery {
+    limit: Option<usize>,
+}
+
+async fn get_threads(State(state): State<AppState>, Query(query): Query<ThreadsQuery>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let user_id = workstation_user_id();
+    match ring.store.list_threads(&user_id, limit) {
+        Ok(threads) => Json(json!({ "threads": threads })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn get_thread_detail(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.store.get_thread_detail(&user_id, &thread_id) {
+        Ok(Some(detail)) => {
+            let runs: Vec<Value> = detail
+                .runs
+                .iter()
+                .map(|r| run_row_to_summary(&ring, r))
+                .collect();
+            Json(json!({ "thread": detail.thread, "runs": runs })).into_response()
+        }
+        Ok(None) => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TelemetryQueryParams {
+    q: Option<String>,
+    scope: Option<String>,
+    metric_key: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_telemetry(
+    State(state): State<AppState>,
+    Query(query): Query<TelemetryQueryParams>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let user_id = workstation_user_id();
+    match ring.store.query_telemetry(
+        &user_id,
+        query.scope.as_deref(),
+        query.q.as_deref(),
+        query.metric_key.as_deref(),
+        limit,
+    ) {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_telemetry(
+    State(state): State<AppState>,
+    payload: Result<Json<InsertTelemetryInput>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let user_id = workstation_user_id();
+    let entry = match ring.store.insert_telemetry(&user_id, &body) {
+        Ok(entry) => entry,
+        Err(e) => return ring_err_response(e),
+    };
+    if let Err(err) = crate::server::append_ingest_audit(
+        state.audit.clone(),
+        json!({
+            "kind": "ring_telemetry_recorded",
+            "id": entry.id,
+            "scope_id": entry.scope_id,
+            "source": entry.source,
+            "metric_key": entry.metric_key,
+            "user_id": user_id,
+        }),
+    )
+    .await
+    {
+        return ring_err_response(RingError::internal(format!(
+            "failed recording telemetry audit event: {err}"
+        )));
+    }
+    (StatusCode::CREATED, Json(json!({ "item": entry }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PutProfileBody {
+    category: String,
+    key: String,
+    value: String,
+    #[serde(default = "default_profile_confidence")]
+    confidence: f64,
+}
+
+fn default_profile_confidence() -> f64 {
+    0.9
+}
+
+async fn get_profile(State(state): State<AppState>) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.store.list_profile(&user_id, false) {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn put_profile(
+    State(state): State<AppState>,
+    payload: Result<Json<PutProfileBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let user_id = workstation_user_id();
+    match ring.store.upsert_profile(
+        &user_id,
+        &body.category,
+        &body.key,
+        &body.value,
+        "manual",
+        body.confidence,
+        false,
+    ) {
+        Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn delete_profile_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.store.delete_profile(&user_id, id) {
+        Ok(deleted) if deleted => Json(json!({ "deleted": true })).into_response(),
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_found", "deleted": false })),
+        )
+            .into_response(),
         Err(e) => ring_err_response(e),
     }
 }
@@ -649,6 +875,9 @@ fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
         .unwrap_or_default();
     json!({
         "run_id": row.run_id,
+        "thread_id": row.thread_id,
+        "turn_index": row.turn_index,
+        "thinking_summary": row.thinking_summary,
         "prompt": row.prompt,
         "status": row.status,
         "route": row.route_kind,

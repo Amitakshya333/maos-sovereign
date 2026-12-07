@@ -473,12 +473,14 @@ async fn chat_endpoint_unchanged_when_ring_enabled() {
             }],
             model: "mock-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Chat complete.".into(),
             tool_calls: Vec::new(),
             model: "mock-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
     let srv = spawn_daemon("chat_unchanged", true, Some(llm)).await;
@@ -607,13 +609,52 @@ async fn post_run_returns_run_id_then_409_run_active() {
     let run_id = start_file_organize(&client, &srv).await;
     wait_for_run_status(&client, &srv, &run_id, &["waiting_approval"]).await;
 
+    let snap: Value = client
+        .get(format!("{}/api/ring/runs/{run_id}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = snap["run"]["thread_id"]
+        .as_str()
+        .expect("run summary includes thread_id")
+        .to_owned();
+
+    // Starting without thread_id opens a concurrent independent thread (CL-02).
+    let other_thread = client
+        .post(format!("{}/api/ring/runs", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "prompt": "Find all pdf files in Downloads",
+            "auto_approve": "none",
+            "client": "api"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_thread.status(), StatusCode::CREATED);
+    let other_json: Value = other_thread.json().await.unwrap();
+    assert_ne!(other_json["thread_id"].as_str(), Some(thread_id.as_str()));
+    if let Some(other_id) = other_json["run_id"].as_str() {
+        let _ = client
+            .post(format!("{}/api/ring/runs/{other_id}/cancel", srv.base))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .send()
+            .await;
+    }
+
+    // Starting on the SAME thread while active still returns 409 run_active.
     let second = client
         .post(format!("{}/api/ring/runs", srv.base))
         .header(AUTHORIZATION, format!("Bearer {}", srv.token))
         .json(&json!({
             "prompt": "Organize my Downloads into project folders on the Desktop",
             "auto_approve": "none",
-            "client": "api"
+            "client": "api",
+            "thread_id": thread_id,
         }))
         .send()
         .await
@@ -1236,4 +1277,128 @@ async fn plan_edit_on_started_step_is_409() {
         .header(AUTHORIZATION, format!("Bearer {}", srv.token))
         .send()
         .await;
+}
+
+#[tokio::test]
+async fn ring_v2_threads_steer_telemetry_profile_routes() {
+    let llm = file_organize_llm(&["f1"]);
+    let srv = spawn_daemon("ring_v2_routes", true, Some(llm)).await;
+    fs::write(srv.downloads.join("inv.pdf"), b"pdf").unwrap();
+    let client = reqwest::Client::new();
+
+    let run_id = start_file_organize(&client, &srv).await;
+    wait_for_run_status(&client, &srv, &run_id, &["waiting_approval"]).await;
+
+    // 1. Thread list & detail include the active run.
+    let threads: Value = client
+        .get(format!("{}/api/ring/threads?limit=10", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = threads["threads"][0]["thread_id"]
+        .as_str()
+        .expect("thread created")
+        .to_owned();
+    let detail: Value = client
+        .get(format!("{}/api/ring/threads/{thread_id}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["runs"][0]["run_id"], run_id);
+
+    // 2. Steer note + cancel work via POST /api/ring/runs/{id}/steer.
+    let note_resp = client
+        .post(format!("{}/api/ring/runs/{run_id}/steer", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "action": "note", "note": "Keep groups concise" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(note_resp.status(), StatusCode::OK);
+    let cancel_steer = client
+        .post(format!("{}/api/ring/runs/{run_id}/steer", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "action": "cancel" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_steer.status(), StatusCode::OK);
+
+    // 3. Scoped telemetry record & query isolate scopes cleanly.
+    let tel_a = client
+        .post(format!("{}/api/ring/telemetry", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "scope_id": "plant_a",
+            "source": "pump_sensor",
+            "metric_key": "vibration_rms",
+            "metric_val": "5.2",
+            "tags": "p12,bearing",
+            "summary": "Pump P-12 vibration RMS 5.2 mm/s exceeded limit",
+            "raw_json": "{\"rms\":5.2}"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tel_a.status(), StatusCode::CREATED);
+
+    let query_b: Value = client
+        .get(format!(
+            "{}/api/ring/telemetry?q=vibration&scope=plant_b",
+            srv.base
+        ))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(query_b["items"].as_array().unwrap().len(), 0);
+
+    let query_a: Value = client
+        .get(format!(
+            "{}/api/ring/telemetry?q=vibration&scope=plant_a",
+            srv.base
+        ))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(query_a["items"].as_array().unwrap().len(), 1);
+
+    // 4. Profile PUT / GET / DELETE CRUD.
+    let put_prof: Value = client
+        .put(format!("{}/api/ring/profile", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "category": "style",
+            "key": "email_tone",
+            "value": "Direct bullet points with action items"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prof_id = put_prof["item"]["id"].as_i64().unwrap();
+    let del_prof = client
+        .delete(format!("{}/api/ring/profile/{prof_id}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_prof.status(), StatusCode::OK);
 }

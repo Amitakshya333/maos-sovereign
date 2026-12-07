@@ -395,12 +395,14 @@ system_prompt = "Cite local KB records."
             }],
             model: "mock-reasoning".to_owned(),
             finish_reason: Some("tool_calls".to_owned()),
+            usage: None,
         },
         CompletionResponse {
             content: "Created P-12 workbook.".to_owned(),
             tool_calls: Vec::new(),
             model: "mock-reasoning".to_owned(),
             finish_reason: Some("stop".to_owned()),
+            usage: None,
         },
     ]));
 

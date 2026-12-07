@@ -40,6 +40,9 @@ pub struct RingArgs {
     /// Start the run and exit 0 immediately (requires a separately running daemon to outlive the CLI).
     #[arg(long)]
     pub no_wait: bool,
+    /// Continue an existing conversation thread (or specify a thread id).
+    #[arg(long)]
+    pub thread: Option<String>,
     /// Attach to an existing daemon URL (e.g. http://127.0.0.1:7341).
     #[arg(long, global = true)]
     pub url: Option<String>,
@@ -94,6 +97,24 @@ pub enum RingAction {
     },
     /// List loaded Ring recipes.
     Recipes,
+    /// List recent conversation threads.
+    Threads {
+        /// Maximum number of threads to return (1..200).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Query scoped company telemetry stored in Ring.
+    Telemetry {
+        /// Optional keyword search query.
+        #[arg(long)]
+        q: Option<String>,
+        /// Optional telemetry scope filter.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Maximum results to display.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Store SMTP password securely without echo.
     #[command(hide = true)]
     MailPassword,
@@ -783,6 +804,75 @@ async fn dispatch_subcommand(
                 (ExitCode::from(1), None)
             }
         },
+        RingAction::Threads { limit } => {
+            let path = format!("/api/ring/threads?limit={}", limit.clamp(1, 200));
+            match http.get_value(&path, true).await {
+                Ok((StatusCode::OK, val)) => {
+                    if json_mode {
+                        println!("{val}");
+                    } else if let Some(list) = val["threads"].as_array() {
+                        if list.is_empty() {
+                            println!("No threads yet.");
+                        } else {
+                            for t in list {
+                                let tid = t["thread_id"].as_str().unwrap_or("");
+                                let count = t["run_count"].as_u64().unwrap_or(0);
+                                let title = t["title"].as_str().unwrap_or("");
+                                println!("{tid}  ({count} turns)  {title}");
+                            }
+                        }
+                    }
+                    (ExitCode::SUCCESS, None)
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("threads", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
+        RingAction::Telemetry { q, scope, limit } => {
+            let mut qs = format!("limit={}", limit.clamp(1, 200));
+            if let Some(ref qstr) = q {
+                qs.push_str(&format!("&q={}", encode_query_component(qstr)));
+            }
+            if let Some(ref sc) = scope {
+                qs.push_str(&format!("&scope={}", encode_query_component(sc)));
+            }
+            let path = format!("/api/ring/telemetry?{qs}");
+            match http.get_value(&path, true).await {
+                Ok((StatusCode::OK, val)) => {
+                    if json_mode {
+                        println!("{val}");
+                    } else if let Some(list) = val["items"].as_array() {
+                        if list.is_empty() {
+                            println!("No telemetry entries.");
+                        } else {
+                            for item in list {
+                                let tm = item["event_time"].as_str().unwrap_or("");
+                                let sc = item["scope_id"].as_str().unwrap_or("");
+                                let k = item["metric_key"].as_str().unwrap_or("");
+                                let v = item["metric_val"].as_str().unwrap_or("");
+                                let s = item["summary"].as_str().unwrap_or("");
+                                println!("[{tm}] ({sc}) {k}={v} — {s}");
+                            }
+                        }
+                    }
+                    (ExitCode::SUCCESS, None)
+                }
+                Ok((st, val)) => {
+                    eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
+                    (ExitCode::from(1), None)
+                }
+                Err(e) => {
+                    report_http_err("telemetry", e);
+                    (ExitCode::from(1), None)
+                }
+            }
+        }
         RingAction::MailPassword => unreachable!("handled before daemon connection"),
     }
 }
@@ -821,31 +911,57 @@ async fn run_prompt(
     user: &str,
     stdin_already_consumed: bool,
 ) -> (ExitCode, Option<String>) {
+    let (code, run_id, _) = run_prompt_in_thread(
+        http,
+        prompt,
+        args,
+        args.thread.clone(),
+        user,
+        stdin_already_consumed,
+    )
+    .await;
+    (code, run_id)
+}
+
+async fn run_prompt_in_thread(
+    http: &RingHttp,
+    prompt: &str,
+    args: &RingArgs,
+    thread_id: Option<String>,
+    user: &str,
+    stdin_already_consumed: bool,
+) -> (ExitCode, Option<String>, Option<String>) {
     let mode = if args.dry_run { "dry_run" } else { "run" };
     let auto_approve = if args.yes_safe { "safe" } else { "none" };
-    let body = json!({
+    let mut body = json!({
         "prompt": prompt,
         "attachments": args.attachments,
         "mode": mode,
         "auto_approve": auto_approve,
         "client": "cli",
     });
+    if let Some(ref tid) = thread_id {
+        body["thread_id"] = json!(tid);
+    }
 
-    let run_id = match http.post_json("/api/ring/runs", body).await {
+    let (run_id, resolved_thread_id) = match http.post_json("/api/ring/runs", body).await {
         Ok((StatusCode::CREATED, val)) => match val["run_id"].as_str() {
-            Some(id) => id.to_owned(),
+            Some(id) => (
+                id.to_owned(),
+                val["thread_id"].as_str().map(str::to_owned).or(thread_id),
+            ),
             None => {
                 eprintln!("Daemon returned malformed run response: {val}");
-                return (ExitCode::from(1), None);
+                return (ExitCode::from(1), None, thread_id);
             }
         },
         Ok((StatusCode::SERVICE_UNAVAILABLE, val)) => {
             eprintln!("Unavailable: {}", extract_error_msg(&val));
-            return (ExitCode::from(2), None);
+            return (ExitCode::from(2), None, thread_id);
         }
         Ok((StatusCode::BAD_REQUEST, val)) => {
             eprintln!("Invalid input: {}", extract_error_msg(&val));
-            return (ExitCode::from(2), None);
+            return (ExitCode::from(2), None, thread_id);
         }
         Ok((StatusCode::CONFLICT, val)) => {
             let active_id = val["run_id"].as_str().unwrap_or("unknown");
@@ -853,28 +969,31 @@ async fn run_prompt(
                 "Another run is active ({active_id}): {}. Use `sovereign ring attach {active_id}` or `sovereign ring cancel {active_id}`.",
                 extract_error_msg(&val)
             );
-            return (ExitCode::from(1), None);
+            return (ExitCode::from(1), None, thread_id);
         }
         Ok((st, val)) => {
             eprintln!("Error ({}): {}", st.as_u16(), extract_error_msg(&val));
-            return (ExitCode::from(1), None);
+            return (ExitCode::from(1), None, thread_id);
         }
         Err(e) => {
             report_http_err("start run", e);
-            return (ExitCode::from(2), None);
+            return (ExitCode::from(2), None, thread_id);
         }
     };
 
     if args.no_wait {
         if args.json {
-            println!("{}", json!({ "run_id": run_id }));
+            println!(
+                "{}",
+                json!({ "run_id": run_id, "thread_id": resolved_thread_id })
+            );
         } else {
             println!("ring {run_id} · {user} · air-gapped");
         }
-        return (ExitCode::SUCCESS, Some(run_id));
+        return (ExitCode::SUCCESS, Some(run_id), resolved_thread_id);
     }
 
-    follow_run(
+    let (code, wait_id) = follow_run(
         http,
         &run_id,
         user,
@@ -883,7 +1002,8 @@ async fn run_prompt(
         args.dry_run,
         stdin_already_consumed,
     )
-    .await
+    .await;
+    (code, wait_id, resolved_thread_id)
 }
 
 async fn run_interactive_loop(
@@ -892,6 +1012,7 @@ async fn run_interactive_loop(
     user: &str,
 ) -> (ExitCode, Option<String>) {
     let mut dry_run = args.dry_run;
+    let mut active_thread_id = args.thread.clone();
     println!("MAOS Ring · {user} · air-gapped · type /help");
 
     if let Ok((StatusCode::OK, val)) = http.get_value("/api/ring/runs?limit=1", true).await {
@@ -911,7 +1032,12 @@ async fn run_interactive_loop(
 
     let term = Term::stdout();
     loop {
-        let prompt_str = if dry_run { "ring(dry)> " } else { "ring> " };
+        let prompt_str = match (dry_run, active_thread_id.as_deref()) {
+            (true, Some(tid)) => format!("ring({tid}|dry)> "),
+            (false, Some(tid)) => format!("ring({tid})> "),
+            (true, None) => "ring(dry)> ".to_owned(),
+            (false, None) => "ring> ".to_owned(),
+        };
         print!("{prompt_str}");
         let _ = io::stdout().flush();
 
@@ -927,8 +1053,34 @@ async fn run_interactive_loop(
             "/quit" | "/exit" => break,
             "/help" => {
                 println!(
-                    "Commands: /help  /runs  /show <run_id>  /undo [journal_id]  /resume <run_id>  /recipes  /dry on|off  /quit"
+                    "Commands: /help  /new  /threads  /telemetry [q]  /runs  /show <run_id>  /undo [journal_id]  /resume <run_id>  /recipes  /dry on|off  /quit"
                 );
+            }
+            "/new" => {
+                active_thread_id = None;
+                println!("Started a fresh conversation thread.");
+            }
+            "/threads" => {
+                let _ =
+                    dispatch_subcommand(http, RingAction::Threads { limit: 10 }, false, user).await;
+            }
+            _ if trimmed == "/telemetry" || trimmed.starts_with("/telemetry ") => {
+                let q = trimmed
+                    .strip_prefix("/telemetry")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let _ = dispatch_subcommand(
+                    http,
+                    RingAction::Telemetry {
+                        q,
+                        scope: None,
+                        limit: 10,
+                    },
+                    false,
+                    user,
+                )
+                .await;
             }
             "/dry on" => {
                 dry_run = true;
@@ -982,7 +1134,18 @@ async fn run_interactive_loop(
                 let mut turn_args = args.clone();
                 turn_args.dry_run = dry_run;
                 turn_args.no_wait = false;
-                let _ = run_prompt(http, text, &turn_args, user, false).await;
+                let (_, _, next_tid) = run_prompt_in_thread(
+                    http,
+                    text,
+                    &turn_args,
+                    active_thread_id.clone(),
+                    user,
+                    false,
+                )
+                .await;
+                if next_tid.is_some() {
+                    active_thread_id = next_tid;
+                }
             }
         }
     }
@@ -1057,6 +1220,7 @@ async fn follow_run(
     let mut step_tool_by_id: HashMap<String, String> = HashMap::new();
     let mut header_printed = false;
     let mut answer_started = false;
+    let mut saw_draft_tokens = false;
     let mut pending_approvals: HashSet<String> = HashSet::new();
     let mut ctrl_c_count = 0u8;
     let mut pending_strict_delay: Option<u64> = None;
@@ -1228,6 +1392,7 @@ async fn follow_run(
                                         http,
                                         &mut header_printed,
                                         &mut answer_started,
+                                        &mut saw_draft_tokens,
                                         &mut step_index_by_id,
                                         &mut step_title_by_id,
                                         &mut step_tool_by_id,
@@ -1383,6 +1548,7 @@ async fn handle_human_event(
     http: &RingHttp,
     header_printed: &mut bool,
     answer_started: &mut bool,
+    saw_draft_tokens: &mut bool,
     step_index_by_id: &mut HashMap<String, usize>,
     step_title_by_id: &mut HashMap<String, String>,
     step_tool_by_id: &mut HashMap<String, String>,
@@ -1526,11 +1692,34 @@ async fn handle_human_event(
             };
             println!("{styled}");
         }
+        "thinking" => {
+            let txt = data["text"].as_str().unwrap_or("");
+            if !txt.is_empty() {
+                println!("  · {txt}");
+            }
+        }
+        "agent_thought" => {
+            let bot = data["bot_id"].as_str().unwrap_or("");
+            let txt = data["text"].as_str().unwrap_or("");
+            if !txt.is_empty() {
+                println!("    [{bot}] {txt}");
+            }
+        }
         "delegation" => {
             let bot = data["bot_id"].as_str().unwrap_or("");
             let st = data["status"].as_str().unwrap_or("");
             let task = data["task"].as_str().unwrap_or("");
             println!("    ↳ {bot}  {st}  {task}");
+        }
+        "missing_input" => {
+            let kind = data["kind"].as_str().unwrap_or("input");
+            let q = data["query"].as_str().unwrap_or("");
+            println!(
+                "{}",
+                paint_yellow(format!(
+                    "  ! missing {kind}: '{q}' — resolve in workspace/overlay"
+                ))
+            );
         }
         "artifact" => {
             let kind = data["kind"].as_str().unwrap_or("file");
@@ -1558,11 +1747,31 @@ async fn handle_human_event(
             }
         }
         "token" => {
+            let is_draft = data["draft"].as_bool() == Some(true);
+            let is_final = data["draft"].as_bool() == Some(false);
             if !*answer_started {
                 *answer_started = true;
                 println!("\nANSWER");
             }
-            if let Some(delta) = data["delta"].as_str() {
+            if is_draft {
+                *saw_draft_tokens = true;
+                if let Some(delta) = data["delta"].as_str() {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+            } else if is_final {
+                if !*saw_draft_tokens {
+                    if let Some(delta) = data["delta"].as_str() {
+                        print!("{delta}");
+                        let _ = io::stdout().flush();
+                    }
+                } else if data["verified"].as_bool() == Some(false) {
+                    if let Some(delta) = data["delta"].as_str() {
+                        println!("\n[verified fallback]\n{delta}");
+                    }
+                }
+                *saw_draft_tokens = false;
+            } else if let Some(delta) = data["delta"].as_str() {
                 print!("{delta}");
                 let _ = io::stdout().flush();
             }

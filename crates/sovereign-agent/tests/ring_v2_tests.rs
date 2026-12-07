@@ -201,13 +201,15 @@ impl AgentLlm for BarrierLlm {
     }
 }
 
+type UsageLlmOutput = (String, Vec<String>, Option<TokenUsage>);
+
 struct UsageLlm {
-    outputs: Mutex<VecDeque<(String, Vec<String>, Option<TokenUsage>)>>,
+    outputs: Mutex<VecDeque<UsageLlmOutput>>,
     captured: Mutex<Vec<Vec<ChatMessage>>>,
 }
 
 impl UsageLlm {
-    fn new(items: Vec<(String, Vec<String>, Option<TokenUsage>)>) -> Self {
+    fn new(items: Vec<UsageLlmOutput>) -> Self {
         Self {
             outputs: Mutex::new(VecDeque::from(items)),
             captured: Mutex::new(Vec::new()),

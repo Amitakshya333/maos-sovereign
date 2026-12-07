@@ -6,5 +6,11 @@
   "remote": {
     "urls": ["http://127.0.0.1:*", "http://localhost:*"]
   },
-  "permissions": ["allow-ring-hide", "allow-ring-expand", "allow-ring-notify", "core:window:allow-start-dragging"]
+  "permissions": [
+    "allow-ring-hide",
+    "allow-ring-expand",
+    "allow-ring-notify",
+    "allow-ring-set-overlay-expanded",
+    "core:window:allow-start-dragging"
+  ]
 }

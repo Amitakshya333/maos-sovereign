@@ -110,6 +110,8 @@ struct SearchQuery {
     #[serde(default)]
     q: String,
     limit: Option<usize>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -829,8 +831,18 @@ async fn get_kb_search(
         return Json(serde_json::json!({ "hits": [] })).into_response();
     }
     let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let scope = query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let kb = state.kb.clone();
-    let res = tokio::task::spawn_blocking(move || kb.search(&trimmed, limit)).await;
+    let res = tokio::task::spawn_blocking(move || match scope.as_deref() {
+        Some(sc) => kb.search_scoped(&trimmed, Some(sc), None, limit),
+        None => kb.search(&trimmed, limit),
+    })
+    .await;
     match res {
         Ok(Ok(hits)) => Json(serde_json::json!({ "hits": hits })).into_response(),
         Ok(Err(err)) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
@@ -985,7 +997,7 @@ async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBo
     }
 }
 
-async fn append_ingest_audit(
+pub(crate) async fn append_ingest_audit(
     audit: Arc<AuditStore>,
     event: serde_json::Value,
 ) -> std::result::Result<(), String> {

@@ -541,6 +541,7 @@ impl AgentLlm for ScriptedLlm {
             tool_calls: Vec::new(),
             model: "ring-eval-scripted".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         })
     }
 }

@@ -402,7 +402,7 @@ async fn kill_before_approval_then_resume_asks_again() {
     let child2 = DaemonChild::spawn(&env).await;
 
     let store = env.store();
-    assert_eq!(store.user_version().unwrap(), 1);
+    assert_eq!(store.user_version().unwrap(), 2);
     let after_restart = get_run(&client, &child2, &run_id).await;
     assert_eq!(after_restart["run"]["status"], json!("interrupted"));
 
