@@ -715,15 +715,110 @@ fn ring_overlay_url(addr: &str, token: &str, opaque: bool) -> String {
     }
 }
 
-/// Bottom-right of the monitor rectangle, 24 px from right and bottom.
-fn ring_overlay_position(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (f64, f64) {
-    let x = (mon_x + mon_w - RING_WINDOW_W - RING_MARGIN).max(mon_x);
-    let y = (mon_y + mon_h - RING_WINDOW_H - RING_MARGIN).max(mon_y);
-    (x, y)
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RingWindowRect {
+    logical_x: f64,
+    logical_y: f64,
+    logical_w: f64,
+    logical_h: f64,
+    physical_x: i32,
+    physical_y: i32,
 }
 
-/// Monitor under the cursor, else the primary one, else a 1080p fallback.
-fn pick_ring_monitor(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
+fn sanitize_scale_factor(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Convert a monitor's physical work area and DPI scale factor into a clamped
+/// bottom-right overlay rectangle (in logical DIPs plus physical target origin)
+/// that always fits within the visible screen area.
+fn ring_overlay_rect_for_monitor(
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: u32,
+    wa_h: u32,
+    scale_factor: f64,
+) -> RingWindowRect {
+    let scale = sanitize_scale_factor(scale_factor);
+    let mon_x = wa_x as f64 / scale;
+    let mon_y = wa_y as f64 / scale;
+    let mon_w = wa_w as f64 / scale;
+    let mon_h = wa_h as f64 / scale;
+
+    let logical_w = RING_WINDOW_W
+        .min((mon_w - RING_MARGIN * 2.0).max(RING_WINDOW_MIN_W))
+        .min(mon_w.max(1.0));
+    let logical_h = RING_WINDOW_H
+        .min((mon_h - RING_MARGIN * 2.0).max(RING_WINDOW_MIN_H))
+        .min(mon_h.max(1.0));
+
+    let max_x = mon_x + (mon_w - logical_w).max(0.0);
+    let max_y = mon_y + (mon_h - logical_h).max(0.0);
+    let logical_x = (mon_x + mon_w - logical_w - RING_MARGIN).clamp(mon_x, max_x);
+    let logical_y = (mon_y + mon_h - logical_h - RING_MARGIN).clamp(mon_y, max_y);
+
+    let phys_w = (logical_w * scale).round();
+    let phys_h = (logical_h * scale).round();
+    let phys_margin = (RING_MARGIN * scale).round();
+    let phys_mon_x = wa_x as f64;
+    let phys_mon_y = wa_y as f64;
+    let phys_max_x = phys_mon_x + (wa_w as f64 - phys_w).max(0.0);
+    let phys_max_y = phys_mon_y + (wa_h as f64 - phys_h).max(0.0);
+    let physical_x = (phys_mon_x + wa_w as f64 - phys_w - phys_margin)
+        .clamp(phys_mon_x, phys_max_x)
+        .round() as i32;
+    let physical_y = (phys_mon_y + wa_h as f64 - phys_h - phys_margin)
+        .clamp(phys_mon_y, phys_max_y)
+        .round() as i32;
+
+    RingWindowRect {
+        logical_x,
+        logical_y,
+        logical_w,
+        logical_h,
+        physical_x,
+        physical_y,
+    }
+}
+
+/// Bottom-right of a logical monitor rectangle, 24 logical px from right and bottom.
+#[cfg_attr(not(test), allow(dead_code))]
+fn ring_overlay_position(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (f64, f64) {
+    let rect = ring_overlay_rect_for_monitor(
+        mon_x.round() as i32,
+        mon_y.round() as i32,
+        mon_w.max(1.0).round() as u32,
+        mon_h.max(1.0).round() as u32,
+        1.0,
+    );
+    (rect.logical_x, rect.logical_y)
+}
+
+fn monitor_work_area_or_bounds(m: &tauri::Monitor) -> (i32, i32, u32, u32, f64) {
+    let wa = m.work_area();
+    let scale = sanitize_scale_factor(m.scale_factor());
+    if wa.size.width > 0 && wa.size.height > 0 {
+        (
+            wa.position.x,
+            wa.position.y,
+            wa.size.width,
+            wa.size.height,
+            scale,
+        )
+    } else {
+        let p = m.position();
+        let s = m.size();
+        (p.x, p.y, s.width, s.height, scale)
+    }
+}
+
+/// Monitor under the cursor, else the primary one, else a 1080p fallback,
+/// returned as a DPI-aware Ring overlay rectangle.
+fn pick_ring_rect(app: &tauri::AppHandle) -> RingWindowRect {
     let cursor = app.cursor_position().ok();
     let monitors = app.available_monitors().unwrap_or_default();
     if let Some(c) = cursor {
@@ -732,16 +827,59 @@ fn pick_ring_monitor(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
             let s = m.size();
             let (mx, my, mw, mh) = (p.x as f64, p.y as f64, s.width as f64, s.height as f64);
             if c.x >= mx && c.x < mx + mw && c.y >= my && c.y < my + mh {
-                return (mx, my, mw, mh);
+                let (wx, wy, ww, wh, scale) = monitor_work_area_or_bounds(m);
+                return ring_overlay_rect_for_monitor(wx, wy, ww, wh, scale);
             }
         }
     }
     if let Ok(Some(m)) = app.primary_monitor() {
-        let p = m.position();
-        let s = m.size();
-        return (p.x as f64, p.y as f64, s.width as f64, s.height as f64);
+        let (wx, wy, ww, wh, scale) = monitor_work_area_or_bounds(&m);
+        return ring_overlay_rect_for_monitor(wx, wy, ww, wh, scale);
     }
-    (0.0, 0.0, 1920.0, 1080.0)
+    ring_overlay_rect_for_monitor(0, 0, 1920, 1080, 1.0)
+}
+
+fn window_needs_reposition(
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    work_areas: &[(i32, i32, u32, u32)],
+) -> bool {
+    if work_areas.is_empty() {
+        return false;
+    }
+    let wx2 = win_x as i64 + win_w as i64;
+    let wy2 = win_y as i64 + win_h as i64;
+    !work_areas.iter().any(|&(ax, ay, aw, ah)| {
+        win_x >= ax && win_y >= ay && wx2 <= ax as i64 + aw as i64 && wy2 <= ay as i64 + ah as i64
+    })
+}
+
+fn ensure_ring_on_screen(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
+    let work_areas: Vec<(i32, i32, u32, u32)> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let (wx, wy, ww, wh, _) = monitor_work_area_or_bounds(m);
+            (wx, wy, ww, wh)
+        })
+        .collect();
+    if window_needs_reposition(pos.x, pos.y, size.width, size.height, &work_areas) {
+        let rect = pick_ring_rect(app);
+        let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            rect.physical_x,
+            rect.physical_y,
+        ));
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -847,6 +985,7 @@ fn toggle_ring(app: &tauri::AppHandle) {
         let _ = w.hide();
         eprintln!("[ring] overlay hidden");
     } else {
+        ensure_ring_on_screen(app, &w);
         let _ = w.show();
         let _ = w.set_focus();
         eprintln!("[ring] overlay shown");
@@ -890,21 +1029,24 @@ fn build_ring_window(
     url: WebviewUrl,
     transparent: bool,
 ) -> tauri::Result<()> {
-    let (mx, my, mw, mh) = pick_ring_monitor(app);
-    let (x, y) = ring_overlay_position(mx, my, mw, mh);
+    let rect = pick_ring_rect(app);
     let mut ring_builder = WebviewWindowBuilder::new(app, RING_WINDOW_LABEL, url)
         .title("Ring")
-        .inner_size(RING_WINDOW_W, RING_WINDOW_H)
-        .min_inner_size(RING_WINDOW_MIN_W, RING_WINDOW_MIN_H)
+        .inner_size(rect.logical_w, rect.logical_h)
+        .min_inner_size(
+            RING_WINDOW_MIN_W.min(rect.logical_w),
+            RING_WINDOW_MIN_H.min(rect.logical_h),
+        )
         .decorations(false)
         .transparent(transparent)
         .always_on_top(true)
         .skip_taskbar(true)
         .shadow(false)
+        .maximizable(false)
         .resizable(true)
         .visible(false)
         .visible_on_all_workspaces(true)
-        .position(x, y);
+        .position(rect.logical_x, rect.logical_y);
     // WebView2: no SmartScreen phone-home from the shell (C5-15).
     #[cfg(windows)]
     {
@@ -912,6 +1054,11 @@ fn build_ring_window(
             ring_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
     }
     let window = ring_builder.build()?;
+    let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
+    let _ = window.set_position(tauri::PhysicalPosition::new(
+        rect.physical_x,
+        rect.physical_y,
+    ));
     let handle = window.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1535,6 +1682,37 @@ mod tests {
             assert!((x + RING_WINDOW_W + RING_MARGIN - (mx + mw)).abs() < 1e-6);
             assert!((y + RING_WINDOW_H + RING_MARGIN - (my + mh)).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn ring_overlay_rect_respects_dpi_scale_and_work_area() {
+        // 1920x1080 physical @ 125% DPI (1536x864 logical), 48px taskbar (work height 1020 physical).
+        let r125 = ring_overlay_rect_for_monitor(0, 0, 1920, 1020, 1.25);
+        assert!((r125.logical_w - RING_WINDOW_W).abs() < 1e-6);
+        assert!((r125.logical_h - RING_WINDOW_H).abs() < 1e-6);
+        assert!((r125.logical_x - (1536.0 - 480.0 - 24.0)).abs() < 1e-6);
+        assert!((r125.logical_y - (816.0 - 680.0 - 24.0)).abs() < 1e-6);
+        assert!(r125.logical_x + r125.logical_w <= 1536.0);
+        assert!(r125.logical_y + r125.logical_h <= 816.0);
+        assert!(r125.physical_x + (r125.logical_w * 1.25).round() as i32 <= 1920);
+        assert!(r125.physical_y + (r125.logical_h * 1.25).round() as i32 <= 1020);
+
+        // 1920x1080 physical @ 150% DPI (1280x720 logical, work height 1008 -> 672 logical).
+        let r150 = ring_overlay_rect_for_monitor(0, 0, 1920, 1008, 1.5);
+        assert!(r150.logical_h <= 672.0 - RING_MARGIN);
+        assert!(r150.logical_x >= 0.0 && r150.logical_x + r150.logical_w <= 1280.0);
+        assert!(r150.logical_y >= 0.0 && r150.logical_y + r150.logical_h <= 672.0);
+        assert!(r150.physical_x + (r150.logical_w * 1.5).round() as i32 <= 1920);
+        assert!(r150.physical_y + (r150.logical_h * 1.5).round() as i32 <= 1008);
+    }
+
+    #[test]
+    fn window_needs_reposition_detects_offscreen_overlay() {
+        let areas = vec![(0, 0, 1920, 1020)];
+        // Old broken placement on 125% DPI: x=1770 physical -> right edge 2370 > 1920.
+        assert!(window_needs_reposition(1770, 470, 600, 850, &areas));
+        // Properly clamped bottom-right placement fits completely inside work area.
+        assert!(!window_needs_reposition(1290, 140, 600, 850, &areas));
     }
 
     #[test]

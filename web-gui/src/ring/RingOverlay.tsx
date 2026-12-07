@@ -269,7 +269,22 @@ export function RingOverlay() {
 
   return (
     <section aria-label="Ring overlay" className={opaque ? 'ring-overlay ring-overlay-opaque' : 'ring-overlay'}>
-      <header data-tauri-drag-region className="ring-header">
+      <header data-tauri-drag-region="deep" className="ring-header">
+        <span
+          className="ring-drag-grip"
+          data-tauri-drag-region="deep"
+          title="Drag to move"
+          aria-hidden="true"
+        >
+          <svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" focusable="false">
+            <circle cx="2.5" cy="3" r="1.25" />
+            <circle cx="7.5" cy="3" r="1.25" />
+            <circle cx="2.5" cy="8" r="1.25" />
+            <circle cx="7.5" cy="8" r="1.25" />
+            <circle cx="2.5" cy="13" r="1.25" />
+            <circle cx="7.5" cy="13" r="1.25" />
+          </svg>
+        </span>
         <RingMark state={visual} size={36} />
         <div className="ring-title-block">
           <div className="ring-title">Ring{elapsed && active ? ` · working · ${elapsed}` : ''}</div>

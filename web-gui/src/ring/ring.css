@@ -31,6 +31,32 @@
   align-items: center;
   gap: 10px;
   user-select: none;
+  cursor: grab;
+}
+
+.ring-header:active {
+  cursor: grabbing;
+}
+
+.ring-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 4px 2px;
+  color: var(--text-muted);
+  opacity: 0.75;
+  cursor: grab;
+}
+
+.ring-header:hover .ring-drag-grip,
+.ring-drag-grip:hover {
+  opacity: 1;
+  color: var(--text);
+}
+
+.ring-drag-grip:active {
+  cursor: grabbing;
 }
 
 .ring-title-block {
