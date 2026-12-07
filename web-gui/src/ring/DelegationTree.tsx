@@ -1,7 +1,9 @@
-// Delegation strip (overlay) and full tree (workspace Side column).
+// Expandable inline Agent Cards (strip/cards for overlay & workspace centre)
+// and full hierarchical tree (workspace drawer).
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { delegationElapsedSecs } from './ringReducer';
+import { MarkdownText } from '../components/MarkdownText';
+import { AgentThoughtEntry, delegationElapsedSecs } from './ringReducer';
 import type { DelegationPayload, RingPlanStep } from './ringTypes';
 
 function stateGlyph(status: string): string {
@@ -19,11 +21,10 @@ function stateWord(status: string): string {
 interface TreeNode {
   key: string;
   level: number;
-  delegation: DelegationPayload | null; // null = lead root
+  delegation: DelegationPayload | null;
   children: TreeNode[];
 }
 
-// Nest delegations by agent_path under an implicit lead root.
 function buildTree(delegations: DelegationPayload[]): TreeNode {
   const root: TreeNode = { key: 'lead', level: 1, delegation: null, children: [] };
   const byPath = new Map<string, TreeNode>([['lead', root]]);
@@ -34,7 +35,6 @@ function buildTree(delegations: DelegationPayload[]): TreeNode {
     const parentKey = path.slice(0, -1).join('/') || 'lead';
     const parent = byPath.get(parentKey) ?? root;
     parent.children.push(node);
-    // Later same-path delegations become siblings: only first claims the path.
     if (!byPath.has(path.join('/'))) byPath.set(path.join('/'), node);
   }
   return root;
@@ -52,10 +52,49 @@ function visibleNodes(root: TreeNode, expanded: Set<string>): TreeNode[] {
   return out;
 }
 
+interface OwnedStep {
+  id: string;
+  title: string;
+  status: string;
+}
+
+function stepGlyph(status: string): string {
+  if (status === 'done') return '✓';
+  if (status === 'pending') return '○';
+  if (status === 'failed' || status === 'denied') return '✕';
+  if (status === 'skipped' || status === 'skipped_dry_run') return '–';
+  return '…';
+}
+
+function collectNodeSteps(
+  d: DelegationPayload,
+  step_agent?: Record<string, string[]>,
+  steps?: RingPlanStep[],
+  step_titles?: Record<string, string>,
+  step_status?: Record<string, string>,
+): OwnedStep[] {
+  if (!step_agent) return [];
+  const want = d.agent_path.join('/');
+  const out: OwnedStep[] = [];
+  const seen = new Set<string>();
+  for (const s of steps ?? []) {
+    if ((step_agent[s.id] ?? ['lead']).join('/') !== want) continue;
+    seen.add(s.id);
+    out.push({ id: s.id, title: s.title, status: step_status?.[s.id] ?? s.status });
+  }
+  for (const [id, path] of Object.entries(step_agent)) {
+    if (seen.has(id) || path.join('/') !== want) continue;
+    seen.add(id);
+    out.push({ id, title: step_titles?.[id] ?? id, status: step_status?.[id] ?? 'running' });
+  }
+  return out;
+}
+
 export function DelegationTree({
   delegations,
   agent_names,
   progress_by_agent,
+  agent_thoughts = [],
   variant,
   step_agent,
   steps,
@@ -65,7 +104,8 @@ export function DelegationTree({
   delegations: DelegationPayload[];
   agent_names: Record<string, string>;
   progress_by_agent: Record<string, string>;
-  variant: 'strip' | 'tree';
+  agent_thoughts?: AgentThoughtEntry[];
+  variant: 'strip' | 'cards' | 'tree';
   step_agent?: Record<string, string[]>;
   steps?: RingPlanStep[];
   step_titles?: Record<string, string>;
@@ -75,14 +115,10 @@ export function DelegationTree({
   const [focusKey, setFocusKey] = useState<string>('lead');
   const seen = useRef<Set<string>>(new Set());
 
-  // Snapshots list every delegation payload (started AND finished share one
-  // id), on the daemon as well as the mock: collapse to latest per id.
   const latestById = new Map<string, DelegationPayload>();
   for (const d of delegations) latestById.set(d.delegation_id, d);
   const unique = [...latestById.values()];
 
-  // Delegations arrive after mount: default new nodes to expanded, but never
-  // re-expand a node the user collapsed.
   useEffect(() => {
     setExpanded((prev) => {
       let changed = false;
@@ -91,6 +127,7 @@ export function DelegationTree({
         const k = `dg:${d.delegation_id}`;
         if (!seen.current.has(k)) {
           seen.current.add(k);
+          // Auto-expand live/latest cards cleanly.
           next.add(k);
           changed = true;
         }
@@ -102,28 +139,6 @@ export function DelegationTree({
 
   if (unique.length === 0) return null;
 
-  if (variant === 'strip') {
-    // The strip shows the latest event; the tree below uses `unique`.
-    const latest = delegations[delegations.length - 1];
-    const leaf = latest.agent_path[latest.agent_path.length - 1] ?? latest.bot_id;
-    const name = agent_names[latest.bot_id] ?? latest.bot_id;
-    const progress = progress_by_agent[leaf] ?? progress_by_agent[latest.bot_id] ?? '';
-    const live = latest.status === 'started';
-    return (
-      <div className="ring-card ring-agents" aria-label="Delegated agents">
-        <span className="ring-card-title">AGENTS</span>{' '}
-        <span className={live ? 'ring-agent-conn-live' : 'ring-agent-conn'}>
-          lead ─▶ {name}
-        </span>{' '}
-        {live ? '◉' : latest.status === 'finished' ? '✓' : '✗'}
-        {progress && <span className="ring-muted"> {progress}</span>}
-      </div>
-    );
-  }
-
-  const root = buildTree(unique);
-  const visible = visibleNodes(root, expanded);
-
   const toggle = (key: string) => {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -133,42 +148,104 @@ export function DelegationTree({
     });
   };
 
+  // Expandable inline Agent Cards for both Overlay ('strip') and Workspace ('cards').
+  if (variant === 'strip' || variant === 'cards') {
+    return (
+      <div className="ring-agent-cards" aria-label="Delegated agents">
+        <div className="ring-card-title">AGENTS · {unique.length}</div>
+        <div className="ring-agent-card-list">
+          {unique.map((d) => {
+            const key = `dg:${d.delegation_id}`;
+            const isOpen = expanded.has(key);
+            const name = agent_names[d.bot_id] ?? d.bot_id;
+            const leaf = d.agent_path[d.agent_path.length - 1] ?? d.bot_id;
+            const progress = progress_by_agent[leaf] ?? progress_by_agent[d.bot_id] ?? '';
+            const elapsed = delegationElapsedSecs(d);
+            const thoughts = agent_thoughts.filter((t) => t.delegation_id === d.delegation_id);
+            const owned = collectNodeSteps(d, step_agent, steps, step_titles, step_status);
+            const live = d.status === 'started';
+
+            return (
+              <div key={d.delegation_id} className="ring-card ring-agent-card">
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  className="ring-agent-card-head"
+                  onClick={() => toggle(key)}
+                >
+                  <span className="ring-agent-card-left">
+                    <span className="ring-tree-caret" aria-hidden="true">
+                      {isOpen ? '▾' : '▸'}
+                    </span>
+                    <span className="role-tag">{name}</span>
+                    <span className={live ? 'ring-agent-conn-live' : 'ring-tree-state'}>
+                      {stateGlyph(d.status)} {stateWord(d.status)}
+                    </span>
+                  </span>
+                  <span className="ring-agent-card-meta tabular">
+                    {elapsed !== null && <span>{elapsed}s</span>}
+                    {typeof d.tokens_used === 'number' && d.tokens_used > 0 && (
+                      <span>{d.tokens_used} tok</span>
+                    )}
+                  </span>
+                </button>
+                {!isOpen && progress && (
+                  <div className="ring-muted ring-agent-card-preview">{progress}</div>
+                )}
+                {isOpen && (
+                  <div className="ring-agent-card-body">
+                    <div className="ring-agent-task">{d.task}</div>
+                    {thoughts.length > 0 && (
+                      <ul className="ring-agent-thoughts" aria-label={`Thoughts of ${name}`}>
+                        {thoughts.slice(-6).map((t, idx) => (
+                          <li key={`${t.seq}-${idx}`}>
+                            {t.step_title && <span className="ring-muted">[{t.step_title}] </span>}
+                            <span>{t.text}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {owned.length > 0 && (
+                      <ul className="ring-tree-steps" aria-label={`Steps of ${name}`}>
+                        {owned.map((s) => (
+                          <li key={s.id}>
+                            <span aria-hidden="true">{stepGlyph(s.status)}</span> {s.title}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {d.report && (
+                      <div className="ring-tree-report">
+                        <MarkdownText text={d.report.summary} />
+                        {d.report.findings.map((f, i) => (
+                          <div key={i} className="ring-tree-finding">
+                            <span>{f.claim}</span>{' '}
+                            <span className="ring-muted">({f.source})</span>
+                          </div>
+                        ))}
+                        {d.report.remaining.map((r, i) => (
+                          <div key={i} className="ring-muted">
+                            Remaining: {r}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  const root = buildTree(unique);
+  const visible = visibleNodes(root, expanded);
+
   const focusNode = (container: HTMLElement, key: string) => {
     setFocusKey(key);
     (container.querySelector(`[data-node-key="${key}"]`) as HTMLElement | null)?.focus();
-  };
-
-  interface OwnedStep {
-    id: string;
-    title: string;
-    status: string;
-  }
-
-  // Plan steps plus child steps the daemon reports with ids outside the plan.
-  const nodeSteps = (d: DelegationPayload): OwnedStep[] => {
-    if (!step_agent) return [];
-    const want = d.agent_path.join('/');
-    const out: OwnedStep[] = [];
-    const seen = new Set<string>();
-    for (const s of steps ?? []) {
-      if ((step_agent[s.id] ?? ['lead']).join('/') !== want) continue;
-      seen.add(s.id);
-      out.push({ id: s.id, title: s.title, status: step_status?.[s.id] ?? s.status });
-    }
-    for (const [id, path] of Object.entries(step_agent)) {
-      if (seen.has(id) || path.join('/') !== want) continue;
-      seen.add(id);
-      out.push({ id, title: step_titles?.[id] ?? id, status: step_status?.[id] ?? 'running' });
-    }
-    return out;
-  };
-
-  const stepGlyph = (status: string): string => {
-    if (status === 'done') return '✓';
-    if (status === 'pending') return '○';
-    if (status === 'failed' || status === 'denied') return '✕';
-    if (status === 'skipped' || status === 'skipped_dry_run') return '–';
-    return '…';
   };
 
   const renderNode = (n: TreeNode): ReactNode => {
@@ -177,13 +254,15 @@ export function DelegationTree({
     const elapsed = d ? delegationElapsedSecs(d) : null;
     const isOpen = n.key === 'lead' || expanded.has(n.key);
     const kids = n.children.map(renderNode);
-    const owned = d ? nodeSteps(d) : [];
+    const owned = d ? collectNodeSteps(d, step_agent, steps, step_titles, step_status) : [];
+    const thoughts = d ? agent_thoughts.filter((t) => t.delegation_id === d.delegation_id) : [];
+
     return (
       <div
         key={n.key}
         role="treeitem"
         aria-level={n.level}
-        aria-expanded={n.children.length > 0 || owned.length > 0 || !!d?.report ? isOpen : undefined}
+        aria-expanded={n.children.length > 0 || owned.length > 0 || thoughts.length > 0 || !!d?.report ? isOpen : undefined}
         aria-label={d ? `${name}, ${stateWord(d.status)}` : 'lead'}
         data-node-key={n.key}
         tabIndex={n.key === focusKey ? 0 : -1}
@@ -215,6 +294,13 @@ export function DelegationTree({
         {isOpen && d && (
           <div className="ring-tree-detail">
             <div className="ring-tree-task">{d.task}</div>
+            {thoughts.length > 0 && (
+              <ul className="ring-agent-thoughts" aria-label={`Thoughts of ${name}`}>
+                {thoughts.slice(-5).map((t, idx) => (
+                  <li key={`${t.seq}-${idx}`}>{t.text}</li>
+                ))}
+              </ul>
+            )}
             {owned.length > 0 && (
               <ul className="ring-tree-steps" aria-label={`Steps of ${name}`}>
                 {owned.map((s) => (
@@ -226,7 +312,7 @@ export function DelegationTree({
             )}
             {d.report && (
               <div className="ring-tree-report">
-                <div>{d.report.summary}</div>
+                <MarkdownText text={d.report.summary} />
                 {d.report.findings.map((f, i) => (
                   <div key={i} className="ring-tree-finding">
                     <span>{f.claim}</span>{' '}
@@ -248,50 +334,44 @@ export function DelegationTree({
   };
 
   return (
-    <div className="ring-card ring-delegations" aria-label="Delegation tree">
-      <div className="ring-card-title">AGENTS</div>
+    <div className="ring-card ring-side-block" aria-label="Delegated agents">
+      <div className="ring-card-title">DELEGATIONS</div>
       <div
         role="tree"
-        aria-label="Delegated agents"
+        aria-label="Delegation tree"
         className="ring-tree"
         onKeyDown={(e) => {
-          // Drive off DOM focus (screen readers and programmatic focus move
-          // it without touching focusKey); fall back to the roving key.
-          const domKey = (document.activeElement as HTMLElement | null)?.closest?.('[data-node-key]')?.getAttribute('data-node-key');
-          const key = (domKey && visible.some((n) => n.key === domKey) ? domKey : focusKey);
-          if (key !== focusKey) setFocusKey(key);
-          const idx = visible.findIndex((n) => n.key === key);
-          const cur = visible[idx];
-          if (!cur) return;
-          const container = e.currentTarget;
-          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          const treeEl = e.currentTarget;
+          const idx = visible.findIndex((n) => n.key === focusKey);
+          const cur = visible[idx] ?? root;
+          if (e.key === 'ArrowDown') {
             e.preventDefault();
-            const d = e.key === 'ArrowDown' ? 1 : -1;
-            const n = visible[(idx + d + visible.length) % visible.length];
-            focusNode(container, n.key);
-          } else if (e.key === 'Home') {
+            const next = visible[Math.min(visible.length - 1, idx + 1)];
+            if (next) focusNode(treeEl, next.key);
+          } else if (e.key === 'ArrowUp') {
             e.preventDefault();
-            focusNode(container, visible[0].key);
-          } else if (e.key === 'End') {
-            e.preventDefault();
-            focusNode(container, visible[visible.length - 1].key);
+            const prev = visible[Math.max(0, idx - 1)];
+            if (prev) focusNode(treeEl, prev.key);
           } else if (e.key === 'ArrowRight') {
             e.preventDefault();
-            if (cur.key !== 'lead' && !expanded.has(cur.key)) toggle(cur.key);
-            else if (cur.children.length > 0) focusNode(container, cur.children[0].key);
+            if (cur.key !== 'lead' && !expanded.has(cur.key)) {
+              toggle(cur.key);
+            } else if (cur.children.length > 0) {
+              focusNode(treeEl, cur.children[0].key);
+            }
           } else if (e.key === 'ArrowLeft') {
             e.preventDefault();
-            if (cur.key !== 'lead' && expanded.has(cur.key)) toggle(cur.key);
-            else {
-              const parent = visible
-                .slice(0, idx)
-                .reverse()
-                .find((n) => n.level === cur.level - 1);
-              if (parent) focusNode(container, parent.key);
+            if (cur.key !== 'lead' && expanded.has(cur.key)) {
+              toggle(cur.key);
+            } else if (cur.level > 1) {
+              const parent = visible.slice(0, idx).reverse().find((n) => n.level < cur.level);
+              if (parent) focusNode(treeEl, parent.key);
             }
           } else if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            if (cur.key !== 'lead') toggle(cur.key);
+            if (cur.key !== 'lead') {
+              e.preventDefault();
+              toggle(cur.key);
+            }
           }
         }}
       >

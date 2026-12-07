@@ -1,4 +1,4 @@
-// Ring wire types. Mirrors docs/ring/CONTRACTS.md C3-C5 field for field.
+// Ring wire types. Mirrors docs/ring/CONTRACTS.md C3-C5 & CONTRACTS_V2.md field for field.
 // Wire names are the TypeScript names: no renaming, no camel-casing.
 
 export interface RingRootStatus {
@@ -43,10 +43,13 @@ export interface StartRunRequest {
   mode?: 'run' | 'dry_run';
   auto_approve?: 'none' | 'safe';
   client?: 'overlay' | 'gui' | 'cli' | 'tui' | 'api';
+  thread_id?: string;
 }
 
 export interface StartRunResponse {
   run_id: string;
+  thread_id?: string;
+  turn_index?: number;
   events_url: string;
 }
 
@@ -69,6 +72,64 @@ export interface RingRunSummary {
   finished_at: string;
   summary: string;
   undoable: string[];
+  thread_id?: string | null;
+  turn_index?: number;
+  thinking_summary?: string | null;
+}
+
+export interface RingThreadSummary {
+  thread_id: string;
+  user_id: string;
+  title: string;
+  compacted_summary: string;
+  active_run_id: string | null;
+  waiting_approval: boolean;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RingThreadDetail {
+  thread: RingThreadSummary;
+  runs: RingRunSummary[];
+}
+
+export interface TelemetryEntry {
+  id: number;
+  scope_id: string;
+  user_id: string;
+  source: string;
+  event_time: string;
+  metric_key: string;
+  metric_val: string;
+  tags: string;
+  summary: string;
+  raw_json: string;
+  created_at: string;
+}
+
+export interface InsertTelemetryInput {
+  scope_id: string;
+  source: string;
+  event_time?: string;
+  metric_key: string;
+  metric_val: string;
+  tags: string;
+  summary: string;
+  raw_json: string;
+}
+
+export type ProfileCategory = 'style' | 'preference' | 'workflow' | 'reaction';
+
+export interface ProfileEntry {
+  id: number;
+  category: ProfileCategory | string;
+  key: string;
+  value: string;
+  source_run_id: string;
+  confidence: number;
+  tainted: boolean;
+  updated_at: string;
 }
 
 export interface RingPlanStep {
@@ -108,6 +169,8 @@ export interface RingPlanSlotInfo {
   pin?: string | null;
   slot_type: string;
   required?: boolean;
+  values?: string[];
+  description?: string;
 }
 
 /** Mirrors the daemon draft status enum (CONTRACTS C7), incl. the
@@ -138,7 +201,7 @@ export interface RingRunSnapshot {
   last_seq: number;
 }
 
-// --- C4 event payloads (every data object also carries run_id) ---
+// --- C4 & V2 event payloads (every data object also carries run_id) ---
 
 export interface RunStartedPayload {
   run_id: string;
@@ -147,6 +210,8 @@ export interface RunStartedPayload {
   prompt: string;
   mode: string;
   ts: string;
+  thread_id?: string;
+  turn_index?: number;
 }
 
 export interface RoutePayload {
@@ -174,6 +239,35 @@ export interface TokenPayload {
   run_id: string;
   delta: string;
   step_id: string;
+  draft?: boolean;
+  verified?: boolean;
+}
+
+export interface ThinkingPayload {
+  run_id: string;
+  step_id: string;
+  text: string;
+  phase: 'plan' | 'step' | 'child';
+  ts: string;
+}
+
+export interface AgentThoughtPayload {
+  run_id: string;
+  delegation_id: string;
+  bot_id: string;
+  agent_path: string[];
+  step_title: string;
+  text: string;
+  tokens_used?: number;
+  ts: string;
+}
+
+export interface MissingInputPayload {
+  run_id: string;
+  kind: 'contact' | 'file';
+  query: string;
+  slot: string;
+  allowed_domains?: string[];
 }
 
 export interface ToolCallPayload {
@@ -196,7 +290,7 @@ export interface StepResultPayload {
   step_id: string;
   status: 'done' | 'failed' | 'skipped' | 'skipped_dry_run' | 'denied';
   summary: string;
-  output_preview: string;
+  output_preview: unknown;
   artifacts: string[];
   taint_added: Taint[];
   duration_ms: number;
@@ -351,6 +445,11 @@ export interface NotifyPayload {
   level: 'info' | 'success' | 'warning';
 }
 
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+}
+
 export interface DonePayload {
   run_id: string;
   status: 'completed' | 'partial' | 'failed' | 'cancelled';
@@ -361,6 +460,10 @@ export interface DonePayload {
   undo: string[];
   duration_ms: number;
   model_calls: number;
+  thread_id?: string;
+  turn_index?: number;
+  usage?: TokenUsage;
+  missing_contact?: MissingInputPayload | null;
 }
 
 export interface ErrorPayload {

@@ -44,4 +44,15 @@ export const ringNative = {
       return false;
     }
   },
+
+  async setOverlayExpanded(expanded: boolean): Promise<boolean> {
+    try {
+      const c = core();
+      if (!c) return false;
+      await c.invoke('ring_set_overlay_expanded', { expanded });
+      return true;
+    } catch {
+      return false;
+    }
+  },
 };

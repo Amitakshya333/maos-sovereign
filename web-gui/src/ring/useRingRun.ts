@@ -1,6 +1,6 @@
-// Holds RingViewState for one run: starts it, subscribes to the stream,
-// reconnects with after = last seq after a network error (3 tries, 1 s
-// apart), and exposes approve/deny/cancel/resume/undo.
+// Holds RingViewState for the viewed run plus per-thread background stream caching:
+// switching threads in Workspace keeps background runs alive & preserves approvals/feed,
+// and resume() continues from last_seq (C4-N02) so steps never duplicate.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelRun,
@@ -10,11 +10,19 @@ import {
   listRuns,
   resumeRun,
   startRun,
+  steerRun,
   streamRunEvents,
   undoJournal,
   RingApiError,
 } from './ringClient';
-import { initialRingState, mergeDelegation, reduceRingEvent, RingViewState, visualState } from './ringReducer';
+import {
+  initialRingState,
+  mergeDelegation,
+  reduceRingEvent,
+  resumeReplayCursor,
+  RingViewState,
+  visualState,
+} from './ringReducer';
 import type { RingRunSummary, RingStreamEvent, UndoResult } from './ringTypes';
 
 export interface UndoOutcome {
@@ -22,8 +30,12 @@ export interface UndoOutcome {
   result: UndoResult;
 }
 
-// Terminal statuses are distinguished for snapshot handling; both live and
-// finished runs subscribe from seq 0 so the feed is never truncated.
+export interface ThreadLiveIndicator {
+  active: boolean;
+  waiting_approval: boolean;
+  run_id: string | null;
+}
+
 const TERMINAL_RING_STATUSES: readonly string[] = ['completed', 'partial', 'failed', 'cancelled', 'interrupted'];
 
 export function useRingRun() {
@@ -32,55 +44,107 @@ export function useRingRun() {
   const [opError, setOpError] = useState<string | null>(null);
   const [lastRun, setLastRun] = useState<RingRunSummary | null>(null);
   const [undoOutcomes, setUndoOutcomes] = useState<UndoOutcome[]>([]);
-  const abortRef = useRef<AbortController | null>(null);
+  const [threadIndicators, setThreadIndicators] = useState<Record<string, ThreadLiveIndicator>>({});
+
   const stateRef = useRef(state);
   stateRef.current = state;
-  const seenSeq = useRef(0);
+  const activeKeyRef = useRef<string>('__default__');
+  const cacheRef = useRef<Map<string, RingViewState>>(new Map());
+  const streamsRef = useRef<
+    Map<string, { abort: AbortController; seenSeq: number; subToken: number; runId: string }>
+  >(new Map());
   const attachSeq = useRef(0);
-  const subSeq = useRef(0);
+  const subCounter = useRef(0);
 
-  const stopStream = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+  const updateIndicatorForState = useCallback((key: string, s: RingViewState) => {
+    if (!key || key === '__default__') return;
+    const isActive = s.run_id !== null && s.terminal === null && !s.interrupted;
+    const isWaiting = s.pending_approval !== null;
+    setThreadIndicators((prev) => {
+      const cur = prev[key];
+      if (
+        cur &&
+        cur.active === isActive &&
+        cur.waiting_approval === isWaiting &&
+        cur.run_id === s.run_id
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [key]: { active: isActive, waiting_approval: isWaiting, run_id: s.run_id },
+      };
+    });
   }, []);
 
-  useEffect(() => stopStream, [stopStream]);
+  const stopStreamForKey = useCallback((key: string) => {
+    const entry = streamsRef.current.get(key);
+    if (entry) {
+      entry.abort.abort();
+      streamsRef.current.delete(key);
+    }
+  }, []);
 
-  const subscribe = useCallback(
-    async (run_id: string, after: number, emptyMsg?: string) => {
-      stopStream();
+  const stopAllStreams = useCallback(() => {
+    for (const entry of streamsRef.current.values()) {
+      entry.abort.abort();
+    }
+    streamsRef.current.clear();
+  }, []);
+
+  useEffect(() => stopAllStreams, [stopAllStreams]);
+
+  const subscribeForKey = useCallback(
+    async (key: string, run_id: string, after: number, emptyMsg?: string) => {
+      stopStreamForKey(key);
       const ctrl = new AbortController();
-      abortRef.current = ctrl;
-      const mySub = ++subSeq.current;
-      seenSeq.current = after;
+      const mySub = ++subCounter.current;
+      const streamRec = { abort: ctrl, seenSeq: after, subToken: mySub, runId: run_id };
+      streamsRef.current.set(key, streamRec);
       let count = 0;
+
       const onEvent = (evt: RingStreamEvent) => {
-        // Superseded subscription: a run switch already moved on; drop this.
-        if (mySub !== subSeq.current) return;
-        // Dedupe by seq: a re-attach or a redelivering reconnect must never
-        // duplicate events. Unsequenced frames (live tokens) always apply.
+        const cur = streamsRef.current.get(key);
+        if (!cur || cur.subToken !== mySub) return;
         if (evt.seq != null) {
-          if (evt.seq <= seenSeq.current) return;
-          seenSeq.current = evt.seq;
+          if (evt.seq <= cur.seenSeq) return;
+          cur.seenSeq = evt.seq;
         }
         count++;
-        setState((s) => reduceRingEvent(s, evt));
+        if (activeKeyRef.current === key) {
+          setState((prev) => {
+            const next = reduceRingEvent(prev, evt);
+            cacheRef.current.set(key, next);
+            updateIndicatorForState(key, next);
+            return next;
+          });
+        } else {
+          const prev = cacheRef.current.get(key) ?? initialRingState();
+          const next = reduceRingEvent(prev, evt);
+          cacheRef.current.set(key, next);
+          updateIndicatorForState(key, next);
+        }
       };
+
       let cursor = after;
       for (let attempt = 0; ; attempt++) {
         try {
           cursor = await streamRunEvents(run_id, cursor, onEvent, ctrl.signal);
-          if (ctrl.signal.aborted || mySub !== subSeq.current) return;
-          if (count === 0 && emptyMsg) setOpError(emptyMsg);
+          const cur = streamsRef.current.get(key);
+          if (ctrl.signal.aborted || !cur || cur.subToken !== mySub) return;
+          if (count === 0 && emptyMsg && activeKeyRef.current === key) setOpError(emptyMsg);
           return;
         } catch (err) {
-          if (ctrl.signal.aborted || mySub !== subSeq.current) return;
+          const cur = streamsRef.current.get(key);
+          if (ctrl.signal.aborted || !cur || cur.subToken !== mySub) return;
           if (err instanceof RingApiError && err.status === 404 && emptyMsg) {
-            setOpError(emptyMsg);
+            if (activeKeyRef.current === key) setOpError(emptyMsg);
             return;
           }
           if (attempt >= 3) {
-            setOpError(err instanceof Error ? err.message : 'The event stream broke and did not recover.');
+            if (activeKeyRef.current === key) {
+              setOpError(err instanceof Error ? err.message : 'The event stream broke and did not recover.');
+            }
             return;
           }
           await new Promise((r) => setTimeout(r, 1000));
@@ -88,23 +152,34 @@ export function useRingRun() {
         }
       }
     },
-    [stopStream],
+    [stopStreamForKey, updateIndicatorForState],
   );
 
   const attach = useCallback(
-    async (run_id: string) => {
+    async (run_id: string, threadKey?: string) => {
+      const key = threadKey || activeKeyRef.current || '__default__';
+      activeKeyRef.current = key;
       const mySeq = ++attachSeq.current;
-      // Kill the old stream BEFORE awaiting: its late events must never leak
-      // into the newly selected run.
-      stopStream();
-      subSeq.current++;
+
+      // If we already have a live stream or cached state for this exact run_id, restore immediately.
+      const existing = cacheRef.current.get(key);
+      const existingStream = streamsRef.current.get(key);
+      if (existing && existing.run_id === run_id && existingStream && existing.terminal === null) {
+        setState(existing);
+        setOpError(null);
+        return;
+      }
+
+      stopStreamForKey(key);
       setBusy(true);
       setOpError(null);
       try {
         const snap = await getRun(run_id);
-        if (mySeq !== attachSeq.current) return;
+        if (mySeq !== attachSeq.current || activeKeyRef.current !== key) return;
         let s = initialRingState();
         s.run_id = snap.run.run_id;
+        s.thread_id = snap.run.thread_id ?? (threadKey ?? null);
+        s.turn_index = snap.run.turn_index ?? null;
         s.prompt = snap.run.prompt;
         s.plan = snap.plan;
         s.delegations = (snap.delegations ?? []).reduce(mergeDelegation, []);
@@ -112,22 +187,20 @@ export function useRingRun() {
         s.last_seq = snap.last_seq ?? 0;
         if (snap.pending_approval) s.pending_approval = snap.pending_approval;
         if (snap.run.status === 'interrupted') s.interrupted = true;
+        cacheRef.current.set(key, s);
+        updateIndicatorForState(key, s);
         setState(s);
         if (!TERMINAL_RING_STATUSES.includes(snap.run.status)) {
-          // Replay from 0 so the feed is whole; seq dedupe makes replay
-          // idempotent against the snapshot-seeded state (C3-28).
-          void subscribe(run_id, 0);
+          void subscribeForKey(key, run_id, 0);
         } else {
-          // Finished runs replay the full log (G4). The reducer replaces the
-          // seeded plan/delegations/artifacts idempotently; the feed fills in.
-          void subscribe(run_id, 0, 'history not available');
+          void subscribeForKey(key, run_id, 0, 'history not available');
         }
       } catch (err) {
         if (mySeq !== attachSeq.current) return;
         if (isRingDisabled(err)) {
           setState((s) => ({ ...s, disabled: true }));
         } else if (err instanceof RingApiError && err.status === 404) {
-          stopStream();
+          stopStreamForKey(key);
           setState(initialRingState());
           setOpError('history not available');
         } else {
@@ -137,35 +210,52 @@ export function useRingRun() {
         if (mySeq === attachSeq.current) setBusy(false);
       }
     },
-    [stopStream, subscribe],
+    [stopStreamForKey, subscribeForKey, updateIndicatorForState],
   );
 
   const start = useCallback(
-    async (prompt: string) => {
+    async (prompt: string, opts?: { thread_id?: string; client?: 'overlay' | 'gui' }) => {
       const text = prompt.trim();
-      if (!text || busy) return;
+      if (!text || busy) return null;
+      const key = opts?.thread_id ?? activeKeyRef.current ?? '__default__';
+      activeKeyRef.current = key;
       attachSeq.current++;
-      stopStream();
-      subSeq.current++;
+      stopStreamForKey(key);
       setBusy(true);
       setOpError(null);
       setUndoOutcomes([]);
       try {
-        const res = await startRun({ prompt: text, client: 'overlay' });
-        setState(initialRingState());
-        void subscribe(res.run_id, 0);
+        const res = await startRun({
+          prompt: text,
+          client: opts?.client ?? 'overlay',
+          ...(opts?.thread_id ? { thread_id: opts.thread_id } : {}),
+        });
+        const resolvedKey = res.thread_id ?? opts?.thread_id ?? res.run_id;
+        activeKeyRef.current = resolvedKey;
+        const fresh = {
+          ...initialRingState(),
+          run_id: res.run_id,
+          thread_id: res.thread_id ?? opts?.thread_id ?? null,
+          turn_index: res.turn_index ?? null,
+          prompt: text,
+        };
+        cacheRef.current.set(resolvedKey, fresh);
+        updateIndicatorForState(resolvedKey, fresh);
+        setState(fresh);
+        void subscribeForKey(resolvedKey, res.run_id, 0);
+        return res;
       } catch (err) {
-        // One run at a time: a 409 attaches to the active run, not an error.
         if (err instanceof RingApiError && err.status === 409 && err.run_id) {
-          await attach(err.run_id);
+          await attach(err.run_id, opts?.thread_id);
         } else {
           setOpError(err instanceof Error ? err.message : 'Could not start the run.');
         }
+        return null;
       } finally {
         setBusy(false);
       }
     },
-    [attach, busy, stopStream, subscribe],
+    [attach, busy, stopStreamForKey, subscribeForKey, updateIndicatorForState],
   );
 
   const decide = useCallback(
@@ -196,21 +286,45 @@ export function useRingRun() {
     }
   }, []);
 
+  const steer = useCallback(async (action: 'cancel' | 'note', note?: string) => {
+    const run_id = stateRef.current.run_id;
+    if (!run_id) return false;
+    setBusy(true);
+    setOpError(null);
+    try {
+      await steerRun(run_id, action, note);
+      return true;
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : 'Steer request failed.');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
   const resume = useCallback(async () => {
     const run_id = stateRef.current.run_id;
     if (!run_id) return;
+    const key = activeKeyRef.current || stateRef.current.thread_id || run_id;
     setBusy(true);
     setOpError(null);
     try {
       await resumeRun(run_id);
-      setState((s) => ({ ...s, interrupted: false }));
-      void subscribe(run_id, 0);
+      const streamRec = streamsRef.current.get(key);
+      // C4-N02: continue strictly after last observed seq so existing feed items are never duplicated.
+      const after = resumeReplayCursor(stateRef.current.last_seq, streamRec?.seenSeq ?? 0);
+      setState((s) => {
+        const next = { ...s, interrupted: false };
+        cacheRef.current.set(key, next);
+        return next;
+      });
+      void subscribeForKey(key, run_id, after);
     } catch (err) {
       setOpError(err instanceof Error ? err.message : 'Resume did not reach the daemon.');
     } finally {
       setBusy(false);
     }
-  }, [subscribe]);
+  }, [subscribeForKey]);
 
   const undo = useCallback(async (journal_id: string) => {
     setBusy(true);
@@ -225,19 +339,35 @@ export function useRingRun() {
     }
   }, []);
 
-  const reset = useCallback(() => {
-    attachSeq.current++;
-    stopStream();
-    subSeq.current++;
-    setState(initialRingState());
+  const reset = useCallback(
+    (preserveBackgroundStreams = false) => {
+      attachSeq.current++;
+      if (!preserveBackgroundStreams) {
+        stopStreamForKey(activeKeyRef.current);
+      }
+      activeKeyRef.current = '__default__';
+      setState(initialRingState());
+      setOpError(null);
+      setUndoOutcomes([]);
+    },
+    [stopStreamForKey],
+  );
+
+  const selectThreadKey = useCallback((threadKey: string) => {
+    activeKeyRef.current = threadKey;
+    const cached = cacheRef.current.get(threadKey);
+    if (cached) {
+      setState(cached);
+    } else {
+      setState(initialRingState());
+    }
     setOpError(null);
-    setUndoOutcomes([]);
-  }, [stopStream]);
+  }, []);
 
   const markDisabled = useCallback(() => {
-    stopStream();
+    stopAllStreams();
     setState((s) => ({ ...initialRingState(), last_seq: s.last_seq, disabled: true }));
-  }, [stopStream]);
+  }, [stopAllStreams]);
 
   const refreshLastRun = useCallback(async () => {
     try {
@@ -248,6 +378,9 @@ export function useRingRun() {
     }
   }, []);
 
+  const reportError = useCallback((msg: string) => setOpError(msg), []);
+  const clearOpError = useCallback(() => setOpError(null), []);
+
   return {
     state,
     visual: visualState(state),
@@ -255,16 +388,19 @@ export function useRingRun() {
     opError,
     lastRun,
     undoOutcomes,
-    start,
+    threadIndicators,
     attach,
+    start,
     decide,
     cancel,
+    steer,
     resume,
     undo,
     reset,
+    selectThreadKey,
     markDisabled,
     refreshLastRun,
-    reportError: (msg: string) => setOpError(msg),
-    clearOpError: () => setOpError(null),
+    reportError,
+    clearOpError,
   };
 }

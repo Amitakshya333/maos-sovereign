@@ -1,16 +1,22 @@
-// Pure event reducer: RingViewState is derived from the C4 event stream.
+// Pure event reducer: RingViewState is derived from the C4 + V2 event stream.
 // Unknown event names are ignored, never thrown on.
 import type {
+  AgentThoughtPayload,
   ApprovalRequiredPayload,
   ApprovalResolvedPayload,
   DelegationPayload,
   DonePayload,
   ErrorPayload,
+  MissingInputPayload,
   RingArtifact,
   RingPlan,
   RingStreamEvent,
+  RunStartedPayload,
   StepResultPayload,
   StepStartedPayload,
+  ThinkingPayload,
+  TokenPayload,
+  TokenUsage,
   ToolCallPayload,
   UndoAvailablePayload,
 } from './ringTypes';
@@ -33,7 +39,10 @@ export interface FeedToolEntry {
   step_id: string;
   name: string;
   args_summary: string;
+  arguments: Record<string, unknown>;
   result_summary: string | null;
+  output_preview: unknown;
+  duration_ms?: number;
   status: string;
 }
 
@@ -46,8 +55,29 @@ export interface FeedLineEntry {
 
 export type FeedEntry = FeedToolEntry | FeedLineEntry;
 
+export interface ThinkingEntry {
+  seq: number;
+  step_id: string;
+  text: string;
+  phase: 'plan' | 'step' | 'child';
+  ts: string;
+}
+
+export interface AgentThoughtEntry {
+  seq: number;
+  delegation_id: string;
+  bot_id: string;
+  agent_path: string[];
+  step_title: string;
+  text: string;
+  tokens_used?: number;
+  ts: string;
+}
+
 export interface RingViewState {
   run_id: string | null;
+  thread_id: string | null;
+  turn_index: number | null;
   prompt: string;
   plan: RingPlan | null;
   saw_step_started: boolean;
@@ -56,14 +86,21 @@ export interface RingViewState {
   step_titles: Record<string, string>;
   step_status: Record<string, string>;
   feed: FeedEntry[];
+  thinking: ThinkingEntry[];
+  agent_thoughts: AgentThoughtEntry[];
   live_text: string;
   live_step: string | null;
+  live_draft: boolean;
+  live_verified: boolean;
+  verifier_ok: boolean | null;
   pending_approval: ApprovalRequiredPayload | null;
+  missing_input: MissingInputPayload | null;
   delegations: DelegationPayload[];
   progress_by_agent: Record<string, string>;
   artifacts: RingArtifact[];
   undo_available: UndoAvailablePayload[];
   done: DonePayload | null;
+  usage: TokenUsage | null;
   error: ErrorPayload | null;
   terminal: 'done' | 'error' | null;
   interrupted: boolean;
@@ -74,6 +111,8 @@ export interface RingViewState {
 export function initialRingState(): RingViewState {
   return {
     run_id: null,
+    thread_id: null,
+    turn_index: null,
     prompt: '',
     plan: null,
     saw_step_started: false,
@@ -82,14 +121,21 @@ export function initialRingState(): RingViewState {
     step_titles: {},
     step_status: {},
     feed: [],
+    thinking: [],
+    agent_thoughts: [],
     live_text: '',
     live_step: null,
+    live_draft: false,
+    live_verified: false,
+    verifier_ok: null,
     pending_approval: null,
+    missing_input: null,
     delegations: [],
     progress_by_agent: {},
     artifacts: [],
     undo_available: [],
     done: null,
+    usage: null,
     error: null,
     terminal: null,
     interrupted: false,
@@ -114,12 +160,33 @@ export function visualState(s: RingViewState): RingVisualState {
   return 'idle';
 }
 
+const SUMMARY_ARG_KEYS = [
+  'root',
+  'roots',
+  'path',
+  'dest',
+  'file',
+  'query',
+  'name_contains',
+  'to',
+  'metric_key',
+  'scope_id',
+  'bot_id',
+];
+
 function summarizeArgs(args: Record<string, unknown>): string {
-  for (const k of ['root', 'path', 'dest', 'query', 'to']) {
+  const parts: string[] = [];
+  for (const k of SUMMARY_ARG_KEYS) {
     const v = args[k];
-    if (typeof v === 'string' && v) return v;
+    if (typeof v === 'string' && v.trim()) {
+      parts.push(`${k}=${v}`);
+    } else if (Array.isArray(v) && v.length > 0) {
+      parts.push(`${k}=${v.join(',')}`);
+    }
+    if (parts.length >= 3) break;
   }
-  return Object.keys(args).join(', ');
+  if (parts.length > 0) return parts.join(' · ');
+  return Object.keys(args).slice(0, 4).join(', ');
 }
 
 function withStepStatus(plan: RingPlan, step_id: string, status: string): RingPlan {
@@ -162,9 +229,11 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
   const next: RingViewState = { ...s, last_seq: evt.seq ?? s.last_seq };
   switch (evt.name) {
     case 'run_started': {
-      const p = as<{ run_id: string; prompt: string }>(evt.data);
+      const p = as<RunStartedPayload>(evt.data);
       next.run_id = p.run_id;
       next.prompt = p.prompt;
+      if (p.thread_id) next.thread_id = p.thread_id;
+      if (typeof p.turn_index === 'number') next.turn_index = p.turn_index;
       return next;
     }
     case 'route':
@@ -174,12 +243,52 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       next.plan = p.plan;
       return next;
     }
+    case 'thinking': {
+      const p = as<ThinkingPayload>(evt.data);
+      if (p.text && p.text.trim()) {
+        const entry: ThinkingEntry = {
+          seq,
+          step_id: p.step_id || 'plan',
+          text: p.text,
+          phase: p.phase ?? 'step',
+          ts: p.ts || '',
+        };
+        next.thinking = [...next.thinking.slice(-99), entry];
+      }
+      return next;
+    }
+    case 'agent_thought': {
+      const p = as<AgentThoughtPayload>(evt.data);
+      const entry: AgentThoughtEntry = {
+        seq,
+        delegation_id: p.delegation_id,
+        bot_id: p.bot_id,
+        agent_path: p.agent_path ?? ['lead', p.bot_id],
+        step_title: p.step_title ?? '',
+        text: p.text ?? '',
+        tokens_used: p.tokens_used,
+        ts: p.ts ?? '',
+      };
+      next.agent_thoughts = [...next.agent_thoughts.slice(-149), entry];
+      const leaf = entry.agent_path[entry.agent_path.length - 1] ?? p.bot_id;
+      if (p.text) {
+        next.progress_by_agent = { ...next.progress_by_agent, [leaf]: p.text };
+      }
+      if (typeof p.tokens_used === 'number') {
+        next.delegations = next.delegations.map((d) =>
+          d.delegation_id === p.delegation_id ? { ...d, tokens_used: p.tokens_used } : d,
+        );
+      }
+      return next;
+    }
     case 'step_started': {
       const p = as<StepStartedPayload>(evt.data);
       next.saw_step_started = true;
       next.active_step = p.step_id;
       next.live_step = p.step_id;
       next.live_text = '';
+      next.live_draft = false;
+      next.live_verified = false;
       next.step_agent = { ...next.step_agent, [p.step_id]: p.agent_path ?? ['lead'] };
       next.step_titles = { ...next.step_titles, [p.step_id]: p.title };
       next.step_status = { ...next.step_status, [p.step_id]: 'running' };
@@ -187,16 +296,35 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       return next;
     }
     case 'token': {
-      const p = as<{ delta: string; step_id: string }>(evt.data);
+      const p = as<TokenPayload>(evt.data);
       if (next.live_step !== p.step_id) {
         next.live_step = p.step_id;
         next.live_text = '';
+        next.live_draft = false;
+        next.live_verified = false;
       }
-      next.live_text += p.delta ?? '';
+      if (p.verified === true && !p.draft) {
+        // Final verified payload replaces provisional draft stream if provided.
+        if (p.delta) {
+          next.live_text = p.delta;
+        }
+        next.live_draft = false;
+        next.live_verified = true;
+      } else {
+        next.live_text += p.delta ?? '';
+        if (p.draft === true) {
+          next.live_draft = true;
+          next.live_verified = false;
+        } else if (p.verified === true) {
+          next.live_draft = false;
+          next.live_verified = true;
+        }
+      }
       return next;
     }
     case 'tool_call': {
       const p = as<ToolCallPayload>(evt.data);
+      const argsObj = p.arguments ?? {};
       next.feed = [
         ...next.feed,
         {
@@ -204,8 +332,10 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
           seq,
           step_id: p.step_id,
           name: p.name,
-          args_summary: summarizeArgs(p.arguments ?? {}),
+          args_summary: summarizeArgs(argsObj),
+          arguments: argsObj,
           result_summary: null,
+          output_preview: null,
           status: 'running',
         },
       ];
@@ -224,7 +354,13 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       for (let i = feed.length - 1; i >= 0; i--) {
         const e = feed[i];
         if (e.kind === 'tool' && e.step_id === p.step_id && e.status === 'running') {
-          feed[i] = { ...e, result_summary: p.summary, status: p.status };
+          feed[i] = {
+            ...e,
+            result_summary: p.summary,
+            output_preview: p.output_preview ?? null,
+            duration_ms: typeof p.duration_ms === 'number' ? p.duration_ms : undefined,
+            status: p.status,
+          };
           break;
         }
       }
@@ -232,6 +368,8 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
         feed.push({ kind: 'line', seq, text: next.live_text, level: 'info' });
         next.live_text = '';
         next.live_step = null;
+        next.live_draft = false;
+        next.live_verified = false;
       } else if (!feed.some((e) => e.kind === 'tool' && e.step_id === p.step_id) && p.summary) {
         feed.push({ kind: 'line', seq, text: p.summary, level: 'info' });
       }
@@ -273,7 +411,11 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     }
     case 'verifier': {
       const p = as<{ ok: boolean; unsupported: { text: string }[] }>(evt.data);
-      if (!p.ok) {
+      next.verifier_ok = p.ok;
+      if (p.ok) {
+        next.live_draft = false;
+        next.live_verified = true;
+      } else {
         next.feed = [
           ...next.feed,
           {
@@ -284,6 +426,11 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
           },
         ];
       }
+      return next;
+    }
+    case 'missing_input': {
+      const p = as<MissingInputPayload>(evt.data);
+      next.missing_input = p;
       return next;
     }
     case 'undo_available': {
@@ -301,11 +448,18 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     case 'done': {
       // done wins over an earlier error: the mock sends a transient error
       // before done to exercise this branch; the daemon never does.
-      next.done = as<DonePayload>(evt.data);
+      const done = as<DonePayload>(evt.data);
+      next.done = done;
+      if (done.thread_id) next.thread_id = done.thread_id;
+      if (typeof done.turn_index === 'number') next.turn_index = done.turn_index;
+      if (done.usage) next.usage = done.usage;
+      if (done.missing_contact) next.missing_input = done.missing_contact;
       next.terminal = 'done';
       next.active_step = null;
       next.live_text = '';
       next.live_step = null;
+      next.live_draft = false;
+      next.live_verified = false;
       return next;
     }
     case 'error': {
@@ -320,9 +474,13 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
   }
 }
 
-// Development self-check: a fixed 16-event list must yield the fixed
-// visualState sequence, and the delegation pair must merge ts/started_ts
-// with a 21 s elapsed. Called once in DEV by RingOverlay.
+// Resume cursor helper (C4-N02): never replay from 0 when prior feed entries are already mounted.
+export function resumeReplayCursor(lastSeq: number, seenSeq: number): number {
+  return Math.max(0, lastSeq, seenSeq);
+}
+
+// Development self-check: verifies visualState transitions, delegation ts merge,
+// thinking + agent_thought + draft/verified token flags, ToolChip args/preview, and C4-N02 resume cursor.
 export function selfCheckRingReducer(): { ok: boolean; diff: string } {
   const run_id = 'rr_selfcheck00';
   const plan = {
@@ -337,60 +495,81 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
       { id: 'a.move', recipe: 'r', tool: 'move_files', title: 'Move', agent: 'lead', effect: 'local_write', tier: 'confirm', args: {}, fill: [], status: 'pending' },
     ],
   };
-  const ev = (name: string, data: Record<string, unknown>): RingStreamEvent => ({ seq: 0, name, data });
+  let seq = 1;
+  const ev = (name: string, data: Record<string, unknown>): RingStreamEvent => ({ seq: seq++, name, data });
   const events: RingStreamEvent[] = [
-    ev('run_started', { run_id, prompt: 'hi' }),
+    ev('run_started', { run_id, prompt: 'hi', thread_id: 'th_1', turn_index: 1 }),
     ev('route', { run_id, kind: 'recipe' }),
     ev('plan', { run_id, plan }),
+    ev('thinking', { run_id, step_id: 'a.scan', text: 'Checking Downloads first.', phase: 'plan', ts: '2026-01-01T00:00:00Z' }),
     ev('step_started', { run_id, step_id: 'a.scan', agent_path: ['lead'] }),
-    ev('tool_call', { run_id, step_id: 'a.scan', name: 'search_files', arguments: { root: 'downloads:/' } }),
-    ev('step_result', { run_id, step_id: 'a.scan', status: 'done', summary: '2 files' }),
+    ev('tool_call', { run_id, step_id: 'a.scan', name: 'search_files', arguments: { root: 'downloads:/', name_contains: 'pump' } }),
+    ev('step_result', { run_id, step_id: 'a.scan', status: 'done', summary: '2 files', output_preview: { count: 2 }, duration_ms: 42 }),
     ev('step_started', { run_id, step_id: 'a.move', agent_path: ['lead'] }),
     ev('approval_required', { run_id, id: 'apr_self', step_id: 'a.move', tool: 'move_files', preview: { kind: 'step' } }),
     ev('approval_resolved', { run_id, id: 'apr_self', decision: 'allowed', by: 'local:u' }),
     ev('step_result', { run_id, step_id: 'a.move', status: 'done', summary: 'moved' }),
     ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'started', depth: 1, report: null, ts: '2026-01-01T00:00:00.000Z' }),
+    ev('agent_thought', { run_id, delegation_id: 'dg_self', bot_id: 'analyst', agent_path: ['lead', 'analyst'], step_title: 'Inspect', text: 'Comparing baseline 4.5', tokens_used: 90, ts: '2026-01-01T00:00:10.000Z' }),
     ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'finished', depth: 1, tokens_used: 120, report: { summary: 'Checked.', findings: [], remaining: [] }, ts: '2026-01-01T00:00:21.000Z' }),
+    ev('token', { run_id, step_id: 'chat', delta: 'Draft 4.5 ', draft: true, verified: false }),
+    ev('token', { run_id, step_id: 'chat', delta: 'Verified 4.5 mm/s', draft: false, verified: true }),
     ev('artifact', { run_id, id: 'art_self', kind: 'xlsx', path: 'a.xlsx', sha256: '00' }),
     ev('undo_available', { run_id, journal_id: 'jr_self', kind: 'file_ops', label: 'Moved', op_count: 1 }),
     ev('plan', { run_id, plan: { ...plan, revision: 2 } }),
-    ev('done', { run_id, status: 'completed', summary: 'ok', remaining: [], undo: [] }),
+    ev('done', { run_id, status: 'completed', summary: 'ok', remaining: [], undo: [], usage: { prompt_tokens: 100, completion_tokens: 20 } }),
   ];
   const expected: RingVisualState[] = [
-    'thinking', 'thinking', 'plan',
+    'thinking', 'thinking', 'plan', 'plan',
     'running', 'running', 'running', 'running',
     'approval',
-    'running', 'running', 'running', 'running', 'running', 'running', 'running',
+    'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running',
     'done',
   ];
   let s = initialRingState();
   const actual: RingVisualState[] = [];
+  let sawDraftFlag = false;
+  let sawVerifiedFlag = false;
   for (const e of events) {
     s = reduceRingEvent(s, e);
+    if (e.name === 'token' && e.data.draft === true) sawDraftFlag = s.live_draft && !s.live_verified;
+    if (e.name === 'token' && e.data.verified === true) sawVerifiedFlag = !s.live_draft && s.live_verified && s.live_text === 'Verified 4.5 mm/s';
     actual.push(visualState(s));
   }
   const visualsOk = actual.every((v, i) => v === expected[i]);
-  // G5: the finished entry keeps the started event's ts and reports 21 s.
   const dg = s.delegations.find((d) => d.delegation_id === 'dg_self');
   const tsOk =
     dg?.started_ts === '2026-01-01T00:00:00.000Z' &&
     dg?.ts === '2026-01-01T00:00:21.000Z' &&
     (dg ? delegationElapsedSecs(dg) : -1) === 21;
-  // C3-32: daemon delegation frames omit ts; client arrival stamping must
-  // still produce a started_ts and a computable elapsed.
+  const toolEntry = s.feed.find((f) => f.kind === 'tool' && f.name === 'search_files');
+  const v2Ok =
+    s.thread_id === 'th_1' &&
+    s.turn_index === 1 &&
+    s.thinking.length === 1 &&
+    s.agent_thoughts.length === 1 &&
+    toolEntry?.kind === 'tool' &&
+    toolEntry.arguments.name_contains === 'pump' &&
+    toolEntry.duration_ms === 42 &&
+    sawDraftFlag &&
+    sawVerifiedFlag &&
+    s.usage?.completion_tokens === 20 &&
+    resumeReplayCursor(s.last_seq, 5) === s.last_seq;
   let s2 = initialRingState();
   const dgBase = { run_id, delegation_id: 'dg_nots', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', depth: 1, report: null };
   s2 = reduceRingEvent(s2, ev('delegation', { ...dgBase, status: 'started' }));
   s2 = reduceRingEvent(s2, ev('delegation', { ...dgBase, status: 'finished' }));
   const dg2 = s2.delegations.find((d) => d.delegation_id === 'dg_nots');
   const stampOk = !!dg2?.ts && !!dg2?.started_ts && (dg2 ? delegationElapsedSecs(dg2) !== null : false);
-  const ok = visualsOk && tsOk && stampOk;
+  const ok = visualsOk && tsOk && stampOk && v2Ok;
   const diff = !visualsOk
     ? `expected ${expected.join(',')} got ${actual.join(',')}`
     : !tsOk
       ? `delegation ts merge failed: ${JSON.stringify(dg)}`
       : !stampOk
         ? `delegation arrival stamp failed: ${JSON.stringify(dg2)}`
-        : '';
+        : !v2Ok
+          ? `v2 state checks failed: draft=${sawDraftFlag} verified=${sawVerifiedFlag} resume=${resumeReplayCursor(s.last_seq, 5)}`
+          : '';
   return { ok, diff };
 }
