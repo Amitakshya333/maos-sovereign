@@ -8,6 +8,7 @@ import type {
   FileOpsPreview,
   Taint,
 } from './ringTypes';
+import { addContact } from './ringClient';
 
 function baseName(vpath: string): string {
   const i = vpath.lastIndexOf('/');
@@ -233,6 +234,10 @@ export function ApprovalCard({
   const email = approval.preview.kind === 'email' ? approval.preview : null;
   const [subject, setSubject] = useState(email?.subject ?? '');
   const [body, setBody] = useState(email?.body ?? '');
+  const [quickName, setQuickName] = useState('');
+  const [quickEmail, setQuickEmail] = useState('');
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [quickMsg, setQuickMsg] = useState<string | null>(null);
 
   const isEmail = approval.preview.kind === 'email';
   const titleId = `ring-approval-title-${approval.id}`;
@@ -264,6 +269,26 @@ export function ApprovalCard({
     : 0;
 
   const sendBlocked = emailSendBlocked(email, subject, body);
+  const needsContactQuickAdd =
+    email != null &&
+    (email.to.length === 0 ||
+      email.policy.violations.some((v) => /contact|recipient|unknown/i.test(v)));
+
+  const handleQuickAddContact = async () => {
+    if (!quickName.trim() || !quickEmail.trim() || quickBusy) return;
+    setQuickBusy(true);
+    setQuickMsg(null);
+    try {
+      await addContact(quickName.trim(), quickEmail.trim(), '');
+      setQuickMsg(`Added ${quickName.trim()} (${quickEmail.trim()}). Deny & Retry to use new contact.`);
+      setQuickName('');
+      setQuickEmail('');
+    } catch (err) {
+      setQuickMsg(err instanceof Error ? err.message : 'Failed to add contact.');
+    } finally {
+      setQuickBusy(false);
+    }
+  };
 
   const handleDeny = () => {
     if (busy) return;
@@ -334,7 +359,39 @@ export function ApprovalCard({
 
       {fileOps && <FileOpsDiff preview={fileOps} excluded={excluded} onToggle={toggleOp} />}
       {email && (
-        <EmailPreviewView preview={email} subject={subject} body={body} onSubject={setSubject} onBody={setBody} />
+        <>
+          <EmailPreviewView preview={email} subject={subject} body={body} onSubject={setSubject} onBody={setBody} />
+          {needsContactQuickAdd && (
+            <div className="ring-missing-contact">
+              <div className="ring-card-title">+ ADD CONTACT</div>
+              <div className="ring-missing-contact-fields">
+                <input
+                  type="text"
+                  value={quickName}
+                  onChange={(e) => setQuickName(e.target.value)}
+                  placeholder="Name"
+                  aria-label="Quick contact name"
+                />
+                <input
+                  type="email"
+                  value={quickEmail}
+                  onChange={(e) => setQuickEmail(e.target.value)}
+                  placeholder="Email address"
+                  aria-label="Quick contact email"
+                />
+                <button
+                  type="button"
+                  disabled={quickBusy || !quickName.trim() || !quickEmail.trim()}
+                  onClick={() => void handleQuickAddContact()}
+                  className="ring-btn"
+                >
+                  {quickBusy ? 'Adding…' : '+ Add'}
+                </button>
+              </div>
+              {quickMsg && <div className="ring-muted">{quickMsg}</div>}
+            </div>
+          )}
+        </>
       )}
       {approval.preview.kind === 'memory' && (
         <ul className="ring-mem-list">

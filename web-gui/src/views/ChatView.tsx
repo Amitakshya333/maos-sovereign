@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { BrandMark } from '../components/BrandMark';
+import { MarkdownText } from '../components/MarkdownText';
 import { AlertCircleIcon, ChatIcon, CheckCircleIcon, ChevronRightIcon, CloseIcon } from '../components/icons';
 
 const STARTER_PROMPTS: Record<string, readonly string[]> = {
@@ -294,7 +295,19 @@ export const ChatView: React.FC = () => {
                   {msg.streaming && <span> · generating…</span>}
                 </div>
 
-                <div className="msg-body">{msg.text || (msg.streaming ? '…' : '')}</div>
+                <div className="msg-body">
+                  {msg.text ? (
+                    msg.sender === 'user' ? (
+                      <span style={{ whiteSpace: 'pre-wrap' }}>{msg.text}</span>
+                    ) : (
+                      <MarkdownText text={msg.text} />
+                    )
+                  ) : msg.streaming ? (
+                    '…'
+                  ) : (
+                    ''
+                  )}
+                </div>
 
                 {msg.toolCalls.map((tc) => {
                   const isExpanded = Boolean(expandedTools[tc.id]);

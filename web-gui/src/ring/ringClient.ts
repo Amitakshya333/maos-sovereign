@@ -3,18 +3,23 @@
 import { getSessionToken } from '../api/client';
 import type {
   EditPlanRequest,
+  InsertTelemetryInput,
   JournalSummary,
+  ProfileEntry,
   RingConfig,
   RingContact,
   RingMemoryItem,
   RingPlan,
   RingRecipe,
+  RingRunSnapshot,
   RingRunStatus,
   RingRunSummary,
-  RingRunSnapshot,
   RingStreamEvent,
+  RingThreadDetail,
+  RingThreadSummary,
   StartRunRequest,
   StartRunResponse,
+  TelemetryEntry,
   UndoResult,
 } from './ringTypes';
 
@@ -105,6 +110,18 @@ export async function resumeRun(run_id: string): Promise<{ ok: boolean }> {
   return apiJson(`/api/ring/runs/${encodeURIComponent(run_id)}/resume`, { method: 'POST' });
 }
 
+export async function steerRun(
+  run_id: string,
+  action: 'cancel' | 'note',
+  note?: string,
+): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/runs/${encodeURIComponent(run_id)}/steer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, ...(note ? { note } : {}) }),
+  });
+}
+
 export async function editPlan(run_id: string, req: EditPlanRequest): Promise<{ ok: boolean; plan: RingPlan }> {
   return apiJson(`/api/ring/runs/${encodeURIComponent(run_id)}/plan`, {
     method: 'POST',
@@ -127,6 +144,91 @@ export async function decideRingApproval(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+}
+
+export async function listThreads(limit = 50): Promise<RingThreadSummary[]> {
+  try {
+    const data = await apiJson<{ threads: RingThreadSummary[] }>(`/api/ring/threads?limit=${limit}`);
+    return data.threads ?? [];
+  } catch (err) {
+    // Fallback cleanly when connected to a v1 daemon without /api/ring/threads.
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function getThreadDetail(thread_id: string): Promise<RingThreadDetail> {
+  return apiJson<RingThreadDetail>(`/api/ring/threads/${encodeURIComponent(thread_id)}`);
+}
+
+export async function queryTelemetry(params?: {
+  q?: string;
+  scope?: string;
+  metric_key?: string;
+  limit?: number;
+}): Promise<TelemetryEntry[]> {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.scope) qs.set('scope', params.scope);
+  if (params?.metric_key) qs.set('metric_key', params.metric_key);
+  qs.set('limit', String(params?.limit ?? 50));
+  try {
+    const data = await apiJson<{ items: TelemetryEntry[] }>(`/api/ring/telemetry?${qs.toString()}`);
+    return data.items ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function recordTelemetry(input: InsertTelemetryInput): Promise<TelemetryEntry> {
+  const data = await apiJson<{ item: TelemetryEntry }>('/api/ring/telemetry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  return data.item;
+}
+
+export async function listProfile(): Promise<ProfileEntry[]> {
+  try {
+    const data = await apiJson<{ items: ProfileEntry[] }>('/api/ring/profile');
+    return data.items ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function upsertProfile(category: string, key: string, value: string): Promise<ProfileEntry> {
+  const data = await apiJson<{ item: ProfileEntry }>('/api/ring/profile', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category, key, value }),
+  });
+  return data.item;
+}
+
+export async function deleteProfile(id: number): Promise<{ deleted: boolean }> {
+  return apiJson(`/api/ring/profile/${id}`, { method: 'DELETE' });
+}
+
+export async function fetchArtifactTextPreview(
+  id: string,
+  maxChars = 12000,
+): Promise<{ text: string; truncated: boolean }> {
+  const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, {
+    headers: headers(),
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')) || res.statusText;
+    throw new RingApiError(res.status, `http_${res.status}`, detail);
+  }
+  const full = await res.text();
+  if (full.length <= maxChars) {
+    return { text: full, truncated: false };
+  }
+  return { text: full.slice(0, maxChars), truncated: true };
 }
 
 export async function listUndo(): Promise<JournalSummary[]> {

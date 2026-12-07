@@ -552,6 +552,8 @@ fn resolve_target_url(addr: &str, spawned_url: Option<&str>) -> WebviewUrl {
 const RING_WINDOW_LABEL: &str = "ring";
 const RING_WINDOW_W: f64 = 480.0;
 const RING_WINDOW_H: f64 = 680.0;
+const RING_WINDOW_EXPANDED_W: f64 = 740.0;
+const RING_WINDOW_EXPANDED_H: f64 = 760.0;
 const RING_WINDOW_MIN_W: f64 = 380.0;
 const RING_WINDOW_MIN_H: f64 = 480.0;
 const RING_MARGIN: f64 = 24.0;
@@ -736,12 +738,14 @@ fn sanitize_scale_factor(scale: f64) -> f64 {
 /// Convert a monitor's physical work area and DPI scale factor into a clamped
 /// bottom-right overlay rectangle (in logical DIPs plus physical target origin)
 /// that always fits within the visible screen area.
-fn ring_overlay_rect_for_monitor(
+fn ring_overlay_rect_for_monitor_sized(
     wa_x: i32,
     wa_y: i32,
     wa_w: u32,
     wa_h: u32,
     scale_factor: f64,
+    target_w: f64,
+    target_h: f64,
 ) -> RingWindowRect {
     let scale = sanitize_scale_factor(scale_factor);
     let mon_x = wa_x as f64 / scale;
@@ -749,10 +753,10 @@ fn ring_overlay_rect_for_monitor(
     let mon_w = wa_w as f64 / scale;
     let mon_h = wa_h as f64 / scale;
 
-    let logical_w = RING_WINDOW_W
+    let logical_w = target_w
         .min((mon_w - RING_MARGIN * 2.0).max(RING_WINDOW_MIN_W))
         .min(mon_w.max(1.0));
-    let logical_h = RING_WINDOW_H
+    let logical_h = target_h
         .min((mon_h - RING_MARGIN * 2.0).max(RING_WINDOW_MIN_H))
         .min(mon_h.max(1.0));
 
@@ -783,6 +787,24 @@ fn ring_overlay_rect_for_monitor(
         physical_x,
         physical_y,
     }
+}
+
+fn ring_overlay_rect_for_monitor(
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: u32,
+    wa_h: u32,
+    scale_factor: f64,
+) -> RingWindowRect {
+    ring_overlay_rect_for_monitor_sized(
+        wa_x,
+        wa_y,
+        wa_w,
+        wa_h,
+        scale_factor,
+        RING_WINDOW_W,
+        RING_WINDOW_H,
+    )
 }
 
 /// Bottom-right of a logical monitor rectangle, 24 logical px from right and bottom.
@@ -817,8 +839,8 @@ fn monitor_work_area_or_bounds(m: &tauri::Monitor) -> (i32, i32, u32, u32, f64) 
 }
 
 /// Monitor under the cursor, else the primary one, else a 1080p fallback,
-/// returned as a DPI-aware Ring overlay rectangle.
-fn pick_ring_rect(app: &tauri::AppHandle) -> RingWindowRect {
+/// returned as a DPI-aware Ring overlay rectangle with custom target logical size.
+fn pick_ring_rect_sized(app: &tauri::AppHandle, target_w: f64, target_h: f64) -> RingWindowRect {
     let cursor = app.cursor_position().ok();
     let monitors = app.available_monitors().unwrap_or_default();
     if let Some(c) = cursor {
@@ -828,15 +850,23 @@ fn pick_ring_rect(app: &tauri::AppHandle) -> RingWindowRect {
             let (mx, my, mw, mh) = (p.x as f64, p.y as f64, s.width as f64, s.height as f64);
             if c.x >= mx && c.x < mx + mw && c.y >= my && c.y < my + mh {
                 let (wx, wy, ww, wh, scale) = monitor_work_area_or_bounds(m);
-                return ring_overlay_rect_for_monitor(wx, wy, ww, wh, scale);
+                return ring_overlay_rect_for_monitor_sized(
+                    wx, wy, ww, wh, scale, target_w, target_h,
+                );
             }
         }
     }
     if let Ok(Some(m)) = app.primary_monitor() {
         let (wx, wy, ww, wh, scale) = monitor_work_area_or_bounds(&m);
-        return ring_overlay_rect_for_monitor(wx, wy, ww, wh, scale);
+        return ring_overlay_rect_for_monitor_sized(wx, wy, ww, wh, scale, target_w, target_h);
     }
-    ring_overlay_rect_for_monitor(0, 0, 1920, 1080, 1.0)
+    ring_overlay_rect_for_monitor_sized(0, 0, 1920, 1080, 1.0, target_w, target_h)
+}
+
+/// Monitor under the cursor, else the primary one, else a 1080p fallback,
+/// returned as a DPI-aware Ring overlay rectangle.
+fn pick_ring_rect(app: &tauri::AppHandle) -> RingWindowRect {
+    pick_ring_rect_sized(app, RING_WINDOW_W, RING_WINDOW_H)
 }
 
 fn window_needs_reposition(
@@ -1167,6 +1197,23 @@ fn ring_notify(app: tauri::AppHandle, title: String, body: String) {
     show_ring_notification(&app, &title, &body);
 }
 
+#[tauri::command]
+fn ring_set_overlay_expanded(app: tauri::AppHandle, expanded: bool) {
+    if let Some(w) = app.get_webview_window(RING_WINDOW_LABEL) {
+        let (tw, th) = if expanded {
+            (RING_WINDOW_EXPANDED_W, RING_WINDOW_EXPANDED_H)
+        } else {
+            (RING_WINDOW_W, RING_WINDOW_H)
+        };
+        let rect = pick_ring_rect_sized(&app, tw, th);
+        let _ = w.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
+        let _ = w.set_position(tauri::PhysicalPosition::new(
+            rect.physical_x,
+            rect.physical_y,
+        ));
+    }
+}
+
 fn main() {
     let daemon_addr = std::env::var("MAOS_DAEMON_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
     let child_handle: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -1262,7 +1309,12 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![ring_hide, ring_expand, ring_notify])
+        .invoke_handler(tauri::generate_handler![
+            ring_hide,
+            ring_expand,
+            ring_notify,
+            ring_set_overlay_expanded
+        ])
         .build(tauri::generate_context!())
         .expect("error building MAOS Sovereign desktop shell");
 
@@ -1704,6 +1756,21 @@ mod tests {
         assert!(r150.logical_y >= 0.0 && r150.logical_y + r150.logical_h <= 672.0);
         assert!(r150.physical_x + (r150.logical_w * 1.5).round() as i32 <= 1920);
         assert!(r150.physical_y + (r150.logical_h * 1.5).round() as i32 <= 1008);
+
+        // Expanded drawer overlay must stay bounded inside 150% DPI work area.
+        let exp150 = ring_overlay_rect_for_monitor_sized(
+            0,
+            0,
+            1920,
+            1008,
+            1.5,
+            RING_WINDOW_EXPANDED_W,
+            RING_WINDOW_EXPANDED_H,
+        );
+        assert!(exp150.logical_x >= 0.0 && exp150.logical_x + exp150.logical_w <= 1280.0);
+        assert!(exp150.logical_y >= 0.0 && exp150.logical_y + exp150.logical_h <= 672.0);
+        assert!(exp150.physical_x + (exp150.logical_w * 1.5).round() as i32 <= 1920);
+        assert!(exp150.physical_y + (exp150.logical_h * 1.5).round() as i32 <= 1008);
     }
 
     #[test]

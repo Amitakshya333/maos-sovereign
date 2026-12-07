@@ -1,11 +1,9 @@
-// Plan checklist with edit mode (RING-13): remove a pending step, edit a
-// pending step's intent, change slot values of an unstarted instance.
-// Save calls editPlan; a 409 shows the server message inline and leaves
-// edit mode. Note: C3 defines no reorder field, so there are no move
-// up/down buttons (reported in docs/status/ingest.md).
+// Plan checklist with edit mode (RING-13 + CL-11): sanitized step titles
+// (never leak raw {{slots.*}}), typed slot editors (vpath_dir/enum/contact),
+// and step/intent editing.
 import { useEffect, useState } from 'react';
 import { editPlan } from './ringClient';
-import type { RingPlan } from './ringTypes';
+import type { RingContact, RingPlan, RingPlanSlotInfo } from './ringTypes';
 
 function glyph(status: string): string {
   if (status === 'done') return '✓';
@@ -14,23 +12,43 @@ function glyph(status: string): string {
   if (status === 'skipped' || status === 'skipped_dry_run') return '–';
   return '○';
 }
-// Instance letter of a "<letter>.<step>" id, or null for loose "s<N>" steps.
+
 function instanceOf(stepId: string): string | null {
   const m = /^([a-z])\./.exec(stepId);
   return m ? m[1] : null;
+}
+
+const SLOT_FRIENDLY_NAME: Record<string, string> = {
+  source: 'source folder',
+  dest: 'destination folder',
+  to: 'recipient',
+  cc: 'CC recipient',
+  since: 'recent window',
+  name_filter: 'file filter',
+  archive: 'archive path',
+  topic: 'topic',
+};
+
+// CL-11: ensure raw `{{slots.*}}` or dangling `since ` never leak into PlanCard titles.
+export function humanizeStepTitle(title: string): string {
+  if (!title.includes('{{')) {
+    return title.replace(/\bsince\s*$/i, '(all dates)').trim();
+  }
+  const cleaned = title
+    .replace(/\{\{\s*slots\.([A-Za-z0-9_]+)\s*\}\}/g, (_, name: string) => {
+      return SLOT_FRIENDLY_NAME[name] ?? name.replace(/_/g, ' ');
+    })
+    .replace(/\{\{[^}]+\}\}/g, 'value');
+  return cleaned.replace(/\s{2,}/g, ' ').trim();
 }
 
 interface SlotField {
   letter: string;
   key: string;
   value: string;
+  info: RingPlanSlotInfo;
 }
 
-/** Editable slot values come from the daemon's resolved per-instance slot
- * map (`plan.slots`, C3 CONTRACTS Plan fields): the keys ARE the recipe slot
- * names `set_slots` accepts, so no args-name guessing is needed (C3-14).
- * An instance is editable only while every one of its steps is still
- * pending; older daemons without `plan.slots` simply offer no fields. */
 export function selfCheckPlanSlots(): { ok: boolean; diff: string } {
   const plan = {
     plan_id: 'pln_selfcheck',
@@ -40,13 +58,17 @@ export function selfCheckPlanSlots(): { ok: boolean; diff: string } {
     goal: 'g',
     pins: { source_root: [], dest_root: [], recipients: [] },
     steps: [
-      { id: 'a.scan', recipe: 'file_organize', tool: 'search_files', title: 'Scan', agent: 'lead', effect: 'read', tier: 'none', args: { root: 'downloads:/' }, fill: [], status: 'pending' },
+      { id: 'a.scan', recipe: 'file_organize', tool: 'search_files', title: 'Scan {{slots.source}}', agent: 'lead', effect: 'read', tier: 'none', args: { root: 'downloads:/' }, fill: [], status: 'pending' },
     ],
-    slots: { a: { source: { value: 'downloads:/', slot_type: 'string', required: true } } },
+    slots: { a: { source: { value: 'downloads:/', slot_type: 'vpath_dir', required: true } } },
   } as unknown as RingPlan;
   const fields = slotFields(plan);
-  const ok = fields.length === 1 && fields[0].key === 'source' && fields[0].value === 'downloads:/';
-  return { ok, diff: ok ? '' : `plan.slots fields failed: ${JSON.stringify(fields)}` };
+  const titleClean = humanizeStepTitle(plan.steps[0].title) === 'Scan source folder';
+  const ok = fields.length === 1 && fields[0].key === 'source' && fields[0].value === 'downloads:/' && titleClean;
+  return {
+    ok,
+    diff: ok ? '' : `plan.slots fields failed: ${JSON.stringify(fields)} titleClean=${titleClean}`,
+  };
 }
 
 export function slotFields(plan: RingPlan): SlotField[] {
@@ -64,6 +86,7 @@ export function slotFields(plan: RingPlan): SlotField[] {
         letter,
         key,
         value: info.value == null ? '' : String(info.value),
+        info,
       });
     }
   }
@@ -73,6 +96,8 @@ export function slotFields(plan: RingPlan): SlotField[] {
 export function PlanCard({
   plan,
   agent_names,
+  availableRoots = ['downloads', 'documents', 'desktop', 'workspace'],
+  contacts = [],
   editable,
   collapsed,
   run_id,
@@ -81,6 +106,8 @@ export function PlanCard({
 }: {
   plan: RingPlan;
   agent_names: Record<string, string>;
+  availableRoots?: string[];
+  contacts?: RingContact[];
   editable: boolean;
   collapsed?: boolean;
   run_id: string | null;
@@ -96,7 +123,6 @@ export function PlanCard({
   const done = plan.steps.filter((s) => s.status === 'done').length;
   const editing = editable && canEdit && run_id !== null && !collapsed;
 
-  // Fresh draft whenever an edit session starts or a new revision lands.
   useEffect(() => {
     setRemoved(new Set());
     setIntents({});
@@ -121,7 +147,7 @@ export function PlanCard({
     const set_intent: Record<string, string> = {};
     for (const [id, v] of Object.entries(intents)) {
       const step = plan.steps.find((s) => s.id === id);
-      if (step && v !== step.title) set_intent[id] = v;
+      if (step && v !== humanizeStepTitle(step.title)) set_intent[id] = v;
     }
     const set_slots: Record<string, Record<string, string>> = {};
     for (const f of fields) {
@@ -151,6 +177,88 @@ export function PlanCard({
     });
   };
 
+  const renderSlotControl = (f: SlotField) => {
+    const k = `${f.letter}:${f.key}`;
+    const current = slots[k] ?? f.value;
+    const setVal = (v: string) => setSlots((prev) => ({ ...prev, [k]: v }));
+
+    if (f.info.slot_type === 'enum' && Array.isArray(f.info.values) && f.info.values.length > 0) {
+      return (
+        <select
+          value={current}
+          onChange={(e) => setVal(e.target.value)}
+          aria-label={`Slot ${f.letter}.${f.key}`}
+          className="ring-plan-slot-input"
+        >
+          {!f.info.required && <option value="">(none)</option>}
+          {f.info.values.map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    if (f.info.slot_type === 'vpath_dir' && availableRoots.length > 0) {
+      const rootChoices = availableRoots.map((r) => `${r}:/`);
+      const listId = `ring-roots-${f.letter}-${f.key}`;
+      return (
+        <>
+          <input
+            type="text"
+            list={listId}
+            value={current}
+            onChange={(e) => setVal(e.target.value)}
+            aria-label={`Slot ${f.letter}.${f.key}`}
+            placeholder="downloads:/"
+            className="ring-plan-slot-input"
+          />
+          <datalist id={listId}>
+            {rootChoices.map((rc) => (
+              <option key={rc} value={rc} />
+            ))}
+          </datalist>
+        </>
+      );
+    }
+
+    if ((f.info.slot_type === 'contact' || f.key === 'to' || f.key === 'cc') && contacts.length > 0) {
+      const listId = `ring-contacts-${f.letter}-${f.key}`;
+      return (
+        <>
+          <input
+            type="text"
+            list={listId}
+            value={current}
+            onChange={(e) => setVal(e.target.value)}
+            aria-label={`Slot ${f.letter}.${f.key}`}
+            placeholder="Recipient name or email"
+            className="ring-plan-slot-input"
+          />
+          <datalist id={listId}>
+            {contacts.map((c) => (
+              <option key={c.id} value={c.email}>
+                {c.name} ({c.email})
+              </option>
+            ))}
+          </datalist>
+        </>
+      );
+    }
+
+    return (
+      <input
+        type="text"
+        value={current}
+        onChange={(e) => setVal(e.target.value)}
+        aria-label={`Slot ${f.letter}.${f.key}`}
+        placeholder={f.info.description}
+        className="ring-plan-slot-input"
+      />
+    );
+  };
+
   return (
     <div className="ring-card ring-plan" aria-label={`Plan: ${done} of ${plan.steps.length} steps done`}>
       <div className="ring-card-title">
@@ -173,15 +281,12 @@ export function PlanCard({
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               e.preventDefault();
-              // Don't let the overlay's window-level Esc-to-hide see this.
               e.stopPropagation();
               onEditableChange(false);
             } else if (e.key === 'Enter' && e.ctrlKey) {
               e.preventDefault();
               void save();
             } else if (e.key === 'Delete') {
-              // Delete inside a text field edits text; it must not remove
-              // the enclosing step (C4-02).
               const tgt = e.target as HTMLElement;
               if (tgt.closest('input, textarea, select, [contenteditable="true"]')) return;
               const li = (e.target as HTMLElement).closest('[data-step-id]');
@@ -199,8 +304,14 @@ export function PlanCard({
               const needsYou = s.tier === 'confirm' || s.tier === 'strict';
               const agent = s.agent && s.agent !== 'lead' ? (agent_names[s.agent] ?? s.agent) : null;
               const gone = removed.has(s.id);
+              const safeTitle = humanizeStepTitle(s.title);
               return (
-                <li key={s.id} data-step-id={s.id} className="ring-plan-step" aria-label={`Step ${i + 1} of ${plan.steps.length}, ${s.title}, ${s.status}`}>
+                <li
+                  key={s.id}
+                  data-step-id={s.id}
+                  className="ring-plan-step"
+                  aria-label={`Step ${i + 1} of ${plan.steps.length}, ${safeTitle}, ${s.status}`}
+                >
                   <span aria-hidden="true" className="ring-plan-glyph">
                     {glyph(gone ? 'skipped' : s.status)}
                   </span>
@@ -208,7 +319,7 @@ export function PlanCard({
                     <>
                       <input
                         type="text"
-                        value={gone ? intents[s.id] ?? s.title : (intents[s.id] ?? s.title)}
+                        value={intents[s.id] ?? safeTitle}
                         onChange={(e) => setIntents((prev) => ({ ...prev, [s.id]: e.target.value }))}
                         aria-label={`Intent of step ${i + 1}`}
                         className="ring-plan-intent"
@@ -225,7 +336,7 @@ export function PlanCard({
                       </button>
                     </>
                   ) : (
-                    <span className="ring-plan-title">{s.title}</span>
+                    <span className="ring-plan-title">{safeTitle}</span>
                   )}
                   {needsYou && <span className="ring-needs-you">⚠ needs you</span>}
                   {agent && <span className="ring-plan-agent">↳ {agent}</span>}
@@ -236,17 +347,11 @@ export function PlanCard({
           {fields.length > 0 && (
             <div className="ring-plan-slots">
               {fields.map((f) => (
-                <label key={`${f.letter}:${f.key}`} className="ring-plan-slot-row">
+                <label key={`${f.letter}:${f.key}`} className="ring-plan-slot-row" title={f.info.description}>
                   <span className="ring-plan-slot-key">
                     {f.letter}.{f.key}
                   </span>
-                  <input
-                    type="text"
-                    value={slots[`${f.letter}:${f.key}`] ?? f.value}
-                    onChange={(e) => setSlots((prev) => ({ ...prev, [`${f.letter}:${f.key}`]: e.target.value }))}
-                    aria-label={`Slot ${f.letter}.${f.key}`}
-                    className="ring-plan-slot-input"
-                  />
+                  {renderSlotControl(f)}
                 </label>
               ))}
             </div>
@@ -266,29 +371,30 @@ export function PlanCard({
           className="ring-plan-list"
           aria-label="Plan steps"
           onKeyDown={(e) => {
-            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-            e.preventDefault();
-            const d = e.key === 'ArrowDown' ? 1 : -1;
-            const n = (focusIdx + d + plan.steps.length) % plan.steps.length;
-            setFocusIdx(n);
-            (e.currentTarget.querySelector(`[data-step-idx="${n}"]`) as HTMLElement | null)?.focus();
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setFocusIdx((i) => Math.min(plan.steps.length - 1, i + 1));
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setFocusIdx((i) => Math.max(0, i - 1));
+            }
           }}
         >
           {plan.steps.map((s, i) => {
             const needsYou = s.tier === 'confirm' || s.tier === 'strict';
             const agent = s.agent && s.agent !== 'lead' ? (agent_names[s.agent] ?? s.agent) : null;
+            const safeTitle = humanizeStepTitle(s.title);
             return (
               <li
                 key={s.id}
-                data-step-idx={i}
                 tabIndex={i === focusIdx ? 0 : -1}
                 className="ring-plan-step"
-                aria-label={`Step ${i + 1} of ${plan.steps.length}, ${s.title}${needsYou ? ', needs your approval' : ''}, ${s.status}`}
+                aria-label={`Step ${i + 1} of ${plan.steps.length}, ${safeTitle}, ${s.status}`}
               >
                 <span aria-hidden="true" className="ring-plan-glyph">
                   {glyph(s.status)}
                 </span>
-                <span className="ring-plan-title">{s.title}</span>
+                <span className="ring-plan-title">{safeTitle}</span>
                 {needsYou && <span className="ring-needs-you">⚠ needs you</span>}
                 {agent && <span className="ring-plan-agent">↳ {agent}</span>}
               </li>
