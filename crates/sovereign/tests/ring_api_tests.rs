@@ -1401,4 +1401,12 @@ async fn ring_v2_threads_steer_telemetry_profile_routes() {
         .await
         .unwrap();
     assert_eq!(del_prof.status(), StatusCode::OK);
+
+    let missing_thread = client
+        .get(format!("{}/api/ring/threads/th_does_not_exist", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_thread.status(), StatusCode::NOT_FOUND);
 }

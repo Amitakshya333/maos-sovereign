@@ -1060,7 +1060,7 @@ fn build_ring_window(
     transparent: bool,
 ) -> tauri::Result<()> {
     let rect = pick_ring_rect(app);
-    let mut ring_builder = WebviewWindowBuilder::new(app, RING_WINDOW_LABEL, url)
+    let ring_builder = WebviewWindowBuilder::new(app, RING_WINDOW_LABEL, url)
         .title("Ring")
         .inner_size(rect.logical_w, rect.logical_h)
         .min_inner_size(
@@ -1079,10 +1079,8 @@ fn build_ring_window(
         .position(rect.logical_x, rect.logical_y);
     // WebView2: no SmartScreen phone-home from the shell (C5-15).
     #[cfg(windows)]
-    {
-        ring_builder =
-            ring_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
-    }
+    let ring_builder =
+        ring_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
     let window = ring_builder.build()?;
     let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
     let _ = window.set_position(tauri::PhysicalPosition::new(
@@ -1262,16 +1260,14 @@ fn main() {
             if let Ok(mut guard) = child_for_setup.lock() {
                 *guard = spawned;
             }
-            let mut main_builder = WebviewWindowBuilder::new(app, "main", target)
+            let main_builder = WebviewWindowBuilder::new(app, "main", target)
                 .title("MAOS Sovereign")
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 640.0);
             // WebView2: no SmartScreen phone-home from the shell (C5-15).
             #[cfg(windows)]
-            {
-                main_builder =
-                    main_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
-            }
+            let main_builder =
+                main_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
             let main_window = main_builder.build()?;
             if ring.enabled {
                 // Closing "main" hides it while Ring runs (C3-27); destroying

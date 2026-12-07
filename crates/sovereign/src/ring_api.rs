@@ -69,7 +69,9 @@ async fn fallback_not_found() -> Response {
 
 fn ring_err_response(err: RingError) -> Response {
     let status = match err.code {
-        "ring_disabled" | "run_not_found" | "journal_not_found" => StatusCode::NOT_FOUND,
+        "ring_disabled" | "run_not_found" | "thread_not_found" | "journal_not_found" => {
+            StatusCode::NOT_FOUND
+        }
         "run_active" | "not_resumable" | "run_finished" | "step_not_pending" | "plan_changed"
         | "not_undoable" => StatusCode::CONFLICT,
         "invalid_input" | "root_unavailable" => StatusCode::BAD_REQUEST,
