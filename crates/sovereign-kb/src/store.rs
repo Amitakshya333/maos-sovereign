@@ -145,6 +145,7 @@ impl SqliteKbStore {
         conn.busy_timeout(std::time::Duration::from_millis(5000))
             .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+        ensure_docs_scope_columns(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             embedder: Arc::new(OnnxMiniLmEmbedder::default()),
@@ -393,9 +394,46 @@ impl SqliteKbStore {
             return Ok(Vec::new());
         }
         let conn = self.lock_conn()?;
-        let mut hits = search_vectors_inner(&conn, query_vec, limit)?;
+        let mut hits = search_vectors_inner(&conn, query_vec, None, None, limit)?;
         hits.truncate(limit);
         Ok(hits)
+    }
+
+    /// Ingest a document tagged with optional `scope_id` and `event_time` metadata for scoped retrieval.
+    pub fn ingest_scoped_text(
+        &self,
+        doc: &KbDocInput,
+        scope_id: &str,
+        event_time: Option<&str>,
+    ) -> Result<String> {
+        self.ingest_doc_internal(doc, scope_id, event_time)
+    }
+
+    /// Hybrid RRF search with mandatory SQL `scope_id` and optional `event_time >= since` pre-filters
+    /// applied before FTS5/vector candidate limits.
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        scope_id: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vec = match self.embedder.embed(query) {
+            Ok(v) if !v.is_empty() => Some(v),
+            Ok(_) => None,
+            Err(SovereignError::Unavailable(msg)) => {
+                tracing::warn!(
+                    target: "sovereign_kb::store",
+                    "Embedder unavailable during scoped search ({msg}); using FTS5-only ranking"
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        self.search_hybrid_with_vector_scoped(query, query_vec.as_deref(), scope_id, since, limit)
     }
 
     /// Hybrid Reciprocal Rank Fusion (`k = 60`) search combining FTS5 BM25 and vector cosine
@@ -406,31 +444,45 @@ impl SqliteKbStore {
         query_vec: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<KbHit>> {
+        self.search_hybrid_with_vector_scoped(query, query_vec, None, None, limit)
+    }
+
+    /// Scoped variant of [`Self::search_hybrid_with_vector`], pre-filtering `docs.scope_id` and
+    /// `docs.event_time >= since` before FTS5/vector limits and RRF fusion.
+    pub fn search_hybrid_with_vector_scoped(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        scope_id: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let norm_scope = scope_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_since = since.map(str::trim).filter(|s| !s.is_empty());
         let candidate_limit = limit.saturating_mul(4).max(20);
         let conn = self.lock_conn()?;
 
-        let fts_hits = search_fts_cascaded(&conn, query, candidate_limit)?;
+        let fts_hits = search_fts_cascaded(&conn, query, norm_scope, norm_since, candidate_limit)?;
 
         let vec_hits = match query_vec {
-            Some(qv) if !qv.is_empty() => search_vectors_inner(&conn, qv, limit)?,
+            Some(qv) if !qv.is_empty() => {
+                search_vectors_inner(&conn, qv, norm_scope, norm_since, limit)?
+            }
             _ => Vec::new(),
         };
 
         Ok(fuse_rrf(fts_hits, vec_hits, self.fts_weight, limit))
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
-        self.conn
-            .lock()
-            .map_err(|_| SovereignError::Internal("KB SQLite mutex poisoned".into()))
-    }
-}
-
-impl KbStore for SqliteKbStore {
-    fn ingest_text(&self, doc: &KbDocInput) -> Result<String> {
+    fn ingest_doc_internal(
+        &self,
+        doc: &KbDocInput,
+        scope_id: &str,
+        event_time: Option<&str>,
+    ) -> Result<String> {
         let doc_sha = compute_doc_sha256(doc);
         let doc_id = doc_sha.clone();
         let chunks = chunk_text(&doc.text, doc.page, doc.requires_review, &self.chunk_config);
@@ -475,8 +527,8 @@ impl KbStore for SqliteKbStore {
             .map_err(sqlite_err)?;
 
         tx.execute(
-            "INSERT INTO docs (doc_id, title, source_path, page, requires_review, sha256)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO docs (doc_id, title, source_path, page, requires_review, sha256, scope_id, event_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 &doc_id,
                 &doc.title,
@@ -484,6 +536,8 @@ impl KbStore for SqliteKbStore {
                 doc.page.map(i64::from),
                 i64::from(doc.requires_review),
                 &doc_sha,
+                scope_id.trim(),
+                event_time.map(str::trim).filter(|s| !s.is_empty()),
             ],
         )
         .map_err(sqlite_err)?;
@@ -584,29 +638,28 @@ impl KbStore for SqliteKbStore {
         Ok(doc_id)
     }
 
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| SovereignError::Internal("KB SQLite mutex poisoned".into()))
+    }
+}
+
+impl KbStore for SqliteKbStore {
+    fn ingest_text(&self, doc: &KbDocInput) -> Result<String> {
+        self.ingest_doc_internal(doc, "", None)
+    }
+
     fn search(&self, query: &str, limit: usize) -> Result<Vec<KbHit>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let query_vec = match self.embedder.embed(query) {
-            Ok(v) if !v.is_empty() => Some(v),
-            Ok(_) => None,
-            Err(SovereignError::Unavailable(msg)) => {
-                tracing::warn!(
-                    target: "sovereign_kb::store",
-                    "Embedder unavailable during search ({msg}); using FTS5-only ranking"
-                );
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        self.search_hybrid_with_vector(query, query_vec.as_deref(), limit)
+        self.search_scoped(query, None, None, limit)
     }
 }
 
 fn search_fts_cascaded(
     conn: &Connection,
     query: &str,
+    scope_id: Option<&str>,
+    since: Option<&str>,
     candidate_limit: usize,
 ) -> Result<Vec<KbHit>> {
     use std::collections::HashSet;
@@ -628,7 +681,7 @@ fn search_fts_cascaded(
     // Tier 1: Exact FTS5 implicit-AND over all sanitized tokens (highest precision).
     let exact_query = sanitize_fts5_query(query);
     if let Some(ref fts_query) = exact_query {
-        let hits = search_fts_inner(conn, fts_query, candidate_limit)?;
+        let hits = search_fts_inner(conn, fts_query, scope_id, since, candidate_limit)?;
         push_unique(hits, &mut combined, &mut seen_chunks);
     }
 
@@ -640,7 +693,7 @@ fn search_fts_cascaded(
     let content_query = sanitize_fts5_content_query(query);
     if let Some(ref cq) = content_query {
         if content_query != exact_query {
-            let hits = search_fts_inner(conn, cq, candidate_limit)?;
+            let hits = search_fts_inner(conn, cq, scope_id, since, candidate_limit)?;
             push_unique(hits, &mut combined, &mut seen_chunks);
         }
     }
@@ -651,7 +704,7 @@ fn search_fts_cascaded(
 
     // Tier 3: Synonym/stem/prefix-expanded conjunctive AND (keeps high multi-concept precision).
     if let Some(expanded_and) = build_expanded_fts5_and_query(query) {
-        let hits = search_fts_inner(conn, &expanded_and, candidate_limit)?;
+        let hits = search_fts_inner(conn, &expanded_and, scope_id, since, candidate_limit)?;
         push_unique(hits, &mut combined, &mut seen_chunks);
     }
 
@@ -662,7 +715,7 @@ fn search_fts_cascaded(
     // Tier 4: Zero-hit fallback — relaxed synonym/stem OR + 1-hop graph neighbors.
     let neighbor_tags = collect_query_neighbor_tags(conn, query)?;
     if let Some(expanded_or) = build_expanded_fts5_or_query(query, &neighbor_tags) {
-        let hits = search_fts_inner(conn, &expanded_or, candidate_limit)?;
+        let hits = search_fts_inner(conn, &expanded_or, scope_id, since, candidate_limit)?;
         push_unique(hits, &mut combined, &mut seen_chunks);
     }
 
@@ -702,7 +755,13 @@ fn collect_query_neighbor_tags(conn: &Connection, query: &str) -> Result<Vec<Str
     Ok(neighbors.into_iter().collect())
 }
 
-fn search_fts_inner(conn: &Connection, fts_query: &str, limit: usize) -> Result<Vec<KbHit>> {
+fn search_fts_inner(
+    conn: &Connection,
+    fts_query: &str,
+    scope_id: Option<&str>,
+    since: Option<&str>,
+    limit: usize,
+) -> Result<Vec<KbHit>> {
     let mut stmt = conn
         .prepare(
             "SELECT f.doc_id, f.chunk_id, f.text, bm25(chunks_fts) AS bm25_score,
@@ -711,13 +770,15 @@ fn search_fts_inner(conn: &Connection, fts_query: &str, limit: usize) -> Result<
              JOIN chunks c ON c.chunk_id = f.chunk_id
              JOIN docs d ON d.doc_id = f.doc_id
              WHERE chunks_fts MATCH ?1
+               AND (?2 IS NULL OR d.scope_id = ?2)
+               AND (?3 IS NULL OR (d.event_time IS NOT NULL AND d.event_time >= ?3))
              ORDER BY bm25(chunks_fts) ASC, c.chunk_index ASC
-             LIMIT ?2",
+             LIMIT ?4",
         )
         .map_err(sqlite_err)?;
 
     let rows = stmt
-        .query_map(params![fts_query, limit as i64], |row| {
+        .query_map(params![fts_query, scope_id, since, limit as i64], |row| {
             let page_opt: Option<i64> = row.get(5)?;
             let req_review: i64 = row.get(6)?;
             let raw_bm25: f64 = row.get(3)?;
@@ -737,7 +798,13 @@ fn search_fts_inner(conn: &Connection, fts_query: &str, limit: usize) -> Result<
         .map_err(sqlite_err)
 }
 
-fn search_vectors_inner(conn: &Connection, query_vec: &[f32], limit: usize) -> Result<Vec<KbHit>> {
+fn search_vectors_inner(
+    conn: &Connection,
+    query_vec: &[f32],
+    scope_id: Option<&str>,
+    since: Option<&str>,
+    limit: usize,
+) -> Result<Vec<KbHit>> {
     let target_dims = query_vec.len() as i64;
     let mut stmt = conn
         .prepare(
@@ -745,12 +812,16 @@ fn search_vectors_inner(conn: &Connection, query_vec: &[f32], limit: usize) -> R
              FROM vectors v
              JOIN chunks c ON c.chunk_id = v.chunk_id
              JOIN docs d ON d.doc_id = c.doc_id
-             WHERE v.dims = ?1",
+             WHERE v.dims = ?1
+               AND (?2 IS NULL OR d.scope_id = ?2)
+               AND (?3 IS NULL OR (d.event_time IS NOT NULL AND d.event_time >= ?3))",
         )
         .map_err(sqlite_err)?;
 
     let mut scored = Vec::new();
-    let mut rows = stmt.query(params![target_dims]).map_err(sqlite_err)?;
+    let mut rows = stmt
+        .query(params![target_dims, scope_id, since])
+        .map_err(sqlite_err)?;
     while let Some(row) = rows.next().map_err(sqlite_err)? {
         let blob: Vec<u8> = row.get(6).map_err(sqlite_err)?;
         let emb = decode_f32_le(&blob)?;
@@ -828,6 +899,93 @@ fn compute_doc_sha256(doc: &KbDocInput) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn ensure_docs_scope_columns(conn: &Connection) -> Result<()> {
+    let mut has_scope = false;
+    let mut has_event_time = false;
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(docs)")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sqlite_err)?;
+        for r in rows {
+            match r.map_err(sqlite_err)?.as_str() {
+                "scope_id" => has_scope = true,
+                "event_time" => has_event_time = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_scope {
+        conn.execute_batch("ALTER TABLE docs ADD COLUMN scope_id TEXT NOT NULL DEFAULT '';")
+            .map_err(sqlite_err)?;
+    }
+    if !has_event_time {
+        conn.execute_batch("ALTER TABLE docs ADD COLUMN event_time TEXT;")
+            .map_err(sqlite_err)?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_docs_scope ON docs(scope_id, event_time);")
+        .map_err(sqlite_err)?;
+    Ok(())
+}
+
 fn sqlite_err(err: rusqlite::Error) -> SovereignError {
     SovereignError::Internal(format!("sqlite error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_search_pre_filters_before_rrf_and_respects_since() {
+        let store = SqliteKbStore::open_in_memory().expect("open kb");
+        let doc_a = KbDocInput {
+            title: "Line A Vibration".to_owned(),
+            source_path: "telemetry/a.json".to_owned(),
+            text: "Pump P-12 bearing vibration RMS 6.2 mm/s alert".to_owned(),
+            page: None,
+            requires_review: false,
+        };
+        let doc_b = KbDocInput {
+            title: "Line B Vibration".to_owned(),
+            source_path: "telemetry/b.json".to_owned(),
+            text: "Pump P-12 bearing vibration RMS 7.4 mm/s secret".to_owned(),
+            page: None,
+            requires_review: false,
+        };
+        let id_a = store
+            .ingest_scoped_text(&doc_a, "plant_a", Some("2026-12-06T10:00:00Z"))
+            .unwrap();
+        let id_b = store
+            .ingest_scoped_text(&doc_b, "plant_b", Some("2026-12-01T10:00:00Z"))
+            .unwrap();
+        let ca = &store.get_chunk_ids_for_doc(&id_a).unwrap()[0];
+        let cb = &store.get_chunk_ids_for_doc(&id_b).unwrap()[0];
+        store.store_chunk_vector(ca, &[0.8, 0.2]).unwrap();
+        store.store_chunk_vector(cb, &[1.0, 0.0]).unwrap();
+
+        let scoped_a = store
+            .search_hybrid_with_vector_scoped(
+                "Pump P-12 vibration",
+                Some(&[1.0, 0.0]),
+                Some("plant_a"),
+                Some("2026-12-05T00:00:00Z"),
+                5,
+            )
+            .unwrap();
+        assert_eq!(scoped_a.len(), 1);
+        assert_eq!(scoped_a[0].doc_id, id_a);
+
+        let too_recent = store
+            .search_scoped(
+                "Pump P-12 vibration",
+                Some("plant_a"),
+                Some("2026-12-07T00:00:00Z"),
+                5,
+            )
+            .unwrap();
+        assert!(too_recent.is_empty());
+    }
 }

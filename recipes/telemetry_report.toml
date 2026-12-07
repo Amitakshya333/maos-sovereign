@@ -1,0 +1,37 @@
+id = "telemetry_report"
+title = "Query & summarize telemetry"
+description = "Search scoped operational telemetry and polish the findings into a structured brief."
+family = "report"
+priority = 62
+
+[match]
+any = [
+  '\b(telemetry|metrics?|sensor\s+readings?|vibration\s+logs?)\b.*\b(report|brief|summary|summarize|check|status|query|polish)\b',
+  '\b(report|summarize|brief|polish)\b.*\b(telemetry|metrics?|readings?|plant\s+data)\b',
+]
+all = []
+none = ['\b(email|send|reply)\b']
+verbs = ["query", "summarize", "polish", "report"]
+examples = [
+  "Query plant_a telemetry and summarize recent vibration readings",
+  "Polish the telemetry metrics into a concise status brief",
+]
+
+[slots.scope]
+type = "string"
+required = false
+description = "Telemetry scope identifier (e.g. plant_a); leave null for all user telemetry"
+
+[slots.query]
+type = "string"
+required = false
+description = "Metric or equipment keywords to search in telemetry"
+
+[[steps]]
+id = "query"
+tool = "telemetry_query"
+title = "Query operational telemetry"
+args = { scope_id = "{{slots.scope}}", query = "{{slots.query}}", limit = 25 }
+
+[finish]
+summary = "{{steps.query.summary}}"

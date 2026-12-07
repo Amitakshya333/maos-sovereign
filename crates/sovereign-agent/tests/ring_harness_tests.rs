@@ -227,13 +227,14 @@ fn default_start_run(prompt: &str) -> StartRun {
         auto_approve: AutoApprove::None,
         user_id: "local:test".to_owned(),
         client: "cli".to_owned(),
+        thread_id: None,
     }
 }
 
 #[test]
 fn all_shipped_recipes_load_and_validate() {
     let recipes = load_shipped_recipes();
-    assert_eq!(recipes.len(), 21);
+    assert_eq!(recipes.len(), 22);
     for r in &recipes {
         assert!(r.valid, "recipe '{}' should be valid", r.id);
     }
@@ -827,7 +828,9 @@ async fn file_organize_emits_events_in_contract_order() {
             "Organize my Downloads into project folders on the Desktop",
         ))
         .unwrap();
-    let events = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    let all_events = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    assert!(all_events.iter().any(|e| e.event == "thinking"));
+    let events: Vec<_> = all_events.into_iter().filter(|e| e.seq > 0).collect();
 
     let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(
@@ -1290,7 +1293,11 @@ async fn event_log_replays_from_seq() {
             "Organize my Downloads into project folders on the Desktop",
         ))
         .unwrap();
-    let live = collect_events_auto_approve(&rt, &run_id, Some(true)).await;
+    let live: Vec<_> = collect_events_auto_approve(&rt, &run_id, Some(true))
+        .await
+        .into_iter()
+        .filter(|e| e.seq > 0)
+        .collect();
     assert!(live.len() > 6);
 
     let mut replay_rx = rt.subscribe(&run_id, 5).unwrap();
@@ -1330,6 +1337,7 @@ impl AgentLlm for BlockingAfterTwoLlm {
             tool_calls: Vec::new(),
             model: "scripted-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         })
     }
 }

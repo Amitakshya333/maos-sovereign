@@ -190,25 +190,31 @@ fn store_migration_creates_all_tables_and_is_idempotent() {
 
     {
         let store1 = RingStore::open(&db_path).unwrap();
-        assert_eq!(store1.user_version().unwrap(), 1);
+        assert_eq!(store1.user_version().unwrap(), 2);
         let tables = store1.table_names().unwrap();
-        assert_eq!(
-            tables,
-            vec![
-                "ring_contacts",
-                "ring_drafts",
-                "ring_events",
-                "ring_journal",
-                "ring_journal_ops",
-                "ring_memory",
-                "ring_runs",
-            ]
-        );
+        for required in [
+            "ring_contacts",
+            "ring_drafts",
+            "ring_events",
+            "ring_journal",
+            "ring_journal_ops",
+            "ring_memory",
+            "ring_profile",
+            "ring_runs",
+            "ring_telemetry",
+            "ring_telemetry_fts",
+            "ring_threads",
+        ] {
+            assert!(
+                tables.iter().any(|t| t == required),
+                "missing expected table '{required}' in {tables:?}"
+            );
+        }
     }
 
     let store2 = RingStore::open(&db_path).unwrap();
-    assert_eq!(store2.user_version().unwrap(), 1);
-    assert_eq!(store2.table_names().unwrap().len(), 7);
+    assert_eq!(store2.user_version().unwrap(), 2);
+    assert!(store2.table_names().unwrap().len() >= 11);
 }
 
 #[tokio::test]

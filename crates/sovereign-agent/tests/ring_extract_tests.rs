@@ -750,6 +750,7 @@ async fn answer_with_unsupported_numeral_is_replaced_after_one_retry() {
             auto_approve: AutoApprove::None,
             user_id: "local:test".to_owned(),
             client: "cli".to_owned(),
+            thread_id: None,
         })
         .unwrap();
 
@@ -1025,6 +1026,7 @@ async fn fill_args_rejects_angle_placeholder_root_and_retries_cleanly() {
         on_error: "abort".to_owned(),
         effect: None,
         only_when_slot: None,
+        only_when_nonempty: None,
     };
     let mut schema_ctx = SchemaCtx::new();
     schema_ctx.available_roots = vec!["downloads".to_owned(), "documents".to_owned()];
@@ -1142,6 +1144,7 @@ async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading()
             auto_approve: AutoApprove::None,
             user_id: "local:test".to_owned(),
             client: "cli".to_owned(),
+            thread_id: None,
         })
         .unwrap();
 
@@ -1345,6 +1348,7 @@ async fn make_docx_sanitizes_unclosed_placeholder() {
             auto_approve: AutoApprove::None,
             user_id: "local:test".to_owned(),
             client: "cli".to_owned(),
+            thread_id: None,
         })
         .unwrap();
 
@@ -1467,6 +1471,7 @@ async fn search_files_rejects_file_path_root_with_parent_hint() {
         on_error: "stop".to_owned(),
         effect: None,
         only_when_slot: None,
+        only_when_nonempty: None,
     };
     let llm = ScriptedLlm::new(vec![
         json!({ "root": "documents:/logs/P-12_readings.csv" }).to_string(),
@@ -1554,6 +1559,7 @@ async fn fill_args_rejects_multiple_joined_vpaths_and_retries_cleanly() {
         on_error: "stop".to_owned(),
         effect: None,
         only_when_slot: None,
+        only_when_nonempty: None,
     };
     let llm = ScriptedLlm::new(vec![
         json!({ "file": "downloads:/invoice1.pdf downloads:/invoice2.pdf" }).to_string(),
@@ -1666,6 +1672,7 @@ async fn fill_args_rejects_per_file_and_string_amount_extract_fields_and_retries
         on_error: "stop".to_owned(),
         effect: None,
         only_when_slot: None,
+        only_when_nonempty: None,
     };
     let llm = ScriptedLlm::new(vec![
         json!({

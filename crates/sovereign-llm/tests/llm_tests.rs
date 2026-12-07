@@ -146,6 +146,7 @@ impl LlmBackend for MockBackend {
             tool_calls: Vec::new(),
             model: model.id.clone(),
             finish_reason: Some("stop".into()),
+            usage: None,
         })
     }
 
@@ -778,6 +779,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         tool_calls: Vec::new(),
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     };
     extract_fallback_tool_calls(&mut fenced_resp, &allowed);
     assert_eq!(fenced_resp.tool_calls.len(), 1);
@@ -792,6 +794,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         tool_calls: Vec::new(),
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     };
     extract_fallback_tool_calls(&mut array_only, &allowed);
     assert_eq!(array_only.tool_calls.len(), 2);
@@ -807,6 +810,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         tool_calls: Vec::new(),
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     };
     let mut with_docx = allowed.clone();
     with_docx.push(sovereign_llm::ToolDefinition::function(
@@ -830,6 +834,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         tool_calls: Vec::new(),
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     };
     // Not extracted unless `make_docx` is in allowed tools.
     extract_fallback_tool_calls(&mut bare_docx, &allowed);
@@ -1032,6 +1037,7 @@ async fn cancelled_swap_syncs_resident_info_and_rapid_shutdown_completes() {
                 tool_calls: Vec::new(),
                 model: model.id.clone(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             })
         }
         async fn stream_complete(

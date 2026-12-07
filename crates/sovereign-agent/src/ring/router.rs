@@ -15,6 +15,59 @@ pub enum Route {
     Chat,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaControlAction {
+    RunsList,
+    DaemonStatus,
+    RunCancel(Option<String>),
+    RunResume(Option<String>),
+}
+
+/// Progressive domain tool group index (C3-N01) injected compactly into planner prompts
+/// without inflating `PLANNER_MAX_ENUM = 8`.
+pub fn domain_tool_group_index() -> &'static str {
+    "Tool groups: files(search_files,list_dir,move_files,copy_files,rename_files,trash_files), email(email_search,email_read,email_draft,email_send), report(kb_search,telemetry_query,telemetry_record,extract_fields,make_docx,make_xlsx), meta(runs_list,daemon_status,run_cancel,run_resume,undo_last,memory_save)."
+}
+
+/// Deterministic user-intent parser for Ring daemon/run self-control queries (CL-03).
+pub fn detect_meta_control_intent(prompt: &str) -> Option<MetaControlAction> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let explicit_run_id = Regex::new(r"\b(rr_[a-zA-Z0-9]+)\b")
+        .ok()
+        .and_then(|re| re.captures(trimmed))
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()));
+
+    if Regex::new(
+        r"(?i)\b(?:cancel|stop|abort|kill|halt)\b.*\b(?:ring|run|task|job|agent|rr_[a-z0-9]+)\b",
+    )
+    .is_ok_and(|re| re.is_match(&lower))
+    {
+        return Some(MetaControlAction::RunCancel(explicit_run_id));
+    }
+    if Regex::new(
+        r"(?i)\b(?:resume|continue|restart)\b.*\b(?:ring|run|task|job|interrupted|rr_[a-z0-9]+)\b",
+    )
+    .is_ok_and(|re| re.is_match(&lower))
+    {
+        return Some(MetaControlAction::RunResume(explicit_run_id));
+    }
+    if Regex::new(r"(?i)\b(?:list|show|what(?:'s| are)|check)\b.*\b(?:active\s+)?(?:runs?|tasks?|jobs?|threads?)\b")
+        .is_ok_and(|re| re.is_match(&lower))
+    {
+        return Some(MetaControlAction::RunsList);
+    }
+    if Regex::new(r"(?i)\b(?:daemon|ring|model|llm|server)\b.*\b(?:status|health|running|roots?)\b|\bstatus\s+of\s+(?:the\s+)?(?:daemon|ring)\b")
+        .is_ok_and(|re| re.is_match(&lower))
+    {
+        return Some(MetaControlAction::DaemonStatus);
+    }
+    None
+}
+
 /// Deterministic prompt router (CONTRACTS C5/C7, SECURITY S3).
 pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
     if let Some(refusal) = restart_or_certification_refusal(prompt) {
@@ -137,10 +190,20 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "extract_table",
             "verify_calculation",
             "kb_search",
+            "telemetry_query",
+            "telemetry_record",
             "make_pptx",
         ],
         "agents" => &["ask_agent", "read_document", "search_files", "kb_search"],
-        "meta" => &["undo_last", "notify_user", "memory_save"],
+        "meta" => &[
+            "runs_list",
+            "daemon_status",
+            "run_cancel",
+            "run_resume",
+            "undo_last",
+            "notify_user",
+            "memory_save",
+        ],
         _ => &["search_files", "read_document", "kb_search"],
     }
 }
@@ -195,7 +258,42 @@ pub fn planner_use_catalogue(
 
     let mut prioritized_tools: Vec<&str> = Vec::new();
     let lower = prompt.to_ascii_lowercase();
-    let cue_tools: [(&str, &[&str]); 14] = [
+    let cue_tools: [(&str, &[&str]); 18] = [
+        (
+            "runs_list",
+            &["list runs", "active runs", "running tasks", "show runs"],
+        ),
+        (
+            "daemon_status",
+            &["daemon status", "ring status", "health", "server status"],
+        ),
+        (
+            "run_cancel",
+            &[
+                "stop run",
+                "cancel run",
+                "stop task",
+                "cancel task",
+                "abort",
+            ],
+        ),
+        ("run_resume", &["resume run", "resume task", "interrupted"]),
+        (
+            "telemetry_query",
+            &[
+                "telemetry",
+                "metric",
+                "metrics",
+                "sensor",
+                "vibration",
+                "reading",
+                "plant",
+            ],
+        ),
+        (
+            "telemetry_record",
+            &["record telemetry", "log metric", "record metric"],
+        ),
         (
             "extract_fields",
             &["invoice", "extract", "vendor", "total", "field"],
@@ -224,6 +322,7 @@ pub fn planner_use_catalogue(
                 "downloads",
                 "desktop",
                 "documents",
+                "workspace",
             ],
         ),
         ("list_dir", &["list", "inside", "contents"]),
@@ -231,15 +330,25 @@ pub fn planner_use_catalogue(
             "read_document",
             &["read", "summary", "summarize", "docx", "pdf"],
         ),
-        ("email_send", &["email", "mail", "send", "reply"]),
-        (
-            "memory_save",
-            &["remember", "memory", "preference", "belongs in"],
-        ),
     ];
     for (tool, needles) in cue_tools {
         let in_family = families.iter().any(|f| family_tools(f).contains(&tool));
         if in_family && needles.iter().any(|n| lower.contains(n)) {
+            prioritized_tools.push(tool);
+        }
+    }
+    for (tool, needles) in [
+        ("email_send", &["email", "mail", "send", "reply"][..]),
+        (
+            "memory_save",
+            &["remember", "memory", "preference", "belongs in"][..],
+        ),
+    ] {
+        let in_family = families.iter().any(|f| family_tools(f).contains(&tool));
+        if in_family
+            && needles.iter().any(|n| lower.contains(n))
+            && !prioritized_tools.contains(&tool)
+        {
             prioritized_tools.push(tool);
         }
     }
@@ -315,8 +424,11 @@ fn prompt_references_local_attachment(prompt: &str) -> bool {
 
 pub fn loose_tool_families_for_prompt(prompt: &str) -> Option<Vec<&'static str>> {
     let mut fams: Vec<&'static str> = Vec::new();
+    if detect_meta_control_intent(prompt).is_some() {
+        fams.push("meta");
+    }
     let doc_report_re = Regex::new(
-        r"(?i)\b(?:word\s+document|docx|xlsx|excel|pptx|memo|report|extract|invoice|vendor|table)\b",
+        r"(?i)\b(?:word\s+document|docx|xlsx|excel|pptx|memo|report|extract|invoice|vendor|table|telemetry|metrics?|sensor|readings?)\b",
     )
     .ok();
     if doc_report_re.is_some_and(|re| re.is_match(prompt)) {
@@ -427,10 +539,19 @@ fn conjunction_second_clause_recipes(prompt: &str, recipes: &[Recipe]) -> Vec<St
     extra_recipes
 }
 
-fn folder_mentions(prompt: &str, available_roots: &[String]) -> Vec<String> {
-    let Ok(re) = Regex::new(
-        r"(?i)\b(downloads|desktop|documents)\b(?:\s*/\s*([A-Za-z0-9_][A-Za-z0-9 _.\-]*(?:/[A-Za-z0-9_][A-Za-z0-9 _.\-]*)*))?",
-    ) else {
+pub fn folder_mentions(prompt: &str, available_roots: &[String]) -> Vec<String> {
+    if available_roots.is_empty() {
+        return Vec::new();
+    }
+    let root_alt = available_roots
+        .iter()
+        .map(|r| regex::escape(&r.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let pattern = format!(
+        r"(?i)\b({root_alt})\b(?:\s*(?::)?\s*/\s*([A-Za-z0-9_][A-Za-z0-9 _.\-]*(?:/[A-Za-z0-9_][A-Za-z0-9 _.\-]*)*))?"
+    );
+    let Ok(re) = Regex::new(&pattern) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -588,7 +709,16 @@ fn pin_rename_affixes(prompt: &str) -> BTreeMap<String, Value> {
     out
 }
 
-fn pin_name_filter(prompt: &str) -> Option<String> {
+pub fn pin_name_filter(prompt: &str) -> Option<String> {
+    if let Ok(ext_re) = Regex::new(
+        r"(?i)\b([A-Za-z0-9][A-Za-z0-9_.\-]{1,80}\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md))\b",
+    ) {
+        if let Some(cap) = ext_re.captures(prompt) {
+            if let Some(m) = cap.get(1) {
+                return Some(m.as_str().to_owned());
+            }
+        }
+    }
     let generic_plural = |w: &str| {
         matches!(
             w.to_ascii_lowercase().as_str(),
@@ -682,9 +812,6 @@ fn pin_email_query(prompt: &str) -> BTreeMap<String, Value> {
         || lower.contains("regarding")
         || lower.contains("concerning")
         || prompt.contains('"');
-    if has_topic {
-        return out;
-    }
     // NOTE: "yesterday" contains "today"; order matters.
     let window_days = [
         ("last month", 60),
@@ -700,7 +827,9 @@ fn pin_email_query(prompt: &str) -> BTreeMap<String, Value> {
     let Some(days) = window_days else {
         return out;
     };
-    out.insert("query".to_owned(), Value::String(String::new()));
+    if !has_topic {
+        out.insert("query".to_owned(), Value::String(String::new()));
+    }
     let since = (Utc::now() - Duration::days(days))
         .format("%Y-%m-%d")
         .to_string();
@@ -756,7 +885,9 @@ fn pin_recipe_specific_slots(
         "file_rename" => out.extend(pin_rename_affixes(prompt)),
         "what_changed" => out.extend(pin_what_changed(prompt, available_roots)),
         "email_summarize" => out.extend(pin_email_query(prompt)),
-        "doc_extract_answer" | "sheet_answer" if rec.slots.contains_key("name_filter") => {
+        "doc_summary" | "doc_extract_answer" | "sheet_answer"
+            if rec.slots.contains_key("name_filter") =>
+        {
             if let Some(filter) = pin_name_filter(prompt) {
                 out.insert("name_filter".to_owned(), Value::String(filter));
             } else if rec.id == "doc_extract_answer"

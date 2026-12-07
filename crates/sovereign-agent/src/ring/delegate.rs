@@ -108,8 +108,20 @@ impl ChildBudget {
         Some(configured_max.min(available_output))
     }
 
-    pub fn charge(&self, _prompt_tokens: u32, completion_content: &str) -> u32 {
-        let delta = estimate_completion_tokens(completion_content);
+    pub fn charge(&self, prompt_tokens: u32, completion_content: &str) -> u32 {
+        self.charge_with_usage(prompt_tokens, completion_content, None)
+    }
+
+    pub fn charge_with_usage(
+        &self,
+        _prompt_tokens: u32,
+        completion_content: &str,
+        usage: Option<sovereign_llm::TokenUsage>,
+    ) -> u32 {
+        let delta = usage
+            .map(|u| u.completion_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| estimate_completion_tokens(completion_content));
         let mut cur = self.spent.load(Ordering::Relaxed);
         loop {
             let next = cur.saturating_add(delta);

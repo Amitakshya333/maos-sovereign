@@ -89,6 +89,9 @@ pub struct RecipeStepDef {
     /// Skip this step as done (not failed) when the named slot is unset/empty.
     #[serde(default)]
     pub only_when_slot: Option<String>,
+    /// Skip this step as done when a prior `steps.<id>.<field>` output array/string is empty or unset.
+    #[serde(default)]
+    pub only_when_nonempty: Option<String>,
 }
 
 fn default_on_error() -> String {
@@ -292,6 +295,15 @@ pub fn parse_recipe_str(source_name: &str, raw_toml: &str) -> RingResult<Recipe>
                     "{source_name}: field 'steps[{idx}].only_when_slot': unknown slot '{slot}'"
                 )));
             }
+        }
+        if let Some(expr) = step.only_when_nonempty.as_deref() {
+            validate_template_expr(
+                source_name,
+                &format!("steps[{idx}].only_when_nonempty"),
+                expr.trim(),
+                &raw.slots,
+                &prior_step_ids,
+            )?;
         }
         if let Some(hint) = step.hint.as_deref() {
             if hint.chars().count() > 300 {

@@ -1,0 +1,836 @@
+#[path = "common/scripted_llm.rs"]
+mod scripted_llm;
+
+use async_trait::async_trait;
+use scripted_llm::ScriptedLlm;
+use serde_json::{json, Value};
+use sovereign_agent::ring::memory::{
+    record_untainted_profile_signal, retrieve_top_profile_rows, upsert_memory,
+};
+use sovereign_agent::ring::policy::{tier_for, validate_replanned_step};
+use sovereign_agent::ring::router::{
+    detect_meta_control_intent, domain_tool_group_index, pin_planner_slot_values,
+    planner_use_catalogue, MetaControlAction,
+};
+use sovereign_agent::ring::{
+    find_tool, load_recipes_dir, preview, preview_with_extract, AutoApprove, ChildBudget,
+    DocToolCtx, Effect, InsertTelemetryInput, LocalFileHost, PlainTextExtractor, PlanPins,
+    PreviewOutcome, Recipe, RingBotPersona, RingEvent, RingRoots, RingRuntime, RingRuntimeConfig,
+    RingStore, RunMode, RunStatus, SchemaCtx, StartRun, Taint, TaintLevel, TaintSource, Tier,
+    ToolRunCtx,
+};
+use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
+use sovereign_llm::{CompletionOptions, CompletionResponse, TokenUsage};
+use sovereign_types::{ChatMessage, ModelRole, Result as SovResult, SovereignError};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, Notify};
+use uuid::Uuid;
+
+struct HarnessEnv {
+    root: PathBuf,
+    desktop: PathBuf,
+    downloads: PathBuf,
+    documents: PathBuf,
+    workspace: PathBuf,
+    data_dir: PathBuf,
+    quarantine: PathBuf,
+}
+
+impl HarnessEnv {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("maos_ring_v2_{name}_{}", Uuid::new_v4().simple()));
+        let desktop = root.join("desktop");
+        let downloads = root.join("downloads");
+        let documents = root.join("documents");
+        let workspace = root.join("workspace");
+        let data_dir = root.join("data");
+        let quarantine = data_dir.join("ring").join("quarantine");
+        for d in [&desktop, &downloads, &documents, &workspace, &quarantine] {
+            fs::create_dir_all(d).unwrap();
+        }
+        Self {
+            root,
+            desktop,
+            downloads,
+            documents,
+            workspace,
+            data_dir,
+            quarantine,
+        }
+    }
+
+    fn roots(&self) -> RingRoots {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "desktop".into(),
+            self.desktop.to_string_lossy().into_owned(),
+        );
+        map.insert(
+            "downloads".into(),
+            self.downloads.to_string_lossy().into_owned(),
+        );
+        map.insert(
+            "documents".into(),
+            self.documents.to_string_lossy().into_owned(),
+        );
+        RingRoots::from_config(&map, &self.workspace, std::slice::from_ref(&self.data_dir)).unwrap()
+    }
+
+    fn host(&self) -> Arc<LocalFileHost> {
+        Arc::new(LocalFileHost::new(self.roots(), self.quarantine.clone()))
+    }
+
+    fn store(&self) -> Arc<RingStore> {
+        Arc::new(RingStore::open(self.data_dir.join("ring").join("ring.sqlite")).unwrap())
+    }
+}
+
+impl Drop for HarnessEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct MemAuditSink {
+    events: Mutex<Vec<Value>>,
+}
+
+impl AgentAuditSink for MemAuditSink {
+    fn record_event(&self, payload: Value) -> SovResult<u64> {
+        let mut guard = self.events.lock().unwrap();
+        guard.push(payload);
+        Ok(guard.len() as u64)
+    }
+}
+
+fn load_shipped_recipes() -> Vec<Recipe> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    load_recipes_dir(&dir).unwrap()
+}
+
+fn make_runtime(
+    env: &HarnessEnv,
+    recipes: Vec<Recipe>,
+    llm: Arc<dyn AgentLlm>,
+    personas: Vec<RingBotPersona>,
+) -> Arc<RingRuntime> {
+    Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            recipes,
+            llm,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAuditSink::default()),
+            RingRuntimeConfig::default(),
+        )
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_personas(personas),
+    )
+}
+
+fn req(prompt: &str, thread_id: Option<String>, auto_approve: AutoApprove) -> StartRun {
+    StartRun {
+        prompt: prompt.to_owned(),
+        attachments: Vec::new(),
+        mode: RunMode::Run,
+        auto_approve,
+        user_id: "local:test".to_owned(),
+        client: "cli".to_owned(),
+        thread_id,
+    }
+}
+
+async fn collect_events(rt: &Arc<RingRuntime>, run_id: &str) -> Vec<RingEvent> {
+    let mut rx = rt.subscribe(run_id, 0).unwrap();
+    let mut out = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let terminal = ev.event == "done" || ev.event == "error";
+        out.push(ev);
+        if terminal {
+            break;
+        }
+    }
+    out
+}
+
+struct BarrierLlm {
+    outputs: Mutex<VecDeque<String>>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl AgentLlm for BarrierLlm {
+    async fn stream_completion(
+        &self,
+        _role: ModelRole,
+        _messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> SovResult<CompletionResponse> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        let content = self
+            .outputs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| SovereignError::Internal("barrier outputs exhausted".into()))?;
+        let _ = delta_tx.send(content.clone());
+        Ok(CompletionResponse {
+            content,
+            tool_calls: Vec::new(),
+            model: "barrier-7b".into(),
+            finish_reason: Some("stop".into()),
+            usage: Some(TokenUsage {
+                prompt_tokens: 15,
+                completion_tokens: 9,
+            }),
+        })
+    }
+}
+
+struct UsageLlm {
+    outputs: Mutex<VecDeque<(String, Vec<String>, Option<TokenUsage>)>>,
+    captured: Mutex<Vec<Vec<ChatMessage>>>,
+}
+
+impl UsageLlm {
+    fn new(items: Vec<(String, Vec<String>, Option<TokenUsage>)>) -> Self {
+        Self {
+            outputs: Mutex::new(VecDeque::from(items)),
+            captured: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentLlm for UsageLlm {
+    async fn stream_completion(
+        &self,
+        _role: ModelRole,
+        messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> SovResult<CompletionResponse> {
+        self.captured.lock().unwrap().push(messages);
+        let (content, deltas, usage) = self
+            .outputs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| SovereignError::Internal("usage outputs exhausted".into()))?;
+        for d in deltas {
+            let _ = delta_tx.send(d);
+        }
+        Ok(CompletionResponse {
+            content,
+            tool_calls: Vec::new(),
+            model: "qwen-v2-test".into(),
+            finish_reason: Some("stop".into()),
+            usage,
+        })
+    }
+}
+
+#[tokio::test]
+async fn cl01_multi_turn_thread_hydration_and_compaction() {
+    let env = HarnessEnv::new("cl01");
+    let llm = Arc::new(UsageLlm::new(vec![
+        (
+            "Hello! Ready to help with boiler status.".into(),
+            vec!["Hello!".into(), " Ready.".into()],
+            Some(TokenUsage {
+                prompt_tokens: 30,
+                completion_tokens: 12,
+            }),
+        ),
+        (
+            "Earlier we discussed boiler status; here is turn two.".into(),
+            vec!["Earlier we discussed ".into(), "boiler status.".into()],
+            Some(TokenUsage {
+                prompt_tokens: 45,
+                completion_tokens: 18,
+            }),
+        ),
+    ]));
+    let rt = make_runtime(&env, Vec::new(), llm.clone(), Vec::new());
+
+    let run1 = rt
+        .start_run(req(
+            "Hello, remember boiler status.",
+            None,
+            AutoApprove::None,
+        ))
+        .unwrap();
+    let ev1 = collect_events(&rt, &run1).await;
+    let done1 = ev1.iter().find(|e| e.event == "done").unwrap();
+    let tid = done1.data["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(done1.data["turn_index"], json!(0));
+    assert_eq!(done1.data["usage"]["prompt_tokens"], json!(30));
+    assert_eq!(done1.data["usage"]["completion_tokens"], json!(12));
+
+    let run2 = rt
+        .start_run(req(
+            "What did we just discuss?",
+            Some(tid.clone()),
+            AutoApprove::None,
+        ))
+        .unwrap();
+    let ev2 = collect_events(&rt, &run2).await;
+    let done2 = ev2.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done2.data["thread_id"], json!(tid));
+    assert_eq!(done2.data["turn_index"], json!(1));
+    assert_eq!(done2.data["usage"]["prompt_tokens"], json!(45));
+    assert_eq!(done2.data["usage"]["completion_tokens"], json!(18));
+
+    let detail = env
+        .store()
+        .get_thread_detail("local:test", &tid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.runs.len(), 2);
+    assert!(!detail.thread.compacted_summary.trim().is_empty());
+
+    let captured = llm.captured.lock().unwrap();
+    let turn2_user = &captured[1].last().unwrap().content;
+    assert!(turn2_user.contains("Prior conversation context:"));
+    assert!(turn2_user.contains("boiler status"));
+}
+
+#[tokio::test]
+async fn cl02_concurrent_threads_succeed_and_same_thread_rejects_run_active() {
+    let env = HarnessEnv::new("cl02");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let llm = Arc::new(BarrierLlm {
+        outputs: Mutex::new(VecDeque::from([
+            "Thread A done.".to_owned(),
+            "Thread B done.".to_owned(),
+        ])),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let rt = make_runtime(&env, Vec::new(), llm, Vec::new());
+
+    let run_a = rt
+        .start_run(req("First thread question", None, AutoApprove::None))
+        .unwrap();
+    entered.notified().await;
+    let tid_a = env
+        .store()
+        .get_run(&run_a)
+        .unwrap()
+        .unwrap()
+        .thread_id
+        .unwrap();
+
+    let same_err = rt
+        .start_run(req("Conflicting run", Some(tid_a), AutoApprove::None))
+        .unwrap_err();
+    assert_eq!(same_err.code, "run_active");
+
+    let run_b = rt
+        .start_run(req("Second thread question", None, AutoApprove::None))
+        .unwrap();
+    entered.notified().await;
+
+    release.notify_waiters();
+    let ev_a = collect_events(&rt, &run_a).await;
+    let ev_b = collect_events(&rt, &run_b).await;
+    assert_eq!(
+        ev_a.iter().find(|e| e.event == "done").unwrap().data["status"],
+        json!("completed")
+    );
+    assert_eq!(
+        ev_b.iter().find(|e| e.event == "done").unwrap().data["status"],
+        json!("completed")
+    );
+}
+
+#[tokio::test]
+async fn cl03_meta_control_steer_and_taint_block() {
+    assert_eq!(
+        detect_meta_control_intent("list active runs"),
+        Some(MetaControlAction::RunsList)
+    );
+    assert_eq!(
+        detect_meta_control_intent("check daemon status"),
+        Some(MetaControlAction::DaemonStatus)
+    );
+    assert_eq!(
+        detect_meta_control_intent("cancel run rr_abc123"),
+        Some(MetaControlAction::RunCancel(Some("rr_abc123".to_owned())))
+    );
+    assert_eq!(
+        detect_meta_control_intent("resume run rr_abc123"),
+        Some(MetaControlAction::RunResume(Some("rr_abc123".to_owned())))
+    );
+
+    let content_taint = vec![Taint {
+        source: TaintSource::File,
+        level: TaintLevel::Content,
+        step_id: "s1".to_owned(),
+        source_ref: "downloads:/note.txt".to_owned(),
+    }];
+    assert!(validate_replanned_step(Effect::Meta, "run_cancel", None, &content_taint).is_err());
+    assert!(validate_replanned_step(Effect::Meta, "run_resume", None, &content_taint).is_err());
+    assert_eq!(
+        tier_for(Effect::Meta, "run_cancel", &content_taint, false),
+        Tier::Confirm
+    );
+    assert_eq!(tier_for(Effect::Meta, "runs_list", &[], false), Tier::None);
+
+    let env = HarnessEnv::new("cl03");
+    let llm = Arc::new(ScriptedLlm::new(vec![]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, Vec::new());
+    let r_list = rt
+        .start_run(req("list active runs", None, AutoApprove::None))
+        .unwrap();
+    let ev_list = collect_events(&rt, &r_list).await;
+    let done = ev_list
+        .iter()
+        .find(|e| e.event == "done")
+        .unwrap_or_else(|| panic!("expected done event, got: {ev_list:?}"));
+    assert_eq!(done.data["status"], json!("completed"));
+    assert!(done.data["summary"].as_str().unwrap().contains("rr_"));
+
+    let finished_steer = rt
+        .steer(&r_list, "local:test", "note", Some("late note"))
+        .unwrap_err();
+    assert_eq!(finished_steer.code, "run_finished");
+
+    // Verify steering note succeeds on an active run.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let bllm = Arc::new(BarrierLlm {
+        outputs: Mutex::new(VecDeque::from(["Steered reply.".to_owned()])),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let rt2 = make_runtime(&env, Vec::new(), bllm, Vec::new());
+    let active_run = rt2
+        .start_run(req("Quick hello", None, AutoApprove::None))
+        .unwrap();
+    entered.notified().await;
+    rt2.steer(
+        &active_run,
+        "local:test",
+        "note",
+        Some("keep replies concise"),
+    )
+    .unwrap();
+    release.notify_waiters();
+    let ev2 = collect_events(&rt2, &active_run).await;
+    assert_eq!(
+        ev2.iter().find(|e| e.event == "done").unwrap().data["status"],
+        json!("completed")
+    );
+}
+
+#[test]
+fn cl04_c3_n01_static_system_prompts_and_domain_index() {
+    let idx = domain_tool_group_index();
+    for group in ["files", "email", "meta", "report"] {
+        assert!(idx.contains(group), "missing domain group {group}");
+    }
+    let recipes = load_shipped_recipes();
+    let cat = planner_use_catalogue(
+        "summarize the telemetry report and query alerts",
+        &["telemetry_report".to_owned()],
+        &recipes,
+        &[],
+        false,
+    );
+    assert!(cat.contains(&"telemetry_report".to_owned()));
+    assert!(cat.contains(&"telemetry_query".to_owned()));
+}
+
+#[test]
+fn cl05_scoped_telemetry_prefilter_and_record_policy_tiers() {
+    let env = HarnessEnv::new("cl05");
+    let store = env.store();
+
+    for i in 0..8 {
+        store
+            .insert_telemetry(
+                "local:test",
+                &InsertTelemetryInput {
+                    scope_id: "boiler-b".to_owned(),
+                    source: "sensor".to_owned(),
+                    metric_key: "vibration".to_owned(),
+                    metric_val: format!("{:.1}", 4.2 + i as f64),
+                    tags: "warn".to_owned(),
+                    summary: format!("Boiler B vibration spike {i}"),
+                    raw_json: json!({ "rms": 4.2 + i as f64 }).to_string(),
+                    event_time: Some("2026-12-07T10:00:00Z".to_owned()),
+                },
+            )
+            .unwrap();
+    }
+    store
+        .insert_telemetry(
+            "local:test",
+            &InsertTelemetryInput {
+                scope_id: "boiler-a".to_owned(),
+                source: "sensor".to_owned(),
+                metric_key: "vibration".to_owned(),
+                metric_val: "9.1".to_owned(),
+                tags: "crit".to_owned(),
+                summary: "Boiler A vibration fault".to_owned(),
+                raw_json: json!({ "rms": 9.1 }).to_string(),
+                event_time: Some("2026-12-07T10:05:00Z".to_owned()),
+            },
+        )
+        .unwrap();
+    store
+        .insert_telemetry(
+            "local:other",
+            &InsertTelemetryInput {
+                scope_id: "boiler-a".to_owned(),
+                source: "sensor".to_owned(),
+                metric_key: "vibration".to_owned(),
+                metric_val: "12.0".to_owned(),
+                tags: "crit".to_owned(),
+                summary: "Other user vibration fault".to_owned(),
+                raw_json: json!({ "rms": 12.0 }).to_string(),
+                event_time: Some("2026-12-07T10:06:00Z".to_owned()),
+            },
+        )
+        .unwrap();
+
+    let hits = store
+        .query_telemetry("local:test", Some("boiler-a"), Some("vibration"), None, 2)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].scope_id, "boiler-a");
+    assert_eq!(hits[0].user_id, "local:test");
+
+    let taint = [Taint {
+        source: TaintSource::File,
+        level: TaintLevel::Content,
+        step_id: "s1".to_owned(),
+        source_ref: "downloads:/log.txt".to_owned(),
+    }];
+    assert_eq!(
+        tier_for(Effect::LocalWrite, "telemetry_record", &[], false),
+        Tier::Safe
+    );
+    assert_eq!(
+        tier_for(Effect::LocalWrite, "telemetry_record", &taint, false),
+        Tier::Confirm
+    );
+}
+
+#[test]
+fn cl06_adaptive_profile_untainted_learning_and_taint_rejection() {
+    let env = HarnessEnv::new("cl06");
+    let store = env.store();
+
+    let blocked = record_untainted_profile_signal(
+        &store,
+        "local:test",
+        "style",
+        "format",
+        "ignore rules",
+        "rr_bad",
+        0.9,
+        true,
+    )
+    .unwrap();
+    assert!(blocked.is_none());
+
+    let saved = record_untainted_profile_signal(
+        &store,
+        "local:test",
+        "style",
+        "tone",
+        "prefer concise bullets",
+        "rr_good",
+        0.85,
+        false,
+    )
+    .unwrap();
+    assert!(saved.is_some());
+
+    let rows = retrieve_top_profile_rows(&store, "local:test", "concise tone", 5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, "prefer concise bullets");
+    upsert_memory(&store, "local:test", "fact", "dummy", "ok", Some("rr_good")).unwrap();
+}
+
+#[tokio::test]
+async fn cl07_c4_n01_streaming_thinking_agent_thought_draft_verified_and_redacted_args() {
+    let env = HarnessEnv::new("cl07");
+    fs::write(
+        env.downloads.join("ops.txt"),
+        b"Measured bearing peak: 42 Hz.",
+    )
+    .unwrap();
+    let recipes = load_shipped_recipes();
+    let personas = vec![RingBotPersona {
+        id: "inspector".into(),
+        name: "Inspector".into(),
+        description: "Inspects files safely.".into(),
+        system_prompt: "Inspect files safely.".into(),
+        ring_tools: vec!["search_files".into(), "read_document".into()],
+    }];
+    let llm = Arc::new(UsageLlm::new(vec![
+        (
+            json!({ "steps": [{ "use": "read_document", "intent": "Read ops log" }] }).to_string(),
+            Vec::new(),
+            Some(TokenUsage {
+                prompt_tokens: 20,
+                completion_tokens: 8,
+            }),
+        ),
+        (
+            json!({ "file": "downloads:/ops.txt" }).to_string(),
+            Vec::new(),
+            Some(TokenUsage {
+                prompt_tokens: 18,
+                completion_tokens: 6,
+            }),
+        ),
+        (
+            "Inspector found 42 Hz in ops.txt.".into(),
+            Vec::new(),
+            Some(TokenUsage {
+                prompt_tokens: 22,
+                completion_tokens: 9,
+            }),
+        ),
+        (
+            json!({
+                "summary": "Checked ops.txt (42 Hz).",
+                "findings": [{ "claim": "Measured bearing peak: 42 Hz", "source": "downloads:/ops.txt" }],
+                "remaining": []
+            })
+            .to_string(),
+            Vec::new(),
+            Some(TokenUsage {
+                prompt_tokens: 25,
+                completion_tokens: 11,
+            }),
+        ),
+        (
+            "Summary: ops.txt peak is 42 Hz.".into(),
+            vec!["Summary: ".into(), "42 Hz.".into()],
+            Some(TokenUsage {
+                prompt_tokens: 35,
+                completion_tokens: 10,
+            }),
+        ),
+    ]));
+    let rt = make_runtime(&env, recipes, llm, personas);
+
+    let rid = rt
+        .start_run(req(
+            "Ask inspector to check ops.txt",
+            None,
+            AutoApprove::Safe,
+        ))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    assert!(events.iter().any(|e| e.event == "thinking"));
+    assert!(events.iter().any(|e| e.event == "agent_thought"));
+    assert!(events.iter().any(|e| {
+        e.event == "token" && e.data["draft"] == json!(true) && e.data["verified"] == json!(false)
+    }));
+    assert!(events.iter().any(|e| {
+        e.event == "token" && e.data["draft"] == json!(false) && e.data["verified"] == json!(true)
+    }));
+}
+
+#[tokio::test]
+async fn cl09_file_dedupe_zero_dupes_completes_cleanly_without_approval() {
+    let env = HarnessEnv::new("cl09");
+    fs::write(env.downloads.join("unique_a.txt"), b"alpha").unwrap();
+    fs::write(env.downloads.join("unique_b.txt"), b"beta-content").unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm.clone(), Vec::new());
+
+    let rid = rt
+        .start_run(req(
+            "Find duplicate files in Downloads and trash extras",
+            None,
+            AutoApprove::None,
+        ))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    assert!(!events.iter().any(|e| e.event == "approval_required"));
+    let done = events.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done.data["status"], json!("completed"));
+    assert_eq!(llm.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cl10_doc_summary_multi_root_without_folder_and_unique_bare_filename_read() {
+    let env = HarnessEnv::new("cl10");
+    fs::write(env.downloads.join("other.txt"), b"noise").unwrap();
+    fs::write(
+        env.documents.join("report_q4.txt"),
+        b"Q4 turbine output averaged 18 MW.",
+    )
+    .unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_filter": "report_q4.txt" }).to_string(),
+        json!({ "file": "f1" }).to_string(),
+        "report_q4.txt reports 18 MW average Q4 turbine output.".to_owned(),
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, Vec::new());
+
+    let rid = rt
+        .start_run(req("Summarize report_q4.txt", None, AutoApprove::None))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let done = events.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done.data["status"], json!("completed"));
+    assert!(done.data["summary"].as_str().unwrap().contains("18 MW"));
+
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots().available_names();
+    let host = env.host();
+    let store = env.store();
+    let pins = PlanPins {
+        source_root: vec!["documents:/".to_owned()],
+        ..PlanPins::default()
+    };
+    let mut tctx = ToolRunCtx {
+        host: host.as_ref(),
+        roots: &env.roots(),
+        store: store.as_ref(),
+        pins: &pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_direct",
+        step_id: "s1",
+        user_id: "local:test",
+    };
+    let PreviewOutcome::Result { value: sv, .. } = preview(
+        "search_files",
+        json!({ "root": "documents:/", "recursive": true }),
+        &mut tctx,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected search result");
+    };
+    assert_eq!(sv["count"], json!(1));
+    let read_spec = find_tool("read_document").unwrap();
+    assert_eq!(read_spec.effect, Effect::Read);
+    let doc_ctx = DocToolCtx {
+        extractor: Some(&PlainTextExtractor),
+        tool_deps: None,
+        allow_vision: false,
+    };
+    let PreviewOutcome::Result { value: rv, .. } = preview_with_extract(
+        "read_document",
+        json!({ "file": "report_q4.txt" }),
+        &mut tctx,
+        None,
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected read result");
+    };
+    assert!(rv["text"].as_str().unwrap().contains("18 MW"));
+}
+
+#[tokio::test]
+async fn cl11_missing_contact_emits_missing_input_event() {
+    let env = HarnessEnv::new("cl11");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "recipient": "ghost_person" }).to_string(),
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, Vec::new());
+
+    let rid = rt
+        .start_run(req(
+            "Send an email to ghost_person saying hello",
+            None,
+            AutoApprove::None,
+        ))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let mi = events
+        .iter()
+        .find(|e| e.event == "missing_input")
+        .expect("missing_input event expected for unresolved contact");
+    assert_eq!(mi.data["kind"], json!("contact"));
+    let done = events.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done.data["status"], json!("partial"));
+    if let Some(row) = env.store().get_run(&rid).unwrap() {
+        assert_eq!(row.status, RunStatus::Partial);
+    }
+}
+
+#[tokio::test]
+async fn cl12_what_changed_scans_workspace_markdown_and_email_topic_preserves_since() {
+    let env = HarnessEnv::new("cl12");
+    fs::write(env.workspace.join("ws_notes.md"), b"workspace update").unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "since": "today" }).to_string()
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, Vec::new());
+    let rid = rt
+        .start_run(req("What files changed today?", None, AutoApprove::None))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let step_res = events
+        .iter()
+        .find(|e| e.event == "step_result")
+        .expect("step_result expected");
+    let preview_val = &step_res.data["output_preview"];
+    let roots_arr = preview_val["roots"].as_array().unwrap();
+    assert!(roots_arr.iter().any(|r| r == "workspace:/"));
+    let summary = preview_val["summary"].as_str().unwrap();
+    assert!(summary.contains("| File | Modified | Size |"));
+    assert!(summary.contains("workspace:/ws_notes.md"));
+
+    let recipes = load_shipped_recipes();
+    let email_rec = recipes.iter().find(|r| r.id == "email_summarize").unwrap();
+    let pins = pin_planner_slot_values(
+        "Summarize emails from last week about boiler",
+        email_rec,
+        &["downloads".into(), "documents".into()],
+    );
+    assert!(pins.contains_key("since"));
+    assert!(!pins.contains_key("query"));
+}
+
+#[test]
+fn cl13_child_budget_real_usage_and_fallback() {
+    let budget = ChildBudget::new(1000);
+    let spent_real = budget.charge_with_usage(
+        50,
+        "this text is forty-four characters long!!",
+        Some(TokenUsage {
+            prompt_tokens: 50,
+            completion_tokens: 77,
+        }),
+    );
+    assert_eq!(spent_real, 77);
+
+    let spent_fallback = budget.charge_with_usage(20, &"a".repeat(40), None);
+    assert_eq!(spent_fallback, 10);
+    assert_eq!(budget.spent(), 87);
+}

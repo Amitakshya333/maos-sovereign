@@ -9,9 +9,8 @@ use crate::ring::types::{
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sovereign_llm::{CompletionOptions, JsonSchemaResponseFormat};
+use sovereign_llm::{CompletionOptions, JsonSchemaResponseFormat, TokenUsage};
 use sovereign_types::{ChatMessage, ChatRole, ModelRole};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 
@@ -112,9 +111,12 @@ where
             .map_err(RingError::from)?;
         *model_calls += 1;
         let call_tokens = if let Some((child_budget, _)) = spec.budget {
-            child_budget.charge(prompt_tokens, &resp.content)
+            child_budget.charge_with_usage(prompt_tokens, &resp.content, resp.usage)
         } else {
-            estimate_completion_tokens(&resp.content)
+            resp.usage
+                .map(|u| u.completion_tokens)
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| estimate_completion_tokens(&resp.content))
         };
         tokens_spent = tokens_spent.saturating_add(call_tokens);
         if !resp.model.is_empty() {
@@ -150,10 +152,10 @@ pub struct ExtraFillHandles {
     pub require_only_schema_required: bool,
 }
 
-fn append_memory_to_system<'a>(base: &'a str, memory_section: Option<&str>) -> Cow<'a, str> {
-    match memory_section.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(mem) => Cow::Owned(format!("{base}\n\nMemory:\n{mem}")),
-        None => Cow::Borrowed(base),
+fn append_memory_to_user(user_msg: &mut String, memory_section: Option<&str>) {
+    if let Some(mem) = memory_section.map(str::trim).filter(|s| !s.is_empty()) {
+        user_msg.push_str("\n\nMemory:\n");
+        user_msg.push_str(mem);
     }
 }
 
@@ -220,13 +222,13 @@ pub async fn fill_slots(
     } else {
         SYSTEM_SLOTS_OTHER
     };
-    let system = append_memory_to_system(base_system, memory_section);
+    append_memory_to_user(&mut user_msg, memory_section);
 
     call_constrained_json(
         llm,
         ConstrainedSpec {
             schema_name: if pinned_only { "pinned_slots" } else { "slots" },
-            system_prompt: &system,
+            system_prompt: base_system,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: SLOTS_MAX_TOKENS,
@@ -1222,7 +1224,13 @@ fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, St
         let line = match name {
             "cannot_do" => "- cannot_do: use ONLY for any part no other entry can perform; state what cannot be done in `intent`\n".to_owned(),
             "ask_agent" => "- ask_agent: delegate a sub-task to a specialist bot (analyst, engineer, doc-writer, inspector)\n".to_owned(),
-            "search_files" => "- search_files (tool): find files under a folder root (downloads:/, documents:/, desktop:/)\n".to_owned(),
+            "runs_list" => "- runs_list (tool): list active and recent Ring runs/threads for this user\n".to_owned(),
+            "daemon_status" => "- daemon_status (tool): inspect Ring daemon status and configured storage roots\n".to_owned(),
+            "run_cancel" => "- run_cancel (tool): cancel/stop an active or interrupted Ring run owned by the user\n".to_owned(),
+            "run_resume" => "- run_resume (tool): resume an interrupted Ring run owned by the user\n".to_owned(),
+            "telemetry_query" => "- telemetry_query (tool): query scoped operational telemetry and plant metrics\n".to_owned(),
+            "telemetry_record" => "- telemetry_record (tool): record a structured scoped telemetry event or metric\n".to_owned(),
+            "search_files" => "- search_files (tool): find files under folder roots (downloads:/, documents:/, desktop:/, workspace:/)\n".to_owned(),
             "list_dir" => "- list_dir (tool): list entries inside a folder\n".to_owned(),
             "read_document" => "- read_document (tool): read text from a PDF, DOCX, CSV, image, or text file\n".to_owned(),
             "extract_fields" => "- extract_fields (tool): extract ONE shared field per attribute (e.g. invoice_total) across MULTIPLE documents at once in 1 step and deterministically sum/min/max into t1.sum.<field> (prefer over repeated read_document calls; no extra sum step needed)\n".to_owned(),
@@ -1256,7 +1264,8 @@ pub async fn call_plan(
     let options_desc = format_plan_catalogue(&enum_vals, recipe_descriptions);
 
     let mut user_msg = format!(
-        "Allowed `use` entries (prefer a recipe when it fits; combine steps in execution order):\n{options_desc}\nUser prompt: {prompt}"
+        "{}\nAllowed `use` entries (prefer a recipe when it fits; combine steps in execution order):\n{options_desc}\nUser prompt: {prompt}",
+        crate::ring::router::domain_tool_group_index()
     );
     if let Some(extra) = retry_or_replan_context {
         if !extra.trim().is_empty() {
@@ -1264,13 +1273,13 @@ pub async fn call_plan(
             user_msg.push_str(extra);
         }
     }
+    append_memory_to_user(&mut user_msg, memory_section);
 
-    let system = append_memory_to_system(SYSTEM_PLAN, memory_section);
     let (entries, _) = call_constrained_json_with_tokens(
         llm,
         ConstrainedSpec {
             schema_name: "plan",
-            system_prompt: &system,
+            system_prompt: SYSTEM_PLAN,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: PLAN_MAX_TOKENS,
@@ -1591,25 +1600,50 @@ pub async fn call_prose_with_feedback(
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<String> {
-    let mut sys = SYSTEM_PROSE.to_owned();
-    if !facts.is_empty() {
-        sys.push_str("\nAvailable facts (write {{name}} wherever you state one of these values; never type a number yourself):\n");
-        for (k, v) in facts {
-            sys.push_str(&format!("{k} = {v}\n"));
-        }
-    }
+    let (text, _) = call_prose_with_usage(
+        llm,
+        user_prompt,
+        facts,
+        context_text,
+        retry_feedback,
+        delta_tx,
+        model_calls,
+        model_used,
+    )
+    .await?;
+    Ok(text)
+}
 
-    let mut user_msg = if context_text.trim().is_empty() {
-        user_prompt.to_owned()
+#[allow(clippy::too_many_arguments)]
+pub async fn call_prose_with_usage(
+    llm: &dyn AgentLlm,
+    user_prompt: &str,
+    facts: &BTreeMap<String, String>,
+    context_text: &str,
+    retry_feedback: Option<&str>,
+    delta_tx: mpsc::UnboundedSender<String>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<(String, Option<TokenUsage>)> {
+    let mut user_msg = String::new();
+    if !facts.is_empty() {
+        user_msg.push_str("Available facts (write {{name}} wherever you state one of these values; never type a number yourself):\n");
+        for (k, v) in facts {
+            user_msg.push_str(&format!("{k} = {v}\n"));
+        }
+        user_msg.push('\n');
+    }
+    if context_text.trim().is_empty() {
+        user_msg.push_str(user_prompt);
     } else {
-        format!("{context_text}\n\nUser prompt: {user_prompt}")
-    };
+        user_msg.push_str(&format!("{context_text}\n\nUser prompt: {user_prompt}"));
+    }
     if let Some(fb) = retry_feedback.map(str::trim).filter(|s| !s.is_empty()) {
         user_msg.push_str(&format!("\n\nCorrection needed: {fb}"));
     }
 
     let messages = vec![
-        ChatMessage::new(ChatRole::System, sys),
+        ChatMessage::new(ChatRole::System, SYSTEM_PROSE),
         ChatMessage::new(ChatRole::User, user_msg),
     ];
     let opts = CompletionOptions {
@@ -1628,7 +1662,7 @@ pub async fn call_prose_with_feedback(
     if !resp.model.is_empty() {
         *model_used = resp.model;
     }
-    Ok(resp.content)
+    Ok((resp.content, resp.usage))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

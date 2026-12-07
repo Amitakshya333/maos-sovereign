@@ -1,9 +1,10 @@
 use crate::ring::types::{
-    now_utc_rfc3339, AutoApprove, ContactRow, DraftRow, DraftStatus, EmailAttachmentMeta,
-    JournalKind, JournalOpRow, JournalRow, JournalStatus, MemoryItem, OpKind, OpStatus, RingError,
-    RingEvent, RingResult, RunMode, RunRow, RunStatus, VPath,
+    generate_prefixed_id, now_utc_rfc3339, AutoApprove, ContactRow, DraftRow, DraftStatus,
+    EmailAttachmentMeta, InsertTelemetryInput, JournalKind, JournalOpRow, JournalRow,
+    JournalStatus, MemoryItem, OpKind, OpStatus, ProfileEntry, RingError, RingEvent, RingResult,
+    RingThreadDetail, RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, VPath,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -110,6 +111,55 @@ CREATE TABLE ring_drafts (
 );
 "#;
 
+const MIGRATION_2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ring_threads (
+  thread_id         TEXT PRIMARY KEY,
+  user_id           TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  compacted_summary TEXT NOT NULL DEFAULT '',
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ring_threads_user ON ring_threads(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ring_telemetry (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_id   TEXT NOT NULL,
+  user_id    TEXT NOT NULL,
+  source     TEXT NOT NULL,
+  event_time TEXT NOT NULL,
+  metric_key TEXT NOT NULL,
+  metric_val TEXT NOT NULL,
+  tags       TEXT NOT NULL DEFAULT '',
+  summary    TEXT NOT NULL,
+  raw_json   TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ring_telemetry_scope ON ring_telemetry(user_id, scope_id, event_time DESC, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ring_telemetry_fts USING fts5(
+  entry_id UNINDEXED,
+  scope_id UNINDEXED,
+  user_id  UNINDEXED,
+  text,
+  tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS ring_profile (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id       TEXT NOT NULL,
+  category      TEXT NOT NULL,
+  key           TEXT NOT NULL,
+  value         TEXT NOT NULL,
+  source_run_id TEXT NOT NULL DEFAULT '',
+  confidence    REAL NOT NULL DEFAULT 0.5,
+  tainted       INTEGER NOT NULL DEFAULT 0,
+  updated_at    TEXT NOT NULL,
+  UNIQUE (user_id, category, key)
+);
+CREATE INDEX IF NOT EXISTS idx_ring_profile_user ON ring_profile(user_id, tainted, updated_at DESC);
+"#;
+
 pub struct RingStore {
     conn: Mutex<Connection>,
 }
@@ -140,27 +190,43 @@ impl RingStore {
             tx.commit().map_err(sql_err)?;
         }
         // Idempotent column migration for existing ring.sqlite databases from v1.
-        let has_tainted = {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(ring_memory)")
-                .map_err(sql_err)?;
-            let names = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(sql_err)?;
-            let mut found = false;
-            for n in names {
-                if n.map_err(sql_err)? == "tainted" {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_tainted {
-            conn.execute_batch(
-                "ALTER TABLE ring_memory ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0;",
+        ensure_column_exists(
+            &conn,
+            "ring_memory",
+            "tainted",
+            "ALTER TABLE ring_memory ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0;",
+        )?;
+
+        let cur_ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(sql_err)?;
+        if cur_ver < 2 {
+            ensure_column_exists(
+                &conn,
+                "ring_runs",
+                "thread_id",
+                "ALTER TABLE ring_runs ADD COLUMN thread_id TEXT;",
+            )?;
+            ensure_column_exists(
+                &conn,
+                "ring_runs",
+                "turn_index",
+                "ALTER TABLE ring_runs ADD COLUMN turn_index INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            ensure_column_exists(
+                &conn,
+                "ring_runs",
+                "thinking_summary",
+                "ALTER TABLE ring_runs ADD COLUMN thinking_summary TEXT;",
+            )?;
+            let tx = conn.transaction().map_err(sql_err)?;
+            tx.execute_batch(MIGRATION_2_SQL).map_err(sql_err)?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_ring_runs_thread ON ring_runs(user_id, thread_id, turn_index ASC);
+                 PRAGMA user_version = 2;",
             )
             .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
         }
 
         Ok(Self {
@@ -741,8 +807,8 @@ impl RingStore {
     pub fn insert_run(&self, run: &RunRow) -> RingResult<()> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO ring_runs (run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO ring_runs (run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 run.run_id,
                 run.user_id,
@@ -761,16 +827,101 @@ impl RingStore {
                 run.created_at,
                 run.updated_at,
                 run.finished_at,
+                run.thread_id,
+                run.turn_index,
+                run.thinking_summary,
             ],
         )
         .map_err(sql_err)?;
         Ok(())
     }
 
+    pub fn create_or_resolve_thread(
+        &self,
+        user_id: &str,
+        thread_id: Option<&str>,
+        prompt: &str,
+    ) -> RingResult<(String, i64)> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let res = resolve_or_create_thread_tx(&tx, user_id, thread_id, prompt, &now_utc_rfc3339())?;
+        tx.commit().map_err(sql_err)?;
+        Ok(res)
+    }
+
+    /// Atomically resolve/create `thread_id`, enforce single active run per `(user_id, thread_id)`,
+    /// assign sequential `turn_index`, and insert the run row.
+    pub fn insert_run_in_thread_atomic(&self, run: &RunRow) -> RingResult<(String, i64)> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let (tid, turn_index) = resolve_or_create_thread_tx(
+            &tx,
+            &run.user_id,
+            run.thread_id.as_deref(),
+            &run.prompt,
+            &run.created_at,
+        )?;
+        let active: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM ring_runs
+                 WHERE user_id = ?1 AND thread_id = ?2 AND status IN ('running', 'waiting_approval')
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![&run.user_id, &tid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(active_run_id) = active {
+            return Err(RingError::new(
+                "run_active",
+                format!("active run '{active_run_id}' in thread '{tid}'"),
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO ring_runs (run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            params![
+                run.run_id,
+                run.user_id,
+                run.client,
+                run.prompt,
+                run.mode.as_str(),
+                run.auto_approve.as_str(),
+                run.status.as_str(),
+                run.route_kind,
+                run.recipe_id,
+                run.parent_run_id,
+                run.depth as i64,
+                run.plan_json,
+                run.state_json,
+                run.summary,
+                run.created_at,
+                run.updated_at,
+                run.finished_at,
+                &tid,
+                turn_index,
+                run.thinking_summary,
+            ],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "UPDATE ring_threads SET updated_at = ?1 WHERE thread_id = ?2",
+            params![&run.updated_at, &tid],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok((tid, turn_index))
+    }
+
     pub fn get_run(&self, run_id: &str) -> RingResult<Option<RunRow>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary
              FROM ring_runs WHERE run_id = ?1",
             params![run_id],
             row_to_run,
@@ -790,7 +941,7 @@ impl RingStore {
         if let Some(st) = status {
             let mut stmt = conn
                 .prepare(
-                    "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+                    "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary
                      FROM ring_runs WHERE user_id = ?1 AND status = ?2
                      ORDER BY created_at DESC, rowid DESC LIMIT ?3",
                 )
@@ -799,7 +950,7 @@ impl RingStore {
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+                    "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary
                      FROM ring_runs WHERE user_id = ?1
                      ORDER BY created_at DESC, rowid DESC LIMIT ?2",
                 )
@@ -811,7 +962,7 @@ impl RingStore {
     pub fn find_active_run_for_user(&self, user_id: &str) -> RingResult<Option<RunRow>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at
+            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary
              FROM ring_runs
              WHERE user_id = ?1 AND status IN ('running', 'waiting_approval')
              ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -820,6 +971,342 @@ impl RingStore {
         )
         .optional()
         .map_err(sql_err)
+    }
+
+    pub fn find_active_run_in_thread(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+    ) -> RingResult<Option<RunRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary
+             FROM ring_runs
+             WHERE user_id = ?1 AND thread_id = ?2 AND status IN ('running', 'waiting_approval')
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![user_id, thread_id],
+            row_to_run,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn list_threads(&self, user_id: &str, limit: usize) -> RingResult<Vec<RingThreadSummary>> {
+        let conn = self.lock()?;
+        let cap = limit.clamp(1, 100) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
+                        (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
+                        EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status = 'waiting_approval') AS waiting_approval,
+                        (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count
+                 FROM ring_threads t
+                 WHERE t.user_id = ?1
+                 ORDER BY t.updated_at DESC, t.rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id, cap], row_to_thread_summary)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread_detail(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+    ) -> RingResult<Option<RingThreadDetail>> {
+        let conn = self.lock()?;
+        let thread = conn
+            .query_row(
+                "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
+                        (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
+                        EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status = 'waiting_approval') AS waiting_approval,
+                        (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count
+                 FROM ring_threads t
+                 WHERE t.thread_id = ?1",
+                params![thread_id],
+                row_to_thread_summary,
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(thread) = thread else {
+            return Ok(None);
+        };
+        if thread.user_id != user_id {
+            return Err(RingError::policy_denied("thread belongs to another user"));
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, user_id, client, prompt, mode, auto_approve, status, route_kind, recipe_id, parent_run_id, depth, plan_json, state_json, summary, created_at, updated_at, finished_at, thread_id, turn_index, thinking_summary
+                 FROM ring_runs WHERE thread_id = ?1
+                 ORDER BY turn_index ASC, rowid ASC",
+            )
+            .map_err(sql_err)?;
+        let runs = collect_runs(&mut stmt, params![thread_id])?;
+        Ok(Some(RingThreadDetail { thread, runs }))
+    }
+
+    pub fn update_thread_compaction(
+        &self,
+        thread_id: &str,
+        compacted_summary: &str,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        conn.execute(
+            "UPDATE ring_threads SET compacted_summary = ?1, updated_at = ?2 WHERE thread_id = ?3",
+            params![compacted_summary, now, thread_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn update_run_thinking_summary(
+        &self,
+        run_id: &str,
+        thinking_summary: &str,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        let now = now_utc_rfc3339();
+        conn.execute(
+            "UPDATE ring_runs SET thinking_summary = ?1, updated_at = ?2 WHERE run_id = ?3",
+            params![thinking_summary, now, run_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn insert_telemetry(
+        &self,
+        user_id: &str,
+        input: &InsertTelemetryInput,
+    ) -> RingResult<TelemetryEntry> {
+        let scope_id = input.scope_id.trim();
+        let source = input.source.trim();
+        let metric_key = input.metric_key.trim();
+        let metric_val = input.metric_val.trim();
+        let summary = input.summary.trim();
+        if scope_id.is_empty() || source.is_empty() || metric_key.is_empty() || summary.is_empty() {
+            return Err(RingError::invalid_input(
+                "telemetry scope_id, source, metric_key, and summary must be non-empty",
+            ));
+        }
+        let now = now_utc_rfc3339();
+        let event_time = input
+            .event_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now)
+            .to_owned();
+        let tags = input.tags.trim().to_owned();
+        let raw_json = if input.raw_json.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            input.raw_json.trim().to_owned()
+        };
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO ring_telemetry (scope_id, user_id, source, event_time, metric_key, metric_val, tags, summary, raw_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                scope_id,
+                user_id,
+                source,
+                &event_time,
+                metric_key,
+                metric_val,
+                &tags,
+                summary,
+                &raw_json,
+                &now,
+            ],
+        )
+        .map_err(sql_err)?;
+        let id = tx.last_insert_rowid();
+        let fts_text = format!("{source} {metric_key} {metric_val} {tags} {summary}");
+        tx.execute(
+            "INSERT INTO ring_telemetry_fts (entry_id, scope_id, user_id, text) VALUES (?1, ?2, ?3, ?4)",
+            params![id, scope_id, user_id, fts_text],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(TelemetryEntry {
+            id,
+            scope_id: scope_id.to_owned(),
+            user_id: user_id.to_owned(),
+            source: source.to_owned(),
+            event_time,
+            metric_key: metric_key.to_owned(),
+            metric_val: metric_val.to_owned(),
+            tags,
+            summary: summary.to_owned(),
+            raw_json,
+            created_at: now,
+        })
+    }
+
+    pub fn query_telemetry(
+        &self,
+        user_id: &str,
+        scope_id: Option<&str>,
+        query: Option<&str>,
+        metric_key: Option<&str>,
+        limit: usize,
+    ) -> RingResult<Vec<TelemetryEntry>> {
+        let cap = limit.clamp(1, 200) as i64;
+        let norm_scope = scope_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_metric = metric_key.map(str::trim).filter(|s| !s.is_empty());
+        let fts_query = query.and_then(build_safe_fts_query);
+        let conn = self.lock()?;
+
+        if let Some(ref fts) = fts_query {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.scope_id, t.user_id, t.source, t.event_time, t.metric_key, t.metric_val, t.tags, t.summary, t.raw_json, t.created_at
+                     FROM ring_telemetry_fts f
+                     JOIN ring_telemetry t ON t.id = f.entry_id
+                     WHERE ring_telemetry_fts MATCH ?1
+                       AND t.user_id = ?2
+                       AND (?3 IS NULL OR t.scope_id = ?3)
+                       AND (?4 IS NULL OR t.metric_key = ?4)
+                     ORDER BY bm25(ring_telemetry_fts) ASC, t.event_time DESC, t.id DESC
+                     LIMIT ?5",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(
+                    params![fts, user_id, norm_scope, norm_metric, cap],
+                    row_to_telemetry,
+                )
+                .map_err(sql_err)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(sql_err)?);
+            }
+            return Ok(out);
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, scope_id, user_id, source, event_time, metric_key, metric_val, tags, summary, raw_json, created_at
+                 FROM ring_telemetry
+                 WHERE user_id = ?1
+                   AND (?2 IS NULL OR scope_id = ?2)
+                   AND (?3 IS NULL OR metric_key = ?3)
+                 ORDER BY event_time DESC, id DESC
+                 LIMIT ?4",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![user_id, norm_scope, norm_metric, cap],
+                row_to_telemetry,
+            )
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_profile(
+        &self,
+        user_id: &str,
+        category: &str,
+        key: &str,
+        value: &str,
+        source_run_id: &str,
+        confidence: f64,
+        tainted: bool,
+    ) -> RingResult<ProfileEntry> {
+        let category = category.trim();
+        if !matches!(category, "style" | "preference" | "workflow" | "reaction") {
+            return Err(RingError::invalid_input(format!(
+                "invalid profile category '{category}'"
+            )));
+        }
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            return Err(RingError::invalid_input(
+                "profile key and value must be non-empty",
+            ));
+        }
+        let conf = if confidence.is_finite() {
+            confidence.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let now = now_utc_rfc3339();
+        let tainted_i: i64 = i64::from(tainted);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_profile (user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(user_id, category, key) DO UPDATE SET
+               value = excluded.value,
+               source_run_id = excluded.source_run_id,
+               confidence = excluded.confidence,
+               tainted = excluded.tainted,
+               updated_at = excluded.updated_at",
+            params![user_id, category, key, value, source_run_id, conf, tainted_i, now],
+        )
+        .map_err(sql_err)?;
+        conn.query_row(
+            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+             FROM ring_profile WHERE user_id = ?1 AND category = ?2 AND key = ?3",
+            params![user_id, category, key],
+            row_to_profile,
+        )
+        .map_err(sql_err)
+    }
+
+    pub fn list_profile(
+        &self,
+        user_id: &str,
+        include_tainted: bool,
+    ) -> RingResult<Vec<ProfileEntry>> {
+        let conn = self.lock()?;
+        let sql = if include_tainted {
+            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+             FROM ring_profile WHERE user_id = ?1
+             ORDER BY confidence DESC, updated_at DESC, id DESC"
+        } else {
+            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+             FROM ring_profile WHERE user_id = ?1 AND tainted = 0
+             ORDER BY confidence DESC, updated_at DESC, id DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id], row_to_profile)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_profile(&self, user_id: &str, id: i64) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "DELETE FROM ring_profile WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(affected > 0)
     }
 
     pub fn update_run_route(
@@ -1275,7 +1762,151 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         finished_at: row.get(16)?,
+        thread_id: row.get(17)?,
+        turn_index: row.get(18)?,
+        thinking_summary: row.get(19)?,
     })
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    alter_sql: &str,
+) -> RingResult<()> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma).map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sql_err)?;
+    let mut found = false;
+    for r in rows {
+        if r.map_err(sql_err)? == col {
+            found = true;
+            break;
+        }
+    }
+    drop(stmt);
+    if !found {
+        conn.execute_batch(alter_sql).map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn resolve_or_create_thread_tx(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: &str,
+    thread_id: Option<&str>,
+    prompt: &str,
+    now: &str,
+) -> RingResult<(String, i64)> {
+    if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
+                params![tid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        match owner {
+            Some(ref u) if u != user_id => {
+                return Err(RingError::policy_denied("thread belongs to another user"));
+            }
+            Some(_) => {
+                let next_turn: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(turn_index), -1) + 1 FROM ring_runs WHERE thread_id = ?1",
+                        params![tid],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql_err)?;
+                return Ok((tid.to_owned(), next_turn));
+            }
+            None => {
+                return Err(RingError::not_found(
+                    "thread_not_found",
+                    format!("thread '{tid}' not found"),
+                ));
+            }
+        }
+    }
+
+    let tid = generate_prefixed_id("th_", 12);
+    let title: String = prompt.trim().chars().take(72).collect();
+    let title = if title.is_empty() {
+        "New Thread".to_owned()
+    } else {
+        title
+    };
+    tx.execute(
+        "INSERT INTO ring_threads (thread_id, user_id, title, compacted_summary, created_at, updated_at)
+         VALUES (?1, ?2, ?3, '', ?4, ?4)",
+        params![&tid, user_id, title, now],
+    )
+    .map_err(sql_err)?;
+    Ok((tid, 0))
+}
+
+fn row_to_thread_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RingThreadSummary> {
+    let waiting_i: i64 = row.get(7)?;
+    let count_i: i64 = row.get(8)?;
+    Ok(RingThreadSummary {
+        thread_id: row.get(0)?,
+        user_id: row.get(1)?,
+        title: row.get(2)?,
+        compacted_summary: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        active_run_id: row.get(6)?,
+        waiting_approval: waiting_i != 0,
+        run_count: count_i.max(0) as usize,
+    })
+}
+
+fn row_to_telemetry(row: &rusqlite::Row<'_>) -> rusqlite::Result<TelemetryEntry> {
+    Ok(TelemetryEntry {
+        id: row.get(0)?,
+        scope_id: row.get(1)?,
+        user_id: row.get(2)?,
+        source: row.get(3)?,
+        event_time: row.get(4)?,
+        metric_key: row.get(5)?,
+        metric_val: row.get(6)?,
+        tags: row.get(7)?,
+        summary: row.get(8)?,
+        raw_json: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileEntry> {
+    let tainted_i: i64 = row.get(6)?;
+    Ok(ProfileEntry {
+        id: row.get(0)?,
+        category: row.get(1)?,
+        key: row.get(2)?,
+        value: row.get(3)?,
+        source_run_id: row.get(4)?,
+        confidence: row.get(5)?,
+        tainted: tainted_i != 0,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn build_safe_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/')
+        .map(str::trim)
+        .filter(|t| t.len() >= 2)
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .take(8)
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" OR "))
+    }
 }
 
 fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {

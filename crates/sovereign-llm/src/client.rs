@@ -58,12 +58,22 @@ pub struct CompletionOptions {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompletionResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub model: String,
     pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +97,7 @@ pub struct OpenAiSseAssembler {
     slots: BTreeMap<usize, ToolCallSlot>,
     model: Option<String>,
     finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
     saw_chunk: bool,
 }
 
@@ -102,6 +113,12 @@ impl OpenAiSseAssembler {
         self.saw_chunk = true;
         if let Some(m) = chunk.model.filter(|s| !s.trim().is_empty()) {
             self.model = Some(m);
+        }
+        if let Some(u) = chunk.usage {
+            self.usage = Some(TokenUsage {
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+            });
         }
 
         let mut emitted = None;
@@ -184,6 +201,7 @@ impl OpenAiSseAssembler {
             tool_calls,
             model: self.model.unwrap_or_else(|| default_model.to_owned()),
             finish_reason: self.finish_reason,
+            usage: self.usage,
         })
     }
 }
@@ -241,6 +259,9 @@ impl OpenAiCompatClient {
             "messages": encoded_messages,
             "stream": stream,
         });
+        if stream {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
         if cache_prompt {
             body["cache_prompt"] = serde_json::json!(true);
         }
@@ -473,6 +494,10 @@ pub fn parse_non_stream_completion(
         tool_calls,
         model,
         finish_reason: choice.finish_reason,
+        usage: raw.usage.map(|u| TokenUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+        }),
     })
 }
 
@@ -554,10 +579,20 @@ fn map_reqwest_err(err: reqwest::Error) -> SovereignError {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawUsage {
+    #[serde(default)]
+    prompt_tokens: u32,
+    #[serde(default)]
+    completion_tokens: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawStreamChunk {
     model: Option<String>,
     #[serde(default)]
     choices: Vec<RawStreamChoice>,
+    #[serde(default)]
+    usage: Option<RawUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -848,6 +883,8 @@ struct RawCompletionResponse {
     model: Option<String>,
     #[serde(default)]
     choices: Vec<RawCompletionChoice>,
+    #[serde(default)]
+    usage: Option<RawUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -876,4 +913,48 @@ struct RawCompletionToolFunction {
     name: String,
     #[serde(default)]
     arguments: String,
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn completion_response_parses_usage_non_stream_and_sse() {
+        let non_stream = br#"{
+            "model": "qwen2.5-7b-instruct",
+            "choices": [{"finish_reason": "stop", "message": {"content": "hello", "tool_calls": []}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 18}
+        }"#;
+        let parsed = parse_non_stream_completion(non_stream, "fallback").unwrap();
+        assert_eq!(
+            parsed.usage,
+            Some(TokenUsage {
+                prompt_tokens: 120,
+                completion_tokens: 18
+            })
+        );
+
+        let mut sse = OpenAiSseAssembler::default();
+        assert_eq!(
+            sse.push_payload(r#"{"choices":[{"delta":{"content":"hi"}}]}"#)
+                .unwrap(),
+            Some("hi".to_owned())
+        );
+        assert_eq!(
+            sse.push_payload(
+                r#"{"choices":[{"finish_reason":"stop","delta":{}}],"usage":{"prompt_tokens":55,"completion_tokens":9}}"#
+            )
+            .unwrap(),
+            None
+        );
+        let streamed = sse.finish("fallback").unwrap();
+        assert_eq!(
+            streamed.usage,
+            Some(TokenUsage {
+                prompt_tokens: 55,
+                completion_tokens: 9
+            })
+        );
+    }
 }
