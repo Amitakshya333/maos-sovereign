@@ -201,12 +201,14 @@ async fn path_confinement_rejects_traversal_unc_drives_ads_and_external_images()
                 }],
                 model: "mock-coder".into(),
                 finish_reason: Some("tool_calls".into()),
+                usage: None,
             },
             CompletionResponse {
                 content: format!("blocked-{idx}"),
                 tool_calls: Vec::new(),
                 model: "mock-coder".into(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             },
         ];
         let llm = ScriptedLlm::from_responses(responses);
@@ -259,12 +261,14 @@ async fn path_confinement_rejects_traversal_unc_drives_ads_and_external_images()
             }],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "docx rejected cleanly".into(),
             tool_calls: Vec::new(),
             model: "mock-coder".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
     let approvals = Arc::new(ApprovalHub::new());
@@ -334,6 +338,7 @@ async fn agent_loop_runs_kb_verify_write_and_xlsx_with_approvals_and_audit() {
             ],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -367,12 +372,14 @@ async fn agent_loop_runs_kb_verify_write_and_xlsx_with_approvals_and_audit() {
             ],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Completed P-12 summary note and XLSX deliverable.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -463,6 +470,7 @@ async fn approval_denial_and_timeout_block_execution_and_audit() {
         }],
         model: "mock".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     }]);
     let approvals = Arc::new(ApprovalHub::new());
     let approvals_responder = Arc::clone(&approvals);
@@ -500,6 +508,7 @@ async fn approval_denial_and_timeout_block_execution_and_audit() {
         }],
         model: "mock".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     }]);
     let mut cfg = AgentRunConfig::new(AgentPersona::default(), "Write timedout.txt");
     cfg.approval_timeout = Duration::from_millis(40);
@@ -547,6 +556,7 @@ async fn sse_disconnect_cancels_wait_during_approval_and_slow_llm() {
         }],
         model: "mock".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     }]);
     let cancel = CancelSignal::new();
     let cancel_trigger = cancel.clone();
@@ -579,6 +589,7 @@ async fn sse_disconnect_cancels_wait_during_approval_and_slow_llm() {
             tool_calls: Vec::new(),
             model: "mock".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     )]);
     let cancel2 = CancelSignal::new();
@@ -684,6 +695,7 @@ async fn enforces_8_step_limit_allowlist_unknown_tool_and_restart_refusal() {
             tool_calls: vec![tc],
             model: "qwen2.5-vl-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         });
     }
     let llm_loop = ScriptedLlm::from_responses(steps);
@@ -766,12 +778,14 @@ async fn run_sandbox_uses_isolated_scratch_stages_readonly_inputs_and_collects_o
             }],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "sandbox finished".into(),
             tool_calls: Vec::new(),
             model: "mock-coder".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -861,12 +875,14 @@ async fn run_sandbox_uses_isolated_scratch_stages_readonly_inputs_and_collects_o
                 tool_calls: vec![bad_call],
                 model: "mock-coder".into(),
                 finish_reason: Some("tool_calls".into()),
+                usage: None,
             },
             CompletionResponse {
                 content: "blocked".into(),
                 tool_calls: Vec::new(),
                 model: "mock-coder".into(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             },
         ]);
         let ap2 = Arc::new(ApprovalHub::new());
@@ -968,6 +984,7 @@ async fn agent_tools_deny_reading_or_writing_protected_data_dir_and_tokens() {
             ],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -981,12 +998,14 @@ async fn agent_tools_deny_reading_or_writing_protected_data_dir_and_tokens() {
             }],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Blocked access to protected runtime data.".into(),
             tool_calls: Vec::new(),
             model: "mock-coder".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -1084,6 +1103,7 @@ async fn context_budget_caps_kb_and_read_outputs_and_prunes_oldest_turns_across_
         }],
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     });
     for step_idx in 1..7usize {
         responses.push(CompletionResponse {
@@ -1095,6 +1115,7 @@ async fn context_budget_caps_kb_and_read_outputs_and_prunes_oldest_turns_across_
             }],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         });
     }
     responses.push(CompletionResponse {
@@ -1102,6 +1123,7 @@ async fn context_budget_caps_kb_and_read_outputs_and_prunes_oldest_turns_across_
         tool_calls: Vec::new(),
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     });
 
     let llm = ScriptedLlm::from_responses(responses);
@@ -1217,6 +1239,7 @@ async fn make_docx_and_pptx_auto_ground_sources_from_kb_search_hits() {
             }],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -1247,12 +1270,14 @@ async fn make_docx_and_pptx_auto_ground_sources_from_kb_search_hits() {
             ],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Generated memo and deck with grounded citations.".into(),
             tool_calls: Vec::new(),
             model: "mock-coder".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ];
 
@@ -1378,6 +1403,7 @@ async fn audit_failure_aborts_consequential_tool_execution_fail_closed() {
         }],
         model: "mock-coder".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     }]);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1554,6 +1580,7 @@ async fn r6_r9_full_request_budget_with_schemas_and_duplicate_deliverable_guard(
             }],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         });
     }
     let docx_args = serde_json::json!({
@@ -1570,6 +1597,7 @@ async fn r6_r9_full_request_budget_with_schemas_and_duplicate_deliverable_guard(
         }],
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     });
     // Step 8 echoes the identical deliverable tool call again alongside final prose -> must be dropped!
     responses.push(CompletionResponse {
@@ -1581,6 +1609,7 @@ async fn r6_r9_full_request_budget_with_schemas_and_duplicate_deliverable_guard(
         }],
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     });
 
     let llm = Arc::new(CapturingLlm {
@@ -1660,6 +1689,7 @@ async fn deliverable_nudge_prompts_up_to_twice_when_prose_skips_requested_tool()
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -1674,12 +1704,14 @@ async fn deliverable_nudge_prompts_up_to_twice_when_prose_skips_requested_tool()
             }],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Generated nudged_memo.docx.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -1726,24 +1758,28 @@ async fn deliverable_nudge_prompts_up_to_twice_when_prose_skips_requested_tool()
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Plain prose turn 2.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Plain prose turn 3.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Unreachable turn 4.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
     let (tx2, mut rx2) = mpsc::unbounded_channel();
@@ -1792,18 +1828,21 @@ async fn deliverable_nudge_complies_on_second_nudge_and_caps_at_two() {
             }],
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Draft memo in prose instead of calling make_docx.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Second prose response ignoring the first deliverable nudge.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -1821,12 +1860,14 @@ async fn deliverable_nudge_complies_on_second_nudge_and_caps_at_two() {
             }],
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Created p12_second_nudge_memo.docx after second nudge.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -1896,24 +1937,28 @@ async fn deliverable_nudge_complies_on_second_nudge_and_caps_at_two() {
                 tool_calls: Vec::new(),
                 model: "qwen2.5-7b-instruct".into(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             },
             CompletionResponse {
                 content: "Ignored first nudge.".into(),
                 tool_calls: Vec::new(),
                 model: "qwen2.5-7b-instruct".into(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             },
             CompletionResponse {
                 content: "Ignored second nudge.".into(),
                 tool_calls: Vec::new(),
                 model: "qwen2.5-7b-instruct".into(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             },
             CompletionResponse {
                 content: "Must never reach turn 4.".into(),
                 tool_calls: Vec::new(),
                 model: "qwen2.5-7b-instruct".into(),
                 finish_reason: Some("stop".into()),
+                usage: None,
             },
         ]);
         let (tx_cap, mut rx_cap) = mpsc::unbounded_channel();
@@ -1969,6 +2014,7 @@ async fn kb_search_nudge_prompts_once_when_explicitly_requested_tool_skipped() {
             tool_calls: Vec::new(),
             model: "qwen2.5-vl-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -1979,12 +2025,14 @@ async fn kb_search_nudge_prompts_once_when_explicitly_requested_tool_skipped() {
             }],
             model: "qwen2.5-vl-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Confirmed requires_review is true on pump_p12_inspection_scan.png.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-vl-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2044,13 +2092,13 @@ async fn loop_recovers_after_failed_docx_schema_and_malformed_streamed_pptx_json
                 }),
             }],
             model: "qwen2.5-7b-instruct".into(),
-            finish_reason: Some("tool_calls".into()),
+            finish_reason: Some("tool_calls".into()), usage: None,
         }),
         ScriptStep::Respond(CompletionResponse {
             content: "Created Supervisor Brief deck.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-7b-instruct".into(),
-            finish_reason: Some("stop".into()),
+            finish_reason: Some("stop".into()), usage: None,
         }),
     ]);
 
@@ -2094,12 +2142,14 @@ async fn loop_recovers_after_failed_docx_schema_and_malformed_streamed_pptx_json
             }],
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "### Memo draft in prose instead of calling make_docx.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
         CompletionResponse {
             content: String::new(),
@@ -2113,12 +2163,14 @@ async fn loop_recovers_after_failed_docx_schema_and_malformed_streamed_pptx_json
             }],
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Generated p12_memo.docx.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-7b-instruct".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -2270,12 +2322,14 @@ async fn agent_loop_never_offers_or_approves_unrequested_doc_tool_on_01_p12_kb()
             ],
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "Pump P-12 warning threshold is 4.5 mm/s and critical is 7.1 mm/s.".into(),
             tool_calls: Vec::new(),
             model: "qwen2.5-coder-7b".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -2355,6 +2409,7 @@ async fn approval_hub_cleans_up_pending_if_audit_fails_at_approval_request() {
         }],
         model: "mock-coder".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     }]);
 
     let approvals = Arc::new(ApprovalHub::new());
@@ -2412,12 +2467,14 @@ async fn run_sandbox_cleans_up_scratch_dir_on_staging_failure() {
             }],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "staging failed".into(),
             tool_calls: Vec::new(),
             model: "mock-coder".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -2497,12 +2554,14 @@ async fn verify_calculation_rejects_oversized_csv_file_over_10_mib() {
             }],
             model: "mock-coder".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "csv too large".into(),
             tool_calls: Vec::new(),
             model: "mock-coder".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 
@@ -2559,12 +2618,14 @@ async fn legacy_write_file_flags_exists_and_refuses_silent_overwrite() {
             }],
             model: "mock".into(),
             finish_reason: Some("tool_calls".into()),
+            usage: None,
         },
         CompletionResponse {
             content: "could not overwrite existing file".into(),
             tool_calls: Vec::new(),
             model: "mock".into(),
             finish_reason: Some("stop".into()),
+            usage: None,
         },
     ]);
 

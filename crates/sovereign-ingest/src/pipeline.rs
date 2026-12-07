@@ -2,7 +2,9 @@ use crate::pdf::{PdfExtractor, DEFAULT_SPARSE_TEXT_THRESHOLD};
 use crate::temp::TempWorkDir;
 use crate::vlm::{classify_drawing, format_vlm_kb_text, tile_and_describe_drawing};
 use serde::{Deserialize, Serialize};
-use sovereign_types::{KbDocInput, KbStore, OcrEngine, Result, SovereignError, VisionClient};
+use sovereign_types::{
+    KbDocInput, KbHit, KbStore, OcrEngine, Result, SovereignError, VisionClient,
+};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -210,6 +212,17 @@ impl IngestPipeline {
                 path.display()
             )))
         }
+    }
+
+    /// Ingest either a single file or directory via a custom [`KbDocInput`] sink closure,
+    /// enabling callers (such as scoped telemetry/KB writers) to attach metadata without changing
+    /// [`KbStore`].
+    pub async fn ingest_path_with<F>(&self, path: &Path, ingest_fn: F) -> Result<IngestReport>
+    where
+        F: Fn(&KbDocInput) -> Result<String> + Send + Sync,
+    {
+        let adapter = FnKbStore { ingest_fn };
+        self.ingest_path(path, &adapter).await
     }
 
     /// Recursively ingest all supported files under `dir`.
@@ -695,4 +708,56 @@ fn relative_source_path(root: &Path, file: &Path) -> PathBuf {
 
 fn format_logical_source(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+struct FnKbStore<F> {
+    ingest_fn: F,
+}
+
+impl<F> KbStore for FnKbStore<F>
+where
+    F: Fn(&KbDocInput) -> Result<String> + Send + Sync,
+{
+    fn ingest_text(&self, doc: &KbDocInput) -> Result<String> {
+        (self.ingest_fn)(doc)
+    }
+
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<KbHit>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod scoped_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ingest_path_with_forwards_docs_to_custom_sink() {
+        let tmp = std::env::temp_dir().join(format!("maos_ingest_scoped_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("telemetry_sample.json");
+        std::fs::write(&file, r#"{"metric":"rms","value":4.8}"#).unwrap();
+
+        let kb = sovereign_kb::SqliteKbStore::open_in_memory().unwrap();
+        let pipeline = IngestPipeline::new();
+        let report = pipeline
+            .ingest_path_with(&file, |doc| {
+                kb.ingest_scoped_text(doc, "plant_a", Some("2026-12-07T10:00:00Z"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.ingested_docs, 1);
+        assert_eq!(
+            kb.search_scoped("rms", Some("plant_a"), None, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(kb
+            .search_scoped("rms", Some("plant_b"), None, 5)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

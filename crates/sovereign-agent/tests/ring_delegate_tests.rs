@@ -215,6 +215,7 @@ fn default_req(prompt: &str) -> StartRun {
         auto_approve: AutoApprove::None,
         user_id: "local:test".to_owned(),
         client: "cli".to_owned(),
+        thread_id: None,
     }
 }
 

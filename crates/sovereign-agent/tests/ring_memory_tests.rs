@@ -149,6 +149,7 @@ fn start_req(prompt: &str) -> StartRun {
         auto_approve: AutoApprove::Safe,
         user_id: "local:user".to_owned(),
         client: "cli".to_owned(),
+        thread_id: None,
     }
 }
 
@@ -536,10 +537,20 @@ async fn project_folder_memory_sets_dest_default() {
         .iter()
         .find(|m| m.role == ChatRole::System)
         .expect("system message present");
+    let user_msg = reqs[0]
+        .messages
+        .iter()
+        .find(|m| m.role == ChatRole::User)
+        .expect("user message present");
     assert!(
-        sys_msg.content.contains("Memory:") && sys_msg.content.contains("desktop:/Clients/Alpha"),
-        "retrieved memory should be placed in system message under Memory heading, got: {}",
+        !sys_msg.content.contains("Memory:"),
+        "system prompt must stay static for KV cache hits, got: {}",
         sys_msg.content
+    );
+    assert!(
+        user_msg.content.contains("Memory:") && user_msg.content.contains("desktop:/Clients/Alpha"),
+        "retrieved memory should be placed in trailing user message under Memory heading, got: {}",
+        user_msg.content
     );
 }
 

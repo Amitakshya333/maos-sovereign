@@ -282,6 +282,7 @@ fn default_req(prompt: &str) -> StartRun {
         auto_approve: AutoApprove::None,
         user_id: "local:test".to_owned(),
         client: "cli".to_owned(),
+        thread_id: None,
     }
 }
 
@@ -1854,6 +1855,9 @@ async fn email_send_rejects_draft_owned_by_another_run() {
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 finished_at: None,
+                thread_id: None,
+                turn_index: 0,
+                thinking_summary: None,
             })
             .unwrap();
     }
@@ -1935,6 +1939,9 @@ fn draft_status_sending_blocks_cancel_and_startup_marks_failed() {
             created_at: now.clone(),
             updated_at: now.clone(),
             finished_at: None,
+            thread_id: None,
+            turn_index: 0,
+            thinking_summary: None,
         })
         .unwrap();
     env.store

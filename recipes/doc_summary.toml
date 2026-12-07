@@ -7,6 +7,7 @@ priority = 55
 [match]
 any = [
   '\b(summarize|summarise|summary|key\s+points)\b.*\b(document|doc|pdf|docx|report|notes?|minutes|contract|file)\b',
+  '\b(summarize|summarise|read|explain)\b.*\.(pdf|docx?|txt|md)\b',
 ]
 all = []
 none = ['\b(email|mail|thread|messages?|weekly\s+report|send)\b']

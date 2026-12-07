@@ -70,6 +70,7 @@ impl AgentLlm for ScriptedLlm {
             tool_calls: Vec::new(),
             model: "scripted-7b".to_owned(),
             finish_reason: Some("stop".to_owned()),
+            usage: None,
         })
     }
 }

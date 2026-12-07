@@ -35,6 +35,7 @@ id = "trash"
 tool = "trash_files"
 title = "Move duplicate copies to quarantine"
 args = { files = "{{steps.scan.extras}}", reason = "duplicate file cleanup" }
+only_when_nonempty = "steps.scan.extras"
 
 [finish]
 summary = "Moved {{steps.trash.applied}} duplicate file(s) to quarantine."

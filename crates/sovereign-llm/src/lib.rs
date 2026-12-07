@@ -11,7 +11,8 @@ pub mod vram;
 
 pub use client::{
     parse_non_stream_completion, CompletionOptions, CompletionResponse, JsonSchemaResponseFormat,
-    OpenAiCompatClient, OpenAiSseAssembler, StreamChunk, ToolDefinition, ToolFunctionDef,
+    OpenAiCompatClient, OpenAiSseAssembler, StreamChunk, TokenUsage, ToolDefinition,
+    ToolFunctionDef,
 };
 pub use config::{
     compute_file_sha256_chunked, CachedHashRecord, LlmRuntimeConfig, ModelEntry, ModelRegistry,

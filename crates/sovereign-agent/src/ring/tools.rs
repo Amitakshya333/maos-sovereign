@@ -20,8 +20,9 @@ use crate::ring::store::RingStore;
 use crate::ring::types::{
     format_compact_number, now_utc_rfc3339, ConflictPolicy, ContactRecord, ContactRow, DraftId,
     DraftRow, DraftStatus, Effect, EmailAttachmentMeta, FileMeta, FileRecord, FileRef,
-    MailSummaryRecord, PlanPins, RingError, RingResult, SearchQuery, SearchSort, StoredCell,
-    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, UndoPreview, VPath,
+    InsertTelemetryInput, MailSummaryRecord, PlanPins, RingError, RingResult, RunStatus,
+    SearchQuery, SearchSort, StoredCell, StoredTable, TableCellValue, Taint, TaintLevel,
+    TaintSource, UndoPreview, VPath,
 };
 use crate::ring::verify::{check_numerals, substitute_facts, VerifierReport};
 use crate::tools::{execute_tool_call_with_evidence, ToolDependencies, MAX_TOOL_OUTPUT_BYTES};
@@ -269,6 +270,12 @@ pub struct ToolRunCtx<'a> {
     pub user_id: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunControlKind {
+    Cancel,
+    Resume,
+}
+
 #[derive(Debug, Clone)]
 pub enum PreparedAction {
     Batch {
@@ -297,6 +304,14 @@ pub enum PreparedAction {
         key: String,
         value: String,
         tainted: bool,
+    },
+    TelemetryRecord {
+        input: InsertTelemetryInput,
+    },
+    RunControl {
+        kind: RunControlKind,
+        target_run_id: String,
+        reason: Option<String>,
     },
 }
 
@@ -454,6 +469,36 @@ pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
         effect: Effect::Artifact,
         schema: schema_make_pptx,
     },
+    RingToolSpec {
+        name: "runs_list",
+        effect: Effect::Read,
+        schema: schema_runs_list,
+    },
+    RingToolSpec {
+        name: "daemon_status",
+        effect: Effect::Read,
+        schema: schema_daemon_status,
+    },
+    RingToolSpec {
+        name: "run_cancel",
+        effect: Effect::Meta,
+        schema: schema_run_cancel,
+    },
+    RingToolSpec {
+        name: "run_resume",
+        effect: Effect::Meta,
+        schema: schema_run_resume,
+    },
+    RingToolSpec {
+        name: "telemetry_query",
+        effect: Effect::Read,
+        schema: schema_telemetry_query,
+    },
+    RingToolSpec {
+        name: "telemetry_record",
+        effect: Effect::Meta,
+        schema: schema_telemetry_record,
+    },
 ];
 
 pub fn find_tool(name: &str) -> Option<&'static RingToolSpec> {
@@ -495,7 +540,8 @@ fn schema_list_dir(_ctx: &SchemaCtx) -> Value {
         "required": ["path"],
         "additionalProperties": false,
         "properties": {
-            "path": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or documents:/logs" },
+            "path": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or workspace:/" },
+            "roots": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
             "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
             "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
         }
@@ -508,7 +554,8 @@ fn schema_search_files(_ctx: &SchemaCtx) -> Value {
         "required": ["root"],
         "additionalProperties": false,
         "properties": {
-            "root": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or documents:/logs" },
+            "root": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or workspace:/" },
+            "roots": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
             "name_glob": { "type": "string", "maxLength": 80 },
             "name_contains": { "type": "string", "maxLength": 80 },
             "content_query": { "type": "string", "maxLength": 120 },
@@ -990,7 +1037,10 @@ fn schema_make_pptx(_ctx: &SchemaCtx) -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListDirArgs {
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    roots: Vec<String>,
     #[serde(default = "default_depth")]
     depth: u8,
     #[serde(default = "default_limit")]
@@ -1204,6 +1254,12 @@ pub async fn preview_with_extract(
         "kb_search" | "verify_calculation" | "make_xlsx" | "make_docx" | "make_pptx" => {
             preview_reused_tool(name, args, ctx, doc_ctx).await
         }
+        "runs_list" => preview_runs_list(args, ctx).await,
+        "daemon_status" => preview_daemon_status(args, ctx).await,
+        "run_cancel" => preview_run_control(args, ctx, RunControlKind::Cancel).await,
+        "run_resume" => preview_run_control(args, ctx, RunControlKind::Resume).await,
+        "telemetry_query" => preview_telemetry_query(args, ctx).await,
+        "telemetry_record" => preview_telemetry_record(args, ctx).await,
         "ask_agent" => Err(RingError::internal(
             "ask_agent must be dispatched through RingRuntime delegation",
         )),
@@ -1417,6 +1473,14 @@ pub async fn apply_with_artifacts(
                 "value": value,
             }))
         }
+        ("telemetry_record", PreparedAction::TelemetryRecord { input }) => {
+            let entry = ctx.store.insert_telemetry(ctx.user_id, &input)?;
+            Ok(json!({
+                "ok": true,
+                "entry": entry,
+                "summary": format!("Recorded telemetry metric '{}={}' in scope '{}'.", entry.metric_key, entry.metric_val, entry.scope_id),
+            }))
+        }
         _ => Err(RingError::invalid_input(format!(
             "mismatched tool '{name}' and prepared action"
         ))),
@@ -1426,46 +1490,58 @@ pub async fn apply_with_artifacts(
 async fn preview_list_dir(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
     let parsed: ListDirArgs =
         serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
-    let vp = ctx.roots.parse(&parsed.path)?;
-    if !ctx.pins.source_root.is_empty()
-        && !ctx
-            .pins
-            .source_root
-            .iter()
-            .chain(ctx.pins.dest_root.iter())
-            .any(|p| vpath_matches_pin(&vp, p))
-    {
-        return Err(RingError::pin_violation(format!(
-            "source '{vp}' is outside pinned source_root"
-        )));
-    }
+    let targets = collect_requested_vpaths(ctx.roots, parsed.path.as_deref(), &parsed.roots)?;
     let depth = parsed.depth.clamp(1, 3);
     let limit = parsed.limit.clamp(1, 200);
-    let mut entries = match ctx.host.stat(&vp).await? {
-        None => Vec::new(),
-        Some(_) => ctx.host.list(&vp, depth, limit + 1).await?,
-    };
-    let truncated = entries.len() > limit;
-    if truncated {
-        entries.truncate(limit);
+    let mut all_entries: Vec<FileMeta> = Vec::new();
+    let mut taint_added = Vec::new();
+    let mut truncated = false;
+
+    for vp in &targets {
+        if !ctx.pins.source_root.is_empty()
+            && !ctx
+                .pins
+                .source_root
+                .iter()
+                .chain(ctx.pins.dest_root.iter())
+                .any(|p| vpath_matches_pin(vp, p))
+        {
+            return Err(RingError::pin_violation(format!(
+                "source '{vp}' is outside pinned source_root"
+            )));
+        }
+        let entries = match ctx.host.stat(vp).await? {
+            None => Vec::new(),
+            Some(_) => ctx.host.list(vp, depth, limit + 1).await?,
+        };
+        if all_entries.len() + entries.len() > limit {
+            truncated = true;
+        }
+        for m in entries {
+            if all_entries.len() < limit {
+                all_entries.push(m);
+            }
+        }
+        taint_added.push(Taint {
+            level: TaintLevel::Names,
+            source: TaintSource::File,
+            source_ref: vp.as_str().to_owned(),
+            step_id: ctx.step_id.to_owned(),
+        });
     }
 
-    let records: Vec<FileRecord> = entries
+    let records: Vec<FileRecord> = all_entries
         .into_iter()
         .map(|m| ctx.schema_ctx.register_file(m))
         .collect();
-
-    let taint_added = vec![Taint {
-        level: TaintLevel::Names,
-        source: TaintSource::File,
-        source_ref: vp.as_str().to_owned(),
-        step_id: ctx.step_id.to_owned(),
-    }];
+    let primary_path = targets[0].clone();
+    let scanned_roots: Vec<&str> = targets.iter().map(|v| v.as_str()).collect();
 
     Ok(PreviewOutcome::Result {
         value: json!({
             "ok": true,
-            "path": vp,
+            "path": primary_path,
+            "scanned_roots": scanned_roots,
             "entries": records,
             "truncated": truncated,
         }),
@@ -1477,7 +1553,10 @@ async fn preview_search_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResu
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RawSearchArgs {
-        root: String,
+        #[serde(default)]
+        root: Option<String>,
+        #[serde(default)]
+        roots: Vec<String>,
         #[serde(default)]
         name_glob: Option<String>,
         #[serde(default)]
@@ -1507,68 +1586,119 @@ async fn preview_search_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResu
 
     let parsed: RawSearchArgs =
         serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
-    let root_vp = ctx.roots.parse(&parsed.root)?;
-    if !ctx.pins.source_root.is_empty()
-        && !ctx
-            .pins
-            .source_root
-            .iter()
-            .any(|p| vpath_matches_pin(&root_vp, p))
-    {
-        return Err(RingError::pin_violation(format!(
-            "source '{root_vp}' is outside pinned source_root"
-        )));
-    }
+    let targets = collect_requested_vpaths(ctx.roots, parsed.root.as_deref(), &parsed.roots)?;
     let has_content_query = parsed
         .content_query
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let limit = parsed.limit.clamp(1, 200);
+    let mut collected_files: Vec<FileMeta> = Vec::new();
+    let mut total_scanned = 0u64;
+    let mut any_truncated = false;
+    let mut taint_added = Vec::new();
 
-    let query = SearchQuery {
-        root: root_vp.clone(),
-        name_glob: parsed.name_glob,
-        name_contains: parsed.name_contains,
-        content_query: parsed.content_query,
-        types: parsed.types,
-        modified_after: parsed.modified_after,
-        modified_before: parsed.modified_before,
-        min_size_kb: parsed.min_size_kb,
-        max_size_kb: parsed.max_size_kb,
-        recursive: parsed.recursive,
-        sort: parsed.sort,
-        limit: parsed.limit.clamp(1, 200),
-    };
+    for root_vp in &targets {
+        if !ctx.pins.source_root.is_empty()
+            && !ctx
+                .pins
+                .source_root
+                .iter()
+                .any(|p| vpath_matches_pin(root_vp, p))
+        {
+            return Err(RingError::pin_violation(format!(
+                "source '{root_vp}' is outside pinned source_root"
+            )));
+        }
+        let query = SearchQuery {
+            root: root_vp.clone(),
+            name_glob: parsed.name_glob.clone(),
+            name_contains: parsed.name_contains.clone(),
+            content_query: parsed.content_query.clone(),
+            types: parsed.types.clone(),
+            modified_after: parsed.modified_after.clone(),
+            modified_before: parsed.modified_before.clone(),
+            min_size_kb: parsed.min_size_kb,
+            max_size_kb: parsed.max_size_kb,
+            recursive: parsed.recursive,
+            sort: parsed.sort,
+            limit,
+        };
+        let outcome = ctx.host.search(&query).await?;
+        total_scanned = total_scanned.saturating_add(outcome.scanned as u64);
+        any_truncated |= outcome.truncated;
+        collected_files.extend(outcome.files);
+        taint_added.push(Taint {
+            level: if has_content_query {
+                TaintLevel::Content
+            } else {
+                TaintLevel::Names
+            },
+            source: TaintSource::File,
+            source_ref: root_vp.as_str().to_owned(),
+            step_id: ctx.step_id.to_owned(),
+        });
+    }
 
-    let outcome = ctx.host.search(&query).await?;
-    let files: Vec<FileRecord> = outcome
-        .files
+    if collected_files.len() > limit {
+        any_truncated = true;
+        collected_files.truncate(limit);
+    }
+    let files: Vec<FileRecord> = collected_files
         .into_iter()
         .map(|m| ctx.schema_ctx.register_file(m))
         .collect();
     let count = files.len();
-
-    let taint_added = vec![Taint {
-        level: if has_content_query {
-            TaintLevel::Content
-        } else {
-            TaintLevel::Names
-        },
-        source: TaintSource::File,
-        source_ref: root_vp.as_str().to_owned(),
-        step_id: ctx.step_id.to_owned(),
-    }];
+    let scanned_roots: Vec<&str> = targets.iter().map(|v| v.as_str()).collect();
 
     Ok(PreviewOutcome::Result {
         value: json!({
             "ok": true,
             "files": files,
             "count": count,
-            "truncated": outcome.truncated,
-            "scanned": outcome.scanned,
+            "scanned_roots": scanned_roots,
+            "truncated": any_truncated,
+            "scanned": total_scanned,
         }),
         taint_added,
     })
+}
+
+fn collect_requested_vpaths(
+    roots: &RingRoots,
+    primary: Option<&str>,
+    extra: &[String],
+) -> RingResult<Vec<VPath>> {
+    let mut raw_list: Vec<String> = Vec::new();
+    for item in extra {
+        let t = item.trim();
+        if !t.is_empty() && !raw_list.iter().any(|x| x == t) {
+            raw_list.push(t.to_owned());
+        }
+    }
+    if raw_list.is_empty() {
+        if let Some(p) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+            raw_list.push(p.to_owned());
+        }
+    }
+    if raw_list.is_empty() {
+        return Err(RingError::invalid_input(
+            "missing required directory path/root",
+        ));
+    }
+    let mut out = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let normalized = if raw.contains(":/") {
+            raw
+        } else {
+            format!("{}:/", raw.trim_end_matches([':', '/']))
+        };
+        let vp = roots.parse(&normalized)?;
+        if !out.iter().any(|existing| existing == &vp) {
+            out.push(vp);
+        }
+    }
+    Ok(out)
 }
 
 async fn preview_move_or_copy(
@@ -2528,7 +2658,7 @@ pub fn recheck_and_prepare_edited_draft(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadDocumentArgs {
-    file: FileRef,
+    file: Value,
     #[serde(default)]
     page: Option<usize>,
     #[serde(default)]
@@ -2548,7 +2678,7 @@ async fn preview_read_document(
         .extractor
         .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
 
-    let (_, vp) = resolve_file_ref(&parsed.file, ctx)?;
+    let (_, vp) = resolve_file_or_unique_name(&parsed.file, ctx)?;
     if !ctx.pins.source_root.is_empty()
         && !ctx
             .pins
@@ -3074,7 +3204,7 @@ async fn preview_archive_files(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtractTableArgs {
-    file: FileRef,
+    file: Value,
     #[serde(default)]
     sheet_or_page: Option<usize>,
     #[serde(default)]
@@ -3099,7 +3229,7 @@ async fn preview_extract_table(
         .extractor
         .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
 
-    let (_, vp) = resolve_file_ref(&parsed.file, ctx)?;
+    let (_, vp) = resolve_file_or_unique_name(&parsed.file, ctx)?;
     if !ctx.pins.source_root.is_empty()
         && !ctx
             .pins
@@ -3911,5 +4041,391 @@ async fn preview_table_to_xlsx(
             "created_artifacts": [artifact],
         }),
         taint_added: Vec::new(),
+    })
+}
+
+fn resolve_file_or_unique_name(raw: &Value, ctx: &ToolRunCtx<'_>) -> RingResult<(String, VPath)> {
+    match serde_json::from_value::<FileRef>(raw.clone()) {
+        Ok(fref) => resolve_file_ref(&fref, ctx),
+        Err(orig_err) => {
+            if let Some(raw_str) = raw.as_str() {
+                if let Some(found) = resolve_unique_handle_by_name(raw_str, ctx)? {
+                    return Ok(found);
+                }
+            }
+            Err(RingError::invalid_input(orig_err.to_string()))
+        }
+    }
+}
+
+fn resolve_unique_handle_by_name(
+    raw_query: &str,
+    ctx: &ToolRunCtx<'_>,
+) -> RingResult<Option<(String, VPath)>> {
+    let raw_query = raw_query.trim();
+    if raw_query.is_empty() || raw_query.contains(":/") {
+        return Ok(None);
+    }
+    let q_low = raw_query.to_ascii_lowercase();
+    let exact: Vec<(String, VPath)> = ctx
+        .schema_ctx
+        .handles
+        .iter()
+        .filter(|(_, rec)| !rec.is_dir && rec.name.eq_ignore_ascii_case(raw_query))
+        .map(|(h, rec)| (h.clone(), rec.path.clone()))
+        .collect();
+    if exact.len() == 1 {
+        return Ok(Some(exact.into_iter().next().unwrap()));
+    }
+    if exact.len() > 1 {
+        let paths: Vec<&str> = exact.iter().map(|(_, p)| p.as_str()).collect();
+        return Err(RingError::invalid_input(format!(
+            "ambiguous filename '{raw_query}'; matches: {}",
+            paths.join(", ")
+        )));
+    }
+    let partial: Vec<(String, VPath)> = ctx
+        .schema_ctx
+        .handles
+        .iter()
+        .filter(|(_, rec)| !rec.is_dir && rec.name.to_ascii_lowercase().contains(&q_low))
+        .map(|(h, rec)| (h.clone(), rec.path.clone()))
+        .collect();
+    if partial.len() == 1 {
+        return Ok(Some(partial.into_iter().next().unwrap()));
+    }
+    if partial.len() > 1 {
+        let paths: Vec<&str> = partial.iter().map(|(_, p)| p.as_str()).collect();
+        return Err(RingError::invalid_input(format!(
+            "ambiguous filename '{raw_query}'; matches: {}",
+            paths.join(", ")
+        )));
+    }
+    Ok(None)
+}
+
+fn schema_runs_list(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+            "status": { "enum": ["running", "waiting_approval", "interrupted", "completed", "partial", "failed", "cancelled"] },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+        }
+    })
+}
+
+fn schema_daemon_status(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {}
+    })
+}
+
+fn schema_run_cancel(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+            "run_id": { "type": "string", "maxLength": 40 },
+            "reason": { "type": "string", "maxLength": 160 }
+        }
+    })
+}
+
+fn schema_run_resume(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+            "run_id": { "type": "string", "maxLength": 40 }
+        }
+    })
+}
+
+fn schema_telemetry_query(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+            "scope_id": { "type": "string", "maxLength": 80 },
+            "query": { "type": "string", "maxLength": 160 },
+            "metric_key": { "type": "string", "maxLength": 80 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+    })
+}
+
+fn schema_telemetry_record(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["scope_id", "source", "metric_key", "metric_val", "summary"],
+        "additionalProperties": false,
+        "properties": {
+            "scope_id": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "source": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "event_time": { "type": "string", "maxLength": 40 },
+            "metric_key": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "metric_val": { "type": "string", "maxLength": 80 },
+            "tags": { "type": "string", "maxLength": 160 },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+            "raw_json": { "type": "string", "maxLength": 2000 }
+        }
+    })
+}
+
+async fn preview_runs_list(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RunsListArgs {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default = "default_runs_limit")]
+        limit: usize,
+    }
+    fn default_runs_limit() -> usize {
+        15
+    }
+    let parsed: RunsListArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let status = match parsed.status.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(RunStatus::from_db(s.trim())?),
+        _ => None,
+    };
+    let runs = ctx
+        .store
+        .list_runs(ctx.user_id, status, parsed.limit.clamp(1, 50))?;
+    let threads = ctx.store.list_threads(ctx.user_id, 20)?;
+    let rows_md: Vec<String> = runs
+        .iter()
+        .take(10)
+        .map(|r| {
+            let prompt_clip: String = r.prompt.chars().take(48).collect();
+            format!(
+                "| `{}` | `{}` | {} | {} |",
+                r.run_id,
+                r.status.as_str(),
+                r.thread_id.as_deref().unwrap_or("-"),
+                prompt_clip.replace('|', "/")
+            )
+        })
+        .collect();
+    let summary = if runs.is_empty() {
+        "No runs recorded yet.".to_owned()
+    } else {
+        format!(
+            "| Run ID | Status | Thread | Prompt |\n|---|---|---|---|\n{}",
+            rows_md.join("\n")
+        )
+    };
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "count": runs.len(),
+            "runs": runs,
+            "threads": threads,
+            "summary": summary,
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+async fn preview_daemon_status(
+    _args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    let threads = ctx.store.list_threads(ctx.user_id, 50)?;
+    let active_threads: Vec<&str> = threads
+        .iter()
+        .filter(|t| t.active_run_id.is_some())
+        .map(|t| t.thread_id.as_str())
+        .collect();
+    let waiting_count = threads.iter().filter(|t| t.waiting_approval).count();
+    let roots = ctx.roots.available_names();
+    let summary = format!(
+        "Ring daemon online. Configured roots: {}. Active threads: {}, waiting approval: {}.",
+        roots.join(", "),
+        active_threads.len(),
+        waiting_count
+    );
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "roots": roots,
+            "active_threads": active_threads,
+            "waiting_approval_count": waiting_count,
+            "summary": summary,
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+async fn preview_run_control(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    kind: RunControlKind,
+) -> RingResult<PreviewOutcome> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RunControlArgs {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    }
+    let parsed: RunControlArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+
+    let target_run_id = if let Some(rid) = parsed
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let row = ctx.store.get_run(rid)?.ok_or_else(|| {
+            RingError::not_found("run_not_found", format!("run '{rid}' not found"))
+        })?;
+        if row.user_id != ctx.user_id {
+            return Err(RingError::policy_denied("run belongs to another user"));
+        }
+        rid.to_owned()
+    } else {
+        let wanted = match kind {
+            RunControlKind::Cancel => None,
+            RunControlKind::Resume => Some(RunStatus::Interrupted),
+        };
+        let runs = ctx.store.list_runs(ctx.user_id, wanted, 20)?;
+        runs.into_iter()
+            .find(|r| {
+                r.run_id != ctx.run_id
+                    && match kind {
+                        RunControlKind::Cancel => {
+                            matches!(
+                                r.status,
+                                RunStatus::Running
+                                    | RunStatus::WaitingApproval
+                                    | RunStatus::Interrupted
+                            )
+                        }
+                        RunControlKind::Resume => r.status == RunStatus::Interrupted,
+                    }
+            })
+            .map(|r| r.run_id)
+            .ok_or_else(|| {
+                RingError::not_found("run_not_found", "no matching target run found for user")
+            })?
+    };
+
+    let verb = match kind {
+        RunControlKind::Cancel => "cancel",
+        RunControlKind::Resume => "resume",
+    };
+    let preview = json!({
+        "kind": "step",
+        "tool": if matches!(kind, RunControlKind::Cancel) { "run_cancel" } else { "run_resume" },
+        "action": format!("{verb} run {target_run_id}"),
+        "target_run_id": target_run_id,
+    });
+    Ok(PreviewOutcome::Approval {
+        preview,
+        prepared: Box::new(PreparedAction::RunControl {
+            kind,
+            target_run_id,
+            reason: parsed.reason,
+        }),
+    })
+}
+
+async fn preview_telemetry_query(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TelemetryQueryArgs {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        metric_key: Option<String>,
+        #[serde(default = "default_tel_limit")]
+        limit: usize,
+    }
+    fn default_tel_limit() -> usize {
+        25
+    }
+    let parsed: TelemetryQueryArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let items = ctx.store.query_telemetry(
+        ctx.user_id,
+        parsed.scope_id.as_deref(),
+        parsed.query.as_deref(),
+        parsed.metric_key.as_deref(),
+        parsed.limit.clamp(1, 100),
+    )?;
+    let summary = if items.is_empty() {
+        "No matching scoped telemetry entries found.".to_owned()
+    } else {
+        let rows_md: Vec<String> = items
+            .iter()
+            .take(15)
+            .map(|e| {
+                format!(
+                    "| {} | `{}` | `{}` | {} | {} |",
+                    e.event_time,
+                    e.scope_id,
+                    e.metric_key,
+                    e.metric_val,
+                    e.summary.replace('|', "/")
+                )
+            })
+            .collect();
+        format!(
+            "Found {} telemetry entries:\n\n| Time | Scope | Metric | Value | Summary |\n|---|---|---|---|---|\n{}",
+            items.len(),
+            rows_md.join("\n")
+        )
+    };
+    let scope_ref = parsed.scope_id.unwrap_or_else(|| "all".to_owned());
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "count": items.len(),
+            "items": items,
+            "summary": summary,
+        }),
+        taint_added: vec![Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::Kb,
+            source_ref: format!("telemetry:{scope_ref}"),
+            step_id: ctx.step_id.to_owned(),
+        }],
+    })
+}
+
+async fn preview_telemetry_record(
+    args: Value,
+    _ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    let input: InsertTelemetryInput =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let preview = json!({
+        "kind": "step",
+        "tool": "telemetry_record",
+        "scope_id": input.scope_id,
+        "metric_key": input.metric_key,
+        "metric_val": input.metric_val,
+        "summary": input.summary,
+    });
+    Ok(PreviewOutcome::Approval {
+        preview,
+        prepared: Box::new(PreparedAction::TelemetryRecord { input }),
     })
 }

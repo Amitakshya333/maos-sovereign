@@ -1141,6 +1141,10 @@ pub struct RunState {
     pub tables: BTreeMap<String, StoredTable>,
     #[serde(default = "default_next_handle")]
     pub next_table: usize,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
 }
 
 impl Default for RunState {
@@ -1171,6 +1175,8 @@ impl Default for RunState {
             delegations_count: 0,
             tables: BTreeMap::new(),
             next_table: default_next_handle(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
         }
     }
 }
@@ -1197,7 +1203,7 @@ pub enum DoneStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRow {
     pub run_id: String,
     pub user_id: String,
@@ -1216,6 +1222,74 @@ pub struct RunRow {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub turn_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingThreadSummary {
+    pub thread_id: String,
+    pub user_id: String,
+    pub title: String,
+    pub compacted_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    pub waiting_approval: bool,
+    pub run_count: usize,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingThreadDetail {
+    pub thread: RingThreadSummary,
+    pub runs: Vec<RunRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryEntry {
+    pub id: i64,
+    pub scope_id: String,
+    pub user_id: String,
+    pub source: String,
+    pub event_time: String,
+    pub metric_key: String,
+    pub metric_val: String,
+    pub tags: String,
+    pub summary: String,
+    pub raw_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertTelemetryInput {
+    pub scope_id: String,
+    pub source: String,
+    #[serde(default)]
+    pub event_time: Option<String>,
+    pub metric_key: String,
+    pub metric_val: String,
+    #[serde(default)]
+    pub tags: String,
+    pub summary: String,
+    #[serde(default)]
+    pub raw_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileEntry {
+    pub id: i64,
+    pub category: String,
+    pub key: String,
+    pub value: String,
+    pub source_run_id: String,
+    pub confidence: f64,
+    pub tainted: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

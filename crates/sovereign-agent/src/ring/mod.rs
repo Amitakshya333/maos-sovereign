@@ -66,8 +66,8 @@ pub use store::RingStore;
 pub use tools::{
     apply, apply_with_artifacts, find_tool, format_tool_output_for_model, preview,
     preview_with_extra, preview_with_extract, preview_with_mail, validate_folder_vpath, DocToolCtx,
-    ExtractRunCtx, MailToolCtx, PreparedAction, PreviewOutcome, RingToolSpec, SchemaCtx,
-    ToolRunCtx, RING_DOC_AND_AGENT_TOOLS, RING_FS_TOOLS, RING_MAIL_TOOLS,
+    ExtractRunCtx, MailToolCtx, PreparedAction, PreviewOutcome, RingToolSpec, RunControlKind,
+    SchemaCtx, ToolRunCtx, RING_DOC_AND_AGENT_TOOLS, RING_FS_TOOLS, RING_MAIL_TOOLS,
 };
 pub use types::{
     format_compact_number, generate_prefixed_id, is_valid_root_name, now_utc_rfc3339,
@@ -75,11 +75,13 @@ pub use types::{
     AutoApprove, ConflictPolicy, ContactRecord, ContactRow, DecisionExtras, DelegationId, DocTable,
     DoneStatus, DraftId, DraftRow, DraftStatus, Effect, EmailAttachmentMeta, EmailEdits, FileMeta,
     FileOp, FileOpPreviewItem, FileOpsCounts, FileOpsPreview, FileRecord, FileRef, FileTypeFilter,
-    JournalId, JournalKind, JournalOpRow, JournalRow, JournalStatus, MailSummaryRecord, MemoryItem,
-    OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins, PlanSlotInfo, PlanSource, PlanStep,
-    PreviewConflict, RingBotPersona, RingError, RingEvent, RingResult, RootInfo, RunId, RunMode,
-    RunRow, RunState, RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, StoredCell,
-    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, Tier, UndoPreview, VPath,
+    InsertTelemetryInput, JournalId, JournalKind, JournalOpRow, JournalRow, JournalStatus,
+    MailSummaryRecord, MemoryItem, OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins,
+    PlanSlotInfo, PlanSource, PlanStep, PreviewConflict, ProfileEntry, RingBotPersona, RingError,
+    RingEvent, RingResult, RingThreadDetail, RingThreadSummary, RootInfo, RunId, RunMode, RunRow,
+    RunState, RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, StoredCell,
+    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, TelemetryEntry, Tier, UndoPreview,
+    VPath,
 };
 pub use verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,

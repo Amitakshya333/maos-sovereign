@@ -173,6 +173,7 @@ fn step_tools(calls: Vec<ToolCall>) -> CompletionResponse {
         tool_calls: calls,
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("tool_calls".into()),
+        usage: None,
     }
 }
 
@@ -182,6 +183,7 @@ fn step_done(text: &str) -> CompletionResponse {
         tool_calls: Vec::new(),
         model: "qwen2.5-coder-7b".into(),
         finish_reason: Some("stop".into()),
+        usage: None,
     }
 }
 

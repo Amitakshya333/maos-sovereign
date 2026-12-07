@@ -1,6 +1,6 @@
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
-use crate::ring::types::{ContactRow, MemoryItem, RingError, RingResult};
+use crate::ring::types::{ContactRow, MemoryItem, ProfileEntry, RingError, RingResult};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
@@ -353,4 +353,75 @@ pub fn matching_project_folder_dest(
         }
     }
     best.map(|(_, _, dest)| dest)
+}
+
+/// Rank untainted adaptive user profile entries (`style`, `preference`, `workflow`, `reaction`)
+/// by prompt overlap + confidence (`C5-09`: profile rows NEVER populate pin paths or recipients).
+pub fn retrieve_top_profile_rows(
+    store: &RingStore,
+    user_id: &str,
+    prompt: &str,
+    limit: usize,
+) -> RingResult<Vec<ProfileEntry>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let all = store.list_profile(user_id, false)?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prompt_words = content_words(prompt);
+    let mut scored: Vec<(usize, u32, usize, ProfileEntry)> = all
+        .into_iter()
+        .enumerate()
+        .filter(|(_, e)| !e.tainted)
+        .filter_map(|(idx, e)| {
+            let mut entry_words = content_words(&e.key);
+            entry_words.extend(content_words(&e.value));
+            let overlap = if prompt_words.is_empty() {
+                0
+            } else {
+                prompt_words.intersection(&entry_words).count()
+            };
+            // Always surface high-confidence style/preference entries even when query words differ.
+            if overlap == 0 && e.category != "style" && e.confidence < 0.7 {
+                return None;
+            }
+            let conf_q = (e.confidence.clamp(0.0, 1.0) * 1000.0) as u32;
+            Some((overlap, conf_q, idx, e))
+        })
+        .collect();
+    scored.sort_by_key(|(ov, conf, idx, _)| (Reverse(*ov), Reverse(*conf), *idx));
+    Ok(scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, e)| e)
+        .collect())
+}
+
+pub fn format_profile_prompt_section(entries: &[ProfileEntry]) -> String {
+    let mut out = String::new();
+    for e in entries {
+        out.push_str(&format!("- [{}] {}: {}\n", e.category, e.key, e.value));
+    }
+    out
+}
+
+/// Record a user reaction/style preference strictly when the source run has no content taint.
+#[allow(clippy::too_many_arguments)]
+pub fn record_untainted_profile_signal(
+    store: &RingStore,
+    user_id: &str,
+    category: &str,
+    key: &str,
+    value: &str,
+    run_id: &str,
+    confidence: f64,
+    has_content_taint: bool,
+) -> RingResult<Option<ProfileEntry>> {
+    if has_content_taint {
+        return Ok(None);
+    }
+    let entry = store.upsert_profile(user_id, category, key, value, run_id, confidence, false)?;
+    Ok(Some(entry))
 }
