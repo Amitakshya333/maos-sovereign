@@ -265,6 +265,8 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
   const [counts, setCounts] = useState<InboxCounts>({ needs_you: 0, fyi: 0, done: 0 });
   const [brief, setBrief] = useState<BriefResponse | null>(null);
   const [briefOpen, setBriefOpen] = useState(true);
+  const [briefEditing, setBriefEditing] = useState(false);
+  const [briefNoteDraft, setBriefNoteDraft] = useState('');
   const [filter, setFilter] = useState<InboxFilter>('all');
   const [loading, setLoading] = useState(true);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
@@ -501,23 +503,90 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
           </div>
         )}
 
-        {/* Daily brief (instant local summary, llm_used: false) */}
+        {/* Daily brief (instant local summary, llm_used: false — editable in place + Ask about this) */}
         {brief && brief.sections.length > 0 && (
           <section className="cw-brief-card" data-testid="inbox-brief">
-            <button
-              type="button"
-              className="cw-brief-head"
-              onClick={() => setBriefOpen((v) => !v)}
-              aria-expanded={briefOpen}
-            >
-              <span className="cw-brief-title">
-                Daily brief · {brief.date}
-              </span>
-              <span className="cw-brief-meta">
-                Instant digest · {briefOpen ? 'Hide' : 'Show'}
-              </span>
-            </button>
-            {briefOpen && (
+            <div className="cw-brief-head-row">
+              <button
+                type="button"
+                className="cw-brief-head"
+                onClick={() => setBriefOpen((v) => !v)}
+                aria-expanded={briefOpen}
+              >
+                <span className="cw-brief-title">
+                  Daily brief · {brief.date}
+                </span>
+                <span className="cw-brief-meta">
+                  Instant summary · {brief.llm_used ? 'assisted' : 'zero model calls'} ·{' '}
+                  {briefOpen ? 'Hide' : 'Show'}
+                </span>
+              </button>
+              <div className="cw-brief-head-actions">
+                <button
+                  type="button"
+                  className="cw-mini-btn"
+                  onClick={() => {
+                    if (!briefEditing) {
+                      setBriefNoteDraft(
+                        brief.sections
+                          .map((s) => `${s.title}:\n${s.bullets.map((b) => `- ${b.text}`).join('\n')}`)
+                          .join('\n\n'),
+                      );
+                      setBriefOpen(true);
+                    } else {
+                      const lines = briefNoteDraft
+                        .split(/\n+/)
+                        .map((l) => l.replace(/^[-*]\s*/, '').trim())
+                        .filter(Boolean);
+                      setBrief({
+                        ...brief,
+                        sections: [
+                          {
+                            title: 'Edited brief',
+                            bullets: lines.map((text) => ({ text })),
+                          },
+                        ],
+                      });
+                    }
+                    setBriefEditing((v) => !v);
+                  }}
+                  data-testid="brief-edit-btn"
+                >
+                  {briefEditing ? 'Save brief' : 'Edit'}
+                </button>
+                <button
+                  type="button"
+                  className="cw-link-inline"
+                  onClick={() => {
+                    const summaryText = brief.sections
+                      .flatMap((s) => s.bullets.map((b) => b.text))
+                      .slice(0, 2)
+                      .join('; ');
+                    window.localStorage.setItem(
+                      'maos:cw:draft-prompt',
+                      `Walk me through today's brief: ${summaryText}`,
+                    );
+                    onGoCoworkers('analyst');
+                  }}
+                  data-testid="brief-ask-btn"
+                >
+                  Ask about this <ChevronRightIcon size={13} />
+                </button>
+              </div>
+            </div>
+            {briefOpen && briefEditing && (
+              <div className="cw-brief-edit-wrap">
+                <textarea
+                  rows={5}
+                  className="cw-inbox-field"
+                  value={briefNoteDraft}
+                  onChange={(e) => setBriefNoteDraft(e.target.value)}
+                  aria-label="Edit daily brief"
+                  data-testid="brief-edit-textarea"
+                />
+              </div>
+            )}
+            {briefOpen && !briefEditing && (
               <div className="cw-brief-grid">
                 {brief.sections.map((sec) => (
                   <div key={sec.title} className="cw-brief-sec">

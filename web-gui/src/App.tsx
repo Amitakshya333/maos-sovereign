@@ -9,13 +9,15 @@ import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
 import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
-import {
-  LibraryPlaceholderView,
-  RoutinesPlaceholderView,
-} from './ring/CoworkerPlaceholders';
+import { CompanyVaultView } from './ring/CompanyVaultView';
+import { CreateCoworkerView } from './ring/CreateCoworkerView';
 import { InboxView } from './ring/InboxView';
+import { LibraryView } from './ring/LibraryView';
 import { MemoryView } from './ring/MemoryView';
+import { OnboardingWizardView } from './ring/OnboardingWizardView';
 import { RingWorkspaceView } from './ring/RingWorkspaceView';
+import { RoutinesView } from './ring/RoutinesView';
+import { SettingsView } from './ring/SettingsView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { ArtifactsView } from './views/ArtifactsView';
 import { AuditView } from './views/AuditView';
@@ -32,6 +34,9 @@ function readViewFromHash(valid: readonly ActiveView[]): ActiveView {
   const clean = window.location.hash.replace(/^#\/?/, '').toLowerCase();
   if ((clean === 'ring' || clean.startsWith('ring/')) && valid.includes('ring')) {
     return 'ring';
+  }
+  if (clean === 'onboarding' || clean === 'create-coworker' || clean === 'vault' || clean === 'settings') {
+    return clean;
   }
   if (valid.includes(clean as ActiveView)) {
     return clean as ActiveView;
@@ -115,11 +120,17 @@ export function App() {
       if (detail?.scope) setMemoryScope(detail.scope);
       selectView('memory');
     };
+    const onOpenView = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ view?: ActiveView }>).detail;
+      if (detail?.view) selectView(detail.view);
+    };
     window.addEventListener('hashchange', onHash);
     window.addEventListener('maos:open-memory', onOpenMemory);
+    window.addEventListener('maos:open-view', onOpenView);
     return () => {
       window.removeEventListener('hashchange', onHash);
       window.removeEventListener('maos:open-memory', onOpenMemory);
+      window.removeEventListener('maos:open-view', onOpenView);
     };
   }, [navIds, selectView]);
 
@@ -207,7 +218,7 @@ export function App() {
           <div className="app-center">
             <main className="app-workspace" role="main">
               {activeView === 'ring' && <RingWorkspaceView />}
-              {activeView === 'routines' && <RoutinesPlaceholderView onGoCoworkers={() => selectView('ring')} />}
+              {activeView === 'routines' && <RoutinesView onGoCoworkers={() => selectView('ring')} />}
               {activeView === 'inbox' && (
                 <InboxView
                   onGoCoworkers={(botId, threadId) => {
@@ -223,7 +234,43 @@ export function App() {
                   onBack={() => selectView('ring')}
                 />
               )}
-              {activeView === 'library' && <LibraryPlaceholderView onGoCoworkers={() => selectView('ring')} />}
+              {activeView === 'library' && <LibraryView onGoCoworkers={() => selectView('ring')} />}
+              {activeView === 'vault' && (
+                <CompanyVaultView
+                  onAskAboutNote={(notePath, title) => {
+                    window.localStorage.setItem('maos:cw:active-bot', 'librarian');
+                    window.localStorage.setItem(
+                      'maos:cw:draft-prompt',
+                      `Summarize and answer questions on "${title}" (${notePath})`,
+                    );
+                    selectView('ring');
+                  }}
+                />
+              )}
+              {activeView === 'settings' && (
+                <SettingsView
+                  onOpenOnboarding={() => selectView('onboarding')}
+                  onOpenVault={() => selectView('vault')}
+                  onOpenMemory={() => selectView('memory')}
+                  onOpenRoutines={() => selectView('routines')}
+                />
+              )}
+              {activeView === 'onboarding' && (
+                <OnboardingWizardView
+                  onComplete={() => selectView('ring')}
+                  onBack={() => selectView('ring')}
+                />
+              )}
+              {activeView === 'create-coworker' && (
+                <CreateCoworkerView
+                  onCreated={(cw) => {
+                    window.localStorage.setItem('maos:cw:active-bot', cw.id);
+                    selectView('ring');
+                  }}
+                  onCancel={() => selectView('ring')}
+                  onOpenOnboarding={() => selectView('onboarding')}
+                />
+              )}
               {activeView === 'chat' && <ChatView />}
               {activeView === 'cockpit' && <CockpitView />}
               {activeView === 'knowledge' && <KnowledgeView />}

@@ -1,0 +1,268 @@
+// DESIGN.md D5/D7 Library View:
+// Left filter sidebar (All files · Recent · Not in a folder · per coworker) + Grid/List + Preview.
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { downloadArtifact, fetchArtifacts } from '../api/client';
+import type { ArtifactItem } from '../types';
+import { CoworkerAvatar } from './CoworkerAvatar';
+import { buildCoworkerRoster, formatRelativeTime } from './coworkerHelpers';
+import { fetchArtifactTextPreview, getDiscoveryStatus, getRingConfig, getThreadFiles, listThreads } from './ringClient';
+import type { DomainModel, RingAgentInfo } from './ringTypes';
+
+interface LibraryFileRow {
+  id: string;
+  name: string;
+  kind: string;
+  vpath?: string;
+  botId: string;
+  createdAt: string;
+  role: 'produced' | 'read';
+  artifactId?: string;
+}
+
+export interface LibraryViewProps {
+  onGoCoworkers: () => void;
+}
+
+export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
+  const [agents, setAgents] = useState<RingAgentInfo[]>([]);
+  const [domain, setDomain] = useState<DomainModel | null>(null);
+  const [files, setFiles] = useState<LibraryFileRow[]>([]);
+  const [filter, setFilter] = useState<string>('all');
+  const [layout, setLayout] = useState<'grid' | 'list'>('list');
+  const [query, setQuery] = useState('');
+  const [selectedFile, setSelectedFile] = useState<LibraryFileRow | null>(null);
+  const [previewText, setPreviewText] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+
+  const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
+
+  const loadFiles = useCallback(async () => {
+    try {
+      const [cfgRes, domRes, arts, threads] = await Promise.all([
+        getRingConfig().catch(() => null),
+        getDiscoveryStatus().catch(() => null),
+        fetchArtifacts().catch(() => [] as ArtifactItem[]),
+        listThreads(30).catch(() => []),
+      ]);
+      setAgents(cfgRes?.agents ?? []);
+      setDomain(domRes?.domain ?? null);
+
+      const seen = new Map<string, LibraryFileRow>();
+      for (const a of arts) {
+        const name = a.path.split(/[\\/]/).pop() || a.id;
+        seen.set(a.path || a.id, {
+          id: a.id,
+          name,
+          kind: a.kind || 'file',
+          vpath: a.path,
+          botId: 'analyst',
+          createdAt: new Date().toISOString(),
+          role: 'produced',
+          artifactId: a.id,
+        });
+      }
+      const perThread = await Promise.all(
+        threads.slice(0, 8).map(async (t) => ({
+          botId: t.bot_id || 'lead',
+          items: await getThreadFiles(t.thread_id).catch(() => []),
+        })),
+      );
+      for (const group of perThread) {
+        for (const f of group.items) {
+          if (!seen.has(f.vpath)) {
+            seen.set(f.vpath, {
+              id: f.doc_handle || f.vpath,
+              name: f.name,
+              kind: f.kind,
+              vpath: f.vpath,
+              botId: group.botId,
+              createdAt: f.created_at || new Date().toISOString(),
+              role: f.role,
+            });
+          }
+        }
+      }
+      setFiles([...seen.values()]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFiles();
+  }, [loadFiles]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return files.filter((f) => {
+      if (filter === 'unfiled' && f.vpath?.includes('/')) return false;
+      if (filter === 'recent') {
+        const ageMs = Date.now() - Date.parse(f.createdAt || '');
+        if (Number.isFinite(ageMs) && ageMs > 7 * 86400_000) return false;
+      }
+      if (filter !== 'all' && filter !== 'recent' && filter !== 'unfiled' && f.botId !== filter) {
+        return false;
+      }
+      if (q && !f.name.toLowerCase().includes(q) && !(f.vpath ?? '').toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [files, filter, query]);
+
+  const openPreview = async (row: LibraryFileRow) => {
+    setSelectedFile(row);
+    setPreviewText('Loading preview…');
+    if (row.artifactId) {
+      try {
+        const res = await fetchArtifactTextPreview(row.artifactId);
+        setPreviewText(res.text);
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    setPreviewText(`${row.name}\nLocation: ${row.vpath ?? 'Workspace'}\nRole: ${row.role}`);
+  };
+
+  return (
+    <div className="cw-split-page" data-testid="library-view">
+      <aside className="cw-split-nav" aria-label="Library filters">
+        <div className="cw-section-label">LIBRARY</div>
+        <button
+          type="button"
+          className={`cw-nav-item ${filter === 'all' ? 'active' : ''}`}
+          onClick={() => setFilter('all')}
+        >
+          <span>All files</span>
+          <span className="cw-settings-link-meta">{files.length}</span>
+        </button>
+        <button
+          type="button"
+          className={`cw-nav-item ${filter === 'recent' ? 'active' : ''}`}
+          onClick={() => setFilter('recent')}
+        >
+          <span>Recent</span>
+        </button>
+        <button
+          type="button"
+          className={`cw-nav-item ${filter === 'unfiled' ? 'active' : ''}`}
+          onClick={() => setFilter('unfiled')}
+        >
+          <span>Not in a folder</span>
+        </button>
+
+        <div className="cw-section-label">BY COWORKER</div>
+        {roster.map((cw) => (
+          <button
+            key={cw.id}
+            type="button"
+            className={`cw-nav-item ${filter === cw.id ? 'active' : ''}`}
+            onClick={() => setFilter(cw.id)}
+          >
+            <CoworkerAvatar
+              name={cw.name}
+              initials={cw.avatar}
+              color={cw.avatarColor}
+              glyph={cw.avatarGlyph}
+              size={20}
+            />
+            <span>{cw.name}</span>
+          </button>
+        ))}
+      </aside>
+
+      <div className="cw-page-scroll cw-split-main">
+        <div className="cw-page-inner cw-page-wide">
+          <header className="cw-mem-head">
+            <div>
+              <h1 className="cw-inbox-hero-title">Library</h1>
+              <p className="cw-inbox-hero-sub">
+                Files you attached and deliverables created by your coworkers.
+              </p>
+            </div>
+            <div className="cw-mem-head-actions">
+              <input
+                type="search"
+                placeholder="Filter files…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Filter library files"
+              />
+              <div className="cw-segmented" role="group" aria-label="Library layout">
+                <button
+                  type="button"
+                  className={`cw-seg-btn ${layout === 'list' ? 'active' : ''}`}
+                  onClick={() => setLayout('list')}
+                >
+                  List
+                </button>
+                <button
+                  type="button"
+                  className={`cw-seg-btn ${layout === 'grid' ? 'active' : ''}`}
+                  onClick={() => setLayout('grid')}
+                >
+                  Grid
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {!loading && filtered.length === 0 && (
+            <div className="cw-d7-card" data-testid="library-placeholder">
+              <h2 className="cw-d7-title">No files yet.</h2>
+              <p className="cw-d7-body">
+                Files you attach and files your coworkers make show up here.
+              </p>
+              <button type="button" className="cw-btn" onClick={onGoCoworkers}>
+                Open Coworkers
+              </button>
+            </div>
+          )}
+
+          {filtered.length > 0 && (
+            <div className={layout === 'grid' ? 'cw-lib-grid' : 'cw-mem-list'} data-testid="library-items">
+              {filtered.map((row) => (
+                <div key={row.id} className={layout === 'grid' ? 'cw-ctx-card cw-lib-card' : 'cw-mem-row'}>
+                  <div className="cw-mem-row-body">
+                    <div className="cw-mem-val">{row.name}</div>
+                    <div className="cw-mem-quote">
+                      {row.kind.toUpperCase()} · {row.role === 'produced' ? 'Created' : 'Attached'} ·{' '}
+                      {formatRelativeTime(row.createdAt)}
+                    </div>
+                  </div>
+                  <div className="cw-mem-row-actions">
+                    <button type="button" className="cw-mini-btn" onClick={() => void openPreview(row)}>
+                      Preview
+                    </button>
+                    {row.artifactId && (
+                      <button
+                        type="button"
+                        className="cw-mini-btn"
+                        onClick={() => void downloadArtifact(row.artifactId!, row.name)}
+                      >
+                        Save copy
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedFile && (
+            <section className="cw-ctx-card cw-lib-preview" data-testid="library-preview">
+              <div className="cw-inbox-card-top">
+                <div className="cw-ctx-title">{selectedFile.name}</div>
+                <button type="button" className="cw-mini-btn" onClick={() => setSelectedFile(null)}>
+                  Close
+                </button>
+              </div>
+              <pre className="ring-preview-pre">{previewText}</pre>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

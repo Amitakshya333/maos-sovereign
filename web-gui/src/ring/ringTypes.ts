@@ -643,11 +643,30 @@ export interface RoutineRow {
   schedule: string;
   recipe_id: string;
   mode: string;
+  quiet_hours?: string;
+  missed_policy?: 'skip' | 'run_once' | string;
+  overlap_policy?: 'skip' | 'wait' | string;
+  run_location?: 'thread' | 'main' | string;
   enabled: boolean;
   fail_count: number;
+  running_since?: string | null;
   last_run_at?: string | null;
   next_run_at?: string | null;
   thread_id?: string | null;
+  last_status?: 'queued' | 'running' | 'needs_attention' | 'done' | 'failed' | string;
+}
+
+export interface RoutineRunRow {
+  id: string;
+  routine_id: string;
+  run_id?: string | null;
+  triggered_at: string;
+  finished_at?: string | null;
+  gate_outcome: string;
+  notify_outcome: string;
+  status: 'completed' | 'skipped' | 'failed' | 'waiting_approval' | 'needs_attention' | string;
+  summary: string;
+  error?: string | null;
 }
 
 export interface DomainModel {
@@ -657,6 +676,8 @@ export interface DomainModel {
   glossary?: Record<string, string>;
   entities?: Array<{ name: string; plural: string; id_column: string; sources: string[] }>;
   metrics?: Array<{ name: string; unit: string; entity: string; source_column: string; good_direction: string }>;
+  events?: string[];
+  suggested_scopes?: string[];
   suggested_coworkers?: Array<{
     id: string;
     role_template: string;
@@ -678,6 +699,117 @@ export interface DiscoveryStatusResponse {
   confirmed: boolean;
   sources_profiled: number;
   domain: DomainModel | null;
+}
+
+// --- CW-12 Vault, Discovery & Sources contracts (CONTRACTS.md 5.1–5.3) ---
+
+export interface VaultSourceRow {
+  source_id: string;
+  kind: 'folder' | 'drop_folder' | 'csv' | 'sqlite' | 'imap' | string;
+  location: string;
+  scope: string;
+  labels: string[];
+  clearance: 'public' | 'internal' | 'confidential' | 'restricted' | string;
+  retention_days: number;
+  enabled: boolean;
+  last_polled_at?: string | null;
+}
+
+export interface SourceProfile {
+  source_id: string;
+  kind: string;
+  row_count: number;
+  entity_columns: string[];
+  metric_columns: string[];
+  timestamp_column?: string | null;
+  sample_headings?: string[];
+}
+
+export interface DiscoveryDraftResponse {
+  draft: DomainModel;
+  validation_warnings: string[];
+}
+
+export interface DiscoveryConfirmResponse {
+  confirmed: boolean;
+  confirmed_at: string;
+  coworkers_provisioned: string[];
+}
+
+export interface VaultTreeNode {
+  path: string;
+  name: string;
+  kind: 'daily' | 'entity' | 'topic' | 'folder' | 'note' | string;
+  updated_at?: string;
+  children?: VaultTreeNode[];
+}
+
+export interface VaultTreeScope {
+  scope: string;
+  nodes: VaultTreeNode[];
+}
+
+export interface VaultNoteResponse {
+  path: string;
+  scope: string;
+  frontmatter: Record<string, unknown>;
+  content_md: string;
+  links: string[];
+  backlinks: string[];
+  tags: string[];
+  sha256: string;
+}
+
+export interface VaultBacklinkRow {
+  source_path: string;
+  title: string;
+  snippet: string;
+}
+
+export interface VaultTagRow {
+  tag: string;
+  count: number;
+  notes: string[];
+}
+
+export interface VaultGraphNode {
+  id: string;
+  label: string;
+  scope: string;
+  kind: string;
+  degree: number;
+}
+
+export interface VaultGraphEdge {
+  source: string;
+  target: string;
+  kind: string;
+}
+
+export interface VaultGraphResponse {
+  nodes: VaultGraphNode[];
+  edges: VaultGraphEdge[];
+}
+
+export interface VaultCalendarDay {
+  date: string;
+  path: string;
+  scope: string;
+  anomaly_count: number;
+}
+
+export interface VaultCalendarResponse {
+  month: string;
+  days: VaultCalendarDay[];
+}
+
+export interface VaultSearchHit {
+  doc_id: string;
+  title: string;
+  path: string;
+  scope: string;
+  snippet: string;
+  score: number;
 }
 
 // --- CW-06 Memory v2 & Inbox v2 contracts (CONTRACTS.md 5.4 & 5.5, A6, A8) ---

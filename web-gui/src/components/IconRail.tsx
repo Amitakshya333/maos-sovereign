@@ -307,6 +307,28 @@ export const IconRail: React.FC<IconRailProps> = ({
               >
                 <span>Memory & About me ›</span>
               </button>
+              <button
+                type="button"
+                className="cw-rail-pop-nav"
+                onClick={() => {
+                  onSelectView('vault');
+                  setSettingsOpen(false);
+                }}
+                data-testid="rail-open-vault-btn"
+              >
+                <span>Company vault ›</span>
+              </button>
+              <button
+                type="button"
+                className="cw-rail-pop-nav"
+                onClick={() => {
+                  onSelectView('settings');
+                  setSettingsOpen(false);
+                }}
+                data-testid="rail-open-full-settings-btn"
+              >
+                <span>All settings ›</span>
+              </button>
             </div>
           )}
         </div>

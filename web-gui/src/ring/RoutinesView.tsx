@@ -1,0 +1,557 @@
+// DESIGN.md D5/D7 Routines View + Week Calendar + CONTRACTS.md 5.3 & A7 policies.
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronDownIcon, ChevronRightIcon, PlusIcon, TrashIcon } from '../components/icons';
+import { CoworkerAvatar } from './CoworkerAvatar';
+import { buildCoworkerRoster, formatRelativeTime, type CoworkerProfile } from './coworkerHelpers';
+import {
+  createRoutine,
+  deleteRoutine,
+  getDiscoveryStatus,
+  getRingConfig,
+  listRoutineRuns,
+  listRoutines,
+  patchRoutine,
+  runRoutineNow,
+} from './ringClient';
+import type { DomainModel, RingAgentInfo, RoutineRow, RoutineRunRow } from './ringTypes';
+
+const DAYS = [
+  { key: 'mon', label: 'Mon', defaultSchedule: 'mondays 09:00' },
+  { key: 'tue', label: 'Tue', defaultSchedule: 'tuesdays 09:00' },
+  { key: 'wed', label: 'Wed', defaultSchedule: 'wednesdays 09:00' },
+  { key: 'thu', label: 'Thu', defaultSchedule: 'thursdays 09:00' },
+  { key: 'fri', label: 'Fri', defaultSchedule: 'fridays 16:00' },
+  { key: 'sat', label: 'Sat', defaultSchedule: 'saturdays 10:00' },
+  { key: 'sun', label: 'Sun', defaultSchedule: 'sundays 10:00' },
+] as const;
+
+function routineOccursOnDay(schedule: string, dayKey: string): boolean {
+  const s = schedule.toLowerCase();
+  if (s.includes('daily') || s.includes('every ')) return true;
+  if (s.includes('weekday')) return ['mon', 'tue', 'wed', 'thu', 'fri'].includes(dayKey);
+  if (dayKey === 'mon' && s.includes('monday')) return true;
+  if (dayKey === 'tue' && s.includes('tuesday')) return true;
+  if (dayKey === 'wed' && s.includes('wednesday')) return true;
+  if (dayKey === 'thu' && s.includes('thursday')) return true;
+  if (dayKey === 'fri' && s.includes('friday')) return true;
+  if (dayKey === 'sat' && s.includes('saturday')) return true;
+  if (dayKey === 'sun' && s.includes('sunday')) return true;
+  return false;
+}
+
+function statusBadgeInfo(r: RoutineRow): { label: string; cls: string } {
+  const raw = r.last_status ?? (r.fail_count > 0 ? 'failed' : r.enabled ? 'done' : 'queued');
+  if (raw === 'needs_attention') return { label: 'needs attention', cls: 'cw-status-warn' };
+  if (raw === 'running' || r.running_since) return { label: 'running', cls: 'cw-status-accent' };
+  if (raw === 'failed' || r.fail_count >= 3) return { label: 'failed', cls: 'cw-status-danger' };
+  if (raw === 'done' || raw === 'completed') return { label: 'done', cls: 'cw-status-ok' };
+  return { label: 'queued', cls: 'cw-status-muted' };
+}
+
+export interface RoutinesViewProps {
+  onGoCoworkers: () => void;
+}
+
+export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => {
+  const [agents, setAgents] = useState<RingAgentInfo[]>([]);
+  const [domain, setDomain] = useState<DomainModel | null>(null);
+  const [routines, setRoutines] = useState<RoutineRow[]>([]);
+  const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Expanded routine (A7 policies + run history)
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [runsById, setRunsById] = useState<Record<string, RoutineRunRow[]>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Create form (from button or clicking calendar slot)
+  const [createOpen, setCreateOpen] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [botId, setBotId] = useState('analyst');
+  const [scheduleDraft, setScheduleDraft] = useState('weekdays 08:30');
+  const [modeDraft, setModeDraft] = useState<'tell' | 'act'>('tell');
+  const [missedPolicy, setMissedPolicy] = useState<'skip' | 'run_once'>('skip');
+  const [overlapPolicy, setOverlapPolicy] = useState<'skip' | 'wait'>('skip');
+  const [runLocation, setRunLocation] = useState<'thread' | 'main'>('thread');
+
+  const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
+  const coworkerById = useMemo(() => {
+    const m = new Map<string, CoworkerProfile>();
+    for (const c of roster) m.set(c.id, c);
+    return m;
+  }, [roster]);
+
+  const loadAll = useCallback(async () => {
+    setErrorMsg(null);
+    try {
+      const [cfgRes, domRes, rtnRes] = await Promise.all([
+        getRingConfig().catch(() => null),
+        getDiscoveryStatus().catch(() => null),
+        listRoutines(),
+      ]);
+      setAgents(cfgRes?.agents ?? []);
+      setDomain(domRes?.domain ?? null);
+      setRoutines(rtnRes);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load routines.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const toggleExpand = async (id: string) => {
+    if (expandedId === id) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(id);
+    if (!runsById[id]) {
+      try {
+        const runs = await listRoutineRuns(id, 15);
+        setRunsById((prev) => ({ ...prev, [id]: runs }));
+      } catch {
+        setRunsById((prev) => ({ ...prev, [id]: [] }));
+      }
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = titleDraft.trim();
+    if (!title) return;
+    setErrorMsg(null);
+    try {
+      const created = await createRoutine({
+        bot_id: botId,
+        title_sentence: title,
+        trigger_kind: 'schedule',
+        schedule: scheduleDraft.trim() || 'weekdays 09:00',
+        recipe_id: 'file_organize',
+        mode: modeDraft,
+        missed_policy: missedPolicy,
+        overlap_policy: overlapPolicy,
+        run_location: runLocation,
+      });
+      setRoutines((prev) => [created, ...prev]);
+      setTitleDraft('');
+      setCreateOpen(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not create routine.');
+    }
+  };
+
+  const handlePatch = async (
+    id: string,
+    patch: Parameters<typeof patchRoutine>[1],
+  ) => {
+    setBusyId(id);
+    setErrorMsg(null);
+    try {
+      const updated = await patchRoutine(id, patch);
+      setRoutines((prev) => prev.map((r) => (r.id === id ? updated : r)));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update routine.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRunNow = async (id: string) => {
+    setBusyId(id);
+    setErrorMsg(null);
+    try {
+      const runRow = await runRoutineNow(id);
+      setRunsById((prev) => ({
+        ...prev,
+        [id]: [runRow, ...(prev[id] ?? [])],
+      }));
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Routine run failed.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setBusyId(id);
+    setErrorMsg(null);
+    try {
+      await deleteRoutine(id);
+      setRoutines((prev) => prev.filter((r) => r.id !== id));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete routine.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openSlotCreator = (defaultSchedule: string) => {
+    setScheduleDraft(defaultSchedule);
+    setCreateOpen(true);
+  };
+
+  return (
+    <div className="cw-page-scroll" data-testid="routines-view">
+      <div className="cw-page-inner cw-page-wide">
+        <header className="cw-mem-head">
+          <div>
+            <h1 className="cw-inbox-hero-title">Routines</h1>
+            <p className="cw-inbox-hero-sub">
+              Scheduled tasks that run on your device and leave a short update when done.
+            </p>
+          </div>
+          <div className="cw-mem-head-actions">
+            <div className="cw-segmented" role="tablist" aria-label="Routines display mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'list'}
+                className={`cw-seg-btn ${viewMode === 'list' ? 'active' : ''}`}
+                onClick={() => setViewMode('list')}
+                data-testid="routines-tab-list"
+              >
+                List
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'calendar'}
+                className={`cw-seg-btn ${viewMode === 'calendar' ? 'active' : ''}`}
+                onClick={() => setViewMode('calendar')}
+                data-testid="routines-tab-calendar"
+              >
+                Week calendar
+              </button>
+            </div>
+            <button
+              type="button"
+              className="cw-btn cw-btn-primary"
+              onClick={() => setCreateOpen((v) => !v)}
+              data-testid="routines-new-btn"
+            >
+              <PlusIcon size={14} /> New routine
+            </button>
+          </div>
+        </header>
+
+        {errorMsg && (
+          <div className="cw-inline-alert" role="alert">
+            {errorMsg}
+          </div>
+        )}
+
+        {/* Create routine form (A7 policies included) */}
+        {createOpen && (
+          <form className="cw-ctx-card cw-routine-create" onSubmit={(e) => void handleCreate(e)} data-testid="routines-create-form">
+            <div className="cw-ctx-title">Schedule a routine</div>
+            <div className="cw-onboard-grid">
+              <label className="cw-form-field">
+                <span className="cw-form-label">Coworker</span>
+                <select value={botId} onChange={(e) => setBotId(e.target.value)} aria-label="Routine coworker">
+                  {roster.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="cw-form-field">
+                <span className="cw-form-label">Task sentence *</span>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Check monthly budget notes"
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  data-testid="routine-title-input"
+                />
+              </label>
+              <label className="cw-form-field">
+                <span className="cw-form-label">Schedule</span>
+                <input
+                  type="text"
+                  value={scheduleDraft}
+                  onChange={(e) => setScheduleDraft(e.target.value)}
+                  aria-label="Schedule"
+                />
+              </label>
+              <label className="cw-form-field">
+                <span className="cw-form-label">Mode</span>
+                <select value={modeDraft} onChange={(e) => setModeDraft(e.target.value as 'tell' | 'act')} aria-label="Mode">
+                  <option value="tell">Tell (read & report)</option>
+                  <option value="act">Act (prepare for approval)</option>
+                </select>
+              </label>
+              <label className="cw-form-field">
+                <span className="cw-form-label">If missed while offline</span>
+                <select value={missedPolicy} onChange={(e) => setMissedPolicy(e.target.value as 'skip' | 'run_once')} aria-label="Missed policy">
+                  <option value="skip">Skip missed slot</option>
+                  <option value="run_once">Run once on wake</option>
+                </select>
+              </label>
+              <label className="cw-form-field">
+                <span className="cw-form-label">If already running</span>
+                <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as 'skip' | 'wait')} aria-label="Overlap policy">
+                  <option value="skip">Skip overlapping run</option>
+                  <option value="wait">Wait for previous run</option>
+                </select>
+              </label>
+              <label className="cw-form-field">
+                <span className="cw-form-label">Where it posts</span>
+                <select value={runLocation} onChange={(e) => setRunLocation(e.target.value as 'thread' | 'main')} aria-label="Run location">
+                  <option value="thread">Dedicated thread</option>
+                  <option value="main">Main chat</option>
+                </select>
+              </label>
+            </div>
+            <div className="cw-create-submit-row">
+              <button type="button" className="cw-btn" onClick={() => setCreateOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="cw-btn cw-btn-primary" disabled={!titleDraft.trim()} data-testid="routine-save-btn">
+                Save routine
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* D7 Empty State */}
+        {!loading && routines.length === 0 && (
+          <div className="cw-d7-card" data-testid="routines-placeholder">
+            <div className="cw-d7-ghost-cal" aria-hidden="true">
+              {['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map((day, idx) => (
+                <div key={day} className="cw-d7-cal-col">
+                  <span className="cw-d7-cal-day">{day}</span>
+                  {idx % 2 === 0 && <span className="cw-d7-cal-pill" />}
+                </div>
+              ))}
+            </div>
+            <h2 className="cw-d7-title">Set it once. Find it done.</h2>
+            <p className="cw-d7-body">
+              Coworkers keep their own schedule and leave a note each time.
+            </p>
+            <div className="cw-mem-row-actions">
+              <button type="button" className="cw-btn cw-btn-primary" onClick={() => setCreateOpen(true)}>
+                Create routine
+              </button>
+              <button type="button" className="cw-btn" onClick={onGoCoworkers}>
+                Ask a coworker
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* List View */}
+        {!loading && routines.length > 0 && viewMode === 'list' && (
+          <section className="cw-inbox-card-stack" data-testid="routines-list">
+            {routines.map((r) => {
+              const cw = coworkerById.get(r.bot_id) ?? roster[0];
+              const badge = statusBadgeInfo(r);
+              const isExpanded = expandedId === r.id;
+              const runs = runsById[r.id] ?? [];
+              return (
+                <article key={r.id} className="cw-inbox-card" data-testid={`routine-card-${r.id}`}>
+                  <div className="cw-inbox-card-top">
+                    <div className="cw-inbox-card-who">
+                      <CoworkerAvatar
+                        name={cw.name}
+                        initials={cw.avatar}
+                        color={cw.avatarColor}
+                        glyph={cw.avatarGlyph}
+                        size={20}
+                      />
+                      <span className="cw-inbox-bot-name">{cw.name}</span>
+                      <span className={`cw-status-badge ${badge.cls}`}>{badge.label}</span>
+                    </div>
+                    <div className="cw-mem-row-actions">
+                      <button
+                        type="button"
+                        className="cw-mini-btn"
+                        disabled={busyId === r.id}
+                        onClick={() => void handleRunNow(r.id)}
+                        data-testid={`routine-run-${r.id}`}
+                      >
+                        Run now
+                      </button>
+                      <label className="cw-switch-label">
+                        <input
+                          type="checkbox"
+                          checked={r.enabled}
+                          disabled={busyId === r.id}
+                          aria-label={`Toggle ${r.title_sentence}`}
+                          onChange={(e) => void handlePatch(r.id, { enabled: e.target.checked })}
+                        />
+                        <span>{r.enabled ? 'On' : 'Off'}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="cw-routine-main">
+                    <h3 className="cw-inbox-card-title">{r.title_sentence}</h3>
+                    <p className="cw-inbox-card-summary">
+                      {r.schedule}
+                      {r.quiet_hours ? ` · quiet ${r.quiet_hours}` : ''}
+                      {r.last_run_at ? ` · last ran ${formatRelativeTime(r.last_run_at)}` : ''}
+                    </p>
+                  </div>
+
+                  <div className="cw-inbox-card-actions">
+                    <button
+                      type="button"
+                      className="cw-link-inline"
+                      aria-expanded={isExpanded}
+                      onClick={() => void toggleExpand(r.id)}
+                      data-testid={`routine-expand-${r.id}`}
+                    >
+                      {isExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+                      <span>Policies & run history</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="cw-mini-btn"
+                      aria-label={`Delete ${r.title_sentence}`}
+                      title="Delete routine"
+                      disabled={busyId === r.id}
+                      onClick={() => void handleDelete(r.id)}
+                    >
+                      <TrashIcon size={13} />
+                    </button>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="cw-routine-drawer">
+                      <div className="cw-onboard-grid">
+                        <label className="cw-form-field">
+                          <span className="cw-form-label">Missed while offline</span>
+                          <select
+                            value={r.missed_policy ?? 'skip'}
+                            onChange={(e) => void handlePatch(r.id, { missed_policy: e.target.value })}
+                            aria-label="Missed policy"
+                          >
+                            <option value="skip">Skip missed slot</option>
+                            <option value="run_once">Run once on wake</option>
+                          </select>
+                        </label>
+                        <label className="cw-form-field">
+                          <span className="cw-form-label">If already running</span>
+                          <select
+                            value={r.overlap_policy ?? 'skip'}
+                            onChange={(e) => void handlePatch(r.id, { overlap_policy: e.target.value })}
+                            aria-label="Overlap policy"
+                          >
+                            <option value="skip">Skip overlapping run</option>
+                            <option value="wait">Wait for previous run</option>
+                          </select>
+                        </label>
+                        <label className="cw-form-field">
+                          <span className="cw-form-label">Posts to</span>
+                          <select
+                            value={r.run_location ?? 'thread'}
+                            onChange={(e) => void handlePatch(r.id, { run_location: e.target.value })}
+                            aria-label="Run location"
+                          >
+                            <option value="thread">Dedicated thread</option>
+                            <option value="main">Main chat</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="cw-section-label">RECENT RUNS · {runs.length}</div>
+                      {runs.length === 0 ? (
+                        <div className="cw-d7-body">No runs recorded yet.</div>
+                      ) : (
+                        <div className="cw-mem-list">
+                          {runs.map((runRow) => (
+                            <div key={runRow.id} className="cw-mem-row">
+                              <div className="cw-mem-row-body">
+                                <div className="cw-mem-val">{runRow.summary || runRow.status}</div>
+                                <div className="cw-mem-quote">
+                                  {runRow.status} · {runRow.gate_outcome} · {formatRelativeTime(runRow.triggered_at)}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </section>
+        )}
+
+        {/* Week Calendar View (D5) */}
+        {!loading && routines.length > 0 && viewMode === 'calendar' && (
+          <section className="cw-week-cal" data-testid="routines-week-calendar">
+            {DAYS.map((day) => {
+              const dayRoutines = routines.filter((r) => routineOccursOnDay(r.schedule, day.key));
+              return (
+                <div key={day.key} className="cw-week-col">
+                  <div className="cw-week-col-head">
+                    <span>{day.label}</span>
+                    <button
+                      type="button"
+                      className="cw-mini-btn"
+                      aria-label={`Add routine for ${day.label}`}
+                      title={`Add routine for ${day.label}`}
+                      onClick={() => openSlotCreator(day.defaultSchedule)}
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div className="cw-week-col-body">
+                    {dayRoutines.length === 0 ? (
+                      <button
+                        type="button"
+                        className="cw-week-slot-empty"
+                        onClick={() => openSlotCreator(day.defaultSchedule)}
+                      >
+                        Click to schedule
+                      </button>
+                    ) : (
+                      dayRoutines.map((r) => {
+                        const cw = coworkerById.get(r.bot_id) ?? roster[0];
+                        const badge = statusBadgeInfo(r);
+                        return (
+                          <button
+                            key={`${day.key}-${r.id}`}
+                            type="button"
+                            className={`cw-week-event ${r.enabled ? '' : 'paused'}`}
+                            onClick={() => {
+                              setViewMode('list');
+                              setExpandedId(r.id);
+                            }}
+                          >
+                            <div className="cw-week-event-top">
+                              <CoworkerAvatar
+                                name={cw.name}
+                                initials={cw.avatar}
+                                color={cw.avatarColor}
+                                glyph={cw.avatarGlyph}
+                                size={20}
+                              />
+                              <span className={`cw-status-badge ${badge.cls}`}>{badge.label}</span>
+                            </div>
+                            <div className="cw-week-event-title">{r.title_sentence}</div>
+                            <div className="cw-week-event-time">{r.schedule}</div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+};

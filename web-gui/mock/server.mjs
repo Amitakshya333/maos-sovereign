@@ -244,10 +244,14 @@ const RING_ROUTINES = [
     trigger_kind: 'schedule',
     schedule: 'weekdays 08:30',
     recipe_id: 'file_organize',
-    mode: 'auto',
+    mode: 'tell',
     quiet_hours: '22:00-07:00',
+    missed_policy: 'skip',
+    overlap_policy: 'skip',
+    run_location: 'thread',
     enabled: true,
     fail_count: 0,
+    last_status: 'done',
     last_run_at: new Date(Date.now() - 3600_000).toISOString(),
     next_run_at: new Date(Date.now() + 72000_000).toISOString(),
   },
@@ -259,14 +263,204 @@ const RING_ROUTINES = [
     trigger_kind: 'schedule',
     schedule: 'fridays 16:00',
     recipe_id: 'email_summary',
-    mode: 'review',
+    mode: 'act',
     quiet_hours: '21:00-08:00',
-    enabled: false,
+    missed_policy: 'run_once',
+    overlap_policy: 'wait',
+    run_location: 'thread',
+    enabled: true,
     fail_count: 0,
-    last_run_at: null,
-    next_run_at: null,
+    last_status: 'needs_attention',
+    last_run_at: new Date(Date.now() - 7200_000).toISOString(),
+    next_run_at: new Date(Date.now() + 172800_000).toISOString(),
+  },
+  {
+    id: 'rt_budget_variance',
+    user_id: 'local:mock',
+    title_sentence: 'Compare Wednesday budget variance',
+    bot_id: 'analyst',
+    trigger_kind: 'schedule',
+    schedule: 'wednesdays 09:00',
+    recipe_id: 'budget_compare',
+    mode: 'tell',
+    quiet_hours: '22:00-07:00',
+    missed_policy: 'run_once',
+    overlap_policy: 'skip',
+    run_location: 'main',
+    enabled: true,
+    fail_count: 0,
+    last_status: 'queued',
+    last_run_at: new Date(Date.now() - 86400_000).toISOString(),
+    next_run_at: new Date(Date.now() + 43200_000).toISOString(),
   },
 ];
+
+const ROUTINE_RUNS_V2 = [
+  {
+    id: 'rrn_morning_01',
+    routine_id: 'rt_morning_check',
+    run_id: 'rr_cw_today_01',
+    triggered_at: new Date(Date.now() - 3600_000).toISOString(),
+    finished_at: new Date(Date.now() - 3560_000).toISOString(),
+    gate_outcome: 'ran',
+    notify_outcome: 'notified',
+    status: 'completed',
+    summary: 'Scanned Downloads with zero conflicts and indexed 2 new documents.',
+    error: null,
+  },
+  {
+    id: 'rrn_weekly_01',
+    routine_id: 'rt_weekly_digest',
+    run_id: 'rr_cw_email_01',
+    triggered_at: new Date(Date.now() - 7200_000).toISOString(),
+    finished_at: null,
+    gate_outcome: 'ran',
+    notify_outcome: 'pending_approval',
+    status: 'needs_attention',
+    summary: 'Prepared weekly email draft for Priya Nair; waiting on Send approval.',
+    error: null,
+  },
+  {
+    id: 'rrn_budget_01',
+    routine_id: 'rt_budget_variance',
+    run_id: null,
+    triggered_at: new Date(Date.now() - 86400_000).toISOString(),
+    finished_at: new Date(Date.now() - 86380_000).toISOString(),
+    gate_outcome: 'quiet_hours_skip',
+    notify_outcome: 'dropped_normal',
+    status: 'skipped',
+    summary: 'Skipped during quiet hours (22:00-07:00).',
+    error: null,
+  },
+];
+
+// --- CW-12 Vault Sources, Discovery & Scoped Company Vault (CONTRACTS.md 5.1, 5.2) ---
+const VAULT_SOURCES_V2 = [
+  {
+    source_id: 'src_ops_docs',
+    kind: 'folder',
+    location: 'documents:/Operations',
+    scope: 'operations',
+    labels: ['schedule', 'projects'],
+    clearance: 'internal',
+    retention_days: 90,
+    enabled: true,
+    last_polled_at: new Date(Date.now() - 180_000).toISOString(),
+  },
+  {
+    source_id: 'src_finance_sheets',
+    kind: 'drop_folder',
+    location: 'documents:/Finance',
+    scope: 'finance',
+    labels: ['finance', 'budgets'],
+    clearance: 'confidential',
+    retention_days: 180,
+    enabled: true,
+    last_polled_at: new Date(Date.now() - 600_000).toISOString(),
+  },
+];
+
+let DISCOVERY_STATE_V2 = {
+  has_domain: true,
+  confirmed: false,
+  sources_profiled: 2,
+  domain: null,
+};
+
+const TODAY_DATE = new Date().toISOString().slice(0, 10);
+const YESTERDAY_DATE = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+
+const VAULT_NOTES_V2 = [
+  {
+    path: `operations/daily/${TODAY_DATE}.md`,
+    title: `Operations Digest — ${TODAY_DATE}`,
+    scope: 'operations',
+    kind: 'daily',
+    clearance: 'internal',
+    date: TODAY_DATE,
+    anomaly_count: 1,
+    tags: ['daily', 'operations', 'budget'],
+    content_md: `# Operations Digest (${TODAY_DATE})\n\nAll recurring schedules stayed on pace today except [[operations/entities/project-atlas]] travel spend.\n\n## Highlights\n- Total Q3 spending sits **4.2% under baseline** across 3 cost centers (see [[finance/quarterly-budget]]).\n- Overnight folder ingest indexed 2 vendor statements cleanly.\n- Contractor review scheduled with [[operations/topics/vendor-onboarding]].\n`,
+  },
+  {
+    path: `operations/daily/${YESTERDAY_DATE}.md`,
+    title: `Operations Digest — ${YESTERDAY_DATE}`,
+    scope: 'operations',
+    kind: 'daily',
+    clearance: 'internal',
+    date: YESTERDAY_DATE,
+    anomaly_count: 0,
+    tags: ['daily', 'operations'],
+    content_md: `# Operations Digest (${YESTERDAY_DATE})\n\nRoutine file organization completed without conflicts.\n\n- Linked review: [[operations/entities/project-atlas]].\n- Preparation for [[finance/quarterly-budget]] weekly check.\n`,
+  },
+  {
+    path: 'operations/entities/project-atlas.md',
+    title: 'Project Atlas',
+    scope: 'operations',
+    kind: 'entity',
+    clearance: 'internal',
+    date: null,
+    anomaly_count: 0,
+    tags: ['projects', 'atlas', 'operations'],
+    content_md: `# Project Atlas\n\nActive cross-team milestone tracker maintained by Analyst and Writer.\n\n## Current State\n- Lead reviewer: Priya Nair\n- Monthly deliverables stored under [[operations/topics/vendor-onboarding]].\n- Budget reference: [[finance/quarterly-budget]].\n`,
+  },
+  {
+    path: 'operations/topics/vendor-onboarding.md',
+    title: 'Vendor Onboarding Checklist',
+    scope: 'operations',
+    kind: 'topic',
+    clearance: 'internal',
+    date: null,
+    anomaly_count: 0,
+    tags: ['vendors', 'onboarding', 'operations'],
+    content_md: `# Vendor Onboarding Checklist\n\n1. Verify signed agreement and tax registration.\n2. Confirm invoice payment window (14 days net).\n3. Link active engagements back to [[operations/entities/project-atlas]].\n`,
+  },
+  {
+    path: 'finance/quarterly-budget.md',
+    title: 'Q3 Quarterly Budget',
+    scope: 'finance',
+    kind: 'topic',
+    clearance: 'confidential',
+    date: null,
+    anomaly_count: 1,
+    tags: ['finance', 'budget', 'q3'],
+    content_md: `# Q3 Quarterly Budget\n\nSigned baseline workbook compared weekly on Wednesdays.\n\n- Overall variance: **-4.2%** under July baseline.\n- Travel & training flagged 1 item on [[operations/daily/${TODAY_DATE}]].\n- Entity alignment: [[operations/entities/project-atlas]].\n`,
+  },
+  {
+    path: 'finance/restricted-compensation.md',
+    title: 'Executive Compensation Ledger (Restricted)',
+    scope: 'finance',
+    kind: 'topic',
+    clearance: 'restricted',
+    date: null,
+    anomaly_count: 0,
+    tags: ['restricted', 'compensation'],
+    content_md: `# Restricted Compensation\n\nRestricted confidential personnel ledger referencing [[finance/quarterly-budget]].\n`,
+  },
+];
+
+const CLEARANCE_RANK = { public: 0, internal: 1, confidential: 2, restricted: 3 };
+
+function extractWikiLinks(md) {
+  const links = [];
+  const re = /\[\[([^\]]+)\]\]/g;
+  let m;
+  while ((m = re.exec(md)) !== null) {
+    const clean = m[1].split('|')[0].trim();
+    const full = clean.endsWith('.md') ? clean : `${clean}.md`;
+    if (!links.includes(full)) links.push(full);
+  }
+  return links;
+}
+
+function visibleVaultNotes(maxClearance = 'confidential', scopeFilter = '') {
+  const rank = CLEARANCE_RANK[maxClearance] ?? 2;
+  return VAULT_NOTES_V2.filter((n) => {
+    if ((CLEARANCE_RANK[n.clearance] ?? 1) > rank) return false;
+    if (scopeFilter && n.scope !== scopeFilter) return false;
+    return true;
+  });
+}
 
 const RING_THREAD_FILES = new Map();
 
@@ -2279,6 +2473,66 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { routines });
   }
 
+  if (req.method === 'POST' && path === '/api/routines') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const title_sentence = String(body.title_sentence ?? '').trim();
+    if (!title_sentence) return sendJson(res, 400, { error: 'invalid_input: title_sentence required' });
+    const routine = {
+      id: `rtn_${ringHex(6)}`,
+      user_id: 'local:mock',
+      bot_id: String(body.bot_id ?? 'lead'),
+      title_sentence,
+      trigger_kind: String(body.trigger_kind ?? 'schedule'),
+      schedule: String(body.schedule ?? 'weekdays 09:00'),
+      recipe_id: String(body.recipe_id ?? 'file_organize'),
+      mode: String(body.mode ?? 'tell'),
+      quiet_hours: String(body.quiet_hours ?? ''),
+      missed_policy: body.missed_policy === 'run_once' ? 'run_once' : 'skip',
+      overlap_policy: body.overlap_policy === 'wait' ? 'wait' : 'skip',
+      run_location: body.run_location === 'main' ? 'main' : 'thread',
+      enabled: true,
+      fail_count: 0,
+      last_status: 'queued',
+      last_run_at: null,
+      next_run_at: new Date(Date.now() + 86400_000).toISOString(),
+      thread_id: body.thread_id ?? null,
+    };
+    RING_ROUTINES.unshift(routine);
+    return sendJson(res, 201, { routine });
+  }
+
+  const routineRunNowMatch = path.match(/^\/api\/routines\/([^/]+)\/run$/);
+  if (req.method === 'POST' && routineRunNowMatch) {
+    const rid = safeDecodeParam(routineRunNowMatch[1]);
+    const r = RING_ROUTINES.find((x) => x.id === rid);
+    if (!r) return sendJson(res, 404, { error: 'routine_not_found' });
+    const nowIso = new Date().toISOString();
+    r.last_run_at = nowIso;
+    r.last_status = 'done';
+    const routine_run = {
+      id: `rrn_${ringHex(6)}`,
+      routine_id: r.id,
+      run_id: `rr_${ringHex(6)}`,
+      triggered_at: nowIso,
+      finished_at: nowIso,
+      gate_outcome: 'ran',
+      notify_outcome: 'notified',
+      status: 'completed',
+      summary: `Completed "${r.title_sentence}" cleanly.`,
+      error: null,
+    };
+    ROUTINE_RUNS_V2.unshift(routine_run);
+    return sendJson(res, 200, { routine_run });
+  }
+
+  const routineRunsListMatch = path.match(/^\/api\/routines\/([^/]+)\/runs$/);
+  if (req.method === 'GET' && routineRunsListMatch) {
+    const rid = safeDecodeParam(routineRunsListMatch[1]);
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 20)));
+    const runs = ROUTINE_RUNS_V2.filter((x) => x.routine_id === rid).slice(0, limit);
+    return sendJson(res, 200, { runs });
+  }
+
   const routinePatchMatch = path.match(/^\/api\/routines\/([^/]+)$/);
   if (req.method === 'PATCH' && routinePatchMatch) {
     const rid = safeDecodeParam(routinePatchMatch[1]);
@@ -2289,7 +2543,18 @@ const server = http.createServer(async (req, res) => {
     if (typeof body.schedule === 'string') r.schedule = body.schedule;
     if (typeof body.quiet_hours === 'string') r.quiet_hours = body.quiet_hours;
     if (typeof body.mode === 'string') r.mode = body.mode;
+    if (body.missed_policy === 'skip' || body.missed_policy === 'run_once') r.missed_policy = body.missed_policy;
+    if (body.overlap_policy === 'skip' || body.overlap_policy === 'wait') r.overlap_policy = body.overlap_policy;
+    if (body.run_location === 'thread' || body.run_location === 'main') r.run_location = body.run_location;
     return sendJson(res, 200, { routine: r });
+  }
+
+  if (req.method === 'DELETE' && routinePatchMatch) {
+    const rid = safeDecodeParam(routinePatchMatch[1]);
+    const idx = RING_ROUTINES.findIndex((x) => x.id === rid);
+    if (idx < 0) return sendJson(res, 404, { error: 'routine_not_found' });
+    RING_ROUTINES.splice(idx, 1);
+    return sendJson(res, 200, { deleted: true, id: rid });
   }
 
   // --- CONTRACTS 5.4 /api/memory/* ---
@@ -2647,13 +2912,284 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { item, card_status: cardStatus });
   }
 
+  // --- CONTRACTS 5.2 /api/discovery/* ---
   if (req.method === 'GET' && path === '/api/discovery/status') {
-    return sendJson(res, 200, {
-      has_domain: false,
+    return sendJson(res, 200, DISCOVERY_STATE_V2);
+  }
+
+  if (req.method === 'POST' && path === '/api/discovery/profile') {
+    const profiles = VAULT_SOURCES_V2.map((src) => ({
+      source_id: src.source_id,
+      kind: src.kind,
+      row_count: src.scope === 'finance' ? 148 : 312,
+      entity_columns: src.scope === 'finance' ? ['cost_center', 'budget_code'] : ['project_id', 'vendor_name'],
+      metric_columns: src.scope === 'finance' ? ['actual_spend', 'baseline_amount'] : ['tasks_completed', 'open_items'],
+      timestamp_column: 'recorded_at',
+      sample_headings: src.scope === 'finance' ? ['Q3 Baseline', 'Variance Summary'] : ['Operations Digest', 'Vendor Onboarding'],
+    }));
+    DISCOVERY_STATE_V2.sources_profiled = profiles.length;
+    return sendJson(res, 200, { profiles });
+  }
+
+  if (req.method === 'POST' && path === '/api/discovery/draft') {
+    const draft = {
+      version: 1,
       confirmed: false,
-      sources_profiled: 0,
-      domain: null,
+      org_kind_guess: 'project operations & budget workspace',
+      glossary: {
+        baseline: 'Signed quarterly budget workbook',
+        digest: 'Nightly plain-Markdown summary built from scoped workspace metrics',
+      },
+      entities: [
+        { name: 'Project', plural: 'projects', id_column: 'project_id', sources: ['src_ops_docs'] },
+        { name: 'Cost Center', plural: 'cost centers', id_column: 'cost_center', sources: ['src_finance_sheets'] },
+      ],
+      metrics: [
+        { name: 'Budget variance', unit: '%', entity: 'Cost Center', source_column: 'actual_spend', good_direction: 'lower' },
+        { name: 'Open items', unit: 'count', entity: 'Project', source_column: 'open_items', good_direction: 'lower' },
+      ],
+      events: ['document_added', 'threshold_alert', 'weekly_digest_ready'],
+      suggested_scopes: ['operations', 'finance'],
+      suggested_coworkers: [
+        {
+          id: 'analyst',
+          role_template: 'analyst',
+          display_name: 'Budget Analyst',
+          persona: 'Calm, precise. Compares metrics against baseline and cites rows.',
+          greeting: 'Ready to inspect tables, compare periods, and verify calculations.',
+        },
+        {
+          id: 'monitor',
+          role_template: 'monitor',
+          display_name: 'Schedule Monitor',
+          persona: 'Quiet watcher. Flags unexpected changes without noise.',
+          greeting: 'I watch your connected folders and notify you only when something shifts.',
+        },
+        {
+          id: 'writer',
+          role_template: 'writer',
+          display_name: 'Brief Writer',
+          persona: 'Concise colleague. Drafts clear summaries and verifies every number.',
+          greeting: 'Tell me who needs an update and I will draft it for your sign-off.',
+        },
+      ],
+      suggested_routines: [
+        {
+          title_sentence: 'Morning folder check',
+          trigger_kind: 'schedule',
+          schedule: 'weekdays 08:30',
+          recipe_id: 'file_organize',
+          mode: 'tell',
+        },
+        {
+          title_sentence: 'Weekly summary draft',
+          trigger_kind: 'schedule',
+          schedule: 'fridays 16:00',
+          recipe_id: 'email_summary',
+          mode: 'act',
+        },
+      ],
+    };
+    return sendJson(res, 200, { draft, validation_warnings: [] });
+  }
+
+  if (req.method === 'POST' && path === '/api/discovery/confirm') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const domain = body.domain ?? {};
+    domain.confirmed = true;
+    DISCOVERY_STATE_V2 = {
+      has_domain: true,
+      confirmed: true,
+      sources_profiled: VAULT_SOURCES_V2.length,
+      domain,
+    };
+    const coworkers_provisioned = Array.isArray(domain.suggested_coworkers)
+      ? domain.suggested_coworkers.map((c) => c.id || c.display_name)
+      : ['analyst', 'monitor', 'writer'];
+    return sendJson(res, 200, {
+      confirmed: true,
+      confirmed_at: new Date().toISOString(),
+      coworkers_provisioned,
     });
+  }
+
+  // --- CONTRACTS 5.1 /api/vault/* (scoped & clearance filtered per A2/A3) ---
+  if (req.method === 'GET' && path === '/api/vault/sources') {
+    return sendJson(res, 200, { sources: VAULT_SOURCES_V2 });
+  }
+
+  if (req.method === 'POST' && path === '/api/vault/sources') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const location = String(body.location ?? '').trim();
+    if (!location) return sendJson(res, 400, { error: 'invalid_input: location path is required' });
+    const source = {
+      source_id: `src_${ringHex(4)}`,
+      kind: String(body.kind ?? 'folder'),
+      location,
+      scope: String(body.scope ?? 'operations'),
+      labels: Array.isArray(body.labels) ? body.labels : ['documents'],
+      clearance: String(body.clearance ?? 'internal'),
+      retention_days: Number(body.retention_days ?? 90),
+      enabled: true,
+      last_polled_at: null,
+    };
+    VAULT_SOURCES_V2.push(source);
+    return sendJson(res, 201, { source });
+  }
+
+  const vaultSourceMatch = path.match(/^\/api\/vault\/sources\/([^/]+)$/);
+  if (req.method === 'DELETE' && vaultSourceMatch) {
+    const sid = safeDecodeParam(vaultSourceMatch[1]);
+    const idx = VAULT_SOURCES_V2.findIndex((s) => s.source_id === sid);
+    if (idx < 0) return sendJson(res, 404, { error: 'source_not_found' });
+    VAULT_SOURCES_V2.splice(idx, 1);
+    return sendJson(res, 200, { deleted: true, source_id: sid });
+  }
+
+  // Clearance helper: callers only see up to query ?clearance= or default 'confidential' (so restricted note is hidden!)
+  if (req.method === 'GET' && path === '/api/vault/tree') {
+    const scopeFilter = url.searchParams.get('scope') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const notes = visibleVaultNotes(clearance, scopeFilter);
+    const byScope = new Map();
+    for (const n of notes) {
+      if (!byScope.has(n.scope)) byScope.set(n.scope, []);
+      byScope.get(n.scope).push({
+        path: n.path,
+        name: n.path.split('/').pop(),
+        kind: n.kind,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    return sendJson(res, 200, {
+      scopes: [...byScope.entries()].map(([scope, nodes]) => ({ scope, nodes })),
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/vault/note') {
+    const notePath = url.searchParams.get('path') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const visible = visibleVaultNotes(clearance);
+    const note = visible.find((n) => n.path === notePath);
+    if (!note) return sendJson(res, 404, { error: 'note_not_found' });
+    const links = extractWikiLinks(note.content_md).filter((p) => visible.some((v) => v.path === p));
+    const backlinks = visible
+      .filter((other) => other.path !== note.path && extractWikiLinks(other.content_md).includes(note.path))
+      .map((other) => other.path);
+    return sendJson(res, 200, {
+      path: note.path,
+      scope: note.scope,
+      frontmatter: { title: note.title, kind: note.kind, clearance: note.clearance, date: note.date },
+      content_md: note.content_md,
+      links,
+      backlinks,
+      tags: note.tags,
+      sha256: crypto.createHash('sha256').update(note.content_md).digest('hex'),
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/vault/backlinks') {
+    const notePath = url.searchParams.get('path') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const visible = visibleVaultNotes(clearance);
+    const backlinks = visible
+      .filter((other) => other.path !== notePath && extractWikiLinks(other.content_md).includes(notePath))
+      .map((other) => {
+        const line = other.content_md.split('\n').find((l) => l.includes(notePath.replace(/\.md$/, ''))) ?? other.title;
+        return { source_path: other.path, title: other.title, snippet: line.trim() };
+      });
+    return sendJson(res, 200, { path: notePath, backlinks });
+  }
+
+  if (req.method === 'GET' && path === '/api/vault/tags') {
+    const scopeFilter = url.searchParams.get('scope') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const visible = visibleVaultNotes(clearance, scopeFilter);
+    const tagMap = new Map();
+    for (const n of visible) {
+      for (const t of n.tags) {
+        if (!tagMap.has(t)) tagMap.set(t, []);
+        tagMap.get(t).push(n.path);
+      }
+    }
+    return sendJson(res, 200, {
+      tags: [...tagMap.entries()].map(([tag, notes]) => ({ tag, count: notes.length, notes })),
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/vault/graph') {
+    const scopeFilter = url.searchParams.get('scope') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const visible = visibleVaultNotes(clearance, scopeFilter);
+    const visibleSet = new Set(visible.map((n) => n.path));
+    const edges = [];
+    const degreeMap = new Map();
+    for (const n of visible) {
+      for (const tgt of extractWikiLinks(n.content_md)) {
+        if (visibleSet.has(tgt)) {
+          edges.push({ source: n.path, target: tgt, kind: 'wikilink' });
+          degreeMap.set(n.path, (degreeMap.get(n.path) ?? 0) + 1);
+          degreeMap.set(tgt, (degreeMap.get(tgt) ?? 0) + 1);
+        }
+      }
+    }
+    return sendJson(res, 200, {
+      nodes: visible.map((n) => ({
+        id: n.path,
+        label: n.title,
+        scope: n.scope,
+        kind: n.kind,
+        degree: degreeMap.get(n.path) ?? 0,
+      })),
+      edges,
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/vault/calendar') {
+    const month = url.searchParams.get('month') || TODAY_DATE.slice(0, 7);
+    const scopeFilter = url.searchParams.get('scope') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const visible = visibleVaultNotes(clearance, scopeFilter);
+    const days = visible
+      .filter((n) => n.kind === 'daily' && n.date && n.date.startsWith(month))
+      .map((n) => ({ date: n.date, path: n.path, scope: n.scope, anomaly_count: n.anomaly_count ?? 0 }));
+    return sendJson(res, 200, { month, days });
+  }
+
+  if (req.method === 'GET' && path === '/api/vault/search') {
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const scopeFilter = url.searchParams.get('scope') || '';
+    const clearance = url.searchParams.get('clearance') || 'confidential';
+    const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? 20)));
+    const visible = visibleVaultNotes(clearance, scopeFilter);
+    const hits = visible
+      .filter((n) => !q || n.title.toLowerCase().includes(q) || n.content_md.toLowerCase().includes(q) || n.tags.some((t) => t.includes(q)))
+      .slice(0, limit)
+      .map((n, idx) => ({
+        doc_id: `vn_${idx}`,
+        title: n.title,
+        path: n.path,
+        scope: n.scope,
+        snippet: n.content_md.split('\n').find((l) => l.trim() && !l.startsWith('#')) ?? n.title,
+        score: 0.9 - idx * 0.05,
+      }));
+    return sendJson(res, 200, { hits });
+  }
+
+  if (req.method === 'POST' && path === '/api/vault/digest/run') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const scope = body.scope || 'operations';
+    const date = body.date || TODAY_DATE;
+    return sendJson(res, 200, { digests_written: 1, notes: [`${scope}/daily/${date}.md`] });
+  }
+
+  if (req.method === 'POST' && path === '/api/vault/export') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const dest = String(body.dest_dir ?? '').trim();
+    if (!dest || dest.includes('..') || /^[A-Za-z]:\\/.test(dest) && !dest.includes('exports')) {
+      return sendJson(res, 400, { error: 'export_path_outside_root: destination must stay inside vault/exports' });
+    }
+    return sendJson(res, 200, { exported_files: 4, scope: String(body.scope ?? 'operations'), dest_dir: dest });
   }
 
   return sendJson(res, 404, { error: 'unknown_endpoint' });
