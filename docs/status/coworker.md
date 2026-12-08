@@ -20,13 +20,13 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-03b | ui | 1/2 | CW-03 | merged (`cw-03b-visual-system`, G1-G4 `3494f65`) | 72e7741 (3494f65) |
 | CW-04 | platform | 1 | CW-00 | in_progress (`cw-04-identity-acl`, red `88ea5d8`, tab 4 wH:pE) | — |
 | CW-05 | core | 2 | CW-02 | in_progress (`cw-05-memory-checkpoint-docs`, tab 2 wH:p5) | — |
-| CW-06 | ui | 3 | CW-03b, CW-05 | in_progress (`cw-06-inbox-memory-cards`, mock + CONTRACTS, tab 3 wH:pA) | — |
+| CW-06 | ui | 3 | CW-03b, CW-05 | merged (`cw-06-inbox-memory-cards`, `H1-H3` `e798a94`; live pending CW-05) | c1fd75c (e798a94) |
 | CW-07 | platform | 2 | CW-04 | pending | — |
 | CW-08 | core | 3 | CW-05 | pending | — |
 | CW-09 | platform | 3 | CW-07 | pending | — |
 | CW-10 | platform | 4 | CW-09 | pending | — |
 | CW-11 | core | 4 | CW-08, CW-10 | pending | — |
-| CW-12 | ui | 4 | CW-06, CW-09, CW-10 | pending | — |
+| CW-12 | ui | 4 | CW-06, CW-09, CW-10 | in_progress (`cw-12-vault-routines-onboarding`, mocks; tab 3 wH:pA) | — |
 | CW-13 | lead | 5 | CW-11, CW-12 | pending | — |
 
 ## Ownership Exceptions & Rulings (Claude)
