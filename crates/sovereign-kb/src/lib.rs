@@ -17,6 +17,7 @@ pub mod fts;
 pub mod store;
 pub mod tags;
 
+pub use sovereign_vault as vault;
 pub use chunker::{chunk_text, ChunkConfig, TextChunk, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE};
 pub use embedder::{
     cosine_similarity, decode_f32_le, encode_f32_le, shared_ort_environment, Embedder,
@@ -28,6 +29,7 @@ pub use fts::{
 };
 pub use store::{Entity, GraphEdge, SqliteKbStore, DEFAULT_FTS_WEIGHT, RRF_K};
 pub use tags::{extract_tags, ExtractedTag, TagKind};
+pub use vault::{Caller, ClearanceLevel, DocAccess};
 
 /// Crate version helper kept for workspace binary smoke checks.
 pub fn kb_stub_version() -> &'static str {

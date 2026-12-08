@@ -10,6 +10,7 @@ use sovereign::server::{
 };
 use sovereign::services::build_app_services;
 use sovereign_agent::{AgentLlm, CoordinatorAgentLlm};
+use sovereign_kb::vault::NewUser;
 use sovereign_llm::{
     CompletionOptions, CompletionResponse, GpuCoordinator, JobPriority, LlmBackend, ModelEntry,
     ModelRegistry, ResidentModelInfo, StreamChunk,
@@ -1752,5 +1753,79 @@ async fn post_models_load_switches_to_extra_thinking_model() {
     assert_eq!(bad_resp.status(), reqwest::StatusCode::NOT_FOUND);
 
     gpu.shutdown().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn cw04_agent_routes_reject_non_admin_until_cw11() {
+    let (_tmp, base, token, state, handle) =
+        spawn_test_daemon_custom("cw04_agent_gate", false, false, None, None).await;
+
+    // Non-admin ring_users caller with a known token.
+    let user_token = "cw04-f1-ring-user-token";
+    state
+        .users
+        .add_user(
+            &NewUser::new(
+                "usr_ring",
+                "Ring User",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                user_token,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let client = reqwest::Client::new();
+    let chat_body = serde_json::json!({ "message": "read CANARY-A7" });
+    let runs_body = serde_json::json!({ "prompt": "read CANARY-A7" });
+
+    // 1. ring_users token -> POST /api/chat -> 403 (temporary CW-11 gate).
+    let chat_denied = client
+        .post(format!("{base}/api/chat"))
+        .header(AUTHORIZATION, format!("Bearer {user_token}"))
+        .json(&chat_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_text = chat_denied.text().await.unwrap();
+    assert!(denied_text.contains("workstation-admin only"));
+
+    // 2. ring_users token -> POST /api/ring/runs -> 403.
+    let runs_denied = client
+        .post(format!("{base}/api/ring/runs"))
+        .header(AUTHORIZATION, format!("Bearer {user_token}"))
+        .json(&runs_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(runs_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let runs_text = runs_denied.text().await.unwrap();
+    assert!(runs_text.contains("workstation-admin only"));
+
+    // 3. Daemon token still passes the gate: chat streams (200; SSE "unavailable"
+    // without an LLM), ring falls through to ring_disabled (404), never 403.
+    let chat_ok = client
+        .post(format!("{base}/api/chat"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&chat_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_ok.status(), reqwest::StatusCode::OK);
+    let chat_text = chat_ok.text().await.unwrap();
+    assert!(chat_text.contains("unavailable"));
+
+    let runs_through = client
+        .post(format!("{base}/api/ring/runs"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&runs_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(runs_through.status(), reqwest::StatusCode::NOT_FOUND);
+
+    drop(state);
     handle.abort();
 }

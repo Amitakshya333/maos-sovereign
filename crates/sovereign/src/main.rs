@@ -73,6 +73,11 @@ enum Commands {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Manage local users and access (coworker identity).
+    User {
+        #[command(subcommand)]
+        action: UserAction,
+    },
     /// Query running daemon status (or report local offline status).
     Status {
         /// Continuously poll daemon status every 2 seconds.
@@ -136,6 +141,25 @@ enum AuditAction {
     Verify,
 }
 
+#[derive(Debug, Subcommand)]
+enum UserAction {
+    /// Add a user with groups and clearances (prints a one-time bearer token).
+    Add {
+        /// Display name for the new user.
+        #[arg(long)]
+        name: Option<String>,
+        /// Explicit user id (default usr_<random>).
+        #[arg(long)]
+        user_id: Option<String>,
+        /// Comma-separated access scopes (e.g. ops,finance).
+        #[arg(long, value_delimiter = ',')]
+        groups: Vec<String>,
+        /// Comma-separated clearances (e.g. confidential,pii).
+        #[arg(long, value_delimiter = ',')]
+        clear: Vec<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -150,7 +174,7 @@ async fn main() -> ExitCode {
             }
         };
         println!(
-            "sovereign {} (use `sovereign tui`, `daemon`, `ingest`, `search`, `audit verify`, `verify-pack`, `status`, or `--help`)",
+            "sovereign {} (use `sovereign tui`, `daemon`, `ingest`, `search`, `audit verify`, `verify-pack`, `status`, `user add`, or `--help`)",
             env!("CARGO_PKG_VERSION")
         );
         return ExitCode::SUCCESS;
@@ -236,6 +260,20 @@ async fn main() -> ExitCode {
         },
         Commands::Audit { action } => match action {
             AuditAction::Verify => cmd_audit_verify(&cfg),
+        },
+        Commands::User { action } => match action {
+            UserAction::Add {
+                name,
+                user_id,
+                groups,
+                clear,
+            } => match cmd_user_add(&cfg, name, user_id, groups, clear) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("User error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
         },
         Commands::Status { watch } => match cmd_status(&cfg, watch).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -501,6 +539,31 @@ async fn cmd_ingest(
     } else {
         Ok(ExitCode::FAILURE)
     }
+}
+
+fn cmd_user_add(
+    cfg: &SovereignConfig,
+    name: Option<String>,
+    user_id: Option<String>,
+    groups: Vec<String>,
+    clear: Vec<String>,
+) -> sovereign_types::Result<ExitCode> {
+    let created = sovereign::services::run_user_add(
+        cfg,
+        sovereign::services::UserAddSpec {
+            user_id,
+            display_name: name,
+            groups,
+            clearances: clear,
+        },
+    )?;
+    println!("user_id: {}", created.user_id);
+    println!("display_name: {}", created.display_name);
+    println!("groups: {}", created.groups.join(","));
+    println!("clearances: {}", created.clearances.join(","));
+    println!("token: {}", created.token);
+    println!("(token printed once; store it now)");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_search(cfg: &SovereignConfig, query: &str, limit: usize) -> sovereign_types::Result<()> {

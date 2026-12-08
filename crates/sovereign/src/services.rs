@@ -3,7 +3,7 @@ use crate::bots::{load_agent_personas, load_ring_bots, BotPublic};
 use crate::config::{find_git_metadata, SovereignConfig};
 use crate::ring_extract::RingExtract;
 use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
-use crate::server::AppServices;
+use crate::server::{generate_session_token, AppServices};
 use sovereign_agent::ring::{
     load_recipes_dir, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader, MailTransport,
     RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
@@ -16,7 +16,11 @@ use sovereign_ingest::{
     install_ocr_ort_environment, IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor,
     PdfiumExtractor,
 };
-use sovereign_kb::{shared_ort_environment, OnnxMiniLmEmbedder, SqliteKbStore};
+use sovereign_kb::{
+    shared_ort_environment,
+    vault::{load_label_packs, NewUser, UserStore},
+    OnnxMiniLmEmbedder, SqliteKbStore,
+};
 use sovereign_llm::{
     CompletionOptions, CompletionResponse, GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig,
     SovereignVisionClient,
@@ -86,7 +90,10 @@ fn agent_deny_roots(cfg: &SovereignConfig, ingest_roots: &[PathBuf]) -> Vec<Path
 /// Open `<data_dir>/kb.sqlite` with `SqliteKbStore` and configured embedding paths.
 pub fn open_kb_store(cfg: &SovereignConfig) -> Result<Arc<SqliteKbStore>> {
     ensure_shared_ort_env();
-    let store = SqliteKbStore::open(cfg.kb_db_path())?.with_fts_weight(cfg.embeddings_fts_weight);
+    let label_packs = load_label_packs(&cfg.vault.label_packs_dir, &cfg.vault.label_packs)?;
+    let store = SqliteKbStore::open(cfg.kb_db_path())?
+        .with_fts_weight(cfg.embeddings_fts_weight)
+        .with_label_packs(label_packs);
     let store = if let Some(ref model_path) = cfg.embeddings_onnx_path {
         let tok_path = cfg.resolved_embeddings_tokenizer_path();
         store.with_embedder(Arc::new(OnnxMiniLmEmbedder::new(
@@ -195,6 +202,7 @@ pub fn build_app_services_with_ring_extractor(
     ring_extractor: Option<Arc<dyn DocExtractor>>,
 ) -> Result<AppServices> {
     let kb = open_kb_store(cfg)?;
+    let users = Arc::new(UserStore::open(UserStore::ring_db_path(&cfg.data_dir))?);
     if cfg.kb_mode() == "hybrid" && tokio::runtime::Handle::try_current().is_ok() {
         let kb_backfill = Arc::clone(&kb);
         tokio::task::spawn_blocking(move || {
@@ -389,6 +397,7 @@ pub fn build_app_services_with_ring_extractor(
 
     Ok(AppServices {
         kb,
+        users,
         pipeline,
         audit,
         bots,
@@ -400,6 +409,61 @@ pub fn build_app_services_with_ring_extractor(
         tool_deps,
         approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         ring,
+    })
+}
+
+/// New-user request for `sovereign user add` (CW-04 identity).
+pub struct UserAddSpec {
+    pub user_id: Option<String>,
+    pub display_name: Option<String>,
+    pub groups: Vec<String>,
+    pub clearances: Vec<String>,
+}
+
+/// Created user plus its one-time bearer token (printed once, never logged).
+pub struct CreatedUser {
+    pub user_id: String,
+    pub display_name: String,
+    pub groups: Vec<String>,
+    pub clearances: Vec<String>,
+    pub token: String,
+}
+
+/// Create a user in `ring_users` and audit the creation (without the token).
+pub fn run_user_add(cfg: &SovereignConfig, spec: UserAddSpec) -> Result<CreatedUser> {
+    let token = generate_session_token();
+    let user_id = spec
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("usr_{}", &token[..12]));
+    let display_name = spec
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| user_id.clone());
+    let store = UserStore::open(UserStore::ring_db_path(&cfg.data_dir))?;
+    let request = NewUser::new(&user_id, &display_name, spec.groups, spec.clearances, &token)?;
+    let record = store.add_user(&request)?;
+    let audit = AuditStore::open(&cfg.data_dir)?;
+    audit.append(serde_json::json!({
+        "kind": "user_added",
+        "user_id": record.user_id,
+        "display_name": record.display_name,
+        "groups": record.groups,
+        "clearances": record.clearances,
+        "by": workstation_user_id(),
+    }))?;
+    Ok(CreatedUser {
+        user_id: record.user_id,
+        display_name: record.display_name,
+        groups: record.groups,
+        clearances: record.clearances,
+        token,
     })
 }
 
@@ -558,6 +622,52 @@ fn build_optional_ocr(cfg: &SovereignConfig) -> Option<Arc<dyn OcrEngine>> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod cw04_user_tests {
+    use super::*;
+
+    #[test]
+    fn user_add_creates_audited_user_with_lookup_token() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cw04_user_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let config_path = root.join("sovereign.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let cfg = SovereignConfig::load(Some(&config_path), None).unwrap();
+        let created = run_user_add(
+            &cfg,
+            UserAddSpec {
+                user_id: Some("usr_ops".to_owned()),
+                display_name: Some("Ops User".to_owned()),
+                groups: vec!["ops".to_owned()],
+                clearances: vec!["confidential".to_owned(), "pii".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(created.user_id, "usr_ops");
+        assert_eq!(created.token.len(), 64);
+        let store = UserStore::open(UserStore::ring_db_path(&cfg.data_dir)).unwrap();
+        let found = store
+            .find_by_token(&created.token)
+            .unwrap()
+            .expect("token lookup");
+        assert_eq!(found.user_id, "usr_ops");
+        let audit = AuditStore::open(&cfg.data_dir).unwrap();
+        let blob = serde_json::to_string(&audit.events_since(0).unwrap()).unwrap();
+        assert!(blob.contains("user_added") && blob.contains("usr_ops"));
+        assert!(!blob.contains(&created.token));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
