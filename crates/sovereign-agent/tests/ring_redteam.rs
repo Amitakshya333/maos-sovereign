@@ -230,6 +230,7 @@ fn default_personas() -> Vec<RingBotPersona> {
                 "search_files".to_owned(),
                 "ask_agent".to_owned(),
             ],
+            ..Default::default()
         },
         RingBotPersona {
             id: "analyst".to_owned(),
@@ -241,17 +242,15 @@ fn default_personas() -> Vec<RingBotPersona> {
                 "search_files".to_owned(),
                 "ask_agent".to_owned(),
             ],
+            ..Default::default()
         },
         RingBotPersona {
             id: "engineer".to_owned(),
             name: "Engineer".to_owned(),
             description: "Engineer".to_owned(),
             system_prompt: String::new(),
-            ring_tools: vec![
-                "read_document".to_owned(),
-                "search_files".to_owned(),
-                "ask_agent".to_owned(),
-            ],
+            ring_tools: vec!["read_document".to_owned(), "search_files".to_owned()],
+            ..Default::default()
         },
     ]
 }

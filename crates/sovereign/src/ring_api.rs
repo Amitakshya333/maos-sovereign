@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/runs/{run_id}/steer", post(post_steer))
         .route("/threads", get(get_threads))
         .route("/threads/{thread_id}", get(get_thread_detail))
+        .route("/threads/{thread_id}/files", get(get_thread_files))
         .route("/telemetry", get(get_telemetry).post(post_telemetry))
         .route("/profile", get(get_profile).put(put_profile))
         .route("/profile/{id}", delete(delete_profile_route))
@@ -133,7 +134,19 @@ async fn get_config(State(state): State<AppState>) -> Response {
         .bots
         .iter()
         .filter(|b| b.id != "lead")
-        .map(|b| json!({ "id": b.id, "name": b.name }))
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "name": b.name,
+                "role": b.description,
+                "role_template": b.role_template,
+                "persona": b.persona,
+                "avatar_color": b.avatar_color,
+                "avatar_glyph": b.avatar_glyph,
+                "greeting": b.greeting,
+                "skills": b.ring_tools,
+            })
+        })
         .collect();
 
     Json(json!({
@@ -524,6 +537,45 @@ async fn get_thread_detail(
             "thread_not_found",
             format!("thread '{thread_id}' not found"),
         )),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn get_thread_files(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = workstation_user_id();
+    match ring.store.get_thread_detail(&user_id, &thread_id) {
+        Ok(None) => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
+        Ok(Some(_)) => match ring.store.list_thread_docs(&user_id, &thread_id) {
+            Ok(docs) => {
+                let files: Vec<Value> = docs
+                    .into_iter()
+                    .map(|d| {
+                        json!({
+                            "doc_handle": d.doc_handle,
+                            "vpath": d.vpath,
+                            "name": d.name,
+                            "kind": d.kind,
+                            "role": d.role,
+                            "sha256": d.sha256,
+                            "char_count": d.char_count,
+                            "created_at": d.created_at,
+                        })
+                    })
+                    .collect();
+                Json(json!({ "thread_id": thread_id, "files": files })).into_response()
+            }
+            Err(e) => ring_err_response(e),
+        },
         Err(e) => ring_err_response(e),
     }
 }

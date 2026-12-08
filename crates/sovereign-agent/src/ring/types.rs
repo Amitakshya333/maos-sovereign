@@ -1450,6 +1450,18 @@ pub struct DraftRow {
     pub message_id: Option<String>,
 }
 
+fn default_avatar_color() -> String {
+    "slate".to_owned()
+}
+
+fn default_avatar_glyph() -> String {
+    "monogram".to_owned()
+}
+
+fn default_memory_cap_chars() -> usize {
+    2400
+}
+
 /// Ring delegation persona loaded from `bots/*.toml` (`ring_tools` separate from legacy `tools`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RingBotPersona {
@@ -1459,6 +1471,36 @@ pub struct RingBotPersona {
     pub system_prompt: String,
     #[serde(default)]
     pub ring_tools: Vec<String>,
+    #[serde(default)]
+    pub role_template: String,
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default = "default_avatar_color")]
+    pub avatar_color: String,
+    #[serde(default = "default_avatar_glyph")]
+    pub avatar_glyph: String,
+    #[serde(default)]
+    pub greeting: String,
+    #[serde(default = "default_memory_cap_chars")]
+    pub memory_cap_chars: usize,
+}
+
+impl Default for RingBotPersona {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            system_prompt: String::new(),
+            ring_tools: Vec::new(),
+            role_template: String::new(),
+            persona: String::new(),
+            avatar_color: default_avatar_color(),
+            avatar_glyph: default_avatar_glyph(),
+            greeting: String::new(),
+            memory_cap_chars: default_memory_cap_chars(),
+        }
+    }
 }
 
 /// One grounded finding inside [`AgentReport`].

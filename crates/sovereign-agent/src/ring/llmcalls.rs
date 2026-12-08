@@ -2,6 +2,7 @@ use crate::loop_runner::AgentLlm;
 use crate::ring::delegate::{
     estimate_completion_tokens, estimate_messages_tokens, ChildBudget, CHILD_MAX_STEPS,
 };
+use crate::ring::persona::{build_cache_stable_system_prompt, RoleTemplateGlossary};
 use crate::ring::recipe::{Recipe, RecipeStepDef, SlotDef};
 use crate::ring::tools::{find_tool, validate_folder_vpath, SchemaCtx};
 use crate::ring::types::{
@@ -1619,6 +1620,14 @@ pub async fn call_prose_with_feedback(
     Ok(text)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProsePromptLayout<'a> {
+    pub persona: Option<&'a RingBotPersona>,
+    pub glossary: Option<&'a RoleTemplateGlossary>,
+    pub memory_section: Option<&'a str>,
+    pub now_local: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn call_prose_with_usage(
     llm: &dyn AgentLlm,
@@ -1630,6 +1639,50 @@ pub async fn call_prose_with_usage(
     model_calls: &mut usize,
     model_used: &mut String,
 ) -> RingResult<(String, Option<TokenUsage>)> {
+    call_prose_with_layout(
+        llm,
+        user_prompt,
+        facts,
+        context_text,
+        retry_feedback,
+        None,
+        delta_tx,
+        model_calls,
+        model_used,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn call_prose_with_layout(
+    llm: &dyn AgentLlm,
+    user_prompt: &str,
+    facts: &BTreeMap<String, String>,
+    context_text: &str,
+    retry_feedback: Option<&str>,
+    layout: Option<&ProsePromptLayout<'_>>,
+    delta_tx: mpsc::UnboundedSender<String>,
+    model_calls: &mut usize,
+    model_used: &mut String,
+) -> RingResult<(String, Option<TokenUsage>)> {
+    let default_lead = RingBotPersona {
+        id: "lead".to_owned(),
+        name: "Ring Lead".to_owned(),
+        description: "On-device coordinator.".to_owned(),
+        system_prompt: "Synthesize grounded answers from local evidence and tool outputs."
+            .to_owned(),
+        persona: "Calm, direct coordinator. Cites sources.".to_owned(),
+        role_template: "lead".to_owned(),
+        avatar_color: "teal".to_owned(),
+        avatar_glyph: "monogram".to_owned(),
+        greeting: "Ready when you are.".to_owned(),
+        memory_cap_chars: 2400,
+        ring_tools: Vec::new(),
+    };
+    let active_persona = layout.and_then(|l| l.persona).unwrap_or(&default_lead);
+    let glossary = layout.and_then(|l| l.glossary);
+    let sys_prompt = build_cache_stable_system_prompt(active_persona, SYSTEM_PROSE, glossary);
+
     let mut user_msg = String::new();
     if !facts.is_empty() {
         user_msg.push_str("Available facts (write {{name}} wherever you state one of these values; never type a number yourself):\n");
@@ -1638,17 +1691,37 @@ pub async fn call_prose_with_usage(
         }
         user_msg.push('\n');
     }
-    if context_text.trim().is_empty() {
+    if let Some(mem) = layout
+        .and_then(|l| l.memory_section)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_msg.push_str(&format!("<memory>\n{mem}\n</memory>\n\n"));
+    }
+    if !context_text.trim().is_empty() {
+        user_msg.push_str(&format!(
+            "<context>\n{}\n</context>\n\n",
+            context_text.trim()
+        ));
+    }
+    if let Some(now) = layout
+        .and_then(|l| l.now_local)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_msg.push_str(&format!("<now>{now}</now>\n\n"));
+    }
+    if user_msg.is_empty() {
         user_msg.push_str(user_prompt);
     } else {
-        user_msg.push_str(&format!("{context_text}\n\nUser prompt: {user_prompt}"));
+        user_msg.push_str(&format!("User prompt: {user_prompt}"));
     }
     if let Some(fb) = retry_feedback.map(str::trim).filter(|s| !s.is_empty()) {
         user_msg.push_str(&format!("\n\nCorrection needed: {fb}"));
     }
 
     let messages = vec![
-        ChatMessage::new(ChatRole::System, SYSTEM_PROSE),
+        ChatMessage::new(ChatRole::System, sys_prompt),
         ChatMessage::new(ChatRole::User, user_msg),
     ];
     let opts = CompletionOptions {

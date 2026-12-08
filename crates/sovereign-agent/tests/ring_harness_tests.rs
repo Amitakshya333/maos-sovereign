@@ -833,9 +833,24 @@ async fn file_organize_emits_events_in_contract_order() {
     assert!(all_events.iter().any(|e| e.event == "thinking"));
     let events: Vec<_> = all_events.into_iter().filter(|e| e.seq > 0).collect();
 
-    let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+    // Preserve exact C4 sequence invariant while allowing additive Coworker P3.2 events.
+    let c4_names: Vec<&str> = events
+        .iter()
+        .map(|e| e.event.as_str())
+        .filter(|n| {
+            !matches!(
+                *n,
+                "card"
+                    | "inbox_item"
+                    | "reply"
+                    | "activity_summary"
+                    | "thread_files"
+                    | "memory_changed"
+            )
+        })
+        .collect();
     assert_eq!(
-        names,
+        c4_names,
         vec![
             "run_started",
             "route",
@@ -859,6 +874,15 @@ async fn file_organize_emits_events_in_contract_order() {
             "done",
         ]
     );
+    assert!(events
+        .iter()
+        .any(|e| e.event == "card" && e.data["status"] == json!("pending")));
+    assert!(events
+        .iter()
+        .any(|e| e.event == "card" && e.data["status"] == json!("resolved")));
+    assert!(events.iter().any(|e| e.event == "inbox_item"));
+    assert!(events.iter().any(|e| e.event == "reply"));
+    assert!(events.iter().any(|e| e.event == "activity_summary"));
 
     for (i, ev) in events.iter().enumerate() {
         assert_eq!(ev.seq, (i + 1) as i64);

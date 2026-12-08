@@ -6,6 +6,7 @@ pub mod fsops;
 pub mod llmcalls;
 pub mod mail;
 pub mod memory;
+pub mod persona;
 pub mod policy;
 pub mod recipe;
 pub mod roots;
@@ -36,8 +37,9 @@ pub use fsops::{
 };
 pub use llmcalls::{
     call_child_report, call_child_report_with_budget, call_extract_fields, call_prose,
-    call_prose_with_feedback, fill_args, fill_args_with_budget, fill_args_with_tokens, fill_slots,
-    plan_child, plan_child_with_budget, ChildPlanEntry, ExtractFieldClaimSpec, ExtractedFieldClaim,
+    call_prose_with_feedback, call_prose_with_layout, fill_args, fill_args_with_budget,
+    fill_args_with_tokens, fill_slots, plan_child, plan_child_with_budget, ChildPlanEntry,
+    ExtractFieldClaimSpec, ExtractedFieldClaim, ProsePromptLayout,
 };
 pub use mail::{
     build_email_preview, extract_bare_email_from_header, is_wrapped_evidence,
@@ -52,6 +54,11 @@ pub use memory::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, lookup_contacts,
     resolve_contact_words, upsert_memory, upsert_memory_with_taint, validate_contact_email,
     ContactMatch, ContactResolution,
+};
+pub use persona::{
+    build_cache_stable_system_prompt, default_avatar_color_for_bot, fill_role_template,
+    normalize_avatar_color, normalize_avatar_glyph, RoleTemplateGlossary, AVATAR_GLYPHS,
+    D4_AVATAR_PALETTE,
 };
 pub use policy::{check_pins, tier_for, tier_for_recipe_step, vpath_matches_pin};
 pub use recipe::{

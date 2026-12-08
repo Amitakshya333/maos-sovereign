@@ -14,8 +14,9 @@ type DelegationFuture<'a> =
 use crate::ring::extract::DocExtractor;
 use crate::ring::fsops::{self, undo_journal, UndoResult};
 use crate::ring::llmcalls::{
-    call_child_report_with_budget, call_plan, call_prose_with_usage, fill_args_with_budget,
+    call_child_report_with_budget, call_plan, call_prose_with_layout, fill_args_with_budget,
     fill_args_with_run_handles, fill_slots, plan_child_with_budget, ExtraFillHandles, PlanEntry,
+    ProsePromptLayout,
 };
 use crate::ring::mail::{
     extract_bare_email_from_header, neutralize_evidence_markers, verify_and_read_attachment_bytes,
@@ -47,12 +48,12 @@ use crate::ring::tools::{
     PreviewOutcome, RunControlKind, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
-    now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove, DecisionExtras,
-    DelegationId, DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect, FileRecord,
-    JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins,
-    PlanSlotInfo, PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent,
-    RingResult, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel,
-    TaintSource, ThreadDocRow, Tier, UpsertThreadDocInput,
+    generate_prefixed_id, now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove,
+    DecisionExtras, DelegationId, DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect,
+    FileRecord, JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta,
+    PlanPins, PlanSlotInfo, PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError,
+    RingEvent, RingResult, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint,
+    TaintLevel, TaintSource, ThreadDocRow, Tier, UpsertThreadDocInput,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -1988,10 +1989,9 @@ impl RingRuntime {
                         "family": "chat",
                     }),
                 )?;
-                let (mut mem_ctx, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
-                if let Some(ref tnote) = thread_ctx_note {
-                    mem_ctx.push_str(tnote);
-                }
+                let (mem_ctx, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
+                let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
                 let base_ev = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
                 let evidence = if thread_ctx.raw_doc_evidence.is_empty() {
                     base_ev
@@ -2003,8 +2003,10 @@ impl RingRuntime {
                         run_id,
                         "chat",
                         &req.prompt,
-                        &mem_ctx,
+                        tctx_str,
                         &evidence,
+                        mem_opt,
+                        None,
                         &mut state,
                     )
                     .await?;
@@ -2016,6 +2018,7 @@ impl RingRuntime {
                         &summary,
                         Vec::new(),
                         &state,
+                        None,
                         started_at,
                     )
                     .await;
@@ -2365,11 +2368,10 @@ impl RingRuntime {
                                     "family": "chat",
                                 }),
                             )?;
-                            let (mut mem_ctx, _) =
+                            let (mem_ctx, _) =
                                 self.load_prompt_memory(&req.user_id, &req.prompt)?;
-                            if let Some(ref tnote) = thread_ctx_note {
-                                mem_ctx.push_str(tnote);
-                            }
+                            let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
+                            let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
                             let evidence =
                                 build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
                             let summary = self
@@ -2377,8 +2379,10 @@ impl RingRuntime {
                                     run_id,
                                     "chat",
                                     &req.prompt,
-                                    &mem_ctx,
+                                    tctx_str,
                                     &evidence,
+                                    mem_opt,
+                                    None,
                                     &mut state,
                                 )
                                 .await?;
@@ -2390,6 +2394,7 @@ impl RingRuntime {
                                     &summary,
                                     Vec::new(),
                                     &state,
+                                    None,
                                     started_at,
                                 )
                                 .await;
@@ -2551,6 +2556,7 @@ impl RingRuntime {
                         &msg,
                         state.remaining.clone(),
                         &state,
+                        Some(&plan),
                         started_at,
                     )
                     .await;
@@ -3551,6 +3557,7 @@ impl RingRuntime {
                                 step_agent == "inspector",
                             )
                             .await;
+                            self.emit_thread_files_event(run_id, &req.user_id, tid)?;
                         }
                     }
 
@@ -3573,14 +3580,36 @@ impl RingRuntime {
                             )?;
                         }
                     } else if tool_name == "notify_user" {
+                        let n_title = value.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        let n_body = value.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        let n_level = value
+                            .get("level")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("info");
                         self.emit_persisted(
                             run_id,
                             "notify",
                             json!({
                                 "run_id": run_id,
-                                "title": value.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                                "body": value.get("body").and_then(|v| v.as_str()).unwrap_or(""),
-                                "level": value.get("level").and_then(|v| v.as_str()).unwrap_or("info"),
+                                "title": n_title,
+                                "body": n_body,
+                                "level": n_level,
+                            }),
+                        )?;
+                        let item_id = generate_prefixed_id("inb_", 12);
+                        self.emit_persisted(
+                            run_id,
+                            "inbox_item",
+                            json!({
+                                "item_id": item_id,
+                                "tab": "fyi",
+                                "source": "run",
+                                "thread_id": thread_id,
+                                "run_id": run_id,
+                                "title": n_title,
+                                "summary": n_body,
+                                "ref_json": {},
+                                "created_at": now_utc_rfc3339(),
                             }),
                         )?;
                     }
@@ -3588,12 +3617,16 @@ impl RingRuntime {
                     let mut step_artifact_ids: Vec<String> = Vec::new();
                     if let Some(created) = value.get("created_artifacts").and_then(|v| v.as_array())
                     {
+                        let mut any_produced = false;
                         for art in created {
                             if let Some(id) = art.get("id").and_then(|v| v.as_str()) {
                                 step_artifact_ids.push(id.to_owned());
                                 if !state.run_artifacts.iter().any(|existing| existing == id) {
                                     state.run_artifacts.push(id.to_owned());
                                 }
+                                let art_kind = art.get("kind").cloned().unwrap_or(Value::Null);
+                                let art_path = art.get("path").cloned().unwrap_or(Value::Null);
+                                let art_sha = art.get("sha256").cloned().unwrap_or(Value::Null);
                                 self.emit_persisted(
                                     run_id,
                                     "artifact",
@@ -3601,11 +3634,38 @@ impl RingRuntime {
                                         "run_id": run_id,
                                         "step_id": step_id,
                                         "id": id,
-                                        "kind": art.get("kind").cloned().unwrap_or(Value::Null),
-                                        "path": art.get("path").cloned().unwrap_or(Value::Null),
-                                        "sha256": art.get("sha256").cloned().unwrap_or(Value::Null),
+                                        "kind": &art_kind,
+                                        "path": &art_path,
+                                        "sha256": &art_sha,
                                     }),
                                 )?;
+                                if let (Some(tid), Some(pstr)) =
+                                    (thread_id.as_deref(), art_path.as_str())
+                                {
+                                    let name = Path::new(pstr)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(pstr);
+                                    let kind_s = art_kind.as_str().unwrap_or("file");
+                                    let sha_s = art_sha.as_str().unwrap_or("");
+                                    let _ = self.store.upsert_thread_doc(&UpsertThreadDocInput {
+                                        thread_id: tid,
+                                        user_id: &req.user_id,
+                                        vpath: pstr,
+                                        name,
+                                        kind: kind_s,
+                                        role: "produced",
+                                        sha256: sha_s,
+                                        extracted_text: "",
+                                        tainted: false,
+                                    });
+                                    any_produced = true;
+                                }
+                            }
+                        }
+                        if any_produced {
+                            if let Some(tid) = thread_id.as_deref() {
+                                self.emit_thread_files_event(run_id, &req.user_id, tid)?;
                             }
                         }
                     }
@@ -4464,6 +4524,37 @@ impl RingRuntime {
                         }),
                     )?;
 
+                    if tool_name == "memory_save"
+                        && applied_val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        let m_key = applied_val
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let m_val = applied_val
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let line = if m_key.is_empty() {
+                            m_val.to_owned()
+                        } else {
+                            format!("{m_key}: {m_val}")
+                        };
+                        let journal_id = generate_prefixed_id("mj_", 12);
+                        self.emit_persisted(
+                            run_id,
+                            "memory_changed",
+                            json!({
+                                "run_id": run_id,
+                                "user_id": &req.user_id,
+                                "bot_id": Value::Null,
+                                "op": "add",
+                                "line": line,
+                                "journal_id": journal_id,
+                            }),
+                        )?;
+                    }
+
                     if tool_name != "undo_last" {
                         if let Some(jid) = applied_val.get("journal_id").and_then(|v| v.as_str()) {
                             let applied_cnt = applied_val
@@ -4566,6 +4657,7 @@ impl RingRuntime {
             &summary,
             state.remaining.clone(),
             &state,
+            Some(&plan),
             started_at,
         )
         .await
@@ -5824,6 +5916,66 @@ impl RingRuntime {
             }),
         )?;
 
+        let card_id = generate_prefixed_id("crd_", 12);
+        let thread_id = self
+            .store
+            .get_run(run_id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.thread_id);
+        let tier_str = match tier {
+            Tier::None => "none",
+            Tier::Safe => "safe",
+            Tier::Confirm => "confirm",
+            Tier::Strict => "strict",
+        };
+        let allow_always = tier != Tier::Strict;
+        let card_body = preview_val
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|k| format!("Review pending {k} action for {tool_name}."))
+            .unwrap_or_else(|| format!("Review pending action for {tool_name}."));
+        let card_payload = json!({
+            "approval_id": &approval_id,
+            "tier": tier_str,
+            "tool": tool_name,
+            "allow_always": allow_always,
+        });
+        self.emit_persisted(
+            run_id,
+            "card",
+            json!({
+                "run_id": run_id,
+                "card_id": &card_id,
+                "thread_id": &thread_id,
+                "kind": "approval",
+                "title": step_title,
+                "body": &card_body,
+                "status": "pending",
+                "expires_at": Value::Null,
+                "payload": &card_payload,
+            }),
+        )?;
+        let item_id = generate_prefixed_id("inb_", 12);
+        self.emit_persisted(
+            run_id,
+            "inbox_item",
+            json!({
+                "item_id": item_id,
+                "tab": "needs_you",
+                "source": "run",
+                "thread_id": &thread_id,
+                "run_id": run_id,
+                "title": step_title,
+                "summary": &card_body,
+                "ref_json": {
+                    "card_id": &card_id,
+                    "approval_id": &approval_id,
+                },
+                "created_at": now_utc_rfc3339(),
+            }),
+        )?;
+
         let outcome = self
             .approvals
             .wait_for_decision(
@@ -5846,6 +5998,21 @@ impl RingRuntime {
                 if let Some(st) = plan.steps.iter_mut().find(|s| s.id == step_id) {
                     st.status = StepStatus::Pending;
                 }
+                let _ = self.emit_persisted(
+                    run_id,
+                    "card",
+                    json!({
+                        "run_id": run_id,
+                        "card_id": &card_id,
+                        "thread_id": &thread_id,
+                        "kind": "approval",
+                        "title": step_title,
+                        "body": "This approval is no longer active.",
+                        "status": "inactive",
+                        "expires_at": Value::Null,
+                        "payload": &card_payload,
+                    }),
+                );
                 Ok(RingApprovalDecision::Cancelled)
             }
             ApprovalOutcome::Denied | ApprovalOutcome::TimedOut => {
@@ -5877,6 +6044,21 @@ impl RingRuntime {
                         "by": req.user_id,
                     }),
                 )?;
+                self.emit_persisted(
+                    run_id,
+                    "card",
+                    json!({
+                        "run_id": run_id,
+                        "card_id": &card_id,
+                        "thread_id": &thread_id,
+                        "kind": "approval",
+                        "title": step_title,
+                        "body": &card_body,
+                        "status": "denied",
+                        "expires_at": Value::Null,
+                        "payload": &card_payload,
+                    }),
+                )?;
                 Ok(RingApprovalDecision::Denied { err_code, err_msg })
             }
             ApprovalOutcome::Allowed => {
@@ -5901,6 +6083,21 @@ impl RingRuntime {
                         "id": approval_id,
                         "decision": "allowed",
                         "by": req.user_id,
+                    }),
+                )?;
+                self.emit_persisted(
+                    run_id,
+                    "card",
+                    json!({
+                        "run_id": run_id,
+                        "card_id": &card_id,
+                        "thread_id": &thread_id,
+                        "kind": "approval",
+                        "title": step_title,
+                        "body": &card_body,
+                        "status": "resolved",
+                        "expires_at": Value::Null,
+                        "payload": &card_payload,
                     }),
                 )?;
                 Ok(RingApprovalDecision::Proceed(extras))
@@ -6008,6 +6205,8 @@ impl RingRuntime {
         }
 
         if needs_prose {
+            let (mem_ctx, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
+            let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
             let wrapped_outputs = serde_json::to_value(&state.step_outputs)
                 .map(|v| sanitize_prose_context_value(&v))
                 .map(|v| wrap_untrusted_context_value(&v))
@@ -6016,7 +6215,16 @@ impl RingRuntime {
                 serde_json::to_string_pretty(&wrapped_outputs).unwrap_or_else(|_| "{}".to_owned());
             let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
             return self
-                .call_verified_prose(run_id, "summary", &req.prompt, &ctx_text, &evidence, state)
+                .call_verified_prose(
+                    run_id,
+                    "summary",
+                    &req.prompt,
+                    &ctx_text,
+                    &evidence,
+                    mem_opt,
+                    None,
+                    state,
+                )
                 .await;
         }
 
@@ -6069,6 +6277,7 @@ impl RingRuntime {
             "Run cancelled.",
             state.remaining.clone(),
             state,
+            Some(plan),
             started_at,
         )
         .await
@@ -6400,6 +6609,47 @@ impl RingRuntime {
         Ok(())
     }
 
+    fn emit_thread_files_event(
+        &self,
+        run_id: &str,
+        user_id: &str,
+        thread_id: &str,
+    ) -> RingResult<()> {
+        let Ok(docs) = self.store.list_thread_docs(user_id, thread_id) else {
+            return Ok(());
+        };
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for d in docs {
+            if !seen.insert(format!("{}:{}", d.role, d.vpath)) {
+                continue;
+            }
+            files.push(json!({
+                "doc_handle": d.doc_handle,
+                "vpath": d.vpath,
+                "name": d.name,
+                "kind": d.kind,
+                "role": d.role,
+                "sha256": d.sha256,
+                "char_count": d.char_count,
+                "created_at": d.created_at,
+            }));
+        }
+        self.emit_persisted(
+            run_id,
+            "thread_files",
+            json!({
+                "run_id": run_id,
+                "thread_id": thread_id,
+                "files": files,
+            }),
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finish_done(
         &self,
@@ -6409,6 +6659,7 @@ impl RingRuntime {
         summary: &str,
         remaining: Vec<String>,
         state: &RunState,
+        plan_opt: Option<&Plan>,
         started_at: Instant,
     ) -> RingResult<()> {
         let run_status = match done_status {
@@ -6475,6 +6726,63 @@ impl RingRuntime {
             run_status,
             Some(summary),
             Some(&now_utc_rfc3339()),
+        )?;
+
+        let primary_bot_id = plan_opt
+            .and_then(|p| {
+                p.steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.agent != "lead" && !s.agent.is_empty())
+                    .map(|s| s.agent.clone())
+            })
+            .unwrap_or_else(|| "lead".to_owned());
+        let citations = collect_reply_citations(state);
+        self.emit_persisted(
+            run_id,
+            "reply",
+            json!({
+                "run_id": run_id,
+                "thread_id": &thread_id,
+                "bot_id": primary_bot_id,
+                "text_md": summary,
+                "citations": citations,
+            }),
+        )?;
+
+        let activity_steps: Vec<Value> = plan_opt
+            .map(|p| {
+                p.steps
+                    .iter()
+                    .filter(|s| {
+                        !matches!(
+                            s.status,
+                            StepStatus::Pending | StepStatus::Skipped | StepStatus::SkippedDryRun
+                        )
+                    })
+                    .map(|s| {
+                        let label = clean_activity_step_label(&s.title, &s.tool);
+                        json!({
+                            "step_id": s.id,
+                            "label": label,
+                            "ok": s.status == StepStatus::Done,
+                            "agent": s.agent,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tools_used = state.step_outputs.len().max(activity_steps.len());
+        self.emit_persisted(
+            run_id,
+            "activity_summary",
+            json!({
+                "run_id": run_id,
+                "duration_ms": duration_ms,
+                "steps": activity_steps,
+                "tools_used": tools_used,
+                "on_device": true,
+            }),
         )?;
 
         self.emit_persisted(
@@ -8598,6 +8906,8 @@ impl RingRuntime {
         user_prompt: &str,
         context_text: &str,
         evidence: &str,
+        memory_section: Option<&str>,
+        persona_opt: Option<&RingBotPersona>,
         state: &mut RunState,
     ) -> RingResult<String> {
         let facts = state.facts.clone();
@@ -8607,17 +8917,26 @@ impl RingRuntime {
             ok: true,
             unsupported: Vec::new(),
         };
+        let now_local = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let active_persona = persona_opt.or_else(|| self.personas.iter().find(|p| p.id == "lead"));
 
         for attempt in 0..2 {
             let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
             let run_llm = self.llm_for_run(run_id);
+            let layout = ProsePromptLayout {
+                persona: active_persona,
+                glossary: None,
+                memory_section,
+                now_local: Some(&now_local),
+            };
             let raw_res = {
-                let mut call_fut = std::pin::pin!(call_prose_with_usage(
+                let mut call_fut = std::pin::pin!(call_prose_with_layout(
                     run_llm.as_ref(),
                     user_prompt,
                     &facts,
                     context_text,
                     feedback.as_deref(),
+                    Some(&layout),
                     tok_tx,
                     &mut state.model_calls,
                     &mut state.model_used,
@@ -9121,6 +9440,77 @@ fn prompt_targets_fresh_thread_doc(prompt: &str, docs: &[ThreadDocRow]) -> bool 
             r"\b(pdf|doc|document|file|spreadsheet|xlsx|excel|sheet|csv|resume|bio|cv|invoice|report|it|this|that|above|more|else|detail|details|who|what|when|where|which|how|why|summarize|summarise|explain|tell)\b",
         )
         .is_ok_and(|re| re.is_match(&lower))
+}
+
+fn clean_activity_step_label(title: &str, tool: &str) -> String {
+    let mut s = title.trim().to_owned();
+    while let Some(start) = s.find("{{") {
+        if let Some(rel_end) = s[start + 2..].find("}}") {
+            s.replace_range(start..start + 4 + rel_end, "");
+        } else {
+            break;
+        }
+    }
+    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        tool.replace('_', " ")
+    } else {
+        cleaned
+    }
+}
+
+fn collect_reply_citations(state: &RunState) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_cit = |kind: &str, reference: &str, label: &str| {
+        if reference.is_empty() || !seen.insert(reference.to_owned()) {
+            return;
+        }
+        out.push(json!({
+            "kind": kind,
+            "ref": reference,
+            "label": label,
+        }));
+    };
+
+    for v in state.step_outputs.values() {
+        if let Some(f) = v.get("file").and_then(Value::as_str) {
+            let label = Path::new(f)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(f);
+            push_cit("file", f, label);
+        }
+        if let Some(created) = v.get("created_artifacts").and_then(Value::as_array) {
+            for art in created {
+                if let Some(p) = art.get("path").and_then(Value::as_str) {
+                    let label = Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p);
+                    push_cit("file", p, label);
+                }
+            }
+        }
+        if let Some(hits) = v.get("hits").and_then(Value::as_array) {
+            for hit in hits {
+                if let Some(src) = hit.get("source_path").and_then(Value::as_str) {
+                    let label = hit
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(src);
+                    push_cit("kb", src, label);
+                }
+            }
+        }
+    }
+    for rec in state.handles.values().take(6) {
+        if !rec.is_dir {
+            push_cit("file", rec.path.as_str(), &rec.name);
+        }
+    }
+    out
 }
 
 fn truncate_json_strings_for_summary(val: &Value, max_chars: usize) -> Value {

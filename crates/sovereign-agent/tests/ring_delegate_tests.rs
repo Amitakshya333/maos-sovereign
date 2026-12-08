@@ -133,6 +133,7 @@ fn default_bots() -> Vec<RingBotPersona> {
             description: "Lead".to_owned(),
             system_prompt: "You are Ring Lead.".to_owned(),
             ring_tools: Vec::new(),
+            ..Default::default()
         },
         RingBotPersona {
             id: "analyst".to_owned(),
@@ -146,6 +147,7 @@ fn default_bots() -> Vec<RingBotPersona> {
                 "kb_search".to_owned(),
                 "verify_calculation".to_owned(),
             ],
+            ..Default::default()
         },
         RingBotPersona {
             id: "engineer".to_owned(),
@@ -158,6 +160,7 @@ fn default_bots() -> Vec<RingBotPersona> {
                 "list_dir".to_owned(),
                 "kb_search".to_owned(),
             ],
+            ..Default::default()
         },
         RingBotPersona {
             id: "doc-writer".to_owned(),
@@ -170,6 +173,7 @@ fn default_bots() -> Vec<RingBotPersona> {
                 "make_docx".to_owned(),
                 "make_pptx".to_owned(),
             ],
+            ..Default::default()
         },
         RingBotPersona {
             id: "inspector".to_owned(),
@@ -177,6 +181,7 @@ fn default_bots() -> Vec<RingBotPersona> {
             description: "Inspector".to_owned(),
             system_prompt: "You are Visual Inspector.".to_owned(),
             ring_tools: vec!["read_document".to_owned(), "search_files".to_owned()],
+            ..Default::default()
         },
     ]
 }
