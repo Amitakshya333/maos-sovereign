@@ -15,12 +15,12 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 |---|---|---|---|---|---|
 | CW-00 | lead | 0 | — | merged | fb19d5e |
 | CW-01 | core | 1 | CW-00 | merged | 0a9e739 (c5e4544) |
-| CW-02 | core | 1 | CW-01 | in_progress (`cw-02-events-personas`, tab 2 wH:p5) | — |
-| CW-03 | ui | 1/2 | CW-00, CW-02 | mocks merged (live pending CW-02) | 9291c12 (ab65e6c) |
-| CW-03b | ui | 1/2 | CW-03 | in_progress (`cw-03b-visual-system`, tab 3 wH:pA) | — |
+| CW-02 | core | 1 | CW-01 | merged (`cw-02-events-personas`) | 8db6158 (bab2635) |
+| CW-03 | ui | 1/2 | CW-00, CW-02 | mocks merged (live events on main `8db6158`) | 9291c12 (ab65e6c) |
+| CW-03b | ui | 1/2 | CW-03 | merged (`cw-03b-visual-system`, G1-G4 `3494f65`) | 72e7741 (3494f65) |
 | CW-04 | platform | 1 | CW-00 | in_progress (`cw-04-identity-acl`, red `88ea5d8`, tab 4 wH:pE) | — |
-| CW-05 | core | 2 | CW-02 | pending | — |
-| CW-06 | ui | 3 | CW-03b, CW-05 | pending | — |
+| CW-05 | core | 2 | CW-02 | in_progress (`cw-05-memory-checkpoint-docs`, tab 2 wH:p5) | — |
+| CW-06 | ui | 3 | CW-03b, CW-05 | in_progress (`cw-06-inbox-memory-cards`, mock + CONTRACTS, tab 3 wH:pA) | — |
 | CW-07 | platform | 2 | CW-04 | pending | — |
 | CW-08 | core | 3 | CW-05 | pending | — |
 | CW-09 | platform | 3 | CW-07 | pending | — |
