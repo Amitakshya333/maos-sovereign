@@ -1,0 +1,112 @@
+{
+  "documents": [
+    {
+      "filename": "delivery_manifest_dec.pdf",
+      "headings": [],
+      "media_type": "pdf"
+    },
+    {
+      "filename": "delivery_manifest_nov.pdf",
+      "headings": [],
+      "media_type": "pdf"
+    },
+    {
+      "filename": "restricted_carrier_tariff.md",
+      "headings": [
+        "Restricted Carrier Contract Addendum"
+      ],
+      "media_type": "md"
+    }
+  ],
+  "entity_columns": [
+    {
+      "cardinality": 6,
+      "column": "truck_id",
+      "null_count": 0,
+      "sample_values": [
+        "TRK-01",
+        "TRK-02",
+        "TRK-03",
+        "TRK-04",
+        "TRK-05",
+        "TRK-06"
+      ]
+    },
+    {
+      "cardinality": 6,
+      "column": "route_id",
+      "null_count": 0,
+      "sample_values": [
+        "R-North",
+        "R-East",
+        "R-West",
+        "R-South",
+        "R-Central",
+        "R-Coastal"
+      ]
+    }
+  ],
+  "event_columns": [
+    {
+      "cardinality": 2,
+      "column": "door_state",
+      "values": [
+        "closed",
+        "open"
+      ]
+    },
+    {
+      "cardinality": 4,
+      "column": "event",
+      "values": [
+        "routine_drop",
+        "thermal_excursion",
+        "seal_warning",
+        "door_held_open"
+      ]
+    }
+  ],
+  "files_scanned": 5,
+  "numeric_columns": [
+    {
+      "column": "cargo_temp_c",
+      "max": -4.2,
+      "min": -18.9,
+      "null_count": 0,
+      "p50": -18.5,
+      "p95": -18.1,
+      "parsed_unit": "c"
+    },
+    {
+      "column": "ambient_temp_c",
+      "max": 30.0,
+      "min": 24.0,
+      "null_count": 0,
+      "p50": 26.0,
+      "p95": 30.0,
+      "parsed_unit": "c"
+    },
+    {
+      "column": "door_open_mins",
+      "max": 47.0,
+      "min": 0.0,
+      "null_count": 0,
+      "p50": 0.0,
+      "p95": 2.0,
+      "parsed_unit": "mins"
+    }
+  ],
+  "row_count": 755,
+  "schema_hash": "431020030cdf3830878070d00641ccb2d036afa9c16e06699a93f36c0076a4fc",
+  "schema_version": 1,
+  "scope": "cold_chain",
+  "source_id": "src_cc",
+  "timestamp_column": {
+    "format": "rfc3339_or_iso8601",
+    "gap_count": 0,
+    "interval_secs_median": 21600,
+    "max_ts": "2026-12-07T18:00:00Z",
+    "min_ts": "2026-11-08T00:00:00Z",
+    "name": "timestamp"
+  }
+}

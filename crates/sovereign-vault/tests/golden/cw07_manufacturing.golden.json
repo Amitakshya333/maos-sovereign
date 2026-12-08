@@ -1,0 +1,97 @@
+{
+  "documents": [
+    {
+      "filename": "restricted_formula_spec.md",
+      "headings": [
+        "Restricted Vendor Alloy Spec"
+      ],
+      "media_type": "md"
+    },
+    {
+      "filename": "sop_manufacturing.md",
+      "headings": [
+        "Manufacturing Line Operations Note"
+      ],
+      "media_type": "md"
+    }
+  ],
+  "entity_columns": [
+    {
+      "cardinality": 4,
+      "column": "machine_id",
+      "null_count": 0,
+      "sample_values": [
+        "M-101",
+        "M-102",
+        "M-103",
+        "M-104"
+      ]
+    }
+  ],
+  "event_columns": [
+    {
+      "cardinality": 5,
+      "column": "status",
+      "values": [
+        "running",
+        "alarm_overtemp",
+        "slow_cycle",
+        "quality_hold",
+        "sensor_stale"
+      ]
+    },
+    {
+      "cardinality": 4,
+      "column": "event",
+      "values": [
+        "overtemp_alarm",
+        "cycle_slowdown",
+        "reject_spike",
+        "flatline_suspected"
+      ]
+    }
+  ],
+  "files_scanned": 4,
+  "numeric_columns": [
+    {
+      "column": "cycle_time_s",
+      "max": 41.2,
+      "min": 18.0,
+      "null_count": 3,
+      "p50": 18.4,
+      "p95": 18.7,
+      "parsed_unit": "s"
+    },
+    {
+      "column": "head_temp_c",
+      "max": 148.5,
+      "min": 80.0,
+      "null_count": 2,
+      "p50": 81.45,
+      "p95": 83.65,
+      "parsed_unit": "c"
+    },
+    {
+      "column": "reject_count",
+      "max": 29.0,
+      "min": 0.0,
+      "null_count": 3,
+      "p50": 1.0,
+      "p95": 1.0,
+      "parsed_unit": "count"
+    }
+  ],
+  "row_count": 484,
+  "schema_hash": "a079f100aa8622d0cd9ba0a66a3405857848212808cba6228234f31a4438a87d",
+  "schema_version": 1,
+  "scope": "manufacturing",
+  "source_id": "src_mfg",
+  "timestamp_column": {
+    "format": "rfc3339_or_iso8601",
+    "gap_count": 0,
+    "interval_secs_median": 21600,
+    "max_ts": "2026-12-07T18:00:00Z",
+    "min_ts": "2026-11-08T00:00:00Z",
+    "name": "timestamp"
+  }
+}

@@ -1826,6 +1826,42 @@ async fn cw04_agent_routes_reject_non_admin_until_cw11() {
         .unwrap();
     assert_eq!(runs_through.status(), reqwest::StatusCode::NOT_FOUND);
 
+    // 4. Approvals are admin-only too: non-admins can neither read nor act on them.
+    let approvals_denied = client
+        .get(format!("{base}/api/approvals"))
+        .header(AUTHORIZATION, format!("Bearer {user_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approvals_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let decide_denied = client
+        .post(format!("{base}/api/approvals/apr_missing"))
+        .header(AUTHORIZATION, format!("Bearer {user_token}"))
+        .json(&serde_json::json!({ "allow": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decide_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 5. Daemon token still reads approvals (200) and gets 404 for unknown ids.
+    let approvals_ok = client
+        .get(format!("{base}/api/approvals"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approvals_ok.status(), reqwest::StatusCode::OK);
+
+    let decide_missing = client
+        .post(format!("{base}/api/approvals/apr_missing"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "allow": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decide_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
     drop(state);
     handle.abort();
 }

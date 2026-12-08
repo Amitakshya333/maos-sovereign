@@ -3628,6 +3628,7 @@ dependencies = [
 name = "sovereign-vault"
 version = "0.1.0"
 dependencies = [
+ "calamine",
  "chrono",
  "hex",
  "regex",

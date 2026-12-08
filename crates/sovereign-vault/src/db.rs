@@ -4,9 +4,10 @@ use crate::access::{authorize_write, DocAccess};
 use crate::caller::Caller;
 use crate::filter::build_caller_filter;
 use crate::packs::{builtin_packs, detect_labels, LabelPack};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sovereign_types::{Result, SovereignError};
 use std::path::Path;
 use std::sync::{
@@ -263,6 +264,104 @@ pub struct NoteRow {
     pub sha256: String,
 }
 
+/// One registered source row.
+#[derive(Debug, Clone)]
+pub struct SourceRow {
+    pub source_id: String,
+    pub kind: String,
+    pub location: String,
+    pub scope: String,
+    pub labels: Vec<String>,
+    pub clearance_level: i64,
+    pub retention_days: i64,
+    pub schema_hash: String,
+    pub enabled: bool,
+    pub last_polled_at: Option<String>,
+}
+
+/// New document manifest entry (file identity; access label comes separately).
+#[derive(Debug, Clone)]
+pub struct NewManifest {
+    pub source_id: String,
+    pub source_path: String,
+    pub filename: String,
+    pub media_type: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+}
+
+/// One manifest row visible to the caller.
+#[derive(Debug, Clone)]
+pub struct ManifestRow {
+    pub doc_id: String,
+    pub source_id: String,
+    pub source_path: String,
+    pub filename: String,
+    pub media_type: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub scope: String,
+    pub labels: Vec<String>,
+    pub clearance_level: i64,
+    pub status: String,
+    pub retention_until: Option<String>,
+    pub ingested_at: String,
+    pub updated_at: String,
+}
+
+/// New non-numeric tabular row.
+#[derive(Debug, Clone)]
+pub struct NewRecord {
+    pub row_key: String,
+    pub row_json: String,
+    pub ts: String,
+    pub source_id: String,
+}
+
+/// One record row visible to the caller.
+#[derive(Debug, Clone)]
+pub struct RecordRow {
+    pub id: i64,
+    pub row_key: String,
+    pub row_json: String,
+    pub ts: String,
+    pub scope: String,
+}
+
+/// Record query constraints (ANDed with the Caller predicate).
+#[derive(Debug, Clone)]
+pub struct RecordQuery {
+    pub scope: Option<String>,
+    pub from_ts: Option<String>,
+    pub to_ts: Option<String>,
+    pub limit: usize,
+}
+
+/// One hourly rollup bucket visible to the caller.
+#[derive(Debug, Clone)]
+pub struct HourlyRow {
+    pub entity: String,
+    pub metric: String,
+    pub hour: String,
+    pub min: f64,
+    pub max: f64,
+    pub avg: f64,
+    pub n: i64,
+    pub unit: String,
+    pub scope: String,
+}
+
+/// Hourly query constraints (ANDed with the Caller predicate).
+#[derive(Debug, Clone)]
+pub struct HourlyQuery {
+    pub entity: Option<String>,
+    pub metric: Option<String>,
+    pub scope: Option<String>,
+    pub from_hour: Option<String>,
+    pub to_hour: Option<String>,
+    pub limit: usize,
+}
+
 /// Thread-safe vault store with Caller-filtered reads.
 pub struct VaultDb {
     conn: Mutex<Connection>,
@@ -297,6 +396,11 @@ impl VaultDb {
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))
             .map_err(sqlite_err)?;
+        // WAL + NORMAL: bulk ingest is many small writes; the raw store is a
+        // derived cache (source files survive in done//watched folders), so a
+        // torn last transaction on power loss is repaired by re-ingest.
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            .map_err(sqlite_err)?;
         conn.execute_batch(VAULT_SCHEMA_SQL).map_err(sqlite_err)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -328,10 +432,22 @@ impl VaultDb {
         out
     }
 
-    /// Register a source row (test/setup helper; CW-07 gates this behind admin Caller).
-    pub fn insert_source(&self, spec: &NewSource) -> Result<()> {
+    /// Union pack-detector labels over free text with a base label set (connectors).
+    pub fn union_detected_labels(&self, text: &str, labels: &[String]) -> Vec<String> {
+        self.with_detected_labels(text, labels)
+    }
+
+    /// Register a source row (admin only; re-registration replaces the row).
+    pub fn insert_source(&self, caller: &Caller, spec: &NewSource) -> Result<()> {
+        if !caller.is_admin() {
+            return Err(SovereignError::PolicyDenied(
+                "source registration is admin-only".into(),
+            ));
+        }
         if spec.source_id.trim().is_empty() {
-            return Err(SovereignError::InvalidInput("source_id must not be empty".into()));
+            return Err(SovereignError::InvalidInput(
+                "source_id must not be empty".into(),
+            ));
         }
         let access = DocAccess::new(&spec.scope, spec.labels.clone(), &spec.clearance)?;
         let conn = self.lock_conn()?;
@@ -393,11 +509,15 @@ impl VaultDb {
 
     /// Query series points; the Caller predicate runs inside SQL before `LIMIT`.
     pub fn query_series_as(&self, caller: &Caller, q: &SeriesQuery) -> Result<Vec<SeriesRow>> {
-        let filter =
-            build_caller_filter(caller, &self.packs, "scope", "clearance_level", "labels_json");
-        let mut sql = String::from(
-            "SELECT entity, metric, ts, val, unit, scope FROM series_points WHERE ",
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
         );
+        let mut sql =
+            String::from("SELECT entity, metric, ts, val, unit, scope FROM series_points WHERE ");
         sql.push_str(&filter.clause);
         let mut query_params = filter.params;
         if let Some(entity) = q.entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -412,7 +532,12 @@ impl VaultDb {
             sql.push_str(" AND scope = ?");
             query_params.push(Value::Text(scope.to_owned()));
         }
-        if let Some(from) = q.from_ts.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(from) = q
+            .from_ts
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sql.push_str(" AND ts >= ?");
             query_params.push(Value::Text(from.to_owned()));
         }
@@ -486,8 +611,13 @@ impl VaultDb {
 
     /// Query facts; the Caller predicate runs inside SQL before `LIMIT`.
     pub fn query_facts_as(&self, caller: &Caller, q: &FactQuery) -> Result<Vec<FactRow>> {
-        let filter =
-            build_caller_filter(caller, &self.packs, "scope", "clearance_level", "labels_json");
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
         let mut sql = String::from(
             "SELECT id, subject, predicate, object, unit, valid_from, valid_to, source_kind, source_id, scope FROM kb_facts WHERE ",
         );
@@ -537,12 +667,7 @@ impl VaultDb {
     }
 
     /// Insert one note index entry; detectors scan the title before authorization.
-    pub fn insert_note(
-        &self,
-        caller: &Caller,
-        note: &NewNote,
-        access: &DocAccess,
-    ) -> Result<()> {
+    pub fn insert_note(&self, caller: &Caller, note: &NewNote, access: &DocAccess) -> Result<()> {
         if note.path.trim().is_empty() || note.title.trim().is_empty() {
             return Err(SovereignError::InvalidInput(
                 "note path and title must not be empty".into(),
@@ -576,8 +701,13 @@ impl VaultDb {
 
     /// Fetch one note by path (`None` when missing or not visible to the caller).
     pub fn get_note_as(&self, caller: &Caller, path: &str) -> Result<Option<NoteRow>> {
-        let filter =
-            build_caller_filter(caller, &self.packs, "scope", "clearance_level", "labels_json");
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
         let sql = format!(
             "SELECT path, scope, title, note_kind, date, sha256 FROM vault_notes WHERE path = ? AND ({})",
             filter.clause
@@ -600,13 +730,14 @@ impl VaultDb {
     }
 
     /// List notes; the Caller predicate runs inside SQL (hidden notes never counted).
-    pub fn list_notes_as(
-        &self,
-        caller: &Caller,
-        scope: Option<&str>,
-    ) -> Result<Vec<NoteRow>> {
-        let filter =
-            build_caller_filter(caller, &self.packs, "scope", "clearance_level", "labels_json");
+    pub fn list_notes_as(&self, caller: &Caller, scope: Option<&str>) -> Result<Vec<NoteRow>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
         let mut sql = String::from(
             "SELECT path, scope, title, note_kind, date, sha256 FROM vault_notes WHERE ",
         );
@@ -634,10 +765,699 @@ impl VaultDb {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(sqlite_err)
     }
+    /// Fetch one source row by id (system read).
+    pub fn get_source(&self, source_id: &str) -> Result<Option<SourceRow>> {
+        let conn = self.lock_conn()?;
+        let row: Option<SourceColumns> = conn
+            .query_row(
+                "SELECT source_id, kind, location, scope, labels_json, clearance_level, retention_days, schema_hash, enabled, last_polled_at FROM vault_sources WHERE source_id = ?1",
+                params![source_id],
+                |r| {
+                    Ok(SourceColumns {
+                        source_id: r.get(0)?,
+                        kind: r.get(1)?,
+                        location: r.get(2)?,
+                        scope: r.get(3)?,
+                        labels_json: r.get(4)?,
+                        clearance_level: r.get(5)?,
+                        retention_days: r.get(6)?,
+                        schema_hash: r.get(7)?,
+                        enabled: r.get(8)?,
+                        last_polled_at: r.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        row.map(SourceColumns::into_row).transpose()
+    }
+
+    /// List all source rows ordered by id (system read).
+    pub fn list_sources(&self) -> Result<Vec<SourceRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_id, kind, location, scope, labels_json, clearance_level, retention_days, schema_hash, enabled, last_polled_at FROM vault_sources ORDER BY source_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SourceColumns {
+                    source_id: r.get(0)?,
+                    kind: r.get(1)?,
+                    location: r.get(2)?,
+                    scope: r.get(3)?,
+                    labels_json: r.get(4)?,
+                    clearance_level: r.get(5)?,
+                    retention_days: r.get(6)?,
+                    schema_hash: r.get(7)?,
+                    enabled: r.get(8)?,
+                    last_polled_at: r.get(9)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?
+            .into_iter()
+            .map(SourceColumns::into_row)
+            .collect()
+    }
+
+    /// Stamp a source's last poll time.
+    pub fn touch_source_poll(&self, source_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE vault_sources SET last_polled_at = ?1, updated_at = ?1 WHERE source_id = ?2",
+            params![now, source_id],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Store a deterministic source profile (admin only) and stamp the schema hash.
+    pub fn store_profile(
+        &self,
+        caller: &Caller,
+        source_id: &str,
+        profile_json: &str,
+        schema_hash: &str,
+    ) -> Result<String> {
+        if !caller.is_admin() {
+            return Err(SovereignError::PolicyDenied(
+                "profile storage is admin-only".into(),
+            ));
+        }
+        let profile_id = profile_id_for(source_id, schema_hash);
+        let conn = self.lock_conn()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO source_profiles (profile_id, source_id, schema_hash, profile_json, profiled_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![profile_id, source_id, schema_hash, profile_json, now],
+        )
+        .map_err(sqlite_err)?;
+        conn.execute(
+            "UPDATE vault_sources SET schema_hash = ?1, updated_at = ?2 WHERE source_id = ?3",
+            params![schema_hash, now, source_id],
+        )
+        .map_err(sqlite_err)?;
+        Ok(profile_id)
+    }
+
+    /// Latest stored profile for a source as (profile_id, schema_hash, json).
+    pub fn get_latest_profile(&self, source_id: &str) -> Result<Option<(String, String, String)>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT profile_id, schema_hash, profile_json FROM source_profiles WHERE source_id = ?1 ORDER BY profiled_at DESC LIMIT 1",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    /// Insert or refresh a manifest row. A known (source, path, sha) triple
+    /// returns the existing id unchanged (reactivating `deleted` rows); a new
+    /// sha for a known path supersedes the previous active row. Returns
+    /// (doc_id, changed).
+    pub fn upsert_manifest(
+        &self,
+        caller: &Caller,
+        manifest: &NewManifest,
+        access: &DocAccess,
+        retention_days: i64,
+    ) -> Result<(String, bool)> {
+        if manifest.source_id.trim().is_empty()
+            || manifest.source_path.trim().is_empty()
+            || manifest.filename.trim().is_empty()
+            || manifest.media_type.trim().is_empty()
+            || manifest.sha256.trim().is_empty()
+        {
+            return Err(SovereignError::InvalidInput(
+                "manifest source, path, filename, media and sha must not be empty".into(),
+            ));
+        }
+        let authed = authorize_write(caller, &self.packs, access)?;
+        let doc_id = doc_id_for(
+            manifest.source_id.trim(),
+            manifest.source_path.trim(),
+            manifest.sha256.trim(),
+        );
+        let conn = self.lock_conn()?;
+        let now = now_rfc3339();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT status FROM doc_manifest WHERE doc_id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if let Some(status) = existing {
+            if status == "deleted" {
+                conn.execute(
+                    "UPDATE doc_manifest SET status = 'active', updated_at = ?1 WHERE doc_id = ?2",
+                    params![now, doc_id],
+                )
+                .map_err(sqlite_err)?;
+                return Ok((doc_id, true));
+            }
+            return Ok((doc_id, false));
+        }
+        conn.execute(
+            "UPDATE doc_manifest SET status = 'superseded', updated_at = ?1 WHERE source_id = ?2 AND source_path = ?3 AND status = 'active'",
+            params![now, manifest.source_id.trim(), manifest.source_path.trim()],
+        )
+        .map_err(sqlite_err)?;
+        let retention_until = (chrono::Utc::now() + chrono::Duration::days(retention_days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        conn.execute(
+            "INSERT INTO doc_manifest (doc_id, source_id, source_path, filename, media_type, sha256, size_bytes, scope, labels_json, clearance_level, status, retention_until, ingested_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?12)",
+            params![
+                doc_id,
+                manifest.source_id.trim(),
+                manifest.source_path.trim(),
+                manifest.filename.trim(),
+                manifest.media_type.trim(),
+                manifest.sha256.trim(),
+                manifest.size_bytes,
+                authed.scope,
+                labels_json(&authed.labels)?,
+                authed.clearance_level,
+                retention_until,
+                now,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        Ok((doc_id, true))
+    }
+
+    /// List manifest rows; the Caller predicate runs inside SQL before ordering.
+    pub fn list_manifest_as(
+        &self,
+        caller: &Caller,
+        source_id: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<ManifestRow>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let mut sql = String::from(
+            "SELECT doc_id, source_id, source_path, filename, media_type, sha256, size_bytes, scope, labels_json, clearance_level, status, retention_until, ingested_at, updated_at FROM doc_manifest WHERE ",
+        );
+        sql.push_str(&filter.clause);
+        let mut query_params = filter.params;
+        if let Some(id) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND source_id = ?");
+            query_params.push(Value::Text(id.to_owned()));
+        }
+        if let Some(status) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND status = ?");
+            query_params.push(Value::Text(status.to_owned()));
+        }
+        sql.push_str(" ORDER BY source_path ASC");
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |r| {
+                Ok(ManifestColumns {
+                    doc_id: r.get(0)?,
+                    source_id: r.get(1)?,
+                    source_path: r.get(2)?,
+                    filename: r.get(3)?,
+                    media_type: r.get(4)?,
+                    sha256: r.get(5)?,
+                    size_bytes: r.get(6)?,
+                    scope: r.get(7)?,
+                    labels_json: r.get(8)?,
+                    clearance_level: r.get(9)?,
+                    status: r.get(10)?,
+                    retention_until: r.get(11)?,
+                    ingested_at: r.get(12)?,
+                    updated_at: r.get(13)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?
+            .into_iter()
+            .map(ManifestColumns::into_row)
+            .collect()
+    }
+
+    /// Insert one record row (`OR IGNORE` on the deterministic row key).
+    /// Returns the row id (existing id when the key was already present).
+    pub fn insert_record(
+        &self,
+        caller: &Caller,
+        record: &NewRecord,
+        access: &DocAccess,
+    ) -> Result<i64> {
+        if record.row_key.trim().is_empty()
+            || record.row_json.trim().is_empty()
+            || record.ts.trim().is_empty()
+        {
+            return Err(SovereignError::InvalidInput(
+                "record key, json and ts must not be empty".into(),
+            ));
+        }
+        let authed = authorize_write(caller, &self.packs, access)?;
+        let conn = self.lock_conn()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO records (source_id, row_key, row_json, ts, scope, labels_json, clearance_level, ingested_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.source_id,
+                record.row_key.trim(),
+                record.row_json,
+                record.ts.trim(),
+                authed.scope,
+                labels_json(&authed.labels)?,
+                authed.clearance_level,
+                now,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        if conn.changes() == 0 {
+            return conn
+                .query_row(
+                    "SELECT id FROM records WHERE source_id = ?1 AND row_key = ?2",
+                    params![record.source_id, record.row_key.trim()],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err);
+        }
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Query records; the Caller predicate runs inside SQL before `LIMIT`.
+    pub fn query_records_as(&self, caller: &Caller, q: &RecordQuery) -> Result<Vec<RecordRow>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let mut sql = String::from("SELECT id, row_key, row_json, ts, scope FROM records WHERE ");
+        sql.push_str(&filter.clause);
+        let mut query_params = filter.params;
+        if let Some(scope) = q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        if let Some(from) = q
+            .from_ts
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND ts >= ?");
+            query_params.push(Value::Text(from.to_owned()));
+        }
+        if let Some(to) = q.to_ts.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND ts <= ?");
+            query_params.push(Value::Text(to.to_owned()));
+        }
+        sql.push_str(" ORDER BY ts ASC LIMIT ?");
+        query_params.push(Value::Integer(q.limit as i64));
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |r| {
+                Ok(RecordRow {
+                    id: r.get(0)?,
+                    row_key: r.get(1)?,
+                    row_json: r.get(2)?,
+                    ts: r.get(3)?,
+                    scope: r.get(4)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Insert one series point, ignoring unique-key duplicates.
+    /// Returns true when the point was newly inserted.
+    pub fn upsert_series_point(
+        &self,
+        caller: &Caller,
+        point: &NewSeriesPoint,
+        access: &DocAccess,
+    ) -> Result<bool> {
+        if point.entity.trim().is_empty()
+            || point.metric.trim().is_empty()
+            || point.ts.trim().is_empty()
+        {
+            return Err(SovereignError::InvalidInput(
+                "series entity, metric and ts must not be empty".into(),
+            ));
+        }
+        let authed = authorize_write(caller, &self.packs, access)?;
+        let conn = self.lock_conn()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO series_points (entity, metric, ts, val, unit, quality, source_id, scope, labels_json, clearance_level, ingested_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                point.entity.trim(),
+                point.metric.trim(),
+                point.ts.trim(),
+                point.val,
+                point.unit,
+                point.quality,
+                point.source_id,
+                authed.scope,
+                labels_json(&authed.labels)?,
+                authed.clearance_level,
+                now,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        Ok(conn.changes() == 1)
+    }
+
+    /// Query hourly buckets; the Caller predicate runs inside SQL before `LIMIT`.
+    pub fn query_hourly_as(&self, caller: &Caller, q: &HourlyQuery) -> Result<Vec<HourlyRow>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let mut sql = String::from(
+            "SELECT entity, metric, hour, min, max, avg, n, unit, scope FROM series_hourly WHERE ",
+        );
+        sql.push_str(&filter.clause);
+        let mut query_params = filter.params;
+        if let Some(entity) = q.entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND entity = ?");
+            query_params.push(Value::Text(entity.to_owned()));
+        }
+        if let Some(metric) = q.metric.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND metric = ?");
+            query_params.push(Value::Text(metric.to_owned()));
+        }
+        if let Some(scope) = q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        if let Some(from) = q
+            .from_hour
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND hour >= ?");
+            query_params.push(Value::Text(from.to_owned()));
+        }
+        if let Some(to) = q
+            .to_hour
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND hour <= ?");
+            query_params.push(Value::Text(to.to_owned()));
+        }
+        sql.push_str(" ORDER BY hour ASC LIMIT ?");
+        query_params.push(Value::Integer(q.limit as i64));
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |r| {
+                Ok(HourlyRow {
+                    entity: r.get(0)?,
+                    metric: r.get(1)?,
+                    hour: r.get(2)?,
+                    min: r.get(3)?,
+                    max: r.get(4)?,
+                    avg: r.get(5)?,
+                    n: r.get(6)?,
+                    unit: r.get(7)?,
+                    scope: r.get(8)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Rebuild hourly buckets from series points (pure SQL). Points of one
+    /// source share one label set, so `MIN(labels_json)` is exact; the level
+    /// takes the bucket maximum (fail closed). Returns the bucket count.
+    pub fn rebuild_hourly_buckets(&self, source_id: Option<&str>) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "INSERT OR REPLACE INTO series_hourly (source_id, scope, clearance_level, entity, metric, hour, min, max, avg, n, unit, labels_json) SELECT source_id, scope, MAX(clearance_level), entity, metric, substr(ts, 1, 13) || ':00:00Z', MIN(val), MAX(val), AVG(val), COUNT(*), MIN(unit), MIN(labels_json) FROM series_points",
+        );
+        let mut select_params: Vec<Value> = Vec::new();
+        if let Some(id) = source_id {
+            sql.push_str(" WHERE source_id = ?");
+            select_params.push(Value::Text(id.to_owned()));
+        }
+        sql.push_str(" GROUP BY source_id, scope, entity, metric, substr(ts, 1, 13)");
+        conn.execute(&sql, params_from_iter(select_params))
+            .map_err(sqlite_err)?;
+        let mut count_sql = String::from("SELECT COUNT(*) FROM series_hourly");
+        let mut count_params: Vec<Value> = Vec::new();
+        if let Some(id) = source_id {
+            count_sql.push_str(" WHERE source_id = ?");
+            count_params.push(Value::Text(id.to_owned()));
+        }
+        let count: i64 = conn
+            .query_row(&count_sql, params_from_iter(count_params), |r| r.get(0))
+            .map_err(sqlite_err)?;
+        Ok(count as u64)
+    }
+
+    /// Delete series points older than `cutoff_ts` for one source.
+    pub fn delete_series_before(&self, source_id: &str, cutoff_ts: &str) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM series_points WHERE source_id = ?1 AND ts < ?2",
+            params![source_id, cutoff_ts],
+        )
+        .map_err(sqlite_err)?;
+        Ok(conn.changes())
+    }
+
+    /// Delete record rows older than `cutoff_ts` for one source.
+    pub fn delete_records_before(&self, source_id: &str, cutoff_ts: &str) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM records WHERE source_id = ?1 AND ts < ?2",
+            params![source_id, cutoff_ts],
+        )
+        .map_err(sqlite_err)?;
+        Ok(conn.changes())
+    }
+
+    /// Delete hourly buckets older than `cutoff_ts` for one source.
+    pub fn delete_hourly_before(&self, source_id: &str, cutoff_ts: &str) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM series_hourly WHERE source_id = ?1 AND hour < ?2",
+            params![source_id, cutoff_ts],
+        )
+        .map_err(sqlite_err)?;
+        Ok(conn.changes())
+    }
+
+    /// Flip active manifests past their retention date to `deleted`.
+    pub fn expire_manifests(&self, now_rfc3339: &str, source_id: Option<&str>) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "UPDATE doc_manifest SET status = 'deleted', updated_at = ?1 WHERE status = 'active' AND retention_until IS NOT NULL AND retention_until < ?2",
+        );
+        let mut update_params = vec![
+            Value::Text(now_rfc3339.to_owned()),
+            Value::Text(now_rfc3339.to_owned()),
+        ];
+        if let Some(id) = source_id {
+            sql.push_str(" AND source_id = ?3");
+            update_params.push(Value::Text(id.to_owned()));
+        }
+        conn.execute(&sql, params_from_iter(update_params))
+            .map_err(sqlite_err)?;
+        Ok(conn.changes())
+    }
+
+    /// Series point count for one source.
+    pub fn count_series(&self, source_id: &str) -> Result<u64> {
+        self.count_where(
+            "SELECT COUNT(*) FROM series_points WHERE source_id = ?1",
+            source_id,
+        )
+    }
+
+    /// Record row count for one source.
+    pub fn count_records(&self, source_id: &str) -> Result<u64> {
+        self.count_where(
+            "SELECT COUNT(*) FROM records WHERE source_id = ?1",
+            source_id,
+        )
+    }
+
+    /// Hourly bucket count for one source.
+    pub fn count_hourly(&self, source_id: &str) -> Result<u64> {
+        self.count_where(
+            "SELECT COUNT(*) FROM series_hourly WHERE source_id = ?1",
+            source_id,
+        )
+    }
+
+    /// Manifest row count for one source, optionally filtered by status.
+    pub fn count_manifest(&self, source_id: &str, status: Option<&str>) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from("SELECT COUNT(*) FROM doc_manifest WHERE source_id = ?1");
+        let mut query_params = vec![Value::Text(source_id.to_owned())];
+        if let Some(status) = status {
+            sql.push_str(" AND status = ?2");
+            query_params.push(Value::Text(status.to_owned()));
+        }
+        let count: i64 = conn
+            .query_row(&sql, params_from_iter(query_params), |r| r.get(0))
+            .map_err(sqlite_err)?;
+        Ok(count as u64)
+    }
+
+    fn count_where(&self, sql: &str, source_id: &str) -> Result<u64> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(sql, params![source_id], |r| r.get(0))
+            .map_err(sqlite_err)?;
+        Ok(count as u64)
+    }
+
+    /// Integrity probe: rows with a blank scope or a `labels_json` that is not
+    /// a JSON array, across every scoped table. CW-07 acceptance wants 0.
+    pub fn count_rows_missing_scope_or_labels(&self) -> Result<u64> {
+        const TABLES: [&str; 7] = [
+            "vault_sources",
+            "doc_manifest",
+            "series_points",
+            "series_hourly",
+            "records",
+            "kb_facts",
+            "vault_notes",
+        ];
+        let conn = self.lock_conn()?;
+        let mut total = 0u64;
+        for table in TABLES {
+            // Closed table list above; no caller input reaches the identifier.
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table} WHERE trim(scope) = '' OR scope IS NULL OR NOT (json_valid(labels_json) AND json_type(labels_json) = 'array')"
+            );
+            let count: i64 = conn.query_row(&sql, [], |r| r.get(0)).map_err(sqlite_err)?;
+            total += count as u64;
+        }
+        Ok(total)
+    }
 }
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Raw source columns (labels parsed outside the rusqlite closure).
+struct SourceColumns {
+    source_id: String,
+    kind: String,
+    location: String,
+    scope: String,
+    labels_json: String,
+    clearance_level: i64,
+    retention_days: i64,
+    schema_hash: String,
+    enabled: i64,
+    last_polled_at: Option<String>,
+}
+
+impl SourceColumns {
+    fn into_row(self) -> Result<SourceRow> {
+        Ok(SourceRow {
+            source_id: self.source_id,
+            kind: self.kind,
+            location: self.location,
+            scope: self.scope,
+            labels: parse_labels(self.labels_json)?,
+            clearance_level: self.clearance_level,
+            retention_days: self.retention_days,
+            schema_hash: self.schema_hash,
+            enabled: self.enabled != 0,
+            last_polled_at: self.last_polled_at,
+        })
+    }
+}
+
+/// Raw manifest columns (labels parsed outside the rusqlite closure).
+struct ManifestColumns {
+    doc_id: String,
+    source_id: String,
+    source_path: String,
+    filename: String,
+    media_type: String,
+    sha256: String,
+    size_bytes: i64,
+    scope: String,
+    labels_json: String,
+    clearance_level: i64,
+    status: String,
+    retention_until: Option<String>,
+    ingested_at: String,
+    updated_at: String,
+}
+
+impl ManifestColumns {
+    fn into_row(self) -> Result<ManifestRow> {
+        Ok(ManifestRow {
+            doc_id: self.doc_id,
+            source_id: self.source_id,
+            source_path: self.source_path,
+            filename: self.filename,
+            media_type: self.media_type,
+            sha256: self.sha256,
+            size_bytes: self.size_bytes,
+            scope: self.scope,
+            labels: parse_labels(self.labels_json)?,
+            clearance_level: self.clearance_level,
+            status: self.status,
+            retention_until: self.retention_until,
+            ingested_at: self.ingested_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+fn parse_labels(raw: String) -> Result<Vec<String>> {
+    serde_json::from_str(&raw)
+        .map_err(|e| SovereignError::Internal(format!("stored labels are not a JSON array: {e}")))
+}
+
+/// Deterministic `doc_` id from the manifest natural key.
+fn doc_id_for(source_id: &str, source_path: &str, sha256_hex: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(source_path.as_bytes());
+    hasher.update(b"|");
+    hasher.update(sha256_hex.as_bytes());
+    format!("doc_{}", &hex::encode(hasher.finalize())[..16])
+}
+
+/// Deterministic `prf_` id from source + schema hash (re-profiles replace).
+fn profile_id_for(source_id: &str, schema_hash: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(schema_hash.as_bytes());
+    format!("prf_{}", &hex::encode(hasher.finalize())[..12])
 }
 
 fn labels_json(labels: &[String]) -> Result<String> {

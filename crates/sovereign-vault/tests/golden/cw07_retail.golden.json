@@ -1,0 +1,149 @@
+{
+  "documents": [
+    {
+      "filename": "restricted_supplier_rebates.md",
+      "headings": [
+        "Restricted Supplier Rebate Tiers"
+      ],
+      "media_type": "md"
+    },
+    {
+      "filename": "supplier_invoice_sinv304.md",
+      "headings": [
+        "Supplier Invoice SINV-304"
+      ],
+      "media_type": "md"
+    }
+  ],
+  "entity_columns": [
+    {
+      "cardinality": 3,
+      "column": "store_id",
+      "null_count": 0,
+      "sample_values": [
+        "STR-01",
+        "STR-02",
+        "STR-03"
+      ]
+    },
+    {
+      "cardinality": 3,
+      "column": "sku",
+      "null_count": 0,
+      "sample_values": [
+        "SKU-101",
+        "SKU-102",
+        "SKU-103"
+      ]
+    },
+    {
+      "cardinality": 4,
+      "column": "invoice_id",
+      "null_count": 0,
+      "sample_values": [
+        "SINV-301",
+        "SINV-302",
+        "SINV-303",
+        "SINV-304"
+      ]
+    },
+    {
+      "cardinality": 2,
+      "column": "supplier",
+      "null_count": 0,
+      "sample_values": [
+        "NorthStar Goods",
+        "Metro Supply"
+      ]
+    }
+  ],
+  "event_columns": [],
+  "files_scanned": 5,
+  "numeric_columns": [
+    {
+      "column": "on_hand_units",
+      "max": 71.0,
+      "min": 0.0,
+      "null_count": 0,
+      "p50": 56.0,
+      "p95": 70.0,
+      "parsed_unit": "units"
+    },
+    {
+      "column": "reorder_point",
+      "max": 15.0,
+      "min": 15.0,
+      "null_count": 0,
+      "p50": 15.0,
+      "p95": 15.0,
+      "parsed_unit": "point"
+    },
+    {
+      "column": "transactions",
+      "max": 344.0,
+      "min": 148.0,
+      "null_count": 0,
+      "p50": 329.0,
+      "p95": 344.0,
+      "parsed_unit": ""
+    },
+    {
+      "column": "sales_inr",
+      "max": 137400.0,
+      "min": 61200.0,
+      "null_count": 0,
+      "p50": 132800.0,
+      "p95": 137100.0,
+      "parsed_unit": "inr"
+    },
+    {
+      "column": "returns_count",
+      "max": 44.0,
+      "min": 3.0,
+      "null_count": 0,
+      "p50": 4.0,
+      "p95": 5.0,
+      "parsed_unit": "count"
+    },
+    {
+      "column": "lines_sum_inr",
+      "max": 41200.0,
+      "min": 29400.0,
+      "null_count": 0,
+      "p50": 34200.0,
+      "p95": 41200.0,
+      "parsed_unit": "inr"
+    },
+    {
+      "column": "billed_total_inr",
+      "max": 48500.0,
+      "min": 29400.0,
+      "null_count": 0,
+      "p50": 34200.0,
+      "p95": 48500.0,
+      "parsed_unit": "inr"
+    },
+    {
+      "column": "variance_inr",
+      "max": 7300.0,
+      "min": 0.0,
+      "null_count": 0,
+      "p50": 0.0,
+      "p95": 7300.0,
+      "parsed_unit": "inr"
+    }
+  ],
+  "row_count": 364,
+  "schema_hash": "b2dc43787ae955365f5acaaf54b63d19e3c378e8eadae08c0c80e00e1828ff4a",
+  "schema_version": 1,
+  "scope": "retail",
+  "source_id": "src_ret",
+  "timestamp_column": {
+    "format": "rfc3339_or_iso8601",
+    "gap_count": 0,
+    "interval_secs_median": 86400,
+    "max_ts": "2026-12-07T12:00:00Z",
+    "min_ts": "2026-11-08T12:00:00Z",
+    "name": "timestamp"
+  }
+}

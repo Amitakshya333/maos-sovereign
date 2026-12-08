@@ -285,8 +285,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/audit/verify", get(get_audit_verify))
         .route("/netmon", get(get_netmon))
         .route("/chat", post(post_chat))
-        .route("/approvals", get(get_approvals))
-        .route("/approvals/{id}", post(post_approval))
+        .route(
+            "/approvals",
+            get(get_approvals).layer(middleware::from_fn(require_agent_admin)),
+        )
+        .route(
+            "/approvals/{id}",
+            post(post_approval).layer(middleware::from_fn(require_agent_admin)),
+        )
         .route("/artifacts", get(get_artifacts))
         .route("/artifacts/{id}", get(get_artifact))
         .nest(

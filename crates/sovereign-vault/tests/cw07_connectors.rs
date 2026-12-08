@@ -1,0 +1,545 @@
+//! CW-07 connectors: drop-folder polling, watched-folder scans, idempotent raw
+//! ingest, hourly rollups, retention, and HMAC audit entries.
+
+#[path = "cw07_support/mod.rs"]
+#[allow(dead_code)]
+mod support;
+
+use sovereign_vault::{
+    apply_retention, poll_drop_folder_once, rebuild_hourly, scan_watched_folder_once, Caller,
+    HourlyQuery, RecordQuery, SeriesQuery,
+};
+use support::*;
+
+fn all_series() -> SeriesQuery {
+    SeriesQuery {
+        entity: None,
+        metric: None,
+        scope: None,
+        from_ts: None,
+        to_ts: None,
+        limit: 100_000,
+    }
+}
+
+fn all_records() -> RecordQuery {
+    RecordQuery {
+        scope: None,
+        from_ts: None,
+        to_ts: None,
+        limit: 100_000,
+    }
+}
+
+#[test]
+fn drop_folder_poll_moves_files_to_done_and_ingests() {
+    let root = fresh_dir("drop_poll");
+    let drop = root.join("drop");
+    copy_fixture_set("manufacturing", &drop);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+
+    let report = poll_drop_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &drop_source("src_mfg", &drop, "manufacturing"),
+        &drop,
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 4);
+    assert_eq!(report.ingested, 4);
+    assert_eq!(report.moved, 4);
+    assert_eq!(report.failed, 0);
+    assert!(report.errors.is_empty());
+
+    // Drop dir holds only done/ now; every file moved.
+    let remaining: Vec<_> = std::fs::read_dir(&drop)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, vec![std::ffi::OsString::from("done")]);
+    let done_count = std::fs::read_dir(drop.join("done")).unwrap().count();
+    assert_eq!(done_count, 4);
+
+    // 480 telemetry rows x 3 numerics + 4 event rows x 1 numeric - 4 cross-file
+    // dupes (same values) = 1440 series points; 484 record rows; 4 manifests.
+    assert_eq!(db.count_series("src_mfg").unwrap(), 1440);
+    assert_eq!(db.count_records("src_mfg").unwrap(), 484);
+    assert_eq!(db.count_manifest("src_mfg", None).unwrap(), 4);
+
+    // Started + ingested HMAC audit pair per file; chain verifies.
+    assert_eq!(
+        audit_kinds(&audit),
+        vec![
+            "source_file_ingest_started",
+            "source_file_ingested",
+            "source_file_ingest_started",
+            "source_file_ingested",
+            "source_file_ingest_started",
+            "source_file_ingested",
+            "source_file_ingest_started",
+            "source_file_ingested",
+        ]
+    );
+    let verify = audit.verify().unwrap();
+    assert!(verify.ok);
+    assert_eq!(verify.checked_events, 8);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn drop_poll_is_idempotent_on_reingest() {
+    let root = fresh_dir("drop_idem");
+    let drop = root.join("drop");
+    copy_fixture_set("manufacturing", &drop);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    let source = drop_source("src_mfg", &drop, "manufacturing");
+
+    let first = poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    assert_eq!(first.ingested, 4);
+
+    // Move files back and poll again: nothing new lands.
+    for entry in std::fs::read_dir(drop.join("done")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), drop.join(entry.file_name())).unwrap();
+    }
+    let second = poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    assert_eq!(second.scanned, 4);
+    assert_eq!(second.ingested, 0);
+    assert_eq!(second.skipped_unchanged, 4);
+    assert_eq!(second.moved, 4);
+
+    assert_eq!(db.count_series("src_mfg").unwrap(), 1440);
+    assert_eq!(db.count_records("src_mfg").unwrap(), 484);
+    assert_eq!(db.count_manifest("src_mfg", None).unwrap(), 4);
+    // Unchanged files still emit started + ingested pairs (attempts are audited).
+    assert_eq!(audit.events_since(0).unwrap().len(), 16);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn all_three_sets_ingest_with_expected_counts() {
+    let root = fresh_dir("three_sets");
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+
+    for (set, src_id) in [
+        ("manufacturing", "src_mfg"),
+        ("cold_chain", "src_cc"),
+        ("retail", "src_ret"),
+    ] {
+        let dir = root.join(set);
+        copy_fixture_set(set, &dir);
+        let report = scan_watched_folder_once(
+            &db,
+            &caller,
+            Some(&audit),
+            &watched_source(src_id, &dir, set),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0, "{set}: {:?}", report.errors);
+    }
+
+    // manufacturing: 480x3 + 4x1 - 4 dupes; cold_chain: 716x3 + 39x1 (distinct
+    // entity keys, no dupes); retail: 90x3 + 270x2 + 4x3.
+    assert_eq!(db.count_series("src_mfg").unwrap(), 1440);
+    assert_eq!(db.count_series("src_cc").unwrap(), 2187);
+    assert_eq!(db.count_series("src_ret").unwrap(), 822);
+    assert_eq!(db.count_records("src_mfg").unwrap(), 484);
+    assert_eq!(db.count_records("src_cc").unwrap(), 755);
+    assert_eq!(db.count_records("src_ret").unwrap(), 364);
+    assert_eq!(db.count_manifest("src_mfg", None).unwrap(), 4);
+    assert_eq!(db.count_manifest("src_cc", None).unwrap(), 5);
+    assert_eq!(db.count_manifest("src_ret", None).unwrap(), 5);
+
+    // Spot-check anomaly values landed verbatim in series + records.
+    let spike = db
+        .query_series_as(
+            &caller,
+            &SeriesQuery {
+                entity: Some("M-102".into()),
+                metric: Some("head_temp_c".into()),
+                from_ts: Some("2026-11-15T12:00:00Z".into()),
+                to_ts: Some("2026-11-15T12:00:00Z".into()),
+                ..all_series()
+            },
+        )
+        .unwrap();
+    assert_eq!(spike.len(), 1);
+    assert_eq!(spike[0].val, 148.5);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn watched_folder_scan_is_readonly_recursive_and_idempotent() {
+    let root = fresh_dir("watched");
+    let share = root.join("share");
+    let nested = share.join("sub").join("deep");
+    copy_fixture_set("manufacturing", &nested);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    let source = watched_source("src_w", &share, "ops");
+
+    let first = scan_watched_folder_once(&db, &caller, Some(&audit), &source).unwrap();
+    assert_eq!(first.ingested, 4);
+    assert_eq!(first.moved, 0);
+
+    // Read-only: source tree untouched (4 files still nested, no done/ created).
+    assert_eq!(
+        std::fs::read_dir(&nested).unwrap().count(),
+        4,
+        "watched files must stay in place"
+    );
+    assert!(!share.join("done").exists());
+
+    let second = scan_watched_folder_once(&db, &caller, Some(&audit), &source).unwrap();
+    assert_eq!(second.ingested, 0);
+    assert_eq!(second.skipped_unchanged, 4);
+    assert_eq!(db.count_series("src_w").unwrap(), 1440);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn changed_file_supersedes_manifest_and_adds_only_new_points() {
+    let root = fresh_dir("supersede");
+    let drop = root.join("drop");
+    copy_fixture_set("manufacturing", &drop);
+    // Trim to one tabular file for a tight delta.
+    std::fs::remove_file(drop.join("events.ndjson")).unwrap();
+    std::fs::remove_file(drop.join("sop_manufacturing.md")).unwrap();
+    std::fs::remove_file(drop.join("restricted_formula_spec.md")).unwrap();
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    let source = drop_source("src_mfg", &drop, "manufacturing");
+
+    poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    assert_eq!(db.count_series("src_mfg").unwrap(), 1440);
+
+    // Append one row (new timestamp) and re-ingest from done/.
+    let done_csv = drop.join("done").join("telemetry_30d.csv");
+    let mut csv = std::fs::read_to_string(&done_csv).unwrap();
+    csv.push_str("2026-12-07T19:00:00Z,M-101,18.2,81.0,0,running\n");
+    std::fs::write(&done_csv, &csv).unwrap();
+    std::fs::rename(&done_csv, drop.join("telemetry_30d.csv")).unwrap();
+
+    let report = poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    assert_eq!(report.ingested, 1);
+    assert_eq!(db.count_series("src_mfg").unwrap(), 1443);
+
+    let manifests = db.list_manifest_as(&caller, Some("src_mfg"), None).unwrap();
+    assert_eq!(manifests.len(), 2);
+    assert_eq!(db.count_manifest("src_mfg", Some("active")).unwrap(), 1);
+    assert_eq!(db.count_manifest("src_mfg", Some("superseded")).unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unsupported_files_stay_and_are_skipped() {
+    let root = fresh_dir("unsupported");
+    let drop = root.join("drop");
+    std::fs::create_dir_all(&drop).unwrap();
+    std::fs::write(drop.join("stray.dat"), b"\x00\x01binary").unwrap();
+    std::fs::write(drop.join("notes.md"), "# Title\n\nBody.\n").unwrap();
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+
+    let report = poll_drop_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &drop_source("src_mfg", &drop, "manufacturing"),
+        &drop,
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.ingested, 1);
+    assert_eq!(report.skipped_unsupported, 1);
+    assert_eq!(report.moved, 1);
+
+    // Unsupported file is left in place (never silently dropped).
+    assert!(drop.join("stray.dat").exists());
+    assert!(drop.join("done").join("notes.md").exists());
+    assert_eq!(db.count_manifest("src_mfg", None).unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hourly_rollup_values_are_correct_and_idempotent() {
+    let root = fresh_dir("rollup");
+    let dir = root.join("mfg");
+    copy_fixture_set("manufacturing", &dir);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    scan_watched_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &watched_source("src_mfg", &dir, "manufacturing"),
+    )
+    .unwrap();
+
+    let written = rebuild_hourly(&db, &caller, Some("src_mfg")).unwrap();
+    // 4 entities x 3 metrics x 120 distinct hours, one point per bucket.
+    assert_eq!(written, 1440);
+    assert_eq!(db.count_hourly("src_mfg").unwrap(), 1440);
+
+    let buckets = db
+        .query_hourly_as(
+            &caller,
+            &HourlyQuery {
+                entity: Some("M-102".into()),
+                metric: Some("head_temp_c".into()),
+                scope: None,
+                from_hour: Some("2026-11-15T12:00:00Z".into()),
+                to_hour: Some("2026-11-15T12:00:00Z".into()),
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].min, 148.5);
+    assert_eq!(buckets[0].max, 148.5);
+    assert_eq!(buckets[0].avg, 148.5);
+    assert_eq!(buckets[0].n, 1);
+    assert_eq!(buckets[0].unit, "c");
+    assert_eq!(buckets[0].scope, "manufacturing");
+
+    // Rebuild is idempotent.
+    let rewritten = rebuild_hourly(&db, &caller, Some("src_mfg")).unwrap();
+    assert_eq!(rewritten, 1440);
+    assert_eq!(db.count_hourly("src_mfg").unwrap(), 1440);
+
+    // Non-admin callers cannot rebuild rollups.
+    let outsider = Caller::new(
+        "usr_out",
+        vec!["ops".to_owned()],
+        vec!["internal".to_owned()],
+    );
+    assert!(rebuild_hourly(&db, &outsider, Some("src_mfg")).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn retention_purges_old_rows_flips_manifests_and_audits() {
+    let root = fresh_dir("retention");
+    let dir = root.join("mfg");
+    copy_fixture_set("manufacturing", &dir);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    scan_watched_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &watched_source("src_mfg", &dir, "manufacturing"),
+    )
+    .unwrap();
+    rebuild_hourly(&db, &caller, Some("src_mfg")).unwrap();
+
+    // Far-future now: everything (Nov-Dec 2026) is past the 90-day window.
+    let now = chrono::DateTime::parse_from_rfc3339("2028-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let report = apply_retention(&db, &caller, Some(&audit), Some("src_mfg"), now).unwrap();
+    assert_eq!(report.deleted_series, 1440);
+    assert_eq!(report.deleted_records, 484);
+    assert_eq!(report.deleted_hourly, 1440);
+    assert_eq!(report.expired_manifests, 4);
+
+    assert_eq!(db.count_series("src_mfg").unwrap(), 0);
+    assert_eq!(db.count_records("src_mfg").unwrap(), 0);
+    assert_eq!(db.count_hourly("src_mfg").unwrap(), 0);
+    assert_eq!(db.count_manifest("src_mfg", Some("deleted")).unwrap(), 4);
+
+    let kinds = audit_kinds(&audit);
+    assert!(kinds.iter().any(|k| k == "retention_purge"));
+    let purge = audit
+        .events_since(0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event.get("kind").and_then(|v| v.as_str()) == Some("retention_purge"))
+        .unwrap();
+    assert_eq!(
+        purge.event.get("deleted_series").and_then(|v| v.as_u64()),
+        Some(1440)
+    );
+    assert!(audit.verify().unwrap().ok);
+
+    // Non-admin callers cannot run retention.
+    let outsider = Caller::new(
+        "usr_out",
+        vec!["manufacturing".to_owned()],
+        vec!["internal".to_owned()],
+    );
+    assert!(apply_retention(&db, &outsider, Some(&audit), Some("src_mfg"), now).is_err());
+
+    // Fresh window purges nothing.
+    let root2 = fresh_dir("retention_fresh");
+    let dir2 = root2.join("mfg");
+    copy_fixture_set("manufacturing", &dir2);
+    let (db2, audit2) = open_db_audit(&root2);
+    scan_watched_folder_once(
+        &db2,
+        &caller,
+        Some(&audit2),
+        &watched_source("src_mfg", &dir2, "manufacturing"),
+    )
+    .unwrap();
+    let fresh_now = chrono::DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let fresh = apply_retention(&db2, &caller, Some(&audit2), Some("src_mfg"), fresh_now).unwrap();
+    assert_eq!(fresh.deleted_series, 0);
+    assert_eq!(fresh.deleted_records, 0);
+    assert_eq!(fresh.expired_manifests, 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[test]
+fn source_registration_requires_admin() {
+    let root = fresh_dir("src_admin");
+    let (db, _audit) = open_db_audit(&root);
+    let outsider = Caller::new(
+        "usr_out",
+        vec!["manufacturing".to_owned()],
+        vec!["internal".to_owned()],
+    );
+    let spec = watched_source("src_x", &root, "manufacturing");
+    let denied = db.insert_source(&outsider, &spec);
+    assert!(denied.is_err());
+    db.insert_source(&admin(), &spec).unwrap();
+    assert!(db.get_source("src_x").unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_row_carries_scope_and_labels() {
+    let root = fresh_dir("scope_labels");
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    for (set, src_id) in [
+        ("manufacturing", "src_mfg"),
+        ("cold_chain", "src_cc"),
+        ("retail", "src_ret"),
+    ] {
+        let dir = root.join(set);
+        copy_fixture_set(set, &dir);
+        scan_watched_folder_once(
+            &db,
+            &caller,
+            Some(&audit),
+            &watched_source(src_id, &dir, set),
+        )
+        .unwrap();
+    }
+    rebuild_hourly(&db, &caller, None).unwrap();
+    assert_eq!(db.count_rows_missing_scope_or_labels().unwrap(), 0);
+    // Sanity: the probe ran over a non-empty store.
+    assert_eq!(db.count_series("src_mfg").unwrap(), 1440);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn outsider_record_query_is_wired_for_acl() {
+    // Smoke: record reads resolve through the Caller filter (full matrix in cw07_acl).
+    let root = fresh_dir("records_smoke");
+    let dir = root.join("mfg");
+    copy_fixture_set("manufacturing", &dir);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    scan_watched_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &watched_source("src_mfg", &dir, "manufacturing"),
+    )
+    .unwrap();
+    let rows = db.query_records_as(&caller, &all_records()).unwrap();
+    assert_eq!(rows.len(), 484);
+    assert!(rows.iter().all(|r| r.scope == "manufacturing"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn broken_audit_ledger_fails_ingest_closed() {
+    let root = fresh_dir("audit_closed");
+    let drop = root.join("drop");
+    copy_fixture_set("manufacturing", &drop);
+    let (db, audit) = open_db_audit(&root);
+    // Remove the external HMAC key: every append now fails.
+    std::fs::remove_file(audit.key_path()).unwrap();
+    let caller = admin();
+    let report = poll_drop_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &drop_source("src_mfg", &drop, "manufacturing"),
+        &drop,
+    )
+    .unwrap();
+    assert_eq!(report.ingested, 0);
+    assert_eq!(report.failed, 4);
+    assert!(report.errors.iter().all(|e| e.contains("audit")));
+    // Nothing landed, nothing moved.
+    assert_eq!(db.count_series("src_mfg").unwrap(), 0);
+    assert_eq!(db.count_manifest("src_mfg", None).unwrap(), 0);
+    assert_eq!(std::fs::read_dir(&drop).unwrap().count(), 4);
+    assert!(!drop.join("done").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn source_profile_stores_and_roundtrips() {
+    use sovereign_vault::profile_files;
+    let root = fresh_dir("profile_store");
+    let dir = root.join("mfg");
+    copy_fixture_set("manufacturing", &dir);
+    let (db, _audit) = open_db_audit(&root);
+    let caller = admin();
+    db.insert_source(&caller, &drop_source("src_mfg", &dir, "manufacturing"))
+        .unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let profile = profile_files("src_mfg", "manufacturing", &files).unwrap();
+    let json = serde_json::to_string(&profile).unwrap();
+    let id = db
+        .store_profile(&caller, "src_mfg", &json, &profile.schema_hash)
+        .unwrap();
+    assert!(id.starts_with("prf_"));
+    let stored = db.get_latest_profile("src_mfg").unwrap().expect("profile");
+    assert_eq!(stored.0, id);
+    assert_eq!(stored.1, profile.schema_hash);
+    assert_eq!(stored.2, json);
+    assert_eq!(
+        db.get_source("src_mfg").unwrap().unwrap().schema_hash,
+        profile.schema_hash
+    );
+    // Re-store is idempotent (same deterministic id).
+    let id2 = db
+        .store_profile(&caller, "src_mfg", &json, &profile.schema_hash)
+        .unwrap();
+    assert_eq!(id, id2);
+    // Non-admin cannot store.
+    let outsider = Caller::new(
+        "usr_out",
+        vec!["manufacturing".to_owned()],
+        vec!["internal".to_owned()],
+    );
+    assert!(db
+        .store_profile(&outsider, "src_mfg", &json, &profile.schema_hash)
+        .is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}

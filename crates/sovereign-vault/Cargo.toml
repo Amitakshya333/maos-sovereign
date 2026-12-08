@@ -9,6 +9,7 @@ default = []
 mqtt = ["dep:rumqttc"]
 
 [dependencies]
+calamine = "0.39.0"
 chrono.workspace = true
 hex.workspace = true
 regex.workspace = true
