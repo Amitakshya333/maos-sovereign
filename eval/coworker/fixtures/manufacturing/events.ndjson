@@ -1,0 +1,4 @@
+{"ts": "2026-11-15T12:00:00Z", "machine_id": "M-102", "event": "overtemp_alarm", "head_temp_c": 148.5}
+{"ts": "2026-11-22T06:00:00Z", "machine_id": "M-101", "event": "cycle_slowdown", "cycle_time_s": 41.2}
+{"ts": "2026-11-29T18:00:00Z", "machine_id": "M-104", "event": "reject_spike", "reject_count": 29}
+{"ts": "2026-12-04T18:00:00Z", "machine_id": "M-103", "event": "flatline_suspected", "head_temp_c": 80.0}

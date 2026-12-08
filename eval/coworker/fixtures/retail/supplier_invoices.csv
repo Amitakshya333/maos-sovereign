@@ -1,0 +1,5 @@
+invoice_id,date,store_id,supplier,lines_sum_inr,billed_total_inr,variance_inr
+SINV-301,2026-11-10,STR-01,NorthStar Goods,34200,34200,0
+SINV-302,2026-11-17,STR-02,NorthStar Goods,38900,38900,0
+SINV-303,2026-11-24,STR-03,Metro Supply,29400,29400,0
+SINV-304,2026-12-06,STR-02,Metro Supply,41200,48500,7300
