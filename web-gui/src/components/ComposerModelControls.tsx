@@ -1,4 +1,6 @@
-import React from 'react';
+// DESIGN.md D2 & D6: Model chip on header / composer shows clean "Auto ▾"
+// (or short name when user pins one). Raw model IDs live strictly inside the popover.
+import React, { useEffect, useRef, useState } from 'react';
 import type { ConfiguredModelInfo } from '../types';
 
 export interface ComposerModelControlsProps {
@@ -35,88 +37,141 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
   compact = false,
   modelError = null,
 }) => {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
   if (models.length === 0) return null;
 
   const hasAnyThinkingModel = models.some((m) => Boolean(m.supports_thinking));
-  const activeEntry = selectedModelId
-    ? models.find((m) => m.id === selectedModelId) ?? null
-    : models.find((m) => m.resident) ?? models[0] ?? null;
-  const activeSupportsThinking = Boolean(activeEntry?.supports_thinking);
-  const thinkingTarget = models.find((m) => m.supports_thinking);
-
-  const thinkTitle = enableThinking
-    ? 'Extra thinking enabled — click to disable'
-    : activeSupportsThinking
-      ? 'Enable extra thinking for deeper step-by-step reasoning'
-      : thinkingTarget
-        ? `Enable extra thinking (switches to ${shortModelLabel(thinkingTarget.id)})`
-        : 'Current model does not support thinking mode';
+  const pillLabel =
+    loadingModelId !== null
+      ? 'Loading…'
+      : selectedModelId
+        ? shortModelLabel(selectedModelId)
+        : 'Auto';
 
   return (
-    <div className={compact ? 'composer-model-controls compact' : 'composer-model-controls'}>
-      <div className="composer-model-switch" role="group" aria-label="Model switcher">
-        <button
-          type="button"
-          className={`composer-model-pill ${selectedModelId === null ? 'active' : ''}`}
-          disabled={disabled || loadingModelId !== null}
-          onClick={() => onSelectModel(null)}
-          title="Auto-select configured model by task role (Reasoning / Code / Vision)"
-        >
-          Auto
-        </button>
-        {models.map((m) => {
-          const isSelected = selectedModelId === m.id;
-          const isResident = modelResident === m.id || m.resident;
-          const isLoading = loadingModelId === m.id;
-          return (
-            <button
-              key={m.id}
-              type="button"
-              className={`composer-model-pill ${isSelected ? 'active' : ''}`}
-              disabled={disabled || loadingModelId !== null}
-              onClick={() => onSelectModel(m.id)}
-              title={`${m.id} (${m.role})${m.supports_thinking ? ' · thinking-capable' : ''}${isResident ? ' · loaded in VRAM' : ''}`}
-              aria-pressed={isSelected}
-              data-testid={`model-switch-${m.id}`}
-            >
-              <span
-                className={`composer-model-dot ${
-                  isLoading ? 'loading' : isResident ? 'resident' : ''
-                }`}
-                aria-hidden="true"
-              />
-              <span>{isLoading ? 'Loading…' : shortModelLabel(m.id)}</span>
-            </button>
-          );
-        })}
-      </div>
+    <div
+      ref={wrapRef}
+      className={compact ? 'composer-model-controls compact' : 'composer-model-controls'}
+    >
+      <button
+        type="button"
+        className={`cw-model-chip ${selectedModelId !== null ? 'pinned' : ''}`}
+        disabled={disabled || loadingModelId !== null}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        aria-label="Choose model"
+        title="Choose model or switch Auto mode"
+        onClick={() => setOpen((v) => !v)}
+        data-testid="model-chip-btn"
+      >
+        <span className="cw-model-chip-dot" aria-hidden="true" />
+        <span>{pillLabel}</span>
+        {enableThinking && <span className="cw-model-think-tag">· Think</span>}
+        <span className="cw-model-caret" aria-hidden="true">▾</span>
+      </button>
 
-      {hasAnyThinkingModel && (
-        <button
-          type="button"
-          className={`composer-think-btn ${enableThinking ? 'active' : ''}`}
-          disabled={disabled || loadingModelId !== null}
-          onClick={onToggleThinking}
-          aria-pressed={enableThinking}
-          title={thinkTitle}
-          data-testid="thinking-toggle-btn"
-        >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
+      {open && (
+        <div className="cw-model-popover" role="menu" aria-label="Models">
+          <div className="cw-model-pop-head">Model selection</div>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={selectedModelId === null}
+            className={`cw-model-opt ${selectedModelId === null ? 'active' : ''}`}
+            onClick={() => {
+              onSelectModel(null);
+              setOpen(false);
+            }}
           >
-            <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z" />
-            <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />
-          </svg>
-          <span>{compact ? 'Think' : enableThinking ? 'Thinking ON' : 'Thinking'}</span>
-        </button>
+            <div className="cw-model-opt-main">
+              <span className="cw-model-opt-name">Auto</span>
+              <span className="cw-model-opt-sub">Pick best local model for each step</span>
+            </div>
+            {selectedModelId === null && <span className="cw-model-check">✓</span>}
+          </button>
+
+          <div className="cw-model-pop-sep" />
+
+          {models.map((m) => {
+            const isSelected = selectedModelId === m.id;
+            const isResident = modelResident === m.id || m.resident;
+            const isLoading = loadingModelId === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={isSelected}
+                disabled={disabled || loadingModelId !== null}
+                className={`cw-model-opt ${isSelected ? 'active' : ''}`}
+                data-testid={`model-switch-${m.id}`}
+                onClick={() => {
+                  onSelectModel(m.id);
+                  setOpen(false);
+                }}
+              >
+                <span
+                  className={`composer-model-dot ${
+                    isLoading ? 'loading' : isResident ? 'resident' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+                <div className="cw-model-opt-main">
+                  <span className="cw-model-opt-name">{shortModelLabel(m.id)}</span>
+                  <span className="cw-model-opt-sub font-mono">
+                    {m.id} · {m.role}
+                    {isResident ? ' · loaded' : ''}
+                  </span>
+                </div>
+                {isSelected && <span className="cw-model-check">✓</span>}
+              </button>
+            );
+          })}
+
+          {hasAnyThinkingModel && (
+            <>
+              <div className="cw-model-pop-sep" />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={enableThinking}
+                className={`cw-model-opt ${enableThinking ? 'active' : ''}`}
+                data-testid="thinking-toggle-btn"
+                onClick={onToggleThinking}
+              >
+                <div className="cw-model-opt-main">
+                  <span className="cw-model-opt-name">Deeper reasoning</span>
+                  <span className="cw-model-opt-sub">
+                    {enableThinking ? 'Enabled (shown inside Steps)' : 'Enable step-by-step reasoning'}
+                  </span>
+                </div>
+                <span className={`cw-switch ${enableThinking ? 'on' : ''}`}>
+                  {enableThinking ? 'On' : 'Off'}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
       )}
 
       {modelError && (

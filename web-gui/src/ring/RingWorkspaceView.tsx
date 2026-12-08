@@ -1,14 +1,32 @@
-// P1.1–P1.7 Coworker Workspace (#/ring, #/ring/<run_id>):
-// Roster + day-grouped threads with search, reply-first conversation canvas,
-// collapsed "Worked for Xs · N steps" row, Inspector drawer, right Context panel,
-// non-blocking inline cards, one-line Undo toast, and drop/chip/@ composer.
+// DESIGN.md D2-D8 Coworker Workspace (#/ring, #/ring/<run_id>):
+// - Resizable chat-app Contacts column (All/Unread, Search Ctrl+K, 44px D4 avatars,
+//   last message time/preview, working dots)
+// - Thread header tabs per coworker ([Coworker] [thread x] [+]), Auto model popover, right-panel toggle
+// - Conversation feed with centred date separators, flat assistant bubbles, teal user bubbles,
+//   D3 timings (queue banner, 400ms delay, 750ms shimmering activity + working ring, 5s timer,
+//   300ms stream fade + 3s bottom anchor, collapsed Steps pill with reasoning hidden inline)
+// - Fixed bottom pill composer (+ attach/chips, message, accent Send -> Stop square)
+// - Right panel (Overview | Files | Threads | Settings with D4 16-swatch + 5 glyph customizer)
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { downloadArtifact, fetchNetmon } from '../api/client';
 import { ComposerModelControls } from '../components/ComposerModelControls';
-import { AtSignIcon, PaperclipIcon, SearchIcon } from '../components/icons';
+import {
+  AtSignIcon,
+  FilterIcon,
+  PanelRightIcon,
+  PlusIcon,
+  SearchIcon,
+  SendArrowIcon,
+  StopSquareIcon,
+} from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
 import { ApprovalCard } from './ApprovalCard';
 import { ContextPanel } from './ContextPanel';
+import {
+  AVATAR_GLYPHS,
+  AVATAR_SWATCHES,
+  CoworkerAvatar,
+} from './CoworkerAvatar';
 import {
   buildCoworkerRoster,
   buildPlainActivitySteps,
@@ -16,12 +34,18 @@ import {
   cleanThreadTitle,
   displayNameForFilePath,
   extractPathsFromText,
+  formatDateSeparator,
   formatRelativeTime,
-  groupThreadsByDay,
   type CoworkerProfile,
 } from './coworkerHelpers';
 import { CoworkerInspectorDrawer } from './CoworkerInspectorDrawer';
-import { publishRingStage, seedDisplayPrefsFromConfig, useDisplayPrefs } from './displayPrefs';
+import {
+  onActivateIsland,
+  publishIslandState,
+  publishRingStage,
+  seedDisplayPrefsFromConfig,
+  useDisplayPrefs,
+} from './displayPrefs';
 import { PlanCard } from './PlanCard';
 import {
   addContact,
@@ -41,6 +65,7 @@ import {
   undoMemoryJournal,
 } from './ringClient';
 import type {
+  AvatarGlyph,
   CardPayload,
   DomainModel,
   JournalSummary,
@@ -54,7 +79,6 @@ import type {
   RoutineRow,
   ThreadFileItem,
 } from './ringTypes';
-import { StepFeed } from './StepFeed';
 import { useModelSelector } from './useModelSelector';
 import { useRingRun } from './useRingRun';
 import './ring.css';
@@ -62,6 +86,14 @@ import './ring.css';
 const PINNED_KEY = 'maos:cw:pinned-threads';
 const TITLES_KEY = 'maos:cw:thread-titles';
 const HIDDEN_KEY = 'maos:cw:hidden-threads';
+const UNREAD_KEY = 'maos:cw:unread-threads';
+const LOOK_PREFS_KEY = 'maos:cw:avatar-looks';
+
+const CALM_LINES = [
+  'Working on it…',
+  'Checking the numbers…',
+  'Pulling it together…',
+];
 
 function runHashId(): string | null {
   const m = /^#\/ring\/([A-Za-z0-9_]+)\/?$/.exec(window.location.hash);
@@ -86,17 +118,17 @@ function writeJsonSet(key: string, set: Set<string>): void {
   }
 }
 
-function readJsonMap(key: string): Record<string, string> {
+function readJsonMap<T = string>(key: string): Record<string, T> {
   try {
     const raw = window.localStorage.getItem(key);
     const obj = raw ? (JSON.parse(raw) as unknown) : {};
-    return obj && typeof obj === 'object' ? (obj as Record<string, string>) : {};
+    return obj && typeof obj === 'object' ? (obj as Record<string, T>) : {};
   } catch {
     return {};
   }
 }
 
-function writeJsonMap(key: string, map: Record<string, string>): void {
+function writeJsonMap<T>(key: string, map: Record<string, T>): void {
   try {
     window.localStorage.setItem(key, JSON.stringify(map));
   } catch {
@@ -124,12 +156,13 @@ function runsToFallbackThreads(runs: RingRunSummary[]): RingThreadSummary[] {
         thread_id: tid,
         user_id: 'local',
         title: r.prompt,
-        compacted_summary: '',
+        compacted_summary: r.summary || '',
         active_run_id: isActive ? r.run_id : null,
         waiting_approval: r.status === 'waiting_approval',
         run_count: 1,
         created_at: r.created_at,
         updated_at: r.finished_at || r.created_at,
+        bot_id: r.bot_id ?? 'lead',
       });
     } else {
       existing.run_count += 1;
@@ -140,24 +173,20 @@ function runsToFallbackThreads(runs: RingRunSummary[]): RingThreadSummary[] {
   return [...byThread.values()];
 }
 
-function inferCoworkerForText(text: string, roster: CoworkerProfile[]): CoworkerProfile {
-  const lead = roster[0] ?? {
-    id: 'lead',
-    name: 'Ring',
-    role: 'Front desk · routes work',
-    avatar: 'RI',
-    colorIndex: 0,
-    greeting: 'Hi — tell me what you need done, or tag a coworker with @.',
-    persona: '',
-    skills: [],
-  };
-  const m = /@([A-Za-z0-9_-]+)/.exec(text);
+function inferCoworkerIdForThread(
+  thread: Pick<RingThreadSummary, 'title' | 'bot_id'>,
+  roster: CoworkerProfile[],
+): string {
+  if (thread.bot_id && roster.some((c) => c.id === thread.bot_id)) {
+    return thread.bot_id;
+  }
+  const m = /@([A-Za-z0-9_-]+)/.exec(thread.title);
   if (m) {
     const needle = m[1].toLowerCase();
     const hit = roster.find((c) => c.id.toLowerCase() === needle || c.name.toLowerCase() === needle);
-    if (hit) return hit;
+    if (hit) return hit.id;
   }
-  return lead;
+  return roster[0]?.id ?? 'lead';
 }
 
 interface PreviewState {
@@ -169,28 +198,21 @@ interface PreviewState {
   error: string | null;
 }
 
-interface InlineCardViewProps {
-  card: CardPayload;
-  onAction: (cardId: string, actionId: string) => void;
-}
-
 interface CardActionBtn {
   id: string;
   label: string;
   style?: string;
 }
 
-function InlineCardView({ card, onAction }: InlineCardViewProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!card.expires_at) return;
-    const t = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [card.expires_at]);
-
-  const expired = Boolean(card.expires_at && Number.isFinite(Date.parse(card.expires_at)) && Date.parse(card.expires_at) <= nowMs);
-  const rawTier = typeof card.payload?.tier === 'string' ? card.payload.tier : '';
-  const isStrict = rawTier === 'strict';
+function InlineCardView({
+  card,
+  onAction,
+}: {
+  card: CardPayload;
+  onAction: (cardId: string, actionId: string) => void;
+}) {
+  const isStrict = typeof card.payload?.tier === 'string' && card.payload.tier === 'strict';
+  const inactive = card.status === 'expired' || card.status === 'denied' || card.status === 'resolved';
   const rawActions = Array.isArray(card.payload?.actions) ? (card.payload.actions as CardActionBtn[]) : null;
   const actions: CardActionBtn[] =
     rawActions ??
@@ -205,14 +227,14 @@ function InlineCardView({ card, onAction }: InlineCardViewProps) {
     <div className="cw-inline-card" role="region" aria-label={card.title}>
       <div className="cw-inline-card-head">
         <span className="cw-inline-card-title">{card.title}</span>
-        {expired && <span className="cw-pill-denied">Expired · denied</span>}
+        {inactive && <span className="cw-pill-muted">This approval is no longer active</span>}
       </div>
       {card.body && <p className="cw-inline-card-body">{card.body}</p>}
       {actions.length > 0 && (
         <div className="cw-inline-card-actions">
           {actions.map((act) => {
             if (isStrict && /always/i.test(act.id + act.label)) return null;
-            const disabled = expired && act.style !== 'deny';
+            const disabled = inactive && act.style !== 'deny';
             return (
               <button
                 key={act.id}
@@ -237,6 +259,9 @@ function InlineCardView({ card, onAction }: InlineCardViewProps) {
   );
 }
 
+type RightTab = 'overview' | 'files' | 'threads' | 'settings';
+type ContactsTab = 'all' | 'unread';
+
 export function RingWorkspaceView() {
   const run = useRingRun();
   const { state } = run;
@@ -253,26 +278,53 @@ export function RingWorkspaceView() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => runHashId());
   const [activeCoworkerId, setActiveCoworkerId] = useState<string>('lead');
 
+  // Local look overrides (D4 swatches + glyphs until CW-06 persists bots/*.toml)
+  const [lookOverrides, setLookOverrides] = useState<
+    Record<string, { color?: string; glyph?: AvatarGlyph }>
+  >(() => readJsonMap(LOOK_PREFS_KEY));
+
+  // Resizable + collapsible Contacts column (D2)
+  const [contactsWidth, setContactsWidth] = useState<number>(336);
+  const [contactsCollapsed, setContactsCollapsed] = useState<boolean>(false);
+  const [contactsTab, setContactsTab] = useState<ContactsTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [filterWorkingOnly, setFilterWorkingOnly] = useState(false);
+
+  // Thread state persistence
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => readJsonSet(PINNED_KEY));
   const [customTitles, setCustomTitles] = useState<Record<string, string>>(() => readJsonMap(TITLES_KEY));
-  const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => readJsonSet(HIDDEN_KEY));
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
-  const [menuThreadId, setMenuThreadId] = useState<string | null>(null);
+  const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => readJsonSet(HIDDEN_KEY));
+  const [unreadIds, setUnreadIds] = useState<Set<string>>(() => readJsonSet(UNREAD_KEY));
 
+  // Right panel + Inspector + Create Coworker placeholder
+  const [rightOpen, setRightOpen] = useState<boolean>(true);
+  const [rightTab, setRightTab] = useState<RightTab>('overview');
+  const [filesSearch, setFilesSearch] = useState('');
+  const [filesSort, setFilesSort] = useState<'recent' | 'name'>('recent');
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [contextOpen, setContextOpen] = useState(true);
+  const [createOpen, setCreateOpen] = useState(false);
+
+  // Steps pill expansion + failed step error disclosure (D3)
   const [stepsExpanded, setStepsExpanded] = useState(false);
+  const [shownStepErrors, setShownStepErrors] = useState<Set<string>>(new Set());
   const [editable, setEditable] = useState(false);
 
+  // Composer + queued prompt (D3 #1)
   const [instruction, setInstruction] = useState('');
+  const [queuedPrompt, setQueuedPrompt] = useState<{ text: string; attachments: string[] } | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachPathInput, setAttachPathInput] = useState('');
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
+
+  // D3 Timing states (400ms delay, 750ms activity row, rotating calm lines, 5s timer, 3s bottom anchor)
+  const [runStartMs, setRunStartMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [anchorUntilMs, setAnchorUntilMs] = useState<number>(0);
 
   const [availableRoots, setAvailableRoots] = useState<string[]>(['downloads', 'documents', 'desktop', 'workspace']);
   const [journals, setJournals] = useState<JournalSummary[]>([]);
@@ -289,7 +341,6 @@ export function RingWorkspaceView() {
     journalId?: string;
     threadId?: string | null;
   } | null>(null);
-  const [rosterExpanded, setRosterExpanded] = useState(false);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [dismissedCards, setDismissedCards] = useState<Set<string>>(new Set());
   const [quickContact, setQuickContact] = useState({ name: '', email: '' });
@@ -299,13 +350,27 @@ export function RingWorkspaceView() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const filePickerRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const seenMemToastRef = useRef<Set<string>>(new Set());
+  const resizingRef = useRef<boolean>(false);
 
   const active = state.run_id !== null && state.terminal === null && !state.interrupted;
 
-  const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
+  // Merge avatar look overrides onto built roster cleanly
+  const roster = useMemo(() => {
+    const base = buildCoworkerRoster(agents, domain);
+    return base.map((c) => {
+      const ov = lookOverrides[c.id];
+      if (!ov) return c;
+      return {
+        ...c,
+        avatarColor: ov.color ?? c.avatarColor,
+        avatarGlyph: ov.glyph ?? c.avatarGlyph,
+      };
+    });
+  }, [agents, domain, lookOverrides]);
 
   const agentNames = useMemo(() => {
     const map: Record<string, string> = {};
@@ -313,38 +378,91 @@ export function RingWorkspaceView() {
     return map;
   }, [roster]);
 
-  const currentBotId = useMemo(() => {
-    if (state.bot_id) return state.bot_id;
-    const firstDelegated = state.delegations[0]?.bot_id;
-    if (firstDelegated) return firstDelegated;
-    if (state.prompt) return inferCoworkerForText(state.prompt, roster).id;
-    return activeCoworkerId;
-  }, [activeCoworkerId, roster, state.bot_id, state.delegations, state.prompt]);
-
   const activeCoworker = useMemo(
-    () => roster.find((c) => c.id === currentBotId) ?? roster[0],
-    [currentBotId, roster],
+    () => roster.find((c) => c.id === activeCoworkerId) ?? roster[0],
+    [activeCoworkerId, roster],
   );
 
-  // Publish live stage to StatusBar (when Developer mode is enabled).
+  // D3 ticker while run active OR 3s post-stream bottom anchor active
   useEffect(() => {
+    if (!active && Date.now() >= anchorUntilMs) return;
+    const t = setInterval(() => setNowMs(Date.now()), 200);
+    return () => clearInterval(t);
+  }, [active, anchorUntilMs]);
+
+  useEffect(() => {
+    if (active) {
+      setRunStartMs((prev) => prev ?? Date.now());
+    } else {
+      setRunStartMs(null);
+      if (state.done || state.reply) {
+        setAnchorUntilMs(Date.now() + 3000);
+      }
+    }
+  }, [active, state.done, state.reply, state.run_id]);
+
+  // 3-second bottom anchor after streaming finishes (D3 #5)
+  useEffect(() => {
+    if (Date.now() < anchorUntilMs) {
+      endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
+  }, [anchorUntilMs, nowMs, state.live_text, state.reply, state.done]);
+
+  // Status summary text while actively running (plain words only, no jargon!)
+  const activeStepNote = useMemo(() => {
+    for (let i = state.feed.length - 1; i >= 0; i--) {
+      const f = state.feed[i];
+      if (f.kind === 'tool' && f.status === 'running') {
+        const cleanTool = f.name.replace(/_/g, ' ');
+        return `${activeCoworker.name} is running ${cleanTool}…`;
+      }
+      if (f.kind === 'line' && f.text) return f.text;
+    }
+    const elapsed = runStartMs ? nowMs - runStartMs : 0;
+    const calmIdx = Math.floor(elapsed / 2200) % CALM_LINES.length;
+    return CALM_LINES[calmIdx];
+  }, [activeCoworker.name, nowMs, runStartMs, state.feed]);
+
+  // Publish live stage to StatusBar AND FloatingIsland snapshot
+  useEffect(() => {
+    const needsYouCount =
+      (state.pending_approval ? 1 : 0) +
+      state.cards.filter((c) => c.kind === 'approval' && c.status === 'pending').length;
+    const activeWorker = active
+      ? {
+          id: activeCoworker.id,
+          name: activeCoworker.name,
+          initials: activeCoworker.avatar,
+          color: activeCoworker.avatarColor,
+          glyph: activeCoworker.avatarGlyph,
+          stepLabel: state.pending_approval ? 'Needs you' : 'Working',
+        }
+      : null;
+
+    publishIslandState({
+      workingCoworker: activeWorker,
+      needsYouCount,
+      routineUpdates: 0,
+    });
+
     if (!state.run_id) {
       publishRingStage(null);
-      return;
-    }
-    if (state.pending_approval) {
+    } else if (state.pending_approval) {
       publishRingStage({ label: 'Approval', status: 'WAITING' });
     } else if (active) {
-      publishRingStage({ label: activeCoworker?.name ?? 'Ring', status: 'RUNNING' });
+      publishRingStage({ label: activeCoworker.name, status: 'RUNNING' });
     } else if (state.terminal === 'error' || state.done?.status === 'failed') {
-      publishRingStage({ label: activeCoworker?.name ?? 'Ring', status: 'FAILED' });
+      publishRingStage({ label: activeCoworker.name, status: 'FAILED' });
     } else if (state.done) {
-      publishRingStage({ label: activeCoworker?.name ?? 'Ring', status: 'DONE' });
+      publishRingStage({ label: activeCoworker.name, status: 'DONE' });
     } else {
       publishRingStage(null);
     }
-    return () => publishRingStage(null);
-  }, [active, activeCoworker?.name, state.done, state.pending_approval, state.run_id, state.terminal]);
+
+    return () => {
+      publishRingStage(null);
+    };
+  }, [active, activeCoworker, state.cards, state.done, state.pending_approval, state.run_id, state.terminal]);
 
   const refreshLists = useCallback(async () => {
     const [r, t] = await Promise.all([listRuns(50), listThreads(50)]);
@@ -403,6 +521,7 @@ export function RingWorkspaceView() {
           await run.attach(initialId);
           const match = r.find((x) => x.run_id === initialId);
           if (match?.thread_id) setSelectedThreadId(match.thread_id);
+          if (match?.bot_id) setActiveCoworkerId(match.bot_id);
         }
       } catch (err) {
         if (isRingDisabled(err)) setDisabled(true);
@@ -430,7 +549,7 @@ export function RingWorkspaceView() {
         if (detail?.runs) setThreadTurns(detail.runs);
         setThreadFiles(files);
       } catch {
-        // fallback to run list
+        // fallback
       }
     })();
     return () => {
@@ -438,14 +557,14 @@ export function RingWorkspaceView() {
     };
   }, [selectedThreadId, state.done, state.run_id]);
 
-  // Refresh lists and journals when a run reaches a terminal point.
+  // Refresh lists when run reaches terminal point; auto-send queued prompt if waiting!
   useEffect(() => {
     if (!state.done && !state.terminal) return;
     void refreshLists();
     void listUndo().then(setJournals).catch(() => {});
   }, [refreshLists, state.done, state.terminal]);
 
-  // Show a calm one-line Undo toast for self-changes (memory_changed). Never a modal.
+  // Thread-scoped one-line Undo toast for self-changes (memory_changed).
   useEffect(() => {
     const latest: MemoryChangedPayload | undefined = state.memory_changes[state.memory_changes.length - 1];
     if (!latest) return;
@@ -468,7 +587,7 @@ export function RingWorkspaceView() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Keep selectedRunId & URL hash in sync.
+  // Sync URL hash + active thread
   useEffect(() => {
     if (state.run_id && state.run_id !== selectedRunId) {
       setSelectedRunId(state.run_id);
@@ -478,33 +597,116 @@ export function RingWorkspaceView() {
     }
   }, [selectedRunId, state.run_id]);
 
-  // Auto-select latest thread if attach matched one.
   useEffect(() => {
     if (state.thread_id && state.thread_id !== selectedThreadId) {
       setSelectedThreadId(state.thread_id);
     }
   }, [selectedThreadId, state.thread_id]);
 
-  // Collapse steps accordion cleanly when starting a fresh run.
   useEffect(() => {
     setStepsExpanded(false);
+    setShownStepErrors(new Set());
     setDismissedCards(new Set());
   }, [state.run_id]);
 
-  const scrollToEnd = () => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  };
-
+  // Global D8 shortcuts: Ctrl+K search, Ctrl+N new thread, Esc close overlays/panels
   useEffect(() => {
-    if (state.reply || state.done || state.pending_approval) {
-      scrollToEnd();
-    }
-  }, [state.done, state.pending_approval, state.reply]);
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setContactsCollapsed(false);
+        setTimeout(() => searchRef.current?.focus(), 0);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        newThread(activeCoworker.id);
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (preview) {
+          setPreview(null);
+          return;
+        }
+        if (createOpen) {
+          setCreateOpen(false);
+          return;
+        }
+        if (inspectorOpen) {
+          setInspectorOpen(false);
+          return;
+        }
+        if (mentionOpen) {
+          setMentionOpen(false);
+          return;
+        }
+        if (attachOpen) {
+          setAttachOpen(false);
+          return;
+        }
+        if (rightOpen) {
+          setRightOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCoworker.id, attachOpen, createOpen, inspectorOpen, mentionOpen, preview, rightOpen]);
 
-  const selectThread = async (thread: RingThreadSummary) => {
-    setMenuThreadId(null);
+  // Island click handler: switch to active coworker & scroll into view
+  useEffect(() => {
+    return onActivateIsland((cwId) => {
+      if (cwId) {
+        setActiveCoworkerId(cwId);
+      }
+      if (state.pending_approval) {
+        document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }, [state.pending_approval]);
+
+  // Resizable contacts column pointer drag
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      if (!resizingRef.current) return;
+      const next = Math.min(360, Math.max(280, e.clientX - 56));
+      setContactsWidth(next);
+    };
+    const onUp = () => {
+      resizingRef.current = false;
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, []);
+
+  const threadsForCoworker = useCallback(
+    (cid: string) => {
+      return threads.filter((t) => {
+        if (hiddenIds.has(t.thread_id)) return false;
+        return inferCoworkerIdForThread(t, roster) === cid;
+      });
+    },
+    [hiddenIds, roster, threads],
+  );
+
+  const selectThread = async (thread: RingThreadSummary, explicitCoworkerId?: string) => {
     setToast(null);
+    const cid = explicitCoworkerId ?? inferCoworkerIdForThread(thread, roster);
+    setActiveCoworkerId(cid);
     setSelectedThreadId(thread.thread_id);
+    if (unreadIds.has(thread.thread_id)) {
+      setUnreadIds((prev) => {
+        const next = new Set(prev);
+        next.delete(thread.thread_id);
+        writeJsonSet(UNREAD_KEY, next);
+        return next;
+      });
+    }
     run.selectThreadKey(thread.thread_id);
     try {
       const detail = await getThreadDetail(thread.thread_id);
@@ -524,13 +726,24 @@ export function RingWorkspaceView() {
     }
   };
 
-  const selectRun = async (run_id: string, openInspector = false) => {
-    setSelectedRunId(run_id);
-    await run.attach(run_id, selectedThreadId ?? undefined);
-    if (openInspector) setInspectorOpen(true);
+  const selectCoworker = (cid: string) => {
+    setToast(null);
+    setActiveCoworkerId(cid);
+    const list = threadsForCoworker(cid);
+    if (list.length > 0) {
+      void selectThread(list[0], cid);
+    } else {
+      setSelectedThreadId(null);
+      setThreadTurns([]);
+      setThreadFiles([]);
+      setSelectedRunId(null);
+      run.reset(true);
+      window.history.replaceState(null, '', '#/ring');
+      inputRef.current?.focus();
+    }
   };
 
-  const newThread = (coworkerId = 'lead') => {
+  const newThread = (coworkerId = activeCoworkerId) => {
     setToast(null);
     setActiveCoworkerId(coworkerId);
     setSelectedThreadId(null);
@@ -540,6 +753,12 @@ export function RingWorkspaceView() {
     run.reset(true);
     window.history.replaceState(null, '', '#/ring');
     inputRef.current?.focus();
+  };
+
+  const selectRun = async (run_id: string, openInspector = false) => {
+    setSelectedRunId(run_id);
+    await run.attach(run_id, selectedThreadId ?? undefined);
+    if (openInspector) setInspectorOpen(true);
   };
 
   const addAttachments = (paths: string[]) => {
@@ -553,36 +772,64 @@ export function RingWorkspaceView() {
     });
   };
 
+  const startPromptImmediately = useCallback(
+    async (promptText: string, extraAttachments: string[]) => {
+      const finalPrompt =
+        promptText.trim() ||
+        `Review the attached file${extraAttachments.length === 1 ? '' : 's'}.`;
+      const tagged =
+        activeCoworker.id !== 'lead' && !finalPrompt.includes('@')
+          ? `@${activeCoworker.name} ${finalPrompt}`
+          : finalPrompt;
+
+      setRunStartMs(Date.now());
+      const res = await run.start(tagged, {
+        client: 'gui',
+        thread_id: selectedThreadId ?? undefined,
+        attachments: extraAttachments.length > 0 ? extraAttachments : undefined,
+        model_id: modelSel.selectedModelId ?? undefined,
+        enable_thinking: modelSel.enableThinking || undefined,
+      });
+      if (res) {
+        if (res.thread_id) setSelectedThreadId(res.thread_id);
+        setSelectedRunId(res.run_id);
+        void refreshLists();
+      }
+    },
+    [
+      activeCoworker.id,
+      activeCoworker.name,
+      modelSel.enableThinking,
+      modelSel.selectedModelId,
+      refreshLists,
+      run,
+      selectedThreadId,
+    ],
+  );
+
+  // Auto-dispatch queued prompt once active turn reaches terminal state (D3 #1)
+  useEffect(() => {
+    if (!active && !run.busy && queuedPrompt && state.terminal !== null) {
+      const next = queuedPrompt;
+      setQueuedPrompt(null);
+      void startPromptImmediately(next.text, next.attachments);
+    }
+  }, [active, queuedPrompt, run.busy, startPromptImmediately, state.terminal]);
+
   const sendPrompt = async (promptText: string, extraAttachments = attachments) => {
     const trimmed = promptText.trim();
     if (!trimmed && extraAttachments.length === 0) return;
 
-    const finalPrompt =
-      trimmed || `Review the attached file${extraAttachments.length === 1 ? '' : 's'}.`;
-
     if (active) {
-      const ok = await run.steer('note', finalPrompt);
-      if (ok) {
-        setInstruction('');
-        setToast({ id: `steer-${Date.now()}`, text: `Note sent to ${activeCoworker.name}.` });
-      }
+      setQueuedPrompt({ text: trimmed, attachments: extraAttachments });
+      setInstruction('');
+      setAttachments([]);
       return;
     }
 
-    const res = await run.start(finalPrompt, {
-      client: 'gui',
-      thread_id: selectedThreadId ?? undefined,
-      attachments: extraAttachments.length > 0 ? extraAttachments : undefined,
-      model_id: modelSel.selectedModelId ?? undefined,
-      enable_thinking: modelSel.enableThinking || undefined,
-    });
-    if (res) {
-      setInstruction('');
-      setAttachments([]);
-      if (res.thread_id) setSelectedThreadId(res.thread_id);
-      setSelectedRunId(res.run_id);
-      void refreshLists();
-    }
+    setInstruction('');
+    setAttachments([]);
+    await startPromptImmediately(trimmed, extraAttachments);
   };
 
   const handleComposerChange = (val: string) => {
@@ -613,7 +860,6 @@ export function RingWorkspaceView() {
       nextVal = `${before}${needsSpace ? ' ' : ''}${token}${after}`;
     }
     setInstruction(nextVal);
-    setActiveCoworkerId(coworker.id);
     setMentionOpen(false);
     setTimeout(() => inputRef.current?.focus(), 0);
   };
@@ -628,10 +874,6 @@ export function RingWorkspaceView() {
     if (cleanedText) {
       setInstruction((prev) => (prev ? `${prev} ${cleanedText}` : cleanedText));
     }
-    setToast({
-      id: `chip-${Date.now()}`,
-      text: `Attached ${paths.length} path${paths.length === 1 ? '' : 's'} as chip${paths.length === 1 ? '' : 's'}.`,
-    });
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -659,7 +901,7 @@ export function RingWorkspaceView() {
         vpath: item.vpath,
         loading: false,
         text: item.vpath
-          ? `Path: ${item.vpath}\n\nThis file is linked in the conversation.`
+          ? `Path: ${item.vpath}\n\nLinked in this conversation.`
           : `${item.name} is attached to this conversation.`,
         truncated: false,
         error: null,
@@ -684,7 +926,7 @@ export function RingWorkspaceView() {
         loading: false,
         text: '',
         truncated: false,
-        error: err instanceof Error ? err.message : 'Preview unavailable for this file type.',
+        error: err instanceof Error ? err.message : 'Preview unavailable.',
       });
     }
   };
@@ -693,20 +935,25 @@ export function RingWorkspaceView() {
     try {
       void navigator.clipboard?.writeText(p);
     } catch {
-      // clipboard optional
+      // optional
     }
-    setToast({ id: `reveal-${Date.now()}`, text: `Path copied: ${p}` });
+    setToast({
+      id: `reveal-${Date.now()}`,
+      text: `Path copied: ${p}`,
+      threadId: selectedThreadId,
+    });
   };
 
   const handleUndoMemory = async (journalId: string) => {
     try {
       await undoMemoryJournal(journalId);
-      setToast({ id: `undone-${Date.now()}`, text: 'Memory change undone.' });
+      setToast({ id: `undone-${Date.now()}`, text: 'Memory change undone.', threadId: selectedThreadId });
       await listUndo().then(setJournals).catch(() => {});
     } catch (err) {
       setToast({
         id: `undo-err-${Date.now()}`,
         text: err instanceof Error ? err.message : 'Could not undo memory change.',
+        threadId: selectedThreadId,
       });
     }
   };
@@ -719,6 +966,7 @@ export function RingWorkspaceView() {
       setToast({
         id: `routine-err-${Date.now()}`,
         text: err instanceof Error ? err.message : 'Could not update routine.',
+        threadId: selectedThreadId,
       });
     }
   };
@@ -733,17 +981,6 @@ export function RingWorkspaceView() {
     }
   };
 
-  const togglePin = (tid: string) => {
-    setPinnedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(tid)) next.delete(tid);
-      else next.add(tid);
-      writeJsonSet(PINNED_KEY, next);
-      return next;
-    });
-    setMenuThreadId(null);
-  };
-
   const hideThread = (tid: string) => {
     setHiddenIds((prev) => {
       const next = new Set(prev);
@@ -751,44 +988,81 @@ export function RingWorkspaceView() {
       writeJsonSet(HIDDEN_KEY, next);
       return next;
     });
-    setMenuThreadId(null);
-    if (selectedThreadId === tid) newThread();
-  };
-
-  const commitRename = (tid: string) => {
-    const trimmed = renameDraft.trim();
-    if (trimmed) {
-      setCustomTitles((prev) => {
-        const next = { ...prev, [tid]: trimmed };
-        writeJsonMap(TITLES_KEY, next);
-        return next;
-      });
+    if (selectedThreadId === tid) {
+      const nextList = threadsForCoworker(activeCoworker.id).filter((t) => t.thread_id !== tid);
+      if (nextList[0]) void selectThread(nextList[0], activeCoworker.id);
+      else newThread(activeCoworker.id);
     }
-    setRenamingId(null);
   };
 
-  // Filtered + day-grouped threads (excluding hidden).
-  const groupedThreads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const visible = threads.filter((t) => {
-      if (hiddenIds.has(t.thread_id)) return false;
-      if (!q) return true;
-      const title = (customTitles[t.thread_id] ?? cleanThreadTitle(t.title)).toLowerCase();
-      return title.includes(q) || t.compacted_summary.toLowerCase().includes(q);
+  const updateCoworkerLook = (patch: { color?: string; glyph?: AvatarGlyph }) => {
+    setLookOverrides((prev) => {
+      const next = {
+        ...prev,
+        [activeCoworker.id]: { ...prev[activeCoworker.id], ...patch },
+      };
+      writeJsonMap(LOOK_PREFS_KEY, next);
+      return next;
     });
-    return groupThreadsByDay(visible, pinnedIds);
-  }, [customTitles, hiddenIds, pinnedIds, searchQuery, threads]);
+  };
 
-  const activeThreadObj = useMemo(
-    () => threads.find((t) => t.thread_id === selectedThreadId) ?? null,
-    [selectedThreadId, threads],
+  // Build coworker rows for Contacts column (D2)
+  const coworkerRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return roster
+      .map((cw) => {
+        const list = threadsForCoworker(cw.id);
+        const latest = list[0] ?? null;
+        const isWorking =
+          (active && activeCoworker.id === cw.id) ||
+          list.some((t) => run.threadIndicators[t.thread_id]?.active || Boolean(t.active_run_id));
+        const hasUnread = list.some((t) => unreadIds.has(t.thread_id));
+        const hasNeedsYou =
+          (Boolean(state.pending_approval) && activeCoworker.id === cw.id) ||
+          list.some((t) => run.threadIndicators[t.thread_id]?.waiting_approval || t.waiting_approval);
+        const previewText = latest
+          ? latest.compacted_summary || cleanThreadTitle(latest.title)
+          : cw.role;
+        const tsIso = latest ? latest.updated_at || latest.created_at : null;
+        return {
+          cw,
+          latest,
+          isWorking,
+          hasUnread,
+          hasNeedsYou,
+          previewText,
+          tsIso,
+          threadCount: list.length,
+        };
+      })
+      .filter((row) => {
+        if (contactsTab === 'unread' && !row.hasUnread && !row.hasNeedsYou) return false;
+        if (filterWorkingOnly && !row.isWorking && !row.hasNeedsYou) return false;
+        if (!q) return true;
+        return (
+          row.cw.name.toLowerCase().includes(q) ||
+          row.cw.role.toLowerCase().includes(q) ||
+          row.previewText.toLowerCase().includes(q)
+        );
+      });
+  }, [
+    active,
+    activeCoworker.id,
+    contactsTab,
+    filterWorkingOnly,
+    roster,
+    run.threadIndicators,
+    searchQuery,
+    state.pending_approval,
+    threadsForCoworker,
+    unreadIds,
+  ]);
+
+  // Threads belonging strictly to activeCoworker (rendered as Header Tabs!)
+  const coworkerThreads = useMemo(
+    () => threadsForCoworker(activeCoworker.id),
+    [activeCoworker.id, threadsForCoworker],
   );
-
-  const threadHeadingTitle = activeThreadObj
-    ? customTitles[activeThreadObj.thread_id] ?? cleanThreadTitle(activeThreadObj.title)
-    : state.prompt
-      ? cleanThreadTitle(state.prompt)
-      : 'New conversation';
 
   const priorTurns = useMemo(
     () => threadTurns.filter((t) => t.run_id !== state.run_id),
@@ -801,27 +1075,15 @@ export function RingWorkspaceView() {
   );
 
   const { durationSecs, steps: plainSteps } = useMemo(() => buildPlainActivitySteps(state), [state]);
+  const failedStepsCount = plainSteps.filter((s) => !s.ok).length;
 
   const replyMd = state.reply?.text_md ?? state.done?.summary ?? '';
   const hasCurrentTurn = state.run_id !== null || state.prompt !== '';
-  const showInlinePlan =
-    planHasSideEffects(state.plan) && !state.done && state.terminal !== 'error';
-  const showRawFeedInline =
-    displayPrefs.reasoning === 'on' || displayPrefs.toolActivity === 'full';
+  const elapsedMs = runStartMs ? Math.max(0, nowMs - runStartMs) : 0;
+  const showDelayedLoading = active && !replyMd && !state.live_text && elapsedMs >= 400 && elapsedMs < 750;
+  const showActivityRow = active && (elapsedMs >= 750 || Boolean(state.live_text));
+  const showElapsedTimer = active && elapsedMs >= 5000;
 
-  // Status summary text while actively running (when final reply isn't settled yet).
-  const activeStepNote = useMemo(() => {
-    for (let i = state.feed.length - 1; i >= 0; i--) {
-      const f = state.feed[i];
-      if (f.kind === 'tool' && f.status === 'running') {
-        return `${f.name.replace(/_/g, ' ')}…`;
-      }
-      if (f.kind === 'line' && f.text) return f.text;
-    }
-    return state.live_text ? 'Writing reply…' : 'Working on it…';
-  }, [state.feed, state.live_text]);
-
-  // Citations merged from reply.citations and artifacts without duplicating names.
   const citationItems = useMemo(() => {
     const out: Array<{ name: string; id?: string; vpath?: string }> = [];
     const seen = new Set<string>();
@@ -848,6 +1110,16 @@ export function RingWorkspaceView() {
   }, [state.artifacts, state.reply?.citations]);
 
   const effectiveFiles = state.thread_files.length > 0 ? state.thread_files : threadFiles;
+  const filteredRightFiles = useMemo(() => {
+    const q = filesSearch.trim().toLowerCase();
+    const list = effectiveFiles.filter(
+      (f) => !q || f.name.toLowerCase().includes(q) || f.vpath.toLowerCase().includes(q),
+    );
+    if (filesSort === 'name') {
+      return [...list].sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return list;
+  }, [effectiveFiles, filesSearch, filesSort]);
 
   if (disabled) {
     return (
@@ -860,247 +1132,232 @@ export function RingWorkspaceView() {
 
   return (
     <div className="cw-shell" data-testid="coworker-workspace">
-      {/* Left sidebar: Search + Coworker Roster + Day-grouped Threads */}
-      <aside className="cw-sidebar" aria-label="Coworkers and conversations">
-        <div className="cw-sidebar-top">
-          <button type="button" onClick={() => newThread(activeCoworker.id)} className="cw-new-btn">
-            + New conversation
-          </button>
-          <label className="cw-search-wrap">
-            <SearchIcon size={14} className="cw-search-icon" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search conversations…"
-              aria-label="Search conversations"
-              className="cw-search-input"
-            />
-          </label>
-        </div>
+      {/* D2 Contacts Column (resizable, collapsible) */}
+      {!contactsCollapsed && (
+        <aside
+          className="cw-contacts-col"
+          style={{ width: contactsWidth, minWidth: contactsWidth }}
+          aria-label="Coworkers"
+          data-testid="contacts-column"
+        >
+          <div className="cw-contacts-top">
+            <div className="cw-contacts-search-row">
+              <label className="cw-search-wrap">
+                <SearchIcon size={14} className="cw-search-icon" />
+                <input
+                  ref={searchRef}
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search (Ctrl+K)…"
+                  aria-label="Search coworkers"
+                  className="cw-search-input"
+                />
+              </label>
+              <button
+                type="button"
+                className={`cw-icon-sq-btn ${filterWorkingOnly ? 'active' : ''}`}
+                aria-label="Filter active coworkers"
+                aria-pressed={filterWorkingOnly}
+                title="Filter active & waiting coworkers"
+                onClick={() => setFilterWorkingOnly((v) => !v)}
+              >
+                <FilterIcon size={14} />
+              </button>
+              <button
+                type="button"
+                className="cw-icon-sq-btn"
+                aria-label="New coworker"
+                title="Create coworker"
+                onClick={() => setCreateOpen(true)}
+                data-testid="new-coworker-btn"
+              >
+                <PlusIcon size={15} />
+              </button>
+            </div>
 
-        <div className="cw-roster" aria-label="Coworker roster">
-          <div className="cw-section-label">COWORKERS</div>
-          <div className="cw-roster-list">
-            {(rosterExpanded || roster.length <= 5 ? roster : roster.slice(0, 5)).map((cw) => {
-              const isSelected = cw.id === activeCoworker.id && !selectedThreadId;
-              const isDelegatedBusy =
-                active &&
-                (currentBotId === cw.id ||
-                  state.delegations.some((d) => d.bot_id === cw.id && d.status === 'started'));
-              const isWaiting = Boolean(state.pending_approval && currentBotId === cw.id);
+            <div className="cw-contacts-tabs" role="tablist" aria-label="Filter conversations">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={contactsTab === 'all'}
+                className={`cw-contacts-tab ${contactsTab === 'all' ? 'active' : ''}`}
+                onClick={() => setContactsTab('all')}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={contactsTab === 'unread'}
+                className={`cw-contacts-tab ${contactsTab === 'unread' ? 'active' : ''}`}
+                onClick={() => setContactsTab('unread')}
+              >
+                Unread
+              </button>
+            </div>
+          </div>
+
+          <div className="cw-contacts-list" role="listbox" aria-label="Coworker chats">
+            {loadError && (
+              <div role="alert" className="ring-error">
+                {loadError}
+              </div>
+            )}
+            {coworkerRows.length === 0 && (
+              <div className="cw-empty-hint">
+                {searchQuery.trim() ? 'No matching coworkers.' : 'Nothing unread right now.'}
+              </div>
+            )}
+            {coworkerRows.map((row) => {
+              const isSelected = row.cw.id === activeCoworker.id;
+              const timeStr = row.tsIso ? formatRelativeTime(row.tsIso) : '';
               return (
                 <button
-                  key={cw.id}
+                  key={row.cw.id}
                   type="button"
-                  onClick={() => newThread(cw.id)}
-                  className={isSelected ? 'cw-roster-item active' : 'cw-roster-item'}
-                  title={`${cw.name} — ${cw.role}`}
+                  role="option"
+                  aria-selected={isSelected}
+                  onClick={() => selectCoworker(row.cw.id)}
+                  className={`cw-contact-row ${isSelected ? 'active' : ''}`}
+                  data-testid={`contact-row-${row.cw.id}`}
                 >
-                  <span className={`cw-avatar cw-avatar-sm cw-avatar-c${cw.colorIndex}`}>
-                    {cw.avatar}
-                    <span
-                      className={
-                        isWaiting
-                          ? 'cw-presence-dot waiting'
-                          : isDelegatedBusy
-                            ? 'cw-presence-dot busy'
-                            : 'cw-presence-dot online'
-                      }
-                      aria-hidden="true"
-                    />
-                  </span>
-                  <span className="cw-roster-meta">
-                    <span className="cw-roster-name">{cw.name}</span>
-                    <span className="cw-roster-role">{cw.role}</span>
-                  </span>
+                  <CoworkerAvatar
+                    name={row.cw.name}
+                    initials={row.cw.avatar}
+                    color={row.cw.avatarColor}
+                    glyph={row.cw.avatarGlyph}
+                    size={44}
+                    working={row.isWorking}
+                    unread={row.hasUnread}
+                    needsYou={row.hasNeedsYou}
+                  />
+                  <div className="cw-contact-body">
+                    <div className="cw-contact-top-line">
+                      <span className="cw-contact-name">{row.cw.name}</span>
+                      {timeStr && <span className="cw-contact-time tabular">{timeStr}</span>}
+                    </div>
+                    <div className="cw-contact-preview">{row.previewText}</div>
+                  </div>
                 </button>
               );
             })}
-            {roster.length > 5 && (
-              <button
-                type="button"
-                className="cw-roster-more-btn"
-                onClick={() => setRosterExpanded((v) => !v)}
-              >
-                {rosterExpanded ? 'Show fewer coworkers' : `+${roster.length - 5} more coworkers`}
-              </button>
-            )}
           </div>
-        </div>
 
-        <div className="cw-thread-list" role="navigation" aria-label="Conversations">
-          {loadError && (
-            <div role="alert" className="ring-error">
-              {loadError}
-            </div>
-          )}
-          {groupedThreads.length === 0 && (
-            <div className="cw-empty-hint">
-              {searchQuery.trim() ? 'No matching conversations.' : 'Start a conversation with any coworker.'}
-            </div>
-          )}
-          {groupedThreads.map((group) => (
-            <div key={group.label} className="cw-thread-group">
-              <div className="cw-section-label">{group.label.toUpperCase()}</div>
-              {group.items.map((t) => {
-                const isSelected = t.thread_id === selectedThreadId;
-                const live = run.threadIndicators[t.thread_id];
-                const isLive = live ? live.active : Boolean(t.active_run_id);
-                const isWait = live ? live.waiting_approval : t.waiting_approval;
-                const isPinned = pinnedIds.has(t.thread_id);
-                const title = customTitles[t.thread_id] ?? cleanThreadTitle(t.title);
-                const cw = inferCoworkerForText(t.title, roster);
-                const rel = formatRelativeTime(t.updated_at || t.created_at);
-
-                if (renamingId === t.thread_id) {
-                  return (
-                    <form
-                      key={t.thread_id}
-                      className="cw-thread-rename-form"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        commitRename(t.thread_id);
-                      }}
-                    >
-                      <input
-                        type="text"
-                        autoFocus
-                        value={renameDraft}
-                        onChange={(e) => setRenameDraft(e.target.value)}
-                        onBlur={() => commitRename(t.thread_id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') setRenamingId(null);
-                        }}
-                        aria-label="Rename conversation"
-                        className="cw-rename-input"
-                      />
-                    </form>
-                  );
-                }
-
-                return (
-                  <div
-                    key={t.thread_id}
-                    className={isSelected ? 'cw-thread-row active' : 'cw-thread-row'}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void selectThread(t)}
-                      className="cw-thread-btn"
-                      aria-current={isSelected ? 'page' : undefined}
-                    >
-                      <span className={`cw-avatar cw-avatar-xs cw-avatar-c${cw.colorIndex}`}>
-                        {cw.avatar}
-                      </span>
-                      <span className="cw-thread-body">
-                        <span className="cw-thread-title-row">
-                          <span className="cw-thread-title">{title}</span>
-                          {isPinned && (
-                            <span className="cw-pin-mark" title="Pinned" aria-label="Pinned">
-                              •
-                            </span>
-                          )}
-                        </span>
-                        <span className="cw-thread-sub">
-                          <span>{cw.name}</span>
-                          {rel && <span> · {rel}</span>}
-                        </span>
-                      </span>
-                      {(isLive || isWait) && (
-                        <span
-                          className={isWait ? 'cw-dot cw-dot-waiting' : 'cw-dot cw-dot-live'}
-                          aria-label={isWait ? 'Waiting for your decision' : 'Working'}
-                        />
-                      )}
-                    </button>
-
-                    <div className="cw-thread-menu-wrap">
-                      <button
-                        type="button"
-                        className="cw-thread-more-btn"
-                        aria-label={`Actions for ${title}`}
-                        aria-expanded={menuThreadId === t.thread_id}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setMenuThreadId((cur) => (cur === t.thread_id ? null : t.thread_id));
-                        }}
-                      >
-                        ⋯
-                      </button>
-                      {menuThreadId === t.thread_id && (
-                        <div className="cw-thread-menu" role="menu">
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setRenamingId(t.thread_id);
-                              setRenameDraft(title);
-                              setMenuThreadId(null);
-                            }}
-                          >
-                            Rename
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => togglePin(t.thread_id)}
-                          >
-                            {isPinned ? 'Unpin' : 'Pin'}
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="cw-menu-danger"
-                            onClick={() => hideThread(t.thread_id)}
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </div>
-      </aside>
+          <div
+            className="cw-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize coworkers list"
+            onPointerDown={() => {
+              resizingRef.current = true;
+            }}
+          />
+        </aside>
+      )}
 
       {/* Center Conversation Column */}
       <section className="cw-main" aria-label="Conversation">
+        {/* D2 Header: [Coworker] [thread x] [+] | Model Auto v | Right panel toggle */}
         <header className="cw-thread-header">
-          <div className="cw-thread-header-left">
-            <span className={`cw-avatar cw-avatar-md cw-avatar-c${activeCoworker.colorIndex}`}>
-              {activeCoworker.avatar}
-            </span>
-            <div className="cw-thread-header-meta">
-              <div className="cw-thread-header-title">{threadHeadingTitle}</div>
-              <div className="cw-thread-header-sub">
-                {activeCoworker.name} · {activeCoworker.role}
-              </div>
+          <div className="cw-thread-tabs-bar" role="tablist" aria-label={`${activeCoworker.name} threads`}>
+            {contactsCollapsed && (
+              <button
+                type="button"
+                className="cw-icon-sq-btn"
+                aria-label="Show coworkers column"
+                title="Show coworkers"
+                onClick={() => setContactsCollapsed(false)}
+              >
+                ›
+              </button>
+            )}
+            <div className="cw-header-coworker-chip">
+              <CoworkerAvatar
+                name={activeCoworker.name}
+                initials={activeCoworker.avatar}
+                color={activeCoworker.avatarColor}
+                glyph={activeCoworker.avatarGlyph}
+                size={20}
+                working={active}
+              />
+              <span>{activeCoworker.name}</span>
+            </div>
+
+            <div className="cw-thread-tabs">
+              {coworkerThreads.slice(0, 5).map((t) => {
+                const isTabActive = t.thread_id === selectedThreadId;
+                const label = customTitles[t.thread_id] ?? cleanThreadTitle(t.title);
+                return (
+                  <div
+                    key={t.thread_id}
+                    className={`cw-thread-tab ${isTabActive ? 'active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isTabActive}
+                      className="cw-thread-tab-btn"
+                      onClick={() => void selectThread(t, activeCoworker.id)}
+                      title={label}
+                    >
+                      {label}
+                    </button>
+                    <button
+                      type="button"
+                      className="cw-thread-tab-close"
+                      aria-label={`Close ${label}`}
+                      title="Close thread"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        hideThread(t.thread_id);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                className="cw-thread-tab-add"
+                aria-label="New thread (Ctrl+N)"
+                title="New thread (Ctrl+N)"
+                onClick={() => newThread(activeCoworker.id)}
+                data-testid="new-thread-tab-btn"
+              >
+                <PlusIcon size={14} />
+              </button>
             </div>
           </div>
+
           <div className="cw-thread-header-actions">
+            <ComposerModelControls
+              models={modelSel.models}
+              modelResident={modelSel.modelResident}
+              selectedModelId={modelSel.selectedModelId}
+              loadingModelId={modelSel.loadingModelId}
+              enableThinking={modelSel.enableThinking}
+              onSelectModel={(id) => void modelSel.selectModel(id)}
+              onToggleThinking={() => void modelSel.toggleThinking()}
+              disabled={run.busy}
+              modelError={modelSel.modelError}
+            />
             <button
               type="button"
-              onClick={() => setInspectorOpen((v) => !v)}
-              aria-expanded={inspectorOpen}
-              className={inspectorOpen ? 'cw-header-btn active' : 'cw-header-btn'}
+              onClick={() => setRightOpen((v) => !v)}
+              aria-expanded={rightOpen}
+              aria-label={rightOpen ? 'Hide right panel' : 'Show right panel'}
+              title={rightOpen ? 'Hide panel' : 'Show panel'}
+              className={`cw-icon-sq-btn ${rightOpen ? 'active' : ''}`}
+              data-testid="right-panel-toggle-btn"
             >
-              Inspect
-            </button>
-            <button
-              type="button"
-              onClick={() => setContextOpen((v) => !v)}
-              aria-expanded={contextOpen}
-              className={contextOpen ? 'cw-header-btn active' : 'cw-header-btn'}
-            >
-              Details
+              <PanelRightIcon size={16} />
             </button>
           </div>
         </header>
 
+        {/* Conversation Feed */}
         <div
           className="cw-feed"
           aria-live="polite"
@@ -1115,15 +1372,22 @@ export function RingWorkspaceView() {
             </div>
           )}
 
-          {/* P1.1 Empty / Greeting View */}
+          {/* D7 New Chat Empty State */}
           {!hasCurrentTurn && priorTurns.length === 0 && (
             <div className="cw-empty-greeting" data-testid="cw-empty-greeting">
-              <span className={`cw-avatar cw-avatar-lg cw-avatar-c${activeCoworker.colorIndex}`}>
-                {activeCoworker.avatar}
-              </span>
-              <h2 className="cw-greeting-name">{activeCoworker.name}</h2>
-              <p className="cw-greeting-role">{activeCoworker.role}</p>
-              <p className="cw-greeting-text">{activeCoworker.greeting}</p>
+              <CoworkerAvatar
+                name={activeCoworker.name}
+                initials={activeCoworker.avatar}
+                color={activeCoworker.avatarColor}
+                glyph={activeCoworker.avatarGlyph}
+                size={96}
+              />
+              <h2 className="cw-greeting-name">{activeCoworker.name} is ready.</h2>
+              <p className="cw-greeting-text">Ask, then watch it work.</p>
+              <div className="cw-ghost-activity" aria-hidden="true">
+                <span className="cw-ghost-line short" />
+                <span className="cw-ghost-line" />
+              </div>
               <div className="cw-suggestion-chips" role="list" aria-label="Suggested prompts">
                 {suggestionChips.map((chip) => (
                   <button
@@ -1140,30 +1404,32 @@ export function RingWorkspaceView() {
             </div>
           )}
 
-          {/* Prior turns in the selected thread */}
-          {priorTurns.map((t) => {
-            const turnBot = inferCoworkerForText(t.prompt, roster);
-            const rel = formatRelativeTime(t.finished_at || t.created_at);
+          {/* Prior turns */}
+          {priorTurns.map((t, idx) => {
+            const turnBot =
+              roster.find((c) => c.id === (t.bot_id ?? activeCoworker.id)) ?? activeCoworker;
+            const sep = idx === 0 ? formatDateSeparator(t.created_at) : null;
             return (
               <div key={t.run_id} className="cw-turn-pair">
+                {sep && <div className="cw-date-sep">{sep}</div>}
+
                 <div className="cw-msg cw-msg-user">
                   <div className="cw-bubble-user">
                     <div className="cw-bubble-text">{t.prompt}</div>
-                    {rel && <div className="cw-bubble-time">{rel}</div>}
                   </div>
                 </div>
 
                 <div className="cw-msg cw-msg-bot">
-                  <span className={`cw-avatar cw-avatar-sm cw-avatar-c${turnBot.colorIndex}`}>
-                    {turnBot.avatar}
-                  </span>
+                  <CoworkerAvatar
+                    name={turnBot.name}
+                    initials={turnBot.avatar}
+                    color={turnBot.avatarColor}
+                    glyph={turnBot.avatarGlyph}
+                    size={28}
+                  />
                   <div className="cw-bot-col">
-                    <div className="cw-bot-head">
-                      <span className="cw-bot-name">{turnBot.name}</span>
-                      {rel && <span className="cw-bot-time">{rel}</span>}
-                    </div>
                     <div className="cw-bubble-bot">
-                      <MarkdownText text={t.summary || '(Finished)'} />
+                      <MarkdownText text={t.summary || 'Done.'} />
                     </div>
                     <div className="cw-msg-actions">
                       <button
@@ -1184,6 +1450,7 @@ export function RingWorkspaceView() {
                         type="button"
                         className={feedbackMap[t.run_id] === 'up' ? 'cw-action-btn active' : 'cw-action-btn'}
                         aria-label="Helpful"
+                        title="Helpful"
                         onClick={() =>
                           setFeedbackMap((f) => ({
                             ...f,
@@ -1197,6 +1464,7 @@ export function RingWorkspaceView() {
                         type="button"
                         className={feedbackMap[t.run_id] === 'down' ? 'cw-action-btn active' : 'cw-action-btn'}
                         aria-label="Needs improvement"
+                        title="Needs improvement"
                         onClick={() =>
                           setFeedbackMap((f) => ({
                             ...f,
@@ -1223,46 +1491,51 @@ export function RingWorkspaceView() {
           {/* Current turn */}
           {hasCurrentTurn && (
             <div className="cw-turn-pair" data-testid="cw-current-turn">
+              {priorTurns.length === 0 && (
+                <div className="cw-date-sep">
+                  {formatDateSeparator(new Date().toISOString())}
+                </div>
+              )}
+
               <div className="cw-msg cw-msg-user">
                 <div className="cw-bubble-user">
                   <div className="cw-bubble-text">{state.prompt}</div>
-                  <div className="cw-bubble-time">just now</div>
                 </div>
               </div>
 
               <div className="cw-msg cw-msg-bot">
-                <span className={`cw-avatar cw-avatar-sm cw-avatar-c${activeCoworker.colorIndex}`}>
-                  {activeCoworker.avatar}
-                </span>
+                <CoworkerAvatar
+                  name={activeCoworker.name}
+                  initials={activeCoworker.avatar}
+                  color={activeCoworker.avatarColor}
+                  glyph={activeCoworker.avatarGlyph}
+                  size={28}
+                  working={showActivityRow}
+                />
                 <div className="cw-bot-col">
-                  <div className="cw-bot-head">
-                    <span className="cw-bot-name">{activeCoworker.name}</span>
-                    {active ? (
-                      <span className="cw-bot-working">
-                        <span className="cw-working-dot" aria-hidden="true" />
-                        {activeStepNote}
-                      </span>
-                    ) : (
-                      <span className="cw-bot-time">just now</span>
-                    )}
-                  </div>
-
-                  {/* Opt-in Developer detail feed when reasoning or full tool activity is on */}
-                  {showRawFeedInline && (
-                    <div className="cw-inline-debug">
-                      <StepFeed
-                        feed={state.feed}
-                        thinking={state.thinking}
-                        live_text={state.live_text}
-                        live={active}
-                        live_draft={state.live_draft}
-                        live_verified={state.live_verified}
-                      />
+                  {/* 400ms delayed loading dots */}
+                  {showDelayedLoading && (
+                    <div className="cw-loading-dots" aria-label="Loading">
+                      <span />
+                      <span />
+                      <span />
                     </div>
                   )}
 
-                  {/* Plan card inline ONLY when the plan contains side-effect steps (P1.5) */}
-                  {showInlinePlan && state.plan && (
+                  {/* 750ms shimmering activity row + 5s elapsed timer */}
+                  {showActivityRow && (
+                    <div className="cw-activity-row" data-testid="cw-activity-row">
+                      <span className="cw-shimmer-label">{activeStepNote}</span>
+                      {showElapsedTimer && (
+                        <span className="cw-elapsed-timer tabular">
+                          · {Math.floor(elapsedMs / 1000)}s
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Side-effect plan card only when side effects exist */}
+                  {planHasSideEffects(state.plan) && !state.done && state.terminal !== 'error' && state.plan && (
                     <PlanCard
                       plan={state.plan}
                       agent_names={agentNames}
@@ -1276,44 +1549,46 @@ export function RingWorkspaceView() {
                     />
                   )}
 
-                  {/* Non-blocking Approval Card */}
-                  {state.pending_approval && (
-                    <ApprovalCard
-                      approval={state.pending_approval}
-                      busy={run.busy}
-                      onAllow={(edits, exclude_ops) =>
-                        void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
-                      }
-                      onAllowAlways={
-                        state.pending_approval.preview.kind === 'email' ||
-                        state.pending_approval.tier === 'strict'
-                          ? undefined
-                          : (edits, exclude_ops) =>
-                              void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
-                      }
-                      onDeny={() => void run.decide(state.pending_approval!.id, false)}
-                    />
-                  )}
-
-                  {/* Interactive CARDS from CONTRACTS.md */}
-                  {state.cards
-                    .filter((c) => !dismissedCards.has(c.card_id))
-                    .map((card) => (
-                      <InlineCardView
-                        key={card.card_id}
-                        card={card}
-                        onAction={(cid, actId) => {
-                          setDismissedCards((prev) => new Set(prev).add(cid));
-                          if (/deny|cancel|dismiss/i.test(actId) && state.pending_approval) {
-                            void run.decide(state.pending_approval.id, false);
-                          }
-                        }}
+                  {/* Assertive aria-live region for Approval cards (D8) */}
+                  <div aria-live="assertive">
+                    {state.pending_approval && (
+                      <ApprovalCard
+                        approval={state.pending_approval}
+                        busy={run.busy}
+                        inactive={Boolean(state.done || state.terminal)}
+                        onAllow={(edits, exclude_ops) =>
+                          void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                        }
+                        onAllowAlways={
+                          state.pending_approval.preview?.kind === 'email' ||
+                          state.pending_approval.tier === 'strict'
+                            ? undefined
+                            : (edits, exclude_ops) =>
+                                void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                        }
+                        onDeny={() => void run.decide(state.pending_approval!.id, false)}
                       />
-                    ))}
+                    )}
 
-                  {/* Primary Reply Bubble */}
+                    {state.cards
+                      .filter((c) => !dismissedCards.has(c.card_id))
+                      .map((card) => (
+                        <InlineCardView
+                          key={card.card_id}
+                          card={card}
+                          onAction={(cid, actId) => {
+                            setDismissedCards((prev) => new Set(prev).add(cid));
+                            if (/deny|cancel|dismiss/i.test(actId) && state.pending_approval) {
+                              void run.decide(state.pending_approval.id, false);
+                            }
+                          }}
+                        />
+                      ))}
+                  </div>
+
+                  {/* Primary Assistant Bubble (flat, no border in dark mode, 300ms stream fade) */}
                   {(replyMd || (active && state.live_text)) && (
-                    <div className="cw-bubble-bot">
+                    <div className="cw-bubble-bot cw-stream-fade">
                       <MarkdownText text={replyMd || state.live_text} />
                       {citationItems.length > 0 && (
                         <div className="cw-citations" aria-label="Cited files">
@@ -1324,7 +1599,7 @@ export function RingWorkspaceView() {
                               className="cw-citation-chip"
                               onClick={() => void handlePreviewFile(c)}
                             >
-                              📄 {c.name}
+                              {c.name}
                             </button>
                           ))}
                         </div>
@@ -1332,54 +1607,50 @@ export function RingWorkspaceView() {
                     </div>
                   )}
 
-                  {/* Calm plain-language error note (P1.2) */}
+                  {/* Calm error / interrupted notice */}
                   {(state.terminal === 'error' || state.done?.status === 'failed') && (
                     <div className="cw-calm-note" role="status">
                       <span>
-                        {state.error?.message || 'Stopped before finishing. You can try again or check the details.'}
+                        {state.error?.message || 'Stopped before finishing. Try again or inspect the steps.'}
                       </span>
                       <div className="cw-calm-note-actions">
                         <button
                           type="button"
-                          className="ring-btn ring-btn-primary"
+                          className="cw-btn cw-btn-primary"
                           onClick={() => void sendPrompt(state.prompt)}
                         >
                           Try again
                         </button>
                         <button
                           type="button"
-                          className="ring-btn"
+                          className="cw-btn"
                           onClick={() => setInspectorOpen(true)}
                         >
-                          Open Inspector
+                          Inspect
                         </button>
                       </div>
                     </div>
                   )}
 
-                  {/* Interrupted resume notice */}
                   {state.interrupted && !state.done && (
                     <div className="cw-calm-note" role="status">
                       <span>Paused before finishing. Resume from where it stopped?</span>
-                      <div className="cw-calm-note-actions">
-                        <button
-                          type="button"
-                          disabled={run.busy}
-                          onClick={() => void run.resume()}
-                          className="ring-btn ring-btn-primary"
-                        >
-                          Resume
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        disabled={run.busy}
+                        onClick={() => void run.resume()}
+                        className="cw-btn cw-btn-primary"
+                      >
+                        Resume
+                      </button>
                     </div>
                   )}
 
-                  {/* Missing contact inline quick-add */}
                   {state.missing_input && (
                     <div className="cw-inline-card">
                       <div className="cw-inline-card-head">
                         <span className="cw-inline-card-title">
-                          Add {state.missing_input.query || 'contact'} to send to them
+                          Add {state.missing_input.query || 'contact'} to send
                         </span>
                       </div>
                       <div className="cw-quick-contact-row">
@@ -1399,7 +1670,7 @@ export function RingWorkspaceView() {
                         />
                         <button
                           type="button"
-                          className="ring-btn ring-btn-primary"
+                          className="cw-btn cw-btn-primary"
                           onClick={() => {
                             const n = (quickContact.name || state.missing_input?.query || '').trim();
                             const em = quickContact.email.trim();
@@ -1421,37 +1692,84 @@ export function RingWorkspaceView() {
                     </div>
                   )}
 
-                  {/* P1.2 "Worked for Xs · N steps" collapsed activity row */}
+                  {/* D3 #6 & #7: Collapsed Steps pill; reasoning ONLY appears inside expanded Steps when reasoning='on' */}
                   {!active && (plainSteps.length > 0 || state.done || state.activity_summary) && (
-                    <div className="cw-worked-wrap">
+                    <div className="cw-steps-wrap">
                       <button
                         type="button"
-                        className="cw-worked-toggle"
+                        className="cw-steps-pill"
                         aria-expanded={stepsExpanded}
                         onClick={() => setStepsExpanded((v) => !v)}
+                        data-testid="steps-pill"
                       >
-                        <span aria-hidden="true">{stepsExpanded ? '▾' : '▸'}</span>{' '}
-                        Worked for {durationSecs}s · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'}
+                        <span aria-hidden="true">{stepsExpanded ? '▾' : '▸'}</span>
+                        <span>
+                          Steps · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'}
+                          {state.memory_changes.length > 0
+                            ? ` · ${state.memory_changes.length} saved`
+                            : ''}
+                          {` · ${durationSecs}s`}
+                        </span>
+                        {failedStepsCount > 0 && (
+                          <span className="cw-steps-fail-badge">
+                            {failedStepsCount} failed
+                          </span>
+                        )}
                       </button>
+
                       {stepsExpanded && (
-                        <ul className="cw-worked-list">
-                          {plainSteps.map((s) => (
-                            <li key={s.step_id} className="cw-worked-step">
-                              <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>
-                                {s.ok ? '✓' : '·'}
-                              </span>
-                              <span>{s.label}</span>
-                              {s.agent && agentNames[s.agent] && (
-                                <span className="cw-step-agent">{agentNames[s.agent]}</span>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
+                        <div className="cw-steps-panel">
+                          <ul className="cw-worked-list">
+                            {plainSteps.map((s) => (
+                              <li key={s.step_id} className="cw-worked-step">
+                                <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>
+                                  {s.ok ? '✓' : '✕'}
+                                </span>
+                                <span>{s.label}</span>
+                                {!s.ok && (
+                                  <button
+                                    type="button"
+                                    className="cw-mini-btn"
+                                    onClick={() =>
+                                      setShownStepErrors((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(s.step_id)) next.delete(s.step_id);
+                                        else next.add(s.step_id);
+                                        return next;
+                                      })
+                                    }
+                                  >
+                                    {shownStepErrors.has(s.step_id) ? 'Hide error' : 'Show error'}
+                                  </button>
+                                )}
+                                {s.agent && agentNames[s.agent] && (
+                                  <span className="cw-step-agent">{agentNames[s.agent]}</span>
+                                )}
+                                {!s.ok && shownStepErrors.has(s.step_id) && (
+                                  <div className="cw-step-err-detail">
+                                    {state.error?.message || 'Step did not complete.'}
+                                  </div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+
+                          {displayPrefs.reasoning === 'on' && state.thinking.length > 0 && (
+                            <div className="cw-steps-reasoning">
+                              <div className="cw-section-label">REASONING</div>
+                              {state.thinking.map((th, idx) => (
+                                <div key={`${th.step_id}-${idx}`} className="cw-steps-reason-line">
+                                  {th.text}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}
 
-                  {/* Hover / keyboard-accessible message action bar */}
+                  {/* Hover actions */}
                   {!active && replyMd && (
                     <div className="cw-msg-actions">
                       <button
@@ -1472,6 +1790,7 @@ export function RingWorkspaceView() {
                         type="button"
                         className={feedbackMap[state.run_id ?? 'cur'] === 'up' ? 'cw-action-btn active' : 'cw-action-btn'}
                         aria-label="Helpful"
+                        title="Helpful"
                         onClick={() =>
                           setFeedbackMap((f) => ({ ...f, [state.run_id ?? 'cur']: 'up' }))
                         }
@@ -1482,6 +1801,7 @@ export function RingWorkspaceView() {
                         type="button"
                         className={feedbackMap[state.run_id ?? 'cur'] === 'down' ? 'cw-action-btn active' : 'cw-action-btn'}
                         aria-label="Needs improvement"
+                        title="Needs improvement"
                         onClick={() =>
                           setFeedbackMap((f) => ({ ...f, [state.run_id ?? 'cur']: 'down' }))
                         }
@@ -1505,7 +1825,7 @@ export function RingWorkspaceView() {
           <div ref={endRef} />
         </div>
 
-        {/* Non-blocking one-line Undo toast for self-changes (thread-scoped & cleared on nav) */}
+        {/* Thread-scoped Undo toast */}
         {toast && (!toast.threadId || toast.threadId === selectedThreadId) && (
           <div className="cw-toast" role="status" aria-live="polite">
             <span>{toast.text}</span>
@@ -1522,6 +1842,7 @@ export function RingWorkspaceView() {
               type="button"
               className="cw-toast-close"
               aria-label="Dismiss notification"
+              title="Dismiss"
               onClick={() => setToast(null)}
             >
               ×
@@ -1529,9 +1850,28 @@ export function RingWorkspaceView() {
           </div>
         )}
 
-        {/* Composer with 📎, drag-drop, path→chip conversion, @ picker, primary Send */}
+        {/* D3 #1 Queue banner above composer while running */}
+        {queuedPrompt && (
+          <div className="cw-queue-banner" role="status" data-testid="queue-banner">
+            <span>
+              Will send when {activeCoworker.name} finishes: “{cleanThreadTitle(queuedPrompt.text)}”
+            </span>
+            <button
+              type="button"
+              className="cw-mini-btn"
+              onClick={() => {
+                setInstruction(queuedPrompt.text);
+                setQueuedPrompt(null);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {/* D2 Pill Composer fixed at bottom */}
         <div
-          className={dragOver ? 'cw-composer-wrap drag-over' : 'cw-composer-wrap'}
+          className={`cw-composer-wrap ${dragOver ? 'drag-over' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
             setDragOver(true);
@@ -1543,10 +1883,11 @@ export function RingWorkspaceView() {
             <div className="cw-attach-chips" aria-label="Attached files">
               {attachments.map((p) => (
                 <span key={p} className="cw-attach-chip">
-                  <span>📄 {displayNameForFilePath(p)}</span>
+                  <span>{displayNameForFilePath(p)}</span>
                   <button
                     type="button"
                     aria-label={`Remove ${displayNameForFilePath(p)}`}
+                    title="Remove attachment"
                     onClick={() => setAttachments((prev) => prev.filter((x) => x !== p))}
                   >
                     ×
@@ -1567,7 +1908,13 @@ export function RingWorkspaceView() {
                   className={idx === mentionIndex ? 'cw-mention-opt active' : 'cw-mention-opt'}
                   onClick={() => insertMention(cw)}
                 >
-                  <span className={`cw-avatar cw-avatar-xs cw-avatar-c${cw.colorIndex}`}>{cw.avatar}</span>
+                  <CoworkerAvatar
+                    name={cw.name}
+                    initials={cw.avatar}
+                    color={cw.avatarColor}
+                    glyph={cw.avatarGlyph}
+                    size={20}
+                  />
                   <span className="cw-mention-name">@{cw.name}</span>
                   <span className="cw-mention-role">{cw.role}</span>
                 </button>
@@ -1597,7 +1944,7 @@ export function RingWorkspaceView() {
                 />
                 <button
                   type="button"
-                  className="ring-btn ring-btn-primary"
+                  className="cw-btn cw-btn-primary"
                   onClick={() => {
                     if (!attachPathInput.trim()) return;
                     addAttachments([attachPathInput.trim()]);
@@ -1609,7 +1956,7 @@ export function RingWorkspaceView() {
                 </button>
                 <button
                   type="button"
-                  className="ring-btn"
+                  className="cw-btn"
                   onClick={() => filePickerRef.current?.click()}
                 >
                   Browse…
@@ -1633,15 +1980,47 @@ export function RingWorkspaceView() {
           )}
 
           <form
-            className="cw-composer-box"
+            className="cw-pill-composer"
             onSubmit={(e) => {
               e.preventDefault();
+              if (active && !instruction.trim() && attachments.length === 0) {
+                void run.cancel();
+                return;
+              }
               void sendPrompt(instruction);
             }}
           >
+            <button
+              type="button"
+              className="cw-composer-plus-btn"
+              aria-label="Attach file or path"
+              title="Attach file or path"
+              aria-expanded={attachOpen}
+              onClick={() => {
+                setAttachOpen((v) => !v);
+                setMentionOpen(false);
+              }}
+            >
+              <PlusIcon size={16} />
+            </button>
+
+            <button
+              type="button"
+              className="cw-tool-icon-btn"
+              aria-label="Tag coworker with @"
+              title="Tag coworker with @"
+              aria-expanded={mentionOpen}
+              onClick={() => {
+                setMentionOpen((v) => !v);
+                setAttachOpen(false);
+              }}
+            >
+              <AtSignIcon size={15} />
+            </button>
+
             <textarea
               ref={inputRef}
-              rows={2}
+              rows={1}
               value={instruction}
               onChange={(e) => handleComposerChange(e.target.value)}
               onPaste={handlePaste}
@@ -1673,102 +2052,314 @@ export function RingWorkspaceView() {
                   void sendPrompt(instruction);
                 }
               }}
-              placeholder={
-                active
-                  ? `Send a note to ${activeCoworker.name} while working…`
-                  : `Message ${activeCoworker.name}… (drag files, paste paths, or @ to pick a coworker)`
-              }
+              placeholder={`Message ${activeCoworker.name}…`}
               aria-label={`Message ${activeCoworker.name}`}
               className="cw-composer-textarea"
             />
-            <div className="cw-composer-footer">
-              <div className="cw-composer-tools">
-                <button
-                  type="button"
-                  className="cw-tool-icon-btn"
-                  aria-label="Attach file or path"
-                  title="Attach file or path"
-                  aria-expanded={attachOpen}
-                  onClick={() => {
-                    setAttachOpen((v) => !v);
-                    setMentionOpen(false);
-                  }}
-                >
-                  <PaperclipIcon size={15} />
-                </button>
-                <button
-                  type="button"
-                  className="cw-tool-icon-btn"
-                  aria-label="Tag coworker with @"
-                  title="Tag coworker with @"
-                  aria-expanded={mentionOpen}
-                  onClick={() => {
-                    setMentionOpen((v) => !v);
-                    setAttachOpen(false);
-                  }}
-                >
-                  <AtSignIcon size={15} />
-                </button>
-                <ComposerModelControls
-                  models={modelSel.models}
-                  modelResident={modelSel.modelResident}
-                  selectedModelId={modelSel.selectedModelId}
-                  loadingModelId={modelSel.loadingModelId}
-                  enableThinking={modelSel.enableThinking}
-                  onSelectModel={(id) => void modelSel.selectModel(id)}
-                  onToggleThinking={() => void modelSel.toggleThinking()}
-                  disabled={run.busy}
-                  modelError={modelSel.modelError}
-                />
-              </div>
 
-              <div className="cw-composer-submit-row">
-                {active && (
-                  <button
-                    type="button"
-                    onClick={() => void run.cancel()}
-                    className="cw-stop-btn"
-                  >
-                    Stop
-                  </button>
-                )}
-                <button
-                  type="submit"
-                  disabled={!instruction.trim() && attachments.length === 0}
-                  className={
-                    instruction.trim() || attachments.length > 0
-                      ? 'cw-send-btn ready'
-                      : 'cw-send-btn'
-                  }
-                >
-                  {active ? 'Send note' : 'Send'}
-                </button>
-              </div>
-            </div>
+            {active && !instruction.trim() && attachments.length === 0 ? (
+              <button
+                type="submit"
+                className="cw-circle-stop-btn"
+                aria-label="Stop current run"
+                title="Stop"
+                data-testid="composer-stop-btn"
+              >
+                <StopSquareIcon size={13} />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!instruction.trim() && attachments.length === 0}
+                className={`cw-circle-send-btn ${
+                  instruction.trim() || attachments.length > 0 ? 'ready' : ''
+                }`}
+                aria-label={active ? 'Queue message' : 'Send message'}
+                title={active ? 'Queue message' : 'Send'}
+                data-testid="composer-send-btn"
+              >
+                <SendArrowIcon size={16} />
+              </button>
+            )}
           </form>
         </div>
       </section>
 
-      {/* P1.3 Right Context Panel + P1.2 Inspector Drawer */}
-      {contextOpen && !inspectorOpen && (
-        <ContextPanel
-          coworker={activeCoworker}
-          agentNames={agentNames}
-          state={{ ...state, thread_files: effectiveFiles }}
-          journals={journals}
-          undoOutcomes={run.undoOutcomes}
-          routines={routines}
-          contacts={contacts}
-          onPreviewFile={(item) => void handlePreviewFile(item)}
-          onDownloadArtifact={(id, name) => void downloadArtifact(id, name)}
-          onRevealPath={handleRevealPath}
-          onUndoMemory={(jid) => void handleUndoMemory(jid)}
-          onUndoJournal={(jid) => void run.undo(jid)}
-          onToggleRoutine={(r) => void handleToggleRoutine(r)}
-          onJumpToApproval={() => {
-            document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }}
-        />
+      {/* D2 Right Panel (380px, tabs: Overview | Files | Threads | Settings) */}
+      {rightOpen && !inspectorOpen && (
+        <aside className="cw-right-panel" aria-label="Details panel" data-testid="right-panel">
+          <div className="cw-right-tabs" role="tablist" aria-label="Right panel sections">
+            {(['overview', 'files', 'threads', 'settings'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={rightTab === tab}
+                className={`cw-right-tab ${rightTab === tab ? 'active' : ''}`}
+                onClick={() => setRightTab(tab)}
+              >
+                {tab.charAt(0).toUpperCase() + tab.slice(1)}
+              </button>
+            ))}
+          </div>
+
+          <div className="cw-right-body">
+            {rightTab === 'overview' && (
+              <ContextPanel
+                coworker={activeCoworker}
+                agentNames={agentNames}
+                state={{ ...state, thread_files: effectiveFiles }}
+                journals={journals}
+                undoOutcomes={run.undoOutcomes}
+                routines={routines}
+                contacts={contacts}
+                onPreviewFile={(item) => void handlePreviewFile(item)}
+                onDownloadArtifact={(id, name) => void downloadArtifact(id, name)}
+                onRevealPath={handleRevealPath}
+                onUndoMemory={(jid) => void handleUndoMemory(jid)}
+                onUndoJournal={(jid) => void run.undo(jid)}
+                onToggleRoutine={(r) => void handleToggleRoutine(r)}
+                onJumpToApproval={() => {
+                  document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }}
+              />
+            )}
+
+            {rightTab === 'files' && (
+              <div className="cw-right-tab-stack" data-testid="right-tab-files">
+                <div className="cw-files-controls">
+                  <input
+                    type="search"
+                    value={filesSearch}
+                    onChange={(e) => setFilesSearch(e.target.value)}
+                    placeholder="Filter files…"
+                    aria-label="Filter files"
+                  />
+                  <select
+                    value={filesSort}
+                    onChange={(e) => setFilesSort(e.target.value as 'recent' | 'name')}
+                    aria-label="Sort files"
+                  >
+                    <option value="recent">Recent</option>
+                    <option value="name">Name</option>
+                  </select>
+                </div>
+
+                {filteredRightFiles.length === 0 ? (
+                  <div className="cw-d7-inline-empty">
+                    <div className="cw-d7-title">No files yet.</div>
+                    <p className="cw-d7-body">
+                      Files you attach and files your coworkers make show up here.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="cw-ctx-file-list">
+                    {filteredRightFiles.map((f) => (
+                      <li key={f.vpath} className="cw-ctx-card cw-ctx-file-row">
+                        <div className="cw-ctx-file-meta">
+                          <span className="cw-ctx-file-name" title={f.vpath}>
+                            {f.name}
+                          </span>
+                          <span className="cw-ctx-file-role">{f.role}</span>
+                        </div>
+                        <div className="cw-ctx-file-actions">
+                          <button
+                            type="button"
+                            className="cw-mini-btn"
+                            onClick={() => void handlePreviewFile({ name: f.name, vpath: f.vpath })}
+                          >
+                            Preview
+                          </button>
+                          <button
+                            type="button"
+                            className="cw-mini-btn"
+                            onClick={() => handleRevealPath(f.vpath)}
+                          >
+                            Workspace folder
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {rightTab === 'threads' && (
+              <div className="cw-right-tab-stack" data-testid="right-tab-threads">
+                <div className="cw-threads-head-row">
+                  <span className="cw-section-label">{activeCoworker.name.toUpperCase()} CONVERSATIONS</span>
+                  <button
+                    type="button"
+                    className="cw-mini-btn"
+                    onClick={() => newThread(activeCoworker.id)}
+                  >
+                    + New thread
+                  </button>
+                </div>
+                {coworkerThreads.length === 0 ? (
+                  <div className="cw-d7-inline-empty">
+                    <div className="cw-d7-title">Start a thread</div>
+                    <p className="cw-d7-body">Send a message to begin working with {activeCoworker.name}.</p>
+                  </div>
+                ) : (
+                  <div className="cw-right-thread-list">
+                    {coworkerThreads.map((t) => {
+                      const label = customTitles[t.thread_id] ?? cleanThreadTitle(t.title);
+                      const isPinned = pinnedIds.has(t.thread_id);
+                      if (renamingId === t.thread_id) {
+                        return (
+                          <form
+                            key={t.thread_id}
+                            className="cw-ctx-card"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const trimmed = renameDraft.trim();
+                              if (trimmed) {
+                                setCustomTitles((prev) => {
+                                  const next = { ...prev, [t.thread_id]: trimmed };
+                                  writeJsonMap(TITLES_KEY, next);
+                                  return next;
+                                });
+                              }
+                              setRenamingId(null);
+                            }}
+                          >
+                            <input
+                              type="text"
+                              autoFocus
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setRenamingId(null);
+                              }}
+                              aria-label="Rename thread"
+                            />
+                          </form>
+                        );
+                      }
+                      return (
+                        <div
+                          key={t.thread_id}
+                          className={`cw-ctx-card cw-right-thread-row ${t.thread_id === selectedThreadId ? 'active' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="cw-right-thread-btn"
+                            onClick={() => void selectThread(t, activeCoworker.id)}
+                          >
+                            <span className="cw-ctx-file-name">{label}</span>
+                            <span className="cw-ctx-file-role">
+                              {formatRelativeTime(t.updated_at || t.created_at)}
+                            </span>
+                          </button>
+                          <div className="cw-ctx-file-actions">
+                            <button
+                              type="button"
+                              className="cw-mini-btn"
+                              onClick={() => {
+                                setRenamingId(t.thread_id);
+                                setRenameDraft(label);
+                              }}
+                            >
+                              Rename
+                            </button>
+                            <button
+                              type="button"
+                              className="cw-mini-btn"
+                              onClick={() => {
+                                setPinnedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(t.thread_id)) next.delete(t.thread_id);
+                                  else next.add(t.thread_id);
+                                  writeJsonSet(PINNED_KEY, next);
+                                  return next;
+                                });
+                              }}
+                            >
+                              {isPinned ? 'Unpin' : 'Pin'}
+                            </button>
+                            <button
+                              type="button"
+                              className="cw-mini-btn"
+                              onClick={() => hideThread(t.thread_id)}
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {rightTab === 'settings' && (
+              <div className="cw-right-tab-stack" data-testid="right-tab-settings">
+                <section className="cw-ctx-card">
+                  <div className="cw-ctx-title">Look</div>
+                  <div className="cw-settings-preview-row">
+                    <CoworkerAvatar
+                      name={activeCoworker.name}
+                      initials={activeCoworker.avatar}
+                      color={activeCoworker.avatarColor}
+                      glyph={activeCoworker.avatarGlyph}
+                      size={44}
+                    />
+                    <div>
+                      <div className="cw-ctx-coworker-name">{activeCoworker.name}</div>
+                      <div className="cw-ctx-coworker-role">{activeCoworker.role}</div>
+                    </div>
+                  </div>
+                  <div className="cw-swatch-grid" role="group" aria-label="Chat colour">
+                    {AVATAR_SWATCHES.map((sw) => (
+                      <button
+                        key={sw}
+                        type="button"
+                        className={`cw-swatch-btn cw-swatch-${sw} ${activeCoworker.avatarColor === sw ? 'active' : ''}`}
+                        aria-label={`Color ${sw}`}
+                        aria-pressed={activeCoworker.avatarColor === sw}
+                        title={sw}
+                        onClick={() => updateCoworkerLook({ color: sw })}
+                      />
+                    ))}
+                  </div>
+                  <div className="cw-glyph-row" role="group" aria-label="Avatar glyph">
+                    {AVATAR_GLYPHS.map((gl) => (
+                      <button
+                        key={gl}
+                        type="button"
+                        className={`cw-mini-btn ${activeCoworker.avatarGlyph === gl ? 'active' : ''}`}
+                        aria-pressed={activeCoworker.avatarGlyph === gl}
+                        onClick={() => updateCoworkerLook({ glyph: gl })}
+                      >
+                        {gl}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="cw-ctx-card">
+                  <div className="cw-ctx-title">Brain</div>
+                  <div className="cw-settings-kv">
+                    <span>Model</span>
+                    <span className="cw-text-muted">
+                      {modelSel.selectedModelId || 'Auto (role routed)'}
+                    </span>
+                  </div>
+                </section>
+
+                <section className="cw-ctx-card">
+                  <div className="cw-ctx-title">Knows</div>
+                  <div className="cw-d7-body">
+                    Tell it once. It remembers. {activeCoworker.name} saves key context from your chats.
+                  </div>
+                </section>
+              </div>
+            )}
+          </div>
+        </aside>
       )}
 
       <CoworkerInspectorDrawer
@@ -1784,7 +2375,7 @@ export function RingWorkspaceView() {
         netmon={netmon}
       />
 
-      {/* File / Artifact Preview Modal */}
+      {/* Preview Modal */}
       {preview && (
         <div
           className="cw-modal-backdrop"
@@ -1797,16 +2388,13 @@ export function RingWorkspaceView() {
             aria-modal="true"
             aria-label={`Preview ${preview.name}`}
             onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setPreview(null);
-            }}
           >
             <div className="cw-preview-head">
               <div>
                 <div className="cw-preview-title">{preview.name}</div>
                 {preview.vpath && <div className="cw-preview-vpath font-mono">{preview.vpath}</div>}
               </div>
-              <button type="button" className="ring-btn" onClick={() => setPreview(null)}>
+              <button type="button" className="cw-btn" onClick={() => setPreview(null)}>
                 Close
               </button>
             </div>
@@ -1816,11 +2404,53 @@ export function RingWorkspaceView() {
               {!preview.loading && !preview.error && (
                 <>
                   <pre className="ring-preview-pre">{preview.text}</pre>
-                  {preview.truncated && (
-                    <div className="ring-muted">Showing first part of file.</div>
-                  )}
+                  {preview.truncated && <div className="ring-muted">Showing first part of file.</div>}
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* D7 Create Coworker Placeholder Modal */}
+      {createOpen && (
+        <div
+          className="cw-modal-backdrop"
+          role="presentation"
+          onClick={() => setCreateOpen(false)}
+        >
+          <div
+            className="cw-preview-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Create coworker"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="cw-preview-head">
+              <div className="cw-preview-title">Create coworker</div>
+              <button type="button" className="cw-btn" onClick={() => setCreateOpen(false)}>
+                Close
+              </button>
+            </div>
+            <div className="cw-preview-body cw-create-placeholder">
+              <CoworkerAvatar
+                name="New"
+                initials="CW"
+                color="teal"
+                glyph="specialist"
+                size={96}
+              />
+              <h3 className="cw-d7-title">Meet your next coworker.</h3>
+              <p className="cw-d7-body">
+                Connect your data and MAOS suggests specialized coworkers tailored to your files. Custom creation finishes in CW-12.
+              </p>
+              <button
+                type="button"
+                className="cw-btn cw-btn-primary"
+                onClick={() => setCreateOpen(false)}
+              >
+                Done
+              </button>
             </div>
           </div>
         </div>

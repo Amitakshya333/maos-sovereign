@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from './api/sessionStore';
-import { ActivityBar, VIEW_NAV_ITEMS } from './components/ActivityBar';
+import { VIEW_NAV_ITEMS } from './components/ActivityBar';
 import { ContextDrawer } from './components/ContextDrawer';
 import { Header } from './components/Header';
-import { LiquidGlassFilters } from './components/LiquidGlassFilters';
-import { NavigationSidebar } from './components/NavigationSidebar';
+import { IconRail } from './components/IconRail';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
 import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
+import {
+  InboxPlaceholderView,
+  LibraryPlaceholderView,
+  RoutinesPlaceholderView,
+} from './ring/CoworkerPlaceholders';
 import { RingWorkspaceView } from './ring/RingWorkspaceView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { ArtifactsView } from './views/ArtifactsView';
@@ -31,7 +35,7 @@ function readViewFromHash(valid: readonly ActiveView[]): ActiveView {
   if (valid.includes(clean as ActiveView)) {
     return clean as ActiveView;
   }
-  return 'chat';
+  return 'ring';
 }
 
 export function App() {
@@ -43,9 +47,6 @@ export function App() {
   const navItems = useMemo(() => (ringOn ? VIEW_NAV_ITEMS : VIEW_NAV_ITEMS.filter((v) => v.id !== 'ring')), [ringOn]);
   const navIds = useMemo<readonly ActiveView[]>(() => navItems.map((v) => v.id), [navItems]);
   const [isMobile, setIsMobile] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
-  );
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
   );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
@@ -61,13 +62,7 @@ export function App() {
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 900px)');
-    const onChange = () => {
-      const mobile = mq.matches;
-      setIsMobile(mobile);
-      if (mobile) {
-        setSidebarCollapsed(true);
-      }
-    };
+    const onChange = () => setIsMobile(mq.matches);
     onChange();
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
@@ -80,11 +75,8 @@ export function App() {
       if (window.location.hash !== nextHash) {
         window.location.hash = nextHash;
       }
-      if (isMobile) {
-        setSidebarCollapsed(true);
-      }
     },
-    [isMobile],
+    [],
   );
 
   // Re-fetch when auth completes (a token save swaps the client), so the
@@ -122,10 +114,6 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isMobile && !sidebarCollapsed) {
-        setSidebarCollapsed(true);
-        return;
-      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -143,9 +131,6 @@ export function App() {
         } else if (key === 'c') {
           e.preventDefault();
           setDrawerOpen((prev) => !prev);
-        } else if (key === 'b') {
-          e.preventDefault();
-          setSidebarCollapsed((prev) => !prev);
         }
       }
 
@@ -157,7 +142,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isMobile, sidebarCollapsed, selectView, toggleTheme, navItems]);
+  }, [selectView, toggleTheme, navItems]);
 
   const handleSaveToken = (e: React.FormEvent) => {
     e.preventDefault();
@@ -166,18 +151,12 @@ export function App() {
     setTokenDraft('');
   };
 
-  const showCompactDock = sidebarCollapsed || isMobile;
-
   return (
-    <div className="app-root" data-rail={showCompactDock ? 'compact' : 'expanded'} data-ring={ringOn ? 'on' : 'off'}>
-      <LiquidGlassFilters />
-
+    <div className="app-root cw-app-root" data-rail={isMobile ? 'compact' : 'rail'} data-ring={ringOn ? 'on' : 'off'}>
       <div className="app-shell">
         <Header
           activeView={activeView}
           onSelectView={selectView}
-          sidebarCollapsed={sidebarCollapsed}
-          onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
           drawerOpen={drawerOpen}
           onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
         />
@@ -204,44 +183,22 @@ export function App() {
         )}
 
         <div className="app-body">
-          <div className="side-glass-ambience" aria-hidden="true">
-            <span className="side-glass-ribbon side-glass-ribbon-a" />
-            <span className="side-glass-ribbon side-glass-ribbon-b" />
-            <span className="side-glass-ribbon side-glass-ribbon-c" />
-          </div>
-
-          {isMobile && !sidebarCollapsed && (
-            <div
-              className="mobile-sidebar-scrim"
-              onClick={() => setSidebarCollapsed(true)}
-              aria-hidden="true"
-            />
-          )}
-
-          {showCompactDock && (
-            <ActivityBar
-              activeView={activeView}
-              onSelectView={selectView}
-              pendingApprovalCount={pendingApprovals.length}
-              ringAvailable={ringOn}
-              isDrawerOpen={drawerOpen}
-              onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
-            />
-          )}
-
-          <NavigationSidebar
+          <IconRail
             activeView={activeView}
-            collapsed={sidebarCollapsed}
-            isMobile={isMobile}
+            ringAvailable={ringOn}
+            needsYouCount={pendingApprovals.length}
             isDrawerOpen={drawerOpen}
             onSelectView={selectView}
-            onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
             onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+            onOpenSovereignty={() => window.dispatchEvent(new CustomEvent('maos:open-sovereignty'))}
           />
 
           <div className="app-center">
             <main className="app-workspace" role="main">
               {activeView === 'ring' && <RingWorkspaceView />}
+              {activeView === 'routines' && <RoutinesPlaceholderView onGoCoworkers={() => selectView('ring')} />}
+              {activeView === 'inbox' && <InboxPlaceholderView onGoCoworkers={() => selectView('ring')} />}
+              {activeView === 'library' && <LibraryPlaceholderView onGoCoworkers={() => selectView('ring')} />}
               {activeView === 'chat' && <ChatView />}
               {activeView === 'cockpit' && <CockpitView />}
               {activeView === 'knowledge' && <KnowledgeView />}

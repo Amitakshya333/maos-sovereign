@@ -2,7 +2,9 @@
 // thinking + redacted tool feed, approval dialogs, Markdown/preview done card, drawer toggle, and Steer/Stop.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ComposerModelControls } from '../components/ComposerModelControls';
-import { AtSignIcon, PaperclipIcon } from '../components/icons';
+import { AtSignIcon, PaperclipIcon, SendArrowIcon, StopSquareIcon } from '../components/icons';
+import { CoworkerAvatar } from './CoworkerAvatar';
+import { FloatingIsland } from './FloatingIsland';
 import { useModelSelector } from './useModelSelector';
 import { ApprovalCard, selfCheckEmailSendGate } from './ApprovalCard';
 import {
@@ -344,15 +346,26 @@ export function RingOverlay() {
             <circle cx="7.5" cy="13" r="1.25" />
           </svg>
         </span>
-        <RingMark state={visual} size={36} />
+        <RingMark state={visual} size={32} />
         <div className="ring-title-block">
-          <div className="ring-title">Ring{elapsed && active ? ` · working · ${elapsed}` : ''}</div>
-          <div className="ring-subtitle">local · air-gapped · 0 external</div>
+          <div className="ring-title">Ring{elapsed && active ? ` · ${elapsed}` : ''}</div>
+          <div className="ring-subtitle">local · 0 external</div>
         </div>
-        <div role="status" aria-label={'Ring state: ' + STATUS_WORD[visual]} className="ring-muted">
-          {STATUS_WORD[visual]}
-          {visual === 'done' && elapsed ? ` · ${elapsed}` : ''}
-        </div>
+        <FloatingIsland
+          workingCoworker={
+            active
+              ? {
+                  id: 'lead',
+                  name: 'Ring',
+                  initials: 'RG',
+                  color: 'teal',
+                  glyph: 'specialist',
+                  stepLabel: STATUS_WORD[visual],
+                }
+              : null
+          }
+          needsYouCount={visual === 'approval' ? 1 : 0}
+        />
         <button
           type="button"
           data-tauri-drag-region="false"
@@ -446,53 +459,69 @@ export function RingOverlay() {
             </div>
           )}
 
-          {state.pending_approval && (
-            <ApprovalCard
-              approval={state.pending_approval}
-              busy={run.busy}
-              onAllow={(edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)}
-              onAllowAlways={
-                state.pending_approval.preview.kind === 'email' || state.pending_approval.tier === 'strict'
-                  ? undefined
-                  : (edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
-              }
-              onDeny={() => void run.decide(state.pending_approval!.id, false)}
-            />
-          )}
+          <div aria-live="assertive">
+            {state.pending_approval && (
+              <ApprovalCard
+                approval={state.pending_approval}
+                busy={run.busy}
+                inactive={Boolean(state.done || state.terminal)}
+                onAllow={(edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)}
+                onAllowAlways={
+                  state.pending_approval.preview?.kind === 'email' || state.pending_approval.tier === 'strict'
+                    ? undefined
+                    : (edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                }
+                onDeny={() => void run.decide(state.pending_approval!.id, false)}
+              />
+            )}
+          </div>
 
           {(replyMd || (active && state.live_text)) && (
-            <div className="cw-bubble-bot">
-              <MarkdownText text={replyMd || state.live_text} />
+            <div className="cw-msg cw-msg-bot">
+              <CoworkerAvatar
+                name="Ring"
+                initials="RG"
+                color="teal"
+                glyph="specialist"
+                size={28}
+                working={active}
+              />
+              <div className="cw-bubble-bot cw-stream-fade">
+                <MarkdownText text={replyMd || state.live_text} />
+              </div>
             </div>
           )}
 
           {(state.run_id && (active || plainSteps.length > 0 || state.done || state.activity_summary)) && (
-            <div className="cw-worked-wrap">
+            <div className="cw-steps-wrap">
               {active ? (
-                <div className="cw-bot-working">
-                  <span className="cw-working-dot" aria-hidden="true" />
-                  <span>{STATUS_WORD[visual]}{elapsed ? ` · ${elapsed}` : ''}</span>
+                <div className="cw-activity-row">
+                  <span className="cw-shimmer-label">
+                    {STATUS_WORD[visual]}{elapsed ? ` · ${elapsed}` : ''}
+                  </span>
                 </div>
               ) : (
                 <>
                   <button
                     type="button"
-                    className="cw-worked-toggle"
+                    className="cw-steps-pill"
                     aria-expanded={stepsOpen}
                     onClick={() => setStepsOpen((v) => !v)}
                   >
                     <span aria-hidden="true">{stepsOpen ? '▾' : '▸'}</span>{' '}
-                    Worked for {durationSecs}s · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'}
+                    Steps · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'} · {durationSecs}s
                   </button>
                   {stepsOpen && (
-                    <ul className="cw-worked-list">
-                      {plainSteps.map((s) => (
-                        <li key={s.step_id} className="cw-worked-step">
-                          <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>{s.ok ? '✓' : '·'}</span>
-                          <span>{s.label}</span>
-                        </li>
-                      ))}
-                    </ul>
+                    <div className="cw-steps-panel">
+                      <ul className="cw-worked-list">
+                        {plainSteps.map((s) => (
+                          <li key={s.step_id} className="cw-worked-step">
+                            <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>{s.ok ? '✓' : '✕'}</span>
+                            <span>{s.label}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
                 </>
               )}
@@ -584,8 +613,9 @@ export function RingOverlay() {
           <button type="submit" disabled={run.busy || !steerNote.trim()} className="ring-btn">
             Steer
           </button>
-          <button type="button" onClick={() => void run.cancel()} className="ring-btn">
-            Stop
+          <button type="button" onClick={() => void run.cancel()} className="ring-btn" aria-label="Stop active run" title="Stop">
+            <StopSquareIcon size={12} />
+            <span>Stop</span>
           </button>
         </form>
       ) : (
@@ -693,11 +723,13 @@ export function RingOverlay() {
             <button
               type="submit"
               disabled={run.busy || (!instruction.trim() && attachments.length === 0)}
-              className={
-                instruction.trim() || attachments.length > 0 ? 'cw-send-btn ready' : 'cw-send-btn'
-              }
+              className={`cw-circle-send-btn ${
+                instruction.trim() || attachments.length > 0 ? 'ready' : ''
+              }`}
+              aria-label="Send message"
+              title="Send"
             >
-              Send
+              <SendArrowIcon size={15} />
             </button>
           </div>
         </form>

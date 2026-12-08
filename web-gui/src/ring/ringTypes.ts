@@ -15,13 +15,18 @@ export interface RingMailConfig {
   inbox_url: string | null;
 }
 
+export type AvatarGlyph = 'analyst' | 'monitor' | 'writer' | 'librarian' | 'specialist' | 'monogram';
+
 export interface RingAgentInfo {
   id: string;
   name: string;
   role?: string;
   avatar?: string;
+  avatar_color?: string;
+  avatar_glyph?: AvatarGlyph;
   greeting?: string;
   persona?: string;
+  memory_cap_chars?: number;
   skills?: string[];
 }
 

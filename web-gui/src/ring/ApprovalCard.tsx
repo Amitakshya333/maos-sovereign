@@ -222,30 +222,39 @@ export function ApprovalCard({
   onAllow,
   onAllowAlways,
   onDeny,
+  inactive = false,
+  isRoutine = false,
 }: {
   approval: ApprovalRequiredPayload;
   busy: boolean;
   onAllow: (edits?: { subject?: string; body?: string }, exclude_ops?: number[]) => void;
   onAllowAlways?: (edits?: { subject?: string; body?: string }, exclude_ops?: number[]) => void;
   onDeny: () => void;
+  inactive?: boolean;
+  isRoutine?: boolean;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
   const denyRef = useRef<HTMLButtonElement>(null);
   const [excluded, setExcluded] = useState<Set<number>>(new Set());
-  const email = approval.preview.kind === 'email' ? approval.preview : null;
+  const email = approval.preview?.kind === 'email' ? approval.preview : null;
   const [subject, setSubject] = useState(email?.subject ?? '');
   const [body, setBody] = useState(email?.body ?? '');
+  const [editingEmail, setEditingEmail] = useState(false);
   const [quickName, setQuickName] = useState('');
   const [quickEmail, setQuickEmail] = useState('');
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickMsg, setQuickMsg] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const isEmail = approval.preview.kind === 'email';
+  const previewReady = Boolean(approval.preview);
+  const isEmail = approval.preview?.kind === 'email';
   const isStrict = isEmail || approval.tier === 'strict';
+  // DESIGN.md D3: Interactive approvals wait until user answers or run cancels;
+  // unattended routine cards hold for 24h before counting as deny.
   const expiresMs = Date.parse(approval.expires_at);
-  const expired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
+  const expired = isRoutine && Number.isFinite(expiresMs) && expiresMs <= nowMs;
+  const notActive = inactive || expired;
   const titleId = `ring-approval-title-${approval.id}`;
 
   useEffect(() => {
@@ -279,7 +288,7 @@ export function ApprovalCard({
     });
   };
 
-  const fileOps = approval.preview.kind === 'file_ops' ? approval.preview : null;
+  const fileOps = approval.preview?.kind === 'file_ops' ? approval.preview : null;
   const includedMoves = fileOps
     ? fileOps.ops.filter((o) => o.op !== 'mkdir' && !excluded.has(o.idx)).length
     : 0;
@@ -391,7 +400,7 @@ export function ApprovalCard({
           )}
         </>
       )}
-      {approval.preview.kind === 'memory' && (
+      {approval.preview?.kind === 'memory' && (
         <ul className="ring-mem-list">
           {approval.preview.items.map((it, i) => (
             <li key={i}>
@@ -400,12 +409,12 @@ export function ApprovalCard({
           ))}
         </ul>
       )}
-      {approval.preview.kind === 'undo' && (
+      {approval.preview?.kind === 'undo' && (
         <div>
           Undo “{approval.preview.label}” ({approval.preview.op_count} ops)
         </div>
       )}
-      {approval.preview.kind === 'step' && (
+      {approval.preview?.kind === 'step' && (
         <div>
           <div>
             {approval.preview.tool} {JSON.stringify(approval.preview.args)}
@@ -415,41 +424,62 @@ export function ApprovalCard({
       )}
 
       <TaintBanner taint={approval.taint} />
-      {fileOps && !expired && <div className="ring-muted">You can undo this afterwards.</div>}
-      {expired && (
+      {fileOps && !notActive && <div className="ring-muted">You can undo this afterwards.</div>}
+      {notActive && (
         <div role="status" className="ring-violation">
-          This approval expired and counts as denied.
+          This approval is no longer active.
         </div>
       )}
 
-      <div className="ring-approval-btns">
-        <button ref={denyRef} type="button" disabled={busy} onClick={handleDeny} className="ring-btn">
-          {expired ? 'Dismiss (Expired)' : 'Deny'}
-        </button>
-        {!isStrict && onAllowAlways && !expired && (
-          <button
-            type="button"
-            disabled={busy || sendBlocked}
-            onClick={() => onAllowAlways(undefined, fileOps ? [...excluded] : undefined)}
-            className="ring-btn"
-          >
-            Always for this skill &amp; folder
+      {!previewReady ? (
+        <div className="ring-approval-btns">
+          <button ref={denyRef} type="button" disabled={busy} onClick={handleDeny} className="ring-btn">
+            Deny
           </button>
-        )}
-        <button
-          ref={allowRef}
-          type="button"
-          disabled={busy || sendBlocked || expired}
-          onClick={handleAllow}
-          className="ring-btn ring-btn-primary"
-        >
-          {isEmail
-            ? 'Send'
-            : fileOps
-              ? `Allow once (${includedMoves} move${includedMoves === 1 ? '' : 's'})`
-              : 'Allow once'}
-        </button>
-      </div>
+        </div>
+      ) : (
+        <div className="ring-approval-btns">
+          <button ref={denyRef} type="button" disabled={busy} onClick={handleDeny} className="ring-btn">
+            {isEmail ? 'Keep draft' : notActive ? 'Dismiss' : 'Deny'}
+          </button>
+          {isEmail && !notActive && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setEditingEmail((v) => !v);
+                dialogRef.current?.querySelector<HTMLInputElement>('input[type="text"]')?.focus();
+              }}
+              className={editingEmail ? 'ring-btn active' : 'ring-btn'}
+            >
+              Edit
+            </button>
+          )}
+          {!isStrict && onAllowAlways && !notActive && (
+            <button
+              type="button"
+              disabled={busy || sendBlocked}
+              onClick={() => onAllowAlways(undefined, fileOps ? [...excluded] : undefined)}
+              className="ring-btn"
+            >
+              Always allow
+            </button>
+          )}
+          <button
+            ref={allowRef}
+            type="button"
+            disabled={busy || sendBlocked || notActive}
+            onClick={handleAllow}
+            className="ring-btn ring-btn-primary"
+          >
+            {isEmail
+              ? 'Send'
+              : fileOps
+                ? `Allow (${includedMoves} move${includedMoves === 1 ? '' : 's'})`
+                : 'Allow'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
