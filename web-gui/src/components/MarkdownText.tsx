@@ -30,8 +30,12 @@ function VPathBadge({ vpath }: { vpath: string }) {
   );
 }
 
-// Parse inline tokens: `code`, **bold**, __bold__, *italic*, _italic_, [text](url), bare VPaths.
-function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
+// Parse inline tokens: `code`, [[wikilinks]], **bold**, __bold__, *italic*, _italic_, [text](url), bare VPaths.
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  onWikiLink?: (target: string) => void,
+): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   let i = 0;
   let k = 0;
@@ -61,6 +65,34 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       }
     }
 
+    // 1b. Wikilinks: [[target]] or [[target|alias]] when vault navigation handler is provided
+    if (text[i] === '[' && text[i + 1] === '[') {
+      const closeWiki = text.indexOf(']]', i + 2);
+      if (closeWiki > i + 2) {
+        const inner = text.slice(i + 2, closeWiki);
+        const [rawPath, alias] = inner.split('|');
+        const cleanPath = rawPath.trim();
+        const fullPath = cleanPath.endsWith('.md') ? cleanPath : `${cleanPath}.md`;
+        const label = (alias ?? cleanPath.split('/').pop() ?? cleanPath).trim();
+        if (onWikiLink) {
+          out.push(
+            <button
+              key={`${keyPrefix}-wl-${k++}`}
+              type="button"
+              className="cw-wikilink"
+              onClick={() => onWikiLink(fullPath)}
+            >
+              {label}
+            </button>,
+          );
+        } else {
+          pushText(label);
+        }
+        i = closeWiki + 2;
+        continue;
+      }
+    }
+
     // 2. Links: [label](url)
     if (text[i] === '[') {
       const closeBracket = text.indexOf(']', i + 1);
@@ -78,7 +110,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
                 rel="noopener noreferrer"
                 className="md-link"
               >
-                {renderInline(label, `${keyPrefix}-al-${k}`)}
+                {renderInline(label, `${keyPrefix}-al-${k}`, onWikiLink)}
               </a>,
             );
           } else if (VPATH_RE.test(url)) {
@@ -102,7 +134,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       if (end > i + 2) {
         out.push(
           <strong key={`${keyPrefix}-b-${k++}`}>
-            {renderInline(text.slice(i + 2, end), `${keyPrefix}-bi-${k}`)}
+            {renderInline(text.slice(i + 2, end), `${keyPrefix}-bi-${k}`, onWikiLink)}
           </strong>,
         );
         i = end + 2;
@@ -116,7 +148,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       if (end > i + 1 && !text.slice(i + 1, end).startsWith(' ')) {
         out.push(
           <em key={`${keyPrefix}-em-${k++}`}>
-            {renderInline(text.slice(i + 1, end), `${keyPrefix}-emi-${k}`)}
+            {renderInline(text.slice(i + 1, end), `${keyPrefix}-emi-${k}`, onWikiLink)}
           </em>,
         );
         i = end + 1;
@@ -131,7 +163,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
         if (end > i + 1 && !/[A-Za-z0-9]/.test(nextCh)) {
           out.push(
             <em key={`${keyPrefix}-em-${k++}`}>
-              {renderInline(text.slice(i + 1, end), `${keyPrefix}-emi-${k}`)}
+              {renderInline(text.slice(i + 1, end), `${keyPrefix}-emi-${k}`, onWikiLink)}
             </em>,
           );
           i = end + 1;
@@ -189,7 +221,15 @@ function isTableHeaderPair(lines: string[], idx: number): ('left' | 'center' | '
   return aligns;
 }
 
-export function MarkdownText({ text, className }: { text: string; className?: string }) {
+export function MarkdownText({
+  text,
+  className,
+  onWikiLink,
+}: {
+  text: string;
+  className?: string;
+  onWikiLink?: (target: string) => void;
+}) {
   if (!text) return null;
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
@@ -233,7 +273,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
       const Tag = (`h${Math.min(6, level)}` as keyof JSX.IntrinsicElements);
       blocks.push(
         <Tag key={`blk-${b++}`} className={`md-h md-h${level}`}>
-          {renderInline(hMatch[2], `h-${b}`)}
+          {renderInline(hMatch[2], `h-${b}`, onWikiLink)}
         </Tag>,
       );
       i += 1;
@@ -265,7 +305,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
               <tr>
                 {Array.from({ length: colCount }, (_, ci) => (
                   <th key={ci} style={{ textAlign: aligns[ci] ?? 'left' }}>
-                    {renderInline(headers[ci] ?? '', `th-${b}-${ci}`)}
+                    {renderInline(headers[ci] ?? '', `th-${b}-${ci}`, onWikiLink)}
                   </th>
                 ))}
               </tr>
@@ -275,7 +315,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
                 <tr key={ri}>
                   {Array.from({ length: colCount }, (_, ci) => (
                     <td key={ci} style={{ textAlign: aligns[ci] ?? 'left' }}>
-                      {renderInline(r[ci] ?? '', `td-${b}-${ri}-${ci}`)}
+                      {renderInline(r[ci] ?? '', `td-${b}-${ri}-${ci}`, onWikiLink)}
                     </td>
                   ))}
                 </tr>
@@ -299,7 +339,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
           {qLines.map((ql, qi) => (
             <Fragment key={qi}>
               {qi > 0 && <br />}
-              {renderInline(ql, `q-${b}-${qi}`)}
+              {renderInline(ql, `q-${b}-${qi}`, onWikiLink)}
             </Fragment>
           ))}
         </blockquote>,
@@ -317,7 +357,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
       blocks.push(
         <ul key={`blk-${b++}`} className="md-list md-ul">
           {items.map((it, li) => (
-            <li key={li}>{renderInline(it, `ul-${b}-${li}`)}</li>
+            <li key={li}>{renderInline(it, `ul-${b}-${li}`, onWikiLink)}</li>
           ))}
         </ul>,
       );
@@ -334,7 +374,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
       blocks.push(
         <ol key={`blk-${b++}`} className="md-list md-ol">
           {items.map((it, li) => (
-            <li key={li}>{renderInline(it, `ol-${b}-${li}`)}</li>
+            <li key={li}>{renderInline(it, `ol-${b}-${li}`, onWikiLink)}</li>
           ))}
         </ol>,
       );
@@ -362,7 +402,7 @@ export function MarkdownText({ text, className }: { text: string; className?: st
         {paraLines.map((pl, pi) => (
           <Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl, `p-${b}-${pi}`)}
+            {renderInline(pl, `p-${b}-${pi}`, onWikiLink)}
           </Fragment>
         ))}
       </p>,

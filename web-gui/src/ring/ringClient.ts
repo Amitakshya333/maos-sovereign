@@ -3,7 +3,10 @@
 import { getSessionToken } from '../api/client';
 import type {
   BriefResponse,
+  DiscoveryConfirmResponse,
+  DiscoveryDraftResponse,
   DiscoveryStatusResponse,
+  DomainModel,
   EditPlanRequest,
   InboxListResponse,
   InboxResolveAction,
@@ -27,11 +30,21 @@ import type {
   RingThreadDetail,
   RingThreadSummary,
   RoutineRow,
+  RoutineRunRow,
+  SourceProfile,
   StartRunRequest,
   StartRunResponse,
   TelemetryEntry,
   ThreadFileItem,
   UndoResult,
+  VaultBacklinkRow,
+  VaultCalendarResponse,
+  VaultGraphResponse,
+  VaultNoteResponse,
+  VaultSearchHit,
+  VaultSourceRow,
+  VaultTagRow,
+  VaultTreeScope,
 } from './ringTypes';
 
 export class RingApiError extends Error {
@@ -429,7 +442,15 @@ export async function listRoutines(bot_id?: string): Promise<RoutineRow[]> {
 
 export async function patchRoutine(
   id: string,
-  patch: { enabled?: boolean; schedule?: string; quiet_hours?: string; mode?: string },
+  patch: {
+    enabled?: boolean;
+    schedule?: string;
+    quiet_hours?: string;
+    mode?: string;
+    missed_policy?: string;
+    overlap_policy?: string;
+    run_location?: string;
+  },
 ): Promise<RoutineRow> {
   const data = await apiJson<{ routine: RoutineRow }>(`/api/routines/${encodeURIComponent(id)}`, {
     method: 'PATCH',
@@ -439,6 +460,48 @@ export async function patchRoutine(
   return data.routine;
 }
 
+export async function createRoutine(req: {
+  bot_id: string;
+  title_sentence: string;
+  trigger_kind: string;
+  schedule: string;
+  recipe_id: string;
+  mode?: string;
+  quiet_hours?: string;
+  missed_policy?: string;
+  overlap_policy?: string;
+  run_location?: string;
+  thread_id?: string;
+}): Promise<RoutineRow> {
+  const data = await apiJson<{ routine: RoutineRow }>('/api/routines', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return data.routine;
+}
+
+export async function runRoutineNow(id: string): Promise<RoutineRunRow> {
+  const data = await apiJson<{ routine_run: RoutineRunRow }>(`/api/routines/${encodeURIComponent(id)}/run`, {
+    method: 'POST',
+  });
+  return data.routine_run;
+}
+
+export async function deleteRoutine(id: string): Promise<{ deleted: boolean; id: string }> {
+  return apiJson(`/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function listRoutineRuns(id: string, limit = 20): Promise<RoutineRunRow[]> {
+  try {
+    const data = await apiJson<{ runs: RoutineRunRow[] }>(`/api/routines/${encodeURIComponent(id)}/runs?limit=${limit}`);
+    return data.runs ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
 export async function getDiscoveryStatus(): Promise<DiscoveryStatusResponse | null> {
   try {
     return await apiJson<DiscoveryStatusResponse>('/api/discovery/status');
@@ -446,6 +509,123 @@ export async function getDiscoveryStatus(): Promise<DiscoveryStatusResponse | nu
     if (err instanceof RingApiError && err.status === 404) return null;
     throw err;
   }
+}
+
+export async function runDiscoveryProfile(source_id?: string): Promise<SourceProfile[]> {
+  const data = await apiJson<{ profiles: SourceProfile[] }>('/api/discovery/profile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(source_id ? { source_id } : {}),
+  });
+  return data.profiles ?? [];
+}
+
+export async function runDiscoveryDraft(source_ids?: string[]): Promise<DiscoveryDraftResponse> {
+  return apiJson<DiscoveryDraftResponse>('/api/discovery/draft', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(source_ids ? { source_ids } : {}),
+  });
+}
+
+export async function confirmDiscoveryDomain(domain: DomainModel): Promise<DiscoveryConfirmResponse> {
+  return apiJson<DiscoveryConfirmResponse>('/api/discovery/confirm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ domain }),
+  });
+}
+
+// --- CONTRACTS 5.1 /api/vault/* ---
+
+export async function listVaultSources(): Promise<VaultSourceRow[]> {
+  try {
+    const data = await apiJson<{ sources: VaultSourceRow[] }>('/api/vault/sources');
+    return data.sources ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function addVaultSource(req: {
+  kind: string;
+  location: string;
+  scope: string;
+  labels?: string[];
+  clearance?: string;
+  retention_days?: number;
+}): Promise<VaultSourceRow> {
+  const data = await apiJson<{ source: VaultSourceRow }>('/api/vault/sources', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return data.source;
+}
+
+export async function deleteVaultSource(id: string): Promise<{ deleted: boolean; source_id: string }> {
+  return apiJson(`/api/vault/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function getVaultTree(scope?: string): Promise<VaultTreeScope[]> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  const data = await apiJson<{ scopes: VaultTreeScope[] }>(`/api/vault/tree${qs}`);
+  return data.scopes ?? [];
+}
+
+export async function getVaultNote(path: string): Promise<VaultNoteResponse> {
+  return apiJson<VaultNoteResponse>(`/api/vault/note?path=${encodeURIComponent(path)}`);
+}
+
+export async function getVaultBacklinks(path: string): Promise<VaultBacklinkRow[]> {
+  const data = await apiJson<{ path: string; backlinks: VaultBacklinkRow[] }>(
+    `/api/vault/backlinks?path=${encodeURIComponent(path)}`,
+  );
+  return data.backlinks ?? [];
+}
+
+export async function getVaultTags(scope?: string): Promise<VaultTagRow[]> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  const data = await apiJson<{ tags: VaultTagRow[] }>(`/api/vault/tags${qs}`);
+  return data.tags ?? [];
+}
+
+export async function getVaultGraph(scope?: string): Promise<VaultGraphResponse> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  return apiJson<VaultGraphResponse>(`/api/vault/graph${qs}`);
+}
+
+export async function getVaultCalendar(month: string, scope?: string): Promise<VaultCalendarResponse> {
+  const qs = new URLSearchParams({ month });
+  if (scope) qs.set('scope', scope);
+  return apiJson<VaultCalendarResponse>(`/api/vault/calendar?${qs.toString()}`);
+}
+
+export async function searchVault(q: string, scope?: string, limit = 20): Promise<VaultSearchHit[]> {
+  const qs = new URLSearchParams({ q, limit: String(limit) });
+  if (scope) qs.set('scope', scope);
+  const data = await apiJson<{ hits: VaultSearchHit[] }>(`/api/vault/search?${qs.toString()}`);
+  return data.hits ?? [];
+}
+
+export async function runVaultDigest(scope?: string, date?: string): Promise<{ digests_written: number; notes: string[] }> {
+  return apiJson('/api/vault/digest/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...(scope ? { scope } : {}), ...(date ? { date } : {}) }),
+  });
+}
+
+export async function exportVaultScope(
+  scope: string,
+  dest_dir: string,
+): Promise<{ exported_files: number; scope: string; dest_dir: string }> {
+  return apiJson('/api/vault/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scope, dest_dir }),
+  });
 }
 
 // GET /api/ring/runs/{id}/events. Parses id:/event:/data: lines by hand like

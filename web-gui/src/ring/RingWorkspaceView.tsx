@@ -32,6 +32,7 @@ import {
   AvatarGlyphButtonIcon,
   CoworkerAvatar,
 } from './CoworkerAvatar';
+import { CUSTOM_COWORKERS_KEY, type StoredCustomCoworker } from './CreateCoworkerView';
 import {
   buildCoworkerRoster,
   buildPlainActivitySteps,
@@ -391,10 +392,26 @@ export function RingWorkspaceView() {
 
   const active = state.run_id !== null && state.terminal === null && !state.interrupted;
 
-  // Merge avatar look overrides onto built roster cleanly
+  // Merge custom coworkers + avatar look overrides onto built roster cleanly
   const roster = useMemo(() => {
     const base = buildCoworkerRoster(agents, domain);
-    return base.map((c) => {
+    let custom: StoredCustomCoworker[] = [];
+    try {
+      const raw = window.localStorage.getItem(CUSTOM_COWORKERS_KEY);
+      custom = raw ? (JSON.parse(raw) as StoredCustomCoworker[]) : [];
+    } catch {
+      custom = [];
+    }
+    const merged = [
+      ...base,
+      ...custom
+        .filter((c) => !base.some((b) => b.id === c.id))
+        .map((c, idx) => ({
+          ...c,
+          colorIndex: idx % 6,
+        })),
+    ];
+    return merged.map((c) => {
       const ov = lookOverrides[c.id];
       if (!ov) return c;
       return {
@@ -551,8 +568,13 @@ export function RingWorkspaceView() {
         const initialId = runHashId() ?? r[0]?.run_id ?? null;
         const handoffBot = window.localStorage.getItem('maos:cw:active-bot');
         const handoffThread = window.localStorage.getItem('maos:cw:active-thread');
+        const draftPrompt = window.localStorage.getItem('maos:cw:draft-prompt');
         if (handoffBot) window.localStorage.removeItem('maos:cw:active-bot');
         if (handoffThread) window.localStorage.removeItem('maos:cw:active-thread');
+        if (draftPrompt) {
+          window.localStorage.removeItem('maos:cw:draft-prompt');
+          setInstruction(draftPrompt);
+        }
 
         if (handoffThread) {
           const threadRuns = r.filter((x) => (x.thread_id || x.run_id) === handoffThread);
@@ -1295,7 +1317,11 @@ export function RingWorkspaceView() {
                 className="cw-icon-sq-btn"
                 aria-label="New coworker"
                 title="Create coworker"
-                onClick={() => setCreateOpen(true)}
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent('maos:open-view', { detail: { view: 'create-coworker' } }),
+                  )
+                }
                 data-testid="new-coworker-btn"
               >
                 <PlusIcon size={15} />
