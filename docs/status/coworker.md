@@ -13,11 +13,11 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 ## Package Queue
 | ID | Owner | Wave | Depends | Status | Commit |
 |---|---|---|---|---|---|
-| CW-00 | lead | 0 | — | merged | cw-00-baseline |
-| CW-01 | core | 1 | CW-00 | in_progress | — |
+| CW-00 | lead | 0 | — | merged | fb19d5e |
+| CW-01 | core | 1 | CW-00 | blocked (wH:p5 Gemini quota reached) | — |
 | CW-02 | core | 1 | CW-01 | pending | — |
-| CW-03 | ui | 1/2 | CW-00, CW-02 | in_progress (mocks) | — |
-| CW-04 | platform | 1 | CW-00 | blocked (waiting fresh agy in tab 4) | — |
+| CW-03 | ui | 1/2 | CW-00, CW-02 | mocks merged (live pending CW-02) | 9291c12 (ab65e6c) |
+| CW-04 | platform | 1 | CW-00 | blocked (waiting fresh agy in tab 4 wH:pE) | — |
 | CW-05 | core | 2 | CW-02 | pending | — |
 | CW-06 | ui | 3 | CW-03, CW-05 | pending | — |
 | CW-07 | platform | 2 | CW-04 | pending | — |
