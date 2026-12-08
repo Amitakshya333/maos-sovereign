@@ -12,12 +12,15 @@ import { downloadArtifact, fetchNetmon } from '../api/client';
 import { ComposerModelControls } from '../components/ComposerModelControls';
 import {
   AtSignIcon,
+  ChevronDownIcon,
   FilterIcon,
   PanelRightIcon,
   PlusIcon,
   SearchIcon,
   SendArrowIcon,
   StopSquareIcon,
+  ThumbsDownIcon,
+  ThumbsUpIcon,
 } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
 import { ApprovalCard } from './ApprovalCard';
@@ -25,6 +28,7 @@ import { ContextPanel } from './ContextPanel';
 import {
   AVATAR_GLYPHS,
   AVATAR_SWATCHES,
+  AvatarGlyphButtonIcon,
   CoworkerAvatar,
 } from './CoworkerAvatar';
 import {
@@ -305,6 +309,8 @@ export function RingWorkspaceView() {
   const [filesSort, setFilesSort] = useState<'recent' | 'name'>('recent');
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [maxVisibleTabs, setMaxVisibleTabs] = useState<number>(2);
+  const [tabsOverflowOpen, setTabsOverflowOpen] = useState<boolean>(false);
 
   // Steps pill expansion + failed step error disclosure (D3)
   const [stepsExpanded, setStepsExpanded] = useState(false);
@@ -353,6 +359,8 @@ export function RingWorkspaceView() {
   const searchRef = useRef<HTMLInputElement>(null);
   const filePickerRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const tabsWrapRef = useRef<HTMLDivElement>(null);
+  const tabsOverflowRef = useRef<HTMLDivElement>(null);
   const seenMemToastRef = useRef<Set<string>>(new Set());
   const resizingRef = useRef<boolean>(false);
 
@@ -624,6 +632,10 @@ export function RingWorkspaceView() {
         return;
       }
       if (e.key === 'Escape') {
+        if (tabsOverflowOpen) {
+          setTabsOverflowOpen(false);
+          return;
+        }
         if (preview) {
           setPreview(null);
           return;
@@ -652,7 +664,36 @@ export function RingWorkspaceView() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCoworker.id, attachOpen, createOpen, inspectorOpen, mentionOpen, preview, rightOpen]);
+  }, [activeCoworker.id, attachOpen, createOpen, inspectorOpen, mentionOpen, preview, rightOpen, tabsOverflowOpen]);
+
+  // Measure header tabs bar so '+' never clips & overflowing tabs move into chevron menu (G1)
+  useEffect(() => {
+    const el = tabsWrapRef.current;
+    if (!el) return;
+    const compute = () => {
+      const avail = el.clientWidth - 210; // reserve coworker chip + overflow chevron + '+'
+      setMaxVisibleTabs(Math.max(1, Math.floor(Math.max(140, avail) / 156)));
+    };
+    compute();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(compute) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', compute);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', compute);
+    };
+  }, [contactsCollapsed, rightOpen]);
+
+  useEffect(() => {
+    if (!tabsOverflowOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (tabsOverflowRef.current && !tabsOverflowRef.current.contains(e.target as Node)) {
+        setTabsOverflowOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [tabsOverflowOpen]);
 
   // Island click handler: switch to active coworker & scroll into view
   useEffect(() => {
@@ -1058,11 +1099,27 @@ export function RingWorkspaceView() {
     unreadIds,
   ]);
 
-  // Threads belonging strictly to activeCoworker (rendered as Header Tabs!)
+  // Threads belonging strictly to activeCoworker (rendered as Header Tabs with overflow menu!)
   const coworkerThreads = useMemo(
     () => threadsForCoworker(activeCoworker.id),
     [activeCoworker.id, threadsForCoworker],
   );
+
+  const { visibleTabs, overflowTabs } = useMemo(() => {
+    if (coworkerThreads.length <= maxVisibleTabs) {
+      return { visibleTabs: coworkerThreads, overflowTabs: [] as RingThreadSummary[] };
+    }
+    const vis = coworkerThreads.slice(0, maxVisibleTabs);
+    const activeIdx = coworkerThreads.findIndex((t) => t.thread_id === selectedThreadId);
+    if (activeIdx >= maxVisibleTabs) {
+      vis[vis.length - 1] = coworkerThreads[activeIdx];
+    }
+    const visSet = new Set(vis.map((v) => v.thread_id));
+    return {
+      visibleTabs: vis,
+      overflowTabs: coworkerThreads.filter((t) => !visSet.has(t.thread_id)),
+    };
+  }, [coworkerThreads, maxVisibleTabs, selectedThreadId]);
 
   const priorTurns = useMemo(
     () => threadTurns.filter((t) => t.run_id !== state.run_id),
@@ -1260,7 +1317,12 @@ export function RingWorkspaceView() {
       <section className="cw-main" aria-label="Conversation">
         {/* D2 Header: [Coworker] [thread x] [+] | Model Auto v | Right panel toggle */}
         <header className="cw-thread-header">
-          <div className="cw-thread-tabs-bar" role="tablist" aria-label={`${activeCoworker.name} threads`}>
+          <div
+            ref={tabsWrapRef}
+            className="cw-thread-tabs-bar"
+            role="tablist"
+            aria-label={`${activeCoworker.name} threads`}
+          >
             {contactsCollapsed && (
               <button
                 type="button"
@@ -1285,7 +1347,7 @@ export function RingWorkspaceView() {
             </div>
 
             <div className="cw-thread-tabs">
-              {coworkerThreads.slice(0, 5).map((t) => {
+              {visibleTabs.map((t) => {
                 const isTabActive = t.thread_id === selectedThreadId;
                 const label = customTitles[t.thread_id] ?? cleanThreadTitle(t.title);
                 return (
@@ -1318,6 +1380,45 @@ export function RingWorkspaceView() {
                   </div>
                 );
               })}
+
+              {overflowTabs.length > 0 && (
+                <div className="cw-tabs-overflow-wrap" ref={tabsOverflowRef}>
+                  <button
+                    type="button"
+                    className={`cw-tabs-overflow-btn ${tabsOverflowOpen ? 'active' : ''}`}
+                    aria-label={`${overflowTabs.length} more threads`}
+                    title={`${overflowTabs.length} more thread${overflowTabs.length === 1 ? '' : 's'}`}
+                    aria-expanded={tabsOverflowOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setTabsOverflowOpen((v) => !v)}
+                    data-testid="threads-overflow-btn"
+                  >
+                    <ChevronDownIcon size={13} />
+                  </button>
+                  {tabsOverflowOpen && (
+                    <div className="cw-tabs-overflow-menu" role="menu" aria-label="Hidden threads">
+                      {overflowTabs.map((t) => {
+                        const label = customTitles[t.thread_id] ?? cleanThreadTitle(t.title);
+                        return (
+                          <button
+                            key={t.thread_id}
+                            type="button"
+                            role="menuitem"
+                            className="cw-tabs-overflow-item"
+                            onClick={() => {
+                              setTabsOverflowOpen(false);
+                              void selectThread(t, activeCoworker.id);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 className="cw-thread-tab-add"
@@ -1458,7 +1559,7 @@ export function RingWorkspaceView() {
                           }))
                         }
                       >
-                        👍
+                        <ThumbsUpIcon size={13} />
                       </button>
                       <button
                         type="button"
@@ -1472,7 +1573,7 @@ export function RingWorkspaceView() {
                           }))
                         }
                       >
-                        👎
+                        <ThumbsDownIcon size={13} />
                       </button>
                       <button
                         type="button"
@@ -1795,7 +1896,7 @@ export function RingWorkspaceView() {
                           setFeedbackMap((f) => ({ ...f, [state.run_id ?? 'cur']: 'up' }))
                         }
                       >
-                        👍
+                        <ThumbsUpIcon size={13} />
                       </button>
                       <button
                         type="button"
@@ -1806,7 +1907,7 @@ export function RingWorkspaceView() {
                           setFeedbackMap((f) => ({ ...f, [state.run_id ?? 'cur']: 'down' }))
                         }
                       >
-                        👎
+                        <ThumbsDownIcon size={13} />
                       </button>
                       <button
                         type="button"
@@ -2330,11 +2431,17 @@ export function RingWorkspaceView() {
                       <button
                         key={gl}
                         type="button"
-                        className={`cw-mini-btn ${activeCoworker.avatarGlyph === gl ? 'active' : ''}`}
+                        className={`cw-glyph-btn ${activeCoworker.avatarGlyph === gl ? 'active' : ''}`}
+                        aria-label={gl}
+                        title={gl}
                         aria-pressed={activeCoworker.avatarGlyph === gl}
                         onClick={() => updateCoworkerLook({ glyph: gl })}
                       >
-                        {gl}
+                        <AvatarGlyphButtonIcon
+                          glyph={gl}
+                          initials={activeCoworker.avatar}
+                          size={15}
+                        />
                       </button>
                     ))}
                   </div>

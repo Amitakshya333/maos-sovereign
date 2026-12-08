@@ -100,6 +100,25 @@ function GlyphSvg({ glyph, size }: { glyph: AvatarGlyph; size: number }) {
   );
 }
 
+export function AvatarGlyphButtonIcon({
+  glyph,
+  initials,
+  size = 16,
+}: {
+  glyph: AvatarGlyph;
+  initials: string;
+  size?: number;
+}) {
+  if (glyph === 'monogram') {
+    return (
+      <span className="cw-glyph-monogram-ic" aria-hidden="true">
+        {initials}
+      </span>
+    );
+  }
+  return <GlyphSvg glyph={glyph} size={size} />;
+}
+
 export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
   name,
   initials,
