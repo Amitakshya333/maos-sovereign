@@ -129,7 +129,10 @@ The structure follows OpenBot; the values are ours. Put them in one file, `web-g
 - **Avatar:** a rounded-square **"ring token"**. It is a soft radial gradient in the coworker's colour, with a thin inner ring and a two-letter monogram, or one simple line glyph per role template (analyst ▲, monitor ◉, writer ✎, librarian ❏, specialist ✦).
 - **Sizes:** 20 (chips) · 28 (bubbles) · 44 (list) · 96 (profile and create).
 - **Working state:** the inner ring pulses. Unread state: an accent dot. Needs-you state: a warning dot.
-- **Colour picker:** 16 swatches built from our palette. No shape picker beyond the 5 role glyphs plus monogram.
+- **Colour picker:** exactly these 16 names, in this order, the canonical list for `avatar_color`: `teal, cyan, sky, blue, indigo, violet, purple, fuchsia, pink, rose, red, orange, amber, lime, emerald, slate`.
+  - The UI maps each name to `--avatar-<name>` in `tokens.css`, with one tone per theme.
+  - An unknown or missing name falls back to `slate`.
+  - There is no shape picker beyond the 5 role glyphs plus monogram.
 - These are stored in `bots/*.toml` as `avatar_color` and `avatar_glyph` (ruling A10).
 
 ---
