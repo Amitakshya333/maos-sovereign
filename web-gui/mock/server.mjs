@@ -270,6 +270,270 @@ const RING_ROUTINES = [
 
 const RING_THREAD_FILES = new Map();
 
+// --- CW-06 Memory v2 & Inbox v2 state (CONTRACTS.md 5.4 & 5.5, A6, A8) ---
+const ABOUT_ME_CAP = 1400;
+const COWORKER_MEMORY_CAP = 2400;
+
+const ABOUT_ME_V2 = [
+  {
+    id: 101,
+    category: 'style',
+    key: 'tone',
+    value: 'Short paragraphs, lead with the conclusion, cite exact numbers.',
+    source_run_id: 'rr_cw_today_01',
+    confidence: 0.95,
+    tainted: false,
+    updated_at: '2026-12-06T08:15:00Z',
+  },
+  {
+    id: 102,
+    category: 'workflow',
+    key: 'digest',
+    value: 'Daily morning summary at 08:30 local time on weekdays.',
+    source_run_id: 'rr_cw_today_01',
+    confidence: 0.92,
+    tainted: false,
+    updated_at: '2026-12-06T08:15:00Z',
+  },
+];
+
+const COWORKER_MEMORY_V2 = [
+  {
+    id: 'mem_1',
+    bot_id: 'analyst',
+    kind: 'preference',
+    key: 'comparison_format',
+    value: 'Present budget comparisons in a compact Markdown table with delta %.',
+    inclusion: 'always',
+    quote: 'Always show a delta % column next to budget variance.',
+    source_run_id: 'rr_cw_today_01',
+    updated_at: '2026-12-07T09:10:00Z',
+  },
+  {
+    id: 'mem_2',
+    bot_id: 'analyst',
+    kind: 'fact',
+    key: 'fiscal_baseline',
+    value: 'Compare Q3 categories against the signed July baseline workbook.',
+    inclusion: 'always',
+    quote: 'Use the July baseline for Q3 variance.',
+    source_run_id: 'rr_cw_today_01',
+    updated_at: '2026-12-07T09:12:00Z',
+  },
+  {
+    id: 'mem_3',
+    bot_id: 'analyst',
+    kind: 'fact',
+    key: 'vendor_review',
+    value: 'Highlight vendor invoices over 14 days when drafting monthly notes.',
+    inclusion: 'relevant',
+    quote: null,
+    source_run_id: 'rr_cw_today_01',
+    updated_at: '2026-12-06T14:20:00Z',
+  },
+  {
+    id: 'mem_4',
+    bot_id: 'lead',
+    kind: 'fact',
+    key: 'reviewer',
+    value: 'Priya Nair reviews weekly summary drafts before external send.',
+    inclusion: 'always',
+    quote: null,
+    source_run_id: 'rr_000000000001',
+    updated_at: '2026-12-05T11:00:00Z',
+  },
+  {
+    id: 'mem_5',
+    bot_id: 'writer',
+    kind: 'preference',
+    key: 'subject_style',
+    value: 'Keep email subjects concise without internal reference codes.',
+    inclusion: 'relevant',
+    quote: null,
+    source_run_id: 'rr_cw_today_01',
+    updated_at: '2026-12-05T16:30:00Z',
+  },
+];
+
+const MEMORY_JOURNAL_V2 = [
+  {
+    journal_id: 'mj_seed_1',
+    target: 'coworker',
+    bot_id: 'analyst',
+    op: 'add',
+    summary: 'Remembered: Present budget comparisons in a compact Markdown table with delta %.',
+    quote: 'Always show a delta % column next to budget variance.',
+    item_id: 'mem_1',
+    undone: false,
+    created_at: new Date(Date.now() - 45 * 60_000).toISOString(),
+    snapshot: null,
+  },
+];
+
+let memoryV2NextId = 10;
+
+function computeMemoryStats(botId) {
+  const aboutMeChars = ABOUT_ME_V2.reduce((sum, it) => sum + (it.value?.length ?? 0), 0);
+  const relevantRows = botId ? COWORKER_MEMORY_V2.filter((m) => m.bot_id === botId) : COWORKER_MEMORY_V2;
+  const coworkerChars = relevantRows.reduce((sum, it) => sum + (it.value?.length ?? 0), 0);
+  return {
+    about_me_chars: aboutMeChars,
+    about_me_cap: ABOUT_ME_CAP,
+    coworker_chars: coworkerChars,
+    coworker_cap: COWORKER_MEMORY_CAP,
+  };
+}
+
+const INBOX_ITEMS_V2 = [
+  {
+    item_id: 'inb_email_01',
+    tab: 'needs_you',
+    source: 'routine',
+    thread_id: 'th_cw_today_01',
+    run_id: 'rr_cw_email_01',
+    routine_id: 'rt_weekly_digest',
+    card_id: 'crd_email_send_01',
+    title: 'Send weekly summary to Priya Nair',
+    summary: 'Draft prepared with 3 verified budget metrics and November attachment.',
+    ref_json: {
+      bot_id: 'writer',
+      tier: 'strict',
+      is_routine: true,
+      expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+      card_kind: 'approval',
+      card_status: 'pending',
+      preview: {
+        kind: 'email',
+        draft_id: 'dr_weekly_01',
+        from: 'ring@workspace.local',
+        to: ['priya.nair@workspace.local'],
+        cc: [],
+        subject: 'Weekly budget & milestone summary',
+        body: 'Hello Priya,\n\nTotal spend is 4.2% under baseline across 3 categories. The workbook is attached for review.\n\nBest,\nMaya',
+        attachments: [{ name: 'Q3_Budget_Summary.xlsx', size: 14280, sha256: '3fa9c2d41b07', source: 'documents:/Q3_Budget_Summary.xlsx' }],
+        policy: { ok: true, violations: [] },
+        verifier: { ok: true, unsupported: [] },
+        redaction_findings: [],
+        send_delay_secs: 10,
+        editable: ['subject', 'body'],
+      },
+    },
+    read_at: null,
+    resolved_at: null,
+    created_at: new Date(Date.now() - 8 * 60_000).toISOString(),
+  },
+  {
+    item_id: 'inb_fileops_02',
+    tab: 'needs_you',
+    source: 'run',
+    thread_id: 'th_cw_today_01',
+    run_id: 'rr_cw_today_01',
+    card_id: 'crd_file_move_02',
+    title: 'Organize 5 downloaded PDFs into Documents/Reports',
+    summary: 'Interactive approval waits for your decision unless this run cancels.',
+    ref_json: {
+      bot_id: 'lead',
+      tier: 'confirm',
+      is_routine: false,
+      expires_at: null,
+      card_kind: 'approval',
+      card_status: 'pending',
+      preview: {
+        kind: 'file_ops',
+        journal_id: 'jr_move_preview_02',
+        counts: { move: 5, mkdir: 1, conflicts: 0, skipped: 0 },
+        ops: [
+          { idx: 0, op: 'mkdir', to: 'documents:/Reports/2026', conflict: null },
+          { idx: 1, op: 'move', from: 'downloads:/November_Summary.pdf', to: 'documents:/Reports/2026/November_Summary.pdf', conflict: null },
+          { idx: 2, op: 'move', from: 'downloads:/Invoice_402.pdf', to: 'documents:/Reports/2026/Invoice_402.pdf', conflict: null },
+        ],
+        truncated: false,
+      },
+    },
+    read_at: null,
+    resolved_at: null,
+    created_at: new Date(Date.now() - 15 * 60_000).toISOString(),
+  },
+  {
+    item_id: 'inb_question_03',
+    tab: 'needs_you',
+    source: 'run',
+    thread_id: 'th_cw_today_01',
+    run_id: 'rr_cw_q_03',
+    card_id: 'crd_q_03',
+    title: 'Include contractor invoices in Q4 rollup?',
+    summary: 'Two contractor PDFs matched the November folder scan.',
+    ref_json: {
+      bot_id: 'analyst',
+      tier: 'ask',
+      is_routine: false,
+      expires_at: null,
+      card_kind: 'question',
+      card_status: 'pending',
+    },
+    read_at: null,
+    resolved_at: null,
+    created_at: new Date(Date.now() - 25 * 60_000).toISOString(),
+  },
+  {
+    item_id: 'inb_working_04',
+    tab: 'fyi',
+    source: 'routine',
+    routine_id: 'rt_morning_check',
+    title: 'Morning folder check is running',
+    summary: 'Scanning Downloads for new reports matching your baseline rule.',
+    ref_json: {
+      bot_id: 'monitor',
+      bucket: 'working',
+      card_status: 'working',
+    },
+    read_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+    resolved_at: null,
+    created_at: new Date(Date.now() - 3 * 60_000).toISOString(),
+  },
+  {
+    item_id: 'inb_waiting_05',
+    tab: 'fyi',
+    source: 'routine',
+    routine_id: 'rt_weekly_digest',
+    title: 'Friday summary scheduled at 16:00',
+    summary: 'Waiting for next scheduled window; quiet hours 21:00–08:00.',
+    ref_json: {
+      bot_id: 'writer',
+      bucket: 'waiting',
+      card_status: 'waiting',
+    },
+    read_at: new Date(Date.now() - 60 * 60_000).toISOString(),
+    resolved_at: null,
+    created_at: new Date(Date.now() - 90 * 60_000).toISOString(),
+  },
+  {
+    item_id: 'inb_done_06',
+    tab: 'done',
+    source: 'run',
+    thread_id: 'th_cw_today_01',
+    run_id: 'rr_cw_today_01',
+    title: 'Compared Q3 budget against baseline',
+    summary: '4.2% under baseline across 3 categories; saved Q3_Budget_Summary.xlsx.',
+    ref_json: {
+      bot_id: 'analyst',
+      card_status: 'resolved',
+      resolution: 'completed',
+    },
+    read_at: new Date(Date.now() - 12 * 60_000).toISOString(),
+    resolved_at: new Date(Date.now() - 12 * 60_000).toISOString(),
+    created_at: new Date(Date.now() - 18 * 60_000).toISOString(),
+  },
+];
+
+function computeInboxCounts() {
+  return {
+    needs_you: INBOX_ITEMS_V2.filter((i) => i.tab === 'needs_you').length,
+    fyi: INBOX_ITEMS_V2.filter((i) => i.tab === 'fyi').length,
+    done: INBOX_ITEMS_V2.filter((i) => i.tab === 'done').length,
+  };
+}
+
 function seedMockRuns() {
   const now = Date.now();
   const todayIso = new Date(now - 12 * 60_000).toISOString();
@@ -2002,7 +2266,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Coworker v2 endpoints (/api/threads/:id/files, /api/routines, /api/memory/undo/:id, /api/discovery/status)
+  // Coworker v2 endpoints (CONTRACTS.md 5.3–5.6)
   const threadFilesMatch = path.match(/^\/api\/threads\/([^/]+)\/files$/);
   if (req.method === 'GET' && threadFilesMatch) {
     const tid = safeDecodeParam(threadFilesMatch[1]);
@@ -2010,7 +2274,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && path === '/api/routines') {
-    return sendJson(res, 200, { routines: RING_ROUTINES });
+    const botId = url.searchParams.get('bot_id');
+    const routines = botId ? RING_ROUTINES.filter((r) => r.bot_id === botId) : RING_ROUTINES;
+    return sendJson(res, 200, { routines });
   }
 
   const routinePatchMatch = path.match(/^\/api\/routines\/([^/]+)$/);
@@ -2022,23 +2288,321 @@ const server = http.createServer(async (req, res) => {
     if (typeof body.enabled === 'boolean') r.enabled = body.enabled;
     if (typeof body.schedule === 'string') r.schedule = body.schedule;
     if (typeof body.quiet_hours === 'string') r.quiet_hours = body.quiet_hours;
+    if (typeof body.mode === 'string') r.mode = body.mode;
     return sendJson(res, 200, { routine: r });
+  }
+
+  // --- CONTRACTS 5.4 /api/memory/* ---
+  if (req.method === 'GET' && path === '/api/memory') {
+    const botId = url.searchParams.get('bot_id') || '';
+    const rows = botId ? COWORKER_MEMORY_V2.filter((m) => m.bot_id === botId) : COWORKER_MEMORY_V2;
+    return sendJson(res, 200, {
+      about_me: ABOUT_ME_V2,
+      coworker_memory: {
+        always: rows.filter((m) => m.inclusion === 'always'),
+        relevant: rows.filter((m) => m.inclusion === 'relevant'),
+      },
+      stats: computeMemoryStats(botId || undefined),
+    });
+  }
+
+  if (req.method === 'POST' && path === '/api/memory') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const target = body.target === 'about_me' ? 'about_me' : 'coworker';
+    const value = String(body.value ?? '').trim();
+    const key = String(body.key ?? 'note').trim() || 'note';
+    const kind = String(body.kind ?? 'fact').trim() || 'fact';
+    if (!value) return sendJson(res, 400, { error: 'invalid_input: value is required' });
+    const botId = String(body.bot_id ?? 'analyst');
+    const stats = computeMemoryStats(botId);
+
+    if (target === 'about_me') {
+      if (stats.about_me_chars + value.length > ABOUT_ME_CAP) {
+        return sendJson(res, 409, { error: `memory_full: About me limit is ${ABOUT_ME_CAP} characters` });
+      }
+      const id = ++memoryV2NextId + 100;
+      const item = {
+        id,
+        category: kind,
+        key,
+        value,
+        source_run_id: '',
+        confidence: 1,
+        tainted: false,
+        updated_at: new Date().toISOString(),
+      };
+      ABOUT_ME_V2.push(item);
+      const journal_id = `mj_${ringHex(5)}`;
+      MEMORY_JOURNAL_V2.unshift({
+        journal_id,
+        target: 'about_me',
+        bot_id: null,
+        op: 'add',
+        summary: `Remembered: ${value.slice(0, 64)}`,
+        quote: body.quote ?? null,
+        item_id: String(id),
+        undone: false,
+        created_at: new Date().toISOString(),
+        snapshot: { action: 'add', target: 'about_me', id },
+      });
+      return sendJson(res, 201, { item, journal_id });
+    }
+
+    if (stats.coworker_chars + value.length > COWORKER_MEMORY_CAP) {
+      return sendJson(res, 409, {
+        error: `memory_full: Coworker memory limit (${COWORKER_MEMORY_CAP} chars) reached`,
+      });
+    }
+    const id = `mem_${++memoryV2NextId}`;
+    const item = {
+      id,
+      bot_id: botId,
+      kind,
+      key,
+      value,
+      inclusion: body.inclusion === 'relevant' ? 'relevant' : 'always',
+      quote: body.quote ?? null,
+      source_run_id: '',
+      updated_at: new Date().toISOString(),
+    };
+    COWORKER_MEMORY_V2.push(item);
+    const journal_id = `mj_${ringHex(5)}`;
+    MEMORY_JOURNAL_V2.unshift({
+      journal_id,
+      target: 'coworker',
+      bot_id: botId,
+      op: 'add',
+      summary: `Remembered: ${value.slice(0, 64)}`,
+      quote: body.quote ?? null,
+      item_id: id,
+      undone: false,
+      created_at: new Date().toISOString(),
+      snapshot: { action: 'add', target: 'coworker', id },
+    });
+    return sendJson(res, 201, { item, journal_id });
+  }
+
+  if (req.method === 'GET' && path === '/api/memory/journal') {
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 50)));
+    return sendJson(res, 200, {
+      entries: MEMORY_JOURNAL_V2.slice(0, limit).map(({ snapshot: _snap, ...rest }) => rest),
+    });
   }
 
   const memUndoMatch = path.match(/^\/api\/memory\/undo\/([^/]+)$/);
   if (req.method === 'POST' && memUndoMatch) {
     const jid = safeDecodeParam(memUndoMatch[1]);
-    if (jid) RING_UNDONE.add(jid);
+    if (!jid) return sendJson(res, 400, { error: 'invalid_encoding' });
+    const jEntry = MEMORY_JOURNAL_V2.find((j) => j.journal_id === jid);
+    if (jEntry) {
+      if (jEntry.undone) {
+        return sendJson(res, 409, { error: 'not_undoable: journal entry already undone' });
+      }
+      const snap = jEntry.snapshot;
+      if (snap?.action === 'add') {
+        if (snap.target === 'about_me') {
+          const i = ABOUT_ME_V2.findIndex((x) => x.id === snap.id);
+          if (i >= 0) ABOUT_ME_V2.splice(i, 1);
+        } else {
+          const i = COWORKER_MEMORY_V2.findIndex((x) => x.id === snap.id);
+          if (i >= 0) COWORKER_MEMORY_V2.splice(i, 1);
+        }
+      } else if (snap?.action === 'update' && snap.prev) {
+        if (snap.target === 'about_me') {
+          const i = ABOUT_ME_V2.findIndex((x) => x.id === snap.prev.id);
+          if (i >= 0) ABOUT_ME_V2[i] = { ...snap.prev };
+        } else {
+          const i = COWORKER_MEMORY_V2.findIndex((x) => x.id === snap.prev.id);
+          if (i >= 0) COWORKER_MEMORY_V2[i] = { ...snap.prev };
+        }
+      } else if (snap?.action === 'delete' && snap.prev) {
+        if (snap.target === 'about_me') ABOUT_ME_V2.push({ ...snap.prev });
+        else COWORKER_MEMORY_V2.push({ ...snap.prev });
+      }
+      jEntry.undone = true;
+      return sendJson(res, 200, { undone: true, journal_id: jid });
+    }
+    if (RING_UNDONE.has(jid)) {
+      return sendJson(res, 409, { error: 'not_undoable: already undone' });
+    }
+    RING_UNDONE.add(jid);
     return sendJson(res, 200, { undone: true, journal_id: jid });
+  }
+
+  const memItemMatch = path.match(/^\/api\/memory\/([^/]+)$/);
+  if (req.method === 'PATCH' && memItemMatch) {
+    const id = safeDecodeParam(memItemMatch[1]);
+    const body = await readJsonBody(req).catch(() => ({}));
+    const cwItem = COWORKER_MEMORY_V2.find((m) => String(m.id) === id);
+    if (cwItem) {
+      const prev = { ...cwItem };
+      if (typeof body.value === 'string') {
+        const nextVal = body.value.trim();
+        if (!nextVal) return sendJson(res, 400, { error: 'invalid_input: empty value' });
+        const stats = computeMemoryStats(cwItem.bot_id);
+        if (stats.coworker_chars - cwItem.value.length + nextVal.length > COWORKER_MEMORY_CAP) {
+          return sendJson(res, 409, { error: `memory_full: exceeds ${COWORKER_MEMORY_CAP} char cap` });
+        }
+        cwItem.value = nextVal;
+      }
+      if (body.inclusion === 'always' || body.inclusion === 'relevant') {
+        cwItem.inclusion = body.inclusion;
+      }
+      cwItem.updated_at = new Date().toISOString();
+      const journal_id = `mj_${ringHex(5)}`;
+      MEMORY_JOURNAL_V2.unshift({
+        journal_id,
+        target: 'coworker',
+        bot_id: cwItem.bot_id,
+        op: 'update',
+        summary: `Updated memory: ${cwItem.value.slice(0, 60)}`,
+        quote: null,
+        item_id: cwItem.id,
+        undone: false,
+        created_at: new Date().toISOString(),
+        snapshot: { action: 'update', target: 'coworker', prev },
+      });
+      return sendJson(res, 200, { item: cwItem, journal_id });
+    }
+    const amItem = ABOUT_ME_V2.find((m) => String(m.id) === id);
+    if (amItem) {
+      const prev = { ...amItem };
+      if (typeof body.value === 'string') {
+        const nextVal = body.value.trim();
+        if (!nextVal) return sendJson(res, 400, { error: 'invalid_input: empty value' });
+        const stats = computeMemoryStats();
+        if (stats.about_me_chars - amItem.value.length + nextVal.length > ABOUT_ME_CAP) {
+          return sendJson(res, 409, { error: `memory_full: exceeds ${ABOUT_ME_CAP} char cap` });
+        }
+        amItem.value = nextVal;
+      }
+      amItem.updated_at = new Date().toISOString();
+      const journal_id = `mj_${ringHex(5)}`;
+      MEMORY_JOURNAL_V2.unshift({
+        journal_id,
+        target: 'about_me',
+        bot_id: null,
+        op: 'update',
+        summary: `Updated profile: ${amItem.value.slice(0, 60)}`,
+        quote: null,
+        item_id: String(amItem.id),
+        undone: false,
+        created_at: new Date().toISOString(),
+        snapshot: { action: 'update', target: 'about_me', prev },
+      });
+      return sendJson(res, 200, { item: amItem, journal_id });
+    }
+    return sendJson(res, 404, { error: 'memory_not_found' });
+  }
+
+  if (req.method === 'DELETE' && memItemMatch) {
+    const id = safeDecodeParam(memItemMatch[1]);
+    const target = url.searchParams.get('target') === 'about_me' ? 'about_me' : 'coworker';
+    if (target === 'about_me') {
+      const idx = ABOUT_ME_V2.findIndex((m) => String(m.id) === id);
+      if (idx < 0) return sendJson(res, 404, { error: 'memory_not_found' });
+      const [removed] = ABOUT_ME_V2.splice(idx, 1);
+      const journal_id = `mj_${ringHex(5)}`;
+      MEMORY_JOURNAL_V2.unshift({
+        journal_id,
+        target: 'about_me',
+        bot_id: null,
+        op: 'delete',
+        summary: `Removed profile note: ${removed.value.slice(0, 60)}`,
+        quote: null,
+        item_id: String(removed.id),
+        undone: false,
+        created_at: new Date().toISOString(),
+        snapshot: { action: 'delete', target: 'about_me', prev: removed },
+      });
+      return sendJson(res, 200, { deleted: true, journal_id });
+    }
+    const idx = COWORKER_MEMORY_V2.findIndex((m) => String(m.id) === id);
+    if (idx < 0) return sendJson(res, 404, { error: 'memory_not_found' });
+    const [removed] = COWORKER_MEMORY_V2.splice(idx, 1);
+    const journal_id = `mj_${ringHex(5)}`;
+    MEMORY_JOURNAL_V2.unshift({
+      journal_id,
+      target: 'coworker',
+      bot_id: removed.bot_id,
+      op: 'delete',
+      summary: `Removed memory: ${removed.value.slice(0, 60)}`,
+      quote: null,
+      item_id: removed.id,
+      undone: false,
+      created_at: new Date().toISOString(),
+      snapshot: { action: 'delete', target: 'coworker', prev: removed },
+    });
+    return sendJson(res, 200, { deleted: true, journal_id });
+  }
+
+  // --- CONTRACTS 5.5 /api/inbox/* ---
+  if (req.method === 'GET' && path === '/api/inbox/brief') {
+    const date = url.searchParams.get('date') || new Date().toISOString().slice(0, 10);
+    return sendJson(res, 200, {
+      date,
+      generated_at: new Date().toISOString(),
+      llm_used: false,
+      sections: [
+        {
+          title: 'Completed overnight',
+          bullets: [
+            { text: 'Budget variance summary finished (-4.2% under baseline across 3 categories)', scope: 'analyst' },
+            { text: 'Morning folder check scanned Downloads with zero conflicts', scope: 'monitor' },
+          ],
+        },
+        {
+          title: 'Needs your check',
+          bullets: [
+            { text: 'Weekly summary email draft for Priya Nair awaiting confirmation', scope: 'writer' },
+          ],
+        },
+      ],
+    });
+  }
+
+  if (req.method === 'GET' && path === '/api/inbox') {
+    const tab = url.searchParams.get('tab');
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 50)));
+    const items = tab ? INBOX_ITEMS_V2.filter((i) => i.tab === tab) : INBOX_ITEMS_V2;
+    return sendJson(res, 200, {
+      items: items.slice(0, limit),
+      counts: computeInboxCounts(),
+    });
+  }
+
+  const inboxResolveMatch = path.match(/^\/api\/inbox\/([^/]+)\/resolve$/);
+  if (req.method === 'POST' && inboxResolveMatch) {
+    const itemId = safeDecodeParam(inboxResolveMatch[1]);
+    const item = INBOX_ITEMS_V2.find((i) => i.item_id === itemId);
+    if (!item) return sendJson(res, 404, { error: 'inbox_item_not_found' });
+    const body = await readJsonBody(req).catch(() => ({}));
+    const action = String(body.action ?? '');
+    const tier = item.ref_json?.tier ?? 'confirm';
+    const isEmail = item.ref_json?.preview?.kind === 'email';
+    if (action === 'approve_always' && (tier === 'strict' || isEmail)) {
+      return sendJson(res, 403, { error: 'forbidden: always_allow is not allowed on strict actions' });
+    }
+    const cardStatus = action === 'deny' ? 'denied' : 'resolved';
+    item.tab = 'done';
+    item.resolved_at = new Date().toISOString();
+    item.read_at = item.read_at ?? item.resolved_at;
+    item.ref_json = {
+      ...(item.ref_json ?? {}),
+      card_status: cardStatus,
+      resolution: action,
+      ...(body.answer ? { answer: String(body.answer) } : {}),
+      ...(body.edits ? { edits: body.edits } : {}),
+    };
+    return sendJson(res, 200, { item, card_status: cardStatus });
   }
 
   if (req.method === 'GET' && path === '/api/discovery/status') {
     return sendJson(res, 200, {
-      running: false,
-      stage: 'ready',
-      sources: [],
-      coworkers: [],
-      domain: { confirmed: false },
+      has_domain: false,
+      confirmed: false,
+      sources_profiled: 0,
+      domain: null,
     });
   }
 

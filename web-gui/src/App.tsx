@@ -10,10 +10,11 @@ import type { ActiveView } from './types';
 import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
 import {
-  InboxPlaceholderView,
   LibraryPlaceholderView,
   RoutinesPlaceholderView,
 } from './ring/CoworkerPlaceholders';
+import { InboxView } from './ring/InboxView';
+import { MemoryView } from './ring/MemoryView';
 import { RingWorkspaceView } from './ring/RingWorkspaceView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { ArtifactsView } from './views/ArtifactsView';
@@ -51,6 +52,7 @@ export function App() {
   );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [tokenDraft, setTokenDraft] = useState<string>('');
+  const [memoryScope, setMemoryScope] = useState<string>('analyst');
   const [displayPrefs] = useDisplayPrefs();
   const { toggleTheme } = useTheme();
   const {
@@ -108,9 +110,18 @@ export function App() {
 
   useEffect(() => {
     const onHash = () => setActiveView(readViewFromHash(navIds));
+    const onOpenMemory = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ scope?: string }>).detail;
+      if (detail?.scope) setMemoryScope(detail.scope);
+      selectView('memory');
+    };
     window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, [navIds]);
+    window.addEventListener('maos:open-memory', onOpenMemory);
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      window.removeEventListener('maos:open-memory', onOpenMemory);
+    };
+  }, [navIds, selectView]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -197,7 +208,21 @@ export function App() {
             <main className="app-workspace" role="main">
               {activeView === 'ring' && <RingWorkspaceView />}
               {activeView === 'routines' && <RoutinesPlaceholderView onGoCoworkers={() => selectView('ring')} />}
-              {activeView === 'inbox' && <InboxPlaceholderView onGoCoworkers={() => selectView('ring')} />}
+              {activeView === 'inbox' && (
+                <InboxView
+                  onGoCoworkers={(botId, threadId) => {
+                    if (botId) window.localStorage.setItem('maos:cw:active-bot', botId);
+                    if (threadId) window.localStorage.setItem('maos:cw:active-thread', threadId);
+                    selectView('ring');
+                  }}
+                />
+              )}
+              {activeView === 'memory' && (
+                <MemoryView
+                  initialScope={memoryScope}
+                  onBack={() => selectView('ring')}
+                />
+              )}
               {activeView === 'library' && <LibraryPlaceholderView onGoCoworkers={() => selectView('ring')} />}
               {activeView === 'chat' && <ChatView />}
               {activeView === 'cockpit' && <CockpitView />}

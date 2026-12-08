@@ -2,10 +2,18 @@
 // Uses getSessionToken() because authHeaders() is not exported from api/client.ts.
 import { getSessionToken } from '../api/client';
 import type {
+  BriefResponse,
   DiscoveryStatusResponse,
   EditPlanRequest,
+  InboxListResponse,
+  InboxResolveAction,
+  InboxResolveResponse,
   InsertTelemetryInput,
   JournalSummary,
+  MemoryGetResponse,
+  MemoryInclusion,
+  MemoryJournalEntry,
+  MemoryV2Item,
   ProfileEntry,
   RingConfig,
   RingContact,
@@ -293,8 +301,108 @@ export async function getThreadFiles(thread_id: string): Promise<ThreadFileItem[
   }
 }
 
+export async function getMemoryV2(bot_id?: string): Promise<MemoryGetResponse> {
+  const qs = bot_id ? `?bot_id=${encodeURIComponent(bot_id)}` : '';
+  return apiJson<MemoryGetResponse>(`/api/memory${qs}`);
+}
+
+export async function addMemoryV2(req: {
+  target: 'about_me' | 'coworker';
+  bot_id?: string;
+  kind: string;
+  key: string;
+  value: string;
+  inclusion?: MemoryInclusion;
+  quote?: string;
+}): Promise<{ item: MemoryV2Item | ProfileEntry; journal_id: string }> {
+  return apiJson('/api/memory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export async function patchMemoryV2(
+  id: string | number,
+  patch: {
+    value?: string;
+    inclusion?: MemoryInclusion;
+    target?: 'about_me' | 'coworker';
+    bot_id?: string;
+  },
+): Promise<{ item: MemoryV2Item | ProfileEntry; journal_id: string }> {
+  return apiJson(`/api/memory/${encodeURIComponent(String(id))}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteMemoryV2(
+  id: string | number,
+  target: 'about_me' | 'coworker',
+  bot_id?: string,
+): Promise<{ deleted: boolean; journal_id: string }> {
+  const qs = new URLSearchParams({ target });
+  if (bot_id) qs.set('bot_id', bot_id);
+  return apiJson(`/api/memory/${encodeURIComponent(String(id))}?${qs.toString()}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function getMemoryJournal(limit = 50): Promise<MemoryJournalEntry[]> {
+  try {
+    const data = await apiJson<{ entries: MemoryJournalEntry[] }>(`/api/memory/journal?limit=${limit}`);
+    return data.entries ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
 export async function undoMemoryJournal(journal_id: string): Promise<{ undone: boolean; journal_id: string }> {
   return apiJson(`/api/memory/undo/${encodeURIComponent(journal_id)}`, { method: 'POST' });
+}
+
+export async function listInbox(
+  tab?: 'needs_you' | 'fyi' | 'done',
+  limit = 50,
+): Promise<InboxListResponse> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (tab) qs.set('tab', tab);
+  try {
+    return await apiJson<InboxListResponse>(`/api/inbox?${qs.toString()}`);
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) {
+      return { items: [], counts: { needs_you: 0, fyi: 0, done: 0 } };
+    }
+    throw err;
+  }
+}
+
+export async function getInboxBrief(date?: string): Promise<BriefResponse | null> {
+  const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+  try {
+    return await apiJson<BriefResponse>(`/api/inbox/brief${qs}`);
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function resolveInboxItem(
+  item_id: string,
+  body: {
+    action: InboxResolveAction;
+    answer?: string;
+    edits?: Record<string, unknown>;
+  },
+): Promise<InboxResolveResponse> {
+  return apiJson<InboxResolveResponse>(`/api/inbox/${encodeURIComponent(item_id)}/resolve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }
 
 export async function listRoutines(bot_id?: string): Promise<RoutineRow[]> {
