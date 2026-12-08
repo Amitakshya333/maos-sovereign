@@ -133,7 +133,7 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
         <section className="cw-ctx-card">
           <div className="cw-ctx-title">Working on this</div>
           <div className="cw-ctx-coworker">
-            <span className={`cw-avatar cw-avatar-c${coworker.colorIndex}`} aria-hidden="true">
+            <span className={`cw-avatar cw-avatar-sm cw-avatar-c${coworker.colorIndex}`} aria-hidden="true">
               {coworker.avatar}
             </span>
             <div className="cw-ctx-coworker-info">

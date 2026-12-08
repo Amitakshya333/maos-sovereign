@@ -1357,6 +1357,9 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  font-size: 11px;
   border-radius: 999px;
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -1448,14 +1451,14 @@
 
 .cw-search-icon {
   position: absolute;
-  left: 9px;
+  left: 10px;
   color: var(--text-dim);
   pointer-events: none;
 }
 
-.cw-search-input {
+.cw-sidebar .cw-search-wrap input.cw-search-input {
   width: 100%;
-  padding: 6px 10px 6px 28px;
+  padding: 6px 10px 6px 34px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--surface-inset);
@@ -1485,8 +1488,22 @@
   flex-direction: column;
   gap: 2px;
   padding: 0 6px;
-  max-height: 196px;
-  overflow-y: auto;
+}
+
+.cw-roster-more-btn {
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cw-roster-more-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .cw-roster-item {

@@ -283,7 +283,13 @@ export function RingWorkspaceView() {
 
   const [feedbackMap, setFeedbackMap] = useState<Record<string, 'up' | 'down'>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ id: string; text: string; journalId?: string } | null>(null);
+  const [toast, setToast] = useState<{
+    id: string;
+    text: string;
+    journalId?: string;
+    threadId?: string | null;
+  } | null>(null);
+  const [rosterExpanded, setRosterExpanded] = useState(false);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [dismissedCards, setDismissedCards] = useState<Set<string>>(new Set());
   const [quickContact, setQuickContact] = useState({ name: '', email: '' });
@@ -443,15 +449,18 @@ export function RingWorkspaceView() {
   useEffect(() => {
     const latest: MemoryChangedPayload | undefined = state.memory_changes[state.memory_changes.length - 1];
     if (!latest) return;
-    const key = `${latest.journal_id}:${latest.line}`;
+    const ownerThreadId = state.thread_id ?? selectedThreadId;
+    if (!ownerThreadId) return;
+    const key = `${ownerThreadId}:${latest.journal_id}:${latest.line}`;
     if (seenMemToastRef.current.has(key)) return;
     seenMemToastRef.current.add(key);
     setToast({
       id: key,
       text: `Saved to memory: ${latest.line}`,
       journalId: latest.journal_id,
+      threadId: ownerThreadId,
     });
-  }, [state.memory_changes]);
+  }, [selectedThreadId, state.memory_changes, state.thread_id]);
 
   useEffect(() => {
     if (!toast) return;
@@ -494,6 +503,7 @@ export function RingWorkspaceView() {
 
   const selectThread = async (thread: RingThreadSummary) => {
     setMenuThreadId(null);
+    setToast(null);
     setSelectedThreadId(thread.thread_id);
     run.selectThreadKey(thread.thread_id);
     try {
@@ -521,6 +531,7 @@ export function RingWorkspaceView() {
   };
 
   const newThread = (coworkerId = 'lead') => {
+    setToast(null);
     setActiveCoworkerId(coworkerId);
     setSelectedThreadId(null);
     setThreadTurns([]);
@@ -871,7 +882,7 @@ export function RingWorkspaceView() {
         <div className="cw-roster" aria-label="Coworker roster">
           <div className="cw-section-label">COWORKERS</div>
           <div className="cw-roster-list">
-            {roster.map((cw) => {
+            {(rosterExpanded || roster.length <= 5 ? roster : roster.slice(0, 5)).map((cw) => {
               const isSelected = cw.id === activeCoworker.id && !selectedThreadId;
               const isDelegatedBusy =
                 active &&
@@ -906,6 +917,15 @@ export function RingWorkspaceView() {
                 </button>
               );
             })}
+            {roster.length > 5 && (
+              <button
+                type="button"
+                className="cw-roster-more-btn"
+                onClick={() => setRosterExpanded((v) => !v)}
+              >
+                {rosterExpanded ? 'Show fewer coworkers' : `+${roster.length - 5} more coworkers`}
+              </button>
+            )}
           </div>
         </div>
 
@@ -1485,8 +1505,8 @@ export function RingWorkspaceView() {
           <div ref={endRef} />
         </div>
 
-        {/* Non-blocking one-line Undo toast for self-changes */}
-        {toast && (
+        {/* Non-blocking one-line Undo toast for self-changes (thread-scoped & cleared on nav) */}
+        {toast && (!toast.threadId || toast.threadId === selectedThreadId) && (
           <div className="cw-toast" role="status" aria-live="polite">
             <span>{toast.text}</span>
             {toast.journalId && (
