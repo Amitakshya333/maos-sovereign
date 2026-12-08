@@ -14,11 +14,11 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | ID | Owner | Wave | Depends | Status | Commit |
 |---|---|---|---|---|---|
 | CW-00 | lead | 0 | — | merged | fb19d5e |
-| CW-01 | core | 1 | CW-00 | in_review (`cw-01-screenshot-bugs`, tab 2 wH:p5) | c5e4544 |
-| CW-02 | core | 1 | CW-01 | pending | — |
+| CW-01 | core | 1 | CW-00 | merged | 0a9e739 (c5e4544) |
+| CW-02 | core | 1 | CW-01 | in_progress (`cw-02-events-personas`, tab 2 wH:p5) | — |
 | CW-03 | ui | 1/2 | CW-00, CW-02 | mocks merged (live pending CW-02) | 9291c12 (ab65e6c) |
-| CW-03b | ui | 1/2 | CW-03 | in_progress (tab 3 wH:pA, DESIGN.md visual pass) | — |
-| CW-04 | platform | 1 | CW-00 | in_progress (tab 4 wH:pE Muse Code) | — |
+| CW-03b | ui | 1/2 | CW-03 | in_progress (`cw-03b-visual-system`, tab 3 wH:pA) | — |
+| CW-04 | platform | 1 | CW-00 | in_progress (`cw-04-identity-acl`, red `88ea5d8`, tab 4 wH:pE) | — |
 | CW-05 | core | 2 | CW-02 | pending | — |
 | CW-06 | ui | 3 | CW-03b, CW-05 | pending | — |
 | CW-07 | platform | 2 | CW-04 | pending | — |
@@ -28,3 +28,7 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-11 | core | 4 | CW-08, CW-10 | pending | — |
 | CW-12 | ui | 4 | CW-06, CW-09, CW-10 | pending | — |
 | CW-13 | lead | 5 | CW-11, CW-12 | pending | — |
+
+## Ownership Exceptions & Rulings (Claude)
+- **`CW-02` (`crates/sovereign/src/bots.rs`):** Core granted edit rights for `CW-02` only to add additive `#[serde(default)]` coworker fields (`persona`, `greeting`, `memory_cap_chars`, `avatar_color`, `avatar_glyph`).
+- **`CW-02` (`crates/sovereign/src/services.rs`, `BotPublic` ~lines 230–246):** Core granted edit rights for `CW-02` only for the `BotPublic` block. Platform (`cw-04-identity-acl`) does not touch it today; if `CW-04` merges after `CW-02` and conflicts there, Platform rebases onto `main`.
