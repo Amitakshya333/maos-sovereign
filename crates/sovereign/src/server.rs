@@ -289,7 +289,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/approvals/{id}", post(post_approval))
         .route("/artifacts", get(get_artifacts))
         .route("/artifacts/{id}", get(get_artifact))
-        .nest("/ring", crate::ring_api::router(state.clone()))
+        .nest(
+            "/ring",
+            crate::ring_api::router(state.clone()).layer(middleware::from_fn(require_agent_admin)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mut router = Router::new()
@@ -645,6 +648,22 @@ fn unauthorized_response() -> Response {
         }),
     )
         .into_response()
+}
+
+/// Temporary CW-04 F1 gate: agent-running routes stay workstation-admin-only
+/// until caller-scoped retrieval ships in CW-11, which removes this gate.
+const AGENT_RUNS_ADMIN_ONLY: &str =
+    "forbidden: agent runs are workstation-admin only until caller-scoped retrieval ships (CW-11)";
+
+async fn require_agent_admin(req: Request<Body>, next: Next) -> Response {
+    let allowed = req
+        .extensions()
+        .get::<Caller>()
+        .is_some_and(Caller::is_admin);
+    if !allowed {
+        return api_error(StatusCode::FORBIDDEN, AGENT_RUNS_ADMIN_ONLY);
+    }
+    next.run(req).await
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
@@ -1208,7 +1227,16 @@ fn agent_event_to_sse(ev: AgentEvent) -> Event {
     }
 }
 
-async fn post_chat(State(state): State<AppState>, Json(body): Json<ChatRequestBody>) -> Response {
+async fn post_chat(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<ChatRequestBody>,
+) -> Response {
+    // CW-04 F1 (temporary; removed by CW-11): the agent's kb_search tool reads
+    // the KB unfiltered, so agent-running routes stay workstation-admin-only.
+    if !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, AGENT_RUNS_ADMIN_ONLY);
+    }
     let message = body.message.trim().to_owned();
     if message.is_empty() {
         return single_error_sse("invalid_input", "chat message must not be empty");
