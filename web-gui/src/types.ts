@@ -3,6 +3,7 @@ export type ActiveView =
   | 'routines'
   | 'inbox'
   | 'library'
+  | 'memory'
   | 'chat'
   | 'cockpit'
   | 'evidence'

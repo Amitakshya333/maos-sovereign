@@ -295,6 +295,18 @@ export const IconRail: React.FC<IconRailProps> = ({
                   onChange={(e) => setPrefs({ reasoning: e.target.checked ? 'on' : 'off' })}
                 />
               </label>
+              <div className="cw-rail-pop-sep" />
+              <button
+                type="button"
+                className="cw-rail-pop-nav"
+                onClick={() => {
+                  onSelectView('memory');
+                  setSettingsOpen(false);
+                }}
+                data-testid="rail-open-memory-btn"
+              >
+                <span>Memory & About me ›</span>
+              </button>
             </div>
           )}
         </div>

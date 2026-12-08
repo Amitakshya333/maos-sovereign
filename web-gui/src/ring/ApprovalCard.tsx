@@ -216,6 +216,172 @@ export function selfCheckEmailSendGate(): { ok: boolean; diff: string } {
   return { ok, diff: ok ? '' : 'email send gate failed' };
 }
 
+/**
+ * Routine approvals hold until `now + 24h` (`expires_at`) and then count as deny.
+ * Interactive approvals have `expires_at: null` and NEVER auto-expire on a timer.
+ */
+export function isRoutineCardExpired(
+  expiresAt: string | null | undefined,
+  isRoutine: boolean,
+  nowMs = Date.now(),
+): boolean {
+  if (!isRoutine || !expiresAt) return false;
+  const expiresMs = Date.parse(expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+}
+
+export function resolveCardLifecycleStatus(opts: {
+  status?: string;
+  isRoutine?: boolean;
+  expiresAt?: string | null;
+  runTerminal?: boolean;
+  nowMs?: number;
+}): 'pending' | 'inactive' | 'denied' | 'expired' | 'resolved' {
+  const status = opts.status ?? 'pending';
+  if (status === 'resolved' || status === 'denied' || status === 'inactive') {
+    return status;
+  }
+  if (status === 'expired' || isRoutineCardExpired(opts.expiresAt, Boolean(opts.isRoutine), opts.nowMs)) {
+    // CONTRACTS A8: Unattended routine card expires after 24h and counts as deny.
+    return 'denied';
+  }
+  if (!opts.isRoutine && opts.runTerminal) {
+    return 'inactive';
+  }
+  return 'pending';
+}
+
+export interface ApprovalButtonSpec {
+  id: 'deny' | 'keep_draft' | 'edit' | 'allow_always' | 'allow' | 'send';
+  label: string;
+  disabled: boolean;
+  role: 'primary' | 'secondary' | 'deny';
+}
+
+export function getApprovalButtonModel(opts: {
+  previewReady: boolean;
+  isEmail: boolean;
+  isStrict: boolean;
+  hasAlwaysHandler: boolean;
+  notActive: boolean;
+  busy?: boolean;
+  sendBlocked?: boolean;
+  allowLabel?: string;
+}): ApprovalButtonSpec[] {
+  if (!opts.previewReady) {
+    return [{ id: 'deny', label: 'Deny', disabled: Boolean(opts.busy), role: 'deny' }];
+  }
+  if (opts.isEmail) {
+    const out: ApprovalButtonSpec[] = [
+      { id: 'keep_draft', label: 'Keep draft', disabled: Boolean(opts.busy), role: 'secondary' },
+    ];
+    if (!opts.notActive) {
+      out.push({ id: 'edit', label: 'Edit', disabled: Boolean(opts.busy), role: 'secondary' });
+    }
+    out.push({
+      id: 'send',
+      label: 'Send',
+      disabled: Boolean(opts.busy || opts.sendBlocked || opts.notActive),
+      role: 'primary',
+    });
+    // Strict tier (email send) NEVER includes "Always" (PLAN.md P7 / CONTRACTS A8).
+    return out;
+  }
+  const out: ApprovalButtonSpec[] = [
+    {
+      id: 'deny',
+      label: opts.notActive ? 'Dismiss' : 'Deny',
+      disabled: Boolean(opts.busy),
+      role: 'deny',
+    },
+  ];
+  if (!opts.isStrict && opts.hasAlwaysHandler && !opts.notActive) {
+    out.push({
+      id: 'allow_always',
+      label: 'Always allow',
+      disabled: Boolean(opts.busy || opts.sendBlocked),
+      role: 'secondary',
+    });
+  }
+  out.push({
+    id: 'allow',
+    label: opts.allowLabel ?? 'Allow',
+    disabled: Boolean(opts.busy || opts.sendBlocked || opts.notActive),
+    role: 'primary',
+  });
+  return out;
+}
+
+export function selfCheckCardLifecycle(): { ok: boolean; diff: string } {
+  const t0 = Date.UTC(2026, 11, 8, 9, 0, 0);
+  const exp24h = new Date(t0 + 24 * 3600 * 1000).toISOString();
+
+  // (a) Unattended routine card holds until 24h then expires as deny
+  const before24h = resolveCardLifecycleStatus({
+    status: 'pending',
+    isRoutine: true,
+    expiresAt: exp24h,
+    runTerminal: true,
+    nowMs: t0 + 24 * 3600 * 1000 - 1000,
+  });
+  const at24h = resolveCardLifecycleStatus({
+    status: 'pending',
+    isRoutine: true,
+    expiresAt: exp24h,
+    runTerminal: true,
+    nowMs: t0 + 24 * 3600 * 1000,
+  });
+
+  // (b) Interactive card never expires on clock, goes inactive when run ends/cancels
+  const interactiveLater = resolveCardLifecycleStatus({
+    status: 'pending',
+    isRoutine: false,
+    expiresAt: null,
+    runTerminal: false,
+    nowMs: t0 + 48 * 3600 * 1000,
+  });
+  const interactiveCancelled = resolveCardLifecycleStatus({
+    status: 'pending',
+    isRoutine: false,
+    expiresAt: null,
+    runTerminal: true,
+    nowMs: t0 + 1000,
+  });
+
+  // (c) Strict email card: ONLY Send / Edit / Keep draft (never Always allow); loading shows Deny only
+  const emailButtons = getApprovalButtonModel({
+    previewReady: true,
+    isEmail: true,
+    isStrict: true,
+    hasAlwaysHandler: true,
+    notActive: false,
+  });
+  const emailLabels = emailButtons.map((b) => b.label);
+  const loadingButtons = getApprovalButtonModel({
+    previewReady: false,
+    isEmail: true,
+    isStrict: true,
+    hasAlwaysHandler: true,
+    notActive: false,
+  });
+
+  const ok =
+    before24h === 'pending' &&
+    at24h === 'denied' &&
+    interactiveLater === 'pending' &&
+    interactiveCancelled === 'inactive' &&
+    emailLabels.join('|') === 'Keep draft|Edit|Send' &&
+    !emailLabels.some((l) => /always/i.test(l)) &&
+    loadingButtons.map((b) => b.label).join('|') === 'Deny';
+
+  return {
+    ok,
+    diff: ok
+      ? ''
+      : `before24h=${before24h} at24h=${at24h} interactiveLater=${interactiveLater} interactiveCancelled=${interactiveCancelled} email=${emailLabels.join(',')} loading=${loadingButtons.map((b) => b.label).join(',')}`,
+  };
+}
+
 export function ApprovalCard({
   approval,
   busy,
@@ -223,7 +389,8 @@ export function ApprovalCard({
   onAllowAlways,
   onDeny,
   inactive = false,
-  isRoutine = false,
+  isRoutine = Boolean(approval.is_routine),
+  nowMsOverride,
 }: {
   approval: ApprovalRequiredPayload;
   busy: boolean;
@@ -232,6 +399,7 @@ export function ApprovalCard({
   onDeny: () => void;
   inactive?: boolean;
   isRoutine?: boolean;
+  nowMsOverride?: number;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
@@ -245,22 +413,23 @@ export function ApprovalCard({
   const [quickEmail, setQuickEmail] = useState('');
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickMsg, setQuickMsg] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [tickNowMs, setTickNowMs] = useState(() => Date.now());
+  const effectiveNowMs = nowMsOverride ?? tickNowMs;
 
   const previewReady = Boolean(approval.preview);
   const isEmail = approval.preview?.kind === 'email';
   const isStrict = isEmail || approval.tier === 'strict';
-  // DESIGN.md D3: Interactive approvals wait until user answers or run cancels;
-  // unattended routine cards hold for 24h before counting as deny.
-  const expiresMs = Date.parse(approval.expires_at);
-  const expired = isRoutine && Number.isFinite(expiresMs) && expiresMs <= nowMs;
+  // DESIGN.md D3 & CONTRACTS A8: Interactive approvals have expires_at: null and never auto-expire;
+  // unattended routine cards hold for 24h before expiring as deny.
+  const expired = isRoutineCardExpired(approval.expires_at, isRoutine, effectiveNowMs);
   const notActive = inactive || expired;
   const titleId = `ring-approval-title-${approval.id}`;
 
   useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    if (typeof nowMsOverride === 'number') return;
+    const t = setInterval(() => setTickNowMs(Date.now()), 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [nowMsOverride]);
 
   useEffect(() => {
     setExcluded(new Set());
@@ -425,9 +594,14 @@ export function ApprovalCard({
 
       <TaintBanner taint={approval.taint} />
       {fileOps && !notActive && <div className="ring-muted">You can undo this afterwards.</div>}
-      {notActive && (
-        <div role="status" className="ring-violation">
+      {inactive && (
+        <div role="status" className="ring-violation" data-card-status="inactive">
           This approval is no longer active.
+        </div>
+      )}
+      {!inactive && expired && (
+        <div role="status" className="ring-violation" data-card-status="denied">
+          This approval expired after 24h and was denied.
         </div>
       )}
 

@@ -106,6 +106,7 @@ export interface RingViewState {
   live_verified: boolean;
   verifier_ok: boolean | null;
   pending_approval: ApprovalRequiredPayload | null;
+  approval_inactive: boolean;
   missing_input: MissingInputPayload | null;
   delegations: DelegationPayload[];
   progress_by_agent: Record<string, string>;
@@ -147,6 +148,7 @@ export function initialRingState(): RingViewState {
     live_verified: false,
     verifier_ok: null,
     pending_approval: null,
+    approval_inactive: false,
     missing_input: null,
     delegations: [],
     progress_by_agent: {},
@@ -250,6 +252,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       const p = as<RunStartedPayload>(evt.data);
       next.run_id = p.run_id;
       next.prompt = p.prompt;
+      next.approval_inactive = false;
       if (p.thread_id) next.thread_id = p.thread_id;
       if (typeof p.turn_index === 'number') next.turn_index = p.turn_index;
       return next;
@@ -407,6 +410,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     case 'approval_required': {
       const p = as<ApprovalRequiredPayload>(evt.data);
       next.pending_approval = p;
+      next.approval_inactive = false;
       if (next.plan) next.plan = withStepStatus(next.plan, p.step_id, 'waiting_approval');
       return next;
     }
@@ -414,6 +418,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       const p = as<ApprovalResolvedPayload>(evt.data);
       const tool = next.pending_approval && next.pending_approval.id === p.id ? next.pending_approval.tool : 'approval';
       next.pending_approval = null;
+      next.approval_inactive = false;
       next.feed = [
         ...next.feed,
         { kind: 'line', seq, text: `approval ${tool} → ${p.decision} by ${p.by}`, level: 'info' },
@@ -504,6 +509,15 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       if (typeof done.turn_index === 'number') next.turn_index = done.turn_index;
       if (done.usage) next.usage = done.usage;
       if (done.missing_contact) next.missing_input = done.missing_contact;
+      // CONTRACTS A8: Interactive approvals never expire on a timer, but become inactive when the run ends/cancels.
+      if (next.pending_approval && !next.pending_approval.is_routine) {
+        next.approval_inactive = true;
+      }
+      next.cards = next.cards.map((c) =>
+        c.status === 'pending' && !c.is_routine && (!c.expires_at || c.expires_at === '')
+          ? { ...c, status: 'inactive' }
+          : c,
+      );
       next.terminal = 'done';
       next.active_step = null;
       next.live_text = '';
@@ -619,7 +633,15 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
   s2 = reduceRingEvent(s2, ev('delegation', { ...dgBase, status: 'finished' }));
   const dg2 = s2.delegations.find((d) => d.delegation_id === 'dg_nots');
   const stampOk = !!dg2?.ts && !!dg2?.started_ts && (dg2 ? delegationElapsedSecs(dg2) !== null : false);
-  const ok = visualsOk && tsOk && stampOk && v2Ok;
+  // CW-06 A8: Interactive approval + card become inactive when run cancels
+  let sCancel = initialRingState();
+  sCancel = reduceRingEvent(sCancel, ev('run_started', { run_id: 'rr_cancel01', prompt: 'send email', thread_id: 'th_cancel', turn_index: 0 }));
+  sCancel = reduceRingEvent(sCancel, ev('approval_required', { run_id: 'rr_cancel01', id: 'apr_cancel', step_id: 's1', tool: 'send_email', tier: 'strict', expires_at: null, preview: { kind: 'step' } }));
+  sCancel = reduceRingEvent(sCancel, ev('card', { card_id: 'crd_cancel', run_id: 'rr_cancel01', kind: 'approval', title: 'Approve send', body: 'Ready', status: 'pending', expires_at: null }));
+  sCancel = reduceRingEvent(sCancel, ev('done', { run_id: 'rr_cancel01', status: 'cancelled', summary: 'Cancelled', remaining: [], undo: [] }));
+  const cancelOk = sCancel.approval_inactive === true && sCancel.cards[0]?.status === 'inactive';
+
+  const ok = visualsOk && tsOk && stampOk && v2Ok && cancelOk;
   const diff = !visualsOk
     ? `expected ${expected.join(',')} got ${actual.join(',')}`
     : !tsOk
@@ -628,6 +650,8 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
         ? `delegation arrival stamp failed: ${JSON.stringify(dg2)}`
         : !v2Ok
           ? `v2 state checks failed: draft=${sawDraftFlag} verified=${sawVerifiedFlag} resume=${resumeReplayCursor(s.last_seq, 5)}`
-          : '';
+          : !cancelOk
+            ? `cancel inactive transition failed: approval_inactive=${sCancel.approval_inactive} card=${sCancel.cards[0]?.status}`
+            : '';
   return { ok, diff };
 }

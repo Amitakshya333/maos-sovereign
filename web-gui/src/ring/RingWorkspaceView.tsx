@@ -13,6 +13,7 @@ import { ComposerModelControls } from '../components/ComposerModelControls';
 import {
   AtSignIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   FilterIcon,
   PanelRightIcon,
   PlusIcon,
@@ -23,7 +24,7 @@ import {
   ThumbsUpIcon,
 } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
-import { ApprovalCard } from './ApprovalCard';
+import { ApprovalCard, resolveCardLifecycleStatus } from './ApprovalCard';
 import { ContextPanel } from './ContextPanel';
 import {
   AVATAR_GLYPHS,
@@ -53,8 +54,10 @@ import {
 import { PlanCard } from './PlanCard';
 import {
   addContact,
+  clearMemoryV2,
   fetchArtifactTextPreview,
   getDiscoveryStatus,
+  getMemoryV2,
   getRingConfig,
   getThreadDetail,
   getThreadFiles,
@@ -92,6 +95,8 @@ const TITLES_KEY = 'maos:cw:thread-titles';
 const HIDDEN_KEY = 'maos:cw:hidden-threads';
 const UNREAD_KEY = 'maos:cw:unread-threads';
 const LOOK_PREFS_KEY = 'maos:cw:avatar-looks';
+const BACKUP_MODEL_KEY = 'maos:cw:backup-models';
+const INSTRUCTIONS_KEY = 'maos:cw:instructions';
 
 const CALM_LINES = [
   'Working on it…',
@@ -216,7 +221,12 @@ function InlineCardView({
   onAction: (cardId: string, actionId: string) => void;
 }) {
   const isStrict = typeof card.payload?.tier === 'string' && card.payload.tier === 'strict';
-  const inactive = card.status === 'expired' || card.status === 'denied' || card.status === 'resolved';
+  const lifecycle = resolveCardLifecycleStatus({
+    status: card.status,
+    isRoutine: Boolean(card.is_routine),
+    expiresAt: card.expires_at,
+  });
+  const inactive = lifecycle !== 'pending';
   const rawActions = Array.isArray(card.payload?.actions) ? (card.payload.actions as CardActionBtn[]) : null;
   const actions: CardActionBtn[] =
     rawActions ??
@@ -228,10 +238,14 @@ function InlineCardView({
       : [{ id: 'dismiss', label: 'OK' }]);
 
   return (
-    <div className="cw-inline-card" role="region" aria-label={card.title}>
+    <div className="cw-inline-card" role="region" aria-label={card.title} data-card-status={lifecycle}>
       <div className="cw-inline-card-head">
         <span className="cw-inline-card-title">{card.title}</span>
-        {inactive && <span className="cw-pill-muted">This approval is no longer active</span>}
+        {inactive && (
+          <span className="cw-pill-muted">
+            {lifecycle === 'denied' ? 'Expired after 24h (denied)' : 'This approval is no longer active'}
+          </span>
+        )}
       </div>
       {card.body && <p className="cw-inline-card-body">{card.body}</p>}
       {actions.length > 0 && (
@@ -282,10 +296,21 @@ export function RingWorkspaceView() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => runHashId());
   const [activeCoworkerId, setActiveCoworkerId] = useState<string>('lead');
 
-  // Local look overrides (D4 swatches + glyphs until CW-06 persists bots/*.toml)
+  // Local look overrides (D4 swatches + glyphs) & CW-06 coworker settings state
   const [lookOverrides, setLookOverrides] = useState<
     Record<string, { color?: string; glyph?: AvatarGlyph }>
   >(() => readJsonMap(LOOK_PREFS_KEY));
+  const [backupModels, setBackupModels] = useState<Record<string, string>>(() =>
+    readJsonMap(BACKUP_MODEL_KEY),
+  );
+  const [instructionsMap, setInstructionsMap] = useState<Record<string, string>>(() =>
+    readJsonMap(INSTRUCTIONS_KEY),
+  );
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [clearMemConfirm, setClearMemConfirm] = useState(false);
+  const [coworkerMemIds, setCoworkerMemIds] = useState<string[]>([]);
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   // Resizable + collapsible Contacts column (D2)
   const [contactsWidth, setContactsWidth] = useState<number>(336);
@@ -524,7 +549,29 @@ export function RingWorkspaceView() {
           setNetmon(null);
         }
         const initialId = runHashId() ?? r[0]?.run_id ?? null;
-        if (initialId) {
+        const handoffBot = window.localStorage.getItem('maos:cw:active-bot');
+        const handoffThread = window.localStorage.getItem('maos:cw:active-thread');
+        if (handoffBot) window.localStorage.removeItem('maos:cw:active-bot');
+        if (handoffThread) window.localStorage.removeItem('maos:cw:active-thread');
+
+        if (handoffThread) {
+          const threadRuns = r.filter((x) => (x.thread_id || x.run_id) === handoffThread);
+          const targetRun = threadRuns[0] ?? r.find((x) => x.bot_id === handoffBot);
+          setSelectedThreadId(handoffThread);
+          if (handoffBot) setActiveCoworkerId(handoffBot);
+          if (targetRun) {
+            setSelectedRunId(targetRun.run_id);
+            await run.attach(targetRun.run_id);
+          }
+        } else if (handoffBot) {
+          setActiveCoworkerId(handoffBot);
+          const botRun = r.find((x) => x.bot_id === handoffBot);
+          if (botRun) {
+            setSelectedRunId(botRun.run_id);
+            setSelectedThreadId(botRun.thread_id || botRun.run_id);
+            await run.attach(botRun.run_id);
+          }
+        } else if (initialId) {
           setSelectedRunId(initialId);
           await run.attach(initialId);
           const match = r.find((x) => x.run_id === initialId);
@@ -538,6 +585,28 @@ export function RingWorkspaceView() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep live coworker memory count synced for Settings -> Knows (D5)
+  useEffect(() => {
+    let cancelled = false;
+    getMemoryV2(activeCoworkerId)
+      .then((res) => {
+        if (cancelled) return;
+        const ids = [
+          ...res.coworker_memory.always.map((m) => m.id),
+          ...res.coworker_memory.relevant.map((m) => m.id),
+        ];
+        setCoworkerMemIds(ids);
+      })
+      .catch(() => {
+        if (!cancelled) setCoworkerMemIds([]);
+      });
+    setClearMemConfirm(false);
+    setSettingsNotice(null);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCoworkerId, state.memory_changes.length]);
 
   // Load turns + files whenever selectedThreadId changes.
   useEffect(() => {
@@ -1656,7 +1725,8 @@ export function RingWorkspaceView() {
                       <ApprovalCard
                         approval={state.pending_approval}
                         busy={run.busy}
-                        inactive={Boolean(state.done || state.terminal)}
+                        inactive={state.approval_inactive || Boolean(state.done || state.terminal)}
+                        isRoutine={Boolean(state.pending_approval.is_routine)}
                         onAllow={(edits, exclude_ops) =>
                           void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
                         }
@@ -2398,6 +2468,54 @@ export function RingWorkspaceView() {
 
             {rightTab === 'settings' && (
               <div className="cw-right-tab-stack" data-testid="right-tab-settings">
+                {/* DESIGN.md D5: Brain card (Model · Backup model) */}
+                <section className="cw-ctx-card">
+                  <div className="cw-ctx-title">Brain</div>
+                  <label className="cw-settings-field-row">
+                    <span>Model</span>
+                    <select
+                      className="cw-settings-select"
+                      value={modelSel.selectedModelId ?? ''}
+                      aria-label="Primary model"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        void modelSel.selectModel(val || null);
+                      }}
+                    >
+                      <option value="">Auto (role routed)</option>
+                      {modelSel.models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="cw-settings-field-row">
+                    <span>Backup model</span>
+                    <select
+                      className="cw-settings-select"
+                      value={backupModels[activeCoworker.id] ?? ''}
+                      aria-label="Backup model"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setBackupModels((prev) => {
+                          const next = { ...prev, [activeCoworker.id]: val };
+                          writeJsonMap(BACKUP_MODEL_KEY, next);
+                          return next;
+                        });
+                      }}
+                    >
+                      <option value="">Stay on primary</option>
+                      {modelSel.models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </section>
+
+                {/* Look card (16 swatches + 5 glyphs + monogram) */}
                 <section className="cw-ctx-card">
                   <div className="cw-ctx-title">Look</div>
                   <div className="cw-settings-preview-row">
@@ -2447,20 +2565,183 @@ export function RingWorkspaceView() {
                   </div>
                 </section>
 
+                {/* Knows card (Instructions › · Memories n saved › · Skills ›) */}
                 <section className="cw-ctx-card">
-                  <div className="cw-ctx-title">Brain</div>
-                  <div className="cw-settings-kv">
-                    <span>Model</span>
-                    <span className="cw-text-muted">
-                      {modelSel.selectedModelId || 'Auto (role routed)'}
-                    </span>
+                  <div className="cw-ctx-title">Knows</div>
+                  <div className="cw-settings-link-list">
+                    <button
+                      type="button"
+                      className="cw-settings-link-row"
+                      aria-expanded={instructionsOpen}
+                      onClick={() => setInstructionsOpen((v) => !v)}
+                    >
+                      <span>Instructions</span>
+                      <span className="cw-settings-link-meta">
+                        {(instructionsMap[activeCoworker.id] ?? '').trim() ? 'Custom' : 'Default'}
+                        <ChevronRightIcon size={13} />
+                      </span>
+                    </button>
+                    {instructionsOpen && (
+                      <div className="cw-settings-inline-box">
+                        <textarea
+                          rows={3}
+                          className="cw-inbox-field"
+                          value={instructionsMap[activeCoworker.id] ?? activeCoworker.persona}
+                          aria-label={`${activeCoworker.name} instructions`}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setInstructionsMap((prev) => {
+                              const next = { ...prev, [activeCoworker.id]: val };
+                              writeJsonMap(INSTRUCTIONS_KEY, next);
+                              return next;
+                            });
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="cw-settings-link-row"
+                      data-testid="settings-open-memory"
+                      onClick={() =>
+                        window.dispatchEvent(
+                          new CustomEvent('maos:open-memory', {
+                            detail: { scope: activeCoworker.id },
+                          }),
+                        )
+                      }
+                    >
+                      <span>Memories</span>
+                      <span className="cw-settings-link-meta">
+                        {coworkerMemIds.length} saved
+                        <ChevronRightIcon size={13} />
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="cw-settings-link-row"
+                      aria-expanded={skillsOpen}
+                      onClick={() => setSkillsOpen((v) => !v)}
+                    >
+                      <span>Skills</span>
+                      <span className="cw-settings-link-meta">
+                        {activeCoworker.skills.length}
+                        <ChevronRightIcon size={13} />
+                      </span>
+                    </button>
+                    {skillsOpen && (
+                      <div className="cw-chip-wrap">
+                        {activeCoworker.skills.map((sk) => (
+                          <span key={sk} className="cw-mini-chip">
+                            {sk}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </section>
 
+                {/* Routines card */}
                 <section className="cw-ctx-card">
-                  <div className="cw-ctx-title">Knows</div>
-                  <div className="cw-d7-body">
-                    Tell it once. It remembers. {activeCoworker.name} saves key context from your chats.
+                  <div className="cw-ctx-title">Routines</div>
+                  {routines.filter((r) => r.bot_id === activeCoworker.id).length === 0 ? (
+                    <div className="cw-d7-body">No routines scheduled for {activeCoworker.name} yet.</div>
+                  ) : (
+                    <div className="cw-settings-link-list">
+                      {routines
+                        .filter((r) => r.bot_id === activeCoworker.id)
+                        .map((r) => (
+                          <label key={r.id} className="cw-settings-link-row">
+                            <span>
+                              {r.title_sentence}
+                              <span className="cw-settings-sub-meta"> · {r.schedule}</span>
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={r.enabled}
+                              onChange={(e) => {
+                                const enabled = e.target.checked;
+                                void patchRoutine(r.id, { enabled }).then((updated) =>
+                                  setRoutines((prev) =>
+                                    prev.map((x) => (x.id === r.id ? updated : x)),
+                                  ),
+                                );
+                              }}
+                            />
+                          </label>
+                        ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Danger card (Clear memory · Remove coworker) */}
+                <section className="cw-ctx-card cw-ctx-danger">
+                  <div className="cw-ctx-title">Danger</div>
+                  {settingsNotice && (
+                    <div className="cw-d7-body" role="status">
+                      {settingsNotice}
+                    </div>
+                  )}
+                  <div className="cw-settings-danger-row">
+                    {!clearMemConfirm ? (
+                      <button
+                        type="button"
+                        className="cw-btn cw-btn-danger"
+                        disabled={coworkerMemIds.length === 0}
+                        onClick={() => setClearMemConfirm(true)}
+                      >
+                        Clear memory
+                      </button>
+                    ) : (
+                      <div className="cw-settings-danger-row">
+                        <button
+                          type="button"
+                          className="cw-btn cw-btn-danger"
+                          onClick={() => {
+                            void clearMemoryV2('coworker', activeCoworker.id).then((res) => {
+                              setCoworkerMemIds([]);
+                              setClearMemConfirm(false);
+                              setSettingsNotice(
+                                `Cleared ${res.cleared} memories from ${activeCoworker.name}.`,
+                              );
+                              if (res.journal_id) {
+                                setToast({
+                                  id: res.journal_id,
+                                  text: `Cleared ${res.cleared} memories from ${activeCoworker.name}`,
+                                  journalId: res.journal_id,
+                                  threadId: selectedThreadId,
+                                });
+                              }
+                            });
+                          }}
+                        >
+                          Clear {coworkerMemIds.length} memories from {activeCoworker.name}
+                        </button>
+                        <button
+                          type="button"
+                          className="cw-btn"
+                          onClick={() => setClearMemConfirm(false)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="cw-btn"
+                      onClick={() =>
+                        setSettingsNotice(
+                          activeCoworker.id === 'lead'
+                            ? 'Ring Lead cannot be removed.'
+                            : 'Built-in role presets stay in your roster.',
+                        )
+                      }
+                    >
+                      Remove coworker
+                    </button>
                   </div>
                 </section>
               </div>

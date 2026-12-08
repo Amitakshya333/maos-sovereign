@@ -34,6 +34,7 @@ export const VIEW_NAV_ITEMS: readonly ViewNavItem[] = [
   { id: 'inbox', label: 'Inbox', shortLabel: 'Inbox', group: 'Operations', shortcut: 'Alt+3', icon: <InboxIcon size={18} /> },
   { id: 'audit', label: 'Activity', shortLabel: 'Activity', group: 'Governance', shortcut: 'Alt+4', icon: <AuditIcon size={18} /> },
   { id: 'library', label: 'Library', shortLabel: 'Library', group: 'Intelligence', shortcut: 'Alt+5', icon: <LibraryIcon size={18} /> },
+  { id: 'memory', label: 'Memory', shortLabel: 'Memory', group: 'Intelligence', shortcut: '', icon: <KnowledgeIcon size={18} /> },
   { id: 'chat', label: 'Team Chat', shortLabel: 'Chat', group: 'Operations', shortcut: 'Alt+6', icon: <ChatIcon size={18} /> },
   { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: 'Alt+7', icon: <CockpitIcon size={18} /> },
   { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+8', icon: <EvidenceIcon size={18} /> },

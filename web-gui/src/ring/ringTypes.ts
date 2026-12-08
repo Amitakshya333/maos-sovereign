@@ -61,6 +61,7 @@ export interface StartRunRequest {
   auto_approve?: 'none' | 'safe';
   client?: 'overlay' | 'gui' | 'cli' | 'tui' | 'api';
   thread_id?: string;
+  bot_id?: string;
   model_id?: string;
   enable_thinking?: boolean;
 }
@@ -433,7 +434,8 @@ export interface ApprovalRequiredPayload {
   summary: string;
   taint: Taint[];
   preview: RingPreview;
-  expires_at: string;
+  expires_at: string | null;
+  is_routine?: boolean;
 }
 
 export interface ApprovalResolvedPayload {
@@ -594,8 +596,9 @@ export interface CardPayload {
   kind: 'approval' | 'question' | 'plan';
   title: string;
   body: string;
-  status: 'pending' | 'resolved' | 'expired' | 'denied';
-  expires_at: string;
+  status: 'pending' | 'resolved' | 'expired' | 'denied' | 'inactive';
+  expires_at: string | null;
+  is_routine?: boolean;
   payload?: Record<string, unknown>;
 }
 
@@ -675,4 +678,89 @@ export interface DiscoveryStatusResponse {
   confirmed: boolean;
   sources_profiled: number;
   domain: DomainModel | null;
+}
+
+// --- CW-06 Memory v2 & Inbox v2 contracts (CONTRACTS.md 5.4 & 5.5, A6, A8) ---
+
+export type MemoryInclusion = 'always' | 'relevant';
+
+export interface MemoryV2Item {
+  id: string;
+  bot_id?: string | null;
+  kind: string;
+  key: string;
+  value: string;
+  inclusion: MemoryInclusion;
+  quote?: string | null;
+  source_run_id?: string | null;
+  updated_at: string;
+}
+
+export interface MemoryStats {
+  about_me_chars: number;
+  about_me_cap: number;
+  coworker_chars: number;
+  coworker_cap: number;
+}
+
+export interface MemoryGetResponse {
+  about_me: ProfileEntry[];
+  coworker_memory: {
+    always: MemoryV2Item[];
+    relevant: MemoryV2Item[];
+  };
+  stats: MemoryStats;
+}
+
+export interface MemoryJournalEntry {
+  journal_id: string;
+  target: 'about_me' | 'coworker';
+  bot_id?: string | null;
+  op: 'add' | 'update' | 'delete' | 'consolidate' | 'undo';
+  summary: string;
+  quote?: string | null;
+  item_id?: string | null;
+  undone: boolean;
+  created_at: string;
+}
+
+export interface BriefSectionBullet {
+  text: string;
+  scope?: string;
+  ref?: string;
+}
+
+export interface BriefSection {
+  title: string;
+  bullets: BriefSectionBullet[];
+}
+
+export interface BriefResponse {
+  date: string;
+  generated_at: string;
+  llm_used: boolean;
+  sections: BriefSection[];
+}
+
+export interface InboxCounts {
+  needs_you: number;
+  fyi: number;
+  done: number;
+}
+
+export interface InboxListResponse {
+  items: InboxItemPayload[];
+  counts: InboxCounts;
+}
+
+export type InboxResolveAction =
+  | 'approve_once'
+  | 'approve_always'
+  | 'deny'
+  | 'answer'
+  | 'dismiss';
+
+export interface InboxResolveResponse {
+  item: InboxItemPayload;
+  card_status: 'pending' | 'resolved' | 'expired' | 'denied' | 'inactive' | string;
 }
