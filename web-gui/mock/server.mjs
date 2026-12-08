@@ -232,8 +232,245 @@ const RING_MEMORY = [
 ];
 
 const RING_CONTACTS = [
-  { id: 1, name: 'Priya Nair', email: 'priya.nair@plant.local', role: 'Supervisor', source: 'mock' },
+  { id: 1, name: 'Priya Nair', email: 'priya.nair@workspace.local', role: 'Lead', source: 'mock' },
 ];
+
+const RING_ROUTINES = [
+  {
+    id: 'rt_morning_check',
+    user_id: 'local:mock',
+    title_sentence: 'Morning folder check',
+    bot_id: 'monitor',
+    trigger_kind: 'schedule',
+    schedule: 'weekdays 08:30',
+    recipe_id: 'file_organize',
+    mode: 'auto',
+    quiet_hours: '22:00-07:00',
+    enabled: true,
+    fail_count: 0,
+    last_run_at: new Date(Date.now() - 3600_000).toISOString(),
+    next_run_at: new Date(Date.now() + 72000_000).toISOString(),
+  },
+  {
+    id: 'rt_weekly_digest',
+    user_id: 'local:mock',
+    title_sentence: 'Weekly summary draft',
+    bot_id: 'writer',
+    trigger_kind: 'schedule',
+    schedule: 'fridays 16:00',
+    recipe_id: 'email_summary',
+    mode: 'review',
+    quiet_hours: '21:00-08:00',
+    enabled: false,
+    fail_count: 0,
+    last_run_at: null,
+    next_run_at: null,
+  },
+];
+
+const RING_THREAD_FILES = new Map();
+
+function seedMockRuns() {
+  const now = Date.now();
+  const todayIso = new Date(now - 12 * 60_000).toISOString();
+  const yesterdayIso = new Date(now - 26 * 3600_000).toISOString();
+  const earlierIso = '2026-12-02T09:10:00Z';
+
+  const makeCompleted = (opts) => {
+    const run = {
+      run_id: opts.run_id,
+      thread_id: opts.thread_id,
+      turn_index: 0,
+      bot_id: opts.bot_id,
+      prompt: opts.prompt,
+      fail: false,
+      interrupt: false,
+      summarize: false,
+      recipe: 'file_organize',
+      status: 'completed',
+      created_at: opts.ts,
+      finished_at: opts.ts,
+      summary: opts.summary,
+      plan: opts.plan,
+      events: [],
+      seq: 0,
+      waiters: new Set(),
+      waiter: null,
+      pending: null,
+      journals: opts.journals ?? [],
+      cancelled: false,
+      denied: [],
+      terminal: true,
+    };
+    let seq = 0;
+    const push = (name, data) => {
+      run.events.push({ seq: ++seq, name, data: { run_id: run.run_id, ...data } });
+    };
+    push('run_started', {
+      user: 'local:mock',
+      client: 'gui',
+      prompt: run.prompt,
+      mode: 'run',
+      ts: opts.ts,
+      thread_id: opts.thread_id,
+      turn_index: 0,
+    });
+    if (opts.plan) push('plan', { plan: opts.plan });
+    if (opts.delegation) push('delegation', opts.delegation);
+    for (const st of opts.steps ?? []) {
+      push('step_started', {
+        step_id: st.step_id,
+        tool: st.tool,
+        title: st.label,
+        agent_path: ['lead', opts.bot_id],
+        attempt: 1,
+      });
+      push('step_result', {
+        step_id: st.step_id,
+        status: st.ok ? 'done' : 'failed',
+        summary: st.label,
+        output_preview: st.label,
+        artifacts: [],
+        taint_added: [],
+        duration_ms: 420,
+        error: null,
+      });
+    }
+    for (const art of opts.artifacts ?? []) {
+      push('artifact', art);
+    }
+    if (opts.files) {
+      push('thread_files', { thread_id: opts.thread_id, files: opts.files });
+      RING_THREAD_FILES.set(opts.thread_id, opts.files);
+    }
+    push('reply', {
+      thread_id: opts.thread_id,
+      bot_id: opts.bot_id,
+      text_md: opts.reply_md,
+      citations: opts.citations ?? [],
+    });
+    push('activity_summary', {
+      duration_ms: opts.duration_ms ?? 3200,
+      steps: opts.steps ?? [],
+      tools_used: (opts.steps ?? []).length,
+      on_device: true,
+    });
+    if (opts.memory_changed) {
+      push('memory_changed', opts.memory_changed);
+    }
+    push('done', {
+      status: 'completed',
+      summary: opts.summary,
+      model_used: 'gemma4:e2b (local)',
+      audit_seq: 14,
+      remaining: [],
+      undo: (opts.journals ?? []).map((j) => j.journal_id),
+      duration_ms: opts.duration_ms ?? 3200,
+      model_calls: 2,
+      usage: { input_tokens: 610, output_tokens: 185, total_tokens: 795 },
+    });
+    run.seq = seq;
+    RING_RUNS.set(run.run_id, run);
+  };
+
+  makeCompleted({
+    run_id: 'rr_000000000001',
+    thread_id: 'th_cw_earl_01',
+    bot_id: 'writer',
+    ts: earlierIso,
+    prompt: '@Writer Draft a concise status note for Friday sync',
+    summary: 'Drafted Friday status note covering milestones and open questions.',
+    reply_md: 'Here is a crisp draft for Friday’s sync:\n\n1. Budget check complete — operating costs 4.2% under target.\n2. Downloads archive sorted into project folders.\n3. Two open follow-ups scheduled for next week.',
+    steps: [
+      { step_id: 's1', tool: 'read_file', label: 'Gathered highlights from recent workspace notes', ok: true, agent: 'writer' },
+      { step_id: 's2', tool: 'draft', label: 'Drafted 3-bullet status summary', ok: true, agent: 'writer' },
+    ],
+    duration_ms: 2100,
+  });
+
+  makeCompleted({
+    run_id: 'rr_cw_yest_01',
+    thread_id: 'th_cw_yest_01',
+    bot_id: 'lead',
+    ts: yesterdayIso,
+    prompt: 'Organize my Downloads into project folders',
+    summary: 'Moved 14 files into 3 project folders.',
+    reply_md: 'Sorted **14 files** from Downloads into 3 folders (`Projects`, `Receipts`, and `Reference`). You can undo this anytime from the list on the right.',
+    files: [
+      { vpath: 'desktop:/Projects/Summary_2026.md', name: 'Summary_2026.md', kind: 'md', role: 'produced', char_count: 640 },
+    ],
+    steps: [
+      { step_id: 's1', tool: 'search_files', label: 'Scanned 14 files in Downloads', ok: true, agent: 'lead' },
+      { step_id: 's2', tool: 'move_files', label: 'Sorted files into 3 project folders', ok: true, agent: 'lead' },
+    ],
+    duration_ms: 4100,
+    journals: [RING_JOURNALS[0]],
+  });
+
+  makeCompleted({
+    run_id: 'rr_cw_today_01',
+    thread_id: 'th_cw_today_01',
+    bot_id: 'analyst',
+    ts: todayIso,
+    prompt: '@Analyst Compare the Q3 budget notes against last month’s baseline',
+    summary: 'Q3 operating total sits 4.2% below baseline across three shared categories.',
+    reply_md:
+      'I compared **Q3_Budget_Notes.csv** against the prior baseline. Here is what changed:\n\n' +
+      '- **Shared operations:** 4.2% under baseline (saved 1,840 across recurring vendors)\n' +
+      '- **Equipment & tooling:** on target within 0.6%\n' +
+      '- **Travel & training:** 1 item flagged for next Friday’s review\n\n' +
+      'Everything stays local on your machine; click a cited file below to inspect the source rows.',
+    citations: [
+      { kind: 'file', ref: 'documents:/Q3_Budget_Notes.csv', label: 'Q3_Budget_Notes.csv' },
+      { kind: 'file', ref: 'documents:/Monthly_Baseline.md', label: 'Monthly_Baseline.md' },
+    ],
+    files: [
+      { vpath: 'documents:/Q3_Budget_Notes.csv', name: 'Q3_Budget_Notes.csv', kind: 'csv', role: 'read', char_count: 1420 },
+      { vpath: 'documents:/Monthly_Baseline.md', name: 'Monthly_Baseline.md', kind: 'md', role: 'read', char_count: 890 },
+    ],
+    steps: [
+      { step_id: 's1', tool: 'read_file', label: 'Read Q3 budget table and baseline notes', ok: true, agent: 'analyst' },
+      { step_id: 's2', tool: 'compare', label: 'Calculated variance across 3 cost categories', ok: true, agent: 'analyst' },
+      { step_id: 's3', tool: 'summarize', label: 'Drafted comparison with file citations', ok: true, agent: 'analyst' },
+    ],
+    memory_changed: {
+      op: 'add',
+      line: 'Default baseline reference is Monthly_Baseline.md',
+      journal_id: 'jr_8812aa90c3de',
+    },
+    duration_ms: 3400,
+    delegation: {
+      delegation_id: 'dg_seed_analyst',
+      parent_step_id: 's1',
+      agent_path: ['lead', 'analyst'],
+      bot_id: 'analyst',
+      task: 'Compare Q3 budget notes against baseline',
+      status: 'finished',
+      ts: todayIso,
+      started_ts: todayIso,
+      depth: 1,
+      tokens_used: 795,
+      report: {
+        summary: '4.2% under baseline across 3 categories.',
+        findings: [{ claim: 'Variance is -4.2% overall', source: 'documents:/Q3_Budget_Notes.csv' }],
+        remaining: [],
+      },
+    },
+    plan: {
+      plan_id: 'pln_seed_today',
+      run_id: 'rr_cw_today_01',
+      revision: 1,
+      source: 'recipe',
+      goal: 'Compare Q3 budget against baseline',
+      pins: { source_root: ['documents'], dest_root: [], recipients: [] },
+      steps: [
+        { id: 's1', recipe: 'compare', tool: 'read_file', title: 'Read budget table and baseline notes', agent: 'analyst', effect: 'read', tier: 'none', args: {}, fill: [], status: 'done' },
+        { id: 's2', recipe: 'compare', tool: 'compare', title: 'Calculate variance by category', agent: 'analyst', effect: 'read', tier: 'none', args: {}, fill: [], status: 'done' },
+      ],
+    },
+    journals: [RING_JOURNALS[0]],
+  });
+}
 
 function ringHex(n) {
   return crypto.randomBytes(n).toString('hex');
@@ -325,12 +562,18 @@ function ringEmailPreview() {
   };
 }
 
-function ringNewRun(prompt) {
+function ringNewRun(prompt, opts = {}) {
   const run_id = `rr_${ringHex(6)}`;
+  const thread_id = opts.thread_id || `th_${ringHex(6)}`;
   const lower = prompt.toLowerCase();
+  const botMatch = /@(ring|lead|analyst|writer|librarian|monitor|engineer)\b/.exec(lower);
+  const bot_id = botMatch ? (botMatch[1] === 'ring' ? 'lead' : botMatch[1]) : 'lead';
   const summarize = lower.includes('summarize') && !lower.includes('fail') && !lower.includes('interrupt');
   return {
     run_id,
+    thread_id,
+    turn_index: opts.turn_index ?? 0,
+    bot_id,
     prompt,
     fail: lower.includes('fail'),
     interrupt: lower.includes('interrupt') && !lower.includes('fail'),
@@ -356,6 +599,9 @@ function ringNewRun(prompt) {
 function ringSummary(run) {
   return {
     run_id: run.run_id,
+    thread_id: run.thread_id ?? run.run_id,
+    turn_index: run.turn_index ?? 0,
+    bot_id: run.bot_id ?? 'lead',
     prompt: run.prompt,
     status: run.status,
     route: 'recipe',
@@ -366,6 +612,8 @@ function ringSummary(run) {
     undoable: run.journals.map((j) => j.journal_id),
   };
 }
+
+seedMockRuns();
 
 function ringSeedSummary() {
   return {
@@ -538,14 +786,29 @@ async function ringPlaySummarize(run) {
   run.status = 'completed';
   run.finished_at = new Date().toISOString();
   run.summary = 'Summarized the Q3 budget email thread (3 messages).';
+  ringEmit(run, 'reply', {
+    thread_id: run.thread_id,
+    bot_id: run.bot_id ?? 'lead',
+    text_md: 'The Q3 budget thread holds **3 messages**. Priya asked for the revised totals by Friday; no reply is required yet.',
+    citations: [],
+  });
+  ringEmit(run, 'activity_summary', {
+    duration_ms: 2400,
+    steps: [
+      { step_id: 'a.search', label: 'Searched matching messages', ok: true, agent: run.bot_id ?? 'lead' },
+      { step_id: 'a.read', label: 'Read thread contents locally', ok: true, agent: run.bot_id ?? 'lead' },
+    ],
+    tools_used: 2,
+    on_device: true,
+  });
   ringEmit(run, 'done', {
     status: 'completed',
     summary: run.summary,
-    model_used: 'mock',
+    model_used: 'gemma4:e2b (local)',
     audit_seq: 1,
     remaining: [],
     undo: [],
-    duration_ms: 6000,
+    duration_ms: 2400,
     model_calls: 2,
   });
 }
@@ -975,15 +1238,35 @@ async function ringPlayTail(run) {
   run.finished_at = new Date().toISOString();
   run.summary = run.fail
     ? 'Done: moved 5 files into 3 folders.'
-    : 'Moved 5 files into 3 folders under desktop:/Projects. Extracted 5 invoices (total 57,744.75). Emailed priya.nair@plant.local.';
+    : 'Moved 5 files into 3 folders under desktop:/Projects and verified totals.';
+  ringEmit(run, 'reply', {
+    thread_id: run.thread_id,
+    bot_id: run.bot_id ?? 'lead',
+    text_md: run.fail
+      ? 'Moved 5 files into 3 folders, though one scanned image could not be read cleanly.'
+      : 'Moved **5 files** into 3 project folders under `desktop:/Projects` and saved the workbook extract.',
+    citations: [
+      { kind: 'file', ref: 'artifacts/invoices.xlsx', label: 'invoices.xlsx' },
+    ],
+  });
+  ringEmit(run, 'activity_summary', {
+    duration_ms: 4200,
+    steps: [
+      { step_id: 'a.scan', label: 'Scanned Downloads folder', ok: true, agent: 'lead' },
+      { step_id: 'a.move', label: 'Organized files into project folders', ok: v1.allowed, agent: 'lead' },
+      { step_id: 'a.extract', label: 'Extracted summary rows', ok: true, agent: 'analyst' },
+    ],
+    tools_used: 3,
+    on_device: true,
+  });
   ringEmit(run, 'done', {
     status,
     summary: run.summary,
-    model_used: 'mock',
+    model_used: 'gemma4:e2b (local)',
     audit_seq: 1,
     remaining,
     undo: run.journals.map((j) => j.journal_id),
-    duration_ms: 12000,
+    duration_ms: 4200,
     model_calls: 3,
   });
 }
@@ -1337,10 +1620,49 @@ const server = http.createServer(async (req, res) => {
           inbox_url: 'http://127.0.0.1:8025',
         },
         agents: [
-          { id: 'analyst', name: 'Plant Analyst' },
-          { id: 'engineer', name: 'Plant Engineer' },
+          {
+            id: 'lead',
+            name: 'Ring',
+            role: 'Front desk · routes work',
+            avatar: 'RI',
+            greeting: 'Hi — tell me what you need done, or tag a coworker with @.',
+            skills: ['route', 'files', 'documents', 'mail'],
+          },
+          {
+            id: 'analyst',
+            name: 'Analyst',
+            role: 'Analyses tables and finds anomalies',
+            avatar: 'AN',
+            greeting: 'Ready to inspect tables, compare periods, and highlight changes.',
+            skills: ['tables', 'metrics', 'compare', 'reports'],
+          },
+          {
+            id: 'writer',
+            name: 'Writer',
+            role: 'Drafts crisp summaries and notes',
+            avatar: 'WR',
+            greeting: 'Tell me what to draft or compile — I verify every number before sending.',
+            skills: ['summaries', 'notes', 'drafts'],
+          },
+          {
+            id: 'librarian',
+            name: 'Librarian',
+            role: 'Finds and cites documents',
+            avatar: 'LI',
+            greeting: 'Ask about any document or folder and I will read and cite it.',
+            skills: ['search', 'pdf', 'citations'],
+          },
+          {
+            id: 'monitor',
+            name: 'Monitor',
+            role: 'Tracks sources and routines',
+            avatar: 'MO',
+            greeting: 'I track connected sources and scheduled checks.',
+            skills: ['watch', 'routines', 'alerts'],
+          },
         ],
         limits: { max_plan_steps: 8, max_delegation_depth: 2 },
+        display: { reasoning: 'off', tool_activity: 'summary', developer_mode: false },
       });
     }
 
@@ -1356,10 +1678,10 @@ const server = http.createServer(async (req, res) => {
           },
           {
             id: 'extract_totals',
-            title: 'Extract totals',
-            description: 'Pull invoice totals into a spreadsheet.',
+            title: 'Summarize table totals',
+            description: 'Pull key column totals into a summary sheet.',
             family: 'extract',
-            examples: ['Extract the invoice totals into a spreadsheet'],
+            examples: ['Summarize key totals into a spreadsheet'],
           },
           {
             id: 'email_summary',
@@ -1386,10 +1708,21 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 409, { error: `run_active: ${r.run_id}`, run_id: r.run_id });
         }
       }
-      const run = ringNewRun(prompt);
+      const existingRuns = body.thread_id
+        ? [...RING_RUNS.values()].filter((r) => r.thread_id === body.thread_id)
+        : [];
+      const run = ringNewRun(prompt, {
+        thread_id: body.thread_id || undefined,
+        turn_index: existingRuns.length,
+      });
       RING_RUNS.set(run.run_id, run);
       void ringPlay(run);
-      return sendJson(res, 201, { run_id: run.run_id, events_url: `/api/ring/runs/${run.run_id}/events` });
+      return sendJson(res, 201, {
+        run_id: run.run_id,
+        thread_id: run.thread_id,
+        turn_index: run.turn_index,
+        events_url: `/api/ring/runs/${run.run_id}/events`,
+      });
     }
 
     if (req.method === 'GET' && path === '/api/ring/runs') {
@@ -1397,8 +1730,55 @@ const server = http.createServer(async (req, res) => {
       const status = url.searchParams.get('status');
       let runs = [...RING_RUNS.values()].reverse().map(ringSummary);
       if (status) runs = runs.filter((r) => r.status === status);
-      runs.push(ringSeedSummary());
       return sendJson(res, 200, { runs: runs.slice(0, limit) });
+    }
+
+    if (req.method === 'GET' && path === '/api/ring/threads') {
+      const byThread = new Map();
+      for (const r of [...RING_RUNS.values()].reverse()) {
+        const tid = r.thread_id || r.run_id;
+        const isActive = r.status === 'running' || r.status === 'waiting_approval';
+        if (!byThread.has(tid)) {
+          byThread.set(tid, {
+            thread_id: tid,
+            user_id: 'local:mock',
+            title: r.prompt,
+            compacted_summary: r.summary,
+            active_run_id: isActive ? r.run_id : null,
+            waiting_approval: r.status === 'waiting_approval',
+            run_count: 1,
+            created_at: r.created_at,
+            updated_at: r.finished_at || r.created_at,
+            bot_id: r.bot_id ?? 'lead',
+          });
+        } else {
+          byThread.get(tid).run_count += 1;
+        }
+      }
+      return sendJson(res, 200, { threads: [...byThread.values()] });
+    }
+
+    const threadMatch = path.match(/^\/api\/ring\/threads\/([^/]+)$/);
+    if (req.method === 'GET' && threadMatch) {
+      const tid = safeDecodeParam(threadMatch[1]);
+      const runs = [...RING_RUNS.values()].filter((r) => (r.thread_id || r.run_id) === tid);
+      if (runs.length === 0) return sendJson(res, 404, { error: 'thread_not_found' });
+      const latest = runs[runs.length - 1];
+      return sendJson(res, 200, {
+        thread: {
+          thread_id: tid,
+          user_id: 'local:mock',
+          title: runs[0].prompt,
+          compacted_summary: latest.summary,
+          active_run_id: latest.status === 'running' || latest.status === 'waiting_approval' ? latest.run_id : null,
+          waiting_approval: latest.status === 'waiting_approval',
+          run_count: runs.length,
+          created_at: runs[0].created_at,
+          updated_at: latest.finished_at || latest.created_at,
+          bot_id: latest.bot_id ?? 'lead',
+        },
+        runs: runs.map(ringSummary),
+      });
     }
 
     if (req.method === 'GET' && path === '/api/ring/undo') {
@@ -1513,6 +1893,16 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const runSteerMatch = path.match(/^\/api\/ring\/runs\/([^/]+)\/steer$/);
+    if (req.method === 'POST' && runSteerMatch) {
+      const id = safeDecodeParam(runSteerMatch[1]);
+      const run = id === null ? undefined : RING_RUNS.get(id);
+      if (!run) return sendJson(res, 404, { error: 'run_not_found' });
+      const body = await readJsonBody(req).catch(() => ({}));
+      if (body.action === 'cancel') run.cancelled = true;
+      return sendJson(res, 200, { ok: true });
+    }
+
     const runCancelMatch = path.match(/^\/api\/ring\/runs\/([^/]+)\/cancel$/);
     if (req.method === 'POST' && runCancelMatch) {
       const id = safeDecodeParam(runCancelMatch[1]);
@@ -1600,6 +1990,46 @@ const server = http.createServer(async (req, res) => {
         last_seq: run.seq,
       });
     }
+  }
+
+  // Coworker v2 endpoints (/api/threads/:id/files, /api/routines, /api/memory/undo/:id, /api/discovery/status)
+  const threadFilesMatch = path.match(/^\/api\/threads\/([^/]+)\/files$/);
+  if (req.method === 'GET' && threadFilesMatch) {
+    const tid = safeDecodeParam(threadFilesMatch[1]);
+    return sendJson(res, 200, { files: RING_THREAD_FILES.get(tid) ?? [] });
+  }
+
+  if (req.method === 'GET' && path === '/api/routines') {
+    return sendJson(res, 200, { routines: RING_ROUTINES });
+  }
+
+  const routinePatchMatch = path.match(/^\/api\/routines\/([^/]+)$/);
+  if (req.method === 'PATCH' && routinePatchMatch) {
+    const rid = safeDecodeParam(routinePatchMatch[1]);
+    const body = await readJsonBody(req).catch(() => ({}));
+    const r = RING_ROUTINES.find((x) => x.id === rid);
+    if (!r) return sendJson(res, 404, { error: 'routine_not_found' });
+    if (typeof body.enabled === 'boolean') r.enabled = body.enabled;
+    if (typeof body.schedule === 'string') r.schedule = body.schedule;
+    if (typeof body.quiet_hours === 'string') r.quiet_hours = body.quiet_hours;
+    return sendJson(res, 200, { routine: r });
+  }
+
+  const memUndoMatch = path.match(/^\/api\/memory\/undo\/([^/]+)$/);
+  if (req.method === 'POST' && memUndoMatch) {
+    const jid = safeDecodeParam(memUndoMatch[1]);
+    if (jid) RING_UNDONE.add(jid);
+    return sendJson(res, 200, { undone: true, journal_id: jid });
+  }
+
+  if (req.method === 'GET' && path === '/api/discovery/status') {
+    return sendJson(res, 200, {
+      running: false,
+      stage: 'ready',
+      sources: [],
+      coworkers: [],
+      domain: { confirmed: false },
+    });
   }
 
   return sendJson(res, 404, { error: 'unknown_endpoint' });

@@ -218,6 +218,7 @@ export function useRingRun() {
       prompt: string,
       opts?: {
         thread_id?: string;
+        attachments?: string[];
         client?: 'overlay' | 'gui';
         model_id?: string | null;
         enable_thinking?: boolean;
@@ -236,6 +237,7 @@ export function useRingRun() {
         const res = await startRun({
           prompt: text,
           client: opts?.client ?? 'overlay',
+          ...(opts?.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
           ...(opts?.thread_id ? { thread_id: opts.thread_id } : {}),
           ...(opts?.model_id ? { model_id: opts.model_id } : {}),
           ...(opts?.enable_thinking ? { enable_thinking: true } : {}),

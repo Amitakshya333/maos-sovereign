@@ -1,18 +1,23 @@
 import React from 'react';
 import { useSession } from '../api/sessionStore';
+import { useLiveRingStage } from '../ring/displayPrefs';
 
 export const StatusBar: React.FC = () => {
   const { apiOnline, health, status, pendingApprovals, runs } = useSession();
+  const ringStage = useLiveRingStage();
 
-  const activeRun =
+  const activeChatRun =
     runs.find((r) => r.status === 'running' || r.status === 'waiting_approval') ?? runs[0];
 
   const apiStatus =
     apiOnline === true ? 'HEALTHY' : apiOnline === false ? 'OFFLINE' : 'CHECKING';
 
-  const activeStage = activeRun
-    ? `${activeRun.botId.toUpperCase()} (${activeRun.status.toUpperCase()})`
-    : 'IDLE';
+  // Agree with the live Ring run state when present so completed runs never show stale failures.
+  const activeStage = ringStage
+    ? `${ringStage.label.toUpperCase()} (${ringStage.status.toUpperCase()})`
+    : activeChatRun
+      ? `${activeChatRun.botId.toUpperCase()} (${activeChatRun.status.toUpperCase()})`
+      : 'IDLE';
 
   const targetHost = typeof window !== 'undefined' ? window.location.host || '127.0.0.1' : '127.0.0.1';
 

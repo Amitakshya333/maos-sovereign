@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import { useDisplayPrefs } from '../ring/displayPrefs';
 import type { ActiveView } from '../types';
 import { VIEW_NAV_ITEMS } from './ActivityBar';
 import { BrandMark } from './BrandMark';
 import { useTheme } from './ThemeContext';
-import { MoonIcon, SidebarIcon, SunIcon, TerminalIcon } from './icons';
+import { MoonIcon, SettingsIcon, SidebarIcon, SunIcon, TerminalIcon } from './icons';
 
 interface HeaderProps {
   activeView: ActiveView;
@@ -23,39 +24,33 @@ export const Header: React.FC<HeaderProps> = ({
   drawerOpen,
   onToggleDrawer,
 }) => {
-  const { theme, toggleTheme, setTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
   const { health, apiOnline, status, token, authNeeded } = useSession();
-  const statusGroupRef = useRef<HTMLDivElement | null>(null);
-  const [statusFades, setStatusFades] = useState<{ left: boolean; right: boolean }>({
-    left: false,
-    right: false,
-  });
-
-  const updateStatusFades = useCallback(() => {
-    const el = statusGroupRef.current;
-    if (!el) return;
-    const maxScroll = el.scrollWidth - el.clientWidth;
-    if (maxScroll <= 2) {
-      setStatusFades((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
-      return;
-    }
-    const left = el.scrollLeft > 4;
-    const right = el.scrollLeft < maxScroll - 4;
-    setStatusFades((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
-  }, []);
+  const [prefs, setPrefs] = useDisplayPrefs();
+  const [sovOpen, setSovOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const sovRef = useRef<HTMLDivElement | null>(null);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    updateStatusFades();
-    const el = statusGroupRef.current;
-    if (!el) return;
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateStatusFades) : null;
-    ro?.observe(el);
-    window.addEventListener('resize', updateStatusFades);
-    return () => {
-      ro?.disconnect();
-      window.removeEventListener('resize', updateStatusFades);
+    const onDocClick = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (sovOpen && sovRef.current && !sovRef.current.contains(t)) setSovOpen(false);
+      if (settingsOpen && settingsRef.current && !settingsRef.current.contains(t)) setSettingsOpen(false);
     };
-  }, [updateStatusFades, status?.model_resident, apiOnline, authNeeded]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSovOpen(false);
+        setSettingsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [sovOpen, settingsOpen]);
 
   const currentNav = VIEW_NAV_ITEMS.find((item) => item.id === activeView);
 
@@ -63,36 +58,43 @@ export const Header: React.FC<HeaderProps> = ({
     apiOnline === true ? 'API Healthy' : apiOnline === false ? 'API Offline' : 'API Checking';
   const apiTone = apiOnline === true ? 'green' : apiOnline === false ? 'red' : 'amber';
 
+  const netStatus = status?.net_status.status;
   const netLabel =
-    status?.net_status.status === 'clean'
-      ? 'Air-Gap Clean'
-      : status?.net_status.status === 'violation'
-        ? 'Net Violation'
-        : status?.net_status.status === 'monitor_error'
-          ? 'Net Error'
-          : 'Net --';
+    netStatus === 'clean'
+      ? '0 external connections'
+      : netStatus === 'violation'
+        ? 'External egress detected'
+        : netStatus === 'monitor_error'
+          ? 'Egress monitor error'
+          : 'Egress checking';
   const netTone =
-    status?.net_status.status === 'clean'
+    netStatus === 'clean'
       ? 'green'
-      : status?.net_status.status === 'violation'
+      : netStatus === 'violation'
         ? 'red'
-        : status?.net_status.status === 'monitor_error'
+        : netStatus === 'monitor_error'
           ? 'amber'
           : 'muted';
 
   const modelLabel = status?.model_resident ? status.model_resident : 'Model Idle';
-  const modelTitle = status?.model_resident
-    ? `${status.model_resident}${status.model_role ? ` (${status.model_role})` : ''}: open Models & VRAM`
-    : 'Open Models & VRAM';
   const modelTone = status?.model_resident ? 'green' : 'muted';
 
   const auditLabel =
-    status == null ? 'Audit --' : status.audit_ok ? 'Audit Verified' : 'Audit Alert';
+    status == null ? 'Audit pending' : status.audit_ok ? 'Audit verified' : 'Audit alert';
   const auditTone = status == null ? 'muted' : status.audit_ok ? 'green' : 'red';
 
-  const modeTag = health?.mode ? (health.mode.toLowerCase() === 'lan' ? 'LAN' : 'Loopback') : 'Offline';
-  const tokenLabel = !token || authNeeded ? 'Token Required' : 'Session Ready';
+  const tokenLabel = !token || authNeeded ? 'Session token required' : 'Session ready';
   const tokenTone = !token || authNeeded ? 'amber' : 'green';
+
+  const modeTag = health?.mode ? (health.mode.toLowerCase() === 'lan' ? 'LAN' : 'Loopback') : 'Offline';
+
+  // Single calm sovereignty badge summary (P1.1)
+  const hasViolation = netStatus === 'violation' || status?.audit_ok === false || apiOnline === false;
+  const hasWarn = !hasViolation && (apiOnline == null || netStatus === 'monitor_error' || !token || authNeeded);
+  const badgeTone = hasViolation ? 'red' : hasWarn ? 'amber' : 'green';
+  const badgeText = hasViolation
+    ? 'on-device · attention needed'
+    : `on-device · 0 external · ${status?.audit_ok === false ? 'audit alert' : 'audited'}`;
 
   return (
     <header className="app-header" role="banner">
@@ -116,122 +118,215 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="brand-crumb" aria-label="Active workspace breadcrumb">
               <span>{currentNav?.group ?? 'Operations'}</span>
               <span aria-hidden="true">/</span>
-              <strong>{currentNav?.label ?? 'Team Chat'}</strong>
+              <strong>{currentNav?.label ?? 'Ring'}</strong>
             </span>
           </div>
         </div>
 
-        <span className="mode-pill tabular" title="Daemon network binding mode">
-          {modeTag}
-        </span>
-      </div>
-
-      <div
-        ref={statusGroupRef}
-        className="header-status-group"
-        aria-label="Daemon Telemetry"
-        data-fade-left={statusFades.left ? 'true' : 'false'}
-        data-fade-right={statusFades.right ? 'true' : 'false'}
-        onScroll={updateStatusFades}
-      >
-        <button
-          type="button"
-          className="status-chip"
-          onClick={() => onSelectView('monitor')}
-          title="Daemon /api/health status: open Network Monitor"
-        >
-          <span className={`status-dot ${apiTone}`} />
-          <span className="status-chip-label">{apiLabel}</span>
-        </button>
-
-        <span className="status-sep" aria-hidden="true" />
-
-        <div className="status-chip" title="Bearer session token state">
-          <span className={`status-dot ${tokenTone}`} />
-          <span className="status-chip-label">{tokenLabel}</span>
-        </div>
-
-        <span className="status-sep" aria-hidden="true" />
-
-        <button
-          type="button"
-          className="status-chip status-chip-model"
-          onClick={() => onSelectView('models')}
-          title={modelTitle}
-        >
-          <span className={`status-dot ${modelTone}`} />
-          <span className="status-chip-label">{modelLabel}</span>
-        </button>
-
-        <span className="status-sep" aria-hidden="true" />
-
-        <button
-          type="button"
-          className="status-chip"
-          onClick={() => onSelectView('monitor')}
-          title="Process network egress monitor: open Network Monitor"
-        >
-          <span className={`status-dot ${netTone}`} />
-          <span className="status-chip-label">{netLabel}</span>
-        </button>
-
-        <span className="status-sep" aria-hidden="true" />
-
-        <button
-          type="button"
-          className="status-chip"
-          onClick={() => onSelectView('audit')}
-          title="Hash-chained audit ledger: open Audit Trail"
-        >
-          <span className={`status-dot ${auditTone}`} />
-          <span className="status-chip-label">{auditLabel}</span>
-        </button>
+        {prefs.developerMode && (
+          <span className="mode-pill tabular" title="Daemon network binding mode">
+            {modeTag}
+          </span>
+        )}
       </div>
 
       <div className="header-actions">
-        <button
-          type="button"
-          className={`icon-btn ${drawerOpen ? 'active' : ''}`}
-          onClick={onToggleDrawer}
-          title="Toggle Telemetry Drawer (Ctrl+J or Alt+C)"
-          aria-label="Toggle Telemetry Drawer"
-          aria-expanded={drawerOpen}
-        >
-          <TerminalIcon size={15} />
-        </button>
+        <div className="header-popover-wrap" ref={sovRef}>
+          <button
+            type="button"
+            className="sovereignty-badge"
+            aria-expanded={sovOpen}
+            aria-haspopup="dialog"
+            data-testid="sovereignty-badge"
+            onClick={() => {
+              setSovOpen((v) => !v);
+              setSettingsOpen(false);
+            }}
+          >
+            <span className={`status-dot ${badgeTone}`} />
+            <span>{badgeText}</span>
+          </button>
 
-        <div className="theme-segmented" role="group" aria-label="Appearance mode">
+          {sovOpen && (
+            <div className="header-popover surface-card" role="dialog" aria-label="Sovereignty checks" data-testid="sovereignty-popover">
+              <div className="header-popover-title">Sovereignty Checks</div>
+              <div className="sov-check-list">
+                <button
+                  type="button"
+                  className="sov-check-row"
+                  onClick={() => {
+                    onSelectView('monitor');
+                    setSovOpen(false);
+                  }}
+                >
+                  <span className={`status-dot ${apiTone}`} />
+                  <span className="sov-check-name">Local Daemon</span>
+                  <span className="sov-check-val">{apiLabel}</span>
+                </button>
+                <div className="sov-check-row">
+                  <span className={`status-dot ${tokenTone}`} />
+                  <span className="sov-check-name">Authentication</span>
+                  <span className="sov-check-val">{tokenLabel}</span>
+                </div>
+                <button
+                  type="button"
+                  className="sov-check-row"
+                  onClick={() => {
+                    onSelectView('models');
+                    setSovOpen(false);
+                  }}
+                >
+                  <span className={`status-dot ${modelTone}`} />
+                  <span className="sov-check-name">Local Runtime</span>
+                  <span className="sov-check-val">{modelLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  className="sov-check-row"
+                  onClick={() => {
+                    onSelectView('monitor');
+                    setSovOpen(false);
+                  }}
+                >
+                  <span className={`status-dot ${netTone}`} />
+                  <span className="sov-check-name">Network Egress</span>
+                  <span className="sov-check-val">{netLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  className="sov-check-row"
+                  onClick={() => {
+                    onSelectView('audit');
+                    setSovOpen(false);
+                  }}
+                >
+                  <span className={`status-dot ${auditTone}`} />
+                  <span className="sov-check-name">HMAC Audit Chain</span>
+                  <span className="sov-check-val">{auditLabel}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {prefs.developerMode && (
           <button
             type="button"
-            className={`theme-seg-btn ${theme === 'light' ? 'active' : ''}`}
-            onClick={() => setTheme('light')}
-            title="Switch to Light appearance (Alt+T)"
-            aria-pressed={theme === 'light'}
-            data-testid={theme === 'dark' ? 'toggle-theme-btn' : undefined}
+            className={`icon-btn ${drawerOpen ? 'active' : ''}`}
+            onClick={onToggleDrawer}
+            title="Toggle Telemetry Drawer (Ctrl+J or Alt+C)"
+            aria-label="Toggle Telemetry Drawer"
+            aria-expanded={drawerOpen}
           >
-            <SunIcon size={13} />
-            <span className="theme-seg-label">Light</span>
+            <TerminalIcon size={15} />
           </button>
+        )}
+
+        <div className="header-popover-wrap" ref={settingsRef}>
           <button
             type="button"
-            className={`theme-seg-btn ${theme === 'dark' ? 'active' : ''}`}
-            onClick={() => setTheme('dark')}
-            title="Switch to Dark appearance (Alt+T)"
-            aria-pressed={theme === 'dark'}
-            data-testid={theme !== 'dark' ? 'toggle-theme-btn' : undefined}
+            className={`icon-btn ${settingsOpen ? 'active' : ''}`}
+            onClick={() => {
+              setSettingsOpen((v) => !v);
+              setSovOpen(false);
+            }}
+            title="Appearance & display settings"
+            aria-label="Settings"
+            aria-expanded={settingsOpen}
+            aria-haspopup="dialog"
+            data-testid="settings-btn"
           >
-            <MoonIcon size={13} />
-            <span className="theme-seg-label">Dark</span>
+            <SettingsIcon size={15} />
           </button>
-          <button
-            type="button"
-            className="sr-only-focusable"
-            onClick={toggleTheme}
-            tabIndex={-1}
-            aria-hidden="true"
-          >
-            Toggle Theme
-          </button>
+
+          {settingsOpen && (
+            <div className="header-popover settings-popover surface-card" role="dialog" aria-label="Settings" data-testid="settings-popover">
+              <div className="header-popover-title">Settings</div>
+
+              <div className="settings-section">
+                <div className="settings-label">Appearance</div>
+                <div className="theme-segmented" role="group" aria-label="Appearance mode">
+                  <button
+                    type="button"
+                    className={`theme-seg-btn ${theme === 'light' ? 'active' : ''}`}
+                    onClick={() => setTheme('light')}
+                    aria-pressed={theme === 'light'}
+                    data-testid={theme === 'dark' ? 'toggle-theme-btn' : undefined}
+                  >
+                    <SunIcon size={13} />
+                    <span>Light</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`theme-seg-btn ${theme === 'dark' ? 'active' : ''}`}
+                    onClick={() => setTheme('dark')}
+                    aria-pressed={theme === 'dark'}
+                    data-testid={theme !== 'dark' ? 'toggle-theme-btn' : undefined}
+                  >
+                    <MoonIcon size={13} />
+                    <span>Dark</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`theme-seg-btn ${theme === 'high-contrast' ? 'active' : ''}`}
+                    onClick={() => setTheme('high-contrast')}
+                    aria-pressed={theme === 'high-contrast'}
+                  >
+                    <span>High</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <label className="settings-toggle-row">
+                  <span>
+                    <strong>Developer mode</strong>
+                    <span className="settings-hint">Show bottom status bar and telemetry drawer</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={prefs.developerMode}
+                    onChange={(e) => setPrefs({ developerMode: e.target.checked })}
+                    data-testid="developer-mode-toggle"
+                  />
+                </label>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-label">Reasoning traces</div>
+                <div className="theme-segmented" role="group" aria-label="Reasoning display">
+                  {(['off', 'on'] as const).map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`theme-seg-btn ${prefs.reasoning === val ? 'active' : ''}`}
+                      onClick={() => setPrefs({ reasoning: val })}
+                      aria-pressed={prefs.reasoning === val}
+                    >
+                      {val}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-label">Tool activity</div>
+                <div className="theme-segmented" role="group" aria-label="Tool activity display">
+                  {(['off', 'summary', 'full'] as const).map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`theme-seg-btn ${prefs.toolActivity === val ? 'active' : ''}`}
+                      onClick={() => setPrefs({ toolActivity: val })}
+                      aria-pressed={prefs.toolActivity === val}
+                    >
+                      {val}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </header>
