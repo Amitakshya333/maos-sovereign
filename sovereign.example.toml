@@ -109,3 +109,17 @@ enabled = false
 # [ring.mail.demo_server]
 # bin = "./mail/mailpit.exe"
 # sha256 = ""
+
+[vault]
+enabled = false
+raw_db = "vault/raw.sqlite"
+notes_dir = "vault/notes"
+domain_file = "vault/domain.toml"
+digest_time = "23:30"
+# drop_folder = ""
+# watched_folders = []
+poll_interval_secs = 30
+retention_days = 90
+label_packs = ["pii"]
+external_export_scopes = []
+export_root = "vault/exports"

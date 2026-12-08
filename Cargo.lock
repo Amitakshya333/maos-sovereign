@@ -3537,6 +3537,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sovereign-types",
+ "sovereign-vault",
  "tokenizers",
  "tracing",
 ]
@@ -3628,13 +3629,17 @@ name = "sovereign-vault"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hex",
+ "regex",
  "rumqttc",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "sovereign-safety",
  "sovereign-types",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@ use crate::audit::AuditStore;
 use crate::bots::BotPublic;
 use crate::config::{IpCidr, SovereignConfig};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -19,11 +19,14 @@ use sovereign_agent::{
     AgentPersona, AgentRunConfig, ApprovalHub, ArtifactRegistry, CancelSignal, ToolDependencies,
 };
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
-use sovereign_kb::SqliteKbStore;
+use sovereign_kb::{
+    vault::{Caller, UserStore},
+    SqliteKbStore,
+};
 use sovereign_llm::{ConfiguredModelInfo, GpuCoordinator, VramCache};
 use sovereign_netmon::SovereignNetMonitor;
 use sovereign_types::{
-    KbStore, ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
+    ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
 };
 use std::convert::Infallible;
 use std::io::{IsTerminal, Write};
@@ -43,6 +46,7 @@ pub struct AppState {
     pub lan_allowed_cidrs: Arc<Vec<IpCidr>>,
     pub expected_port: u16,
     pub kb: Arc<SqliteKbStore>,
+    pub users: Arc<UserStore>,
     pub pipeline: Arc<IngestPipeline>,
     pub ingest_semaphore: Arc<Semaphore>,
     pub audit: Arc<AuditStore>,
@@ -213,6 +217,7 @@ pub fn current_sandbox_tier() -> &'static str {
 #[derive(Clone)]
 pub struct AppServices {
     pub kb: Arc<SqliteKbStore>,
+    pub users: Arc<UserStore>,
     pub pipeline: Arc<IngestPipeline>,
     pub audit: Arc<AuditStore>,
     pub bots: Vec<BotPublic>,
@@ -244,6 +249,7 @@ pub fn build_app_state(
         lan_allowed_cidrs,
         expected_port,
         kb: services.kb,
+        users: services.users,
         pipeline: services.pipeline,
         ingest_semaphore: Arc::new(Semaphore::new(1)),
         audit: services.audit,
@@ -592,26 +598,53 @@ async fn enforce_host_and_origin(
     next.run(req).await
 }
 
-async fn require_auth(State(state): State<AppState>, req: Request<Body>, next: Next) -> Response {
+async fn require_auth(
+    State(state): State<AppState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
     let provided = req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
 
-    let authorized =
-        provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.token.as_bytes()));
-    if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".to_owned(),
-            }),
-        )
-            .into_response();
+    match provided {
+        Some(token) => match resolve_caller_from_token(&state.users, &state.token, token) {
+            Some(caller) => {
+                req.extensions_mut().insert(caller);
+                next.run(req).await
+            }
+            None => unauthorized_response(),
+        },
+        None => unauthorized_response(),
     }
+}
 
-    next.run(req).await
+/// Resolve the request Caller: the daemon session token maps to the workstation
+/// admin; any other bearer token resolves through `ring_users`.
+pub fn resolve_caller_from_token(
+    users: &UserStore,
+    daemon_token: &str,
+    provided: &str,
+) -> Option<Caller> {
+    if constant_time_eq(provided.as_bytes(), daemon_token.as_bytes()) {
+        return Some(Caller::workstation_admin());
+    }
+    match users.find_by_token(provided) {
+        Ok(Some(record)) if record.enabled => Some(record.to_caller()),
+        _ => None,
+    }
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorBody {
+            error: "unauthorized".to_owned(),
+        }),
+    )
+        .into_response()
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
@@ -870,6 +903,7 @@ async fn get_kb_status(State(state): State<AppState>) -> Response {
 
 async fn get_kb_search(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
     let trimmed = query.q.trim().to_owned();
@@ -885,8 +919,8 @@ async fn get_kb_search(
         .map(str::to_owned);
     let kb = state.kb.clone();
     let res = tokio::task::spawn_blocking(move || match scope.as_deref() {
-        Some(sc) => kb.search_scoped(&trimmed, Some(sc), None, limit),
-        None => kb.search(&trimmed, limit),
+        Some(sc) => kb.search_scoped_as(&caller, &trimmed, Some(sc), None, limit),
+        None => kb.search_as(&caller, &trimmed, limit),
     })
     .await;
     match res {
@@ -899,7 +933,17 @@ async fn get_kb_search(
     }
 }
 
-async fn post_kb_ingest(State(state): State<AppState>, Json(body): Json<IngestBody>) -> Response {
+async fn post_kb_ingest(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<IngestBody>,
+) -> Response {
+    if !caller.is_admin() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden: kb ingest is workstation-admin only until per-scope ingest ships",
+        );
+    }
     let raw_path = body.path.trim().trim_matches(['"', '\'']).to_owned();
     if raw_path.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "ingest path must not be empty");
@@ -1385,6 +1429,46 @@ pub fn format_ingest_summary(
         ));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod cw04_auth_tests {
+    use super::*;
+    use sovereign_kb::vault::NewUser;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn daemon_token_maps_to_workstation_admin_and_users_resolve() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cw04_auth_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let users = UserStore::open(dir.join("ring.sqlite")).unwrap();
+        let admin =
+            resolve_caller_from_token(&users, "daemon-token", "daemon-token").expect("daemon");
+        assert!(admin.is_admin());
+        assert!(resolve_caller_from_token(&users, "daemon-token", "bogus").is_none());
+        users
+            .add_user(
+                &NewUser::new(
+                    "usr_ops",
+                    "Ops",
+                    vec!["ops".to_owned()],
+                    vec!["internal".to_owned()],
+                    "user-token-1",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let caller =
+            resolve_caller_from_token(&users, "daemon-token", "user-token-1").expect("user");
+        assert_eq!(caller.user_id, "usr_ops");
+        assert!(!caller.is_admin());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]

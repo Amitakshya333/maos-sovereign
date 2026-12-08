@@ -117,6 +117,7 @@ pub struct SovereignConfig {
     pub embeddings_fts_weight: f64,
     pub runtime_context_size: u32,
     pub ring: RingConfig,
+    pub vault: VaultConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +174,8 @@ struct RawConfig {
     embeddings: RawEmbeddings,
     #[serde(default)]
     ring: RawRing,
+    #[serde(default)]
+    vault: RawVault,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -216,6 +219,59 @@ struct RawRingMail {
 struct RawRingMailDemoServer {
     bin: Option<String>,
     sha256: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultConfig {
+    pub enabled: bool,
+    pub raw_db: PathBuf,
+    pub notes_dir: PathBuf,
+    pub domain_file: PathBuf,
+    pub digest_time: String,
+    pub drop_folder: Option<PathBuf>,
+    pub watched_folders: Vec<WatchedFolder>,
+    pub poll_interval_secs: u64,
+    pub retention_days: i64,
+    pub label_packs: Vec<String>,
+    pub external_export_scopes: Vec<String>,
+    pub export_root: PathBuf,
+    pub label_packs_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchedFolder {
+    pub path: PathBuf,
+    pub scope: String,
+    pub labels: Vec<String>,
+    pub clearance: String,
+    pub retention_days: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawVault {
+    enabled: Option<bool>,
+    raw_db: Option<String>,
+    notes_dir: Option<String>,
+    domain_file: Option<String>,
+    digest_time: Option<String>,
+    drop_folder: Option<String>,
+    #[serde(default)]
+    watched_folders: Vec<RawWatchedFolder>,
+    poll_interval_secs: Option<u64>,
+    retention_days: Option<i64>,
+    label_packs: Option<Vec<String>>,
+    external_export_scopes: Option<Vec<String>>,
+    export_root: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawWatchedFolder {
+    path: Option<String>,
+    scope: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    clearance: Option<String>,
+    retention_days: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -265,6 +321,104 @@ struct RawEmbeddings {
     tokenizer_sha256: Option<String>,
     tokenizer_size_bytes: Option<u64>,
     fts_weight: Option<f64>,
+}
+
+/// Parse the `[vault]` section (CONTRACTS 6); relative paths resolve under `data_dir`.
+fn parse_vault_config(raw: &RawVault, data_dir: &Path) -> Result<VaultConfig> {
+    fn resolve_under(data_dir: &Path, raw_value: Option<&str>, default_rel: &str) -> PathBuf {
+        let rel = raw_value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_rel);
+        let candidate = Path::new(rel);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            data_dir.join(candidate)
+        }
+    }
+    let digest_time = raw
+        .digest_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("23:30")
+        .to_owned();
+    let (hour, minute) = digest_time.split_once(':').unwrap_or(("", ""));
+    let digest_ok = hour.len() == 2
+        && minute.len() == 2
+        && hour.parse::<u32>().is_ok_and(|h| h < 24)
+        && minute.parse::<u32>().is_ok_and(|m| m < 60);
+    if !digest_ok {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid [vault].digest_time '{digest_time}': want local HH:MM"
+        )));
+    }
+    let mut watched_folders = Vec::new();
+    for folder in &raw.watched_folders {
+        let path_raw = folder.path.as_deref().map(str::trim).unwrap_or("");
+        if path_raw.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "invalid [vault] watched folder: path must not be empty".to_owned(),
+            ));
+        }
+        let scope = folder.scope.as_deref().map(str::trim).unwrap_or("");
+        if scope.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "invalid [vault] watched folder: scope must not be empty".to_owned(),
+            ));
+        }
+        let clearance = folder
+            .clearance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("internal");
+        if sovereign_kb::vault::ClearanceLevel::parse(clearance).is_none() {
+            return Err(SovereignError::InvalidInput(format!(
+                "invalid [vault] watched folder clearance '{clearance}'"
+            )));
+        }
+        let candidate = Path::new(path_raw);
+        watched_folders.push(WatchedFolder {
+            path: if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                data_dir.join(candidate)
+            },
+            scope: scope.to_owned(),
+            labels: folder.labels.clone(),
+            clearance: clearance.to_owned(),
+            retention_days: folder.retention_days,
+        });
+    }
+    Ok(VaultConfig {
+        enabled: raw.enabled.unwrap_or(false),
+        raw_db: resolve_under(data_dir, raw.raw_db.as_deref(), "vault/raw.sqlite"),
+        notes_dir: resolve_under(data_dir, raw.notes_dir.as_deref(), "vault/notes"),
+        domain_file: resolve_under(data_dir, raw.domain_file.as_deref(), "vault/domain.toml"),
+        digest_time,
+        drop_folder: raw
+            .drop_folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let candidate = Path::new(s);
+                if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    data_dir.join(candidate)
+                }
+            }),
+        watched_folders,
+        poll_interval_secs: raw.poll_interval_secs.unwrap_or(30),
+        retention_days: raw.retention_days.unwrap_or(90),
+        label_packs: raw.label_packs.clone().unwrap_or_else(|| vec!["pii".to_owned()]),
+        external_export_scopes: raw.external_export_scopes.clone().unwrap_or_default(),
+        export_root: resolve_under(data_dir, raw.export_root.as_deref(), "vault/exports"),
+        label_packs_dir: data_dir.join("vault/label_packs"),
+    })
 }
 
 impl SovereignConfig {
@@ -507,6 +661,7 @@ impl SovereignConfig {
         };
 
         let ring = parse_and_validate_ring(&raw.ring, &base_dir, exe_dir, &data_dir)?;
+        let vault = parse_vault_config(&raw.vault, &data_dir)?;
         let mut protected_paths = vec![
             data_dir.clone(),
             web_gui_dist.clone(),
@@ -577,6 +732,7 @@ impl SovereignConfig {
             embeddings_fts_weight,
             runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
             ring,
+            vault,
         })
     }
 
@@ -1131,6 +1287,62 @@ fn extract_url_host(url: &str) -> Option<String> {
     }
     let host = host_port.split(':').next()?;
     (!host.is_empty()).then(|| host.to_owned())
+}
+
+#[cfg(test)]
+mod cw04_vault_config_tests {
+    use super::*;
+
+    #[test]
+    fn vault_section_defaults_and_parses() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cw04_cfg_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        let cfg_default = dir.join("default.toml");
+        std::fs::write(
+            &cfg_default,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded =
+            SovereignConfig::load_with_env(Some(&cfg_default), None, None, None).unwrap();
+        assert!(!loaded.vault.enabled);
+        assert_eq!(loaded.vault.label_packs, vec!["pii".to_owned()]);
+        assert_eq!(loaded.vault.digest_time, "23:30");
+        assert!(loaded.vault.raw_db.ends_with("vault/raw.sqlite"));
+        assert!(loaded.vault.drop_folder.is_none());
+
+        let cfg_custom = dir.join("custom.toml");
+        std::fs::write(
+            &cfg_custom,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[vault]\nenabled = true\ndigest_time = \"02:00\"\nlabel_packs = [\"pii\", \"finance\"]\nretention_days = 30\n",
+        )
+        .unwrap();
+        let custom =
+            SovereignConfig::load_with_env(Some(&cfg_custom), None, None, None).unwrap();
+        assert!(custom.vault.enabled);
+        assert_eq!(custom.vault.digest_time, "02:00");
+        assert_eq!(custom.vault.retention_days, 30);
+        assert_eq!(
+            custom.vault.label_packs,
+            vec!["pii".to_owned(), "finance".to_owned()]
+        );
+
+        let cfg_bad = dir.join("bad.toml");
+        std::fs::write(
+            &cfg_bad,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[vault]\ndigest_time = \"25:99\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg_bad), None, None, None).unwrap_err();
+        assert!(matches!(err, SovereignError::InvalidInput(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -9,8 +9,12 @@ use crate::fts::{
     sanitize_fts5_query,
 };
 use crate::tags::extract_tags;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sovereign_vault::{
+    authorize_write, build_caller_filter, builtin_packs, detect_labels, Caller, CallerFilter,
+    DocAccess, LabelPack,
+};
 use sha2::{Digest, Sha256};
 use sovereign_types::{KbDocInput, KbHit, KbStore, Result, SovereignError};
 use std::collections::{BTreeSet, HashMap};
@@ -111,6 +115,7 @@ pub struct SqliteKbStore {
     embedder: Arc<dyn Embedder>,
     chunk_config: ChunkConfig,
     fts_weight: f64,
+    label_packs: Vec<LabelPack>,
 }
 
 impl SqliteKbStore {
@@ -146,11 +151,13 @@ impl SqliteKbStore {
             .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
         ensure_docs_scope_columns(&conn)?;
+        ensure_caller_acl_columns(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             embedder: Arc::new(OnnxMiniLmEmbedder::default()),
             chunk_config: ChunkConfig::default(),
             fts_weight: DEFAULT_FTS_WEIGHT,
+            label_packs: builtin_packs(),
         })
     }
 
@@ -303,6 +310,12 @@ impl SqliteKbStore {
         self
     }
 
+    /// Override the label packs used for Caller filtering (defaults to builtins).
+    pub fn with_label_packs(mut self, packs: Vec<LabelPack>) -> Self {
+        self.label_packs = packs;
+        self
+    }
+
     /// Return the configured FTS5 Reciprocal Rank Fusion weight (vector weight is `1.0`).
     pub fn fts_weight(&self) -> f64 {
         self.fts_weight
@@ -436,6 +449,56 @@ impl SqliteKbStore {
         self.search_hybrid_with_vector_scoped(query, query_vec.as_deref(), scope_id, since, limit)
     }
 
+    /// Caller-filtered hybrid search: the SQL WHERE predicate runs before ranking/LIMIT.
+    pub fn search_as(&self, caller: &Caller, query: &str, limit: usize) -> Result<Vec<KbHit>> {
+        self.search_scoped_as(caller, query, None, None, limit)
+    }
+
+    /// Caller-filtered variant of [`Self::search_scoped`].
+    pub fn search_scoped_as(
+        &self,
+        caller: &Caller,
+        query: &str,
+        scope_id: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vec = match self.embedder.embed(query) {
+            Ok(v) if !v.is_empty() => Some(v),
+            Ok(_) => None,
+            Err(SovereignError::Unavailable(msg)) => {
+                tracing::warn!(
+                    target: "sovereign_kb::store",
+                    "Embedder unavailable during scoped search ({msg}); using FTS5-only ranking"
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        self.search_hybrid_with_vector_scoped_as(
+            caller,
+            query,
+            query_vec.as_deref(),
+            scope_id,
+            since,
+            limit,
+        )
+    }
+
+    /// Caller-filtered variant of [`Self::search_hybrid_with_vector`].
+    pub fn search_hybrid_with_vector_as(
+        &self,
+        caller: &Caller,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        self.search_hybrid_with_vector_scoped_as(caller, query, query_vec, None, None, limit)
+    }
+
     /// Hybrid Reciprocal Rank Fusion (`k = 60`) search combining FTS5 BM25 and vector cosine
     /// similarity when `query_vec` is `Some` and stored vectors exist.
     pub fn search_hybrid_with_vector(
@@ -477,12 +540,158 @@ impl SqliteKbStore {
         Ok(fuse_rrf(fts_hits, vec_hits, self.fts_weight, limit))
     }
 
+    /// Caller-filtered variant of [`Self::search_hybrid_with_vector_scoped`].
+    /// Admin callers run the original unfiltered SQL (workstation-identical).
+    pub fn search_hybrid_with_vector_scoped_as(
+        &self,
+        caller: &Caller,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        scope_id: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let norm_scope = scope_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_since = since.map(str::trim).filter(|s| !s.is_empty());
+        let candidate_limit = limit.saturating_mul(4).max(20);
+        if caller.is_admin() {
+            let conn = self.lock_conn()?;
+            let fts_hits =
+                search_fts_cascaded(&conn, query, norm_scope, norm_since, candidate_limit)?;
+            let vec_hits = match query_vec {
+                Some(qv) if !qv.is_empty() => {
+                    search_vectors_inner(&conn, qv, norm_scope, norm_since, limit)?
+                }
+                _ => Vec::new(),
+            };
+            return Ok(fuse_rrf(fts_hits, vec_hits, self.fts_weight, limit));
+        }
+        let filter = build_caller_filter(
+            caller,
+            &self.label_packs,
+            "c.scope",
+            "c.clearance_level",
+            "c.labels_json",
+        );
+        let conn = self.lock_conn()?;
+        let fts_hits =
+            search_fts_cascaded_as(&conn, query, norm_scope, norm_since, candidate_limit, &filter)?;
+        let vec_hits = match query_vec {
+            Some(qv) if !qv.is_empty() => {
+                search_vectors_inner_as(&conn, qv, norm_scope, norm_since, limit, &filter)?
+            }
+            _ => Vec::new(),
+        };
+        Ok(fuse_rrf(fts_hits, vec_hits, self.fts_weight, limit))
+    }
+
+    /// Caller-filtered variant of [`Self::search_vectors`].
+    pub fn search_vectors_as(
+        &self,
+        caller: &Caller,
+        query_vec: &[f32],
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        if limit == 0 || query_vec.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut hits = if caller.is_admin() {
+            search_vectors_inner(&conn, query_vec, None, None, limit)?
+        } else {
+            let filter = build_caller_filter(
+                caller,
+                &self.label_packs,
+                "c.scope",
+                "c.clearance_level",
+                "c.labels_json",
+            );
+            search_vectors_inner_as(&conn, query_vec, None, None, limit, &filter)?
+        };
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Ingest with an explicit access label: detectors union extra labels, the
+    /// level auto-raises to the pack minimum, and non-admin writes are authorized.
+    pub fn ingest_text_as(
+        &self,
+        caller: &Caller,
+        doc: &KbDocInput,
+        access: &DocAccess,
+    ) -> Result<String> {
+        self.ingest_doc_internal_as(caller, doc, "", None, access)
+    }
+
+    /// Caller-filtered variant of [`Self::ingest_scoped_text`].
+    pub fn ingest_scoped_text_as(
+        &self,
+        caller: &Caller,
+        doc: &KbDocInput,
+        scope_id: &str,
+        event_time: Option<&str>,
+        access: &DocAccess,
+    ) -> Result<String> {
+        self.ingest_doc_internal_as(caller, doc, scope_id, event_time, access)
+    }
+
+    fn ingest_doc_internal_as(
+        &self,
+        caller: &Caller,
+        doc: &KbDocInput,
+        scope_id: &str,
+        event_time: Option<&str>,
+        access: &DocAccess,
+    ) -> Result<String> {
+        let mut labels = access.labels.clone();
+        for detected in detect_labels(
+            &format!("{} {}", doc.title, doc.text),
+            &self.label_packs,
+        ) {
+            if !labels.contains(&detected) {
+                labels.push(detected);
+            }
+        }
+        labels.sort();
+        labels.dedup();
+        let requested = DocAccess {
+            scope: access.scope.clone(),
+            labels,
+            clearance_level: access.clearance_level,
+        };
+        let authed = authorize_write(caller, &self.label_packs, &requested)?;
+        self.ingest_doc_internal_with_access(doc, scope_id, event_time, Some(&authed))
+    }
+
     fn ingest_doc_internal(
         &self,
         doc: &KbDocInput,
         scope_id: &str,
         event_time: Option<&str>,
     ) -> Result<String> {
+        self.ingest_doc_internal_with_access(doc, scope_id, event_time, None)
+    }
+
+    fn ingest_doc_internal_with_access(
+        &self,
+        doc: &KbDocInput,
+        scope_id: &str,
+        event_time: Option<&str>,
+        access: Option<&DocAccess>,
+    ) -> Result<String> {
+        let (acl_scope, acl_labels_json, acl_level) = match access {
+            Some(a) => (
+                a.scope.clone(),
+                serde_json::to_string(&a.labels)
+                    .map_err(|e| SovereignError::Internal(format!("failed to encode labels: {e}")))?,
+                a.clearance_level,
+            ),
+            // Pre-CW-04 workstation rows: the private workstation scope at internal.
+            None => ("private:local:admin".to_owned(), "[]".to_owned(), 1),
+        };
         let doc_sha = compute_doc_sha256(doc);
         let doc_id = doc_sha.clone();
         let chunks = chunk_text(&doc.text, doc.page, doc.requires_review, &self.chunk_config);
@@ -527,8 +736,8 @@ impl SqliteKbStore {
             .map_err(sqlite_err)?;
 
         tx.execute(
-            "INSERT INTO docs (doc_id, title, source_path, page, requires_review, sha256, scope_id, event_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO docs (doc_id, title, source_path, page, requires_review, sha256, scope_id, event_time, scope, labels_json, clearance_level)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 &doc_id,
                 &doc.title,
@@ -538,6 +747,9 @@ impl SqliteKbStore {
                 &doc_sha,
                 scope_id.trim(),
                 event_time.map(str::trim).filter(|s| !s.is_empty()),
+                &acl_scope,
+                &acl_labels_json,
+                acl_level,
             ],
         )
         .map_err(sqlite_err)?;
@@ -557,8 +769,8 @@ impl SqliteKbStore {
             let page_i64 = chunk.page.map(i64::from);
 
             tx.execute(
-                "INSERT INTO chunks (chunk_id, doc_id, chunk_index, page, requires_review, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO chunks (chunk_id, doc_id, chunk_index, page, requires_review, text, scope, labels_json, clearance_level)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     &chunk_id,
                     &doc_id,
@@ -566,6 +778,9 @@ impl SqliteKbStore {
                     page_i64,
                     i64::from(chunk.requires_review),
                     &chunk.text,
+                    &acl_scope,
+                    &acl_labels_json,
+                    acl_level,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -883,6 +1098,206 @@ fn fuse_rrf(
     out
 }
 
+fn search_fts_cascaded_as(
+    conn: &Connection,
+    query: &str,
+    scope_id: Option<&str>,
+    since: Option<&str>,
+    candidate_limit: usize,
+    filter: &CallerFilter,
+) -> Result<Vec<KbHit>> {
+    use std::collections::HashSet;
+
+    let mut combined = Vec::new();
+    let mut seen_chunks = HashSet::new();
+
+    let push_unique = |hits: Vec<KbHit>, out: &mut Vec<KbHit>, seen: &mut HashSet<String>| {
+        for hit in hits {
+            if out.len() >= candidate_limit {
+                break;
+            }
+            if seen.insert(hit.chunk_id.clone()) {
+                out.push(hit);
+            }
+        }
+    };
+
+    let exact_query = sanitize_fts5_query(query);
+    if let Some(ref fts_query) = exact_query {
+        let hits = search_fts_inner_as(conn, fts_query, scope_id, since, candidate_limit, filter)?;
+        push_unique(hits, &mut combined, &mut seen_chunks);
+    }
+
+    if combined.len() >= candidate_limit {
+        return Ok(combined);
+    }
+
+    let content_query = sanitize_fts5_content_query(query);
+    if let Some(ref cq) = content_query {
+        if content_query != exact_query {
+            let hits = search_fts_inner_as(conn, cq, scope_id, since, candidate_limit, filter)?;
+            push_unique(hits, &mut combined, &mut seen_chunks);
+        }
+    }
+
+    if combined.len() >= candidate_limit {
+        return Ok(combined);
+    }
+
+    if let Some(expanded_and) = build_expanded_fts5_and_query(query) {
+        let hits =
+            search_fts_inner_as(conn, &expanded_and, scope_id, since, candidate_limit, filter)?;
+        push_unique(hits, &mut combined, &mut seen_chunks);
+    }
+
+    if !combined.is_empty() {
+        return Ok(combined);
+    }
+
+    let neighbor_tags = collect_query_neighbor_tags(conn, query)?;
+    if let Some(expanded_or) = build_expanded_fts5_or_query(query, &neighbor_tags) {
+        let hits =
+            search_fts_inner_as(conn, &expanded_or, scope_id, since, candidate_limit, filter)?;
+        push_unique(hits, &mut combined, &mut seen_chunks);
+    }
+
+    Ok(combined)
+}
+
+fn search_fts_inner_as(
+    conn: &Connection,
+    fts_query: &str,
+    scope_id: Option<&str>,
+    since: Option<&str>,
+    limit: usize,
+    filter: &CallerFilter,
+) -> Result<Vec<KbHit>> {
+    let sql = format!(
+        "SELECT f.doc_id, f.chunk_id, f.text, bm25(chunks_fts) AS bm25_score,
+                d.source_path, c.page, c.requires_review
+         FROM chunks_fts f
+         JOIN chunks c ON c.chunk_id = f.chunk_id
+         JOIN docs d ON d.doc_id = f.doc_id
+         WHERE chunks_fts MATCH ?
+           AND (? IS NULL OR d.scope_id = ?)
+           AND (? IS NULL OR (d.event_time IS NOT NULL AND d.event_time >= ?))
+           AND ({})
+         ORDER BY bm25(chunks_fts) ASC, c.chunk_index ASC
+         LIMIT ?",
+        filter.clause
+    );
+    let mut params: Vec<Value> = Vec::with_capacity(6 + filter.params.len());
+    params.push(Value::Text(fts_query.to_owned()));
+    let scope_param = scope_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .map(Value::Text)
+        .unwrap_or(Value::Null);
+    params.push(scope_param.clone());
+    params.push(scope_param);
+    let since_param = since
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .map(Value::Text)
+        .unwrap_or(Value::Null);
+    params.push(since_param.clone());
+    params.push(since_param);
+    params.extend(filter.params.iter().cloned());
+    params.push(Value::Integer(limit as i64));
+
+    let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(params), |row| {
+            let page_opt: Option<i64> = row.get(5)?;
+            let req_review: i64 = row.get(6)?;
+            let raw_bm25: f64 = row.get(3)?;
+            Ok(KbHit {
+                doc_id: row.get(0)?,
+                chunk_id: row.get(1)?,
+                text: row.get(2)?,
+                score: -raw_bm25,
+                source_path: row.get(4)?,
+                page: page_opt.and_then(|p| u32::try_from(p).ok()),
+                requires_review: req_review != 0,
+            })
+        })
+        .map_err(sqlite_err)?;
+
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_err)
+}
+
+fn search_vectors_inner_as(
+    conn: &Connection,
+    query_vec: &[f32],
+    scope_id: Option<&str>,
+    since: Option<&str>,
+    limit: usize,
+    filter: &CallerFilter,
+) -> Result<Vec<KbHit>> {
+    let target_dims = query_vec.len() as i64;
+    let sql = format!(
+        "SELECT c.doc_id, c.chunk_id, c.text, d.source_path, c.page, c.requires_review, v.embedding
+         FROM vectors v
+         JOIN chunks c ON c.chunk_id = v.chunk_id
+         JOIN docs d ON d.doc_id = c.doc_id
+         WHERE v.dims = ?
+           AND (? IS NULL OR d.scope_id = ?)
+           AND (? IS NULL OR (d.event_time IS NOT NULL AND d.event_time >= ?))
+           AND ({})",
+        filter.clause
+    );
+    let mut params: Vec<Value> = Vec::with_capacity(6 + filter.params.len());
+    params.push(Value::Integer(target_dims));
+    let scope_param = scope_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .map(Value::Text)
+        .unwrap_or(Value::Null);
+    params.push(scope_param.clone());
+    params.push(scope_param);
+    let since_param = since
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .map(Value::Text)
+        .unwrap_or(Value::Null);
+    params.push(since_param.clone());
+    params.push(since_param);
+    params.extend(filter.params.iter().cloned());
+
+    let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+    let mut scored = Vec::new();
+    let mut rows = stmt.query(params_from_iter(params)).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let blob: Vec<u8> = row.get(6).map_err(sqlite_err)?;
+        let emb = decode_f32_le(&blob)?;
+        let sim = f64::from(cosine_similarity(query_vec, &emb));
+        let page_opt: Option<i64> = row.get(4).map_err(sqlite_err)?;
+        let req_review: i64 = row.get(5).map_err(sqlite_err)?;
+        scored.push(KbHit {
+            doc_id: row.get(0).map_err(sqlite_err)?,
+            chunk_id: row.get(1).map_err(sqlite_err)?,
+            text: row.get(2).map_err(sqlite_err)?,
+            score: sim,
+            source_path: row.get(3).map_err(sqlite_err)?,
+            page: page_opt.and_then(|p| u32::try_from(p).ok()),
+            requires_review: req_review != 0,
+        });
+    }
+
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    scored.truncate(limit);
+    Ok(scored)
+}
+
 fn compute_doc_sha256(doc: &KbDocInput) -> String {
     let mut hasher = Sha256::new();
     hasher.update(doc.title.as_bytes());
@@ -928,6 +1343,55 @@ fn ensure_docs_scope_columns(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_docs_scope ON docs(scope_id, event_time);")
         .map_err(sqlite_err)?;
     Ok(())
+}
+
+/// Additive CW-04 migration: scope/labels/clearance on docs + chunks (CONTRACTS 2.3).
+fn ensure_caller_acl_columns(conn: &Connection) -> Result<()> {
+    for table in ["docs", "chunks"] {
+        let columns = table_columns(conn, table)?;
+        for (column, ddl) in [
+            (
+                "scope",
+                "ADD COLUMN scope TEXT NOT NULL DEFAULT 'private:local:admin'",
+            ),
+            (
+                "labels_json",
+                "ADD COLUMN labels_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "clearance_level",
+                "ADD COLUMN clearance_level INTEGER NOT NULL DEFAULT 1",
+            ),
+        ] {
+            if !columns.contains(column) {
+                conn.execute_batch(&format!("ALTER TABLE {table} {ddl};"))
+                    .map_err(sqlite_err)?;
+            }
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_docs_scope_clearance ON docs(scope, clearance_level);",
+    )
+    .map_err(sqlite_err)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_chunks_scope_clearance ON chunks(scope, clearance_level);",
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_err)?;
+    let mut out = BTreeSet::new();
+    for name in rows {
+        out.insert(name.map_err(sqlite_err)?);
+    }
+    Ok(out)
 }
 
 fn sqlite_err(err: rusqlite::Error) -> SovereignError {
