@@ -80,8 +80,8 @@ pub use types::{
     PlanSlotInfo, PlanSource, PlanStep, PreviewConflict, ProfileEntry, RingBotPersona, RingError,
     RingEvent, RingResult, RingThreadDetail, RingThreadSummary, RootInfo, RunId, RunMode, RunRow,
     RunState, RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus, StoredCell,
-    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, TelemetryEntry, Tier, UndoPreview,
-    VPath,
+    StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, TelemetryEntry, ThreadDocRow,
+    Tier, UndoPreview, UpsertThreadDocInput, VPath,
 };
 pub use verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,

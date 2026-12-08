@@ -203,6 +203,7 @@ fn store_migration_creates_all_tables_and_is_idempotent() {
             "ring_runs",
             "ring_telemetry",
             "ring_telemetry_fts",
+            "ring_thread_docs",
             "ring_threads",
         ] {
             assert!(
