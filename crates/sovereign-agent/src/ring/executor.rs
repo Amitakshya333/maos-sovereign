@@ -64,7 +64,7 @@ use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_safety::{canonical_json, redact_value};
-use sovereign_types::{ApprovalRequest, SovereignError};
+use sovereign_types::{ApprovalRequest, ChatMessage, ModelRole, SovereignError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -107,6 +107,90 @@ pub struct StartRun {
     pub user_id: String,
     pub client: String,
     pub thread_id: Option<String>,
+    pub model_id: Option<String>,
+    pub enable_thinking: bool,
+}
+
+struct RingRunLlmAdapter {
+    inner: Arc<dyn AgentLlm>,
+    runtime: Arc<RingRuntime>,
+    run_id: String,
+    model_id: Option<String>,
+    enable_thinking: bool,
+}
+
+#[async_trait::async_trait]
+impl AgentLlm for RingRunLlmAdapter {
+    async fn stream_completion(
+        &self,
+        role: ModelRole,
+        messages: Vec<ChatMessage>,
+        mut opts: sovereign_llm::CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> sovereign_types::Result<sovereign_llm::CompletionResponse> {
+        let is_prose_call = opts.json_schema.is_none();
+        if is_prose_call && self.enable_thinking {
+            opts.enable_thinking = Some(true);
+            let (think_tx, mut think_rx) = mpsc::unbounded_channel::<String>();
+            let rt = Arc::clone(&self.runtime);
+            let run_id = self.run_id.clone();
+            let forwarder = tokio::spawn(async move {
+                let mut buf = String::new();
+                while let Some(chunk) = think_rx.recv().await {
+                    buf.push_str(&chunk);
+                    while let Some(pos) = buf.find('\n') {
+                        let line = buf[..pos].trim().to_owned();
+                        buf.drain(..=pos);
+                        if !line.is_empty() {
+                            rt.emit_thinking(&run_id, "prose", "step", &line);
+                        }
+                    }
+                    if buf.len() >= 180 {
+                        let split_at = buf[..180]
+                            .rfind(char::is_whitespace)
+                            .filter(|&i| i >= 40)
+                            .unwrap_or(180);
+                        let part = buf[..split_at].trim().to_owned();
+                        buf.drain(..split_at);
+                        if !part.is_empty() {
+                            rt.emit_thinking(&run_id, "prose", "step", &part);
+                        }
+                    }
+                }
+                let rem = buf.trim().to_owned();
+                if !rem.is_empty() {
+                    rt.emit_thinking(&run_id, "prose", "step", &rem);
+                }
+            });
+            let res = self
+                .inner
+                .stream_completion_with_options(
+                    role,
+                    self.model_id.as_deref(),
+                    messages,
+                    opts,
+                    delta_tx,
+                    Some(think_tx),
+                )
+                .await;
+            let _ = forwarder.await;
+            res
+        } else {
+            if !is_prose_call {
+                opts.enable_thinking = Some(false);
+            }
+            self.inner
+                .stream_completion_with_options(
+                    role,
+                    self.model_id.as_deref(),
+                    messages,
+                    opts,
+                    delta_tx,
+                    None,
+                )
+                .await
+        }
+    }
 }
 
 struct QueuedSendHandle {
@@ -153,6 +237,7 @@ pub struct RingRuntime {
     live_runs: Mutex<HashMap<String, Arc<Mutex<LivePlanState>>>>,
     edit_before_commit_hook: Mutex<Option<EditPlanHook>>,
     steer_notes: Mutex<HashMap<String, Vec<String>>>,
+    run_llms: Mutex<HashMap<String, Arc<dyn AgentLlm>>>,
 }
 
 impl RingRuntime {
@@ -192,6 +277,7 @@ impl RingRuntime {
             live_runs: Mutex::new(HashMap::new()),
             edit_before_commit_hook: Mutex::new(None),
             steer_notes: Mutex::new(HashMap::new()),
+            run_llms: Mutex::new(HashMap::new()),
         }
     }
 
@@ -408,6 +494,7 @@ impl RingRuntime {
             user_id: run.user_id,
             client: run.client,
             thread_id: run.thread_id,
+            ..StartRun::default()
         };
         let rt = Arc::clone(self);
         let owned_id = run_id.to_owned();
@@ -833,6 +920,35 @@ impl RingRuntime {
         }
         if let Ok(mut g) = self.live_runs.lock() {
             g.remove(run_id);
+        }
+        if let Ok(mut g) = self.run_llms.lock() {
+            g.remove(run_id);
+        }
+    }
+
+    fn llm_for_run(&self, run_id: &str) -> Arc<dyn AgentLlm> {
+        self.run_llms
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).cloned())
+            .unwrap_or_else(|| Arc::clone(&self.llm))
+    }
+
+    fn register_run_llm(
+        self: &Arc<Self>,
+        run_id: &str,
+        model_id: Option<String>,
+        enable_thinking: bool,
+    ) {
+        let adapter: Arc<dyn AgentLlm> = Arc::new(RingRunLlmAdapter {
+            inner: Arc::clone(&self.llm),
+            runtime: Arc::clone(self),
+            run_id: run_id.to_owned(),
+            model_id,
+            enable_thinking,
+        });
+        if let Ok(mut g) = self.run_llms.lock() {
+            g.insert(run_id.to_owned(), adapter);
         }
     }
 
@@ -1668,6 +1784,9 @@ impl RingRuntime {
         is_resume: bool,
     ) {
         let started_at = Instant::now();
+        if req.model_id.is_some() || req.enable_thinking {
+            self.register_run_llm(&run_id, req.model_id.clone(), req.enable_thinking);
+        }
         if let Err(err) = self
             .execute_run_inner(&run_id, &req, &cancel, is_resume, started_at)
             .await
@@ -1954,8 +2073,9 @@ impl RingRuntime {
                             if let Some(ref tnote) = thread_ctx_note {
                                 mem_section.push_str(tnote);
                             }
+                            let run_llm = self.llm_for_run(run_id);
                             call_plan(
-                                self.llm.as_ref(),
+                                run_llm.as_ref(),
                                 &req.prompt,
                                 &recipe_descs,
                                 &catalogue,
@@ -1988,8 +2108,9 @@ impl RingRuntime {
                             plan_entries = {
                                 let (mem_section, _) =
                                     self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                                let run_llm = self.llm_for_run(run_id);
                                 call_plan(
-                                    self.llm.as_ref(),
+                                    run_llm.as_ref(),
                                     &req.prompt,
                                     &recipe_descs,
                                     &catalogue,
@@ -2766,8 +2887,9 @@ impl RingRuntime {
                     user_attachments: state.user_attachments.clone(),
                     require_only_schema_required: step_meta.is_loose,
                 };
+                let run_llm = self.llm_for_run(run_id);
                 match fill_args_with_run_handles(
-                    self.llm.as_ref(),
+                    run_llm.as_ref(),
                     &recipe_step,
                     &schema_ctx,
                     &req.prompt,
@@ -2822,8 +2944,9 @@ impl RingRuntime {
                 }
                 if tool_name == "make_docx" {
                     let ev = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                    let run_llm = self.llm_for_run(run_id);
                     let verif = verify_or_retry_make_docx_args(
-                        self.llm.as_ref(),
+                        run_llm.as_ref(),
                         &recipe_step,
                         &schema_ctx,
                         &req.prompt,
@@ -3052,8 +3175,9 @@ impl RingRuntime {
                         user_id: &req.user_id,
                     };
                     let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<Value>();
+                    let run_llm = self.llm_for_run(run_id);
                     let mut ext_ctx = ExtractRunCtx {
-                        llm: self.llm.as_ref(),
+                        llm: run_llm.as_ref(),
                         model_calls: &mut state.model_calls,
                         model_used: &mut state.model_used,
                         progress_tx: Some(&prog_tx),
@@ -4375,8 +4499,9 @@ impl RingRuntime {
             state.step_outputs.len()
         );
         let (mem_section, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
+        let run_llm = self.llm_for_run(run_id);
         let entries = call_plan(
-            self.llm.as_ref(),
+            run_llm.as_ref(),
             &req.prompt,
             &recipe_descs,
             &catalogue,
@@ -4763,8 +4888,9 @@ impl RingRuntime {
                     } else {
                         Some(p1_ctx.as_str())
                     };
+                    let run_llm = self.llm_for_run(run_id);
                     let pinned_raw = fill_slots(
-                        self.llm.as_ref(),
+                        run_llm.as_ref(),
                         rec,
                         &req.prompt,
                         available_roots,
@@ -4935,8 +5061,9 @@ impl RingRuntime {
                         "Target step: instance={} index={} recipe=loose_email_draft label=Draft email\n",
                         inst.prefix, inst_pos
                     );
+                    let run_llm = self.llm_for_run(run_id);
                     let pinned_raw = fill_slots(
-                        self.llm.as_ref(),
+                        run_llm.as_ref(),
                         &synth_recipe,
                         &req.prompt,
                         available_roots,
@@ -5072,8 +5199,9 @@ impl RingRuntime {
             let available_roots = self.roots.available_names();
             let (mem_section, preferred_dest) =
                 self.load_prompt_memory(&req.user_id, &req.prompt)?;
+            let run_llm = self.llm_for_run(&plan.run_id);
             let other_raw = fill_slots(
-                self.llm.as_ref(),
+                run_llm.as_ref(),
                 rec,
                 &req.prompt,
                 &available_roots,
@@ -6296,8 +6424,9 @@ impl RingRuntime {
                     &format!("Planning sub-agent task for {bot_id}: {task}"),
                     child_budget.spent(),
                 );
+                let run_llm = self.llm_for_run(run_id);
                 let plan_entries = match plan_child_with_budget(
-                    self.llm.as_ref(),
+                    run_llm.as_ref(),
                     &persona,
                     task,
                     &inputs_summary,
@@ -6438,8 +6567,9 @@ impl RingRuntime {
                             }
                         }
 
+                        let run_llm = self.llm_for_run(run_id);
                         let mut filled_args = match fill_args_with_budget(
-                            self.llm.as_ref(),
+                            run_llm.as_ref(),
                             &synth_step,
                             &child_schema_ctx,
                             task,
@@ -6536,8 +6666,9 @@ impl RingRuntime {
                             let child_evidence =
                                 build_run_evidence(task, &child_facts, &parent_state.step_outputs);
                             if entry.use_tool == "make_docx" {
+                                let run_llm = self.llm_for_run(run_id);
                                 let verif = verify_or_retry_make_docx_args(
-                                    self.llm.as_ref(),
+                                    run_llm.as_ref(),
                                     &synth_step,
                                     &child_schema_ctx,
                                     task,
@@ -6586,8 +6717,9 @@ impl RingRuntime {
                                 step_id: &c_step_id,
                                 user_id: &req.user_id,
                             };
+                            let run_llm = self.llm_for_run(run_id);
                             let mut ext_ctx = ExtractRunCtx {
-                                llm: self.llm.as_ref(),
+                                llm: run_llm.as_ref(),
                                 model_calls: &mut parent_state.model_calls,
                                 model_used: &mut parent_state.model_used,
                                 progress_tx: None,
@@ -6788,8 +6920,9 @@ impl RingRuntime {
                         budget,
                     })
                 } else {
+                    let run_llm = self.llm_for_run(run_id);
                     match call_child_report_with_budget(
-                        self.llm.as_ref(),
+                        run_llm.as_ref(),
                         &persona,
                         task,
                         &step_outputs_summary,
@@ -8030,9 +8163,10 @@ impl RingRuntime {
 
         for attempt in 0..2 {
             let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<String>();
+            let run_llm = self.llm_for_run(run_id);
             let raw_res = {
                 let mut call_fut = std::pin::pin!(call_prose_with_usage(
-                    self.llm.as_ref(),
+                    run_llm.as_ref(),
                     user_prompt,
                     &facts,
                     context_text,

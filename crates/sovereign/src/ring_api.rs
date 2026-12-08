@@ -173,6 +173,10 @@ struct PostRunBody {
     client: String,
     #[serde(default)]
     thread_id: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    enable_thinking: bool,
 }
 
 fn default_client() -> String {
@@ -230,6 +234,13 @@ async fn post_runs(State(state): State<AppState>, Json(body): Json<PostRunBody>)
         user_id,
         client: body.client,
         thread_id: body.thread_id,
+        model_id: body
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        enable_thinking: body.enable_thinking,
     }) {
         Ok(run_id) => {
             let row_meta = ring.get_run(&run_id).ok().flatten();

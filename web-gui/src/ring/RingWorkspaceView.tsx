@@ -3,8 +3,10 @@
 // inline Agent Cards, and collapsible right drawer (Agents | Memory & Contacts | Telemetry & Profile).
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchNetmon } from '../api/client';
+import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
 import { ApprovalCard } from './ApprovalCard';
+import { useModelSelector } from './useModelSelector';
 import { DelegationTree } from './DelegationTree';
 import { DoneCard } from './DoneCard';
 import { PlanCard } from './PlanCard';
@@ -93,6 +95,7 @@ type SideTab = 'agents' | 'memory' | 'telemetry';
 export function RingWorkspaceView() {
   const run = useRingRun();
   const { state } = run;
+  const modelSel = useModelSelector();
   const [runs, setRuns] = useState<RingRunSummary[]>([]);
   const [threads, setThreads] = useState<RingThreadSummary[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
@@ -337,7 +340,12 @@ export function RingWorkspaceView() {
     const trimmed = text.trim();
     if (!trimmed || active || run.busy) return;
     const tid = selectedThreadId ?? state.thread_id ?? undefined;
-    const res = await run.start(trimmed, { client: 'gui', thread_id: tid });
+    const res = await run.start(trimmed, {
+      client: 'gui',
+      thread_id: tid,
+      model_id: modelSel.selectedModelId ?? undefined,
+      enable_thinking: modelSel.enableThinking,
+    });
     if (res) {
       const nextTid = res.thread_id ?? tid ?? res.run_id;
       setSelectedThreadId(nextTid);
@@ -678,12 +686,12 @@ export function RingWorkspaceView() {
               </button>
             </form>
           ) : (
-            <form onSubmit={handleSend} className="ring-input-row">
+            <form onSubmit={handleSend} className="ring-composer-box">
               <textarea
                 aria-label="Ask Ring"
                 ref={inputRef}
                 rows={2}
-                className="ring-textarea"
+                className="ring-textarea ring-composer-textarea"
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
                 onKeyDown={(e) => {
@@ -694,9 +702,22 @@ export function RingWorkspaceView() {
                 }}
                 placeholder={selectedThreadId ? 'Continue this thread… (Shift+Enter for newline)' : 'Ask Ring…'}
               />
-              <button type="submit" disabled={run.busy || !instruction.trim()} className="ring-btn ring-btn-primary">
-                Send
-              </button>
+              <div className="ring-composer-footer">
+                <ComposerModelControls
+                  models={modelSel.models}
+                  modelResident={modelSel.modelResident}
+                  selectedModelId={modelSel.selectedModelId}
+                  loadingModelId={modelSel.loadingModelId}
+                  enableThinking={modelSel.enableThinking}
+                  onSelectModel={(id) => void modelSel.selectModel(id)}
+                  onToggleThinking={() => void modelSel.toggleThinking()}
+                  disabled={run.busy}
+                  modelError={modelSel.modelError}
+                />
+                <button type="submit" disabled={run.busy || !instruction.trim()} className="ring-btn ring-btn-primary">
+                  Send
+                </button>
+              </div>
             </form>
           )}
         </div>

@@ -35,6 +35,9 @@ const OMITTED_TURN_NOTE: &str =
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub enum AgentEvent {
+    Thinking {
+        delta: String,
+    },
     Token {
         delta: String,
     },
@@ -67,6 +70,20 @@ pub trait AgentLlm: Send + Sync {
         opts: CompletionOptions,
         delta_tx: mpsc::UnboundedSender<String>,
     ) -> Result<CompletionResponse>;
+
+    /// Stream a completion targeting an optional explicit configured `model_id` and optional
+    /// thinking-delta channel (`enable_thinking` comes via `opts.enable_thinking`).
+    async fn stream_completion_with_options(
+        &self,
+        role: ModelRole,
+        _model_id: Option<&str>,
+        messages: Vec<ChatMessage>,
+        opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+        _thinking_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<CompletionResponse> {
+        self.stream_completion(role, messages, opts, delta_tx).await
+    }
 }
 
 /// Production [`AgentLlm`] backed by [`GpuCoordinator`] at [`JobPriority::Interactive`].
@@ -89,18 +106,46 @@ impl AgentLlm for CoordinatorAgentLlm {
         opts: CompletionOptions,
         delta_tx: mpsc::UnboundedSender<String>,
     ) -> Result<CompletionResponse> {
+        self.stream_completion_with_options(role, None, messages, opts, delta_tx, None)
+            .await
+    }
+
+    async fn stream_completion_with_options(
+        &self,
+        role: ModelRole,
+        model_id: Option<&str>,
+        messages: Vec<ChatMessage>,
+        opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+        thinking_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<CompletionResponse> {
         let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
         let forwarder = tokio::spawn(async move {
             while let Some(chunk) = chunk_rx.recv().await {
-                if let StreamChunk::Token(tok) = chunk {
-                    let _ = delta_tx.send(tok);
+                match chunk {
+                    StreamChunk::Thinking(thought) => {
+                        if let Some(ref tx) = thinking_tx {
+                            let _ = tx.send(thought);
+                        }
+                    }
+                    StreamChunk::Token(tok) => {
+                        let _ = delta_tx.send(tok);
+                    }
+                    StreamChunk::Done(_) => {}
                 }
             }
         });
 
         let result = self
             .coordinator
-            .stream_complete(role, JobPriority::Interactive, messages, opts, chunk_tx)
+            .stream_complete_for_model(
+                role,
+                model_id,
+                JobPriority::Interactive,
+                messages,
+                opts,
+                chunk_tx,
+            )
             .await;
         let _ = forwarder.await;
         result
@@ -116,6 +161,8 @@ pub struct AgentRunConfig {
     pub context_token_budget: usize,
     pub context_size: usize,
     pub max_response_tokens: u32,
+    pub model_id: Option<String>,
+    pub enable_thinking: bool,
 }
 
 impl AgentRunConfig {
@@ -129,6 +176,8 @@ impl AgentRunConfig {
             context_token_budget: DEFAULT_CONTEXT_TOKEN_BUDGET,
             context_size: DEFAULT_CONTEXT_SIZE_TOKENS,
             max_response_tokens: DEFAULT_RESPONSE_MAX_TOKENS,
+            model_id: None,
+            enable_thinking: false,
         }
     }
 }
@@ -450,10 +499,30 @@ pub async fn run_agent_loop(
         }
 
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
+        let (think_tx, mut think_rx) = mpsc::unbounded_channel::<String>();
         let stream_out = event_tx.clone();
         let forwarder = tokio::spawn(async move {
-            while let Some(delta) = delta_rx.recv().await {
-                if stream_out.send(AgentEvent::Token { delta }).is_err() {
+            loop {
+                tokio::select! {
+                    maybe_tok = delta_rx.recv() => match maybe_tok {
+                        Some(delta) => {
+                            if stream_out.send(AgentEvent::Token { delta }).is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    maybe_think = think_rx.recv() => {
+                        if let Some(delta) = maybe_think {
+                            if stream_out.send(AgentEvent::Thinking { delta }).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            while let Ok(delta) = think_rx.try_recv() {
+                if stream_out.send(AgentEvent::Thinking { delta }).is_err() {
                     break;
                 }
             }
@@ -463,6 +532,7 @@ pub async fn run_agent_loop(
             max_tokens: Some(max_resp_tokens),
             temperature: Some(0.0),
             tools: tool_defs.clone(),
+            enable_thinking: Some(config.enable_thinking),
             ..CompletionOptions::default()
         };
         let budgeted_messages = fit_messages_to_budget(&messages, token_budget);
@@ -473,7 +543,14 @@ pub async fn run_agent_loop(
                 emit_cancelled(&audit, &run_id).await;
                 return;
             }
-            res = llm.stream_completion(role, budgeted_messages, opts, delta_tx) => res,
+            res = llm.stream_completion_with_options(
+                role,
+                config.model_id.as_deref(),
+                budgeted_messages,
+                opts,
+                delta_tx,
+                config.enable_thinking.then_some(think_tx),
+            ) => res,
         };
         let _ = forwarder.await;
 

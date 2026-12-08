@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { BrandMark } from '../components/BrandMark';
+import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
 import { AlertCircleIcon, ChatIcon, CheckCircleIcon, ChevronRightIcon, CloseIcon } from '../components/icons';
+import { useModelSelector } from '../ring/useModelSelector';
 
 const STARTER_PROMPTS: Record<string, readonly string[]> = {
   lead: [
@@ -32,6 +34,7 @@ export const ChatView: React.FC = () => {
   const {
     bots,
     botsError,
+    modelsData,
     selectedBotId,
     setSelectedBotId,
     status,
@@ -57,13 +60,14 @@ export const ChatView: React.FC = () => {
   const pinnedToBottomRef = useRef<boolean>(true);
   const prevClientHeightRef = useRef<number>(0);
 
+  const modelSel = useModelSelector(modelsData);
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
   const effectiveBotId = activeBot?.id ?? selectedBotId;
   const messages = threads[effectiveBotId] ?? [];
   const starters = STARTER_PROMPTS[effectiveBotId] ?? STARTER_PROMPTS.lead;
   const lastMsg = messages[messages.length - 1];
   const scrollSignature = lastMsg
-    ? `${lastMsg.id}:${lastMsg.text.length}:${lastMsg.toolCalls.length}:${lastMsg.approvals.length}:${lastMsg.artifacts.length}:${lastMsg.streaming ? 1 : 0}`
+    ? `${lastMsg.id}:${lastMsg.text.length}:${lastMsg.thinking?.length ?? 0}:${lastMsg.toolCalls.length}:${lastMsg.approvals.length}:${lastMsg.artifacts.length}:${lastMsg.streaming ? 1 : 0}`
     : 'empty';
 
   useEffect(() => {
@@ -124,7 +128,10 @@ export const ChatView: React.FC = () => {
     setChatDraft('');
     setChatAttachments([]);
     setDownloadError(null);
-    await sendChatMessage(effectiveBotId, prompt, attached);
+    await sendChatMessage(effectiveBotId, prompt, attached, {
+      model_id: modelSel.selectedModelId,
+      enable_thinking: modelSel.enableThinking,
+    });
   };
 
   const handleApproval = async (aprId: string, allow: boolean) => {
@@ -294,6 +301,19 @@ export const ChatView: React.FC = () => {
                   {msg.meta && <span className="tabular"> · {msg.meta}</span>}
                   {msg.streaming && <span> · generating…</span>}
                 </div>
+
+                {msg.thinking && (
+                  <details className="chat-thinking-box" open={Boolean(msg.streaming && !msg.text)}>
+                    <summary className="chat-thinking-summary">
+                      <span
+                        className={`composer-model-dot ${msg.streaming && !msg.text ? 'loading' : 'resident'}`}
+                        aria-hidden="true"
+                      />
+                      <span>{msg.streaming && !msg.text ? 'Thinking…' : 'Thought Process'}</span>
+                    </summary>
+                    <div className="chat-thinking-body">{msg.thinking}</div>
+                  </details>
+                )}
 
                 <div className="msg-body">
                   {msg.text ? (
@@ -482,6 +502,22 @@ export const ChatView: React.FC = () => {
               {chatSending ? 'Running…' : 'Send'}
             </button>
           </form>
+
+          {modelSel.models.length > 0 && (
+            <div className="composer-toolbar">
+              <ComposerModelControls
+                models={modelSel.models}
+                modelResident={modelSel.modelResident}
+                selectedModelId={modelSel.selectedModelId}
+                loadingModelId={modelSel.loadingModelId}
+                enableThinking={modelSel.enableThinking}
+                onSelectModel={(id) => void modelSel.selectModel(id)}
+                onToggleThinking={() => void modelSel.toggleThinking()}
+                disabled={chatSending}
+                modelError={modelSel.modelError}
+              />
+            </div>
+          )}
 
           {(contextOpen || chatAttachments.length > 0) && (
             <div className="composer-attach-row">

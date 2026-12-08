@@ -56,6 +56,7 @@ pub struct CompletionOptions {
     pub tools: Vec<ToolDefinition>,
     pub json_schema: Option<JsonSchemaResponseFormat>,
     pub timeout_ms: Option<u64>,
+    pub enable_thinking: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +79,7 @@ pub struct CompletionResponse {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamChunk {
+    Thinking(String),
     Token(String),
     Done(CompletionResponse),
 }
@@ -103,9 +105,18 @@ pub struct OpenAiSseAssembler {
 
 impl OpenAiSseAssembler {
     pub fn push_payload(&mut self, json_str: &str) -> Result<Option<String>> {
+        let (tok, _) = self.push_payload_with_thinking(json_str)?;
+        Ok(tok)
+    }
+
+    /// Parse one SSE `data:` payload returning `(content_delta, thinking_delta)`.
+    pub fn push_payload_with_thinking(
+        &mut self,
+        json_str: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
         let trimmed = json_str.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let chunk: RawStreamChunk = serde_json::from_str(trimmed)
@@ -121,16 +132,21 @@ impl OpenAiSseAssembler {
             });
         }
 
-        let mut emitted = None;
+        let mut emitted_content = None;
+        let mut emitted_thinking = None;
         if let Some(choice) = chunk.choices.into_iter().next() {
             if let Some(fr) = choice.finish_reason {
                 self.finish_reason = Some(fr);
             }
             if let Some(delta) = choice.delta {
+                let think_chunk = delta.reasoning_content.or(delta.reasoning);
+                if let Some(t) = think_chunk.filter(|s| !s.is_empty()) {
+                    emitted_thinking = Some(t);
+                }
                 if let Some(text) = delta.content {
                     if !text.is_empty() {
                         self.content.push_str(&text);
-                        emitted = Some(text);
+                        emitted_content = Some(text);
                     }
                 }
                 for tc in delta.tool_calls {
@@ -156,7 +172,7 @@ impl OpenAiSseAssembler {
             }
         }
 
-        Ok(emitted)
+        Ok((emitted_content, emitted_thinking))
     }
 
     pub fn saw_chunk(&self) -> bool {
@@ -273,6 +289,11 @@ impl OpenAiCompatClient {
         }
         if !opts.tools.is_empty() {
             body["tools"] = serde_json::json!(opts.tools);
+        }
+        if let Some(enable_thinking) = opts.enable_thinking {
+            body["chat_template_kwargs"] = serde_json::json!({
+                "enable_thinking": enable_thinking
+            });
         }
         if let Some(schema) = &opts.json_schema {
             body["response_format"] = serde_json::json!({
@@ -435,8 +456,12 @@ fn process_sse_line(
     if payload == "[DONE]" {
         return Ok(true);
     }
-    if let Some(delta) = assembler.push_payload(payload)? {
-        if let Some(sender) = tx {
+    let (delta_opt, thinking_opt) = assembler.push_payload_with_thinking(payload)?;
+    if let Some(sender) = tx {
+        if let Some(thinking) = thinking_opt {
+            let _ = sender.send(StreamChunk::Thinking(thinking));
+        }
+        if let Some(delta) = delta_opt {
             let _ = sender.send(StreamChunk::Token(delta));
         }
     }
@@ -604,6 +629,10 @@ struct RawStreamChoice {
 #[derive(Debug, Deserialize)]
 struct RawStreamDelta {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     tool_calls: Vec<RawStreamToolCall>,
 }

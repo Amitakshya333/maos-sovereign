@@ -751,6 +751,7 @@ async fn answer_with_unsupported_numeral_is_replaced_after_one_retry() {
             user_id: "local:test".to_owned(),
             client: "cli".to_owned(),
             thread_id: None,
+            ..StartRun::default()
         })
         .unwrap();
 
@@ -1145,6 +1146,7 @@ async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading()
             user_id: "local:test".to_owned(),
             client: "cli".to_owned(),
             thread_id: None,
+            ..StartRun::default()
         })
         .unwrap();
 
@@ -1349,6 +1351,7 @@ async fn make_docx_sanitizes_unclosed_placeholder() {
             user_id: "local:test".to_owned(),
             client: "cli".to_owned(),
             thread_id: None,
+            ..StartRun::default()
         })
         .unwrap();
 

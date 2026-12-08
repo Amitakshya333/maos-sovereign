@@ -9,6 +9,7 @@ import type {
   IngestResponse,
   KbHit,
   KbStatus,
+  LoadModelResponse,
   ModelsResponse,
   NetmonSnapshot,
 } from '../types';
@@ -139,6 +140,14 @@ export async function fetchModels(): Promise<ModelsResponse> {
   return apiJson<ModelsResponse>('/api/models');
 }
 
+export async function loadModel(model_id: string): Promise<LoadModelResponse> {
+  return apiJson<LoadModelResponse>('/api/models/load', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_id }),
+  });
+}
+
 export async function fetchKbStatus(): Promise<KbStatus> {
   return apiJson<KbStatus>('/api/kb/status');
 }
@@ -172,6 +181,7 @@ export async function verifyAudit(): Promise<AuditVerifyResult> {
 }
 
 export interface StreamHandlers {
+  onThinking?: (delta: string) => void;
   onToken: (delta: string) => void;
   onToolCall: (tc: { id: string; name: string; arguments: Record<string, unknown> }) => void;
   onApprovalRequired: (req: {
@@ -191,11 +201,19 @@ export async function streamChat(
   attachments: string[],
   handlers: StreamHandlers,
   signal?: AbortSignal,
+  modelOptions?: { model_id?: string | null; enable_thinking?: boolean },
 ): Promise<void> {
+  const payloadBody: Record<string, unknown> = { bot, message, attachments };
+  if (modelOptions?.model_id) {
+    payloadBody.model_id = modelOptions.model_id;
+  }
+  if (typeof modelOptions?.enable_thinking === 'boolean') {
+    payloadBody.enable_thinking = modelOptions.enable_thinking;
+  }
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ bot, message, attachments }),
+    body: JSON.stringify(payloadBody),
     signal,
   });
 
@@ -229,6 +247,9 @@ export async function streamChat(
     }
 
     switch (eventName) {
+      case 'thinking':
+        handlers.onThinking?.(String(payload.delta ?? ''));
+        break;
       case 'token':
         handlers.onToken(String(payload.delta ?? ''));
         break;

@@ -44,6 +44,8 @@ export interface StartRunRequest {
   auto_approve?: 'none' | 'safe';
   client?: 'overlay' | 'gui' | 'cli' | 'tui' | 'api';
   thread_id?: string;
+  model_id?: string;
+  enable_thinking?: boolean;
 }
 
 export interface StartRunResponse {

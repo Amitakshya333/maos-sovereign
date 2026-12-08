@@ -103,6 +103,7 @@ where
                 schema: spec.schema.clone(),
             }),
             timeout_ms: None,
+            enable_thinking: Some(false),
         };
         let (tx, _rx) = mpsc::unbounded_channel();
         let resp = llm
@@ -1656,6 +1657,7 @@ pub async fn call_prose_with_usage(
         tools: Vec::new(),
         json_schema: None,
         timeout_ms: None,
+        enable_thinking: None,
     };
 
     let resp = llm

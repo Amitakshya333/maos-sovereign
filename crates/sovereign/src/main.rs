@@ -350,6 +350,10 @@ async fn cmd_chat(
     let mut streamed_text = false;
     while let Some(ev) = event_rx.recv().await {
         match ev {
+            AgentEvent::Thinking { delta } => {
+                eprint!("{delta}");
+                let _ = std::io::stderr().flush();
+            }
             AgentEvent::Token { delta } => {
                 print!("{delta}");
                 let _ = std::io::stdout().flush();

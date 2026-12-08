@@ -2386,6 +2386,193 @@ button.status-chip:hover {
   cursor: not-allowed;
 }
 
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 7px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-inset);
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+}
+
+.composer-model-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.composer-model-controls.compact {
+  gap: 4px;
+}
+
+.composer-model-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+
+.composer-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.3;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+.composer-model-controls.compact .composer-model-pill {
+  padding: 2px 6px;
+  font-size: 10.5px;
+}
+
+.composer-model-pill:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.composer-model-pill.active {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border-bright);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.composer-model-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-model-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.composer-model-dot.resident {
+  background: var(--status-green);
+  opacity: 1;
+}
+
+.composer-model-dot.loading {
+  background: var(--status-blue);
+  opacity: 1;
+  animation: composer-dot-pulse 900ms ease-in-out infinite;
+}
+
+@keyframes composer-dot-pulse {
+  0%,
+  100% {
+    transform: scale(0.85);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.2);
+    opacity: 1;
+  }
+}
+
+.composer-think-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+
+.composer-model-controls.compact .composer-think-btn {
+  padding: 3px 7px;
+  font-size: 10.5px;
+}
+
+.composer-think-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border-bright);
+}
+
+.composer-think-btn.active {
+  color: var(--status-blue);
+  background: color-mix(in srgb, var(--status-blue) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--status-blue) 45%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--status-blue) 18%, transparent);
+}
+
+.composer-think-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-model-err {
+  font-size: 11px;
+  color: var(--status-red);
+}
+
+.chat-thinking-box {
+  margin: 4px 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--surface-inset);
+  padding: 5px 10px;
+}
+
+.chat-thinking-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+  list-style: none;
+}
+
+.chat-thinking-summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-thinking-body {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
 .row {
   display: flex;
   gap: 8px;

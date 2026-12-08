@@ -15,8 +15,8 @@ pub use client::{
     ToolFunctionDef,
 };
 pub use config::{
-    compute_file_sha256_chunked, CachedHashRecord, LlmRuntimeConfig, ModelEntry, ModelRegistry,
-    ShaCacheStore,
+    compute_file_sha256_chunked, infer_supports_thinking, CachedHashRecord, LlmRuntimeConfig,
+    ModelEntry, ModelRegistry, ShaCacheStore,
 };
 pub use job::ChildProcessGuard;
 pub use queue::{ConfiguredModelInfo, GpuCoordinator, GpuStatusSnapshot, JobPriority};

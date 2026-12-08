@@ -148,6 +148,7 @@ fn req(prompt: &str, thread_id: Option<String>, auto_approve: AutoApprove) -> St
         user_id: "local:test".to_owned(),
         client: "cli".to_owned(),
         thread_id,
+        ..StartRun::default()
     }
 }
 
@@ -835,4 +836,62 @@ fn cl13_child_budget_real_usage_and_fallback() {
     let spent_fallback = budget.charge_with_usage(20, &"a".repeat(40), None);
     assert_eq!(spent_fallback, 10);
     assert_eq!(budget.spent(), 87);
+}
+
+#[tokio::test]
+async fn model_override_and_enable_thinking_streams_thinking_events() {
+    struct ThinkingOverrideLlm;
+
+    #[async_trait::async_trait]
+    impl AgentLlm for ThinkingOverrideLlm {
+        async fn stream_completion(
+            &self,
+            _role: sovereign_types::ModelRole,
+            _messages: Vec<sovereign_types::ChatMessage>,
+            _opts: sovereign_llm::CompletionOptions,
+            _delta_tx: mpsc::UnboundedSender<String>,
+        ) -> sovereign_types::Result<CompletionResponse> {
+            unreachable!("RunLlmAdapter must invoke stream_completion_with_options")
+        }
+
+        async fn stream_completion_with_options(
+            &self,
+            _role: sovereign_types::ModelRole,
+            model_id: Option<&str>,
+            _messages: Vec<sovereign_types::ChatMessage>,
+            opts: sovereign_llm::CompletionOptions,
+            delta_tx: mpsc::UnboundedSender<String>,
+            thinking_tx: Option<mpsc::UnboundedSender<String>>,
+        ) -> sovereign_types::Result<CompletionResponse> {
+            assert_eq!(model_id, Some("gemma4:e2b"));
+            assert_eq!(opts.enable_thinking, Some(true));
+            if let Some(tx) = thinking_tx {
+                let _ = tx.send("Evaluating boiler readings step by step.\n".to_owned());
+            }
+            let _ = delta_tx.send("All readings are nominal.".to_owned());
+            Ok(CompletionResponse {
+                content: "All readings are nominal.".to_owned(),
+                tool_calls: Vec::new(),
+                model: "gemma4:e2b".to_owned(),
+                finish_reason: Some("stop".to_owned()),
+                usage: None,
+            })
+        }
+    }
+
+    let env = HarnessEnv::new("thinking_override");
+    let rt = make_runtime(&env, Vec::new(), Arc::new(ThinkingOverrideLlm), Vec::new());
+    let mut r = req("Say hello", None, AutoApprove::None);
+    r.model_id = Some("gemma4:e2b".to_owned());
+    r.enable_thinking = true;
+    let rid = rt.start_run(r).unwrap();
+    let events = collect_events(&rt, &rid).await;
+    assert!(events.iter().any(|e| {
+        e.event == "thinking"
+            && e.data["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Evaluating boiler readings"))
+    }));
+    let done = events.iter().find(|e| e.event == "done").expect("done");
+    assert_eq!(done.data["status"], json!("completed"));
 }

@@ -33,6 +33,8 @@ pub struct ModelEntry {
     pub mmproj_path: Option<PathBuf>,
     pub mmproj_size_bytes: Option<u64>,
     pub mmproj_sha256: Option<String>,
+    #[serde(default)]
+    pub supports_thinking: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,9 +42,51 @@ pub struct ModelRegistry {
     pub code: Option<ModelEntry>,
     pub reasoning: Option<ModelEntry>,
     pub vision: Option<ModelEntry>,
+    pub extra: Vec<ModelEntry>,
+}
+
+/// Infer thinking capability from standard local model families when `supports_thinking` is omitted.
+pub fn infer_supports_thinking(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("gemma4")
+        || lower.contains("gemma-4")
+        || lower.contains("qwen3")
+        || lower.contains("deepseek-r1")
+        || lower.contains("qwq")
 }
 
 impl ModelRegistry {
+    /// Return all configured models across primary roles and `[[models.extra]]`.
+    pub fn all_entries(&self) -> Vec<&ModelEntry> {
+        let mut out = Vec::new();
+        if let Some(ref e) = self.reasoning {
+            out.push(e);
+        }
+        if let Some(ref e) = self.code {
+            out.push(e);
+        }
+        if let Some(ref e) = self.vision {
+            out.push(e);
+        }
+        for e in &self.extra {
+            out.push(e);
+        }
+        out
+    }
+
+    /// Resolve an explicit user-selected model ID across primary roles and `extra`.
+    pub fn resolve_by_id(&self, model_id: &str) -> Result<&ModelEntry> {
+        let needle = model_id.trim();
+        self.all_entries()
+            .into_iter()
+            .find(|e| e.id == needle)
+            .ok_or_else(|| {
+                SovereignError::Unavailable(format!(
+                    "model '{needle}' is not configured in sovereign.toml"
+                ))
+            })
+    }
+
     /// Resolve the configured model for `role` (`Reasoning` falls back to `Code` per §3).
     pub fn resolve(&self, role: ModelRole) -> Result<&ModelEntry> {
         match role {
@@ -101,17 +145,23 @@ struct RawModelsSection {
     code: Option<RawModelEntry>,
     reasoning: Option<RawModelEntry>,
     vision: Option<RawModelEntry>,
+    #[serde(default)]
+    extra: Vec<RawModelEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawModelEntry {
     id: String,
+    #[serde(default)]
+    role: Option<ModelRole>,
     model_path: String,
     size_bytes: Option<u64>,
     sha256: Option<String>,
     mmproj_path: Option<String>,
     mmproj_size_bytes: Option<u64>,
     mmproj_sha256: Option<String>,
+    #[serde(default)]
+    supports_thinking: Option<bool>,
 }
 
 impl LlmRuntimeConfig {
@@ -158,27 +208,40 @@ impl LlmRuntimeConfig {
             .filter(|s| !s.is_empty())
             .map(|s| resolve_path(base_dir, s));
 
-        let to_entry = |raw: Option<RawModelEntry>, role: ModelRole| -> Option<ModelEntry> {
-            let raw = raw?;
-            if raw.id.trim().is_empty() || raw.model_path.trim().is_empty() {
-                return None;
-            }
-            Some(ModelEntry {
-                id: raw.id.trim().to_owned(),
-                role,
-                model_path: resolve_path(base_dir, raw.model_path.trim()),
-                size_bytes: raw.size_bytes,
-                sha256: clean_opt(raw.sha256),
-                mmproj_path: raw
-                    .mmproj_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| resolve_path(base_dir, s)),
-                mmproj_size_bytes: raw.mmproj_size_bytes,
-                mmproj_sha256: clean_opt(raw.mmproj_sha256),
-            })
-        };
+        let to_entry =
+            |raw: Option<RawModelEntry>, default_role: ModelRole| -> Option<ModelEntry> {
+                let raw = raw?;
+                if raw.id.trim().is_empty() || raw.model_path.trim().is_empty() {
+                    return None;
+                }
+                let id = raw.id.trim().to_owned();
+                let supports_thinking = raw
+                    .supports_thinking
+                    .unwrap_or_else(|| infer_supports_thinking(&id));
+                Some(ModelEntry {
+                    id,
+                    role: raw.role.unwrap_or(default_role),
+                    model_path: resolve_path(base_dir, raw.model_path.trim()),
+                    size_bytes: raw.size_bytes,
+                    sha256: clean_opt(raw.sha256),
+                    mmproj_path: raw
+                        .mmproj_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| resolve_path(base_dir, s)),
+                    mmproj_size_bytes: raw.mmproj_size_bytes,
+                    mmproj_sha256: clean_opt(raw.mmproj_sha256),
+                    supports_thinking,
+                })
+            };
+
+        let extra = parsed
+            .models
+            .extra
+            .into_iter()
+            .filter_map(|raw| to_entry(Some(raw), ModelRole::Reasoning))
+            .collect();
 
         let draft_model_path = parsed
             .runtime
@@ -203,6 +266,7 @@ impl LlmRuntimeConfig {
                 code: to_entry(parsed.models.code, ModelRole::Code),
                 reasoning: to_entry(parsed.models.reasoning, ModelRole::Reasoning),
                 vision: to_entry(parsed.models.vision, ModelRole::Vision),
+                extra,
             },
         })
     }

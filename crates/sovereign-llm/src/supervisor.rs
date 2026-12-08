@@ -88,6 +88,8 @@ impl LlamaServerSupervisor {
             "--port".to_owned(),
             port.to_string(),
             "--jinja".to_owned(),
+            "--reasoning-format".to_owned(),
+            "deepseek".to_owned(),
             "--parallel".to_owned(),
             self.config.parallel_slots.to_string(),
             "-ngl".to_owned(),

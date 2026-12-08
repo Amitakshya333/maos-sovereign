@@ -77,6 +77,7 @@ export interface ChatThreadMessage {
   sender: 'user' | 'bot' | 'error';
   botId: string;
   text: string;
+  thinking?: string;
   toolCalls: ToolCallItem[];
   approvals: ApprovalItem[];
   artifacts: ArtifactItem[];
@@ -174,6 +175,14 @@ export interface ConfiguredModelInfo {
   has_mmproj: boolean;
   resident: boolean;
   size_bytes: number | null;
+  supports_thinking?: boolean;
+}
+
+export interface LoadModelResponse {
+  ok: boolean;
+  model: ConfiguredModelInfo;
+  model_resident: string | null;
+  model_role: ModelRole | null;
 }
 
 export interface ModelsResponse {

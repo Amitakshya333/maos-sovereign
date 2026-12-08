@@ -59,6 +59,7 @@ fn sample_registry(base: &Path) -> ModelRegistry {
             mmproj_path: None,
             mmproj_size_bytes: None,
             mmproj_sha256: None,
+            supports_thinking: false,
         }),
         reasoning: None,
         vision: Some(ModelEntry {
@@ -70,7 +71,9 @@ fn sample_registry(base: &Path) -> ModelRegistry {
             mmproj_path: Some(base.join("mmproj.gguf")),
             mmproj_size_bytes: None,
             mmproj_sha256: None,
+            supports_thinking: false,
         }),
+        extra: Vec::new(),
     }
 }
 
@@ -858,6 +861,7 @@ async fn reasoning_model_routes_docs_summaries_and_unattached_kb_with_at_most_on
         mmproj_path: None,
         mmproj_size_bytes: None,
         mmproj_sha256: None,
+        supports_thinking: false,
     });
 
     // Summary/deliverable prompts stay on Reasoning even if they mention "formula" or "script",
@@ -1276,9 +1280,11 @@ async fn supervisor_early_process_exit_returns_unavailable() {
                 mmproj_path: None,
                 mmproj_size_bytes: None,
                 mmproj_sha256: None,
+                supports_thinking: false,
             }),
             reasoning: None,
             vision: None,
+            extra: Vec::new(),
         },
     };
     let sup = LlamaServerSupervisor::new(cfg.clone());
@@ -1287,4 +1293,49 @@ async fn supervisor_early_process_exit_returns_unavailable() {
         .await
         .expect_err("early-exiting llama-server binary must report Unavailable");
     assert!(matches!(err, SovereignError::Unavailable(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn extra_gemma4_model_supports_thinking_request_and_sse_streaming() {
+    let toml_cfg = r#"
+[[models.extra]]
+id = "gemma4:e2b"
+role = "reasoning"
+model_path = "gemma4.gguf"
+"#;
+    let parsed = LlmRuntimeConfig::from_toml_str(toml_cfg, Path::new("."), None).unwrap();
+    let entry = parsed.registry.resolve_by_id("gemma4:e2b").unwrap();
+    assert!(entry.supports_thinking);
+    assert_eq!(entry.role, ModelRole::Reasoning);
+
+    let opts = CompletionOptions {
+        enable_thinking: Some(true),
+        ..CompletionOptions::default()
+    };
+    let body = OpenAiCompatClient::build_request_body(
+        "gemma4:e2b",
+        &[ChatMessage::new(ChatRole::User, "Hello")],
+        &opts,
+        true,
+    );
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+
+    let mut asm = OpenAiSseAssembler::default();
+    let (tok1, think1) = asm
+        .push_payload_with_thinking(r#"{"choices":[{"delta":{"reasoning_content":"Step 1."}}]}"#)
+        .unwrap();
+    assert_eq!(tok1, None);
+    assert_eq!(think1.as_deref(), Some("Step 1."));
+    let (tok2, think2) = asm
+        .push_payload_with_thinking(r#"{"choices":[{"delta":{"content":"Answer."}}]}"#)
+        .unwrap();
+    assert_eq!(tok2.as_deref(), Some("Answer."));
+    assert_eq!(think2, None);
+
+    let coord = GpuCoordinator::new(parsed.registry.clone(), Arc::new(MockBackend::new(0)));
+    let loaded = coord.load_model("gemma4:e2b").await.unwrap();
+    assert_eq!(loaded.id, "gemma4:e2b");
+    assert!(loaded.supports_thinking);
+    assert!(loaded.resident);
+    assert_eq!(coord.status().model_resident.as_deref(), Some("gemma4:e2b"));
 }

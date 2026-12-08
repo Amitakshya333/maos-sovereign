@@ -908,6 +908,52 @@
   line-height: 1.4;
 }
 
+.ring-composer-box {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card, 12px);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+
+.ring-composer-box:focus-within {
+  border-color: var(--border-bright);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus-ring) 20%, transparent);
+}
+
+.ring-composer-textarea,
+.ring-composer-textarea:focus {
+  width: 100%;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 9px 12px 6px;
+  color: var(--text);
+  resize: vertical;
+}
+
+.ring-composer-box.compact .ring-composer-textarea {
+  padding: 7px 10px 4px;
+  min-height: 32px;
+}
+
+.ring-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-inset);
+}
+
+.ring-composer-box.compact .ring-composer-footer {
+  padding: 4px 6px;
+}
+
 .ring-steer-bar {
   display: flex;
   gap: 8px;

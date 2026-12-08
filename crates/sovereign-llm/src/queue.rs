@@ -30,12 +30,16 @@ pub struct ConfiguredModelInfo {
     pub has_mmproj: bool,
     pub resident: bool,
     pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub supports_thinking: bool,
 }
 
 struct QueuedJob {
     priority: JobPriority,
     seq: u64,
     role: ModelRole,
+    model_id: Option<String>,
+    load_only: bool,
     messages: Vec<ChatMessage>,
     opts: CompletionOptions,
     stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
@@ -111,22 +115,19 @@ impl GpuCoordinator {
             Ok(guard) => (guard.resident_model.clone(), guard.resident_role),
             Err(_) => (None, None),
         };
-        [
-            &self.registry.reasoning,
-            &self.registry.code,
-            &self.registry.vision,
-        ]
-        .into_iter()
-        .flatten()
-        .map(|entry| ConfiguredModelInfo {
-            id: entry.id.clone(),
-            role: entry.role,
-            has_mmproj: entry.mmproj_path.is_some(),
-            resident: resident_role == Some(entry.role)
-                && resident_model.as_deref() == Some(entry.id.as_str()),
-            size_bytes: entry.size_bytes,
-        })
-        .collect()
+        self.registry
+            .all_entries()
+            .into_iter()
+            .map(|entry| ConfiguredModelInfo {
+                id: entry.id.clone(),
+                role: entry.role,
+                has_mmproj: entry.mmproj_path.is_some(),
+                resident: resident_role == Some(entry.role)
+                    && resident_model.as_deref() == Some(entry.id.as_str()),
+                size_bytes: entry.size_bytes,
+                supports_thinking: entry.supports_thinking,
+            })
+            .collect()
     }
 
     pub fn status(&self) -> GpuStatusSnapshot {
@@ -159,7 +160,8 @@ impl GpuCoordinator {
         messages: Vec<ChatMessage>,
         opts: CompletionOptions,
     ) -> Result<CompletionResponse> {
-        self.submit(role, priority, messages, opts, None).await
+        self.submit_inner(role, None, false, priority, messages, opts, None)
+            .await
     }
 
     pub async fn stream_complete(
@@ -170,12 +172,66 @@ impl GpuCoordinator {
         opts: CompletionOptions,
         tx: mpsc::UnboundedSender<StreamChunk>,
     ) -> Result<CompletionResponse> {
-        self.submit(role, priority, messages, opts, Some(tx)).await
+        self.submit_inner(role, None, false, priority, messages, opts, Some(tx))
+            .await
     }
 
-    async fn submit(
+    pub async fn stream_complete_for_model(
         &self,
         role: ModelRole,
+        model_id: Option<&str>,
+        priority: JobPriority,
+        messages: Vec<ChatMessage>,
+        opts: CompletionOptions,
+        tx: mpsc::UnboundedSender<StreamChunk>,
+    ) -> Result<CompletionResponse> {
+        self.submit_inner(
+            role,
+            model_id.map(str::to_owned),
+            false,
+            priority,
+            messages,
+            opts,
+            Some(tx),
+        )
+        .await
+    }
+
+    /// Preload an explicit configured model (`id`) into the single-worker `llama-server` supervisor.
+    pub async fn load_model(&self, model_id: &str) -> Result<ConfiguredModelInfo> {
+        let trimmed = model_id.trim();
+        let entry = self.registry.resolve_by_id(trimmed)?.clone();
+        let _ = self
+            .submit_inner(
+                entry.role,
+                Some(entry.id.clone()),
+                true,
+                JobPriority::Interactive,
+                Vec::new(),
+                CompletionOptions::default(),
+                None,
+            )
+            .await?;
+        Ok(self
+            .configured_models()
+            .into_iter()
+            .find(|m| m.id == entry.id)
+            .unwrap_or(ConfiguredModelInfo {
+                id: entry.id,
+                role: entry.role,
+                has_mmproj: entry.mmproj_path.is_some(),
+                resident: true,
+                size_bytes: entry.size_bytes,
+                supports_thinking: entry.supports_thinking,
+            }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_inner(
+        &self,
+        role: ModelRole,
+        model_id: Option<String>,
+        load_only: bool,
         priority: JobPriority,
         messages: Vec<ChatMessage>,
         opts: CompletionOptions,
@@ -198,6 +254,8 @@ impl GpuCoordinator {
                 priority,
                 seq,
                 role,
+                model_id,
+                load_only,
                 messages,
                 opts,
                 stream_tx,
@@ -276,13 +334,18 @@ async fn run_worker_loop(
             continue;
         };
 
-        let result = match registry.resolve(job.role).cloned() {
+        let resolved = match job.model_id.as_deref() {
+            Some(id) => registry.resolve_by_id(id).cloned(),
+            None => registry.resolve(job.role).cloned(),
+        };
+        let result = match resolved {
             Ok(entry) => {
                 if let Ok(mut guard) = state.lock() {
                     guard.resident_model = Some(entry.id.clone());
                     guard.resident_role = Some(entry.role);
                 }
 
+                let load_only = job.load_only;
                 let messages = job.messages;
                 let opts = job.opts;
                 let stream_tx = job.stream_tx;
@@ -297,9 +360,17 @@ async fn run_worker_loop(
                         Err(SovereignError::Timeout("GPU job cancelled by caller".into()))
                     }
                     res = async move {
-                        match stream_tx {
-                            Some(tx) => backend_ref.stream_complete(&entry_clone, &messages, &opts, Some(tx)).await,
-                            None => backend_ref.complete(&entry_clone, &messages, &opts).await,
+                        if load_only {
+                            backend_ref.ensure_loaded(&entry_clone).await?;
+                            Ok(CompletionResponse {
+                                model: entry_clone.id.clone(),
+                                ..CompletionResponse::default()
+                            })
+                        } else {
+                            match stream_tx {
+                                Some(tx) => backend_ref.stream_complete(&entry_clone, &messages, &opts, Some(tx)).await,
+                                None => backend_ref.complete(&entry_clone, &messages, &opts).await,
+                            }
                         }
                     } => {
                         sync_resident_info(backend.as_ref(), &state, res.is_err()).await;

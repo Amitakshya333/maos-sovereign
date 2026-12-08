@@ -2,7 +2,9 @@
 // thinking + redacted tool feed, approval dialogs, Markdown/preview done card, drawer toggle, and Steer/Stop.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchNetmon } from '../api/client';
+import { ComposerModelControls } from '../components/ComposerModelControls';
 import { selfCheckMarkdownText } from '../components/MarkdownText';
+import { useModelSelector } from './useModelSelector';
 import { ApprovalCard, selfCheckEmailSendGate } from './ApprovalCard';
 import { DelegationTree } from './DelegationTree';
 import { DoneCard } from './DoneCard';
@@ -43,6 +45,7 @@ const STATUS_WORD: Record<RingVisualState, string> = {
 export function RingOverlay() {
   const run = useRingRun();
   const { state, visual } = run;
+  const modelSel = useModelSelector();
   const [instruction, setInstruction] = useState('');
   const [steerNote, setSteerNote] = useState('');
   const [lastPrompt, setLastPrompt] = useState('');
@@ -277,7 +280,12 @@ export function RingOverlay() {
     setLastPrompt(text);
     setInstruction('');
     setHint(null);
-    void run.start(text, { client: 'overlay', thread_id });
+    void run.start(text, {
+      client: 'overlay',
+      thread_id,
+      model_id: modelSel.selectedModelId ?? undefined,
+      enable_thinking: modelSel.enableThinking,
+    });
   };
 
   const handleSteer = (e?: React.FormEvent) => {
@@ -292,7 +300,12 @@ export function RingOverlay() {
     if (!promptText.trim() || active || run.busy) return;
     const thread_id = state.thread_id ?? undefined;
     run.reset();
-    void run.start(promptText, { client: 'overlay', thread_id });
+    void run.start(promptText, {
+      client: 'overlay',
+      thread_id,
+      model_id: modelSel.selectedModelId ?? undefined,
+      enable_thinking: modelSel.enableThinking,
+    });
   };
 
   const opaque = new URLSearchParams(window.location.search).has('opaque');
@@ -564,12 +577,12 @@ export function RingOverlay() {
           </button>
         </form>
       ) : (
-        <form onSubmit={handleSend} className="ring-input-row">
+        <form onSubmit={handleSend} className="ring-composer-box compact">
           <textarea
             aria-label="Ask Ring"
             ref={inputRef}
             rows={1}
-            className="ring-textarea"
+            className="ring-textarea ring-composer-textarea"
             value={instruction}
             onChange={(e) => setInstruction(e.target.value)}
             onKeyDown={(e) => {
@@ -583,9 +596,23 @@ export function RingOverlay() {
             }}
             placeholder={state.thread_id ? 'Follow up in this thread… (Shift+Enter for newline)' : 'Ask Ring…'}
           />
-          <button type="submit" disabled={run.busy || !instruction.trim()} className="ring-btn ring-btn-primary">
-            Send
-          </button>
+          <div className="ring-composer-footer">
+            <ComposerModelControls
+              compact
+              models={modelSel.models}
+              modelResident={modelSel.modelResident}
+              selectedModelId={modelSel.selectedModelId}
+              loadingModelId={modelSel.loadingModelId}
+              enableThinking={modelSel.enableThinking}
+              onSelectModel={(id) => void modelSel.selectModel(id)}
+              onToggleThinking={() => void modelSel.toggleThinking()}
+              disabled={run.busy}
+              modelError={modelSel.modelError}
+            />
+            <button type="submit" disabled={run.busy || !instruction.trim()} className="ring-btn ring-btn-primary">
+              Send
+            </button>
+          </div>
         </form>
       )}
     </section>

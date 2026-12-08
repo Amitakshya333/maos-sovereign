@@ -270,6 +270,7 @@ pub fn build_router(state: AppState) -> Router {
     let api_protected = Router::new()
         .route("/status", get(get_status))
         .route("/models", get(get_models))
+        .route("/models/load", post(post_models_load))
         .route("/bots", get(get_bots))
         .route("/kb/status", get(get_kb_status))
         .route("/kb/search", get(get_kb_search))
@@ -799,6 +800,51 @@ async fn get_models(State(state): State<AppState>) -> Json<ModelsResponse> {
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct LoadModelBody {
+    model_id: String,
+}
+
+async fn post_models_load(
+    State(state): State<AppState>,
+    Json(body): Json<LoadModelBody>,
+) -> Response {
+    let model_id = body.model_id.trim().to_owned();
+    if model_id.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "model_id must not be empty");
+    }
+    let Some(ref gpu) = state.gpu else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "Local GPU runtime is not configured in sovereign.toml".to_owned(),
+            }),
+        )
+            .into_response();
+    };
+    match gpu.load_model(&model_id).await {
+        Ok(model) => {
+            let status = gpu.status();
+            Json(serde_json::json!({
+                "ok": true,
+                "model": model,
+                "model_resident": status.model_resident,
+                "model_role": status.model_role.map(model_role_label),
+            }))
+            .into_response()
+        }
+        Err(SovereignError::Unavailable(msg)) => {
+            let status = if msg.contains("is not configured in sovereign.toml") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (status, Json(ErrorBody { error: msg })).into_response()
+        }
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 async fn get_kb_status(State(state): State<AppState>) -> Response {
     let kb = Arc::clone(&state.kb);
     let kb_mode = state.config.kb_mode();
@@ -1046,6 +1092,10 @@ struct ChatRequestBody {
     message: String,
     #[serde(default)]
     attachments: Vec<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    enable_thinking: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1077,6 +1127,9 @@ fn single_error_sse(code: &str, message: &str) -> Response {
 
 fn agent_event_to_sse(ev: AgentEvent) -> Event {
     match ev {
+        AgentEvent::Thinking { delta } => Event::default()
+            .event("thinking")
+            .data(serde_json::json!({ "delta": delta }).to_string()),
         AgentEvent::Token { delta } => Event::default()
             .event("token")
             .data(serde_json::json!({ "delta": delta }).to_string()),
@@ -1147,6 +1200,13 @@ async fn post_chat(State(state): State<AppState>, Json(body): Json<ChatRequestBo
         .context_size
         .saturating_sub(run_cfg.max_response_tokens as usize)
         .max(1024);
+    run_cfg.model_id = body
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    run_cfg.enable_thinking = body.enable_thinking;
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancelSignal::new();

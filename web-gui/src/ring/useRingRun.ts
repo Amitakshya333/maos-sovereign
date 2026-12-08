@@ -214,7 +214,15 @@ export function useRingRun() {
   );
 
   const start = useCallback(
-    async (prompt: string, opts?: { thread_id?: string; client?: 'overlay' | 'gui' }) => {
+    async (
+      prompt: string,
+      opts?: {
+        thread_id?: string;
+        client?: 'overlay' | 'gui';
+        model_id?: string | null;
+        enable_thinking?: boolean;
+      },
+    ) => {
       const text = prompt.trim();
       if (!text || busy) return null;
       const key = opts?.thread_id ?? activeKeyRef.current ?? '__default__';
@@ -229,6 +237,8 @@ export function useRingRun() {
           prompt: text,
           client: opts?.client ?? 'overlay',
           ...(opts?.thread_id ? { thread_id: opts.thread_id } : {}),
+          ...(opts?.model_id ? { model_id: opts.model_id } : {}),
+          ...(opts?.enable_thinking ? { enable_thinking: true } : {}),
         });
         const resolvedKey = res.thread_id ?? opts?.thread_id ?? res.run_id;
         activeKeyRef.current = resolvedKey;

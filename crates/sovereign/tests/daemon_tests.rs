@@ -517,9 +517,11 @@ async fn daemon_status_reflects_live_gpu_coordinator_residency_and_role() {
             mmproj_path: None,
             mmproj_size_bytes: None,
             mmproj_sha256: None,
+            supports_thinking: false,
         }),
         reasoning: None,
         vision: None,
+        extra: Vec::new(),
     };
     let backend = Arc::new(MockStatusBackend::default());
     let gpu = GpuCoordinator::new(registry, backend);
@@ -1266,6 +1268,7 @@ async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
             mmproj_path: None,
             mmproj_size_bytes: None,
             mmproj_sha256: None,
+            supports_thinking: false,
         }),
         code: Some(ModelEntry {
             id: "test-coder-7b".into(),
@@ -1276,8 +1279,10 @@ async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
             mmproj_path: None,
             mmproj_size_bytes: None,
             mmproj_sha256: None,
+            supports_thinking: false,
         }),
         vision: None,
+        extra: Vec::new(),
     };
     let gpu = GpuCoordinator::new(registry, Arc::new(StaticModelBackend));
 
@@ -1675,5 +1680,77 @@ async fn kb_search_respects_optional_scope_filter_via_http() {
         .unwrap()
         .contains("beta_scope_marker"));
 
+    handle.abort();
+}
+
+#[tokio::test]
+async fn post_models_load_switches_to_extra_thinking_model() {
+    let registry = ModelRegistry {
+        code: Some(ModelEntry {
+            id: "qwen2.5-coder-7b".to_owned(),
+            role: ModelRole::Code,
+            model_path: PathBuf::from("mock-coder.gguf"),
+            size_bytes: None,
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+            supports_thinking: false,
+        }),
+        reasoning: None,
+        vision: None,
+        extra: vec![ModelEntry {
+            id: "gemma4:e2b".to_owned(),
+            role: ModelRole::Reasoning,
+            model_path: PathBuf::from("mock-gemma4.gguf"),
+            size_bytes: Some(3_502_493_472),
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+            supports_thinking: true,
+        }],
+    };
+    let gpu = GpuCoordinator::new(registry, Arc::new(MockStatusBackend::default()));
+    let (_tmp, base, token, handle) =
+        spawn_test_daemon_with_gpu("models_load", false, false, Some(Arc::clone(&gpu))).await;
+    let client = reqwest::Client::new();
+
+    let listed: serde_json::Value = client
+        .get(format!("{base}/api/models"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let models = listed["models"].as_array().unwrap();
+    let gemma = models.iter().find(|m| m["id"] == "gemma4:e2b").unwrap();
+    assert_eq!(gemma["supports_thinking"], true);
+
+    let load_resp = client
+        .post(format!("{base}/api/models/load"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "model_id": "gemma4:e2b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(load_resp.status(), reqwest::StatusCode::OK);
+    let load_json: serde_json::Value = load_resp.json().await.unwrap();
+    assert_eq!(load_json["ok"], true);
+    assert_eq!(load_json["model_resident"], "gemma4:e2b");
+    assert_eq!(load_json["model"]["supports_thinking"], true);
+
+    let bad_resp = client
+        .post(format!("{base}/api/models/load"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "model_id": "nonexistent-model" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    gpu.shutdown().await;
     handle.abort();
 }

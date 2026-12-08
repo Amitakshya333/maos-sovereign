@@ -72,7 +72,12 @@ interface SessionContextValue {
   setChatDraft: React.Dispatch<React.SetStateAction<string>>;
   chatAttachments: string[];
   setChatAttachments: React.Dispatch<React.SetStateAction<string[]>>;
-  sendChatMessage: (botId: string, prompt: string, attachments: string[]) => Promise<void>;
+  sendChatMessage: (
+    botId: string,
+    prompt: string,
+    attachments: string[],
+    modelOptions?: { model_id?: string | null; enable_thinking?: boolean },
+  ) => Promise<void>;
   stopChatRun: () => void;
   decideApproval: (aprId: string, allow: boolean) => Promise<void>;
 
@@ -462,7 +467,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const sendChatMessage = useCallback(
-    async (botId: string, rawPrompt: string, attached: string[]) => {
+    async (
+      botId: string,
+      rawPrompt: string,
+      attached: string[],
+      modelOptions?: { model_id?: string | null; enable_thinking?: boolean },
+    ) => {
       const prompt = rawPrompt.trim();
       if (!prompt || chatSending) return;
 
@@ -526,6 +536,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           prompt,
           attached,
           {
+            onThinking: (delta) => {
+              updateBotMessage(botId, botMsgId, (m) => ({
+                ...m,
+                thinking: (m.thinking ?? '') + delta,
+              }));
+            },
             onToken: (delta) => {
               updateBotMessage(botId, botMsgId, (m) => ({
                 ...m,
@@ -678,6 +694,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             },
           },
           controller.signal,
+          modelOptions,
         );
       } catch (err) {
         const aborted = err instanceof DOMException && err.name === 'AbortError';
