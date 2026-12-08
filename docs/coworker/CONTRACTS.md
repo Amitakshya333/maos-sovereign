@@ -1,6 +1,6 @@
 # MAOS Coworker Contracts (CW-00 Frozen Specification)
 
-Status: **CW-00 Frozen Draft (awaiting Claude approval)**  
+Status: **CW-00 Frozen Specification (Approved with Amendments A1–A5)**  
 Extends: `docs/ring/CONTRACTS.md` (C1–C12) additively. Existing `/api/chat` and Ring C1–C12 routes, request shapes, and SSE events remain untouched.
 
 > **Change rule:** Once Claude approves this document (`CONTRACTS APPROVED`), changing any frozen wire format, table column, config key, or endpoint requires a written ruling from Claude + `lead`.
@@ -209,20 +209,22 @@ CREATE TABLE IF NOT EXISTS ring_users (
 ```
 
 #### `ring_thread_docs`
-Supports P3.3 thread document reuse without re-scanning disk unless `(vpath, sha256)` changes:
+Supports P3.3 thread document reuse without re-scanning disk unless `(vpath, sha256)` changes. `extracted_text` is capped at `200000` chars per row (`char_count` records the full un-truncated character length, and `truncated = 1` when capped). Thread docs originating from a tainted read stay tainted (`tainted = 1`):
 ```sql
 CREATE TABLE IF NOT EXISTS ring_thread_docs (
-  doc_handle    TEXT PRIMARY KEY,           -- "td_" + 12 hex
-  thread_id     TEXT NOT NULL,
-  user_id       TEXT NOT NULL,
-  vpath         TEXT NOT NULL,
-  name          TEXT NOT NULL,
-  kind          TEXT NOT NULL,
-  role          TEXT NOT NULL,              -- read | produced
-  sha256        TEXT NOT NULL,
-  extracted_text TEXT NOT NULL DEFAULT '',
-  char_count    INTEGER NOT NULL DEFAULT 0,
-  created_at    TEXT NOT NULL,
+  doc_handle     TEXT PRIMARY KEY,          -- "td_" + 12 hex
+  thread_id      TEXT NOT NULL,
+  user_id        TEXT NOT NULL,
+  vpath          TEXT NOT NULL,
+  name           TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  role           TEXT NOT NULL,             -- read | produced
+  sha256         TEXT NOT NULL,
+  extracted_text TEXT NOT NULL DEFAULT '',  -- capped at 200000 chars
+  char_count     INTEGER NOT NULL DEFAULT 0, -- full un-truncated character count
+  truncated      INTEGER NOT NULL DEFAULT 0, -- 1 if extracted_text was capped at 200000 chars
+  tainted        INTEGER NOT NULL DEFAULT 0, -- 1 if source read carried taint
+  created_at     TEXT NOT NULL,
   UNIQUE (thread_id, vpath, sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_ring_thread_docs_thread
@@ -272,7 +274,7 @@ CREATE INDEX IF NOT EXISTS idx_ring_inbox_tab
 
 ### 2.2 `vault/raw.sqlite` (`sovereign-vault`)
 
-Every queryable row in `vault/raw.sqlite` and `kb_facts` carries `scope`, `labels_json`, and `clearance_level` (integer `0=public`, `1=internal`, `2=confidential`, `3=restricted`) plus `required_packs_json` so filtering happens strictly inside SQL `WHERE` clauses before ranking or aggregation.
+Every queryable row in `vault/raw.sqlite` and `kb_facts` carries `scope`, `labels_json`, and `clearance_level` (integer `0=public`, `1=internal`, `2=confidential`, `3=restricted`) so filtering happens strictly inside SQL `WHERE` clauses before ranking or aggregation. (`labels_json` plus the active pack definitions are the sole label mechanism.)
 
 #### `vault_sources`
 ```sql
@@ -411,6 +413,51 @@ CREATE INDEX IF NOT EXISTS idx_kb_facts_subject_time
   ON kb_facts(subject, valid_from, valid_to, scope, clearance_level);
 ```
 
+#### `vault_notes` and `vault_links` (Vault Index)
+Every `/api/vault/{tree,note,backlinks,tags,graph,calendar}` endpoint MUST query `vault_notes` and `vault_links` with the `Caller` SQL `WHERE` filter (never unfiltered disk walks). Backlinks from notes the caller is not cleared to view MUST NOT appear — not even as a count.
+```sql
+CREATE TABLE IF NOT EXISTS vault_notes (
+  path            TEXT PRIMARY KEY,         -- "<scope>/<rel>.md"
+  scope           TEXT NOT NULL,
+  labels_json     TEXT NOT NULL DEFAULT '[]',
+  clearance_level INTEGER NOT NULL DEFAULT 1,
+  title           TEXT NOT NULL,
+  note_kind       TEXT NOT NULL,            -- daily | entity | weekly | monthly
+  date            TEXT,                     -- "YYYY-MM-DD" when applicable, else NULL
+  sha256          TEXT NOT NULL,
+  updated_at      TEXT NOT NULL             -- RFC 3339 UTC
+);
+CREATE INDEX IF NOT EXISTS idx_vault_notes_scope_kind_date
+  ON vault_notes(scope, clearance_level, note_kind, date);
+
+CREATE TABLE IF NOT EXISTS vault_links (
+  src_path TEXT NOT NULL REFERENCES vault_notes(path) ON DELETE CASCADE,
+  dst_path TEXT NOT NULL,
+  kind     TEXT NOT NULL,                   -- wikilink | tag | entity
+  PRIMARY KEY (src_path, dst_path, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_vault_links_dst
+  ON vault_links(dst_path);
+```
+
+---
+
+### 2.3 `kb.sqlite` Additions (`sovereign-kb`; Additive Migration)
+
+Additive columns added to `docs` and `chunks` so existing KB records default to the caller/workstation private scope (`'private:local:admin'` or configured workstation scope):
+```sql
+ALTER TABLE docs ADD COLUMN scope TEXT NOT NULL DEFAULT 'private:local:admin';
+ALTER TABLE docs ADD COLUMN labels_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE docs ADD COLUMN clearance_level INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_docs_scope_clearance ON docs(scope, clearance_level);
+
+ALTER TABLE chunks ADD COLUMN scope TEXT NOT NULL DEFAULT 'private:local:admin';
+ALTER TABLE chunks ADD COLUMN labels_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE chunks ADD COLUMN clearance_level INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_chunks_scope_clearance ON chunks(scope, clearance_level);
+```
+**Query invariant:** Both FTS5 `MATCH` queries (joining `chunks_fts` -> `chunks`/`docs`) and vector similarity search (joining `vectors` -> `chunks`/`docs`) MUST join through these columns and apply the full `Caller` SQL `WHERE` predicate (`scope`, `clearance_level`, `labels_json`) **before** `ORDER BY rank` / cosine score sorting / `LIMIT`.
+
 ---
 
 ## 3. Discovery Schemas
@@ -536,7 +583,7 @@ pub struct Caller {
   - `2` = `"confidential"`
   - `3` = `"restricted"`
 - A caller's maximum numeric clearance `max_clearance_level(&caller.clearances)` gates `row.clearance_level <= caller_level`.
-- **Label packs:** additional clearance tags (e.g., `"pii"`, `"finance"`, `"hr"`, `"health"`, `"export-control"`). Every label in `row.labels_json` whose pack specifies a required label must be present in `caller.clearances`.
+- **Label packs:** additional clearance tags (e.g., `"pii"`, `"finance"`, `"hr"`, `"health"`, `"export-control"`). Every label in `row.labels_json` whose pack specifies a `required_clearance` requires that clearance in `caller.clearances`. **Fail-closed rule:** any label on a row with no matching loaded pack definition is treated as requiring a clearance with the exact same name as that label.
 - **Scope membership:** `caller.groups` must match `row.scope` (or `row.scope == format!("private:{}", caller.user_id)`, or `"*"` / `"admin"` in `caller.groups` for workstation mode / admin).
 - **SQL invariant:** Access filtering MUST execute inside SQL `WHERE` clauses BEFORE `LIMIT`, ranking, FTS match scoring, or vector scoring.
 
@@ -560,23 +607,30 @@ regex = "(?i)\\b(ssn|aadhaar|pan|passport)[-: ]*[A-Z0-9]{4,}"
 
 All endpoints live under `/api`, require `Authorization: Bearer <token>`, pass Host/Origin checks, resolve `Caller` from the Bearer token (`ring_users` lookup in org mode; admin workstation `Caller` for daemon token), and return JSON errors in `{"error": "<code>: <message>"}`.
 
+**Admin-only mutations:** The following endpoints require an admin `Caller` (`"*"` or `"admin"` in `caller.groups`) and MUST return `403 {"error": "forbidden: admin required"}` otherwise:
+- `POST /api/vault/sources` (`location` for directory sources MUST be an existing directory on disk and MUST be canonicalized before storing; reject invalid paths with `400 {"error": "invalid_input: ..."}`)
+- `DELETE /api/vault/sources/{id}`
+- `POST /api/vault/digest/run`
+- `POST /api/vault/export` (`dest_dir` MUST resolve within configured `vault.export_root`, default `"<data_dir>/vault/exports"`; reject any path outside it with `400 {"error": "export_path_outside_root: ..."}`)
+- `POST /api/discovery/confirm`
+
 ### 5.1 `/api/vault/*`
 | Method & Path | Request / Query | Response Shape |
 |---|---|---|
 | `GET /api/vault/sources` | — | `{ "sources": [{ "source_id", "kind", "location", "scope", "labels", "clearance", "retention_days", "enabled", "last_polled_at" }] }` |
-| `POST /api/vault/sources` | `{ "kind", "location", "scope", "labels"?, "clearance"?, "retention_days"? }` | `201` `{ "source": { ... } }` |
-| `DELETE /api/vault/sources/{id}` | — | `200` `{ "deleted": true, "source_id" }` |
-| `GET /api/vault/tree` | `?scope=...` | `{ "scopes": [{ "scope", "nodes": [{ "path", "name", "kind": "dir"\|"note", "updated_at", "children"? }] }] }` |
-| `GET /api/vault/note` | `?path=<scope/rel.md>` | `{ "path", "scope", "frontmatter", "content_md", "links": string[], "backlinks": string[], "tags": string[], "sha256" }` |
-| `GET /api/vault/backlinks` | `?path=<scope/rel.md>` | `{ "path", "backlinks": [{ "source_path", "title", "snippet" }] }` |
-| `GET /api/vault/tags` | `?scope=...` | `{ "tags": [{ "tag", "count", "notes": string[] }] }` |
-| `GET /api/vault/graph` | `?scope=...` | `{ "nodes": [{ "id", "label", "scope", "kind", "degree" }], "edges": [{ "source", "target", "kind" }] }` |
-| `GET /api/vault/calendar` | `?month=YYYY-MM&scope=...` | `{ "month", "days": [{ "date", "path", "scope", "anomaly_count" }] }` |
+| `POST /api/vault/sources` | `{ "kind", "location", "scope", "labels"?, "clearance"?, "retention_days"? }` | `201` `{ "source": { ... } }` (admin only; `location` existing dir, canonicalized) |
+| `DELETE /api/vault/sources/{id}` | — | `200` `{ "deleted": true, "source_id" }` (admin only) |
+| `GET /api/vault/tree` | `?scope=...` | `{ "scopes": [{ "scope", "nodes": [{ "path", "name", "kind", "updated_at", "children"? }] }] }` (SQL `vault_notes` filtered by `Caller`) |
+| `GET /api/vault/note` | `?path=<scope/rel.md>` | `{ "path", "scope", "frontmatter", "content_md", "links": string[], "backlinks": string[], "tags": string[], "sha256" }` (`vault_notes` + `vault_links` filtered by `Caller`; uncleared backlinks omitted completely) |
+| `GET /api/vault/backlinks` | `?path=<scope/rel.md>` | `{ "path", "backlinks": [{ "source_path", "title", "snippet" }] }` (`vault_links` joined to `vault_notes` with `Caller` filter; hidden notes never counted) |
+| `GET /api/vault/tags` | `?scope=...` | `{ "tags": [{ "tag", "count", "notes": string[] }] }` (SQL `vault_notes` filtered by `Caller`) |
+| `GET /api/vault/graph` | `?scope=...` | `{ "nodes": [{ "id", "label", "scope", "kind", "degree" }], "edges": [{ "source", "target", "kind" }] }` (`vault_notes` + `vault_links` filtered by `Caller`) |
+| `GET /api/vault/calendar` | `?month=YYYY-MM&scope=...` | `{ "month", "days": [{ "date", "path", "scope", "anomaly_count" }] }` (SQL `vault_notes` filtered by `Caller`) |
 | `GET /api/vault/search` | `?q=...&scope=...&limit=20` | `{ "hits": [{ "doc_id", "title", "path", "scope", "snippet", "score" }] }` |
 | `POST /api/vault/series/query` | `{ "entity"?, "metric"?, "scope"?, "from_ts"?, "to_ts"?, "agg"?: "raw"\|"hourly", "limit"?: number }` | `{ "rows": [{ "entity", "metric", "ts", "val", "min"?, "max"?, "avg"?, "n"?, "unit", "scope" }] }` |
 | `POST /api/vault/facts/query` | `{ "subject", "as_of"?, "predicate"?, "scope"? }` | `{ "facts": [{ "id", "subject", "predicate", "object", "unit", "valid_from", "valid_to", "source_kind", "source_id", "scope" }] }` |
-| `POST /api/vault/digest/run` | `{ "scope"?, "date"? }` | `202`/`200` `{ "digests_written": number, "notes": string[] }` |
-| `POST /api/vault/export` | `{ "scope", "dest_dir" }` | `200` `{ "exported_files": number, "scope", "dest_dir" }` (fails `403` unless admin opted in for `scope` & caller cleared) |
+| `POST /api/vault/digest/run` | `{ "scope"?, "date"? }` | `202`/`200` `{ "digests_written": number, "notes": string[] }` (admin only) |
+| `POST /api/vault/export` | `{ "scope", "dest_dir" }` | `200` `{ "exported_files": number, "scope", "dest_dir" }` (admin only; `403` unless admin opted in for `scope` & caller cleared; `400 export_path_outside_root` if outside `vault.export_root`) |
 
 ### 5.2 `/api/discovery/*`
 | Method & Path | Request / Query | Response Shape |
@@ -584,7 +638,7 @@ All endpoints live under `/api`, require `Authorization: Bearer <token>`, pass H
 | `GET /api/discovery/status` | — | `{ "has_domain": bool, "confirmed": bool, "sources_profiled": number, "domain": DomainModel\|null }` |
 | `POST /api/discovery/profile` | `{ "source_id"? }` | `{ "profiles": [SourceProfile] }` |
 | `POST /api/discovery/draft` | `{ "source_ids"? }` | `{ "draft": DomainModel, "validation_warnings": string[] }` |
-| `POST /api/discovery/confirm` | `{ "domain": DomainModel }` | `{ "confirmed": true, "confirmed_at", "coworkers_provisioned": string[] }` |
+| `POST /api/discovery/confirm` | `{ "domain": DomainModel }` | `{ "confirmed": true, "confirmed_at", "coworkers_provisioned": string[] }` (admin only) |
 | `GET /api/discovery/baselines` | `?scope=...&entity=...&since=...` | `{ "anomalies": [{ "entity", "metric", "ts", "val", "baseline_median", "z_score", "kind": "spike"\|"flatline"\|"gap"\|"new_extreme", "scope" }] }` |
 
 ### 5.3 `/api/routines/*`
@@ -645,4 +699,5 @@ poll_interval_secs = 30
 retention_days = 90
 label_packs = ["pii"]
 external_export_scopes = []     # admin opt-in per scope for read-only Markdown export
+export_root = "vault/exports"   # base directory for vault/export destinations (default "<data_dir>/vault/exports")
 ```

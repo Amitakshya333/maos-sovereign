@@ -6,18 +6,18 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 - **Branch:** `cw-00-baseline` (from `main` `bcc8510`)
 - **Worktrees created:** `lead`, `core`, `ui`, `platform` under `C:\maos-sovereign-wt\`
 - **Dependencies:** `crates/sovereign-vault` (`rusqlite`, `sovereign-safety`, optional `rumqttc` behind `mqtt`), `web-gui/package.json` (`d3-force`)
-- **Contracts:** `docs/coworker/CONTRACTS.md` (awaiting Claude `CONTRACTS APPROVED`)
+- **Contracts:** `docs/coworker/CONTRACTS.md` (CONTRACTS APPROVED with amendments A1–A5)
 - **Fixtures:** `eval/coworker/fixtures/{manufacturing,cold_chain,retail}/` (30 days each, 4 seeded anomalies each, `CANARY-A7` / `B7` / `C7`)
 - **Gate script:** `scripts/check-industry-words.ps1`
 
 ## Package Queue
 | ID | Owner | Wave | Depends | Status | Commit |
 |---|---|---|---|---|---|
-| CW-00 | lead | 0 | — | in_review | pending |
-| CW-01 | core | 1 | CW-00 | pending | — |
+| CW-00 | lead | 0 | — | merged | cw-00-baseline |
+| CW-01 | core | 1 | CW-00 | in_progress | — |
 | CW-02 | core | 1 | CW-01 | pending | — |
-| CW-03 | ui | 1/2 | CW-00, CW-02 | pending | — |
-| CW-04 | platform | 1 | CW-00 | pending | — |
+| CW-03 | ui | 1/2 | CW-00, CW-02 | in_progress (mocks) | — |
+| CW-04 | platform | 1 | CW-00 | blocked (waiting fresh agy in tab 4) | — |
 | CW-05 | core | 2 | CW-02 | pending | — |
 | CW-06 | ui | 3 | CW-03, CW-05 | pending | — |
 | CW-07 | platform | 2 | CW-04 | pending | — |
