@@ -9,14 +9,18 @@
 //! the file closed before any write.
 
 use crate::access::DocAccess;
-use crate::db::{NewManifest, NewRecord, NewSeriesPoint, NewSource, SourceRow, VaultDb};
+use crate::db::{
+    insert_record_on, rebuild_hourly_keys_on, upsert_manifest_on, upsert_series_point_on,
+    NewManifest, NewRecord, NewSeriesPoint, NewSource, SourceRow, VaultDb,
+};
 use crate::profile::classify_table;
 use crate::tables::{
     media_type_for_path, normalize_ts, parse_unit_from_header, read_table, Cell, MediaType,
 };
+use crate::AuditSink;
 use sha2::{Digest, Sha256};
-use sovereign_safety::audit::AuditLog;
 use sovereign_types::{Result, SovereignError};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// One poll/scan outcome.
@@ -31,7 +35,8 @@ pub struct PollReport {
     pub errors: Vec<String>,
 }
 
-/// One ingested file outcome (`rows`/`points` are 0 for unchanged files).
+/// One ingested file outcome (`rows`/`points` are 0 for unchanged files;
+/// `points` counts numeric cells written, inserts and overwrites alike).
 #[derive(Debug, Clone)]
 pub struct FileOutcome {
     pub doc_id: String,
@@ -43,15 +48,26 @@ pub struct FileOutcome {
 
 /// Poll a drop folder once: ingest every supported top-level file, move
 /// processed files to `done/`, stamp the source poll time.
-pub fn poll_drop_folder_once(
+pub fn poll_drop_folder_once<A: AuditSink>(
     db: &VaultDb,
     caller: &crate::Caller,
-    audit: Option<&AuditLog>,
+    audit: Option<&A>,
     source: &NewSource,
     drop_dir: &Path,
 ) -> Result<PollReport> {
     let row = ensure_source(db, caller, source)?;
-    let access = source_access(&row);
+    poll_drop_dir_as(db, caller, audit, &row, drop_dir)
+}
+
+/// Poll one drop directory as an already-registered source (no ensure step).
+pub fn poll_drop_dir_as<A: AuditSink>(
+    db: &VaultDb,
+    caller: &crate::Caller,
+    audit: Option<&A>,
+    source: &SourceRow,
+    drop_dir: &Path,
+) -> Result<PollReport> {
+    let access = source_access(source);
     let mut names = sorted_dir_names(drop_dir)?;
     names.retain(|name| name != "done" && !name.starts_with('.'));
     let mut report = PollReport::default();
@@ -67,7 +83,7 @@ pub fn poll_drop_folder_once(
             report.skipped_unsupported += 1;
             continue;
         }
-        match ingest_file(db, caller, audit, &row, &path, &access) {
+        match ingest_file(db, caller, audit, source, &path, &access) {
             Ok(outcome) => {
                 if outcome.changed {
                     report.ingested += 1;
@@ -88,21 +104,31 @@ pub fn poll_drop_folder_once(
             }
         }
     }
-    db.touch_source_poll(&row.source_id)?;
+    db.touch_source_poll(&source.source_id)?;
     Ok(report)
 }
 
 /// Scan a watched folder recursively without modifying it.
-pub fn scan_watched_folder_once(
+pub fn scan_watched_folder_once<A: AuditSink>(
     db: &VaultDb,
     caller: &crate::Caller,
-    audit: Option<&AuditLog>,
+    audit: Option<&A>,
     source: &NewSource,
 ) -> Result<PollReport> {
     let row = ensure_source(db, caller, source)?;
-    let access = source_access(&row);
+    scan_watched_dir_as(db, caller, audit, &row)
+}
+
+/// Scan one registered watched source at its location (no ensure step).
+pub fn scan_watched_dir_as<A: AuditSink>(
+    db: &VaultDb,
+    caller: &crate::Caller,
+    audit: Option<&A>,
+    source: &SourceRow,
+) -> Result<PollReport> {
+    let access = source_access(source);
     let mut report = PollReport::default();
-    let mut stack = vec![PathBuf::from(&row.location)];
+    let mut stack = vec![PathBuf::from(&source.location)];
     while let Some(dir) = stack.pop() {
         for name in sorted_dir_names(&dir)? {
             if name.starts_with('.') {
@@ -124,7 +150,7 @@ pub fn scan_watched_folder_once(
                 report.skipped_unsupported += 1;
                 continue;
             }
-            match ingest_file(db, caller, audit, &row, &path, &access) {
+            match ingest_file(db, caller, audit, source, &path, &access) {
                 Ok(outcome) => {
                     if outcome.changed {
                         report.ingested += 1;
@@ -139,17 +165,18 @@ pub fn scan_watched_folder_once(
             }
         }
     }
-    db.touch_source_poll(&row.source_id)?;
+    db.touch_source_poll(&source.source_id)?;
     Ok(report)
 }
 
 /// Ingest one file under an explicit access label: manifest upsert, then (for
 /// tabular files) one `records` row per table row plus one `series_points`
-/// row per non-null numeric cell. Emits started/ingested/failed audit events.
-pub fn ingest_file(
+/// row per non-null numeric cell, plus affected hourly buckets, all inside
+/// ONE SQLite transaction. Emits started/ingested/failed audit events.
+pub fn ingest_file<A: AuditSink>(
     db: &VaultDb,
     caller: &crate::Caller,
-    audit: Option<&AuditLog>,
+    audit: Option<&A>,
     source: &SourceRow,
     path: &Path,
     access: &DocAccess,
@@ -166,7 +193,7 @@ pub fn ingest_file(
         SovereignError::InvalidInput(format!("unsupported file type: {filename}"))
     })?;
     if let Some(log) = audit {
-        log.append(serde_json::json!({
+        log.append_event(serde_json::json!({
             "kind": "source_file_ingest_started",
             "source_id": source.source_id,
             "filename": filename,
@@ -181,7 +208,7 @@ pub fn ingest_file(
     match outcome {
         Ok((doc_id, rows, points)) => {
             if let Some(log) = audit {
-                log.append(serde_json::json!({
+                log.append_event(serde_json::json!({
                     "kind": "source_file_ingested",
                     "source_id": source.source_id,
                     "doc_id": doc_id,
@@ -204,7 +231,7 @@ pub fn ingest_file(
         }
         Err(IngestOutcome::Unchanged(doc_id)) => {
             if let Some(log) = audit {
-                log.append(serde_json::json!({
+                log.append_event(serde_json::json!({
                     "kind": "source_file_ingested",
                     "source_id": source.source_id,
                     "doc_id": doc_id,
@@ -227,7 +254,7 @@ pub fn ingest_file(
         }
         Err(IngestOutcome::Failed(e)) => {
             if let Some(log) = audit {
-                let _ = log.append(serde_json::json!({
+                let _ = log.append_event(serde_json::json!({
                     "kind": "source_file_ingest_failed",
                     "source_id": source.source_id,
                     "filename": filename,
@@ -263,7 +290,7 @@ fn ingest_file_inner(
     sha256: &str,
     access: &DocAccess,
 ) -> std::result::Result<(String, usize, usize), IngestOutcome> {
-    let source_path = manifest_path(&source.location, path, filename);
+    let source_path = manifest_path(&source.location, path);
     let manifest_access = manifest_access(db, access, media, bytes);
     let manifest = NewManifest {
         source_id: source.source_id.clone(),
@@ -273,70 +300,98 @@ fn ingest_file_inner(
         sha256: sha256.to_owned(),
         size_bytes: bytes.len() as i64,
     };
-    let (doc_id, changed) =
-        db.upsert_manifest(caller, &manifest, &manifest_access, source.retention_days)?;
-    if !changed {
-        return Err(IngestOutcome::Unchanged(doc_id));
-    }
-    if !media.is_tabular() {
-        return Ok((doc_id, 0, 0));
-    }
-    let table = read_table(path, media)?;
-    let layout = classify_table(&table);
-    let fallback_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let mut points = 0usize;
-    for (idx, row) in table.rows.iter().enumerate() {
-        let row_ts = layout
-            .ts_column
-            .as_deref()
-            .and_then(|col| table.column_index(col))
-            .and_then(|ts_idx| row[ts_idx].display())
-            .and_then(|text| normalize_ts(&text));
-        let entity = entity_key(&table, &layout.entity_columns, row, filename);
-        let record_ts = row_ts.clone().unwrap_or_else(|| fallback_ts.clone());
-        let row_json = row_json(&table, row);
-        let record_access = DocAccess {
-            scope: manifest_access.scope.clone(),
-            labels: db.union_detected_labels(&row_json, &manifest_access.labels),
-            clearance_level: manifest_access.clearance_level,
-        };
-        db.insert_record(
+    let packs = db.packs();
+    let (doc_id, changed, rows, points) = db.in_transaction(|tx| {
+        let (doc_id, changed) = upsert_manifest_on(
+            tx,
+            packs,
             caller,
-            &NewRecord {
-                row_key: row_key_for(&doc_id, idx, &record_ts, &entity),
-                row_json,
-                ts: record_ts,
-                source_id: source.source_id.clone(),
-            },
-            &record_access,
+            &manifest,
+            &manifest_access,
+            source.retention_days,
         )?;
-        // Series need a real row timestamp; timeless rows archive as records only.
-        let Some(ts) = row_ts else {
-            continue;
-        };
-        for metric in &layout.numeric_columns {
-            let col_idx = table.column_index(metric).expect("classified column");
-            if let Some(val) = row[col_idx].coerced_num() {
-                let inserted = db.upsert_series_point(
-                    caller,
-                    &NewSeriesPoint {
-                        entity: entity.clone(),
-                        metric: metric.clone(),
-                        ts: ts.clone(),
-                        val,
-                        unit: parse_unit_from_header(metric),
-                        quality: "good".to_owned(),
-                        source_id: source.source_id.clone(),
-                    },
-                    &manifest_access,
-                )?;
-                if inserted {
+        if !changed {
+            return Ok((doc_id, false, 0, 0));
+        }
+        if !media.is_tabular() {
+            return Ok((doc_id, true, 0, 0));
+        }
+        let table = read_table(path, media)?;
+        let layout = classify_table(&table);
+        let fallback_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut points = 0usize;
+        let mut buckets: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for (idx, row) in table.rows.iter().enumerate() {
+            let row_ts = layout
+                .ts_column
+                .as_deref()
+                .and_then(|col| table.column_index(col))
+                .and_then(|ts_idx| row[ts_idx].display())
+                .and_then(|text| normalize_ts(&text));
+            let entity = entity_key(&table, &layout.entity_columns, row, filename);
+            let record_ts = row_ts.clone().unwrap_or_else(|| fallback_ts.clone());
+            let row_json = row_json(&table, row);
+            let record_access = DocAccess {
+                scope: manifest_access.scope.clone(),
+                labels: db.union_detected_labels(&row_json, &manifest_access.labels),
+                clearance_level: manifest_access.clearance_level,
+            };
+            insert_record_on(
+                tx,
+                packs,
+                caller,
+                &NewRecord {
+                    row_key: row_key_for(&doc_id, idx, &record_ts, &entity),
+                    row_json,
+                    ts: record_ts,
+                    source_id: source.source_id.clone(),
+                    doc_id: doc_id.clone(),
+                },
+                &record_access,
+            )?;
+            // Series need a real row timestamp; timeless rows archive as records only.
+            let Some(ts) = row_ts else {
+                continue;
+            };
+            for metric in &layout.numeric_columns {
+                let col_idx = table.column_index(metric).expect("classified column");
+                if let Some(val) = row[col_idx].coerced_num() {
+                    upsert_series_point_on(
+                        tx,
+                        packs,
+                        caller,
+                        &NewSeriesPoint {
+                            entity: entity.clone(),
+                            metric: metric.clone(),
+                            ts: ts.clone(),
+                            val,
+                            unit: parse_unit_from_header(metric),
+                            quality: "good".to_owned(),
+                            source_id: source.source_id.clone(),
+                            doc_id: doc_id.clone(),
+                        },
+                        &manifest_access,
+                    )?;
                     points += 1;
+                    if let Some(hour) = hour_truncate(&ts) {
+                        buckets.insert((entity.clone(), metric.clone(), hour));
+                    }
                 }
             }
         }
+        let keys: Vec<(String, String, String)> = buckets.into_iter().collect();
+        rebuild_hourly_keys_on(tx, &source.source_id, &keys)?;
+        Ok((doc_id, true, table.rows.len(), points))
+    })?;
+    if !changed {
+        return Err(IngestOutcome::Unchanged(doc_id));
     }
-    Ok((doc_id, table.rows.len(), points))
+    Ok((doc_id, rows, points))
+}
+
+/// Truncate an RFC 3339 timestamp to its hour bucket (`..T13:00:00Z`).
+fn hour_truncate(ts: &str) -> Option<String> {
+    ts.get(..13).map(|prefix| format!("{prefix}:00:00Z"))
 }
 
 /// Manifest access: source label plus pack-detector hits over document text.
@@ -354,20 +409,21 @@ fn manifest_access(db: &VaultDb, access: &DocAccess, media: MediaType, bytes: &[
     }
 }
 
-/// Manifest path: relative to the source location when possible, else the name.
-fn manifest_path(location: &str, path: &Path, filename: &str) -> String {
+/// Manifest path: relative to the source location when possible, else the
+/// absolute path (stable across multi-dir polls; never bare filenames, which
+/// could collide across directories under one source).
+fn manifest_path(location: &str, path: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     Path::new(location)
         .canonicalize()
         .ok()
         .and_then(|root| {
-            path.canonicalize().ok().and_then(|abs| {
-                abs.strip_prefix(&root)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().into_owned())
-            })
+            abs.strip_prefix(&root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned())
         })
         .filter(|rel| !rel.is_empty())
-        .unwrap_or_else(|| filename.to_owned())
+        .unwrap_or_else(|| abs.to_string_lossy().into_owned())
 }
 
 /// Entity key: all entity columns joined by `|`, or the filename stem.
@@ -425,13 +481,14 @@ fn row_key_for(doc_id: &str, row_index: usize, ts: &str, entity: &str) -> String
 }
 
 fn ensure_source(db: &VaultDb, caller: &crate::Caller, spec: &NewSource) -> Result<SourceRow> {
-    if let Some(row) = db.get_source(spec.source_id.trim())? {
+    if let Some(row) = db.get_source(caller, spec.source_id.trim())? {
         return Ok(row);
     }
     db.insert_source(caller, spec)?;
-    db.get_source(spec.source_id.trim())?.ok_or_else(|| {
-        SovereignError::Internal(format!("source '{}' vanished after insert", spec.source_id))
-    })
+    db.get_source(caller, spec.source_id.trim())?
+        .ok_or_else(|| {
+            SovereignError::Internal(format!("source '{}' vanished after insert", spec.source_id))
+        })
 }
 
 fn source_access(source: &SourceRow) -> DocAccess {

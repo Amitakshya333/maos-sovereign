@@ -1,6 +1,6 @@
 use crate::audit::AuditStore;
 use crate::bots::{load_agent_personas, load_ring_bots, BotPublic};
-use crate::config::{find_git_metadata, SovereignConfig};
+use crate::config::{find_git_metadata, SovereignConfig, VaultConfig};
 use crate::ring_extract::RingExtract;
 use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::{generate_session_token, AppServices};
@@ -18,7 +18,11 @@ use sovereign_ingest::{
 };
 use sovereign_kb::{
     shared_ort_environment,
-    vault::{load_label_packs, NewUser, UserStore},
+    vault::{
+        apply_retention_now, load_label_packs, poll_drop_dir_as, rebuild_hourly,
+        scan_watched_dir_as, AuditSink, Caller, NewSource, NewUser, RetentionReport, UserStore,
+        VaultDb,
+    },
     OnnxMiniLmEmbedder, SqliteKbStore,
 };
 use sovereign_llm::{
@@ -29,6 +33,7 @@ use sovereign_office::SovereignOfficeWriter;
 use sovereign_safety::default_mail_secret_path;
 use sovereign_sandbox::{sweep_stale_sandbox_state, SovereignSandbox};
 use sovereign_types::{ChatMessage, ModelRole, OcrEngine, Result, SovereignError, VisionClient};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -716,5 +721,222 @@ mod deny_root_tests {
         assert!(agent.contains(&config_path));
         assert!(agent.contains(&root.join(".git")));
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+// ---- Vault maintenance scheduler (CW-07 F9) ----
+
+/// One maintenance-cycle outcome.
+#[derive(Debug, Clone, Default)]
+pub struct VaultMaintenanceReport {
+    pub drop_dirs_polled: usize,
+    pub drop_ingested: usize,
+    pub drop_moved: usize,
+    pub watched_ingested: usize,
+    pub rollup_buckets: u64,
+    pub retention: Option<RetentionReport>,
+}
+
+/// Daemon audit adapter: vault audit events flow into the daemon's single
+/// HMAC ledger (no second ledger handle on the same files).
+#[derive(Clone)]
+pub struct DaemonAuditSink(pub Arc<AuditStore>);
+
+impl sovereign_kb::vault::AuditSink for DaemonAuditSink {
+    fn append_event(&self, event: serde_json::Value) -> Result<()> {
+        self.0.append(event).map(|_| ())
+    }
+}
+
+/// Run one maintenance cycle: ensure watched entries, poll drop dirs, scan
+/// watched dirs, rebuild hourly buckets for sources with fresh data, and
+/// optionally enforce retention. Drop polling is fail-closed: without a
+/// registered drop source there is no access label, so nothing polls.
+pub fn run_vault_maintenance_once<A: AuditSink>(
+    db: &VaultDb,
+    cfg: &VaultConfig,
+    audit: Option<&A>,
+    run_retention: bool,
+) -> Result<VaultMaintenanceReport> {
+    let caller = Caller::workstation_admin();
+    let mut report = VaultMaintenanceReport::default();
+    for entry in &cfg.watched_folders {
+        db.insert_source(
+            &caller,
+            &NewSource {
+                source_id: watched_source_id(&entry.path),
+                kind: "watched_folder".to_owned(),
+                location: entry.path.to_string_lossy().into_owned(),
+                scope: entry.scope.clone(),
+                labels: entry.labels.clone(),
+                clearance: entry.clearance.clone(),
+                retention_days: entry.retention_days.unwrap_or(cfg.retention_days),
+            },
+        )?;
+    }
+    let sources = db.list_sources(&caller)?;
+    let drop_sources: Vec<_> = sources
+        .iter()
+        .filter(|s| s.kind == "drop_folder" && s.enabled)
+        .collect();
+    let mut active: BTreeSet<String> = BTreeSet::new();
+    if let Some(&first) = drop_sources.first() {
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(dir) = &cfg.drop_folder {
+            dirs.insert(dir.clone());
+        }
+        for src in &drop_sources {
+            dirs.insert(PathBuf::from(&src.location));
+        }
+        for dir in &dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let rep = poll_drop_dir_as(db, &caller, audit, first, dir)?;
+            report.drop_dirs_polled += 1;
+            report.drop_ingested += rep.ingested;
+            report.drop_moved += rep.moved;
+            if rep.ingested > 0 {
+                active.insert(first.source_id.clone());
+            }
+        }
+    }
+    for src in sources
+        .iter()
+        .filter(|s| s.kind == "watched_folder" && s.enabled)
+    {
+        let rep = scan_watched_dir_as(db, &caller, audit, src)?;
+        report.watched_ingested += rep.ingested;
+        if rep.ingested > 0 {
+            active.insert(src.source_id.clone());
+        }
+    }
+    for id in &active {
+        report.rollup_buckets += rebuild_hourly(db, &caller, Some(id))?;
+    }
+    if run_retention {
+        report.retention = Some(apply_retention_now(db, &caller, audit, None)?);
+    }
+    Ok(report)
+}
+
+/// Deterministic watched-source id from the configured path (FNV-1a: stable
+/// across restarts without extra deps; an id hash, not security).
+fn watched_source_id(path: &Path) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in path.to_string_lossy().bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("src_watch_{hash:016x}")
+}
+
+/// Background vault maintenance loop handle.
+pub struct VaultScheduler {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl VaultScheduler {
+    /// Stop the loop and wait for the worker to finish.
+    pub async fn shutdown(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for VaultScheduler {
+    fn drop(&mut self) {
+        // Backstop: an in-flight cycle may cut mid-poll, but file-level
+        // transactions keep the store consistent and skipped moves re-poll.
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Start the background loop (first tick immediate, then every
+/// `poll_interval_secs`; retention at most daily). The blocking SQLite work
+/// runs on the blocking pool so the async runtime never stalls.
+pub fn start_vault_scheduler(
+    vault: Arc<VaultDb>,
+    cfg: VaultConfig,
+    audit: Arc<AuditStore>,
+) -> Result<VaultScheduler> {
+    let caller = Caller::workstation_admin();
+    if cfg.drop_folder.is_some()
+        && vault
+            .list_sources(&caller)?
+            .iter()
+            .all(|s| !(s.kind == "drop_folder" && s.enabled))
+    {
+        tracing::warn!("vault drop polling idle: no enabled drop_folder source registered");
+    }
+    let sink = DaemonAuditSink(audit);
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            cfg.poll_interval_secs.max(1),
+        ));
+        let mut last_retention: Option<std::time::Instant> = None;
+        loop {
+            interval.tick().await;
+            let retention_due = last_retention
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(24 * 3600))
+                .unwrap_or(true);
+            let db = Arc::clone(&vault);
+            let cycle_cfg = cfg.clone();
+            let cycle_sink = sink.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                run_vault_maintenance_once(&db, &cycle_cfg, Some(&cycle_sink), retention_due)
+            })
+            .await;
+            match outcome {
+                Ok(Ok(report)) => {
+                    if retention_due {
+                        last_retention = Some(std::time::Instant::now());
+                    }
+                    tracing::debug!(
+                        drop_ingested = report.drop_ingested,
+                        watched_ingested = report.watched_ingested,
+                        rollup_buckets = report.rollup_buckets,
+                        "vault maintenance cycle complete"
+                    );
+                }
+                Ok(Err(e)) => tracing::warn!("vault maintenance cycle failed: {e}"),
+                Err(e) => tracing::warn!("vault maintenance worker failed: {e}"),
+            }
+        }
+    });
+    Ok(VaultScheduler {
+        handle: Some(handle),
+    })
+}
+
+/// Start the scheduler when `[vault].enabled`; degrade to `None` (logged)
+/// when the raw store cannot be opened.
+pub fn maybe_start_vault_scheduler(
+    cfg: &VaultConfig,
+    audit: Arc<AuditStore>,
+) -> Option<VaultScheduler> {
+    if !cfg.enabled {
+        return None;
+    }
+    let vault = match VaultDb::open(&cfg.raw_db) {
+        Ok(db) => Arc::new(db),
+        Err(e) => {
+            tracing::warn!(
+                "vault scheduler disabled: cannot open {}: {e}",
+                cfg.raw_db.display()
+            );
+            return None;
+        }
+    };
+    match start_vault_scheduler(vault, cfg.clone(), audit) {
+        Ok(scheduler) => Some(scheduler),
+        Err(e) => {
+            tracing::warn!("vault scheduler disabled: {e}");
+            None
+        }
     }
 }

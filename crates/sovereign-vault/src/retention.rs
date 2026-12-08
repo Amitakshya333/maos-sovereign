@@ -1,8 +1,17 @@
 //! Retention enforcement: purge expired series/records/hourly rows, flip spent
 //! manifests to `deleted`, and HMAC-audit the purge. Admin only. (`kb_facts`
 //! rows are superseded, never deleted, and are untouched here.)
+//!
+//! Atomicity note: the audit ledger is a separate JSONL+HMAC store, not
+//! SQLite, so vault deletes and the audit record cannot share one SQLite tx.
+//! Instead retention emits `retention_purge_started` BEFORE the purge tx
+//! (a broken ledger aborts before anything is touched) and `retention_purge`
+//! after commit; a started-without-completion pair means "interrupted".
 
-use sovereign_safety::audit::AuditLog;
+use crate::db::{
+    delete_hourly_before_on, delete_records_before_on, delete_series_before_on, expire_manifests_on,
+};
+use crate::AuditSink;
 use sovereign_types::{Result, SovereignError};
 
 /// One retention run outcome.
@@ -14,12 +23,22 @@ pub struct RetentionReport {
     pub expired_manifests: u64,
 }
 
-/// Purge rows older than each source's `retention_days` window for one source
-/// (or all sources when `None`). `now` is injected for deterministic tests.
-pub fn apply_retention(
+/// Purge with the wall clock (daemon/scheduler entry point).
+pub fn apply_retention_now<A: AuditSink>(
     db: &crate::VaultDb,
     caller: &crate::Caller,
-    audit: Option<&AuditLog>,
+    audit: Option<&A>,
+    source_id: Option<&str>,
+) -> Result<RetentionReport> {
+    apply_retention(db, caller, audit, source_id, chrono::Utc::now())
+}
+
+/// Purge rows older than each source's `retention_days` window for one source
+/// (or all sources when `None`). `now` is injected for deterministic tests.
+pub fn apply_retention<A: AuditSink>(
+    db: &crate::VaultDb,
+    caller: &crate::Caller,
+    audit: Option<&A>,
     source_id: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<RetentionReport> {
@@ -30,24 +49,39 @@ pub fn apply_retention(
     }
     let sources = match source_id {
         Some(id) => vec![db
-            .get_source(id)?
+            .get_source(caller, id)?
             .ok_or_else(|| SovereignError::InvalidInput(format!("unknown source '{id}'")))?],
-        None => db.list_sources()?,
+        None => db.list_sources(caller)?,
     };
-    let mut report = RetentionReport::default();
     let mut cutoffs = serde_json::Map::new();
     for source in &sources {
         let cutoff = (now - chrono::Duration::days(source.retention_days))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        report.deleted_series += db.delete_series_before(&source.source_id, &cutoff)?;
-        report.deleted_records += db.delete_records_before(&source.source_id, &cutoff)?;
-        report.deleted_hourly += db.delete_hourly_before(&source.source_id, &cutoff)?;
         cutoffs.insert(source.source_id.clone(), serde_json::Value::String(cutoff));
     }
-    let now_text = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    report.expired_manifests = db.expire_manifests(&now_text, source_id)?;
     if let Some(log) = audit {
-        log.append(serde_json::json!({
+        log.append_event(serde_json::json!({
+            "kind": "retention_purge_started",
+            "source_id": source_id.unwrap_or("all"),
+            "cutoffs": cutoffs,
+        }))
+        .map_err(|e| SovereignError::Io(format!("audit ledger failed closed: {e}")))?;
+    }
+    let now_text = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let report = db.in_transaction(|tx| {
+        let mut report = RetentionReport::default();
+        for source in &sources {
+            let cutoff = (now - chrono::Duration::days(source.retention_days))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            report.deleted_series += delete_series_before_on(tx, &source.source_id, &cutoff)?;
+            report.deleted_records += delete_records_before_on(tx, &source.source_id, &cutoff)?;
+            report.deleted_hourly += delete_hourly_before_on(tx, &source.source_id, &cutoff)?;
+        }
+        report.expired_manifests = expire_manifests_on(tx, &now_text, source_id)?;
+        Ok(report)
+    })?;
+    if let Some(log) = audit {
+        log.append_event(serde_json::json!({
             "kind": "retention_purge",
             "source_id": source_id.unwrap_or("all"),
             "cutoffs": cutoffs,

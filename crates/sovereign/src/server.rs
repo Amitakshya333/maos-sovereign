@@ -414,8 +414,12 @@ pub async fn start_embedded_daemon(
         ring.startup().await.map_err(|e| e.to_sovereign_error())?;
     }
 
+    let vault_cfg = config.vault.clone();
+    let vault_audit = services.audit.clone();
+
     let state = build_app_state(config, token.clone(), false, actual_addr.port(), services);
     let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
+    let vault_scheduler = crate::services::maybe_start_vault_scheduler(&vault_cfg, vault_audit);
 
     let shutdown_gpu = state.gpu.clone();
     let app = build_router(state);
@@ -431,6 +435,9 @@ pub async fn start_embedded_daemon(
         })
         .await;
         netmon_task.abort();
+        if let Some(scheduler) = vault_scheduler {
+            scheduler.shutdown().await;
+        }
         if let Some(gpu) = shutdown_gpu {
             gpu.shutdown().await;
         }
@@ -496,6 +503,9 @@ pub async fn run_daemon(
         ring.startup().await.map_err(|e| e.to_sovereign_error())?;
     }
 
+    let vault_cfg = config.vault.clone();
+    let vault_audit = services.audit.clone();
+
     let state = build_app_state(
         config,
         token.clone(),
@@ -505,6 +515,7 @@ pub async fn run_daemon(
     );
 
     let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
+    let vault_scheduler = crate::services::maybe_start_vault_scheduler(&vault_cfg, vault_audit);
 
     let display_host = if lan_mode {
         "127.0.0.1".to_owned()
@@ -533,6 +544,9 @@ pub async fn run_daemon(
     .map_err(|e| sovereign_types::SovereignError::Internal(format!("daemon serve error: {e}")))?;
 
     netmon_task.abort();
+    if let Some(scheduler) = vault_scheduler {
+        scheduler.shutdown().await;
+    }
     if let Some(gpu) = shutdown_gpu {
         gpu.shutdown().await;
     }

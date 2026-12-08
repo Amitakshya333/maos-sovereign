@@ -313,6 +313,7 @@ fn vault_series_reads_are_caller_filtered_in_sql() {
             unit: "u".into(),
             quality: "good".into(),
             source_id: "src_test".into(),
+            doc_id: String::new(),
         },
         &restricted,
     )
@@ -327,6 +328,7 @@ fn vault_series_reads_are_caller_filtered_in_sql() {
             unit: "u".into(),
             quality: "good".into(),
             source_id: "src_test".into(),
+            doc_id: String::new(),
         },
         &internal,
     )

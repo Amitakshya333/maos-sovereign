@@ -18,7 +18,8 @@ pub mod users;
 pub use access::{authorize_write, DocAccess};
 pub use caller::{workstation_user_id, Caller, ClearanceLevel};
 pub use connectors::{
-    ingest_file, poll_drop_folder_once, scan_watched_folder_once, FileOutcome, PollReport,
+    ingest_file, poll_drop_dir_as, poll_drop_folder_once, scan_watched_dir_as,
+    scan_watched_folder_once, FileOutcome, PollReport,
 };
 pub use db::{
     FactQuery, FactRow, HourlyQuery, HourlyRow, ManifestRow, NewFact, NewManifest, NewNote,
@@ -34,7 +35,7 @@ pub use profile::{
     classify_table, extract_md_headings, profile_files, schema_hash_for, DocEntry, EntityColumn,
     EventColumn, NumericColumn, SourceProfile, TableLayout, TsColumn, PROFILE_SCHEMA_VERSION,
 };
-pub use retention::{apply_retention, RetentionReport};
+pub use retention::{apply_retention, apply_retention_now, RetentionReport};
 pub use rollup::rebuild_hourly;
 pub use tables::{
     media_type_for_path, normalize_ts, parse_csv_bytes, parse_json_table, parse_ndjson_table,
@@ -42,6 +43,27 @@ pub use tables::{
     Table,
 };
 pub use users::{NewUser, UserRecord, UserStore, RING_USERS_SCHEMA};
+
+/// Sink for connector/retention audit events. Tests pass `&AuditLog` directly;
+/// the daemon passes a closure over its `AuditStore` (no second ledger handle).
+pub trait AuditSink {
+    fn append_event(&self, event: serde_json::Value) -> sovereign_types::Result<()>;
+}
+
+impl AuditSink for sovereign_safety::audit::AuditLog {
+    fn append_event(&self, event: serde_json::Value) -> sovereign_types::Result<()> {
+        self.append(event).map(|_| ())
+    }
+}
+
+impl<F> AuditSink for F
+where
+    F: Fn(serde_json::Value) -> sovereign_types::Result<()>,
+{
+    fn append_event(&self, event: serde_json::Value) -> sovereign_types::Result<()> {
+        self(event)
+    }
+}
 
 /// Crate version marker for workspace smoke and offline build verification.
 pub fn vault_crate_version() -> &'static str {

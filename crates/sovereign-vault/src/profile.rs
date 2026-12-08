@@ -127,7 +127,8 @@ pub fn classify_table(table: &Table) -> TableLayout {
         }
         let distinct = distinct_count(&values);
         if is_entity_name(name) {
-            if (2..=MAX_CARDINALITY).contains(&distinct) {
+            // Identity by name: even a single-row file keys by its id column.
+            if distinct <= MAX_CARDINALITY {
                 entity_columns.push(name.clone());
             }
         } else if values
@@ -295,15 +296,13 @@ pub fn profile_files(source_id: &str, scope: &str, files: &[PathBuf]) -> Result<
                 .collect()
         };
         if is_entity_name(name) {
-            if distinct.len() > 1 && distinct.len() <= MAX_CARDINALITY {
+            if distinct.len() <= MAX_CARDINALITY {
                 entity_columns.push(EntityColumn {
                     column: name.clone(),
                     cardinality: distinct.len(),
                     null_count: col.null_count,
                     sample_values: distinct.into_iter().take(MAX_SAMPLE_VALUES).collect(),
                 });
-            } else if distinct.len() == 1 {
-                event_columns.push(singleton_event(name, &distinct));
             }
             continue;
         }
@@ -341,14 +340,6 @@ pub fn profile_files(source_id: &str, scope: &str, files: &[PathBuf]) -> Result<
         event_columns,
         documents,
     })
-}
-
-fn singleton_event(name: &str, distinct: &[String]) -> EventColumn {
-    EventColumn {
-        column: name.to_owned(),
-        cardinality: distinct.len(),
-        values: distinct.to_vec(),
-    }
 }
 
 fn ts_column_stats(name: &str, table: &Table) -> Option<TsColumn> {
@@ -552,6 +543,15 @@ mod tests {
         let layout = classify_table(&table);
         assert_eq!(layout.entity_columns, vec!["sensor_id"]);
         assert_eq!(layout.numeric_columns, vec!["reading"]);
+    }
+
+    #[test]
+    fn single_row_files_key_by_their_id_column() {
+        let table =
+            parse_csv_bytes(b"recorded_at,entity_id,reading\n2026-02-01T00:00:00Z,E-01,1.5\n")
+                .unwrap();
+        let layout = classify_table(&table);
+        assert_eq!(layout.entity_columns, vec!["entity_id"]);
     }
 
     #[test]
