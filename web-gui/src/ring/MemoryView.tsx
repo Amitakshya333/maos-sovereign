@@ -1,11 +1,12 @@
 // DESIGN.md D5 Memory View & History Drawer + CONTRACTS.md 5.4 & A6.
 // Two groups ("Always used" and "Used when relevant") plus "About me" profile and History/Undo.
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ClockIcon, PlusIcon, TrashIcon } from '../components/icons';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ClockIcon, MoreDotsIcon, PlusIcon, TrashIcon } from '../components/icons';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime } from './coworkerHelpers';
 import {
   addMemoryV2,
+  clearMemoryV2,
   deleteMemoryV2,
   getDiscoveryStatus,
   getMemoryJournal,
@@ -45,10 +46,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   const [addInclusion, setAddInclusion] = useState<MemoryInclusion>('always');
   const [addBusy, setAddBusy] = useState(false);
 
-  // Inline edit
+  // Inline edit & overflow menu
   const [editingId, setEditingId] = useState<string | number | null>(null);
   const [editValue, setEditValue] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
   const [clearConfirm, setClearConfirm] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
 
   // One-line Undo toast
   const [toast, setToast] = useState<{ text: string; journalId: string } | null>(null);
@@ -95,15 +98,25 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   }, [toast]);
 
   useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHistoryOpen(false);
         setEditingId(null);
         setClearConfirm(false);
+        setMoreOpen(false);
       }
     };
+    document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
   }, []);
 
   const showUndoToast = (text: string, journalId: string) => {
@@ -199,17 +212,15 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     if (!memData) return;
     setErrorMsg(null);
     try {
-      if (isAboutMe) {
-        for (const item of memData.about_me) {
-          await deleteMemoryV2(item.id, 'about_me');
-        }
-      } else {
-        const all = [...memData.coworker_memory.always, ...memData.coworker_memory.relevant];
-        for (const item of all) {
-          await deleteMemoryV2(item.id, 'coworker', activeCoworker.id);
-        }
-      }
+      const target = isAboutMe ? 'about_me' : 'coworker';
+      const botId = isAboutMe ? undefined : activeCoworker.id;
+      const res = await clearMemoryV2(target, botId);
       setClearConfirm(false);
+      setMoreOpen(false);
+      if (res.journal_id) {
+        const scopeName = isAboutMe ? 'About me' : activeCoworker.name;
+        showUndoToast(`Cleared ${res.cleared} from ${scopeName}`, res.journal_id);
+      }
       await loadMemory(scope);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not clear memory.');
@@ -225,9 +236,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   const capChars = isAboutMe ? (stats?.about_me_cap ?? 1400) : (stats?.coworker_cap ?? 2400);
   const pctUsed = capChars > 0 ? Math.min(100, Math.round((usedChars / capChars) * 100)) : 0;
 
-  const isEmpty = isAboutMe
-    ? aboutMeItems.length === 0
-    : alwaysItems.length === 0 && relevantItems.length === 0;
+  const itemCount = isAboutMe
+    ? aboutMeItems.length
+    : alwaysItems.length + relevantItems.length;
+
+  const isEmpty = itemCount === 0;
 
   const renderCoworkerRow = (item: MemoryV2Item) => {
     const isEditing = editingId === item.id;
@@ -398,20 +411,63 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
             >
               <PlusIcon size={14} /> Add memory
             </button>
-            {!isEmpty && !clearConfirm && (
-              <button type="button" className="cw-btn" onClick={() => setClearConfirm(true)}>
-                Clear all
+            <div className="cw-more-anchor" ref={moreRef}>
+              <button
+                type="button"
+                className="cw-btn cw-icon-action-btn"
+                aria-label="More memory actions"
+                title="More actions"
+                aria-expanded={moreOpen}
+                aria-haspopup="menu"
+                onClick={() => setMoreOpen((v) => !v)}
+                data-testid="memory-more-btn"
+              >
+                <MoreDotsIcon size={16} />
               </button>
-            )}
+              {moreOpen && (
+                <div className="cw-more-menu" role="menu" aria-label="Memory actions">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="cw-danger-item"
+                    disabled={isEmpty}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      setClearConfirm(true);
+                    }}
+                    data-testid="memory-clear-all-item"
+                  >
+                    <TrashIcon size={14} />
+                    <span>Clear all memories…</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
         {clearConfirm && (
-          <div className="cw-inline-confirm" role="status">
-            <span>Remove all entries for {isAboutMe ? 'About me' : activeCoworker.name}?</span>
+          <div
+            className="cw-inline-confirm cw-inline-confirm-danger"
+            role="alertdialog"
+            aria-label="Confirm clear memory"
+            data-testid="memory-clear-confirm"
+          >
+            <span>
+              Clear {itemCount}{' '}
+              {isAboutMe
+                ? `note${itemCount === 1 ? '' : 's'} from About me`
+                : `memor${itemCount === 1 ? 'y' : 'ies'} from ${activeCoworker.name}`}
+              ? You can undo this from History.
+            </span>
             <div className="cw-mem-row-actions">
-              <button type="button" className="ring-btn ring-btn-deny" onClick={() => void handleClearAll()}>
-                Confirm clear
+              <button
+                type="button"
+                className="cw-btn cw-btn-danger"
+                onClick={() => void handleClearAll()}
+                data-testid="memory-confirm-clear-btn"
+              >
+                Clear {itemCount} {isAboutMe ? (itemCount === 1 ? 'note' : 'notes') : itemCount === 1 ? 'memory' : 'memories'}
               </button>
               <button type="button" className="ring-btn" onClick={() => setClearConfirm(false)}>
                 Cancel
@@ -553,7 +609,8 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
             <button
               type="button"
               className="cw-toast-close"
-              aria-label="Dismiss"
+              aria-label="Dismiss notification"
+              title="Dismiss"
               onClick={() => setToast(null)}
             >
               ×

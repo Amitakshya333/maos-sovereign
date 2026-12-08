@@ -350,6 +350,17 @@ export async function deleteMemoryV2(
   });
 }
 
+export async function clearMemoryV2(
+  target: 'about_me' | 'coworker',
+  bot_id?: string,
+): Promise<{ cleared: number; journal_id: string }> {
+  return apiJson('/api/memory/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target, ...(bot_id ? { bot_id } : {}) }),
+  });
+}
+
 export async function getMemoryJournal(limit = 50): Promise<MemoryJournalEntry[]> {
   try {
     const data = await apiJson<{ entries: MemoryJournalEntry[] }>(`/api/memory/journal?limit=${limit}`);

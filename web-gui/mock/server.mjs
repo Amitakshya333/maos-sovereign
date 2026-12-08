@@ -2418,6 +2418,11 @@ const server = http.createServer(async (req, res) => {
       } else if (snap?.action === 'delete' && snap.prev) {
         if (snap.target === 'about_me') ABOUT_ME_V2.push({ ...snap.prev });
         else COWORKER_MEMORY_V2.push({ ...snap.prev });
+      } else if (snap?.action === 'clear' && Array.isArray(snap.items)) {
+        for (const row of snap.items) {
+          if (snap.target === 'about_me') ABOUT_ME_V2.push({ ...row });
+          else COWORKER_MEMORY_V2.push({ ...row });
+        }
       }
       jEntry.undone = true;
       return sendJson(res, 200, { undone: true, journal_id: jid });
@@ -2427,6 +2432,51 @@ const server = http.createServer(async (req, res) => {
     }
     RING_UNDONE.add(jid);
     return sendJson(res, 200, { undone: true, journal_id: jid });
+  }
+
+  if (req.method === 'POST' && path === '/api/memory/clear') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const target = body.target === 'about_me' ? 'about_me' : 'coworker';
+    const botId = body.bot_id ? String(body.bot_id) : undefined;
+    if (target === 'about_me') {
+      const removed = ABOUT_ME_V2.splice(0, ABOUT_ME_V2.length);
+      if (removed.length === 0) return sendJson(res, 200, { cleared: 0, journal_id: '' });
+      const journal_id = `mj_${ringHex(5)}`;
+      MEMORY_JOURNAL_V2.unshift({
+        journal_id,
+        target: 'about_me',
+        bot_id: null,
+        op: 'delete',
+        summary: `Cleared ${removed.length} profile note${removed.length === 1 ? '' : 's'} from About me`,
+        quote: null,
+        item_id: null,
+        undone: false,
+        created_at: new Date().toISOString(),
+        snapshot: { action: 'clear', target: 'about_me', items: removed },
+      });
+      return sendJson(res, 200, { cleared: removed.length, journal_id });
+    }
+    const removed = [];
+    for (let i = COWORKER_MEMORY_V2.length - 1; i >= 0; i--) {
+      if (!botId || COWORKER_MEMORY_V2[i].bot_id === botId) {
+        removed.unshift(...COWORKER_MEMORY_V2.splice(i, 1));
+      }
+    }
+    if (removed.length === 0) return sendJson(res, 200, { cleared: 0, journal_id: '' });
+    const journal_id = `mj_${ringHex(5)}`;
+    MEMORY_JOURNAL_V2.unshift({
+      journal_id,
+      target: 'coworker',
+      bot_id: botId ?? null,
+      op: 'delete',
+      summary: `Cleared ${removed.length} memor${removed.length === 1 ? 'y' : 'ies'} from ${botId ?? 'coworkers'}`,
+      quote: null,
+      item_id: null,
+      undone: false,
+      created_at: new Date().toISOString(),
+      snapshot: { action: 'clear', target: 'coworker', items: removed },
+    });
+    return sendJson(res, 200, { cleared: removed.length, journal_id });
   }
 
   const memItemMatch = path.match(/^\/api\/memory\/([^/]+)$/);

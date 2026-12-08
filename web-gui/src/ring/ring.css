@@ -242,9 +242,14 @@
 }
 
 .ring-btn-primary {
-  background: var(--text);
-  color: var(--surface);
-  border-color: var(--text);
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+  font-weight: var(--weight-label);
+}
+
+.ring-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 
 .ring-link-btn {
@@ -3876,12 +3881,16 @@
   max-width: 140px;
 }
 
-.cw-inbox-composer-input {
+.cw-inbox-composer input.cw-inbox-composer-input[type='text'],
+.cw-inbox-composer input.cw-inbox-composer-input[type='text']:focus,
+.cw-inbox-composer input.cw-inbox-composer-input[type='text']:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   border: none;
   outline: none;
   background: transparent;
+  background-color: transparent;
+  box-shadow: none;
   color: var(--text);
   font-size: var(--text-md);
   padding: var(--space-6) var(--space-8);
@@ -4403,4 +4412,77 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-8);
+}
+
+/* Overflow menu & explicit danger actions (CW-06 review fixes) */
+.cw-more-anchor {
+  position: relative;
+}
+
+.cw-icon-action-btn {
+  width: var(--h-md);
+  height: var(--h-md);
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cw-more-menu {
+  position: absolute;
+  top: calc(100% + var(--space-6));
+  right: 0;
+  z-index: 40;
+  min-width: 210px;
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cw-danger-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-btn);
+  border: none;
+  background: transparent;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-label);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cw-danger-item:hover:not(:disabled) {
+  background: var(--pill-red-bg);
+}
+
+.cw-danger-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cw-btn-danger,
+.cw-btn.cw-btn-danger {
+  background: var(--pill-red-bg);
+  color: var(--danger);
+  border-color: var(--danger);
+  font-weight: var(--weight-label);
+}
+
+.cw-btn-danger:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--accent-ink);
+}
+
+.cw-inline-confirm-danger {
+  border-color: var(--danger);
+  background: var(--pill-red-bg);
 }

@@ -54,7 +54,7 @@ import {
 import { PlanCard } from './PlanCard';
 import {
   addContact,
-  deleteMemoryV2,
+  clearMemoryV2,
   fetchArtifactTextPreview,
   getDiscoveryStatus,
   getMemoryV2,
@@ -2688,30 +2688,45 @@ export function RingWorkspaceView() {
                     {!clearMemConfirm ? (
                       <button
                         type="button"
-                        className="cw-btn"
+                        className="cw-btn cw-btn-danger"
                         disabled={coworkerMemIds.length === 0}
                         onClick={() => setClearMemConfirm(true)}
                       >
                         Clear memory
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        className="ring-btn ring-btn-deny"
-                        onClick={() => {
-                          void Promise.all(
-                            coworkerMemIds.map((id) =>
-                              deleteMemoryV2(id, 'coworker', activeCoworker.id),
-                            ),
-                          ).then(() => {
-                            setCoworkerMemIds([]);
-                            setClearMemConfirm(false);
-                            setSettingsNotice(`Cleared saved memories for ${activeCoworker.name}.`);
-                          });
-                        }}
-                      >
-                        Confirm clear ({coworkerMemIds.length})
-                      </button>
+                      <div className="cw-settings-danger-row">
+                        <button
+                          type="button"
+                          className="cw-btn cw-btn-danger"
+                          onClick={() => {
+                            void clearMemoryV2('coworker', activeCoworker.id).then((res) => {
+                              setCoworkerMemIds([]);
+                              setClearMemConfirm(false);
+                              setSettingsNotice(
+                                `Cleared ${res.cleared} memories from ${activeCoworker.name}.`,
+                              );
+                              if (res.journal_id) {
+                                setToast({
+                                  id: res.journal_id,
+                                  text: `Cleared ${res.cleared} memories from ${activeCoworker.name}`,
+                                  journalId: res.journal_id,
+                                  threadId: selectedThreadId,
+                                });
+                              }
+                            });
+                          }}
+                        >
+                          Clear {coworkerMemIds.length} memories from {activeCoworker.name}
+                        </button>
+                        <button
+                          type="button"
+                          className="cw-btn"
+                          onClick={() => setClearMemConfirm(false)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     )}
 
                     <button

@@ -484,7 +484,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
 
             <button
               type="submit"
-              className="cw-send-btn"
+              className={prompt.trim() && !submitting ? 'cw-circle-send-btn ready' : 'cw-circle-send-btn'}
               disabled={!prompt.trim() || submitting}
               aria-label="Hand off task"
               title="Hand off task"
