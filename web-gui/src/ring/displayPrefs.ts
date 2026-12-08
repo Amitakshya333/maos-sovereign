@@ -122,3 +122,53 @@ export function useLiveRingStage(): LiveRingStage | null {
   }, []);
   return stage;
 }
+
+export interface IslandStateSnapshot {
+  workingCoworker: {
+    id: string;
+    name: string;
+    initials: string;
+    color?: string;
+    glyph?: 'analyst' | 'monitor' | 'writer' | 'librarian' | 'specialist' | 'monogram';
+    stepLabel?: string;
+  } | null;
+  needsYouCount: number;
+  routineUpdates: number;
+}
+
+const ISLAND_EVENT = 'maos:island-state-changed';
+const ISLAND_ACTIVATE_EVENT = 'maos:island-activate';
+
+let currentIsland: IslandStateSnapshot = {
+  workingCoworker: null,
+  needsYouCount: 0,
+  routineUpdates: 0,
+};
+
+export function publishIslandState(snapshot: IslandStateSnapshot): void {
+  currentIsland = snapshot;
+  window.dispatchEvent(new CustomEvent(ISLAND_EVENT));
+}
+
+export function useIslandState(): IslandStateSnapshot {
+  const [snap, setSnap] = useState<IslandStateSnapshot>(() => currentIsland);
+  useEffect(() => {
+    const sync = () => setSnap(currentIsland);
+    window.addEventListener(ISLAND_EVENT, sync);
+    return () => window.removeEventListener(ISLAND_EVENT, sync);
+  }, []);
+  return snap;
+}
+
+export function requestActivateIsland(coworkerId?: string): void {
+  window.dispatchEvent(new CustomEvent(ISLAND_ACTIVATE_EVENT, { detail: { coworkerId } }));
+}
+
+export function onActivateIsland(handler: (coworkerId?: string) => void): () => void {
+  const fn = (e: Event) => {
+    const detail = (e as CustomEvent<{ coworkerId?: string }>).detail;
+    handler(detail?.coworkerId);
+  };
+  window.addEventListener(ISLAND_ACTIVATE_EVENT, fn);
+  return () => window.removeEventListener(ISLAND_ACTIVATE_EVENT, fn);
+}

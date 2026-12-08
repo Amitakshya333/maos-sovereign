@@ -1,6 +1,7 @@
 // P1.3 Right Context Panel: replaces Agents / Memory / Telemetry tabs.
 // Renders ONLY non-empty sections in exact P1.3 order. Never shows an empty "nothing" box.
 import React from 'react';
+import { CoworkerAvatar } from './CoworkerAvatar';
 import type { CoworkerProfile } from './coworkerHelpers';
 import type { RingViewState } from './ringReducer';
 import type {
@@ -133,9 +134,14 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
         <section className="cw-ctx-card">
           <div className="cw-ctx-title">Working on this</div>
           <div className="cw-ctx-coworker">
-            <span className={`cw-avatar cw-avatar-sm cw-avatar-c${coworker.colorIndex}`} aria-hidden="true">
-              {coworker.avatar}
-            </span>
+            <CoworkerAvatar
+              name={coworker.name}
+              initials={coworker.avatar}
+              color={coworker.avatarColor}
+              glyph={coworker.avatarGlyph}
+              size={28}
+              working={state.run_id !== null && state.terminal === null && !state.interrupted}
+            />
             <div className="cw-ctx-coworker-info">
               <div className="cw-ctx-coworker-name">{coworker.name}</div>
               <div className="cw-ctx-coworker-role">{coworker.role}</div>

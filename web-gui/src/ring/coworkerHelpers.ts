@@ -3,6 +3,7 @@
 import type { RingViewState } from './ringReducer';
 import type {
   ActivitySummaryStep,
+  AvatarGlyph,
   DomainModel,
   RingAgentInfo,
   RingRecipe,
@@ -15,11 +16,22 @@ export interface CoworkerProfile {
   name: string;
   role: string;
   avatar: string;
+  avatarColor: string;
+  avatarGlyph: AvatarGlyph;
   colorIndex: number;
   greeting: string;
   persona: string;
   skills: string[];
 }
+
+const DEFAULT_AVATAR_STYLE: Record<string, { color: string; glyph: AvatarGlyph }> = {
+  lead: { color: 'teal', glyph: 'specialist' },
+  analyst: { color: 'indigo', glyph: 'analyst' },
+  monitor: { color: 'emerald', glyph: 'monitor' },
+  writer: { color: 'amber', glyph: 'writer' },
+  librarian: { color: 'sky', glyph: 'librarian' },
+  engineer: { color: 'violet', glyph: 'specialist' },
+};
 
 const DEFAULT_ROLES: Record<string, { role: string; skills: string[]; greeting: string }> = {
   lead: {
@@ -80,11 +92,14 @@ export function buildCoworkerRoster(
   const byId = new Map<string, CoworkerProfile>();
 
   const leadDef = DEFAULT_ROLES.lead;
+  const leadStyle = DEFAULT_AVATAR_STYLE.lead;
   byId.set('lead', {
     id: 'lead',
     name: 'Ring',
     role: leadDef.role,
     avatar: 'RG',
+    avatarColor: leadStyle.color,
+    avatarGlyph: leadStyle.glyph,
     colorIndex: 0,
     greeting: leadDef.greeting,
     persona: 'Routes requests to the right coworker or handles quick tasks directly.',
@@ -97,11 +112,14 @@ export function buildCoworkerRoster(
       skills: ['search', 'read'],
       greeting: `Hi — I'm ${a.name}. Ask me anything in my area.`,
     };
+    const style = DEFAULT_AVATAR_STYLE[a.id] ?? { color: 'teal', glyph: 'monogram' as AvatarGlyph };
     byId.set(a.id, {
       id: a.id,
       name: a.name,
       role: a.role?.trim() || def.role,
       avatar: a.avatar?.trim() || initialsFor(a.name, a.id),
+      avatarColor: a.avatar_color?.trim() || style.color,
+      avatarGlyph: a.avatar_glyph ?? style.glyph,
       colorIndex: hashIndex(a.id),
       greeting: a.greeting?.trim() || def.greeting,
       persona: a.persona?.trim() || def.role,
@@ -112,6 +130,7 @@ export function buildCoworkerRoster(
   for (const sc of domain?.suggested_coworkers ?? []) {
     const existing = byId.get(sc.id);
     const def = DEFAULT_ROLES[sc.role_template] ?? DEFAULT_ROLES.analyst;
+    const style = DEFAULT_AVATAR_STYLE[sc.role_template] ?? { color: 'teal', glyph: 'specialist' as AvatarGlyph };
     if (existing) {
       byId.set(sc.id, {
         ...existing,
@@ -125,6 +144,8 @@ export function buildCoworkerRoster(
         name: sc.display_name || sc.id,
         role: sc.persona || def.role,
         avatar: initialsFor(sc.display_name || sc.id, sc.id),
+        avatarColor: style.color,
+        avatarGlyph: style.glyph,
         colorIndex: hashIndex(sc.id),
         greeting: sc.greeting || def.greeting,
         persona: sc.persona || def.role,
@@ -168,6 +189,16 @@ export function cleanThreadTitle(raw: string): string {
     cleaned = `${cleaned.slice(0, 45).trimEnd()}…`;
   }
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+export function formatDateSeparator(iso?: string | null): string {
+  const ms = iso ? Date.parse(iso) : Date.now();
+  const d = Number.isFinite(ms) ? new Date(ms) : new Date();
+  const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const bucket = dayBucketFor(d.toISOString());
+  if (bucket === 'Today') return `Today ${timeStr}`;
+  if (bucket === 'Yesterday') return `Yesterday ${timeStr}`;
+  return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${timeStr}`;
 }
 
 export function formatRelativeTime(iso?: string | null): string {

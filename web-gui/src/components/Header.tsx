@@ -1,17 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSession } from '../api/sessionStore';
-import { useDisplayPrefs } from '../ring/displayPrefs';
+import { requestActivateIsland, useDisplayPrefs, useIslandState } from '../ring/displayPrefs';
+import { FloatingIsland } from '../ring/FloatingIsland';
 import type { ActiveView } from '../types';
 import { VIEW_NAV_ITEMS } from './ActivityBar';
 import { BrandMark } from './BrandMark';
 import { useTheme } from './ThemeContext';
-import { MoonIcon, SettingsIcon, SidebarIcon, SunIcon, TerminalIcon } from './icons';
+import { MoonIcon, SettingsIcon, SunIcon, TerminalIcon } from './icons';
 
 interface HeaderProps {
   activeView: ActiveView;
   onSelectView: (view: ActiveView) => void;
-  sidebarCollapsed: boolean;
-  onToggleSidebar: () => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
 }
@@ -19,18 +18,26 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   activeView,
   onSelectView,
-  sidebarCollapsed,
-  onToggleSidebar,
   drawerOpen,
   onToggleDrawer,
 }) => {
   const { theme, setTheme } = useTheme();
   const { health, apiOnline, status, token, authNeeded } = useSession();
   const [prefs, setPrefs] = useDisplayPrefs();
+  const island = useIslandState();
   const [sovOpen, setSovOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const sovRef = useRef<HTMLDivElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onOpenSov = () => {
+      setSovOpen((v) => !v);
+      setSettingsOpen(false);
+    };
+    window.addEventListener('maos:open-sovereignty', onOpenSov);
+    return () => window.removeEventListener('maos:open-sovereignty', onOpenSov);
+  }, []);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -97,28 +104,15 @@ export const Header: React.FC<HeaderProps> = ({
     : `on-device · 0 external · ${status?.audit_ok === false ? 'audit alert' : 'audited'}`;
 
   return (
-    <header className="app-header" role="banner">
+    <header className="app-header cw-topbar" role="banner">
       <div className="header-brand">
-        <button
-          type="button"
-          className={`icon-btn ${!sidebarCollapsed ? 'active' : ''}`}
-          onClick={onToggleSidebar}
-          title={`${sidebarCollapsed ? 'Expand' : 'Collapse'} workspace sidebar (Alt+B)`}
-          aria-label={sidebarCollapsed ? 'Show Workspace Sidebar' : 'Hide Workspace Sidebar'}
-          aria-expanded={!sidebarCollapsed}
-          data-testid="toggle-sidebar-btn"
-        >
-          <SidebarIcon size={15} />
-        </button>
-
         <div className="brand-lockup">
-          <BrandMark size={24} />
+          <BrandMark size={20} />
           <div className="brand-copy">
             <span className="brand-name">MAOS Sovereign</span>
             <span className="brand-crumb" aria-label="Active workspace breadcrumb">
-              <span>{currentNav?.group ?? 'Operations'}</span>
               <span aria-hidden="true">/</span>
-              <strong>{currentNav?.label ?? 'Ring'}</strong>
+              <strong>{currentNav?.label ?? 'Coworkers'}</strong>
             </span>
           </div>
         </div>
@@ -128,6 +122,18 @@ export const Header: React.FC<HeaderProps> = ({
             {modeTag}
           </span>
         )}
+      </div>
+
+      <div className="cw-topbar-center">
+        <FloatingIsland
+          workingCoworker={island.workingCoworker}
+          needsYouCount={island.needsYouCount}
+          routineUpdates={island.routineUpdates}
+          onActivate={() => {
+            onSelectView('ring');
+            requestActivateIsland(island.workingCoworker?.id);
+          }}
+        />
       </div>
 
       <div className="header-actions">

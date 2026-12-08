@@ -1,0 +1,342 @@
+/* MAOS Coworker Design System Tokens (docs/coworker/DESIGN.md D1 + D4).
+ * Single source of truth for typography, spacing, radii, heights, colours, glass, shadows, and motion.
+ * Nothing else in web-gui/src/ may hard-code a hex colour, radius, font size, or shadow.
+ */
+
+@font-face {
+  font-family: 'Inter Variable';
+  src: url('/fonts/InterVariable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* D1.1 Type */
+  --font-sans: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+
+  --text-xs: 12px;
+  --lh-xs: 16px;
+  --text-sm: 13px;
+  --lh-sm: 18px;
+  --text-md: 14px;
+  --lh-md: 20px;
+  --text-lg: 15px;
+  --lh-lg: 22px;
+  --text-xl: 16px;
+  --lh-xl: 22px;
+  --text-2xl: 18px;
+  --lh-2xl: 24px;
+  --text-3xl: 24px;
+  --lh-3xl: 30px;
+  --text-display: 32px;
+  --lh-display: 38px;
+
+  --weight-body: 400;
+  --weight-label: 500;
+  --weight-title: 600;
+  --weight-display: 700;
+
+  /* D1.2 Space (4px grid), heights, radii */
+  --space-2: 2px;
+  --space-4: 4px;
+  --space-6: 6px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --space-32: 32px;
+
+  --h-xs: 24px;
+  --h-sm: 28px;
+  --h-md: 32px;
+  --h-lg: 36px;
+  --h-xl: 40px;
+
+  --rail-w: 56px;
+  --island-h: 36px;
+  --contacts-w: 336px;
+  --right-panel-w: 380px;
+  --topbar-h: 40px;
+  --statusbar-h: 26px;
+
+  --radius-input: 6px;
+  --radius-btn: 8px;
+  --radius-card: 14px;
+  --radius-group: 16px;
+  --radius-bubble: 22px;
+  --radius-pill: 999px;
+  --radius-modal: 30px;
+  --radius-avatar-sm: 6px;
+  --radius-avatar-md: 8px;
+  --radius-avatar-lg: 12px;
+  --radius-avatar-xl: 24px;
+
+  /* D1.4 Motion */
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-hover: 0ms;
+  --dur-state: 180ms;
+  --dur-chunk: 300ms;
+
+  /* D1.3 Dark Theme (Default) */
+  --canvas: #18181a;
+  --frame: #0e0e10;
+  --surface: #212124;
+  --surface-raised: #28282c;
+  --surface-inset: #131316;
+  --surface-hover: rgba(255, 255, 255, 0.05);
+  --surface-active: rgba(255, 255, 255, 0.09);
+
+  --text: #f5f5f5;
+  --text-2: #d6d6d8;
+  --text-muted: #94949a;
+
+  --hairline: rgba(255, 255, 255, 0.05);
+  --hairline-strong: rgba(255, 255, 255, 0.08);
+  --border-bright: rgba(255, 255, 255, 0.2);
+
+  --accent: #14b8a6;
+  --accent-hover: #2dd4bf;
+  --accent-text: #5eead4;
+  --accent-ink: #ffffff;
+  --accent-subtle: rgba(20, 184, 166, 0.14);
+
+  --success: #34d399;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --info: #7dd3fc;
+
+  --pill-green-bg: rgba(52, 211, 153, 0.14);
+  --pill-green-ink: #34d399;
+  --pill-amber-bg: rgba(251, 191, 36, 0.15);
+  --pill-amber-ink: #fbbf24;
+  --pill-red-bg: rgba(248, 113, 113, 0.15);
+  --pill-red-ink: #f87171;
+
+  --glass: rgba(33, 33, 36, 0.78);
+  --glass-island: rgba(14, 14, 16, 0.88);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-none: none;
+  --focus-ring: 2px solid var(--accent);
+
+  /* D4 Canonical 16 Avatar Palette Swatches (--avatar-<name>, Dark tones) */
+  --avatar-teal: #14b8a6;
+  --avatar-teal-deep: #0f766e;
+  --avatar-cyan: #06b6d4;
+  --avatar-cyan-deep: #0e7490;
+  --avatar-sky: #0ea5e9;
+  --avatar-sky-deep: #0369a1;
+  --avatar-blue: #3b82f6;
+  --avatar-blue-deep: #1d4ed8;
+  --avatar-indigo: #6366f1;
+  --avatar-indigo-deep: #4338ca;
+  --avatar-violet: #8b5cf6;
+  --avatar-violet-deep: #6d28d9;
+  --avatar-purple: #a855f7;
+  --avatar-purple-deep: #7e22ce;
+  --avatar-fuchsia: #d946ef;
+  --avatar-fuchsia-deep: #a21caf;
+  --avatar-pink: #ec4899;
+  --avatar-pink-deep: #be185d;
+  --avatar-rose: #f43f5e;
+  --avatar-rose-deep: #be123c;
+  --avatar-red: #ef4444;
+  --avatar-red-deep: #b91c1c;
+  --avatar-orange: #f97316;
+  --avatar-orange-deep: #c2410c;
+  --avatar-amber: #f59e0b;
+  --avatar-amber-deep: #b45309;
+  --avatar-lime: #84cc16;
+  --avatar-lime-deep: #4d7c0f;
+  --avatar-emerald: #10b981;
+  --avatar-emerald-deep: #047857;
+  --avatar-slate: #64748b;
+  --avatar-slate-deep: #334155;
+
+  /* Compatibility aliases mapped strictly to DESIGN.md D1 tokens */
+  --bg: var(--canvas);
+  --surface-elevated: var(--surface-raised);
+  --bubble-bot: var(--surface);
+  --bubble-user: var(--accent);
+  --bubble-user-ink: var(--accent-ink);
+  --bubble-user-border: transparent;
+  --bubble-bot-border: transparent;
+  --code-inline-bg: var(--surface-raised);
+  --code-inline-border: var(--hairline-strong);
+  --border: var(--hairline-strong);
+  --border-subtle: var(--hairline);
+  --cta-bg: var(--accent);
+  --cta-bg-hover: var(--accent-hover);
+  --cta-ink: var(--accent-ink);
+  --cta-shadow: var(--shadow-none);
+  --card-shadow: var(--shadow-none);
+  --drawer-shadow: var(--shadow-float);
+  --text-dim: var(--text-muted);
+  --primary: var(--accent);
+  --primary-contrast: var(--accent-ink);
+  --status-green: var(--success);
+  --status-amber: var(--warning);
+  --status-red: var(--danger);
+  --status-blue: var(--info);
+  --neutral-bar: var(--text-muted);
+  --side-glass-bg: var(--frame);
+  --side-glass-item-hover: var(--surface-hover);
+  --side-glass-item-active: var(--surface-active);
+  --side-glass-rim: none;
+  --side-glass-sheen: none;
+  --side-glass-caustic: none;
+  --side-glass-shadow: none;
+  --refract-sidebar: none;
+  --refract-rail: none;
+  --stage-glow: transparent;
+  --scrim-bg: rgba(0, 0, 0, 0.56);
+  --dropdown-bg: var(--surface-raised);
+
+  --header-height: var(--topbar-h);
+  --sidebar-width: 240px;
+  --rail-width: var(--rail-w);
+  --statusbar-height: var(--statusbar-h);
+  --radius-shell: var(--radius-card);
+  --radius-panel: var(--radius-card);
+  --radius-glass: var(--radius-group);
+  --radius-control: var(--radius-btn);
+  --ease-out: var(--ease-standard);
+}
+
+[data-theme='light'] {
+  --canvas: #f4f4f5;
+  --frame: #e7e7ea;
+  --surface: #ffffff;
+  --surface-raised: #fafafa;
+  --surface-inset: #ececef;
+  --surface-hover: rgba(20, 20, 22, 0.05);
+  --surface-active: rgba(20, 20, 22, 0.08);
+
+  --text: #141416;
+  --text-2: #3a3a3e;
+  --text-muted: #5c5c63;
+
+  --hairline: rgba(20, 20, 22, 0.08);
+  --hairline-strong: rgba(20, 20, 22, 0.12);
+  --border-bright: rgba(20, 20, 22, 0.24);
+
+  --accent: #0d9488;
+  --accent-hover: #0f766e;
+  --accent-text: #0f766e;
+  --accent-ink: #ffffff;
+  --accent-subtle: rgba(13, 148, 136, 0.12);
+
+  --success: #16a34a;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --info: #0284c7;
+
+  --pill-green-bg: rgba(22, 163, 74, 0.12);
+  --pill-green-ink: #15803d;
+  --pill-amber-bg: rgba(217, 119, 6, 0.14);
+  --pill-amber-ink: #b45309;
+  --pill-red-bg: rgba(220, 38, 38, 0.12);
+  --pill-red-ink: #b91c1c;
+
+  --glass: rgba(255, 255, 255, 0.78);
+  --glass-island: rgba(14, 14, 16, 0.90);
+  --glass-border: rgba(20, 20, 22, 0.12);
+  --shadow-float: none;
+
+  --bubble-bot-border: var(--hairline);
+  --scrim-bg: rgba(20, 20, 22, 0.35);
+
+  /* D4 Canonical 16 Avatar Palette Swatches (Light tones) */
+  --avatar-teal: #0d9488;
+  --avatar-teal-deep: #115e59;
+  --avatar-cyan: #0891b2;
+  --avatar-cyan-deep: #155e75;
+  --avatar-sky: #0284c7;
+  --avatar-sky-deep: #075985;
+  --avatar-blue: #2563eb;
+  --avatar-blue-deep: #1e40af;
+  --avatar-indigo: #4f46e5;
+  --avatar-indigo-deep: #3730a3;
+  --avatar-violet: #7c3aed;
+  --avatar-violet-deep: #5b21b6;
+  --avatar-purple: #9333ea;
+  --avatar-purple-deep: #6b21a8;
+  --avatar-fuchsia: #c026d3;
+  --avatar-fuchsia-deep: #86198f;
+  --avatar-pink: #db2777;
+  --avatar-pink-deep: #9d174d;
+  --avatar-rose: #e11d48;
+  --avatar-rose-deep: #9f1239;
+  --avatar-red: #dc2626;
+  --avatar-red-deep: #991b1b;
+  --avatar-orange: #ea580c;
+  --avatar-orange-deep: #9a3412;
+  --avatar-amber: #d97706;
+  --avatar-amber-deep: #92400e;
+  --avatar-lime: #65a30d;
+  --avatar-lime-deep: #3f6212;
+  --avatar-emerald: #059669;
+  --avatar-emerald-deep: #065f46;
+  --avatar-slate: #475569;
+  --avatar-slate-deep: #1e293b;
+}
+
+[data-theme='high-contrast'] {
+  --canvas: #000000;
+  --frame: #000000;
+  --surface: #000000;
+  --surface-raised: #141414;
+  --surface-inset: #000000;
+  --surface-hover: #1c1c1c;
+  --surface-active: #2e2e2e;
+
+  --text: #ffffff;
+  --text-2: #ffffff;
+  --text-muted: #f5f5f5;
+
+  --hairline: #ffffff;
+  --hairline-strong: #ffffff;
+  --border-bright: #ffffff;
+
+  --accent: #2dd4bf;
+  --accent-hover: #5eead4;
+  --accent-text: #5eead4;
+  --accent-ink: #000000;
+  --accent-subtle: rgba(45, 212, 191, 0.25);
+
+  --success: #00ff00;
+  --warning: #ffff00;
+  --danger: #ff6666;
+  --info: #00ffff;
+
+  --pill-green-bg: #002b00;
+  --pill-green-ink: #00ff00;
+  --pill-amber-bg: #2b2b00;
+  --pill-amber-ink: #ffff00;
+  --pill-red-bg: #330000;
+  --pill-red-ink: #ff6666;
+
+  --glass: rgba(0, 0, 0, 0.92);
+  --glass-island: #000000;
+  --glass-border: #ffffff;
+  --shadow-float: none;
+  --focus-ring: 2px solid #ffff00;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-hover: 0ms;
+    --dur-state: 0ms;
+    --dur-chunk: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
