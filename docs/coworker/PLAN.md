@@ -86,7 +86,7 @@ These sections render only when they have content, in this order:
 
 ### P1.5 Cards (non-blocking, in the conversation and the Inbox)
 
-- **Approval card:** Allow once / Always for this skill and folder / Deny. There is **no "Always" on the strict tier** (email send). An unanswered card expires after 30 min and counts as a deny.
+- **Approval card:** Allow once / Always for this skill and folder / Deny. There is **no "Always" on the strict tier** (email send). Interactive cards stay open (`expires_at = NULL`) until answered or their run ends/cancels ("This approval is no longer active"); unattended routine cards hold for 24 h and then count as deny (ruling A8).
 - **Question card** for missing details.
 - **Plan card** only when there are side effects.
 - Routines never auto-approve.
@@ -122,9 +122,10 @@ Built **without the LLM** from yesterday's digest for the user's scopes: anomali
 Onboarding instantiates them with names and prompts filled from the domain model, for example "Operations Analyst" with `{entity_plural}` = "production lines". New fields:
 
 ```toml
-persona   = "Calm, precise. Cites sources. Short answers unless asked."   # ≤ 300 chars
-avatar    = "OA"
-greeting  = "Morning. {anomaly_count} things changed overnight — want the detail?"
+persona      = "Calm, precise. Cites sources. Short answers unless asked."   # ≤ 300 chars
+avatar_color = "teal"      # one of the 16 palette names (DESIGN.md D4 / ruling A10)
+avatar_glyph = "analyst"   # 'analyst' | 'monitor' | 'writer' | 'librarian' | 'specialist' | 'monogram'
+greeting     = "Morning. {anomaly_count} things changed overnight — want the detail?"
 memory_cap_chars = 2400
 ```
 
@@ -148,7 +149,7 @@ memory_cap_chars = 2400
 
 - **Caps.** One fact per line. `memory_cap_chars` per coworker; 1400 chars for About me. A write past the cap returns `memory_full`, which forces consolidation.
 - **Recall.** Keyword and FTS5 recall goes into `<memory>`.
-- **Background capture.** After 2 min of quiet, one constrained call returns `[{kind, line, quote}]`. A fact about the person is rejected unless `quote` is a substring of one of their messages. Capture never turns a one-off into a preference and never stores tool failures.
+- **Background capture.** Runs on thread idle `>= 15 min` with `>= 3` new turns, OR every `20` turns, OR on thread close (at most `20` ops per review; ruling A9). One constrained call returns `[{kind, line, quote}]`. A fact about the person is rejected unless `quote` is a substring of one of their messages. Capture never turns a one-off into a preference and never stores tool failures.
 - **Taint.** Tainted runs never write memory.
 - **Journal.** `ring_memory_journal(id, user_id, bot_id, op, before, after, source_run_id, at)` records every change, and Undo replays it.
 - **Nightly tidy.** Deterministic: TTL expiry and exact or near-duplicate dedupe. LLM "strike" proposals go to a **review list** and are never applied automatically.
@@ -351,9 +352,10 @@ Edits made outside MAOS are **not synced back in v1**. The vault is a generated 
 | **CW-01** | core | **Screenshot bugs:** (1) the xlsx request was answered "no tool can read Excel" even though ingest supports xlsx; (2) a follow-up re-searched the disk instead of using the already-read PDF; (3) internal wording "It requires review" leaked into a reply; (4) the run's stage said "ANALYST (FAILED)" while the run was completed | 00 | A reproduction test for each bug, red first. Then "read and list <x.xlsx>" returns the sheet contents, the follow-up answers from the thread document (P3.3), no internal flag text appears in replies, and the stage and run status agree |
 | **CW-02** | core | Events (P3.2) + persona + role templates (P2.1) + cache-stable prompt (P2.2) | 01 | New events on SSE for every recipe. The system block is byte-identical across turns (test). The templates contain no industry words |
 | **CW-03** | ui | **Coworker shell redesign**: every row of P1.1, reply-first (P1.2), Inspector drawer, context panel (P1.3), composer with attachments, a single sovereignty badge, Developer mode | 00 (mock events), 02 live | Screenshots of the P1.1 surfaces before and after. Default view: no reasoning, no tool chips, no IDs, no "Turn N". The right panel never shows an empty box. `npm run build` + desktop tests |
+| **CW-03b** | ui | **Visual system pass** (`docs/coworker/DESIGN.md` D1–D4, D8): `web-gui/src/styles/tokens.css`, local Inter bundle, D2 layout (icon rail, contacts column, header thread tabs + model chip, pill composer, right panel tabs, the island), D3 timings (400/750 ms delays, 5 s elapsed, stream fade, Steps pill), D4 ring-token avatars | 03 | Before/after screenshots of every D2 region in light + dark; grep shows 0 hex colours outside `tokens.css`; D8 accessibility checks; `npm run build` + desktop tests |
 | **CW-04** | platform | Identity + scopes + labels and packs + `Caller` + SQL filtering in the KB | 00 | `sovereign user add` works. Red team: a non-cleared caller gets 0 rows / 0 bytes for each `CANARY-*`. Workstation mode is unchanged (existing daemon tests) |
 | **CW-05** | core | Memory v2 + checkpoint + thread documents (P3.1, P3.3) | 02 | A capture with no matching quote is rejected. `memory_full` at the cap. Undo restores exactly. A tainted run writes nothing. The checkpoint fallback is deterministic |
-| **CW-06** | ui | Inbox, cards, About me / Memory tab with Remove, Undo toast | 03, 05 | A card expires as a deny (fake clock). No "Always" on email send. Undo reverts through the API |
+| **CW-06** | ui | Inbox, cards, About me / Memory tab with Remove, Undo toast (`DESIGN.md` D5–D7) | 03b, 05 | Routine card denies after 24h (fake clock); interactive card goes inactive on run cancel. No "Always" on email send. Undo reverts through the API |
 | **CW-07** | platform | Connectors (drop folder, watched folders) + raw store + hourly rollups + retention + **profiler** (P5.3 step 1) | 04 | All 3 fixture sets ingest idempotently. Profiles find the right entity, metric and timestamp columns in all 3 sets (golden files). Every row has a scope and labels |
 | **CW-08** | core | Routines engine (P4) + `routine_create` + `check_back` | 05 | Fake-clock tests: skip-if-running, auto-disable after 3 failures, quiet hours, a watch notifies only on a change, `act` → Needs-you card, never applied |
 | **CW-09** | platform | Discovery steps 2–4: domain model draft, onboarding API, generic baselines | 07 | On all 3 sets, the domain model names the right kind of entity and metrics (scripted LLM for CI, plus one live run under `gpu.lock`). Baselines flag ≥ 3 of the 4 seeded anomalies per set with no thresholds configured |
@@ -368,7 +370,7 @@ Edits made outside MAOS are **not synced back in v1**. The vault is a generated 
 | Wave | lead | core | ui | platform |
 |---|---|---|---|---|
 | 0 | CW-00 | — | — | — |
-| 1 | review and merge | CW-01 → CW-02 | CW-03 (mocks) | CW-04 |
+| 1 | review and merge | CW-01 → CW-02 | CW-03 (mocks) → CW-03b | CW-04 |
 | 2 | review and merge | CW-05 | CW-03 live | CW-07 |
 | 3 | review and merge | CW-08 | CW-06 | CW-09 |
 | 4 | review and merge | CW-11 (after CW-10 merges; `facts_at` last) | CW-12 | CW-10 |

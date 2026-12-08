@@ -1,6 +1,6 @@
 # MAOS Coworker Contracts (CW-00 Frozen Specification)
 
-Status: **CW-00 Frozen Specification (Approved with Amendments A1–A5)**  
+Status: **CW-00 Frozen Specification (Approved with Amendments A1–A11)**  
 Extends: `docs/ring/CONTRACTS.md` (C1–C12) additively. Existing `/api/chat` and Ring C1–C12 routes, request shapes, and SSE events remain untouched.
 
 > **Change rule:** Once Claude approves this document (`CONTRACTS APPROVED`), changing any frozen wire format, table column, config key, or endpoint requires a written ruling from Claude + `lead`.
@@ -72,7 +72,7 @@ Non-blocking interactive card streamed into the thread + synced to Inbox:
   "title": "Send summary email to ops-lead@company.local",
   "body": "Review recipients, subject, and verified numeric values before queueing send.",
   "status": "pending",
-  "expires_at": "2026-12-08T16:30:00Z",
+  "expires_at": null,
   "payload": {
     "approval_id": "apr_0123456789",
     "tier": "strict",
@@ -81,7 +81,8 @@ Non-blocking interactive card streamed into the thread + synced to Inbox:
 }
 ```
 `kind`: `"approval" | "question" | "plan"`.  
-`status`: `"pending" | "resolved" | "expired" | "denied"`.  
+`status`: `"pending" | "resolved" | "expired" | "denied" | "inactive"`.  
+`expires_at`: `null` for interactive run cards (become `"inactive"` on run end/cancel); RFC 3339 UTC `now + 24h` for unattended routine cards.  
 Rule: **`allow_always` MUST be `false`** on `strict` tier (email send).
 
 ### 1.5 `inbox_item`
@@ -127,6 +128,13 @@ Replaces/updates the active thread's file chip list in the right Context Panel:
 
 ### 2.1 `ring.sqlite` Additions (Next Migration; Additive)
 
+#### `ring_memory` Addition (A6)
+```sql
+ALTER TABLE ring_memory ADD COLUMN inclusion TEXT NOT NULL DEFAULT 'relevant'; -- 'always' | 'relevant'
+```
+- `'always'` lines are injected into `<memory>` every turn within `memory_cap_chars`.
+- `'relevant'` lines are recalled by keyword/FTS5 match within `memory_cap_chars`.
+
 #### `ring_memory_journal`
 Records every create/update/delete/consolidate on user or coworker memory for deterministic Undo:
 ```sql
@@ -165,6 +173,9 @@ CREATE TABLE IF NOT EXISTS ring_routines (
   watch_query_json     TEXT NOT NULL DEFAULT '{}',
   last_hash            TEXT,
   quiet_hours          TEXT NOT NULL DEFAULT '', -- e.g. "22:00-07:00" or ""
+  missed_policy        TEXT NOT NULL DEFAULT 'skip',   -- skip | run_once (A7)
+  overlap_policy       TEXT NOT NULL DEFAULT 'skip',   -- skip | wait (A7)
+  run_location         TEXT NOT NULL DEFAULT 'thread', -- thread | main (A7)
   enabled              INTEGER NOT NULL DEFAULT 1,
   fail_count           INTEGER NOT NULL DEFAULT 0,
   running_since        TEXT,                -- non-NULL while active; guards skip-if-running
@@ -186,11 +197,13 @@ CREATE TABLE IF NOT EXISTS ring_routine_runs (
   finished_at    TEXT,
   gate_outcome   TEXT NOT NULL,             -- precheck_skip | ran | quiet_hours_skip | overlapping_skip
   notify_outcome TEXT NOT NULL,             -- notified | dropped_normal | dropped_unchanged | pending_approval | error
-  status         TEXT NOT NULL,             -- completed | skipped | failed | waiting_approval
+  status         TEXT NOT NULL,             -- completed | skipped | failed | waiting_approval | needs_attention (A7)
   result_hash    TEXT,
   summary        TEXT NOT NULL DEFAULT '',
   error          TEXT
 );
+-- Note (A7): a routine run blocked on approval or question pauses with status 'needs_attention'
+-- rather than failing, and resumes when answered.
 CREATE INDEX IF NOT EXISTS idx_ring_routine_runs_rtn
   ON ring_routine_runs(routine_id, triggered_at DESC);
 ```
@@ -239,9 +252,9 @@ CREATE TABLE IF NOT EXISTS ring_cards (
   run_id          TEXT,
   user_id         TEXT NOT NULL,
   kind            TEXT NOT NULL,            -- approval | question | plan
-  status          TEXT NOT NULL,            -- pending | resolved | expired | denied
+  status          TEXT NOT NULL,            -- pending | resolved | expired | denied | inactive
   approval_id     TEXT,
-  expires_at      TEXT NOT NULL,
+  expires_at      TEXT,                     -- NULL for interactive cards; now+24h UTC for unattended routine cards (A8)
   payload_json    TEXT NOT NULL,
   resolution_json TEXT,
   created_at      TEXT NOT NULL,
@@ -249,6 +262,9 @@ CREATE TABLE IF NOT EXISTS ring_cards (
 );
 CREATE INDEX IF NOT EXISTS idx_ring_cards_user
   ON ring_cards(user_id, status, expires_at);
+-- Note (A8): Interactive cards wait with expires_at = NULL until answered or their run ends/cancels
+-- (transitioning to 'inactive', UI displays "This approval is no longer active").
+-- Unattended routine cards expire at now+24h and count as deny.
 
 CREATE TABLE IF NOT EXISTS ring_inbox (
   item_id      TEXT PRIMARY KEY,            -- "inb_" + 12 hex
@@ -645,8 +661,8 @@ All endpoints live under `/api`, require `Authorization: Bearer <token>`, pass H
 | Method & Path | Request / Query | Response Shape |
 |---|---|---|
 | `GET /api/routines` | `?bot_id=...` | `{ "routines": [RoutineRow] }` |
-| `POST /api/routines` | `{ "bot_id", "title_sentence", "trigger_kind", "schedule", "recipe_id", "slots_json"?, "mode"?, "watch_query_json"?, "quiet_hours"?, "thread_id"? }` | `201` `{ "routine": RoutineRow }` |
-| `PATCH /api/routines/{id}` | `{ "enabled"?, "schedule"?, "quiet_hours"?, "mode"? }` | `200` `{ "routine": RoutineRow }` |
+| `POST /api/routines` | `{ "bot_id", "title_sentence", "trigger_kind", "schedule", "recipe_id", "slots_json"?, "mode"?, "watch_query_json"?, "quiet_hours"?, "missed_policy"?, "overlap_policy"?, "run_location"?, "thread_id"? }` | `201` `{ "routine": RoutineRow }` |
+| `PATCH /api/routines/{id}` | `{ "enabled"?, "schedule"?, "quiet_hours"?, "mode"?, "missed_policy"?, "overlap_policy"?, "run_location"? }` | `200` `{ "routine": RoutineRow }` |
 | `POST /api/routines/{id}/run` | — | `202`/`200` `{ "routine_run": RoutineRunRow }` |
 | `DELETE /api/routines/{id}` | — | `200` `{ "deleted": true, "id" }` |
 | `GET /api/routines/{id}/runs` | `?limit=20` | `{ "runs": [RoutineRunRow] }` |
@@ -654,8 +670,9 @@ All endpoints live under `/api`, require `Authorization: Bearer <token>`, pass H
 ### 5.4 `/api/memory/*`
 | Method & Path | Request / Query | Response Shape |
 |---|---|---|
-| `GET /api/memory` | `?bot_id=...` | `{ "about_me": [ProfileEntry], "coworker_memory": [MemoryItem], "stats": { "about_me_chars": number, "about_me_cap": 1400, "coworker_chars": number, "coworker_cap": number } }` |
-| `POST /api/memory` | `{ "target": "about_me"\|"coworker", "bot_id"?, "kind", "key", "value", "quote"? }` | `201` `{ "item": ..., "journal_id" }` or `409 {"error":"memory_full: ..."}` |
+| `GET /api/memory` | `?bot_id=...` | `{ "about_me": [ProfileEntry], "coworker_memory": { "always": [MemoryItem], "relevant": [MemoryItem] }, "stats": { "about_me_chars": number, "about_me_cap": 1400, "coworker_chars": number, "coworker_cap": number } }` (grouped by `inclusion`, A6) |
+| `POST /api/memory` | `{ "target": "about_me"\|"coworker", "bot_id"?, "kind", "key", "value", "inclusion"?: "always"\|"relevant", "quote"? }` | `201` `{ "item": ..., "journal_id" }` or `409 {"error":"memory_full: ..."}` |
+| `PATCH /api/memory/{id}` | `{ "value"?, "inclusion"?: "always"\|"relevant" }` | `200` `{ "item": ..., "journal_id" }` or `409 {"error":"memory_full: ..."}` (A6) |
 | `DELETE /api/memory/{id}` | `?target=about_me\|coworker` | `200` `{ "deleted": true, "journal_id" }` |
 | `GET /api/memory/journal` | `?limit=50` | `{ "entries": [MemoryJournalEntry] }` |
 | `POST /api/memory/undo/{journal_id}` | — | `200` `{ "undone": true, "journal_id" }` or `409 {"error":"not_undoable: ..."}` |
@@ -701,3 +718,25 @@ label_packs = ["pii"]
 external_export_scopes = []     # admin opt-in per scope for read-only Markdown export
 export_root = "vault/exports"   # base directory for vault/export destinations (default "<data_dir>/vault/exports")
 ```
+
+---
+
+## 7. Coworker Role Templates & Group Chat Routing (A9–A11)
+
+### 7.1 `bots/*.toml` Role Template Fields (A10, handled by Core in CW-02)
+Replaces the free `avatar` initials field from `PLAN.md` P2.1:
+```toml
+persona          = "Calm, precise. Cites sources. Short answers unless asked."
+avatar_color     = "teal"     # one of the 16 DESIGN.md D4 palette names
+avatar_glyph     = "analyst"  # 'analyst' | 'monitor' | 'writer' | 'librarian' | 'specialist' | 'monogram'
+greeting         = "Ready when you are."
+memory_cap_chars = 2400
+```
+
+### 7.2 Memory Capture Cadence (A9)
+Background capture runs when a thread is idle for `>= 15 min` with `>= 3` new turns, **OR** every `20` turns, **OR** on thread close — capped at **at most `20` ops per review**. (Replaces the 2-minute quiet rule in `PLAN.md` P3.1.)
+
+### 7.3 Group Chat & `@mention` Routing (A11, for CW-08 / CW-11)
+- `@mentions` route first; when no `@mention` is present, the existing deterministic router picks the target coworker/recipe.
+- Coworker-to-coworker replies are capped at **`2` per root request** (loop guard).
+- Delegated work appears in the user's chat **only** as the lead coworker's synthesized reply plus a `Steps` entry (`activity_summary`).
