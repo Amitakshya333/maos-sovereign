@@ -268,6 +268,7 @@ pub struct ToolRunCtx<'a> {
     pub run_id: &'a str,
     pub step_id: &'a str,
     pub user_id: &'a str,
+    pub has_content_taint: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1456,6 +1457,9 @@ pub async fn apply_with_artifacts(
                 tainted,
             },
         ) => {
+            if ctx.has_content_taint || tainted {
+                return Err(RingError::policy_denied("tainted runs cannot write memory"));
+            }
             let (row_id, journal_id) = ctx.store.upsert_memory_with_taint_journaled(
                 ctx.user_id,
                 None,
@@ -1465,7 +1469,7 @@ pub async fn apply_with_artifacts(
                 "relevant",
                 None,
                 Some(ctx.run_id),
-                tainted,
+                false,
                 crate::ring::DEFAULT_MEMORY_CAP_CHARS,
             )?;
             Ok(json!({
@@ -2844,7 +2848,7 @@ async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResul
             kind: parsed.kind,
             key: key.to_owned(),
             value,
-            tainted: false,
+            tainted: ctx.has_content_taint,
         }),
     })
 }

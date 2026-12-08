@@ -1,3 +1,7 @@
+use axum::body::Body;
+use axum::http::Request;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::Router;
 use reqwest::header::AUTHORIZATION;
 use reqwest::StatusCode;
@@ -5,9 +9,12 @@ use serde_json::{json, Value};
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
 use sovereign::ring_api::coworker_router;
-use sovereign::server::{build_app_state, build_router, generate_session_token};
+use sovereign::server::{
+    build_app_state, build_router, generate_session_token, resolve_caller_from_token, AppState,
+};
 use sovereign::services::{build_app_services, workstation_user_id};
 use sovereign_agent::ring::UpsertThreadDocInput;
+use sovereign_kb::vault::{NewUser, UserStore};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +26,7 @@ struct ApiTestServer {
     base: String,
     token: String,
     store: Arc<sovereign_agent::ring::RingStore>,
+    users: Arc<UserStore>,
     _root: PathBuf,
     key_cleanup: PathBuf,
     handle: JoinHandle<()>,
@@ -94,16 +102,42 @@ documents = "./roots/documents"
 
     let services = build_app_services(&cfg, audit, None).unwrap();
     let ring_store = Arc::clone(&services.ring.as_ref().unwrap().store);
+    let users = Arc::clone(&services.users);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let token = generate_session_token();
     let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
 
+    async fn test_auth(
+        axum::extract::State(st): axum::extract::State<AppState>,
+        mut req: Request<Body>,
+        next: Next,
+    ) -> Response {
+        let tok = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        match tok.and_then(|t| resolve_caller_from_token(&st.users, &st.token, t)) {
+            Some(c) => {
+                req.extensions_mut().insert(c);
+                next.run(req).await
+            }
+            None => (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response(),
+        }
+    }
+
     let app = Router::new()
         .nest(
             "/api",
-            coworker_router(state.clone()).with_state(state.clone()),
+            coworker_router(state.clone())
+                .layer(middleware::from_fn_with_state(state.clone(), test_auth))
+                .with_state(state.clone()),
         )
         .merge(build_router(state));
 
@@ -115,6 +149,7 @@ documents = "./roots/documents"
         base: format!("http://{addr}"),
         token,
         store: ring_store,
+        users,
         _root: root,
         key_cleanup,
         handle,
@@ -309,7 +344,7 @@ async fn memory_v2_grouped_patch_journal_undo_and_thread_files_routes() {
     assert_eq!(files["files"].as_array().unwrap().len(), 1);
     assert_eq!(files["files"][0]["name"], json!("memo.txt"));
 
-    // 9. Backward compatibility: GET /api/ring/memory still returns {"items": ...}
+    // 9. Backward compatibility + A6 2400 cap on legacy /api/ring/memory.
     let legacy_mem: Value = client
         .get(format!("{}/api/ring/memory", srv.base))
         .header(AUTHORIZATION, format!("Bearer {}", srv.token))
@@ -320,4 +355,180 @@ async fn memory_v2_grouped_patch_journal_undo_and_thread_files_routes() {
         .await
         .unwrap();
     assert!(legacy_mem.get("items").is_some());
+
+    // Fill legacy /api/ring/memory to near 2400 then exceed 2400 -> 409 memory_full
+    let ok_legacy = client
+        .post(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "kind": "fact",
+            "key": "legacy_big",
+            "value": "L".repeat(2350),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_legacy.status(), StatusCode::OK);
+    let full_legacy = client
+        .post(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "kind": "fact",
+            "key": "legacy_overflow",
+            "value": "O".repeat(100),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full_legacy.status(), StatusCode::CONFLICT);
+    let full_body: Value = full_legacy.json().await.unwrap();
+    assert!(full_body["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("memory_full:"));
+}
+
+#[tokio::test]
+async fn cw05_reopen_8_coworker_router_enforces_caller_isolation_and_auth() {
+    let srv = spawn_cw05_server("caller_iso").await;
+    let client = reqwest::Client::new();
+
+    // Create two non-admin users in ring_users
+    let tok_alice = "tok_alice_cw05_iso";
+    let tok_bob = "tok_bob_cw05_iso";
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_alice",
+                "Alice",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_alice,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_bob",
+                "Bob",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_bob,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Unauthenticated /api/memory rejected with 401
+    let unauth = client
+        .get(format!("{}/api/memory", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Alice stores memory & thread file using her non-admin bearer token
+    let post_a = client
+        .post(format!("{}/api/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({
+            "target": "coworker",
+            "bot_id": "analyst",
+            "kind": "fact",
+            "key": "alice_only",
+            "value": "Alice private rule"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_a.status(), StatusCode::CREATED);
+    let body_a: Value = post_a.json().await.unwrap();
+    let alice_id = body_a["item"]["id"].as_i64().unwrap();
+    let alice_jid = body_a["journal_id"].as_str().unwrap().to_owned();
+
+    let (alice_tid, _) = srv
+        .store
+        .create_or_resolve_thread("usr_alice", None, "Alice docs")
+        .unwrap();
+    srv.store
+        .upsert_thread_doc(&UpsertThreadDocInput {
+            thread_id: &alice_tid,
+            user_id: "usr_alice",
+            vpath: "desktop:/alice.txt",
+            name: "alice.txt",
+            kind: "txt",
+            role: "read",
+            sha256: "alice_sha",
+            extracted_text: "Alice secret text",
+            tainted: false,
+        })
+        .unwrap();
+
+    // Bob sees 0 of Alice's memories/journals and cannot patch/delete/undo/read files
+    let bob_mem: Value = client
+        .get(format!("{}/api/memory?bot_id=analyst", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bob_mem["coworker_memory"]["always"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(bob_mem["coworker_memory"]["relevant"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let bob_patch = client
+        .patch(format!("{}/api/memory/{alice_id}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .json(&json!({ "value": "hijack" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_patch.status(), StatusCode::NOT_FOUND);
+
+    let bob_undo = client
+        .post(format!("{}/api/memory/undo/{alice_jid}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_undo.status(), StatusCode::NOT_FOUND);
+
+    let bob_files = client
+        .get(format!("{}/api/threads/{alice_tid}/files", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_files.status(), StatusCode::FORBIDDEN);
+
+    let bob_del = client
+        .delete(format!(
+            "{}/api/memory/{alice_id}?target=coworker",
+            srv.base
+        ))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_del.status(), StatusCode::NOT_FOUND);
+
+    let bob_journal: Value = client
+        .get(format!("{}/api/memory/journal?limit=20", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bob_journal["entries"].as_array().unwrap().is_empty());
 }

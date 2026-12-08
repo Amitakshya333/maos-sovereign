@@ -869,6 +869,7 @@ async fn read_document_returns_text_with_markers_and_content_taint() {
         run_id: "rr_doc",
         step_id: "s1",
         user_id: "local:test",
+        has_content_taint: false,
     };
 
     for vpath in ["downloads:/note.txt", "downloads:/metrics.csv"] {
@@ -915,6 +916,7 @@ async fn read_document_unsupported_type_is_extract_unsupported() {
         run_id: "rr_bin",
         step_id: "s1",
         user_id: "local:test",
+        has_content_taint: false,
     };
 
     let err = preview_with_extra(

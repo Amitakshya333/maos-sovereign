@@ -289,10 +289,22 @@ pub fn retrieve_top_memory_rows(
     prompt: &str,
     limit: usize,
 ) -> RingResult<Vec<(String, String, String)>> {
+    retrieve_top_memory_rows_for_bot(store, user_id, None, prompt, limit)
+}
+
+/// Rank stored `ring_memory` rows scoped to `bot_id` (plus shared `bot_id IS NULL` rows)
+/// by prompt word overlap (ties broken by `updated_at DESC`).
+pub fn retrieve_top_memory_rows_for_bot(
+    store: &RingStore,
+    user_id: &str,
+    bot_id: Option<&str>,
+    prompt: &str,
+    limit: usize,
+) -> RingResult<Vec<(String, String, String)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let rows = store.list_memory_rows_with_taint(user_id, 200)?;
+    let rows = store.list_memory_rows_with_taint_for_bot(user_id, bot_id, 200)?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -455,7 +467,9 @@ pub fn build_memory_section_for_prompt(
     let mut relevant_rows = store.search_relevant_memory_fts(user_id, bot_id, prompt, 16)?;
     if relevant_rows.is_empty() {
         // Keyword overlap fallback across untainted relevant entries if FTS tokenization yielded none.
-        for (kind, key, value) in retrieve_top_memory_rows(store, user_id, prompt, 12)? {
+        for (kind, key, value) in
+            retrieve_top_memory_rows_for_bot(store, user_id, bot_id, prompt, 12)?
+        {
             relevant_rows.push(MemoryItem {
                 id: 0,
                 bot_id: bot_id.map(str::to_owned),

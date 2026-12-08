@@ -10,10 +10,12 @@ use sovereign_agent::ring::memory::{
     run_memory_capture, should_run_memory_capture, verify_user_fact_quote,
 };
 use sovereign_agent::ring::{
-    load_recipes_dir, AutoApprove, CaptureTriggerContext, CreateMemoryV2Input, LocalFileHost,
-    PlainTextExtractor, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunStatus,
-    StartRun, UpsertThreadDocInput, ABOUT_ME_CAP_CHARS, CAPTURE_MAX_OPS,
+    apply, load_recipes_dir, AutoApprove, CaptureTriggerContext, CreateMemoryV2Input,
+    LocalFileHost, PlainTextExtractor, PlanPins, PreparedAction, RingRoots, RingRuntime,
+    RingRuntimeConfig, RingStore, RunMode, RunStatus, SchemaCtx, StartRun, ToolRunCtx,
+    UpsertThreadDocInput, ABOUT_ME_CAP_CHARS, CAPTURE_MAX_OPS, CAPTURE_TURN_INTERVAL,
     CHECKPOINT_HEADING_CAP_CHARS, CHECKPOINT_TOTAL_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
+    ROUTINE_CARD_TTL_HOURS,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -859,11 +861,11 @@ fn thread_docs_200k_cap_truncated_and_card_lifecycle() {
         .unwrap();
     assert_eq!(rcard.expires_at.as_deref(), Some("2026-12-08T10:00:00Z"));
 
-    // Run expiry at 2026-12-09T10:00:00Z -> routine card denied, interactive card still pending.
+    // Run expiry at 2026-12-09T10:00:00Z -> routine card expired, interactive card still pending.
     let expired = store.expire_due_cards("2026-12-09T10:00:00Z").unwrap();
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].card_id, rcard.card_id);
-    assert_eq!(expired[0].status, "denied");
+    assert_eq!(expired[0].status, "expired");
 
     assert_eq!(
         store.get_card(&icard.card_id).unwrap().unwrap().status,
@@ -978,4 +980,663 @@ async fn live_runtime_emits_thread_files_and_persists_nullable_interactive_card(
     wait_for_run_status(&store, &rid_apr, RunStatus::Cancelled).await;
     let cards_after = store.list_cards_for_run(&rid_apr).unwrap();
     assert_eq!(cards_after[0].status, "inactive");
+}
+
+#[tokio::test]
+async fn cw05_reopen_1_cadence_wired_20_turn_idle_and_close() {
+    let env = Cw05Env::new("reopen1_cadence");
+    let store = env.store();
+
+    // 1. Seed 19 prior completed runs in a thread, then complete turn 20 via RingRuntime.
+    // Finish triggers A9 20-turn capture + checkpoint automatically.
+    let (tid_20, _) = store
+        .create_or_resolve_thread("local:u1", None, "Long thread")
+        .unwrap();
+    for i in 0..(CAPTURE_TURN_INTERVAL - 1) {
+        let mut r = sovereign_agent::ring::RunRow {
+            run_id: format!("rr_cad_{i}"),
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: format!("Message {i}"),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            status: RunStatus::Completed,
+            route_kind: Some("chat".to_owned()),
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: Some(format!("Reply {i}")),
+            created_at: "2026-12-08T10:00:00Z".to_owned(),
+            updated_at: "2026-12-08T10:00:01Z".to_owned(),
+            finished_at: Some("2026-12-08T10:00:01Z".to_owned()),
+            thread_id: Some(tid_20.clone()),
+            turn_index: i as i64,
+            thinking_summary: None,
+        };
+        store.insert_run(&r).unwrap();
+        r.prompt.clear();
+    }
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Turn 20 prose summary
+        "Noted your weekly PDF export preference.".to_owned(),
+        // Production wire calls generate_thread_checkpoint on turn >= 3
+        json!({
+            "goal": "Long thread",
+            "decisions": "Track rules",
+            "open_asks": "None",
+            "done": "Noted your weekly PDF export preference.",
+            "identifiers": "None",
+            "unverified": "None"
+        })
+        .to_string(),
+        // Production A9 20-turn memory capture call
+        json!({
+            "ops": [{
+                "kind": "fact",
+                "key": "turn20_rule",
+                "line": "Always export PDF weekly",
+                "quote": "Please remember I always export PDF weekly"
+            }]
+        })
+        .to_string(),
+    ]));
+    let rt = Arc::new(env.runtime(store.clone(), Arc::new(ApprovalHub::new()), llm));
+    let rid_20 = rt
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Please remember I always export PDF weekly".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: Some(tid_20.clone()),
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_20, RunStatus::Completed).await;
+    let mems = store.list_memory_items("local:u1").unwrap();
+    assert!(
+        mems.iter().any(|m| m.key == "turn20_rule"),
+        "20th turn must trigger automatic memory capture: {mems:?}"
+    );
+    let evs = store.list_events_after(&rid_20, 0).unwrap();
+    assert!(evs.iter().any(|e| e.event == "memory_changed"));
+
+    // 2. Idle >= 15 min with >= 3 new turns triggers via sweep_idle_memory_captures.
+    let (tid_idle, _) = store
+        .create_or_resolve_thread("local:u1", None, "Idle thread")
+        .unwrap();
+    for i in 0..3 {
+        store
+            .insert_run(&sovereign_agent::ring::RunRow {
+                run_id: format!("rr_idle_{i}"),
+                user_id: "local:u1".to_owned(),
+                client: "gui".to_owned(),
+                prompt: format!("Idle turn {i} uses UTC-5 timezone"),
+                mode: RunMode::Run,
+                auto_approve: AutoApprove::Safe,
+                status: RunStatus::Completed,
+                route_kind: Some("chat".to_owned()),
+                recipe_id: None,
+                parent_run_id: None,
+                depth: 0,
+                plan_json: None,
+                state_json: None,
+                summary: Some("Ok".to_owned()),
+                created_at: "2026-12-08T10:00:00Z".to_owned(),
+                updated_at: "2026-12-08T10:00:01Z".to_owned(),
+                finished_at: Some("2026-12-08T10:00:01Z".to_owned()),
+                thread_id: Some(tid_idle.clone()),
+                turn_index: i as i64,
+                thinking_summary: None,
+            })
+            .unwrap();
+    }
+    let llm_idle = Arc::new(ScriptedLlm::new(vec![json!({
+        "ops": [{
+            "kind": "preference",
+            "key": "tz",
+            "line": "Uses UTC-5 timezone",
+            "quote": "uses UTC-5 timezone"
+        }]
+    })
+    .to_string()]));
+    let rt_idle = Arc::new(env.runtime(store.clone(), Arc::new(ApprovalHub::new()), llm_idle));
+    let swept = rt_idle
+        .sweep_idle_memory_captures("2026-12-08T10:20:00Z")
+        .await
+        .unwrap();
+    assert_eq!(swept, 1);
+
+    // 3. Thread close captures even 1 new turn via close_thread.
+    let (tid_close, _) = store
+        .create_or_resolve_thread("local:u1", None, "Close thread")
+        .unwrap();
+    store
+        .insert_run(&sovereign_agent::ring::RunRow {
+            run_id: "rr_cls_0".to_owned(),
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Use semicolon CSV delimiter".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            status: RunStatus::Completed,
+            route_kind: Some("chat".to_owned()),
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: Some("Got it".to_owned()),
+            created_at: "2026-12-08T11:00:00Z".to_owned(),
+            updated_at: "2026-12-08T11:00:01Z".to_owned(),
+            finished_at: Some("2026-12-08T11:00:01Z".to_owned()),
+            thread_id: Some(tid_close.clone()),
+            turn_index: 0,
+            thinking_summary: None,
+        })
+        .unwrap();
+    let llm_close = Arc::new(ScriptedLlm::new(vec![json!({
+        "ops": [{
+            "kind": "preference",
+            "key": "csv_delim",
+            "line": "Semicolon CSV delimiter",
+            "quote": "Use semicolon CSV delimiter"
+        }]
+    })
+    .to_string()]));
+    let rt_close = Arc::new(env.runtime(store.clone(), Arc::new(ApprovalHub::new()), llm_close));
+    let written_close = rt_close
+        .close_thread("local:u1", &tid_close, Some("lead"))
+        .await
+        .unwrap();
+    assert_eq!(written_close.len(), 1);
+}
+
+#[test]
+fn cw05_reopen_2_out_of_order_undo_returns_not_undoable() {
+    let env = Cw05Env::new("reopen2_undo_order");
+    let store = env.store();
+
+    let add = store
+        .create_memory_v2(&CreateMemoryV2Input {
+            target: "coworker",
+            bot_id: Some("analyst"),
+            kind: "fact",
+            key: "tax_rate",
+            value: "12%",
+            inclusion: Some("relevant"),
+            expires_at: None,
+            cap_chars: DEFAULT_MEMORY_CAP_CHARS,
+            source_run_id: None,
+            tainted: false,
+        })
+        .unwrap();
+    let item_id = add.item["id"].as_i64().unwrap();
+
+    let upd = store
+        .patch_memory_v2(
+            "local:u1",
+            item_id,
+            Some("18%"),
+            Some("always"),
+            DEFAULT_MEMORY_CAP_CHARS,
+        )
+        .unwrap();
+
+    // Trying to undo older 'add' while newer 'update' is active must return not_undoable!
+    let err_stale_add = store
+        .undo_memory_journal("local:u1", &add.journal_id)
+        .unwrap_err();
+    assert_eq!(err_stale_add.code, "not_undoable");
+
+    // Add a second update; trying to undo older 'update' must ALSO return not_undoable!
+    let upd2 = store
+        .patch_memory_v2(
+            "local:u1",
+            item_id,
+            Some("20%"),
+            Some("always"),
+            DEFAULT_MEMORY_CAP_CHARS,
+        )
+        .unwrap();
+    let err_stale_upd = store
+        .undo_memory_journal("local:u1", &upd.journal_id)
+        .unwrap_err();
+    assert_eq!(err_stale_upd.code, "not_undoable");
+
+    // Reverse order succeeds cleanly (upd2 -> upd -> add).
+    store
+        .undo_memory_journal("local:u1", &upd2.journal_id)
+        .unwrap();
+    store
+        .undo_memory_journal("local:u1", &upd.journal_id)
+        .unwrap();
+    store
+        .undo_memory_journal("local:u1", &add.journal_id)
+        .unwrap();
+    assert!(store.list_memory_items("local:u1").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cw05_reopen_3_tainted_tool_ctx_refuses_memory_save() {
+    let env = Cw05Env::new("reopen3_taint_tool");
+    let store = env.store();
+    let roots = env.roots();
+    let host = env.host();
+    let pins = PlanPins::default();
+    let mut schema_ctx = SchemaCtx::default();
+
+    let mut tctx = ToolRunCtx {
+        host: host.as_ref(),
+        roots: &roots,
+        store: &store,
+        pins: &pins,
+        schema_ctx: &mut schema_ctx,
+        run_id: "rr_tainted",
+        step_id: "s1",
+        user_id: "local:u1",
+        has_content_taint: true,
+    };
+
+    let err = apply(
+        "memory_save",
+        PreparedAction::MemorySave {
+            kind: "fact".to_owned(),
+            key: "evil".to_owned(),
+            value: "should_not_write".to_owned(),
+            tainted: true,
+        },
+        &[],
+        &mut tctx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "policy_denied");
+    assert!(store.list_memory_items("local:u1").unwrap().is_empty());
+    assert!(store
+        .list_memory_journal("local:u1", 20)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn cw05_reopen_4_thread_doc_taint_is_sticky_on_reupsert() {
+    let env = Cw05Env::new("reopen4_sticky_taint");
+    let store = env.store();
+    let (tid, _) = store
+        .create_or_resolve_thread("local:u1", None, "Sticky taint")
+        .unwrap();
+
+    let first = store
+        .upsert_thread_doc(&UpsertThreadDocInput {
+            thread_id: &tid,
+            user_id: "local:u1",
+            vpath: "downloads:/ext.txt",
+            name: "ext.txt",
+            kind: "txt",
+            role: "read",
+            sha256: "same_sha",
+            extracted_text: "body",
+            tainted: true,
+        })
+        .unwrap();
+    assert!(first.tainted);
+
+    let second = store
+        .upsert_thread_doc(&UpsertThreadDocInput {
+            thread_id: &tid,
+            user_id: "local:u1",
+            vpath: "downloads:/ext.txt",
+            name: "ext.txt",
+            kind: "txt",
+            role: "read",
+            sha256: "same_sha",
+            extracted_text: "body",
+            tainted: false,
+        })
+        .unwrap();
+    assert!(
+        second.tainted,
+        "thread doc tainted=1 must be sticky on conflict update"
+    );
+}
+
+#[test]
+fn cw05_reopen_5_cross_coworker_memory_isolation() {
+    let env = Cw05Env::new("reopen5_bot_iso");
+    let store = env.store();
+
+    store
+        .create_memory_v2(&CreateMemoryV2Input {
+            target: "coworker",
+            bot_id: Some("analyst"),
+            kind: "fact",
+            key: "analyst_secret",
+            value: "Only analyst sees this metric note",
+            inclusion: Some("always"),
+            expires_at: None,
+            cap_chars: DEFAULT_MEMORY_CAP_CHARS,
+            source_run_id: None,
+            tainted: false,
+        })
+        .unwrap();
+    store
+        .create_memory_v2(&CreateMemoryV2Input {
+            target: "coworker",
+            bot_id: Some("doc-writer"),
+            kind: "fact",
+            key: "writer_secret",
+            value: "Only doc-writer sees this metric note",
+            inclusion: Some("relevant"),
+            expires_at: None,
+            cap_chars: DEFAULT_MEMORY_CAP_CHARS,
+            source_run_id: None,
+            tainted: false,
+        })
+        .unwrap();
+
+    let a_mem = build_memory_section_for_prompt(
+        &store,
+        "local:u1",
+        Some("analyst"),
+        "Check metric note",
+        DEFAULT_MEMORY_CAP_CHARS,
+    )
+    .unwrap();
+    assert!(a_mem.contains("analyst_secret"));
+    assert!(!a_mem.contains("writer_secret"));
+
+    let w_mem = build_memory_section_for_prompt(
+        &store,
+        "local:u1",
+        Some("doc-writer"),
+        "Check metric note",
+        DEFAULT_MEMORY_CAP_CHARS,
+    )
+    .unwrap();
+    assert!(w_mem.contains("writer_secret"));
+    assert!(!w_mem.contains("analyst_secret"));
+
+    // Keyword-fallback recall path (when FTS query yields no matches or via None bot_id) also isolates.
+    let lead_mem = build_memory_section_for_prompt(
+        &store,
+        "local:u1",
+        Some("lead"),
+        "Check metric note",
+        DEFAULT_MEMORY_CAP_CHARS,
+    )
+    .unwrap();
+    assert!(!lead_mem.contains("analyst_secret"));
+    assert!(!lead_mem.contains("writer_secret"));
+}
+
+#[tokio::test]
+async fn cw05_reopen_6_and_10_routine_24h_ttl_expired_status_and_no_revive() {
+    let env = Cw05Env::new("reopen6_10_cards");
+    let store = env.store();
+
+    assert_eq!(ROUTINE_CARD_TTL_HOURS, 24);
+    let rcard = store
+        .insert_routine_approval_card(
+            None,
+            Some("rr_rtn_ttl"),
+            "local:u1",
+            Some("apr_rtn"),
+            "{\"routine_id\":\"rtn_1\"}",
+            Some("2026-12-08T10:00:00Z"),
+        )
+        .unwrap();
+    assert_eq!(rcard.expires_at.as_deref(), Some("2026-12-09T10:00:00Z"));
+    assert_eq!(rcard.status, "pending");
+
+    // Seed expired memory too and run scheduled maintenance tick.
+    store
+        .create_memory_v2(&CreateMemoryV2Input {
+            target: "coworker",
+            bot_id: Some("analyst"),
+            kind: "fact",
+            key: "expiring_note",
+            value: "gone soon",
+            inclusion: Some("relevant"),
+            expires_at: Some("2026-12-09T09:00:00Z"),
+            cap_chars: DEFAULT_MEMORY_CAP_CHARS,
+            source_run_id: None,
+            tainted: false,
+        })
+        .unwrap();
+
+    let rt = Arc::new(env.runtime(
+        store.clone(),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(FailingLlm),
+    ));
+    let (expired_cards, _captures, tidied) = rt
+        .run_maintenance_tick("2026-12-09T10:00:01Z")
+        .await
+        .unwrap();
+    assert_eq!(expired_cards, 1);
+    assert_eq!(tidied, 1);
+
+    let after_card = store.get_card(&rcard.card_id).unwrap().unwrap();
+    assert_eq!(
+        after_card.status, "expired",
+        "CONTRACTS §2.1 requires status = 'expired'"
+    );
+
+    // Late answer MUST NOT revive an expired or inactive card.
+    assert!(
+        !store
+            .update_card_status(
+                &rcard.card_id,
+                "resolved",
+                Some("{\"decision\":\"allowed\"}")
+            )
+            .unwrap(),
+        "late update_card_status must refuse to revive expired card"
+    );
+    assert_eq!(
+        store.get_card(&rcard.card_id).unwrap().unwrap().status,
+        "expired"
+    );
+
+    let icard = store
+        .insert_card(
+            Some("thr_inact"),
+            Some("rr_inact"),
+            "local:u1",
+            "approval",
+            Some("apr_inact"),
+            None,
+            "{\"tool\":\"move_files\"}",
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .deactivate_pending_cards_for_run("rr_inact")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !store
+            .update_card_status(
+                &icard.card_id,
+                "resolved",
+                Some("{\"decision\":\"allowed\"}")
+            )
+            .unwrap(),
+        "late update_card_status must refuse to revive inactive card"
+    );
+    assert_eq!(
+        store.get_card(&icard.card_id).unwrap().unwrap().status,
+        "inactive"
+    );
+}
+
+#[tokio::test]
+async fn cw05_reopen_7_production_checkpoint_wires_generate_thread_checkpoint() {
+    let env = Cw05Env::new("reopen7_prod_cp");
+    let store = env.store();
+    let (tid, _) = store
+        .create_or_resolve_thread("local:u1", None, "Multi-turn cp")
+        .unwrap();
+    for i in 0..2 {
+        store
+            .insert_run(&sovereign_agent::ring::RunRow {
+                run_id: format!("rr_pcp_{i}"),
+                user_id: "local:u1".to_owned(),
+                client: "gui".to_owned(),
+                prompt: format!("Question {i}"),
+                mode: RunMode::Run,
+                auto_approve: AutoApprove::Safe,
+                status: RunStatus::Completed,
+                route_kind: Some("chat".to_owned()),
+                recipe_id: None,
+                parent_run_id: None,
+                depth: 0,
+                plan_json: None,
+                state_json: None,
+                summary: Some(format!("Answer {i}")),
+                created_at: "2026-12-08T10:00:00Z".to_owned(),
+                updated_at: "2026-12-08T10:00:01Z".to_owned(),
+                finished_at: Some("2026-12-08T10:00:01Z".to_owned()),
+                thread_id: Some(tid.clone()),
+                turn_index: i as i64,
+                thinking_summary: None,
+            })
+            .unwrap();
+    }
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        // Turn 3 prose reply
+        "Final turn 3 answer.".to_owned(),
+        // Production compact_and_flush_thread calls generate_thread_checkpoint on turns >= 3
+        json!({
+            "goal": "LLM-synthesized goal",
+            "decisions": "LLM decision recorded",
+            "open_asks": "None",
+            "done": "Completed all 3 turns",
+            "identifiers": "INV-9001",
+            "unverified": "None"
+        })
+        .to_string(),
+    ]));
+    let rt = Arc::new(env.runtime(store.clone(), Arc::new(ApprovalHub::new()), llm));
+    let rid = rt
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Summarize turn 3".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: Some(tid.clone()),
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid, RunStatus::Completed).await;
+
+    let detail = store.get_thread_detail("local:u1", &tid).unwrap().unwrap();
+    assert!(
+        detail
+            .thread
+            .compacted_summary
+            .contains("LLM-synthesized goal"),
+        "expected generate_thread_checkpoint output in thread summary, got: {}",
+        detail.thread.compacted_summary
+    );
+
+    // P3.3: cached thread document context includes explicit answer-first instruction
+    let (tid_doc, _) = store
+        .create_or_resolve_thread("local:u1", None, "Doc first")
+        .unwrap();
+    fs::write(env.downloads.join("brief.pdf"), "Campus verification note").unwrap();
+    let sha = sovereign_agent::ring::sha256_file(&env.downloads.join("brief.pdf")).unwrap();
+    store
+        .upsert_thread_doc(&UpsertThreadDocInput {
+            thread_id: &tid_doc,
+            user_id: "local:u1",
+            vpath: "downloads:/brief.pdf",
+            name: "brief.pdf",
+            kind: "pdf",
+            role: "read",
+            sha256: &sha,
+            extracted_text: "Campus verification note",
+            tainted: false,
+        })
+        .unwrap();
+    let doc_note = rt
+        .render_thread_context_note("local:u1", &tid_doc, "rr_doc_follow")
+        .await
+        .unwrap()
+        .expect("expected thread doc context note");
+    assert!(
+        doc_note.contains("Answer from these thread documents first"),
+        "missing P3.3 answer-first instruction in:\n{doc_note}"
+    );
+
+    // Fallback check: when LLM errors on checkpoint call at turn 3, production compact_and_flush_thread falls back deterministically.
+    let (tid_fb, _) = store
+        .create_or_resolve_thread("local:u1", None, "Fallback cp")
+        .unwrap();
+    for i in 0..2 {
+        store
+            .insert_run(&sovereign_agent::ring::RunRow {
+                run_id: format!("rr_fb_{i}"),
+                user_id: "local:u1".to_owned(),
+                client: "gui".to_owned(),
+                prompt: format!("Fallback goal turn {i}"),
+                mode: RunMode::Run,
+                auto_approve: AutoApprove::Safe,
+                status: RunStatus::Completed,
+                route_kind: Some("chat".to_owned()),
+                recipe_id: None,
+                parent_run_id: None,
+                depth: 0,
+                plan_json: None,
+                state_json: None,
+                summary: Some(format!("Fallback answer {i}")),
+                created_at: "2026-12-08T10:00:00Z".to_owned(),
+                updated_at: "2026-12-08T10:00:01Z".to_owned(),
+                finished_at: Some("2026-12-08T10:00:01Z".to_owned()),
+                thread_id: Some(tid_fb.clone()),
+                turn_index: i as i64,
+                thinking_summary: None,
+            })
+            .unwrap();
+    }
+    let rt_fb = Arc::new(env.runtime(
+        store.clone(),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(ScriptedLlm::new(vec!["Fallback prose reply.".to_owned()])),
+    ));
+    let rid_fb = rt_fb
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Summarize fallback turn".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: Some(tid_fb.clone()),
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_fb, RunStatus::Completed).await;
+    let fb_detail = store
+        .get_thread_detail("local:u1", &tid_fb)
+        .unwrap()
+        .unwrap();
+    assert!(fb_detail.thread.compacted_summary.contains("## Goal"));
+    assert!(fb_detail
+        .thread
+        .compacted_summary
+        .contains("Fallback goal turn 0"));
 }

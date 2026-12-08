@@ -8,7 +8,7 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +19,7 @@ use sovereign_agent::ring::{
     RingEvent, RingRuntime, RunMode, RunRow, RunStatus, StartRun, ABOUT_ME_CAP_CHARS,
     DEFAULT_MEMORY_CAP_CHARS,
 };
+use sovereign_kb::vault::Caller;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,9 +89,8 @@ async fn fallback_not_found() -> Response {
 
 fn ring_err_response(err: RingError) -> Response {
     let status = match err.code {
-        "ring_disabled" | "run_not_found" | "thread_not_found" | "journal_not_found" => {
-            StatusCode::NOT_FOUND
-        }
+        "ring_disabled" | "not_found" | "run_not_found" | "thread_not_found"
+        | "journal_not_found" => StatusCode::NOT_FOUND,
         "run_active" | "not_resumable" | "run_finished" | "step_not_pending" | "plan_changed"
         | "not_undoable" | "memory_full" => StatusCode::CONFLICT,
         "invalid_input" | "root_unavailable" => StatusCode::BAD_REQUEST,
@@ -130,6 +130,19 @@ fn require_ring(state: &AppState) -> Result<Arc<RingRuntime>, Box<Response>> {
                 .into_response(),
         )
     })
+}
+
+fn require_caller(caller: Option<Extension<Caller>>) -> Result<Caller, Box<Response>> {
+    match caller {
+        Some(Extension(c)) => Ok(c),
+        None => Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response(),
+        )),
+    }
 }
 
 async fn get_config(State(state): State<AppState>) -> Response {
@@ -561,18 +574,29 @@ async fn get_thread_detail(
 
 async fn get_thread_files(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     AxumPath(thread_id): AxumPath<String>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     match ring.store.get_thread_detail(&user_id, &thread_id) {
-        Ok(None) => ring_err_response(RingError::not_found(
-            "thread_not_found",
-            format!("thread '{thread_id}' not found"),
-        )),
+        Ok(None) => match ring.store.get_thread_owner(&thread_id) {
+            Ok(Some(owner)) if owner != user_id => {
+                ring_err_response(RingError::policy_denied("thread belongs to another user"))
+            }
+            Ok(_) => ring_err_response(RingError::not_found(
+                "thread_not_found",
+                format!("thread '{thread_id}' not found"),
+            )),
+            Err(e) => ring_err_response(e),
+        },
         Ok(Some(_)) => match ring.store.list_thread_docs(&user_id, &thread_id) {
             Ok(docs) => {
                 let files: Vec<Value> = docs
@@ -941,13 +965,18 @@ fn coworker_cap_for_bot(ring: &RingRuntime, bot_id: Option<&str>) -> usize {
 
 async fn get_coworker_memory(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     Query(query): Query<CoworkerMemoryQuery>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     let cap = coworker_cap_for_bot(&ring, query.bot_id.as_deref());
     match ring
         .store
@@ -960,13 +989,18 @@ async fn get_coworker_memory(
 
 async fn post_coworker_memory(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     Json(body): Json<PostCoworkerMemoryBody>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     let cap = if matches!(body.target.trim(), "about_me" | "profile") {
         ABOUT_ME_CAP_CHARS
     } else {
@@ -994,14 +1028,19 @@ async fn post_coworker_memory(
 
 async fn patch_coworker_memory(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     AxumPath(id): AxumPath<i64>,
     Json(body): Json<PatchMemoryBody>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     let bot_id_opt = ring
         .store
         .list_memory_items(&user_id)
@@ -1023,14 +1062,19 @@ async fn patch_coworker_memory(
 
 async fn delete_coworker_memory(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     AxumPath(id): AxumPath<i64>,
     Query(query): Query<DeleteCoworkerMemoryQuery>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     match ring.store.delete_memory_v2(&user_id, id, &query.target) {
         Ok(journal_id) => {
             Json(json!({ "deleted": true, "journal_id": journal_id })).into_response()
@@ -1041,13 +1085,18 @@ async fn delete_coworker_memory(
 
 async fn get_memory_journal_route(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     Query(query): Query<MemoryJournalQuery>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     match ring.store.list_memory_journal(&user_id, limit) {
         Ok(entries) => Json(json!({ "entries": entries })).into_response(),
@@ -1057,13 +1106,18 @@ async fn get_memory_journal_route(
 
 async fn post_memory_undo_route(
     State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
     AxumPath(journal_id): AxumPath<String>,
 ) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id;
     match ring.store.undo_memory_journal(&user_id, &journal_id) {
         Ok(_) => Json(json!({ "undone": true, "journal_id": journal_id })).into_response(),
         Err(e) => ring_err_response(e),

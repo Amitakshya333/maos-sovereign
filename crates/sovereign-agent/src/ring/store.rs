@@ -6,6 +6,7 @@ use crate::ring::types::{
     ProfileEntry, RingCardRow, RingError, RingEvent, RingResult, RingThreadDetail,
     RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, ThreadDocRow,
     UpsertThreadDocInput, VPath, ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
+    ROUTINE_CARD_TTL_HOURS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
@@ -982,7 +983,7 @@ impl RingStore {
                  WHERE user_id = ?1
                    AND tainted = 0
                    AND inclusion = 'always'
-                   AND (?2 IS NULL OR bot_id = ?2 OR bot_id IS NULL)
+                   AND (bot_id IS NULL OR (?2 IS NOT NULL AND bot_id = ?2))
                    AND (expires_at IS NULL OR expires_at > ?3)
                  ORDER BY CASE WHEN bot_id = ?2 THEN 0 ELSE 1 END, updated_at DESC, id DESC",
             )
@@ -1020,7 +1021,7 @@ impl RingStore {
                    AND m.user_id = ?2
                    AND m.tainted = 0
                    AND m.inclusion = 'relevant'
-                   AND (?3 IS NULL OR m.bot_id = ?3 OR m.bot_id IS NULL)
+                   AND (m.bot_id IS NULL OR (?3 IS NOT NULL AND m.bot_id = ?3))
                    AND (m.expires_at IS NULL OR m.expires_at > ?4)
                  ORDER BY CASE WHEN m.bot_id = ?3 THEN 0 ELSE 1 END, bm25(ring_memory_fts) ASC, m.updated_at DESC, m.id DESC
                  LIMIT ?5",
@@ -1262,6 +1263,37 @@ impl RingStore {
         .map_err(sql_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_routine_approval_card(
+        &self,
+        thread_id: Option<&str>,
+        run_id: Option<&str>,
+        user_id: &str,
+        approval_id: Option<&str>,
+        payload_json: &str,
+        now_rfc3339: Option<&str>,
+    ) -> RingResult<RingCardRow> {
+        let base_dt = match now_rfc3339 {
+            Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|e| {
+                    RingError::invalid_input(format!("invalid rfc3339 timestamp '{ts}': {e}"))
+                })?,
+            None => chrono::Utc::now(),
+        };
+        let expires_dt = base_dt + chrono::Duration::hours(ROUTINE_CARD_TTL_HOURS);
+        let expires_at = expires_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.insert_card(
+            thread_id,
+            run_id,
+            user_id,
+            "approval",
+            approval_id,
+            Some(&expires_at),
+            payload_json,
+        )
+    }
+
     pub fn get_card(&self, card_id: &str) -> RingResult<Option<RingCardRow>> {
         let conn = self.lock()?;
         conn.query_row(
@@ -1302,7 +1334,7 @@ impl RingStore {
         let conn = self.lock()?;
         let affected = conn
             .execute(
-                "UPDATE ring_cards SET status = ?1, resolution_json = COALESCE(?2, resolution_json), resolved_at = ?3 WHERE card_id = ?4",
+                "UPDATE ring_cards SET status = ?1, resolution_json = COALESCE(?2, resolution_json), resolved_at = ?3 WHERE card_id = ?4 AND status = 'pending'",
                 params![status, resolution_json, &now, card_id],
             )
             .map_err(sql_err)?;
@@ -1391,7 +1423,7 @@ impl RingStore {
         let deny_json = r#"{"action":"deny","reason":"expired_24h"}"#;
         tx.execute(
             "UPDATE ring_cards
-             SET status = 'denied', resolution_json = ?1, resolved_at = ?2
+             SET status = 'expired', resolution_json = ?1, resolved_at = ?2
              WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?2",
             params![deny_json, now_rfc3339],
         )
@@ -1489,6 +1521,60 @@ impl RingStore {
         )
         .map_err(sql_err)?;
         Ok(())
+    }
+
+    pub fn get_thread_owner(&self, thread_id: &str) -> RingResult<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn list_distinct_memory_users(&self) -> RingResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT user_id FROM ring_memory ORDER BY user_id ASC")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_threads_for_capture_sweep(
+        &self,
+    ) -> RingResult<Vec<(String, String, usize, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, thread_id, last_capture_turn, updated_at
+                 FROM ring_threads
+                 ORDER BY updated_at ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
     }
 
     fn get_run_user_id_opt(&self, run_id: &str) -> RingResult<Option<String>> {
@@ -2391,7 +2477,7 @@ impl RingStore {
                extracted_text = excluded.extracted_text,
                char_count = excluded.char_count,
                truncated = excluded.truncated,
-               tainted = excluded.tainted",
+               tainted = (ring_thread_docs.tainted OR excluded.tainted)",
             params![
                 &doc_handle,
                 input.thread_id,
@@ -2643,17 +2729,28 @@ impl RingStore {
         user_id: &str,
         limit: usize,
     ) -> RingResult<Vec<(String, String, String, bool)>> {
+        self.list_memory_rows_with_taint_for_bot(user_id, None, limit)
+    }
+
+    pub fn list_memory_rows_with_taint_for_bot(
+        &self,
+        user_id: &str,
+        bot_id: Option<&str>,
+        limit: usize,
+    ) -> RingResult<Vec<(String, String, String, bool)>> {
+        let norm_bot = normalize_opt_bot_id(bot_id);
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT kind, key, value, tainted FROM ring_memory
                  WHERE user_id = ?1
-                 ORDER BY updated_at DESC, id DESC
-                 LIMIT ?2",
+                   AND (bot_id IS NULL OR (?2 IS NOT NULL AND bot_id = ?2))
+                 ORDER BY CASE WHEN bot_id = ?2 THEN 0 ELSE 1 END, updated_at DESC, id DESC
+                 LIMIT ?3",
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![user_id, limit as i64], |row| {
+            .query_map(params![user_id, norm_bot, limit as i64], |row| {
                 let tainted_i: i64 = row.get(3)?;
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, tainted_i != 0))
             })
@@ -3589,10 +3686,98 @@ fn memory_snapshot_json(user_id: &str, item: &MemoryItem, tainted: bool) -> Stri
     serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
 }
 
+fn memory_row_matches_snapshot(tx: &Transaction<'_>, snap: &MemoryRowSnapshot) -> RingResult<bool> {
+    let cur: Option<(MemoryItem, bool)> = tx
+        .query_row(
+            "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+             FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+            params![snap.id, &snap.user_id],
+            |row| Ok((row_to_memory_item(row)?, row.get::<_, i64>(9)? != 0)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((cur_item, cur_tainted)) = cur else {
+        return Ok(false);
+    };
+    Ok(cur_item.bot_id == snap.bot_id
+        && cur_item.kind == snap.kind
+        && cur_item.key == snap.key
+        && cur_item.value == snap.value
+        && cur_item.inclusion == snap.inclusion
+        && cur_item.expires_at == snap.expires_at
+        && cur_tainted == snap.tainted
+        && cur_item.updated_at == snap.updated_at)
+}
+
+fn memory_row_conflicts_for_restore(
+    tx: &Transaction<'_>,
+    snap: &MemoryRowSnapshot,
+) -> RingResult<bool> {
+    let exists_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ring_memory WHERE id = ?1",
+            params![snap.id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if exists_id.is_some() {
+        return Ok(true);
+    }
+    let exists_key: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ring_memory
+             WHERE user_id = ?1 AND COALESCE(bot_id, '') = COALESCE(?2, '') AND kind = ?3 AND key = ?4",
+            params![&snap.user_id, snap.bot_id.as_deref(), &snap.kind, &snap.key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(exists_key.is_some())
+}
+
+fn has_newer_active_journal_for_item(
+    tx: &Transaction<'_>,
+    entry: &MemoryJournalEntry,
+) -> RingResult<bool> {
+    let newer: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ring_memory_journal
+             WHERE user_id = ?1
+               AND target_kind = ?2
+               AND COALESCE(bot_id, '') = COALESCE(?3, '')
+               AND item_key = ?4
+               AND id > ?5
+               AND undone = 0
+               AND op != 'undo'
+             LIMIT 1",
+            params![
+                &entry.user_id,
+                &entry.target_kind,
+                entry.bot_id.as_deref(),
+                &entry.item_key,
+                entry.id,
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(newer.is_some())
+}
+
 fn replay_memory_journal_undo_tx(
     tx: &Transaction<'_>,
     entry: &MemoryJournalEntry,
 ) -> RingResult<()> {
+    if has_newer_active_journal_for_item(tx, entry)? {
+        return Err(RingError::new(
+            "not_undoable",
+            format!(
+                "memory journal '{}' is superseded by a newer change",
+                entry.journal_id
+            ),
+        ));
+    }
     match entry.target_kind.as_str() {
         "memory" => match entry.op.as_str() {
             "add" => {
@@ -3601,6 +3786,15 @@ fn replay_memory_journal_undo_tx(
                 })?;
                 let snap: MemoryRowSnapshot = serde_json::from_str(after_str)
                     .map_err(|e| RingError::internal(format!("corrupt journal after_json: {e}")))?;
+                if !memory_row_matches_snapshot(tx, &snap)? {
+                    return Err(RingError::new(
+                        "not_undoable",
+                        format!(
+                            "memory item for journal '{}' has changed since add",
+                            entry.journal_id
+                        ),
+                    ));
+                }
                 tx.execute(
                     "DELETE FROM ring_memory WHERE id = ?1 AND user_id = ?2",
                     params![snap.id, &entry.user_id],
@@ -3613,13 +3807,46 @@ fn replay_memory_journal_undo_tx(
                 .map_err(sql_err)?;
                 Ok(())
             }
-            "update" | "delete" | "consolidate" => {
+            "update" => {
                 let before_str = entry.before_json.as_deref().ok_or_else(|| {
                     RingError::new("not_undoable", "missing before_json on memory journal")
                 })?;
                 let snap: MemoryRowSnapshot = serde_json::from_str(before_str).map_err(|e| {
                     RingError::internal(format!("corrupt journal before_json: {e}"))
                 })?;
+                if let Some(after_str) = entry.after_json.as_deref() {
+                    let after_snap: MemoryRowSnapshot =
+                        serde_json::from_str(after_str).map_err(|e| {
+                            RingError::internal(format!("corrupt journal after_json: {e}"))
+                        })?;
+                    if !memory_row_matches_snapshot(tx, &after_snap)? {
+                        return Err(RingError::new(
+                            "not_undoable",
+                            format!(
+                                "memory item for journal '{}' has changed since update",
+                                entry.journal_id
+                            ),
+                        ));
+                    }
+                }
+                restore_memory_snapshot_tx(tx, &snap)
+            }
+            "delete" | "consolidate" => {
+                let before_str = entry.before_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing before_json on memory journal")
+                })?;
+                let snap: MemoryRowSnapshot = serde_json::from_str(before_str).map_err(|e| {
+                    RingError::internal(format!("corrupt journal before_json: {e}"))
+                })?;
+                if memory_row_conflicts_for_restore(tx, &snap)? {
+                    return Err(RingError::new(
+                        "not_undoable",
+                        format!(
+                            "memory item for journal '{}' already exists or was replaced",
+                            entry.journal_id
+                        ),
+                    ));
+                }
                 restore_memory_snapshot_tx(tx, &snap)
             }
             other => Err(RingError::new(
@@ -3634,6 +3861,30 @@ fn replay_memory_journal_undo_tx(
                 })?;
                 let prof: ProfileEntry = serde_json::from_str(after_str)
                     .map_err(|e| RingError::internal(format!("corrupt profile after_json: {e}")))?;
+                let cur: Option<ProfileEntry> = tx
+                    .query_row(
+                        "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+                         FROM ring_profile WHERE id = ?1 AND user_id = ?2",
+                        params![prof.id, &entry.user_id],
+                        row_to_profile,
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                if cur.as_ref().is_none_or(|c| {
+                    c.category != prof.category
+                        || c.key != prof.key
+                        || c.value != prof.value
+                        || c.tainted != prof.tainted
+                        || c.updated_at != prof.updated_at
+                }) {
+                    return Err(RingError::new(
+                        "not_undoable",
+                        format!(
+                            "profile entry for journal '{}' has changed since add",
+                            entry.journal_id
+                        ),
+                    ));
+                }
                 tx.execute(
                     "DELETE FROM ring_profile WHERE id = ?1 AND user_id = ?2",
                     params![prof.id, &entry.user_id],
@@ -3641,13 +3892,43 @@ fn replay_memory_journal_undo_tx(
                 .map_err(sql_err)?;
                 Ok(())
             }
-            "update" | "delete" => {
+            "update" => {
                 let before_str = entry.before_json.as_deref().ok_or_else(|| {
                     RingError::new("not_undoable", "missing before_json on profile journal")
                 })?;
                 let prof: ProfileEntry = serde_json::from_str(before_str).map_err(|e| {
                     RingError::internal(format!("corrupt profile before_json: {e}"))
                 })?;
+                if let Some(after_str) = entry.after_json.as_deref() {
+                    let after_prof: ProfileEntry =
+                        serde_json::from_str(after_str).map_err(|e| {
+                            RingError::internal(format!("corrupt profile after_json: {e}"))
+                        })?;
+                    let cur: Option<ProfileEntry> = tx
+                        .query_row(
+                            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+                             FROM ring_profile WHERE id = ?1 AND user_id = ?2",
+                            params![after_prof.id, &entry.user_id],
+                            row_to_profile,
+                        )
+                        .optional()
+                        .map_err(sql_err)?;
+                    if cur.as_ref().is_none_or(|c| {
+                        c.category != after_prof.category
+                            || c.key != after_prof.key
+                            || c.value != after_prof.value
+                            || c.tainted != after_prof.tainted
+                            || c.updated_at != after_prof.updated_at
+                    }) {
+                        return Err(RingError::new(
+                            "not_undoable",
+                            format!(
+                                "profile entry for journal '{}' has changed since update",
+                                entry.journal_id
+                            ),
+                        ));
+                    }
+                }
                 tx.execute(
                     "INSERT INTO ring_profile (id, user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -3657,6 +3938,48 @@ fn replay_memory_journal_undo_tx(
                        confidence = excluded.confidence,
                        tainted = excluded.tainted,
                        updated_at = excluded.updated_at",
+                    params![
+                        prof.id,
+                        &entry.user_id,
+                        &prof.category,
+                        &prof.key,
+                        &prof.value,
+                        &prof.source_run_id,
+                        prof.confidence,
+                        i64::from(prof.tainted),
+                        &prof.updated_at,
+                    ],
+                )
+                .map_err(sql_err)?;
+                Ok(())
+            }
+            "delete" => {
+                let before_str = entry.before_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing before_json on profile journal")
+                })?;
+                let prof: ProfileEntry = serde_json::from_str(before_str).map_err(|e| {
+                    RingError::internal(format!("corrupt profile before_json: {e}"))
+                })?;
+                let conflict: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM ring_profile WHERE id = ?1 OR (user_id = ?2 AND category = ?3 AND key = ?4)",
+                        params![prof.id, &entry.user_id, &prof.category, &prof.key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                if conflict.is_some() {
+                    return Err(RingError::new(
+                        "not_undoable",
+                        format!(
+                            "profile entry for journal '{}' already exists or was replaced",
+                            entry.journal_id
+                        ),
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO ring_profile (id, user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         prof.id,
                         &entry.user_id,
