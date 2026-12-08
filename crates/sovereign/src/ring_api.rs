@@ -881,11 +881,70 @@ async fn delete_contact_route(
     }
 }
 
+fn run_stage_from_row_and_events(row: &RunRow, events: &[RingEvent]) -> Value {
+    let mut active_agent: Option<String> = None;
+    let mut last_agent: Option<String> = None;
+    for ev in events {
+        if ev.event == "delegation" {
+            if let Some(bot) = ev.data.get("bot_id").and_then(|v| v.as_str()) {
+                let st = ev.data.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if !bot.is_empty() {
+                    last_agent = Some(bot.to_owned());
+                    if st == "started" {
+                        active_agent = Some(bot.to_owned());
+                    } else if active_agent.as_deref() == Some(bot) {
+                        active_agent = None;
+                    }
+                }
+            }
+        } else if ev.event == "step_started" {
+            if let Some(agent) = ev
+                .data
+                .get("agent_path")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|v| v.as_str())
+            {
+                if !agent.is_empty() {
+                    last_agent = Some(agent.to_owned());
+                }
+            }
+        }
+    }
+    let label = if row.status == RunStatus::Running {
+        active_agent.or(last_agent)
+    } else {
+        last_agent.or(active_agent)
+    }
+    .unwrap_or_else(|| "lead".to_owned())
+    .to_ascii_uppercase();
+
+    let status = match row.status {
+        RunStatus::Completed => "COMPLETED",
+        RunStatus::Partial => "PARTIAL",
+        RunStatus::Failed => "FAILED",
+        RunStatus::Cancelled => "CANCELLED",
+        RunStatus::WaitingApproval => "WAITING_APPROVAL",
+        RunStatus::Interrupted => "INTERRUPTED",
+        RunStatus::Running => "RUNNING",
+    };
+
+    json!({
+        "label": label,
+        "status": status,
+    })
+}
+
 fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
     let undoable = ring
         .store
         .list_undoable_journals_for_run(&row.run_id)
         .unwrap_or_default();
+    let events = ring
+        .store
+        .list_events_after(&row.run_id, 0)
+        .unwrap_or_default();
+    let stage = run_stage_from_row_and_events(row, &events);
     json!({
         "run_id": row.run_id,
         "thread_id": row.thread_id,
@@ -893,6 +952,7 @@ fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
         "thinking_summary": row.thinking_summary,
         "prompt": row.prompt,
         "status": row.status,
+        "stage": stage,
         "route": row.route_kind,
         "recipe_id": row.recipe_id,
         "created_at": row.created_at,
@@ -954,4 +1014,101 @@ fn add_days_to_rfc3339(ts: &str, days: u32) -> String {
     let m2 = mp + if mp < 10 { 3 } else { -9 };
     let y_out = y2 + if m2 <= 2 { 1 } else { 0 };
     format!("{y_out:04}-{m2:02}-{d2:02}T{time_part}")
+}
+
+#[cfg(test)]
+mod cw01_stage_tests {
+    use super::*;
+    use sovereign_agent::ring::{LocalFileHost, RingRoots, RingRuntimeConfig, RingStore};
+    use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
+    use sovereign_llm::{CompletionOptions, CompletionResponse};
+    use sovereign_types::{ChatMessage, ModelRole, Result as SovResult};
+    use std::collections::BTreeMap;
+    use tokio::sync::mpsc;
+
+    struct NullLlm;
+    #[async_trait::async_trait]
+    impl AgentLlm for NullLlm {
+        async fn stream_completion(
+            &self,
+            _r: ModelRole,
+            _m: Vec<ChatMessage>,
+            _o: CompletionOptions,
+            _tx: mpsc::UnboundedSender<String>,
+        ) -> SovResult<CompletionResponse> {
+            unreachable!()
+        }
+    }
+
+    struct NullAudit;
+    impl AgentAuditSink for NullAudit {
+        fn record_event(&self, _p: Value) -> SovResult<u64> {
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn run_summary_stage_never_says_failed_when_run_is_completed() {
+        let dir =
+            std::env::temp_dir().join(format!("maos_cw01_api_{}", uuid::Uuid::new_v4().simple()));
+        let ws = dir.join("ws");
+        let dd = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&dd).unwrap();
+        let mut rmap = BTreeMap::new();
+        rmap.insert(
+            "desktop".into(),
+            dir.join("desktop").to_string_lossy().into_owned(),
+        );
+        std::fs::create_dir_all(dir.join("desktop")).unwrap();
+        let roots =
+            Arc::new(RingRoots::from_config(&rmap, &ws, std::slice::from_ref(&dd)).unwrap());
+        let host = Arc::new(LocalFileHost::new((*roots).clone(), dd.join("q")));
+        let store = Arc::new(RingStore::open(dd.join("ring.sqlite")).unwrap());
+        let rt = RingRuntime::new(
+            Arc::clone(&store),
+            host,
+            roots,
+            dd.join("q"),
+            Vec::new(),
+            Arc::new(NullLlm),
+            Arc::new(ApprovalHub::new()),
+            Arc::new(NullAudit),
+            RingRuntimeConfig::default(),
+        );
+        let row = RunRow {
+            run_id: "rr_stage_1".to_owned(),
+            user_id: "local:test".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Ask analyst to check data".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            status: RunStatus::Completed,
+            route_kind: Some("planner".to_owned()),
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: Some("Done".to_owned()),
+            created_at: "2026-12-08T10:00:00Z".to_owned(),
+            updated_at: "2026-12-08T10:00:05Z".to_owned(),
+            finished_at: Some("2026-12-08T10:00:05Z".to_owned()),
+            thread_id: None,
+            turn_index: 0,
+            thinking_summary: None,
+        };
+        store.insert_run(&row).unwrap();
+        store
+            .append_event(
+                "rr_stage_1",
+                "delegation",
+                &json!({ "bot_id": "analyst", "status": "failed" }),
+            )
+            .unwrap();
+        let sum = run_row_to_summary(&rt, &row);
+        assert_eq!(sum["stage"]["label"], json!("ANALYST"));
+        assert_eq!(sum["stage"]["status"], json!("COMPLETED"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

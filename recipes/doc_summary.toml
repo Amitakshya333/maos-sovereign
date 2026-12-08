@@ -6,11 +6,15 @@ priority = 55
 
 [match]
 any = [
-  '\b(summarize|summarise|summary|key\s+points)\b.*\b(document|doc|pdf|docx|report|notes?|minutes|contract|file)\b',
-  '\b(summarize|summarise|read|explain)\b.*\.(pdf|docx?|txt|md)\b',
+  '\b(summarize|summarise|summary|key\s+points)\b.*\b(document|doc|pdf|docx|xlsx|spreadsheet|report|notes?|minutes|contract|file)\b',
+  '\b(summarize|summarise|read|explain|list|open|show)\b.*\.(pdf|docx?|xlsx?|csv|txt|md)\b',
 ]
 all = []
-none = ['\b(email|mail|thread|messages?|weekly\s+report|send)\b']
+none = [
+  '\b(email|mail|thread|messages?|weekly\s+report|send)\b',
+  '\b(into\b.*\b(?:xlsx|excel|spreadsheet|word|docx|zip|archive)|convert|upload|move|copy|rename|delete|trash)\b',
+  '\bwhat\s+is\s+the\b.*\b(total|cost|sum|average|mean|count|maximum|minimum)\b|\bhow\s+(?:much|many)\b',
+]
 verbs = ["summarize", "summarise"]
 examples = [
   "Summarize the contract PDF in Documents",

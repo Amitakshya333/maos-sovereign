@@ -1292,6 +1292,36 @@ pub struct ProfileEntry {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDocRow {
+    pub doc_handle: String,
+    pub thread_id: String,
+    pub user_id: String,
+    pub vpath: String,
+    pub name: String,
+    pub kind: String,
+    pub role: String,
+    pub sha256: String,
+    pub extracted_text: String,
+    pub char_count: i64,
+    pub truncated: bool,
+    pub tainted: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertThreadDocInput<'a> {
+    pub thread_id: &'a str,
+    pub user_id: &'a str,
+    pub vpath: &'a str,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub role: &'a str,
+    pub sha256: &'a str,
+    pub extracted_text: &'a str,
+    pub tainted: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmailEdits {
     #[serde(default)]
