@@ -51,6 +51,19 @@ interface ForceEdge extends SimulationLinkDatum<ForceNode> {
   kind: string;
 }
 
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatGraphNodeLabel(node: VaultGraphNode): string {
+  if (node.kind === 'daily') {
+    const m = /(\d{4})-(\d{2})-(\d{2})/.exec(`${node.id} ${node.label}`);
+    if (m) {
+      const monthName = SHORT_MONTHS[Number(m[2]) - 1] ?? m[2];
+      return `Daily · ${monthName} ${m[3]}`;
+    }
+  }
+  return node.label.length > 22 ? `${node.label.slice(0, 20)}…` : node.label;
+}
+
 function VaultForceGraph({
   nodes,
   edges,
@@ -66,8 +79,8 @@ function VaultForceGraph({
     if (nodes.length === 0) return { simNodes: [] as ForceNode[], simEdges: [] as ForceEdge[] };
     const simNodes: ForceNode[] = nodes.map((n, i) => ({
       ...n,
-      x: 360 + Math.cos(i * 1.4) * 165,
-      y: 210 + Math.sin(i * 1.4) * 130,
+      x: 360 + Math.cos(i * 1.4) * 180,
+      y: 210 + Math.sin(i * 1.4) * 140,
     }));
     const nodeIds = new Set(simNodes.map((n) => n.id));
     const simEdges: ForceEdge[] = edges
@@ -79,14 +92,18 @@ function VaultForceGraph({
         'link',
         forceLink<ForceNode, ForceEdge>(simEdges)
           .id((d) => d.id)
-          .distance(175),
+          .distance(185),
       )
-      .force('charge', forceManyBody<ForceNode>().strength(-520))
+      .force('charge', forceManyBody<ForceNode>().strength(-680))
       .force('center', forceCenter<ForceNode>(360, 210))
-      .force('collide', forceCollide<ForceNode>(64))
+      .force('collide', forceCollide<ForceNode>(74))
       .stop();
 
-    sim.tick(220);
+    sim.tick(240);
+    for (const n of simNodes) {
+      n.x = Math.max(125, Math.min(595, n.x ?? 360));
+      n.y = Math.max(52, Math.min(368, n.y ?? 210));
+    }
     return { simNodes, simEdges };
   }, [nodes, edges]);
 
@@ -125,7 +142,20 @@ function VaultForceGraph({
           const x = node.x ?? 360;
           const y = node.y ?? 210;
           const isSelected = node.id === activePath;
-          const r = 10 + Math.min(8, node.degree * 2);
+          const r = 10 + Math.min(7, node.degree * 2);
+          const shortLabel = formatGraphNodeLabel(node);
+          const dx = x - 360;
+          const dy = y - 210;
+          const sidePlacement = Math.abs(dx) >= 24;
+          const lx = sidePlacement ? (dx >= 0 ? r + 8 : -(r + 8)) : 0;
+          const ly = sidePlacement ? 4 : dy >= 0 ? r + 18 : -(r + 12);
+          const anchor = sidePlacement ? (dx >= 0 ? 'start' : 'end') : 'middle';
+          const pillW = Math.max(64, shortLabel.length * 6.8 + 14);
+          const pillH = 20;
+          const rectX =
+            anchor === 'start' ? lx - 6 : anchor === 'end' ? lx - pillW + 6 : -pillW / 2;
+          const rectY = ly - 14;
+
           return (
             <g
               key={node.id}
@@ -142,9 +172,11 @@ function VaultForceGraph({
                 }
               }}
             >
+              <title>{`${node.label} (${node.scope})`}</title>
               <circle r={r} className={`cw-graph-circle cw-scope-${node.kind}`} />
-              <text y={r + 14} textAnchor="middle" className="cw-graph-label">
-                {node.label.length > 26 ? `${node.label.slice(0, 24)}…` : node.label}
+              <rect x={rectX} y={rectY} width={pillW} height={pillH} rx={6} className="cw-graph-halo" />
+              <text x={lx} y={ly} textAnchor={anchor} className="cw-graph-label">
+                {shortLabel}
               </text>
             </g>
           );

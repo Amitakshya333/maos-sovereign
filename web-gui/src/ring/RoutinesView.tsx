@@ -15,15 +15,44 @@ import {
 } from './ringClient';
 import type { DomainModel, RingAgentInfo, RoutineRow, RoutineRunRow } from './ringTypes';
 
-const DAYS = [
-  { key: 'mon', label: 'Mon', defaultSchedule: 'mondays 09:00' },
-  { key: 'tue', label: 'Tue', defaultSchedule: 'tuesdays 09:00' },
-  { key: 'wed', label: 'Wed', defaultSchedule: 'wednesdays 09:00' },
-  { key: 'thu', label: 'Thu', defaultSchedule: 'thursdays 09:00' },
-  { key: 'fri', label: 'Fri', defaultSchedule: 'fridays 16:00' },
-  { key: 'sat', label: 'Sat', defaultSchedule: 'saturdays 10:00' },
-  { key: 'sun', label: 'Sun', defaultSchedule: 'sundays 10:00' },
+const DAY_META = [
+  { key: 'mon', short: 'Mon', defaultSchedule: 'mondays 09:00' },
+  { key: 'tue', short: 'Tue', defaultSchedule: 'tuesdays 09:00' },
+  { key: 'wed', short: 'Wed', defaultSchedule: 'wednesdays 09:00' },
+  { key: 'thu', short: 'Thu', defaultSchedule: 'thursdays 09:00' },
+  { key: 'fri', short: 'Fri', defaultSchedule: 'fridays 16:00' },
+  { key: 'sat', short: 'Sat', defaultSchedule: 'saturdays 10:00' },
+  { key: 'sun', short: 'Sun', defaultSchedule: 'sundays 10:00' },
 ] as const;
+
+interface WeekDaySlot {
+  key: string;
+  label: string;
+  defaultSchedule: string;
+  isToday: boolean;
+  isFuture: boolean;
+}
+
+function getCurrentWeekSlots(now = new Date()): WeekDaySlot[] {
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const offsetFromMon = (startOfToday.getDay() + 6) % 7;
+  const monday = new Date(startOfToday);
+  monday.setDate(startOfToday.getDate() - offsetFromMon);
+
+  return DAY_META.map((meta, idx) => {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + idx);
+    const isToday = d.getTime() === startOfToday.getTime();
+    const isFuture = d.getTime() > startOfToday.getTime();
+    return {
+      key: meta.key,
+      label: `${meta.short} ${d.getDate()}`,
+      defaultSchedule: meta.defaultSchedule,
+      isToday,
+      isFuture,
+    };
+  });
+}
 
 function routineOccursOnDay(schedule: string, dayKey: string): boolean {
   const s = schedule.toLowerCase();
@@ -46,6 +75,11 @@ function statusBadgeInfo(r: RoutineRow): { label: string; cls: string } {
   if (raw === 'failed' || r.fail_count >= 3) return { label: 'failed', cls: 'cw-status-danger' };
   if (raw === 'done' || raw === 'completed') return { label: 'done', cls: 'cw-status-ok' };
   return { label: 'queued', cls: 'cw-status-muted' };
+}
+
+function calendarSlotBadge(r: RoutineRow, day: WeekDaySlot): { label: string; cls: string } {
+  if (day.isFuture) return { label: 'scheduled', cls: 'cw-status-muted' };
+  return statusBadgeInfo(r);
 }
 
 export interface RoutinesViewProps {
@@ -487,13 +521,18 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
           </section>
         )}
 
-        {/* Week Calendar View (D5) */}
+        {/* Week Calendar View (D5 + V2 dates, today highlight, future scheduled) */}
         {!loading && routines.length > 0 && viewMode === 'calendar' && (
           <section className="cw-week-cal" data-testid="routines-week-calendar">
-            {DAYS.map((day) => {
+            {getCurrentWeekSlots().map((day) => {
               const dayRoutines = routines.filter((r) => routineOccursOnDay(r.schedule, day.key));
               return (
-                <div key={day.key} className="cw-week-col">
+                <div
+                  key={day.key}
+                  className={`cw-week-col ${day.isToday ? 'today' : ''}`}
+                  aria-current={day.isToday ? 'date' : undefined}
+                  data-testid={`week-col-${day.key}`}
+                >
                   <div className="cw-week-col-head">
                     <span>{day.label}</span>
                     <button
@@ -518,7 +557,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                     ) : (
                       dayRoutines.map((r) => {
                         const cw = coworkerById.get(r.bot_id) ?? roster[0];
-                        const badge = statusBadgeInfo(r);
+                        const badge = calendarSlotBadge(r, day);
                         return (
                           <button
                             key={`${day.key}-${r.id}`}

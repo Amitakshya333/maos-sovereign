@@ -42,8 +42,30 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
   const [scope, setScope] = useState('operations');
   const [clearance, setClearance] = useState('internal');
 
-  // Owner edits before confirmation
+  // Owner edits & include toggles before confirmation (V1)
   const [orgKindEdit, setOrgKindEdit] = useState('');
+  const [entitiesDraft, setEntitiesDraft] = useState<
+    Array<{ name: string; plural: string; id_column: string; sources: string[] }>
+  >([]);
+  const [metricsDraft, setMetricsDraft] = useState<
+    Array<{ name: string; unit: string; entity: string; source_column: string; good_direction: string }>
+  >([]);
+  const [includedCoworkers, setIncludedCoworkers] = useState<Record<string, boolean>>({});
+  const [includedRoutines, setIncludedRoutines] = useState<Record<number, boolean>>({});
+
+  const seedDraftEdits = (d: DomainModel) => {
+    setOrgKindEdit(d.org_kind_guess ?? '');
+    setEntitiesDraft((d.entities ?? []).map((e) => ({ ...e })));
+    setMetricsDraft((d.metrics ?? []).map((m) => ({ ...m })));
+    const cwMap: Record<string, boolean> = {};
+    for (const c of d.suggested_coworkers ?? []) cwMap[c.id] = true;
+    setIncludedCoworkers(cwMap);
+    const rtMap: Record<number, boolean> = {};
+    (d.suggested_routines ?? []).forEach((_, i) => {
+      rtMap[i] = true;
+    });
+    setIncludedRoutines(rtMap);
+  };
 
   const loadInitial = useCallback(async () => {
     try {
@@ -54,7 +76,7 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
       setSources(srcRes);
       if (statusRes?.confirmed && statusRes.domain) {
         setDraft(statusRes.domain);
-        setOrgKindEdit(statusRes.domain.org_kind_guess ?? '');
+        seedDraftEdits(statusRes.domain);
         setConfirmed(true);
       }
     } catch (err) {
@@ -105,7 +127,7 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
       setStep(2);
       const draftRes = await runDiscoveryDraft(profs.map((p) => p.source_id));
       setDraft(draftRes.draft);
-      setOrgKindEdit(draftRes.draft.org_kind_guess ?? '');
+      seedDraftEdits(draftRes.draft);
       setConfirmed(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Discovery profiling failed.');
@@ -122,6 +144,14 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
       const updatedDomain: DomainModel = {
         ...draft,
         org_kind_guess: orgKindEdit.trim() || draft.org_kind_guess,
+        entities: entitiesDraft,
+        metrics: metricsDraft,
+        suggested_coworkers: (draft.suggested_coworkers ?? []).filter(
+          (c) => includedCoworkers[c.id] !== false,
+        ),
+        suggested_routines: (draft.suggested_routines ?? []).filter(
+          (_, i) => includedRoutines[i] !== false,
+        ),
       };
       const res = await confirmDiscoveryDomain(updatedDomain);
       setConfirmed(res.confirmed);
@@ -255,8 +285,8 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
               </div>
               <h2 className="cw-inbox-card-title">
                 Looks like you run {orgKindEdit || draft.org_kind_guess}:{' '}
-                {(draft.entities ?? []).map((e) => e.plural).join(', ')},{' '}
-                {(draft.metrics ?? []).map((m) => m.name.toLowerCase()).join(' & ')}. Is that right?
+                {entitiesDraft.map((e) => e.plural || e.name).join(', ')},{' '}
+                {metricsDraft.map((m) => m.name.toLowerCase()).join(' & ')}. Is that right?
               </h2>
               <label className="cw-form-field">
                 <span className="cw-form-label">Workspace description</span>
@@ -272,34 +302,86 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
               <div className="cw-onboard-preview-cols">
                 <div className="cw-ctx-card">
                   <div className="cw-ctx-title">Detected entities & metrics</div>
-                  <ul className="cw-brief-list">
-                    {(draft.entities ?? []).map((ent) => (
-                      <li key={ent.name}>
-                        <strong>{ent.name}</strong> ({ent.id_column})
-                      </li>
+                  <div className="cw-onboard-edit-list">
+                    {entitiesDraft.map((ent, idx) => (
+                      <div key={ent.id_column} className="cw-onboard-edit-row">
+                        <input
+                          type="text"
+                          value={ent.name}
+                          aria-label={`Entity name for ${ent.id_column}`}
+                          data-testid={`onboard-entity-${idx}`}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEntitiesDraft((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, name: val } : x)),
+                            );
+                          }}
+                        />
+                        <span className="cw-mem-quote">{ent.id_column}</span>
+                      </div>
                     ))}
-                    {(draft.metrics ?? []).map((met) => (
-                      <li key={met.name}>
-                        Metric: <strong>{met.name}</strong> ({met.unit})
-                      </li>
+                    {metricsDraft.map((met, idx) => (
+                      <div key={`${met.entity}-${met.source_column}`} className="cw-onboard-edit-row">
+                        <input
+                          type="text"
+                          value={met.name}
+                          aria-label={`Metric name for ${met.source_column}`}
+                          data-testid={`onboard-metric-${idx}`}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMetricsDraft((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, name: val } : x)),
+                            );
+                          }}
+                        />
+                        <span className="cw-mem-quote">{met.unit}</span>
+                      </div>
                     ))}
-                  </ul>
+                  </div>
                 </div>
 
                 <div className="cw-ctx-card">
                   <div className="cw-ctx-title">Proposed coworkers & routines</div>
-                  <ul className="cw-brief-list">
+                  <div className="cw-onboard-edit-list">
                     {(draft.suggested_coworkers ?? []).map((c) => (
-                      <li key={c.id}>
-                        <strong>{c.display_name}</strong> — {c.persona}
-                      </li>
+                      <label key={c.id} className="cw-onboard-check-row">
+                        <input
+                          type="checkbox"
+                          checked={includedCoworkers[c.id] !== false}
+                          onChange={(e) =>
+                            setIncludedCoworkers((prev) => ({
+                              ...prev,
+                              [c.id]: e.target.checked,
+                            }))
+                          }
+                          data-testid={`onboard-include-cw-${c.id}`}
+                        />
+                        <div>
+                          <strong>{c.display_name}</strong>
+                          <div className="cw-mem-quote">{c.persona}</div>
+                        </div>
+                      </label>
                     ))}
                     {(draft.suggested_routines ?? []).map((r, i) => (
-                      <li key={i}>
-                        Routine: {r.title_sentence} ({r.schedule})
-                      </li>
+                      <label key={i} className="cw-onboard-check-row">
+                        <input
+                          type="checkbox"
+                          checked={includedRoutines[i] !== false}
+                          onChange={(e) =>
+                            setIncludedRoutines((prev) => ({
+                              ...prev,
+                              [i]: e.target.checked,
+                            }))
+                          }
+                          data-testid={`onboard-include-rtn-${i}`}
+                        />
+                        <div>
+                          <strong>{r.title_sentence}</strong>
+                          <div className="cw-mem-quote">{r.schedule}</div>
+                        </div>
+                      </label>
                     ))}
-                  </ul>
+                  </div>
                 </div>
               </div>
 
