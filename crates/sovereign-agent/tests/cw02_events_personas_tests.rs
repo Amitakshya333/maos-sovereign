@@ -401,7 +401,7 @@ async fn cw02_strict_email_card_disables_allow_always() {
     .unwrap();
     let approvals = Arc::new(ApprovalHub::new());
     let llm = Arc::new(CapturingLlm::new(vec![
-        json!({ "recipient": "ops@company.local", "topic": "status update" }).to_string(),
+        json!({ "recipient": "ops@company.local" }).to_string(),
         json!({ "subject": "Status", "body": "All checks are complete." }).to_string(),
     ]));
     let mut cfg = RingRuntimeConfig::default();
@@ -438,7 +438,7 @@ async fn cw02_strict_email_card_disables_allow_always() {
     let email_card = evs
         .iter()
         .find(|e| e.event == "card" && e.data["status"] == json!("pending"))
-        .expect("expected email approval card");
+        .unwrap_or_else(|| panic!("expected email approval card: {evs:?}"));
     assert_eq!(email_card.data["expires_at"], Value::Null);
     assert_eq!(email_card.data["payload"]["tier"], json!("strict"));
     assert_eq!(email_card.data["payload"]["allow_always"], json!(false));
@@ -628,13 +628,13 @@ async fn cw02_prompt_layout_system_block_byte_identical_across_turns() {
         .unwrap()
         .to_owned();
 
-    // Inject a saved memory between Turn 1 and Turn 2.
+    // Inject a saved memory between Turn 1 and Turn 2 matching the follow-up query tokens.
     upsert_memory(
         &store,
         "local:test",
         "preference",
-        "summary_style",
-        "Keep answers concise for metrics.",
+        "document_metric",
+        "Keep document metric answers concise.",
         Some(&r1),
     )
     .unwrap();
@@ -678,5 +678,5 @@ async fn cw02_prompt_layout_system_block_byte_identical_across_turns() {
     assert!(user_t2.contains("<memory>"), "user_t2={user_t2}");
     assert!(user_t2.contains("<context>"), "user_t2={user_t2}");
     assert!(user_t2.contains("<now>"), "user_t2={user_t2}");
-    assert!(user_t2.contains("Keep answers concise for metrics."));
+    assert!(user_t2.contains("Keep document metric answers concise."));
 }

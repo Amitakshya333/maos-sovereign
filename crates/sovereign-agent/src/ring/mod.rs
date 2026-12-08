@@ -37,8 +37,9 @@ pub use fsops::{
 };
 pub use llmcalls::{
     call_child_report, call_child_report_with_budget, call_extract_fields, call_prose,
-    call_prose_with_feedback, fill_args, fill_args_with_budget, fill_args_with_tokens, fill_slots,
-    plan_child, plan_child_with_budget, ChildPlanEntry, ExtractFieldClaimSpec, ExtractedFieldClaim,
+    call_prose_with_feedback, call_prose_with_layout, fill_args, fill_args_with_budget,
+    fill_args_with_tokens, fill_slots, plan_child, plan_child_with_budget, ChildPlanEntry,
+    ExtractFieldClaimSpec, ExtractedFieldClaim, ProsePromptLayout,
 };
 pub use mail::{
     build_email_preview, extract_bare_email_from_header, is_wrapped_evidence,

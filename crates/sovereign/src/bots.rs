@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use sovereign_agent::ring::persona::{
+    default_avatar_color_for_bot, normalize_avatar_color, normalize_avatar_glyph,
+};
 use sovereign_agent::ring::RingBotPersona;
 use sovereign_agent::AgentPersona;
 use sovereign_types::{ModelRole, Result, SovereignError};
@@ -55,8 +58,40 @@ pub struct BotPublic {
     pub greeting: String,
 }
 
+fn default_role_template_for_bot(id: &str) -> &str {
+    match id {
+        "lead" => "lead",
+        "analyst" => "analyst",
+        "doc-writer" => "writer",
+        "engineer" => "specialist",
+        "inspector" => "monitor",
+        other if other == "writer" || other == "monitor" || other == "librarian" => other,
+        _ => "specialist",
+    }
+}
+
+fn normalized_color(cfg: &BotConfig) -> String {
+    normalize_avatar_color(&cfg.avatar_color, default_avatar_color_for_bot(&cfg.id))
+}
+
+fn normalized_glyph(cfg: &BotConfig) -> String {
+    normalize_avatar_glyph(&cfg.avatar_glyph, "monogram")
+}
+
+fn normalized_role_template(cfg: &BotConfig) -> String {
+    let trimmed = cfg.role_template.trim();
+    if trimmed.is_empty() {
+        default_role_template_for_bot(&cfg.id).to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 impl From<BotConfig> for BotPublic {
     fn from(cfg: BotConfig) -> Self {
+        let role_template = normalized_role_template(&cfg);
+        let avatar_color = normalized_color(&cfg);
+        let avatar_glyph = normalized_glyph(&cfg);
         Self {
             id: cfg.id,
             name: cfg.name,
@@ -64,10 +99,10 @@ impl From<BotConfig> for BotPublic {
             model_role: cfg.model_role,
             tools: cfg.tools,
             ring_tools: cfg.ring_tools,
-            role_template: cfg.role_template,
+            role_template,
             persona: cfg.persona,
-            avatar_color: cfg.avatar_color,
-            avatar_glyph: cfg.avatar_glyph,
+            avatar_color,
+            avatar_glyph,
             greeting: cfg.greeting,
         }
     }
@@ -75,13 +110,22 @@ impl From<BotConfig> for BotPublic {
 
 impl From<BotConfig> for RingBotPersona {
     fn from(cfg: BotConfig) -> Self {
+        let role_template = normalized_role_template(&cfg);
+        let avatar_color = normalized_color(&cfg);
+        let avatar_glyph = normalized_glyph(&cfg);
+        let cap = cfg.memory_cap_chars.filter(|&n| n > 0).unwrap_or(2400);
         Self {
             id: cfg.id,
             name: cfg.name,
             description: cfg.description,
             system_prompt: cfg.system_prompt,
             ring_tools: cfg.ring_tools,
-            ..Default::default()
+            role_template,
+            persona: cfg.persona,
+            avatar_color,
+            avatar_glyph,
+            greeting: cfg.greeting,
+            memory_cap_chars: cap,
         }
     }
 }
@@ -331,6 +375,21 @@ system_prompt = "Watch {entity_plural}."
         let ring_bots = load_ring_bots(&dir).unwrap();
         assert_eq!(ring_bots[1].avatar_color, "slate");
         assert_eq!(ring_bots[1].memory_cap_chars, 2400);
+
+        let shipped_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("bots");
+        let shipped = load_bots(&shipped_dir).unwrap();
+        assert_eq!(
+            shipped.len(),
+            5,
+            "must only load 5 top-level shipped bots, not templates"
+        );
+        assert_eq!(shipped[0].id, "lead");
+        assert_eq!(shipped[0].avatar_color, "teal");
+        assert_eq!(shipped[1].id, "analyst");
+        assert_eq!(shipped[1].avatar_color, "indigo");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
