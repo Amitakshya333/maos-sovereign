@@ -299,11 +299,49 @@ pub fn planner_use_catalogue(
             &["invoice", "extract", "vendor", "total", "field"],
         ),
         (
+            "read_document",
+            &[
+                "read",
+                "summary",
+                "summarize",
+                "list",
+                "written",
+                "docx",
+                "pdf",
+                "xlsx",
+                "xls",
+                "excel",
+                "spreadsheet",
+                "csv",
+            ],
+        ),
+        (
+            "extract_table",
+            &[
+                "table",
+                "column",
+                "row",
+                "xlsx",
+                "xls",
+                "excel",
+                "spreadsheet",
+                "csv",
+            ],
+        ),
+        (
             "make_docx",
             &["word", "docx", "memo", "report", "word document"],
         ),
-        ("extract_table", &["table", "column", "row"]),
-        ("make_xlsx", &["excel", "xlsx", "spreadsheet"]),
+        (
+            "make_xlsx",
+            &[
+                "create xlsx",
+                "make xlsx",
+                "create spreadsheet",
+                "into xlsx",
+                "into excel",
+            ],
+        ),
         (
             "make_dir",
             &["folder", "directory", "mkdir", "sub-folder", "subfolder"],
@@ -317,19 +355,13 @@ pub fn planner_use_catalogue(
             &[
                 "find",
                 "search",
-                "spreadsheet",
-                "pdf",
                 "downloads",
                 "desktop",
                 "documents",
                 "workspace",
             ],
         ),
-        ("list_dir", &["list", "inside", "contents"]),
-        (
-            "read_document",
-            &["read", "summary", "summarize", "docx", "pdf"],
-        ),
+        ("list_dir", &["list files", "inside", "contents"]),
     ];
     for (tool, needles) in cue_tools {
         let in_family = families.iter().any(|f| family_tools(f).contains(&tool));
@@ -563,6 +595,7 @@ pub fn folder_mentions(prompt: &str, available_roots: &[String]) -> Vec<String> 
         let rel = cap
             .get(2)
             .map(|m| truncate_rel_at_stop_word(m.as_str()))
+            .map(|r| strip_file_leaf_from_folder_rel(&r))
             .filter(|r| !r.is_empty());
         let vpath = match rel {
             Some(rel) => format!("{root}:/{rel}"),
@@ -606,6 +639,41 @@ fn truncate_rel_at_stop_word(raw: &str) -> String {
     }
     rel.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
         .to_owned()
+}
+
+fn strip_file_leaf_from_folder_rel(rel: &str) -> String {
+    let trimmed = rel.trim_matches('/');
+    let leaf = trimmed.rsplit('/').next().unwrap_or("");
+    let is_file = leaf.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pdf"
+                    | "doc"
+                    | "docx"
+                    | "xls"
+                    | "xlsx"
+                    | "csv"
+                    | "txt"
+                    | "md"
+                    | "ppt"
+                    | "pptx"
+                    | "json"
+                    | "log"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "zip"
+            )
+    });
+    if is_file {
+        trimmed
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_owned())
+            .unwrap_or_default()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn pin_vpath_slots(

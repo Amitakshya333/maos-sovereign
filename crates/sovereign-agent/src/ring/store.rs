@@ -2,7 +2,8 @@ use crate::ring::types::{
     generate_prefixed_id, now_utc_rfc3339, AutoApprove, ContactRow, DraftRow, DraftStatus,
     EmailAttachmentMeta, InsertTelemetryInput, JournalKind, JournalOpRow, JournalRow,
     JournalStatus, MemoryItem, OpKind, OpStatus, ProfileEntry, RingError, RingEvent, RingResult,
-    RingThreadDetail, RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, VPath,
+    RingThreadDetail, RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, ThreadDocRow,
+    UpsertThreadDocInput, VPath,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
@@ -160,6 +161,27 @@ CREATE TABLE IF NOT EXISTS ring_profile (
 CREATE INDEX IF NOT EXISTS idx_ring_profile_user ON ring_profile(user_id, tainted, updated_at DESC);
 "#;
 
+const MIGRATION_3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ring_thread_docs (
+  doc_handle     TEXT PRIMARY KEY,
+  thread_id      TEXT NOT NULL,
+  user_id        TEXT NOT NULL,
+  vpath          TEXT NOT NULL,
+  name           TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  role           TEXT NOT NULL,
+  sha256         TEXT NOT NULL,
+  extracted_text TEXT NOT NULL DEFAULT '',
+  char_count     INTEGER NOT NULL DEFAULT 0,
+  truncated      INTEGER NOT NULL DEFAULT 0,
+  tainted        INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  UNIQUE (thread_id, vpath, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_ring_thread_docs_thread
+  ON ring_thread_docs(thread_id, created_at DESC);
+"#;
+
 pub struct RingStore {
     conn: Mutex<Connection>,
 }
@@ -189,6 +211,7 @@ impl RingStore {
                 .map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
         }
+
         // Idempotent column migration for existing ring.sqlite databases from v1.
         ensure_column_exists(
             &conn,
@@ -226,6 +249,12 @@ impl RingStore {
                  PRAGMA user_version = 2;",
             )
             .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+
+        {
+            let tx = conn.transaction().map_err(sql_err)?;
+            tx.execute_batch(MIGRATION_3_SQL).map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
         }
 
@@ -1367,6 +1396,116 @@ impl RingStore {
         )
         .map_err(sql_err)?;
         Ok(())
+    }
+
+    pub fn upsert_thread_doc(&self, input: &UpsertThreadDocInput<'_>) -> RingResult<ThreadDocRow> {
+        const THREAD_DOC_MAX_CHARS: usize = 200_000;
+        let full_char_count = input.extracted_text.chars().count();
+        let (stored_text, truncated) = if full_char_count > THREAD_DOC_MAX_CHARS {
+            (
+                input
+                    .extracted_text
+                    .chars()
+                    .take(THREAD_DOC_MAX_CHARS)
+                    .collect::<String>(),
+                true,
+            )
+        } else {
+            (input.extracted_text.to_owned(), false)
+        };
+        let doc_handle = generate_prefixed_id("td_", 12);
+        let now = now_utc_rfc3339();
+        let tainted_i: i64 = i64::from(input.tainted);
+        let truncated_i: i64 = i64::from(truncated);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_thread_docs (doc_handle, thread_id, user_id, vpath, name, kind, role, sha256, extracted_text, char_count, truncated, tainted, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(thread_id, vpath, sha256) DO UPDATE SET
+               extracted_text = excluded.extracted_text,
+               char_count = excluded.char_count,
+               truncated = excluded.truncated,
+               tainted = excluded.tainted",
+            params![
+                &doc_handle,
+                input.thread_id,
+                input.user_id,
+                input.vpath,
+                input.name,
+                input.kind,
+                input.role,
+                input.sha256,
+                &stored_text,
+                full_char_count as i64,
+                truncated_i,
+                tainted_i,
+                &now,
+            ],
+        )
+        .map_err(sql_err)?;
+        conn.query_row(
+            "SELECT doc_handle, thread_id, user_id, vpath, name, kind, role, sha256, extracted_text, char_count, truncated, tainted, created_at
+             FROM ring_thread_docs WHERE thread_id = ?1 AND vpath = ?2 AND sha256 = ?3",
+            params![input.thread_id, input.vpath, input.sha256],
+            |row| {
+                Ok(ThreadDocRow {
+                    doc_handle: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    user_id: row.get(2)?,
+                    vpath: row.get(3)?,
+                    name: row.get(4)?,
+                    kind: row.get(5)?,
+                    role: row.get(6)?,
+                    sha256: row.get(7)?,
+                    extracted_text: row.get(8)?,
+                    char_count: row.get(9)?,
+                    truncated: row.get::<_, i64>(10)? != 0,
+                    tainted: row.get::<_, i64>(11)? != 0,
+                    created_at: row.get(12)?,
+                })
+            },
+        )
+        .map_err(sql_err)
+    }
+
+    pub fn list_thread_docs(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+    ) -> RingResult<Vec<ThreadDocRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT doc_handle, thread_id, user_id, vpath, name, kind, role, sha256, extracted_text, char_count, truncated, tainted, created_at
+                 FROM ring_thread_docs
+                 WHERE user_id = ?1 AND thread_id = ?2
+                 ORDER BY created_at DESC, rowid DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id, thread_id], |row| {
+                Ok(ThreadDocRow {
+                    doc_handle: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    user_id: row.get(2)?,
+                    vpath: row.get(3)?,
+                    name: row.get(4)?,
+                    kind: row.get(5)?,
+                    role: row.get(6)?,
+                    sha256: row.get(7)?,
+                    extracted_text: row.get(8)?,
+                    char_count: row.get(9)?,
+                    truncated: row.get::<_, i64>(10)? != 0,
+                    tainted: row.get::<_, i64>(11)? != 0,
+                    created_at: row.get(12)?,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
     }
 
     pub fn append_event(

@@ -881,11 +881,70 @@ async fn delete_contact_route(
     }
 }
 
+fn run_stage_from_row_and_events(row: &RunRow, events: &[RingEvent]) -> Value {
+    let mut active_agent: Option<String> = None;
+    let mut last_agent: Option<String> = None;
+    for ev in events {
+        if ev.event == "delegation" {
+            if let Some(bot) = ev.data.get("bot_id").and_then(|v| v.as_str()) {
+                let st = ev.data.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if !bot.is_empty() {
+                    last_agent = Some(bot.to_owned());
+                    if st == "started" {
+                        active_agent = Some(bot.to_owned());
+                    } else if active_agent.as_deref() == Some(bot) {
+                        active_agent = None;
+                    }
+                }
+            }
+        } else if ev.event == "step_started" {
+            if let Some(agent) = ev
+                .data
+                .get("agent_path")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|v| v.as_str())
+            {
+                if !agent.is_empty() {
+                    last_agent = Some(agent.to_owned());
+                }
+            }
+        }
+    }
+    let label = if row.status == RunStatus::Running {
+        active_agent.or(last_agent)
+    } else {
+        last_agent.or(active_agent)
+    }
+    .unwrap_or_else(|| "lead".to_owned())
+    .to_ascii_uppercase();
+
+    let status = match row.status {
+        RunStatus::Completed => "COMPLETED",
+        RunStatus::Partial => "PARTIAL",
+        RunStatus::Failed => "FAILED",
+        RunStatus::Cancelled => "CANCELLED",
+        RunStatus::WaitingApproval => "WAITING_APPROVAL",
+        RunStatus::Interrupted => "INTERRUPTED",
+        RunStatus::Running => "RUNNING",
+    };
+
+    json!({
+        "label": label,
+        "status": status,
+    })
+}
+
 fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
     let undoable = ring
         .store
         .list_undoable_journals_for_run(&row.run_id)
         .unwrap_or_default();
+    let events = ring
+        .store
+        .list_events_after(&row.run_id, 0)
+        .unwrap_or_default();
+    let stage = run_stage_from_row_and_events(row, &events);
     json!({
         "run_id": row.run_id,
         "thread_id": row.thread_id,
@@ -893,6 +952,7 @@ fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
         "thinking_summary": row.thinking_summary,
         "prompt": row.prompt,
         "status": row.status,
+        "stage": stage,
         "route": row.route_kind,
         "recipe_id": row.recipe_id,
         "created_at": row.created_at,
@@ -989,15 +1049,20 @@ mod cw01_stage_tests {
 
     #[test]
     fn run_summary_stage_never_says_failed_when_run_is_completed() {
-        let dir = std::env::temp_dir().join(format!("maos_cw01_api_{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("maos_cw01_api_{}", uuid::Uuid::new_v4().simple()));
         let ws = dir.join("ws");
         let dd = dir.join("data");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&dd).unwrap();
         let mut rmap = BTreeMap::new();
-        rmap.insert("desktop".into(), dir.join("desktop").to_string_lossy().into_owned());
+        rmap.insert(
+            "desktop".into(),
+            dir.join("desktop").to_string_lossy().into_owned(),
+        );
         std::fs::create_dir_all(dir.join("desktop")).unwrap();
-        let roots = Arc::new(RingRoots::from_config(&rmap, &ws, std::slice::from_ref(&dd)).unwrap());
+        let roots =
+            Arc::new(RingRoots::from_config(&rmap, &ws, std::slice::from_ref(&dd)).unwrap());
         let host = Arc::new(LocalFileHost::new((*roots).clone(), dd.join("q")));
         let store = Arc::new(RingStore::open(dd.join("ring.sqlite")).unwrap());
         let rt = RingRuntime::new(

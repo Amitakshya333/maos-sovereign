@@ -55,7 +55,10 @@ impl TestEnv {
 
     fn roots(&self) -> RingRoots {
         let mut map = BTreeMap::new();
-        map.insert("desktop".into(), self.desktop.to_string_lossy().into_owned());
+        map.insert(
+            "desktop".into(),
+            self.desktop.to_string_lossy().into_owned(),
+        );
         map.insert(
             "downloads".into(),
             self.downloads.to_string_lossy().into_owned(),
@@ -173,12 +176,10 @@ impl AgentLlm for CapturingLlm {
             .lock()
             .unwrap()
             .push((opts.json_schema.is_none(), messages));
-        let content = self
-            .outputs
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| SovereignError::Internal("capturing llm outputs exhausted".into()))?;
+        let content =
+            self.outputs.lock().unwrap().pop_front().ok_or_else(|| {
+                SovereignError::Internal("capturing llm outputs exhausted".into())
+            })?;
         let _ = delta_tx.send(content.clone());
         Ok(CompletionResponse {
             content,
@@ -281,7 +282,10 @@ async fn bug1_xlsx_read_routes_and_lists_sheet_contents() {
         r"read the file and list what is written in C:\Users\demo\Downloads\invoice_totals.xlsx";
 
     // Router must route reading an .xlsx file to doc_summary (not Planner(vec![])).
-    assert_eq!(route(prompt, &recipes), Route::Recipe("doc_summary".to_owned()));
+    assert_eq!(
+        route(prompt, &recipes),
+        Route::Recipe("doc_summary".to_owned())
+    );
 
     // Planner catalogue must also prioritize read_document / extract_table ahead of make_xlsx on read prompts.
     let cat = planner_use_catalogue(prompt, &[], &recipes, &["report", "files"], false);
@@ -540,9 +544,7 @@ summary = "Checked {{slots.source}} cleanly."
         llm,
         Arc::new(StubDocExtractor::new(BTreeMap::new())),
     );
-    let rid = rt
-        .start_run(req("analyst_opt_trigger run", None))
-        .unwrap();
+    let rid = rt.start_run(req("analyst_opt_trigger run", None)).unwrap();
     let events = collect_events(&rt, &rid).await;
     let done = events.iter().find(|e| e.event == "done").unwrap();
     assert_eq!(done.data["status"], json!("completed"));
@@ -554,9 +556,9 @@ summary = "Checked {{slots.source}} cleanly."
         .filter_map(|e| e.data["delegation_id"].as_str())
         .collect();
     for id in started_ids {
-        let finished = dlgs
-            .iter()
-            .find(|e| e.data["delegation_id"] == json!(id) && e.data["status"] == json!("finished"));
+        let finished = dlgs.iter().find(|e| {
+            e.data["delegation_id"] == json!(id) && e.data["status"] == json!("finished")
+        });
         assert!(
             finished.is_some(),
             "delegation {id} remained unclosed or failed on completed run: {dlgs:?}"
@@ -565,5 +567,86 @@ summary = "Checked {{slots.source}} cleanly."
     assert!(
         !dlgs.iter().any(|e| e.data["status"] == json!("failed")),
         "completed run must not leave failed analyst delegation: {dlgs:?}"
+    );
+}
+
+struct BytesAwarePdfExtractor;
+
+impl DocExtractor for BytesAwarePdfExtractor {
+    fn extract<'a>(&'a self, bytes: Vec<u8>, _name: &'a str) -> ExtractFuture<'a, ExtractedText> {
+        Box::pin(async move {
+            let page2 = if bytes.as_slice() == b"pdf-v2" {
+                "Education: Northbridge Institute, B.S. Engineering 2024."
+            } else {
+                "Education: Greenfield Technical Academy, B.S. Engineering 2021."
+            };
+            Ok(ExtractedText {
+                pages: vec![
+                    "Candidate: Asha Rao\nExperience: 4 years in operations.".to_owned(),
+                    page2.to_owned(),
+                ],
+                kind: "pdf".to_owned(),
+                truncated: false,
+                requires_review: false,
+                tables: Vec::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn bug2_changed_hash_invalidates_cached_doc_and_researches() {
+    let env = TestEnv::new("bug2_stale");
+    fs::write(env.downloads.join("applicant_bio.pdf"), b"pdf-v1").unwrap();
+    let counting = Arc::new(CountingHost::new(env.host()));
+    let llm = Arc::new(CapturingLlm::new(vec![
+        // Turn 1 (doc_summary): slots + read + prose
+        json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_filter": "applicant_bio.pdf" }).to_string(),
+        json!({ "file": "f1" }).to_string(),
+        "Summary: Asha Rao has 4 years in operations.".to_owned(),
+        // Turn 2 after hash change: stale cache drops -> routes to doc_summary -> re-searches disk -> reads v2
+        json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_filter": "applicant_bio.pdf" }).to_string(),
+        json!({ "file": "f1" }).to_string(),
+        "Updated: She attended Northbridge Institute (2024).".to_owned(),
+    ]));
+    let rt = make_runtime(
+        &env,
+        counting.clone(),
+        load_shipped_recipes(),
+        llm,
+        Arc::new(BytesAwarePdfExtractor),
+    );
+
+    let r1 = rt
+        .start_run(req("Summarize downloads:/applicant_bio.pdf", None))
+        .unwrap();
+    let ev1 = collect_events(&rt, &r1).await;
+    let done1 = ev1.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done1.data["status"], json!("completed"));
+    let tid = done1.data["thread_id"].as_str().unwrap().to_owned();
+
+    // Mutate file bytes on disk so sha256 changes; Turn 2 must NOT serve stale v1 cache.
+    fs::write(env.downloads.join("applicant_bio.pdf"), b"pdf-v2").unwrap();
+    counting.reset_counts();
+
+    let r2 = rt
+        .start_run(req(
+            "Read downloads:/applicant_bio.pdf, what school did she attend?",
+            Some(tid),
+        ))
+        .unwrap();
+    let ev2 = collect_events(&rt, &r2).await;
+    let done2 = ev2.iter().find(|e| e.event == "done").unwrap();
+    assert_eq!(done2.data["status"], json!("completed"));
+    assert!(
+        counting.search_calls.load(Ordering::SeqCst) > 0,
+        "stale hash must trigger fresh disk search"
+    );
+    let summary2 = done2.data["summary"].as_str().unwrap();
+    assert!(
+        summary2.contains("Northbridge Institute"),
+        "summary2={summary2}"
     );
 }

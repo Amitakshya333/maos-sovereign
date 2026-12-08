@@ -52,7 +52,7 @@ use crate::ring::types::{
     JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta, PlanPins,
     PlanSlotInfo, PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent,
     RingResult, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel,
-    TaintSource, Tier,
+    TaintSource, ThreadDocRow, Tier, UpsertThreadDocInput,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -1759,6 +1759,14 @@ impl RingRuntime {
     }
 
     fn fail_run(&self, run_id: &str, code: &str, message: &str) {
+        if let Ok(Some(existing)) = self.store.get_run(run_id) {
+            if matches!(
+                existing.status,
+                RunStatus::Completed | RunStatus::Partial | RunStatus::Cancelled
+            ) {
+                return;
+            }
+        }
         let _ = self.store.update_run_status(
             run_id,
             RunStatus::Failed,
@@ -1774,6 +1782,72 @@ impl RingRuntime {
                 "message": message,
             }),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn close_frame_delegation(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        step_id: &str,
+        step_agent: &str,
+        step_title: &str,
+        frame_delegation: &Option<String>,
+        ok: bool,
+        artifacts: &[String],
+        err: Option<AgentReportError>,
+    ) -> RingResult<()> {
+        let Some(ref dlg_id) = frame_delegation else {
+            return Ok(());
+        };
+        let status_str = if ok { "finished" } else { "failed" };
+        let summary_str = if ok {
+            step_title.to_owned()
+        } else if let Some(ref e) = err {
+            e.message.clone()
+        } else {
+            format!("{step_title} did not complete")
+        };
+        let report = AgentReport {
+            ok,
+            summary: summary_str,
+            findings: Vec::new(),
+            tables: Vec::new(),
+            artifacts: artifacts.to_vec(),
+            remaining: Vec::new(),
+            facts: BTreeMap::new(),
+            error: err,
+        };
+        self.record_audit(
+            run_id,
+            &req.user_id,
+            &req.client,
+            "ring_delegation",
+            json!({
+                "delegation_id": dlg_id,
+                "bot_id": step_agent,
+                "depth": 1,
+                "status": status_str,
+                "tokens_used": 0,
+            }),
+        )?;
+        self.emit_persisted(
+            run_id,
+            "delegation",
+            json!({
+                "run_id": run_id,
+                "delegation_id": dlg_id,
+                "parent_step_id": step_id,
+                "agent_path": [step_agent],
+                "bot_id": step_agent,
+                "task": step_title,
+                "status": status_str,
+                "depth": 1,
+                "tokens_used": 0,
+                "report": report,
+            }),
+        )?;
+        Ok(())
     }
 
     async fn execute_run(
@@ -1854,12 +1928,10 @@ impl RingRuntime {
                 ..RunState::default()
             };
 
-            let thread_ctx_note = self.hydrate_thread_context(
-                &req.user_id,
-                thread_id.as_deref(),
-                run_id,
-                &mut state,
-            )?;
+            let thread_ctx = self
+                .hydrate_thread_context(&req.user_id, thread_id.as_deref(), run_id)
+                .await?;
+            let thread_ctx_note = thread_ctx.note.clone();
 
             let mut routed_kind = "recipe";
             let mut routed_recipes: Vec<String> = Vec::new();
@@ -1884,6 +1956,70 @@ impl RingRuntime {
                 Route::Planner(c) if c.is_empty() => detect_meta_control_intent(&req.prompt),
                 Route::Planner(_) | Route::Recipe(_) => None,
             };
+            if meta_control.is_none()
+                && !matches!(route_decision, Route::Refusal(_))
+                && prompt_targets_fresh_thread_doc(&req.prompt, &thread_ctx.docs)
+            {
+                for doc in &thread_ctx.docs {
+                    if doc.tainted {
+                        state.taint.push(Taint {
+                            level: TaintLevel::Content,
+                            source: TaintSource::File,
+                            source_ref: doc.vpath.clone(),
+                            step_id: "thread_doc".to_owned(),
+                        });
+                    }
+                }
+                self.store.update_run_route(run_id, "chat", None)?;
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_route",
+                    json!({ "route": "chat", "recipes": [] }),
+                )?;
+                self.emit_persisted(
+                    run_id,
+                    "route",
+                    json!({
+                        "run_id": run_id,
+                        "kind": "chat",
+                        "recipes": [],
+                        "family": "chat",
+                    }),
+                )?;
+                let (mut mem_ctx, _) = self.load_prompt_memory(&req.user_id, &req.prompt)?;
+                if let Some(ref tnote) = thread_ctx_note {
+                    mem_ctx.push_str(tnote);
+                }
+                let base_ev = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                let evidence = if thread_ctx.raw_doc_evidence.is_empty() {
+                    base_ev
+                } else {
+                    format!("{base_ev}\n{}", thread_ctx.raw_doc_evidence)
+                };
+                let summary = self
+                    .call_verified_prose(
+                        run_id,
+                        "chat",
+                        &req.prompt,
+                        &mem_ctx,
+                        &evidence,
+                        &mut state,
+                    )
+                    .await?;
+                return self
+                    .finish_done(
+                        run_id,
+                        req,
+                        DoneStatus::Completed,
+                        &summary,
+                        Vec::new(),
+                        &state,
+                        started_at,
+                    )
+                    .await;
+            }
             if let Some(meta_act) = meta_control {
                 let (tool_name, step_title, args_map) = match meta_act {
                     MetaControlAction::RunsList => (
@@ -2746,6 +2882,17 @@ impl RingRuntime {
                             "error": Value::Null,
                         }),
                     )?;
+                    self.close_frame_delegation(
+                        run_id,
+                        req,
+                        &step_id,
+                        &step_agent,
+                        &step_title,
+                        &frame_delegation,
+                        true,
+                        &[],
+                        None,
+                    )?;
                     self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                     continue;
@@ -2799,6 +2946,17 @@ impl RingRuntime {
                             "error": Value::Null,
                         }),
                     )?;
+                    self.close_frame_delegation(
+                        run_id,
+                        req,
+                        &step_id,
+                        &step_agent,
+                        &step_title,
+                        &frame_delegation,
+                        true,
+                        &[],
+                        None,
+                    )?;
                     self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                     continue;
@@ -2843,6 +3001,17 @@ impl RingRuntime {
                         "duration_ms": 0,
                         "error": Value::Null,
                     }),
+                )?;
+                self.close_frame_delegation(
+                    run_id,
+                    req,
+                    &step_id,
+                    &step_agent,
+                    &step_title,
+                    &frame_delegation,
+                    true,
+                    &[],
+                    None,
                 )?;
                 self.sync_to_live_plan(run_id, &mut plan, &mut state);
                 self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
@@ -2924,6 +3093,20 @@ impl RingRuntime {
                         }
                     }
                     Err(e) => {
+                        self.close_frame_delegation(
+                            run_id,
+                            req,
+                            &step_id,
+                            &step_agent,
+                            &step_title,
+                            &frame_delegation,
+                            false,
+                            &[],
+                            Some(AgentReportError {
+                                code: e.code.to_owned(),
+                                message: e.message.clone(),
+                            }),
+                        )?;
                         if self
                             .handle_step_failure_or_replan(
                                 run_id,
@@ -3254,6 +3437,20 @@ impl RingRuntime {
 
             match preview_outcome {
                 Err(e) => {
+                    self.close_frame_delegation(
+                        run_id,
+                        req,
+                        &step_id,
+                        &step_agent,
+                        &step_title,
+                        &frame_delegation,
+                        false,
+                        &[],
+                        Some(AgentReportError {
+                            code: e.code.to_owned(),
+                            message: e.message.clone(),
+                        }),
+                    )?;
                     if e.code == "pin_violation" {
                         self.record_audit(
                             run_id,
@@ -3338,6 +3535,24 @@ impl RingRuntime {
                     merge_facts_from_tool_value(&value, &mut state.facts);
                     state.taint.extend(taint_added.clone());
                     state.step_outputs.insert(step_id.clone(), value.clone());
+                    if tool_name == "read_document" {
+                        if let (Some(tid), Some(vpath_str)) = (
+                            thread_id.as_deref(),
+                            value.get("file").and_then(|v| v.as_str()),
+                        ) {
+                            let tainted =
+                                state.taint.iter().any(|t| t.level == TaintLevel::Content);
+                            self.persist_read_document_thread_doc(
+                                &req.user_id,
+                                tid,
+                                vpath_str,
+                                &value,
+                                tainted,
+                                step_agent == "inspector",
+                            )
+                            .await;
+                        }
+                    }
 
                     if tool_name == "email_draft" {
                         if let Some(verif) = value.get("verifier") {
@@ -3518,6 +3733,17 @@ impl RingRuntime {
                                 "error": Value::Null,
                             }),
                         )?;
+                        self.close_frame_delegation(
+                            run_id,
+                            req,
+                            &step_id,
+                            &step_agent,
+                            &step_title,
+                            &frame_delegation,
+                            true,
+                            &[],
+                            None,
+                        )?;
                         self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
@@ -3557,6 +3783,20 @@ impl RingRuntime {
                     {
                         RingApprovalDecision::Proceed(ex) => ex,
                         RingApprovalDecision::Cancelled => {
+                            let _ = self.close_frame_delegation(
+                                run_id,
+                                req,
+                                &step_id,
+                                &step_agent,
+                                &step_title,
+                                &frame_delegation,
+                                false,
+                                &[],
+                                Some(AgentReportError {
+                                    code: "cancelled".to_owned(),
+                                    message: "run cancelled during approval".to_owned(),
+                                }),
+                            );
                             return self
                                 .handle_cancelled(run_id, req, &plan, &state, started_at)
                                 .await;
@@ -3577,6 +3817,20 @@ impl RingRuntime {
                                 err_code,
                                 err_msg,
                                 step_timer.elapsed().as_millis() as u64,
+                            )?;
+                            self.close_frame_delegation(
+                                run_id,
+                                req,
+                                &step_id,
+                                &step_agent,
+                                &step_title,
+                                &frame_delegation,
+                                false,
+                                &[],
+                                Some(AgentReportError {
+                                    code: err_code.to_owned(),
+                                    message: err_msg.to_owned(),
+                                }),
                             )?;
                             self.sync_to_live_plan(run_id, &mut plan, &mut state);
                             self.emit_checkpoint(
@@ -3724,6 +3978,17 @@ impl RingRuntime {
                                         "error": Value::Null,
                                     }),
                                 )?;
+                                self.close_frame_delegation(
+                                    run_id,
+                                    req,
+                                    &step_id,
+                                    &step_agent,
+                                    &step_title,
+                                    &frame_delegation,
+                                    true,
+                                    &[],
+                                    None,
+                                )?;
                                 self.sync_to_live_plan(run_id, &mut plan, &mut state);
                                 self.emit_checkpoint(
                                     run_id,
@@ -3768,6 +4033,20 @@ impl RingRuntime {
                                         "error": { "code": "user_undo", "message": "send cancelled inside undo window" },
                                     }),
                                 )?;
+                                self.close_frame_delegation(
+                                    run_id,
+                                    req,
+                                    &step_id,
+                                    &step_agent,
+                                    &step_title,
+                                    &frame_delegation,
+                                    false,
+                                    &[],
+                                    Some(AgentReportError {
+                                        code: "user_undo".to_owned(),
+                                        message: "send cancelled inside undo window".to_owned(),
+                                    }),
+                                )?;
                                 self.sync_to_live_plan(run_id, &mut plan, &mut state);
                                 self.emit_checkpoint(
                                     run_id,
@@ -3780,11 +4059,39 @@ impl RingRuntime {
                             }
                             Ok(EmailSendOutcome::RunCancelled) => {
                                 plan.steps[step_idx].status = StepStatus::Pending;
+                                let _ = self.close_frame_delegation(
+                                    run_id,
+                                    req,
+                                    &step_id,
+                                    &step_agent,
+                                    &step_title,
+                                    &frame_delegation,
+                                    false,
+                                    &[],
+                                    Some(AgentReportError {
+                                        code: "cancelled".to_owned(),
+                                        message: "run cancelled".to_owned(),
+                                    }),
+                                );
                                 return self
                                     .handle_cancelled(run_id, req, &plan, &state, started_at)
                                     .await;
                             }
                             Err(e) => {
+                                self.close_frame_delegation(
+                                    run_id,
+                                    req,
+                                    &step_id,
+                                    &step_agent,
+                                    &step_title,
+                                    &frame_delegation,
+                                    false,
+                                    &[],
+                                    Some(AgentReportError {
+                                        code: e.code.to_owned(),
+                                        message: e.message.clone(),
+                                    }),
+                                )?;
                                 if !self
                                     .handle_step_failure_or_replan(
                                         run_id,
@@ -3977,14 +4284,34 @@ impl RingRuntime {
                         user_id: &req.user_id,
                     };
                     let mut excluded_before_apply = !exclude_ops.is_empty();
-                    let applied_val = apply_with_artifacts(
+                    let applied_val = match apply_with_artifacts(
                         &tool_name,
                         *prepared,
                         &exclude_ops,
                         &mut tool_ctx,
                         self.artifacts.as_deref(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = self.close_frame_delegation(
+                                run_id,
+                                req,
+                                &step_id,
+                                &step_agent,
+                                &step_title,
+                                &frame_delegation,
+                                false,
+                                &[],
+                                Some(AgentReportError {
+                                    code: e.code.to_owned(),
+                                    message: e.message.clone(),
+                                }),
+                            );
+                            return Err(e);
+                        }
+                    };
                     if excluded_before_apply {
                         excluded_before_apply = false;
                         let _ = excluded_before_apply;
@@ -4167,6 +4494,17 @@ impl RingRuntime {
                         }
                     }
 
+                    self.close_frame_delegation(
+                        run_id,
+                        req,
+                        &step_id,
+                        &step_agent,
+                        &step_title,
+                        &frame_delegation,
+                        true,
+                        &[],
+                        None,
+                    )?;
                     self.sync_to_live_plan(run_id, &mut plan, &mut state);
                     self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                 }
@@ -5671,6 +6009,7 @@ impl RingRuntime {
 
         if needs_prose {
             let wrapped_outputs = serde_json::to_value(&state.step_outputs)
+                .map(|v| sanitize_prose_context_value(&v))
                 .map(|v| wrap_untrusted_context_value(&v))
                 .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
             let ctx_text =
@@ -6789,8 +7128,9 @@ impl RingRuntime {
                                         entry.use_tool, entry.intent, count
                                     ));
                                 } else {
-                                    let clipped_val =
-                                        truncate_json_strings_for_summary(&value, 180);
+                                    let clipped_val = sanitize_prose_context_value(
+                                        &truncate_json_strings_for_summary(&value, 180),
+                                    );
                                     let wrapped_val = wrap_untrusted_context_value(&clipped_val);
                                     let out_s = serde_json::to_string(&wrapped_val).unwrap_or_default();
                                     step_outputs_summary.push_str(&format!(
@@ -7997,18 +8337,78 @@ impl RingRuntime {
         }
     }
 
-    fn hydrate_thread_context(
+    async fn persist_read_document_thread_doc(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+        vpath_str: &str,
+        tool_value: &Value,
+        tainted: bool,
+        allow_vision: bool,
+    ) {
+        let Ok(vp) = self.roots.parse(vpath_str) else {
+            return;
+        };
+        let name = vp.file_name().unwrap_or(vpath_str).to_owned();
+        let kind = tool_value
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("txt")
+            .to_owned();
+
+        let bytes_opt = self.host.read(&vp, 20 * 1024 * 1024).await.ok();
+        let sha256 = match self.host.hash(&vp).await {
+            Ok(h) if !h.is_empty() => h,
+            _ => match bytes_opt.as_deref() {
+                Some(b) => hex::encode(Sha256::digest(b)),
+                None => return,
+            },
+        };
+        let extracted_text =
+            if let (Some(bytes), Some(extractor)) = (bytes_opt, self.extractor.as_deref()) {
+                match extractor
+                    .extract_for_agent(bytes, &name, allow_vision)
+                    .await
+                {
+                    Ok(doc) => doc.pages.join("\n\n"),
+                    Err(_) => tool_value
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .map(strip_evidence_fences)
+                        .unwrap_or_default(),
+                }
+            } else {
+                tool_value
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(strip_evidence_fences)
+                    .unwrap_or_default()
+            };
+
+        let _ = self.store.upsert_thread_doc(&UpsertThreadDocInput {
+            thread_id,
+            user_id,
+            vpath: vp.as_str(),
+            name: &name,
+            kind: &kind,
+            role: "read",
+            sha256: &sha256,
+            extracted_text: &extracted_text,
+            tainted,
+        });
+    }
+
+    async fn hydrate_thread_context(
         &self,
         user_id: &str,
         thread_id: Option<&str>,
         current_run_id: &str,
-        _state: &mut RunState,
-    ) -> RingResult<Option<String>> {
+    ) -> RingResult<HydratedThreadContext> {
         let Some(tid) = thread_id else {
-            return Ok(None);
+            return Ok(HydratedThreadContext::default());
         };
         let Some(detail) = self.store.get_thread_detail(user_id, tid)? else {
-            return Ok(None);
+            return Ok(HydratedThreadContext::default());
         };
         let mut lines = Vec::new();
         let comp = detail.thread.compacted_summary.trim();
@@ -8039,11 +8439,58 @@ impl RingRuntime {
                 a
             ));
         }
-        if lines.is_empty() {
-            return Ok(None);
+
+        let stored_docs = self
+            .store
+            .list_thread_docs(user_id, tid)
+            .unwrap_or_default();
+        let mut seen_vpaths = HashSet::new();
+        let mut fresh_docs = Vec::new();
+        for doc in stored_docs {
+            if !seen_vpaths.insert(doc.vpath.clone()) {
+                continue;
+            }
+            if let Ok(vp) = self.roots.parse(&doc.vpath) {
+                if let Ok(cur_sha) = self.host.hash(&vp).await {
+                    if cur_sha == doc.sha256 {
+                        fresh_docs.push(doc);
+                    }
+                }
+            }
         }
-        let body = redact_string_capped(&lines.join("\n"), 1600);
-        Ok(Some(format!("\nPrior conversation context:\n{body}\n")))
+
+        let mut note_parts = Vec::new();
+        if !lines.is_empty() {
+            let body = redact_string_capped(&lines.join("\n"), 1600);
+            note_parts.push(format!("\nPrior conversation context:\n{body}\n"));
+        }
+        let mut raw_doc_evidence = String::new();
+        if !fresh_docs.is_empty() {
+            let mut docs_block = String::from("\n<thread_documents>\n");
+            let mut remaining = 24_000usize;
+            for doc in &fresh_docs {
+                if remaining == 0 {
+                    break;
+                }
+                let clipped: String = doc.extracted_text.chars().take(remaining).collect();
+                remaining = remaining.saturating_sub(clipped.chars().count());
+                let wrapped = wrap_evidence(&clipped);
+                docs_block.push_str(&format!(
+                    "Document {} ({}, kind={}):\n{}\n",
+                    doc.name, doc.vpath, doc.kind, wrapped
+                ));
+                raw_doc_evidence.push_str(&clipped);
+                raw_doc_evidence.push('\n');
+            }
+            docs_block.push_str("</thread_documents>\n");
+            note_parts.push(docs_block);
+        }
+
+        Ok(HydratedThreadContext {
+            note: (!note_parts.is_empty()).then(|| note_parts.join("")),
+            docs: fresh_docs,
+            raw_doc_evidence,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8274,6 +8721,8 @@ impl RingRuntime {
                 }
             }
         }
+
+        final_text = sanitize_internal_prose_phrases(&final_text);
 
         let _ = self.emit_persisted(
             run_id,
@@ -8559,6 +9008,119 @@ fn should_use_direct_delegation(
         }
     }
     true
+}
+
+#[derive(Default)]
+struct HydratedThreadContext {
+    note: Option<String>,
+    docs: Vec<ThreadDocRow>,
+    raw_doc_evidence: String,
+}
+
+fn strip_evidence_fences(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with("--- EVIDENCE DATA") && !t.starts_with("--- END EVIDENCE DATA")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+/// Remove internal status/execution flags from JSON context before sending it to
+/// prose synthesis so wording like `requires_review` cannot leak into replies.
+fn sanitize_prose_context_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut cleaned = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "requires_review"
+                        | "taint_added"
+                        | "duration_ms"
+                        | "audit_seq"
+                        | "journal_id"
+                        | "ok"
+                ) {
+                    continue;
+                }
+                cleaned.insert(k.clone(), sanitize_prose_context_value(v));
+            }
+            Value::Object(cleaned)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_prose_context_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Strip any internal review-flag phrases if emitted by the prose model despite system guidance.
+fn sanitize_internal_prose_phrases(text: &str) -> String {
+    let re_sentence = regex::Regex::new(
+        r"(?i)(?:^|\s+)(?:(?:Note:\s*)?(?:this|the document|the file|it|this extraction|the output)\s+requires[_ ]review\.?|requires_review\s*(?::\s*(?:true|false))?\.?|flag(?:ged)?\s*(?:for|as)\s+requires[_ ]review\.?)",
+    )
+    .ok();
+    let mut out = if let Some(re) = re_sentence {
+        re.replace_all(text, " ").into_owned()
+    } else {
+        text.to_owned()
+    };
+    if let Ok(re_plain) = regex::Regex::new(r"(?i)\brequires[_ ]review\b") {
+        out = re_plain.replace_all(&out, "").into_owned();
+    }
+    if let Ok(re_spaces) = regex::Regex::new(r"[ \t]{2,}") {
+        out = re_spaces.replace_all(&out, " ").into_owned();
+    }
+    out.replace(" .", ".").trim().to_owned()
+}
+
+/// Return true when a follow-up prompt refers to document(s) already loaded and
+/// hash-verified in the current thread without requesting writes, email, or a new disk search.
+fn prompt_targets_fresh_thread_doc(prompt: &str, docs: &[ThreadDocRow]) -> bool {
+    if docs.is_empty() {
+        return false;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    if regex::Regex::new(
+        r"\b(move|copy|rename|trash|delete|remove|archive|create|make|write|export|generate|send|email|draft|reply|save|remember|forget|undo|cancel|resume|rescan|re-scan|search|list\s+files|scan)\b",
+    )
+    .is_ok_and(|re| re.is_match(&lower))
+    {
+        return false;
+    }
+    if let Ok(re_ext) =
+        regex::Regex::new(r"([a-z0-9_.\-]+\.(?:pdf|docx?|xlsx?|csv|txt|md|json|log|png|jpe?g))\b")
+    {
+        for cap in re_ext.captures_iter(&lower) {
+            if let Some(m) = cap.get(1) {
+                let mentioned = m.as_str();
+                let matches_known = docs.iter().any(|d| {
+                    let dn = d.name.to_ascii_lowercase();
+                    dn == mentioned || dn.contains(mentioned)
+                });
+                if !matches_known {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Ok(re_root) = regex::Regex::new(r"\b(desktop|downloads|documents|workspace):/") {
+        if re_root.is_match(&lower)
+            && !docs
+                .iter()
+                .any(|d| lower.contains(&d.vpath.to_ascii_lowercase()))
+        {
+            return false;
+        }
+    }
+    docs.iter()
+        .any(|d| lower.contains(&d.name.to_ascii_lowercase()))
+        || regex::Regex::new(
+            r"\b(pdf|doc|document|file|spreadsheet|xlsx|excel|sheet|csv|resume|bio|cv|invoice|report|it|this|that|above|more|else|detail|details|who|what|when|where|which|how|why|summarize|summarise|explain|tell)\b",
+        )
+        .is_ok_and(|re| re.is_match(&lower))
 }
 
 fn truncate_json_strings_for_summary(val: &Value, max_chars: usize) -> Value {
