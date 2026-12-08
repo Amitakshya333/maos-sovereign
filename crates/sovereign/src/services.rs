@@ -231,17 +231,21 @@ pub fn build_app_services_with_ring_extractor(
     let ring_bots = load_ring_bots(&cfg.bots_dir)?;
     let bots: Vec<BotPublic> = personas
         .iter()
-        .map(|p| BotPublic {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            description: p.description.clone(),
-            model_role: p.model_role,
-            tools: p.tools.clone(),
-            ring_tools: ring_bots
-                .iter()
-                .find(|rb| rb.id == p.id)
-                .map(|rb| rb.ring_tools.clone())
-                .unwrap_or_default(),
+        .map(|p| {
+            let rb = ring_bots.iter().find(|rb| rb.id == p.id);
+            BotPublic {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                description: p.description.clone(),
+                model_role: p.model_role,
+                tools: p.tools.clone(),
+                ring_tools: rb.map(|r| r.ring_tools.clone()).unwrap_or_default(),
+                role_template: rb.map(|r| r.role_template.clone()).unwrap_or_default(),
+                persona: rb.map(|r| r.persona.clone()).unwrap_or_default(),
+                avatar_color: rb.map(|r| r.avatar_color.clone()).unwrap_or_default(),
+                avatar_glyph: rb.map(|r| r.avatar_glyph.clone()).unwrap_or_default(),
+                greeting: rb.map(|r| r.greeting.clone()).unwrap_or_default(),
+            }
         })
         .collect();
 

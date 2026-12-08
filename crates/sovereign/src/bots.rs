@@ -19,6 +19,18 @@ pub struct BotConfig {
     pub ring_tools: Vec<String>,
     #[serde(default)]
     pub system_prompt: String,
+    #[serde(default)]
+    pub role_template: String,
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default)]
+    pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_glyph: String,
+    #[serde(default)]
+    pub greeting: String,
+    #[serde(default)]
+    pub memory_cap_chars: Option<usize>,
 }
 
 /// Public bot metadata returned by `GET /api/bots`.
@@ -31,6 +43,16 @@ pub struct BotPublic {
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ring_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_template: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub persona: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub avatar_color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub avatar_glyph: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub greeting: String,
 }
 
 impl From<BotConfig> for BotPublic {
@@ -42,6 +64,11 @@ impl From<BotConfig> for BotPublic {
             model_role: cfg.model_role,
             tools: cfg.tools,
             ring_tools: cfg.ring_tools,
+            role_template: cfg.role_template,
+            persona: cfg.persona,
+            avatar_color: cfg.avatar_color,
+            avatar_glyph: cfg.avatar_glyph,
+            greeting: cfg.greeting,
         }
     }
 }
@@ -54,6 +81,7 @@ impl From<BotConfig> for RingBotPersona {
             description: cfg.description,
             system_prompt: cfg.system_prompt,
             ring_tools: cfg.ring_tools,
+            ..Default::default()
         }
     }
 }
@@ -229,6 +257,80 @@ system_prompt = "Default ring_tools."
         assert_eq!(bots[0].ring_tools, vec!["read_document", "search_files"]);
         assert_eq!(bots[1].id, "engineer");
         assert!(bots[1].ring_tools.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a10_palette_validation_glyph_defaults_and_templates_ignored() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("maos_bots_cw02_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+
+        std::fs::write(
+            dir.join("analyst.toml"),
+            r#"
+id = "analyst"
+name = "Analyst"
+description = "Analyzes tables and trends"
+model_role = "reasoning"
+role_template = "analyst"
+persona = "Calm, precise."
+avatar_color = "neonpink"
+avatar_glyph = "invalid_shape"
+greeting = "Ready."
+memory_cap_chars = 2400
+system_prompt = "Analyze carefully."
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lead.toml"),
+            r#"
+id = "lead"
+name = "Ring Lead"
+description = "Routes tasks"
+model_role = "reasoning"
+role_template = "lead"
+persona = "Concise coordinator."
+greeting = "How can I help?"
+system_prompt = "Route cleanly."
+"#,
+        )
+        .unwrap();
+        // Template subdirectory MUST NOT be loaded as a live coworker.
+        std::fs::write(
+            dir.join("templates").join("monitor.toml"),
+            r#"
+id = "monitor"
+name = "Monitor"
+description = "Watches sources"
+model_role = "reasoning"
+role_template = "monitor"
+avatar_color = "emerald"
+avatar_glyph = "monitor"
+system_prompt = "Watch {entity_plural}."
+"#,
+        )
+        .unwrap();
+
+        let bots = load_bots(&dir).unwrap();
+        assert_eq!(bots.len(), 2, "templates subdir must be ignored: {bots:?}");
+        assert_eq!(bots[0].id, "lead");
+        assert_eq!(bots[0].avatar_color, "teal");
+        assert_eq!(bots[0].avatar_glyph, "monogram");
+        assert_eq!(bots[1].id, "analyst");
+        assert_eq!(bots[1].avatar_color, "slate");
+        assert_eq!(bots[1].avatar_glyph, "monogram");
+        assert_eq!(bots[1].role_template, "analyst");
+
+        let ring_bots = load_ring_bots(&dir).unwrap();
+        assert_eq!(ring_bots[1].avatar_color, "slate");
+        assert_eq!(ring_bots[1].memory_cap_chars, 2400);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

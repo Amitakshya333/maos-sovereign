@@ -588,6 +588,7 @@ async fn cl07_c4_n01_streaming_thinking_agent_thought_draft_verified_and_redacte
         description: "Inspects files safely.".into(),
         system_prompt: "Inspect files safely.".into(),
         ring_tools: vec!["search_files".into(), "read_document".into()],
+        ..Default::default()
     }];
     let llm = Arc::new(UsageLlm::new(vec![
         (

@@ -6,6 +6,7 @@ pub mod fsops;
 pub mod llmcalls;
 pub mod mail;
 pub mod memory;
+pub mod persona;
 pub mod policy;
 pub mod recipe;
 pub mod roots;
@@ -52,6 +53,11 @@ pub use memory::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, lookup_contacts,
     resolve_contact_words, upsert_memory, upsert_memory_with_taint, validate_contact_email,
     ContactMatch, ContactResolution,
+};
+pub use persona::{
+    build_cache_stable_system_prompt, default_avatar_color_for_bot, fill_role_template,
+    normalize_avatar_color, normalize_avatar_glyph, RoleTemplateGlossary, AVATAR_GLYPHS,
+    D4_AVATAR_PALETTE,
 };
 pub use policy::{check_pins, tier_for, tier_for_recipe_step, vpath_matches_pin};
 pub use recipe::{
