@@ -18,8 +18,8 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-02 | core | 1 | CW-01 | merged (`cw-02-events-personas`) | 8db6158 (bab2635) |
 | CW-03 | ui | 1/2 | CW-00, CW-02 | mocks merged (live events on main `8db6158`) | 9291c12 (ab65e6c) |
 | CW-03b | ui | 1/2 | CW-03 | merged (`cw-03b-visual-system`, G1-G4 `3494f65`) | 72e7741 (3494f65) |
-| CW-04 | platform | 1 | CW-00 | reopened (`cw-04-identity-acl` `77917de`, F1 temp admin gate on `/api/chat` + `/api/ring/*`, tab 4 wH:pE) | — |
-| CW-05 | core | 2 | CW-02 | in_progress (`cw-05-memory-checkpoint-docs`, tab 2 wH:p5) | — |
+| CW-04 | platform | 1 | CW-00 | merged (`cw-04-identity-acl` `4f5e96c`, temp admin gate on `/api/chat` + `/api/ring/*` until CW-11; check `/api/approvals` gate before CW-07) | 4f5e96c |
+| CW-05 | core | 2 | CW-02 | review (`cw-05-memory-checkpoint-docs` `26cffe0`, tab 2 wH:p5 -> Claude review) | — |
 | CW-06 | ui | 3 | CW-03b, CW-05 | merged (`cw-06-inbox-memory-cards`, `H1-H3` `e798a94`; live pending CW-05) | c1fd75c (e798a94) |
 | CW-07 | platform | 2 | CW-04 | pending | — |
 | CW-08 | core | 3 | CW-05 | pending | — |
