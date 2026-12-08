@@ -13,7 +13,7 @@ use crate::ring::mail::{
     MailPolicy, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
     EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
-use crate::ring::memory::{lookup_contacts, upsert_memory_with_taint};
+use crate::ring::memory::lookup_contacts;
 use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
@@ -1456,18 +1456,22 @@ pub async fn apply_with_artifacts(
                 tainted,
             },
         ) => {
-            let row_id = upsert_memory_with_taint(
-                ctx.store,
+            let (row_id, journal_id) = ctx.store.upsert_memory_with_taint_journaled(
                 ctx.user_id,
+                None,
                 &kind,
                 &key,
                 &value,
+                "relevant",
+                None,
                 Some(ctx.run_id),
                 tainted,
+                crate::ring::DEFAULT_MEMORY_CAP_CHARS,
             )?;
             Ok(json!({
                 "ok": true,
                 "id": row_id,
+                "journal_id": journal_id,
                 "kind": kind,
                 "key": key,
                 "value": value,

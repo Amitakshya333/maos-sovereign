@@ -1,11 +1,14 @@
 use crate::ring::types::{
-    generate_prefixed_id, now_utc_rfc3339, AutoApprove, ContactRow, DraftRow, DraftStatus,
-    EmailAttachmentMeta, InsertTelemetryInput, JournalKind, JournalOpRow, JournalRow,
-    JournalStatus, MemoryItem, OpKind, OpStatus, ProfileEntry, RingError, RingEvent, RingResult,
-    RingThreadDetail, RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, ThreadDocRow,
-    UpsertThreadDocInput, VPath,
+    generate_prefixed_id, now_utc_rfc3339, AutoApprove, ContactRow, CoworkerMemoryGroups,
+    CreateMemoryV2Input, DraftRow, DraftStatus, EmailAttachmentMeta, GroupedMemoryResponse,
+    InsertTelemetryInput, JournalKind, JournalOpRow, JournalRow, JournalStatus, MemoryItem,
+    MemoryJournalEntry, MemoryStats, MemoryTidyReport, MemoryV2WriteResult, OpKind, OpStatus,
+    ProfileEntry, RingCardRow, RingError, RingEvent, RingResult, RingThreadDetail,
+    RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, ThreadDocRow,
+    UpsertThreadDocInput, VPath, ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -182,6 +185,71 @@ CREATE INDEX IF NOT EXISTS idx_ring_thread_docs_thread
   ON ring_thread_docs(thread_id, created_at DESC);
 "#;
 
+const MIGRATION_CW05_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ring_memory_journal (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  journal_id     TEXT NOT NULL UNIQUE,
+  user_id        TEXT NOT NULL,
+  bot_id         TEXT,
+  op             TEXT NOT NULL,
+  target_kind    TEXT NOT NULL,
+  item_key       TEXT NOT NULL,
+  before_json    TEXT,
+  after_json     TEXT,
+  source_run_id  TEXT,
+  tainted        INTEGER NOT NULL DEFAULT 0,
+  undone         INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  undone_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ring_mem_journal_user
+  ON ring_memory_journal(user_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS ring_cards (
+  card_id         TEXT PRIMARY KEY,
+  thread_id       TEXT,
+  run_id          TEXT,
+  user_id         TEXT NOT NULL,
+  kind            TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  approval_id     TEXT,
+  expires_at      TEXT,
+  payload_json    TEXT NOT NULL,
+  resolution_json TEXT,
+  created_at      TEXT NOT NULL,
+  resolved_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ring_cards_user
+  ON ring_cards(user_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS ring_inbox (
+  item_id      TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL,
+  tab          TEXT NOT NULL,
+  source       TEXT NOT NULL,
+  thread_id    TEXT,
+  run_id       TEXT,
+  routine_id   TEXT,
+  card_id      TEXT REFERENCES ring_cards(card_id) ON DELETE SET NULL,
+  title        TEXT NOT NULL,
+  summary      TEXT NOT NULL,
+  ref_json     TEXT NOT NULL DEFAULT '{}',
+  read_at      TEXT,
+  resolved_at  TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ring_inbox_tab
+  ON ring_inbox(user_id, tab, created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ring_memory_fts USING fts5(
+  mem_id UNINDEXED,
+  user_id UNINDEXED,
+  bot_id UNINDEXED,
+  text,
+  tokenize='unicode61'
+);
+"#;
+
 pub struct RingStore {
     conn: Mutex<Connection>,
 }
@@ -255,6 +323,45 @@ impl RingStore {
         {
             let tx = conn.transaction().map_err(sql_err)?;
             tx.execute_batch(MIGRATION_3_SQL).map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+
+        // CW-05 additive idempotent migrations (keeping user_version = 2).
+        ensure_column_exists(
+            &conn,
+            "ring_memory",
+            "inclusion",
+            "ALTER TABLE ring_memory ADD COLUMN inclusion TEXT NOT NULL DEFAULT 'relevant';",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_memory",
+            "bot_id",
+            "ALTER TABLE ring_memory ADD COLUMN bot_id TEXT;",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_memory",
+            "expires_at",
+            "ALTER TABLE ring_memory ADD COLUMN expires_at TEXT;",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_threads",
+            "last_capture_turn",
+            "ALTER TABLE ring_threads ADD COLUMN last_capture_turn INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_threads",
+            "last_capture_at",
+            "ALTER TABLE ring_threads ADD COLUMN last_capture_at TEXT;",
+        )?;
+        migrate_ring_memory_scope_constraint(&mut conn)?;
+        {
+            let tx = conn.transaction().map_err(sql_err)?;
+            tx.execute_batch(MIGRATION_CW05_SQL).map_err(sql_err)?;
+            backfill_memory_fts_tx(&tx)?;
             tx.commit().map_err(sql_err)?;
         }
 
@@ -472,51 +579,68 @@ impl RingStore {
         source_run_id: Option<&str>,
         tainted: bool,
     ) -> RingResult<i64> {
-        let conn = self.lock()?;
-        let now = now_utc_rfc3339();
-        let tainted_flag: i64 = if tainted { 1 } else { 0 };
-        conn.execute(
-            "INSERT INTO ring_memory (user_id, kind, key, value, source_run_id, tainted, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT(user_id, kind, key) DO UPDATE SET
-               value = excluded.value,
-               source_run_id = COALESCE(excluded.source_run_id, ring_memory.source_run_id),
-               tainted = excluded.tainted,
-               updated_at = excluded.updated_at",
-            params![user_id, kind, key, value, source_run_id, tainted_flag, now],
-        )
-        .map_err(sql_err)?;
-        let id: i64 = conn
-            .query_row(
-                "SELECT id FROM ring_memory WHERE user_id = ?1 AND kind = ?2 AND key = ?3",
-                params![user_id, kind, key],
-                |row| row.get(0),
-            )
-            .map_err(sql_err)?;
+        let (id, _) = self.upsert_memory_with_taint_journaled(
+            user_id,
+            None,
+            kind,
+            key,
+            value,
+            "relevant",
+            None,
+            source_run_id,
+            tainted,
+            DEFAULT_MEMORY_CAP_CHARS,
+        )?;
         Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_memory_with_taint_journaled(
+        &self,
+        user_id: &str,
+        bot_id: Option<&str>,
+        kind: &str,
+        key: &str,
+        value: &str,
+        inclusion: &str,
+        expires_at: Option<&str>,
+        source_run_id: Option<&str>,
+        tainted: bool,
+        cap_chars: usize,
+    ) -> RingResult<(i64, String)> {
+        let norm_inclusion = validate_inclusion(inclusion)?;
+        let norm_bot = normalize_opt_bot_id(bot_id);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let res = upsert_memory_row_tx(
+            &tx,
+            user_id,
+            norm_bot.as_deref(),
+            kind,
+            key,
+            value,
+            norm_inclusion,
+            expires_at,
+            source_run_id,
+            tainted,
+            cap_chars,
+        )?;
+        tx.commit().map_err(sql_err)?;
+        Ok((res.item_id, res.journal_id))
     }
 
     pub fn list_memory_items(&self, user_id: &str) -> RingResult<Vec<MemoryItem>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, kind, key, value, source_run_id, updated_at
+                "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at
                  FROM ring_memory
                  WHERE user_id = ?1
                  ORDER BY updated_at DESC, id DESC",
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![user_id], |row| {
-                Ok(MemoryItem {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    key: row.get(2)?,
-                    value: row.get(3)?,
-                    source_run_id: row.get(4)?,
-                    updated_at: row.get(5)?,
-                })
-            })
+            .query_map(params![user_id], row_to_memory_item)
             .map_err(sql_err)?;
         let mut out = Vec::new();
         for r in rows {
@@ -526,14 +650,856 @@ impl RingStore {
     }
 
     pub fn delete_memory_item(&self, user_id: &str, id: i64) -> RingResult<bool> {
-        let conn = self.lock()?;
-        let n = conn
-            .execute(
-                "DELETE FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let jid = delete_memory_row_tx(&tx, user_id, id)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(jid.is_some())
+    }
+
+    pub fn create_memory_v2(
+        &self,
+        input: &CreateMemoryV2Input<'_>,
+    ) -> RingResult<MemoryV2WriteResult> {
+        if input.tainted {
+            return Err(RingError::policy_denied("tainted runs cannot write memory"));
+        }
+        let user_id = input
+            .source_run_id
+            .and_then(|rid| self.get_run_user_id_opt(rid).ok().flatten())
+            .unwrap_or_else(|| "local:u1".to_owned());
+        self.create_memory_v2_for_user(&user_id, input)
+    }
+
+    pub fn create_memory_v2_for_user(
+        &self,
+        user_id: &str,
+        input: &CreateMemoryV2Input<'_>,
+    ) -> RingResult<MemoryV2WriteResult> {
+        if input.tainted {
+            return Err(RingError::policy_denied("tainted runs cannot write memory"));
+        }
+        let key = input.key.trim();
+        let value = input.value.trim();
+        if key.is_empty() || value.is_empty() {
+            return Err(RingError::invalid_input(
+                "memory key and value must be non-empty",
+            ));
+        }
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let res = match input.target.trim() {
+            "about_me" | "profile" => {
+                let category = match input.kind.trim() {
+                    c @ ("style" | "preference" | "workflow" | "reaction") => c,
+                    "fact" | "about_me" => "preference",
+                    other => {
+                        return Err(RingError::invalid_input(format!(
+                            "invalid about_me memory kind '{other}'"
+                        )));
+                    }
+                };
+                let cap = if input.cap_chars == 0 {
+                    ABOUT_ME_CAP_CHARS
+                } else {
+                    input.cap_chars.min(ABOUT_ME_CAP_CHARS)
+                };
+                upsert_profile_v2_tx(
+                    &tx,
+                    user_id,
+                    category,
+                    key,
+                    value,
+                    input.source_run_id.unwrap_or(""),
+                    0.9,
+                    false,
+                    cap,
+                )?
+            }
+            "coworker" | "memory" => {
+                if !matches!(input.kind.trim(), "fact" | "project_folder" | "preference") {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid memory kind '{}'",
+                        input.kind
+                    )));
+                }
+                let inclusion = validate_inclusion(input.inclusion.unwrap_or("relevant"))?;
+                let norm_bot = normalize_opt_bot_id(input.bot_id);
+                let cap = if input.cap_chars == 0 {
+                    DEFAULT_MEMORY_CAP_CHARS
+                } else {
+                    input.cap_chars
+                };
+                let wrote = upsert_memory_row_tx(
+                    &tx,
+                    user_id,
+                    norm_bot.as_deref(),
+                    input.kind.trim(),
+                    key,
+                    value,
+                    inclusion,
+                    input.expires_at,
+                    input.source_run_id,
+                    false,
+                    cap,
+                )?;
+                MemoryV2WriteResult {
+                    item: serde_json::to_value(&wrote.item)
+                        .map_err(|e| RingError::internal(format!("serialize memory item: {e}")))?,
+                    journal_id: wrote.journal_id,
+                }
+            }
+            other => {
+                return Err(RingError::invalid_input(format!(
+                    "invalid memory target '{other}'"
+                )));
+            }
+        };
+        tx.commit().map_err(sql_err)?;
+        Ok(res)
+    }
+
+    pub fn patch_memory_v2(
+        &self,
+        user_id: &str,
+        id: i64,
+        value: Option<&str>,
+        inclusion: Option<&str>,
+        cap_chars: usize,
+    ) -> RingResult<MemoryV2WriteResult> {
+        let new_val = value.map(str::trim);
+        if let Some(v) = new_val {
+            if v.is_empty() {
+                return Err(RingError::invalid_input("memory value must not be empty"));
+            }
+        }
+        let new_inc = match inclusion {
+            Some(i) => Some(validate_inclusion(i)?),
+            None => None,
+        };
+        if new_val.is_none() && new_inc.is_none() {
+            return Err(RingError::invalid_input(
+                "patch requires 'value' or 'inclusion'",
+            ));
+        }
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let existing: Option<(MemoryItem, Option<String>, bool)> = tx
+            .query_row(
+                "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+                 FROM ring_memory WHERE id = ?1 AND user_id = ?2",
                 params![id, user_id],
+                |row| Ok((row_to_memory_item(row)?, row.get::<_, Option<String>>(7)?, row.get::<_, i64>(9)? != 0)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some((prev, _, prev_tainted)) = existing else {
+            return Err(RingError::not_found(
+                "not_found",
+                format!("memory item '{id}' not found"),
+            ));
+        };
+
+        let next_value = new_val.unwrap_or(&prev.value).to_owned();
+        let next_inc = new_inc.unwrap_or(&prev.inclusion).to_owned();
+        let cap = if cap_chars == 0 {
+            DEFAULT_MEMORY_CAP_CHARS
+        } else {
+            cap_chars
+        };
+        let used_other = sum_memory_chars_tx(&tx, user_id, prev.bot_id.as_deref(), Some(id))?;
+        let item_len = memory_char_len(&prev.key, &next_value);
+        if used_other + item_len > cap {
+            return Err(RingError::new(
+                "memory_full",
+                format!(
+                    "coworker memory limit reached ({}/{cap} chars)",
+                    used_other + item_len
+                ),
+            ));
+        }
+
+        let now = now_utc_rfc3339();
+        let before_json = memory_snapshot_json(user_id, &prev, prev_tainted);
+        tx.execute(
+            "UPDATE ring_memory SET value = ?1, inclusion = ?2, updated_at = ?3 WHERE id = ?4 AND user_id = ?5",
+            params![&next_value, &next_inc, &now, id, user_id],
+        )
+        .map_err(sql_err)?;
+        sync_memory_fts_tx(
+            &tx,
+            id,
+            user_id,
+            prev.bot_id.as_deref(),
+            &prev.kind,
+            &prev.key,
+            &next_value,
+            prev_tainted,
+        )?;
+
+        let updated = MemoryItem {
+            value: next_value,
+            inclusion: next_inc,
+            updated_at: now.clone(),
+            ..prev
+        };
+        let after_json = memory_snapshot_json(user_id, &updated, prev_tainted);
+        let journal_id = insert_memory_journal_tx(
+            &tx,
+            user_id,
+            updated.bot_id.as_deref(),
+            "update",
+            "memory",
+            &updated.key,
+            Some(&before_json),
+            Some(&after_json),
+            updated.source_run_id.as_deref(),
+            prev_tainted,
+            &now,
+        )?;
+        tx.commit().map_err(sql_err)?;
+        Ok(MemoryV2WriteResult {
+            item: serde_json::to_value(&updated)
+                .map_err(|e| RingError::internal(format!("serialize memory item: {e}")))?,
+            journal_id,
+        })
+    }
+
+    pub fn delete_memory_v2(&self, user_id: &str, id: i64, target: &str) -> RingResult<String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let jid = match target.trim() {
+            "about_me" | "profile" => delete_profile_row_tx(&tx, user_id, id)?,
+            "coworker" | "memory" | "" => delete_memory_row_tx(&tx, user_id, id)?,
+            other => {
+                return Err(RingError::invalid_input(format!(
+                    "invalid memory target '{other}'"
+                )));
+            }
+        }
+        .ok_or_else(|| {
+            RingError::not_found("not_found", format!("memory item '{id}' not found"))
+        })?;
+        tx.commit().map_err(sql_err)?;
+        Ok(jid)
+    }
+
+    pub fn list_memory_v2(
+        &self,
+        user_id: &str,
+        bot_id: Option<&str>,
+        coworker_cap: usize,
+    ) -> RingResult<GroupedMemoryResponse> {
+        let cap = if coworker_cap == 0 {
+            DEFAULT_MEMORY_CAP_CHARS
+        } else {
+            coworker_cap
+        };
+        let norm_bot = normalize_opt_bot_id(bot_id);
+        let about_me = self.list_profile(user_id, false)?;
+        let about_me_chars: usize = about_me
+            .iter()
+            .map(|p| memory_char_len(&p.key, &p.value))
+            .sum();
+
+        let conn = self.lock()?;
+        let mut stmt = if let Some(bid) = norm_bot.as_deref() {
+            let mut s = conn
+                .prepare(
+                    "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at
+                     FROM ring_memory
+                     WHERE user_id = ?1 AND tainted = 0 AND bot_id = ?2
+                     ORDER BY updated_at DESC, id DESC",
+                )
+                .map_err(sql_err)?;
+            let rows = s
+                .query_map(params![user_id, bid], row_to_memory_item)
+                .map_err(sql_err)?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r.map_err(sql_err)?);
+            }
+            drop(s);
+            items
+        } else {
+            let mut s = conn
+                .prepare(
+                    "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at
+                     FROM ring_memory
+                     WHERE user_id = ?1 AND tainted = 0
+                     ORDER BY updated_at DESC, id DESC",
+                )
+                .map_err(sql_err)?;
+            let rows = s
+                .query_map(params![user_id], row_to_memory_item)
+                .map_err(sql_err)?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r.map_err(sql_err)?);
+            }
+            drop(s);
+            items
+        };
+
+        let mut always = Vec::new();
+        let mut relevant = Vec::new();
+        let mut coworker_chars = 0usize;
+        for item in stmt.drain(..) {
+            coworker_chars += memory_char_len(&item.key, &item.value);
+            if item.inclusion == "always" {
+                always.push(item);
+            } else {
+                relevant.push(item);
+            }
+        }
+
+        Ok(GroupedMemoryResponse {
+            about_me,
+            coworker_memory: CoworkerMemoryGroups { always, relevant },
+            stats: MemoryStats {
+                about_me_chars,
+                about_me_cap: ABOUT_ME_CAP_CHARS,
+                coworker_chars,
+                coworker_cap: cap,
+            },
+        })
+    }
+
+    pub fn list_always_memory(
+        &self,
+        user_id: &str,
+        bot_id: Option<&str>,
+    ) -> RingResult<Vec<MemoryItem>> {
+        let norm_bot = normalize_opt_bot_id(bot_id);
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at
+                 FROM ring_memory
+                 WHERE user_id = ?1
+                   AND tainted = 0
+                   AND inclusion = 'always'
+                   AND (?2 IS NULL OR bot_id = ?2 OR bot_id IS NULL)
+                   AND (expires_at IS NULL OR expires_at > ?3)
+                 ORDER BY CASE WHEN bot_id = ?2 THEN 0 ELSE 1 END, updated_at DESC, id DESC",
             )
             .map_err(sql_err)?;
-        Ok(n > 0)
+        let rows = stmt
+            .query_map(params![user_id, norm_bot, now], row_to_memory_item)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_relevant_memory_fts(
+        &self,
+        user_id: &str,
+        bot_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> RingResult<Vec<MemoryItem>> {
+        let Some(fts) = build_safe_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let norm_bot = normalize_opt_bot_id(bot_id);
+        let now = now_utc_rfc3339();
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.bot_id, m.kind, m.key, m.value, m.inclusion, m.expires_at, m.source_run_id, m.updated_at
+                 FROM ring_memory_fts f
+                 JOIN ring_memory m ON m.id = f.mem_id
+                 WHERE ring_memory_fts MATCH ?1
+                   AND m.user_id = ?2
+                   AND m.tainted = 0
+                   AND m.inclusion = 'relevant'
+                   AND (?3 IS NULL OR m.bot_id = ?3 OR m.bot_id IS NULL)
+                   AND (m.expires_at IS NULL OR m.expires_at > ?4)
+                 ORDER BY CASE WHEN m.bot_id = ?3 THEN 0 ELSE 1 END, bm25(ring_memory_fts) ASC, m.updated_at DESC, m.id DESC
+                 LIMIT ?5",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![fts, user_id, norm_bot, now, cap],
+                row_to_memory_item,
+            )
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_memory_journal(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> RingResult<Vec<MemoryJournalEntry>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, journal_id, user_id, bot_id, op, target_kind, item_key, before_json, after_json, source_run_id, tainted, undone, created_at, undone_at
+                 FROM ring_memory_journal
+                 WHERE user_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id, cap], row_to_memory_journal)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn undo_memory_journal(
+        &self,
+        user_id: &str,
+        journal_id: &str,
+    ) -> RingResult<MemoryJournalEntry> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let entry: Option<MemoryJournalEntry> = tx
+            .query_row(
+                "SELECT id, journal_id, user_id, bot_id, op, target_kind, item_key, before_json, after_json, source_run_id, tainted, undone, created_at, undone_at
+                 FROM ring_memory_journal
+                 WHERE journal_id = ?1 AND user_id = ?2",
+                params![journal_id, user_id],
+                row_to_memory_journal,
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(entry) = entry else {
+            return Err(RingError::not_found(
+                "journal_not_found",
+                format!("memory journal '{journal_id}' not found"),
+            ));
+        };
+        if entry.undone || entry.op == "undo" {
+            return Err(RingError::new(
+                "not_undoable",
+                format!("memory journal '{journal_id}' is already undone or not undoable"),
+            ));
+        }
+
+        let now = now_utc_rfc3339();
+        replay_memory_journal_undo_tx(&tx, &entry)?;
+
+        tx.execute(
+            "UPDATE ring_memory_journal SET undone = 1, undone_at = ?1 WHERE journal_id = ?2",
+            params![&now, journal_id],
+        )
+        .map_err(sql_err)?;
+
+        let undo_jid = insert_memory_journal_tx(
+            &tx,
+            user_id,
+            entry.bot_id.as_deref(),
+            "undo",
+            &entry.target_kind,
+            &entry.item_key,
+            entry.after_json.as_deref(),
+            entry.before_json.as_deref(),
+            entry.source_run_id.as_deref(),
+            entry.tainted,
+            &now,
+        )?;
+        let undo_row = tx
+            .query_row(
+                "SELECT id, journal_id, user_id, bot_id, op, target_kind, item_key, before_json, after_json, source_run_id, tainted, undone, created_at, undone_at
+                 FROM ring_memory_journal WHERE journal_id = ?1",
+                params![&undo_jid],
+                row_to_memory_journal,
+            )
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(undo_row)
+    }
+
+    pub fn tidy_memory(&self, user_id: &str, now_rfc3339: &str) -> RingResult<MemoryTidyReport> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut report = MemoryTidyReport::default();
+
+        // 1. Delete TTL-expired entries deterministically and journal each removal.
+        let mut expired_ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM ring_memory WHERE user_id = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2 ORDER BY id ASC",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![user_id, now_rfc3339], |row| row.get::<_, i64>(0))
+                .map_err(sql_err)?;
+            for r in rows {
+                expired_ids.push(r.map_err(sql_err)?);
+            }
+        }
+        for id in expired_ids {
+            if let Some(jid) = delete_memory_row_tx(&tx, user_id, id)? {
+                report.expired_deleted += 1;
+                report.journal_ids.push(jid);
+            }
+        }
+
+        // 2. Dedupe exact and near-duplicate entries within the same (bot_id, kind) scope.
+        let mut candidates: Vec<(MemoryItem, bool)> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+                     FROM ring_memory
+                     WHERE user_id = ?1 AND tainted = 0
+                     ORDER BY CASE WHEN inclusion = 'always' THEN 0 ELSE 1 END, updated_at DESC, id DESC",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok((row_to_memory_item(row)?, row.get::<_, i64>(9)? != 0))
+                })
+                .map_err(sql_err)?;
+            for r in rows {
+                candidates.push(r.map_err(sql_err)?);
+            }
+        }
+
+        let mut kept: Vec<MemoryItem> = Vec::new();
+        let mut dupes_to_remove: Vec<(MemoryItem, MemoryItem)> = Vec::new();
+        for (item, _) in candidates {
+            if let Some(winner) = kept.iter().find(|k| {
+                k.bot_id == item.bot_id && k.kind == item.kind && is_memory_near_duplicate(k, &item)
+            }) {
+                dupes_to_remove.push((item, winner.clone()));
+            } else {
+                kept.push(item);
+            }
+        }
+
+        for (loser, winner) in dupes_to_remove {
+            let before_json = memory_snapshot_json(user_id, &loser, false);
+            let after_json = memory_snapshot_json(user_id, &winner, false);
+            tx.execute(
+                "DELETE FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+                params![loser.id, user_id],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM ring_memory_fts WHERE mem_id = ?1",
+                params![loser.id],
+            )
+            .map_err(sql_err)?;
+            let jid = insert_memory_journal_tx(
+                &tx,
+                user_id,
+                loser.bot_id.as_deref(),
+                "consolidate",
+                "memory",
+                &loser.key,
+                Some(&before_json),
+                Some(&after_json),
+                loser.source_run_id.as_deref(),
+                false,
+                now_rfc3339,
+            )?;
+            report.duplicates_removed += 1;
+            report.journal_ids.push(jid);
+        }
+
+        tx.commit().map_err(sql_err)?;
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_card(
+        &self,
+        thread_id: Option<&str>,
+        run_id: Option<&str>,
+        user_id: &str,
+        kind: &str,
+        approval_id: Option<&str>,
+        expires_at: Option<&str>,
+        payload_json: &str,
+    ) -> RingResult<RingCardRow> {
+        let card_id = generate_prefixed_id("crd_", 12);
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_cards (card_id, thread_id, run_id, user_id, kind, status, approval_id, expires_at, payload_json, resolution_json, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, NULL, ?9, NULL)",
+            params![
+                &card_id,
+                thread_id,
+                run_id,
+                user_id,
+                kind,
+                approval_id,
+                expires_at,
+                payload_json,
+                &now,
+            ],
+        )
+        .map_err(sql_err)?;
+        conn.query_row(
+            "SELECT card_id, thread_id, run_id, user_id, kind, status, approval_id, expires_at, payload_json, resolution_json, created_at, resolved_at
+             FROM ring_cards WHERE card_id = ?1",
+            params![&card_id],
+            row_to_card,
+        )
+        .map_err(sql_err)
+    }
+
+    pub fn get_card(&self, card_id: &str) -> RingResult<Option<RingCardRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT card_id, thread_id, run_id, user_id, kind, status, approval_id, expires_at, payload_json, resolution_json, created_at, resolved_at
+             FROM ring_cards WHERE card_id = ?1",
+            params![card_id],
+            row_to_card,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn list_cards_for_run(&self, run_id: &str) -> RingResult<Vec<RingCardRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT card_id, thread_id, run_id, user_id, kind, status, approval_id, expires_at, payload_json, resolution_json, created_at, resolved_at
+                 FROM ring_cards WHERE run_id = ?1 ORDER BY created_at DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![run_id], row_to_card)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_card_status(
+        &self,
+        card_id: &str,
+        status: &str,
+        resolution_json: Option<&str>,
+    ) -> RingResult<bool> {
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "UPDATE ring_cards SET status = ?1, resolution_json = COALESCE(?2, resolution_json), resolved_at = ?3 WHERE card_id = ?4",
+                params![status, resolution_json, &now, card_id],
+            )
+            .map_err(sql_err)?;
+        if affected > 0 {
+            let tab = if status == "pending" {
+                "needs_you"
+            } else {
+                "done"
+            };
+            let _ = conn.execute(
+                "UPDATE ring_inbox SET tab = ?1, resolved_at = CASE WHEN ?1 = 'done' THEN ?2 ELSE resolved_at END WHERE card_id = ?3",
+                params![tab, &now, card_id],
+            );
+        }
+        Ok(affected > 0)
+    }
+
+    pub fn deactivate_pending_cards_for_run(&self, run_id: &str) -> RingResult<Vec<RingCardRow>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_utc_rfc3339();
+        let mut ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT card_id FROM ring_cards WHERE run_id = ?1 AND status = 'pending'")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![run_id], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for r in rows {
+                ids.push(r.map_err(sql_err)?);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        tx.execute(
+            "UPDATE ring_cards SET status = 'inactive', resolved_at = ?1 WHERE run_id = ?2 AND status = 'pending'",
+            params![&now, run_id],
+        )
+        .map_err(sql_err)?;
+        let _ = tx.execute(
+            "UPDATE ring_inbox SET tab = 'done', resolved_at = ?1 WHERE run_id = ?2 AND tab = 'needs_you'",
+            params![&now, run_id],
+        );
+        let mut out = Vec::new();
+        for cid in ids {
+            if let Some(card) = tx
+                .query_row(
+                    "SELECT card_id, thread_id, run_id, user_id, kind, status, approval_id, expires_at, payload_json, resolution_json, created_at, resolved_at
+                     FROM ring_cards WHERE card_id = ?1",
+                    params![cid],
+                    row_to_card,
+                )
+                .optional()
+                .map_err(sql_err)?
+            {
+                out.push(card);
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(out)
+    }
+
+    pub fn expire_due_cards(&self, now_rfc3339: &str) -> RingResult<Vec<RingCardRow>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT card_id FROM ring_cards
+                     WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?1",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![now_rfc3339], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for r in rows {
+                ids.push(r.map_err(sql_err)?);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deny_json = r#"{"action":"deny","reason":"expired_24h"}"#;
+        tx.execute(
+            "UPDATE ring_cards
+             SET status = 'denied', resolution_json = ?1, resolved_at = ?2
+             WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?2",
+            params![deny_json, now_rfc3339],
+        )
+        .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for cid in ids {
+            let _ = tx.execute(
+                "UPDATE ring_inbox SET tab = 'done', resolved_at = ?1 WHERE card_id = ?2",
+                params![now_rfc3339, &cid],
+            );
+            if let Some(card) = tx
+                .query_row(
+                    "SELECT card_id, thread_id, run_id, user_id, kind, status, approval_id, expires_at, payload_json, resolution_json, created_at, resolved_at
+                     FROM ring_cards WHERE card_id = ?1",
+                    params![cid],
+                    row_to_card,
+                )
+                .optional()
+                .map_err(sql_err)?
+            {
+                out.push(card);
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_inbox_item(
+        &self,
+        item_id: Option<&str>,
+        user_id: &str,
+        tab: &str,
+        source: &str,
+        thread_id: Option<&str>,
+        run_id: Option<&str>,
+        routine_id: Option<&str>,
+        card_id: Option<&str>,
+        title: &str,
+        summary: &str,
+        ref_json: &str,
+    ) -> RingResult<String> {
+        let id = item_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| generate_prefixed_id("inb_", 12));
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO ring_inbox (item_id, user_id, tab, source, thread_id, run_id, routine_id, card_id, title, summary, ref_json, read_at, resolved_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12)",
+            params![
+                &id,
+                user_id,
+                tab,
+                source,
+                thread_id,
+                run_id,
+                routine_id,
+                card_id,
+                title,
+                summary,
+                ref_json,
+                &now,
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(id)
+    }
+
+    pub fn get_thread_capture_state(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+    ) -> RingResult<Option<(usize, Option<String>)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT last_capture_turn, last_capture_at FROM ring_threads WHERE user_id = ?1 AND thread_id = ?2",
+            params![user_id, thread_id],
+            |row| Ok((row.get::<_, i64>(0)?.max(0) as usize, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn record_thread_capture(
+        &self,
+        thread_id: &str,
+        last_capture_turn: usize,
+        captured_at: &str,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_threads SET last_capture_turn = ?1, last_capture_at = ?2 WHERE thread_id = ?3",
+            params![last_capture_turn as i64, captured_at, thread_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn get_run_user_id_opt(&self, run_id: &str) -> RingResult<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT user_id FROM ring_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
     }
 
     pub fn upsert_contact(
@@ -2087,4 +3053,782 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
 
 fn sql_err(err: rusqlite::Error) -> RingError {
     RingError::internal(format!("sqlite error: {err}"))
+}
+
+fn memory_char_len(key: &str, value: &str) -> usize {
+    key.chars().count() + value.chars().count()
+}
+
+fn validate_inclusion(raw: &str) -> RingResult<&'static str> {
+    match raw.trim() {
+        "always" => Ok("always"),
+        "relevant" => Ok("relevant"),
+        other => Err(RingError::invalid_input(format!(
+            "invalid inclusion mode '{other}' (expected 'always' or 'relevant')"
+        ))),
+    }
+}
+
+fn normalize_opt_bot_id(bot_id: Option<&str>) -> Option<String> {
+    bot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn migrate_ring_memory_scope_constraint(conn: &mut Connection) -> RingResult<()> {
+    let sql_opt: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ring_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(ddl) = sql_opt else {
+        return Ok(());
+    };
+    if ddl.contains("UNIQUE (user_id, kind, key)") {
+        let tx = conn.transaction().map_err(sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE ring_memory_cw05 (
+               id            INTEGER PRIMARY KEY AUTOINCREMENT,
+               user_id       TEXT NOT NULL,
+               bot_id        TEXT,
+               kind          TEXT NOT NULL,
+               key           TEXT NOT NULL,
+               value         TEXT NOT NULL,
+               inclusion     TEXT NOT NULL DEFAULT 'relevant',
+               expires_at    TEXT,
+               source_run_id TEXT,
+               tainted       INTEGER NOT NULL DEFAULT 0,
+               created_at    TEXT NOT NULL,
+               updated_at    TEXT NOT NULL
+             );
+             INSERT INTO ring_memory_cw05 (id, user_id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, tainted, created_at, updated_at)
+             SELECT id, user_id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, tainted, created_at, updated_at FROM ring_memory;
+             DROP TABLE ring_memory;
+             ALTER TABLE ring_memory_cw05 RENAME TO ring_memory;",
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ring_memory_scoped_key
+         ON ring_memory(user_id, COALESCE(bot_id, ''), kind, key);",
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn backfill_memory_fts_tx(tx: &Transaction<'_>) -> RingResult<()> {
+    let mut rows = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT m.id, m.user_id, COALESCE(m.bot_id, ''), m.kind, m.key, m.value
+                 FROM ring_memory m
+                 WHERE m.tainted = 0
+                   AND NOT EXISTS (SELECT 1 FROM ring_memory_fts f WHERE f.mem_id = m.id)",
+            )
+            .map_err(sql_err)?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        for r in mapped {
+            rows.push(r.map_err(sql_err)?);
+        }
+    }
+    for (id, uid, bid, kind, key, val) in rows {
+        let fts_text = format!("{kind} {key} {val}");
+        tx.execute(
+            "INSERT INTO ring_memory_fts (mem_id, user_id, bot_id, text) VALUES (?1, ?2, ?3, ?4)",
+            params![id, uid, bid, fts_text],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_memory_fts_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    user_id: &str,
+    bot_id: Option<&str>,
+    kind: &str,
+    key: &str,
+    value: &str,
+    tainted: bool,
+) -> RingResult<()> {
+    tx.execute("DELETE FROM ring_memory_fts WHERE mem_id = ?1", params![id])
+        .map_err(sql_err)?;
+    if !tainted {
+        let fts_text = format!("{kind} {key} {value}");
+        tx.execute(
+            "INSERT INTO ring_memory_fts (mem_id, user_id, bot_id, text) VALUES (?1, ?2, ?3, ?4)",
+            params![id, user_id, bot_id.unwrap_or(""), fts_text],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn sum_memory_chars_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    bot_id: Option<&str>,
+    exclude_id: Option<i64>,
+) -> RingResult<usize> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT id, key, value FROM ring_memory
+             WHERE user_id = ?1 AND tainted = 0 AND COALESCE(bot_id, '') = COALESCE(?2, '')",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![user_id, bot_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql_err)?;
+    let mut total = 0usize;
+    for r in rows {
+        let (id, k, v) = r.map_err(sql_err)?;
+        if exclude_id != Some(id) {
+            total += memory_char_len(&k, &v);
+        }
+    }
+    Ok(total)
+}
+
+fn sum_profile_chars_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    exclude_id: Option<i64>,
+) -> RingResult<usize> {
+    let mut stmt = tx
+        .prepare("SELECT id, key, value FROM ring_profile WHERE user_id = ?1 AND tainted = 0")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql_err)?;
+    let mut total = 0usize;
+    for r in rows {
+        let (id, k, v) = r.map_err(sql_err)?;
+        if exclude_id != Some(id) {
+            total += memory_char_len(&k, &v);
+        }
+    }
+    Ok(total)
+}
+
+struct UpsertMemoryTxOut {
+    item_id: i64,
+    item: MemoryItem,
+    journal_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_memory_row_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    bot_id: Option<&str>,
+    kind: &str,
+    key: &str,
+    value: &str,
+    inclusion: &str,
+    expires_at: Option<&str>,
+    source_run_id: Option<&str>,
+    tainted: bool,
+    cap_chars: usize,
+) -> RingResult<UpsertMemoryTxOut> {
+    let prev: Option<(MemoryItem, bool)> = tx
+        .query_row(
+            "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+             FROM ring_memory
+             WHERE user_id = ?1 AND COALESCE(bot_id, '') = COALESCE(?2, '') AND kind = ?3 AND key = ?4",
+            params![user_id, bot_id, kind, key],
+            |row| Ok((row_to_memory_item(row)?, row.get::<_, i64>(9)? != 0)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+
+    if !tainted {
+        let exclude = prev.as_ref().map(|(m, _)| m.id);
+        let used = sum_memory_chars_tx(tx, user_id, bot_id, exclude)?;
+        let item_len = memory_char_len(key, value);
+        if used + item_len > cap_chars {
+            return Err(RingError::new(
+                "memory_full",
+                format!(
+                    "coworker memory limit reached ({}/{cap_chars} chars)",
+                    used + item_len
+                ),
+            ));
+        }
+    }
+
+    let now = now_utc_rfc3339();
+    let tainted_i = i64::from(tainted);
+    let (item_id, op, before_json) = if let Some((old, old_tainted)) = prev {
+        let snap = memory_snapshot_json(user_id, &old, old_tainted);
+        tx.execute(
+            "UPDATE ring_memory
+             SET value = ?1, inclusion = ?2, expires_at = ?3, source_run_id = COALESCE(?4, source_run_id), tainted = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![value, inclusion, expires_at, source_run_id, tainted_i, &now, old.id],
+        )
+        .map_err(sql_err)?;
+        (old.id, "update", Some(snap))
+    } else {
+        tx.execute(
+            "INSERT INTO ring_memory (user_id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, tainted, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![
+                user_id,
+                bot_id,
+                kind,
+                key,
+                value,
+                inclusion,
+                expires_at,
+                source_run_id,
+                tainted_i,
+                &now
+            ],
+        )
+        .map_err(sql_err)?;
+        (tx.last_insert_rowid(), "add", None)
+    };
+
+    sync_memory_fts_tx(tx, item_id, user_id, bot_id, kind, key, value, tainted)?;
+
+    let item = tx
+        .query_row(
+            "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at
+             FROM ring_memory WHERE id = ?1",
+            params![item_id],
+            row_to_memory_item,
+        )
+        .map_err(sql_err)?;
+    let after_json = memory_snapshot_json(user_id, &item, tainted);
+    let journal_id = insert_memory_journal_tx(
+        tx,
+        user_id,
+        bot_id,
+        op,
+        "memory",
+        key,
+        before_json.as_deref(),
+        Some(&after_json),
+        source_run_id,
+        tainted,
+        &now,
+    )?;
+
+    Ok(UpsertMemoryTxOut {
+        item_id,
+        item,
+        journal_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_profile_v2_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    category: &str,
+    key: &str,
+    value: &str,
+    source_run_id: &str,
+    confidence: f64,
+    tainted: bool,
+    cap_chars: usize,
+) -> RingResult<MemoryV2WriteResult> {
+    let prev: Option<ProfileEntry> = tx
+        .query_row(
+            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+             FROM ring_profile WHERE user_id = ?1 AND category = ?2 AND key = ?3",
+            params![user_id, category, key],
+            row_to_profile,
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let exclude = prev.as_ref().map(|p| p.id);
+    let used = sum_profile_chars_tx(tx, user_id, exclude)?;
+    let item_len = memory_char_len(key, value);
+    if used + item_len > cap_chars {
+        return Err(RingError::new(
+            "memory_full",
+            format!(
+                "about_me memory limit reached ({}/{cap_chars} chars)",
+                used + item_len
+            ),
+        ));
+    }
+
+    let now = now_utc_rfc3339();
+    let tainted_i = i64::from(tainted);
+    let (op, before_json) = if let Some(ref old) = prev {
+        (
+            "update",
+            Some(serde_json::to_string(old).map_err(|e| RingError::internal(e.to_string()))?),
+        )
+    } else {
+        ("add", None)
+    };
+    tx.execute(
+        "INSERT INTO ring_profile (user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(user_id, category, key) DO UPDATE SET
+           value = excluded.value,
+           source_run_id = excluded.source_run_id,
+           confidence = excluded.confidence,
+           tainted = excluded.tainted,
+           updated_at = excluded.updated_at",
+        params![user_id, category, key, value, source_run_id, confidence, tainted_i, &now],
+    )
+    .map_err(sql_err)?;
+    let entry = tx
+        .query_row(
+            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+             FROM ring_profile WHERE user_id = ?1 AND category = ?2 AND key = ?3",
+            params![user_id, category, key],
+            row_to_profile,
+        )
+        .map_err(sql_err)?;
+    let after_json =
+        serde_json::to_string(&entry).map_err(|e| RingError::internal(e.to_string()))?;
+    let journal_id = insert_memory_journal_tx(
+        tx,
+        user_id,
+        None,
+        op,
+        "profile",
+        key,
+        before_json.as_deref(),
+        Some(&after_json),
+        (!source_run_id.is_empty()).then_some(source_run_id),
+        tainted,
+        &now,
+    )?;
+    Ok(MemoryV2WriteResult {
+        item: serde_json::to_value(&entry)
+            .map_err(|e| RingError::internal(format!("serialize profile item: {e}")))?,
+        journal_id,
+    })
+}
+
+fn delete_memory_row_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    id: i64,
+) -> RingResult<Option<String>> {
+    let existing: Option<(MemoryItem, bool)> = tx
+        .query_row(
+            "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+             FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+            params![id, user_id],
+            |row| Ok((row_to_memory_item(row)?, row.get::<_, i64>(9)? != 0)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((item, tainted)) = existing else {
+        return Ok(None);
+    };
+    let before_json = memory_snapshot_json(user_id, &item, tainted);
+    tx.execute(
+        "DELETE FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+        params![id, user_id],
+    )
+    .map_err(sql_err)?;
+    tx.execute("DELETE FROM ring_memory_fts WHERE mem_id = ?1", params![id])
+        .map_err(sql_err)?;
+    let now = now_utc_rfc3339();
+    let jid = insert_memory_journal_tx(
+        tx,
+        user_id,
+        item.bot_id.as_deref(),
+        "delete",
+        "memory",
+        &item.key,
+        Some(&before_json),
+        None,
+        item.source_run_id.as_deref(),
+        tainted,
+        &now,
+    )?;
+    Ok(Some(jid))
+}
+
+fn delete_profile_row_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    id: i64,
+) -> RingResult<Option<String>> {
+    let existing: Option<ProfileEntry> = tx
+        .query_row(
+            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+             FROM ring_profile WHERE id = ?1 AND user_id = ?2",
+            params![id, user_id],
+            row_to_profile,
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(entry) = existing else {
+        return Ok(None);
+    };
+    let before_json =
+        serde_json::to_string(&entry).map_err(|e| RingError::internal(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM ring_profile WHERE id = ?1 AND user_id = ?2",
+        params![id, user_id],
+    )
+    .map_err(sql_err)?;
+    let now = now_utc_rfc3339();
+    let jid = insert_memory_journal_tx(
+        tx,
+        user_id,
+        None,
+        "delete",
+        "profile",
+        &entry.key,
+        Some(&before_json),
+        None,
+        (!entry.source_run_id.is_empty()).then_some(entry.source_run_id.as_str()),
+        entry.tainted,
+        &now,
+    )?;
+    Ok(Some(jid))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_memory_journal_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    bot_id: Option<&str>,
+    op: &str,
+    target_kind: &str,
+    item_key: &str,
+    before_json: Option<&str>,
+    after_json: Option<&str>,
+    source_run_id: Option<&str>,
+    tainted: bool,
+    created_at: &str,
+) -> RingResult<String> {
+    let journal_id = generate_prefixed_id("mj_", 12);
+    tx.execute(
+        "INSERT INTO ring_memory_journal (journal_id, user_id, bot_id, op, target_kind, item_key, before_json, after_json, source_run_id, tainted, undone, created_at, undone_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, NULL)",
+        params![
+            &journal_id,
+            user_id,
+            bot_id,
+            op,
+            target_kind,
+            item_key,
+            before_json,
+            after_json,
+            source_run_id,
+            i64::from(tainted),
+            created_at,
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(journal_id)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MemoryRowSnapshot {
+    id: i64,
+    user_id: String,
+    bot_id: Option<String>,
+    kind: String,
+    key: String,
+    value: String,
+    inclusion: String,
+    expires_at: Option<String>,
+    source_run_id: Option<String>,
+    tainted: bool,
+    updated_at: String,
+}
+
+fn memory_snapshot_json(user_id: &str, item: &MemoryItem, tainted: bool) -> String {
+    let snap = MemoryRowSnapshot {
+        id: item.id,
+        user_id: user_id.to_owned(),
+        bot_id: item.bot_id.clone(),
+        kind: item.kind.clone(),
+        key: item.key.clone(),
+        value: item.value.clone(),
+        inclusion: item.inclusion.clone(),
+        expires_at: item.expires_at.clone(),
+        source_run_id: item.source_run_id.clone(),
+        tainted,
+        updated_at: item.updated_at.clone(),
+    };
+    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn replay_memory_journal_undo_tx(
+    tx: &Transaction<'_>,
+    entry: &MemoryJournalEntry,
+) -> RingResult<()> {
+    match entry.target_kind.as_str() {
+        "memory" => match entry.op.as_str() {
+            "add" => {
+                let after_str = entry.after_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing after_json on add journal")
+                })?;
+                let snap: MemoryRowSnapshot = serde_json::from_str(after_str)
+                    .map_err(|e| RingError::internal(format!("corrupt journal after_json: {e}")))?;
+                tx.execute(
+                    "DELETE FROM ring_memory WHERE id = ?1 AND user_id = ?2",
+                    params![snap.id, &entry.user_id],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM ring_memory_fts WHERE mem_id = ?1",
+                    params![snap.id],
+                )
+                .map_err(sql_err)?;
+                Ok(())
+            }
+            "update" | "delete" | "consolidate" => {
+                let before_str = entry.before_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing before_json on memory journal")
+                })?;
+                let snap: MemoryRowSnapshot = serde_json::from_str(before_str).map_err(|e| {
+                    RingError::internal(format!("corrupt journal before_json: {e}"))
+                })?;
+                restore_memory_snapshot_tx(tx, &snap)
+            }
+            other => Err(RingError::new(
+                "not_undoable",
+                format!("unsupported op '{other}'"),
+            )),
+        },
+        "profile" => match entry.op.as_str() {
+            "add" => {
+                let after_str = entry.after_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing after_json on profile journal")
+                })?;
+                let prof: ProfileEntry = serde_json::from_str(after_str)
+                    .map_err(|e| RingError::internal(format!("corrupt profile after_json: {e}")))?;
+                tx.execute(
+                    "DELETE FROM ring_profile WHERE id = ?1 AND user_id = ?2",
+                    params![prof.id, &entry.user_id],
+                )
+                .map_err(sql_err)?;
+                Ok(())
+            }
+            "update" | "delete" => {
+                let before_str = entry.before_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing before_json on profile journal")
+                })?;
+                let prof: ProfileEntry = serde_json::from_str(before_str).map_err(|e| {
+                    RingError::internal(format!("corrupt profile before_json: {e}"))
+                })?;
+                tx.execute(
+                    "INSERT INTO ring_profile (id, user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(user_id, category, key) DO UPDATE SET
+                       value = excluded.value,
+                       source_run_id = excluded.source_run_id,
+                       confidence = excluded.confidence,
+                       tainted = excluded.tainted,
+                       updated_at = excluded.updated_at",
+                    params![
+                        prof.id,
+                        &entry.user_id,
+                        &prof.category,
+                        &prof.key,
+                        &prof.value,
+                        &prof.source_run_id,
+                        prof.confidence,
+                        i64::from(prof.tainted),
+                        &prof.updated_at,
+                    ],
+                )
+                .map_err(sql_err)?;
+                Ok(())
+            }
+            other => Err(RingError::new(
+                "not_undoable",
+                format!("unsupported profile op '{other}'"),
+            )),
+        },
+        other => Err(RingError::new(
+            "not_undoable",
+            format!("unsupported target_kind '{other}'"),
+        )),
+    }
+}
+
+fn restore_memory_snapshot_tx(tx: &Transaction<'_>, snap: &MemoryRowSnapshot) -> RingResult<()> {
+    let existing_by_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ring_memory WHERE id = ?1",
+            params![snap.id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let tainted_i = i64::from(snap.tainted);
+    let restored_id = if existing_by_id.is_some() {
+        tx.execute(
+            "UPDATE ring_memory
+             SET bot_id = ?1, kind = ?2, key = ?3, value = ?4, inclusion = ?5, expires_at = ?6, source_run_id = ?7, tainted = ?8, updated_at = ?9
+             WHERE id = ?10 AND user_id = ?11",
+            params![
+                snap.bot_id.as_deref(),
+                &snap.kind,
+                &snap.key,
+                &snap.value,
+                &snap.inclusion,
+                snap.expires_at.as_deref(),
+                snap.source_run_id.as_deref(),
+                tainted_i,
+                &snap.updated_at,
+                snap.id,
+                &snap.user_id,
+            ],
+        )
+        .map_err(sql_err)?;
+        snap.id
+    } else {
+        tx.execute(
+            "DELETE FROM ring_memory WHERE user_id = ?1 AND COALESCE(bot_id, '') = COALESCE(?2, '') AND kind = ?3 AND key = ?4",
+            params![&snap.user_id, snap.bot_id.as_deref(), &snap.kind, &snap.key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO ring_memory (id, user_id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, tainted, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                snap.id,
+                &snap.user_id,
+                snap.bot_id.as_deref(),
+                &snap.kind,
+                &snap.key,
+                &snap.value,
+                &snap.inclusion,
+                snap.expires_at.as_deref(),
+                snap.source_run_id.as_deref(),
+                tainted_i,
+                &snap.updated_at,
+            ],
+        )
+        .map_err(sql_err)?;
+        snap.id
+    };
+    sync_memory_fts_tx(
+        tx,
+        restored_id,
+        &snap.user_id,
+        snap.bot_id.as_deref(),
+        &snap.kind,
+        &snap.key,
+        &snap.value,
+        snap.tainted,
+    )?;
+    Ok(())
+}
+
+fn normalize_mem_text(s: &str) -> String {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_memory_near_duplicate(a: &MemoryItem, b: &MemoryItem) -> bool {
+    let va = normalize_mem_text(&a.value);
+    let vb = normalize_mem_text(&b.value);
+    if va.is_empty() || vb.is_empty() {
+        return false;
+    }
+    if va == vb {
+        return true;
+    }
+    let ka = normalize_mem_text(&a.key);
+    let kb = normalize_mem_text(&b.key);
+    if ka == kb {
+        let ta: HashSet<&str> = va.split_whitespace().collect();
+        let tb: HashSet<&str> = vb.split_whitespace().collect();
+        let inter = ta.intersection(&tb).count();
+        let union = ta.union(&tb).count().max(1);
+        return inter * 100 >= union * 85;
+    }
+    false
+}
+
+fn row_to_memory_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
+    Ok(MemoryItem {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        kind: row.get(2)?,
+        key: row.get(3)?,
+        value: row.get(4)?,
+        inclusion: row.get(5)?,
+        expires_at: row.get(6)?,
+        source_run_id: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn row_to_memory_journal(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryJournalEntry> {
+    Ok(MemoryJournalEntry {
+        id: row.get(0)?,
+        journal_id: row.get(1)?,
+        user_id: row.get(2)?,
+        bot_id: row.get(3)?,
+        op: row.get(4)?,
+        target_kind: row.get(5)?,
+        item_key: row.get(6)?,
+        before_json: row.get(7)?,
+        after_json: row.get(8)?,
+        source_run_id: row.get(9)?,
+        tainted: row.get::<_, i64>(10)? != 0,
+        undone: row.get::<_, i64>(11)? != 0,
+        created_at: row.get(12)?,
+        undone_at: row.get(13)?,
+    })
+}
+
+fn row_to_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<RingCardRow> {
+    Ok(RingCardRow {
+        card_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        run_id: row.get(2)?,
+        user_id: row.get(3)?,
+        kind: row.get(4)?,
+        status: row.get(5)?,
+        approval_id: row.get(6)?,
+        expires_at: row.get(7)?,
+        payload_json: row.get(8)?,
+        resolution_json: row.get(9)?,
+        created_at: row.get(10)?,
+        resolved_at: row.get(11)?,
+    })
 }

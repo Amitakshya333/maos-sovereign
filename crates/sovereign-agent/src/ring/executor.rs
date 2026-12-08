@@ -24,9 +24,10 @@ use crate::ring::mail::{
     ALLOWED_ATTACHMENT_EXTENSIONS,
 };
 use crate::ring::memory::{
+    build_memory_section_for_prompt, deterministic_checkpoint_fallback,
     format_memory_prompt_section, format_profile_prompt_section, matching_project_folder_dest,
     record_untainted_profile_signal, resolve_contact_words, retrieve_top_memory_rows,
-    retrieve_top_profile_rows, ContactResolution,
+    retrieve_top_profile_rows, run_memory_capture, should_run_memory_capture, ContactResolution,
 };
 use crate::ring::policy::{
     collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
@@ -49,11 +50,12 @@ use crate::ring::tools::{
 };
 use crate::ring::types::{
     generate_prefixed_id, now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove,
-    DecisionExtras, DelegationId, DoneStatus, DraftRow, DraftStatus, EditPlanRequest, Effect,
-    FileRecord, JournalId, JournalKind, JournalRow, JournalStatus, Plan, PlanId, PlanInstanceMeta,
-    PlanPins, PlanSlotInfo, PlanSource, PlanStep, PlannedStepMeta, RingBotPersona, RingError,
-    RingEvent, RingResult, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint,
-    TaintLevel, TaintSource, ThreadDocRow, Tier, UpsertThreadDocInput,
+    CaptureTriggerContext, DecisionExtras, DelegationId, DoneStatus, DraftRow, DraftStatus,
+    EditPlanRequest, Effect, FileRecord, JournalId, JournalKind, JournalRow, JournalStatus,
+    MemoryV2WriteResult, Plan, PlanId, PlanInstanceMeta, PlanPins, PlanSlotInfo, PlanSource,
+    PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId, RunMode,
+    RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, ThreadCheckpoint,
+    ThreadDocRow, Tier, UpsertThreadDocInput, CHECKPOINT_TOTAL_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -524,6 +526,7 @@ impl RingRuntime {
         }
 
         self.cancel_queued_sends_for_run(run_id, &run.user_id, &run.client, "run_cancelled")?;
+        let _ = self.store.deactivate_pending_cards_for_run(run_id);
 
         if let Ok(guard) = self.cancel_signals.lock() {
             if let Some(sig) = guard.get(run_id) {
@@ -4540,7 +4543,11 @@ impl RingRuntime {
                         } else {
                             format!("{m_key}: {m_val}")
                         };
-                        let journal_id = generate_prefixed_id("mj_", 12);
+                        let journal_id = applied_val
+                            .get("journal_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| generate_prefixed_id("mj_", 12));
                         self.emit_persisted(
                             run_id,
                             "memory_changed",
@@ -5916,7 +5923,6 @@ impl RingRuntime {
             }),
         )?;
 
-        let card_id = generate_prefixed_id("crd_", 12);
         let thread_id = self
             .store
             .get_run(run_id)
@@ -5941,6 +5947,19 @@ impl RingRuntime {
             "tool": tool_name,
             "allow_always": allow_always,
         });
+        let card_id = self
+            .store
+            .insert_card(
+                thread_id.as_deref(),
+                Some(run_id),
+                &req.user_id,
+                "approval",
+                Some(&approval_id),
+                None,
+                &card_payload.to_string(),
+            )
+            .map(|c| c.card_id)
+            .unwrap_or_else(|_| generate_prefixed_id("crd_", 12));
         self.emit_persisted(
             run_id,
             "card",
@@ -5956,7 +5975,26 @@ impl RingRuntime {
                 "payload": &card_payload,
             }),
         )?;
-        let item_id = generate_prefixed_id("inb_", 12);
+        let item_id = self
+            .store
+            .insert_inbox_item(
+                None,
+                &req.user_id,
+                "needs_you",
+                "run",
+                thread_id.as_deref(),
+                Some(run_id),
+                None,
+                Some(&card_id),
+                step_title,
+                &card_body,
+                &json!({
+                    "card_id": &card_id,
+                    "approval_id": &approval_id,
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|_| generate_prefixed_id("inb_", 12));
         self.emit_persisted(
             run_id,
             "inbox_item",
@@ -5998,6 +6036,7 @@ impl RingRuntime {
                 if let Some(st) = plan.steps.iter_mut().find(|s| s.id == step_id) {
                     st.status = StepStatus::Pending;
                 }
+                let _ = self.store.update_card_status(&card_id, "inactive", None);
                 let _ = self.emit_persisted(
                     run_id,
                     "card",
@@ -6044,6 +6083,11 @@ impl RingRuntime {
                         "by": req.user_id,
                     }),
                 )?;
+                let _ = self.store.update_card_status(
+                    &card_id,
+                    "denied",
+                    Some(&json!({ "decision": decision_str }).to_string()),
+                );
                 self.emit_persisted(
                     run_id,
                     "card",
@@ -6085,6 +6129,11 @@ impl RingRuntime {
                         "by": req.user_id,
                     }),
                 )?;
+                let _ = self.store.update_card_status(
+                    &card_id,
+                    "resolved",
+                    Some(&json!({ "decision": "allowed" }).to_string()),
+                );
                 self.emit_persisted(
                     run_id,
                     "card",
@@ -6727,6 +6776,7 @@ impl RingRuntime {
             Some(summary),
             Some(&now_utc_rfc3339()),
         )?;
+        let _ = self.store.deactivate_pending_cards_for_run(run_id);
 
         let primary_bot_id = plan_opt
             .and_then(|p| {
@@ -8706,6 +8756,114 @@ impl RingRuntime {
         });
     }
 
+    pub fn apply_checkpoint_to_thread(
+        &self,
+        thread_id: &str,
+        checkpoint: &ThreadCheckpoint,
+    ) -> RingResult<()> {
+        self.store
+            .update_thread_compaction(thread_id, &checkpoint.to_markdown())
+    }
+
+    pub async fn render_thread_context_note(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+        current_run_id: &str,
+    ) -> RingResult<Option<String>> {
+        let ctx = self
+            .hydrate_thread_context(user_id, Some(thread_id), current_run_id)
+            .await?;
+        Ok(ctx.note)
+    }
+
+    pub async fn maybe_capture_thread_memory(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+        bot_id: Option<&str>,
+        idle_secs: i64,
+        closing: bool,
+        cap_chars: usize,
+    ) -> RingResult<Vec<MemoryV2WriteResult>> {
+        let Some(detail) = self.store.get_thread_detail(user_id, thread_id)? else {
+            return Ok(Vec::new());
+        };
+        let completed_runs: Vec<&RunRow> = detail
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Completed)
+            .collect();
+        let (last_capture_turn, _) = self
+            .store
+            .get_thread_capture_state(user_id, thread_id)?
+            .unwrap_or((0, None));
+        let docs = self
+            .store
+            .list_thread_docs(user_id, thread_id)
+            .unwrap_or_default();
+        let has_run_content_taint = completed_runs.iter().any(|r| {
+            r.state_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<RunState>(raw).ok())
+                .is_some_and(|st| st.taint.iter().any(|t| t.level == TaintLevel::Content))
+        });
+        let tainted = docs.iter().any(|d| d.tainted) || has_run_content_taint;
+
+        if !should_run_memory_capture(&CaptureTriggerContext {
+            total_completed_turns: completed_runs.len(),
+            last_capture_turn,
+            idle_secs,
+            closing,
+            tainted,
+        }) {
+            return Ok(Vec::new());
+        }
+
+        let user_msgs: Vec<String> = completed_runs.iter().map(|r| r.prompt.clone()).collect();
+        let assistant_msgs: Vec<String> = completed_runs
+            .iter()
+            .filter_map(|r| r.summary.clone())
+            .collect();
+        let written = run_memory_capture(
+            &self.store,
+            self.llm.as_ref(),
+            user_id,
+            bot_id,
+            thread_id,
+            &user_msgs,
+            &assistant_msgs,
+            tainted,
+            cap_chars,
+        )
+        .await?;
+        let _ =
+            self.store
+                .record_thread_capture(thread_id, completed_runs.len(), &now_utc_rfc3339());
+        if let Some(last_run) = completed_runs.last() {
+            for item in &written {
+                let line = item
+                    .item
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let _ = self.emit_persisted(
+                    &last_run.run_id,
+                    "memory_changed",
+                    json!({
+                        "run_id": last_run.run_id,
+                        "user_id": user_id,
+                        "bot_id": bot_id,
+                        "op": "add",
+                        "line": line,
+                        "journal_id": &item.journal_id,
+                    }),
+                );
+            }
+        }
+        Ok(written)
+    }
+
     async fn hydrate_thread_context(
         &self,
         user_id: &str,
@@ -8721,24 +8879,22 @@ impl RingRuntime {
         let mut lines = Vec::new();
         let comp = detail.thread.compacted_summary.trim();
         if !comp.is_empty() {
-            lines.push(format!(
-                "Thread summary: {}",
-                redact_string_capped(comp, 800)
-            ));
+            lines.push(redact_string_capped(comp, CHECKPOINT_TOTAL_CAP_CHARS));
         }
+        // Keep the last 2 completed exchanges verbatim per PLAN P3.3.
         let prior: Vec<&RunRow> = detail
             .runs
             .iter()
             .filter(|r| r.run_id != current_run_id && r.status == RunStatus::Completed)
             .rev()
-            .take(3)
+            .take(2)
             .collect();
         for r in prior.into_iter().rev() {
-            let q = redact_string_capped(&r.prompt, 160);
+            let q = redact_string_capped(&r.prompt, 4000);
             let a = r
                 .summary
                 .as_deref()
-                .map(|s| redact_string_capped(s, 220))
+                .map(|s| redact_string_capped(s, 4000))
                 .unwrap_or_default();
             lines.push(format!(
                 "Turn {}: User: {} | Assistant: {}",
@@ -8769,7 +8925,7 @@ impl RingRuntime {
 
         let mut note_parts = Vec::new();
         if !lines.is_empty() {
-            let body = redact_string_capped(&lines.join("\n"), 1600);
+            let body = redact_string_capped(&lines.join("\n"), 4096);
             note_parts.push(format!("\nPrior conversation context:\n{body}\n"));
         }
         let mut raw_doc_evidence = String::new();
@@ -8815,19 +8971,21 @@ impl RingRuntime {
         let Some(detail) = self.store.get_thread_detail(user_id, thread_id)? else {
             return Ok(());
         };
-        let mut parts = Vec::new();
-        let prev = detail.thread.compacted_summary.trim();
-        if !prev.is_empty() {
-            parts.push(redact_string_capped(prev, 350));
-        }
-        let turn_note = format!(
-            "Q: {} -> A: {}",
-            redact_string_capped(prompt, 140),
-            redact_string_capped(summary, 240)
+        let mut turns: Vec<(String, String)> = detail
+            .runs
+            .iter()
+            .filter(|r| r.run_id != run_id && r.status == RunStatus::Completed)
+            .map(|r| (r.prompt.clone(), r.summary.clone().unwrap_or_default()))
+            .collect();
+        turns.push((prompt.to_owned(), summary.to_owned()));
+        let unverified: Vec<String> = state.remaining.iter().take(4).cloned().collect();
+        let cp = deterministic_checkpoint_fallback(
+            &turns,
+            &detail.thread.compacted_summary,
+            &unverified,
         );
-        parts.push(turn_note);
-        let merged = redact_string_capped(&parts.join(" | "), 800);
-        self.store.update_thread_compaction(thread_id, &merged)?;
+        self.store
+            .update_thread_compaction(thread_id, &cp.to_markdown())?;
 
         let has_content_taint = state
             .taint
@@ -8855,14 +9013,20 @@ impl RingRuntime {
         user_id: &str,
         prompt: &str,
     ) -> RingResult<(String, Option<String>)> {
-        let mems = retrieve_top_memory_rows(&self.store, user_id, prompt, 5)?;
-        let mut section = format_memory_prompt_section(&mems);
+        let mut section = build_memory_section_for_prompt(
+            &self.store,
+            user_id,
+            None,
+            prompt,
+            DEFAULT_MEMORY_CAP_CHARS,
+        )?;
         let profiles = retrieve_top_profile_rows(&self.store, user_id, prompt, 4)?;
         let prof_section = format_profile_prompt_section(&profiles);
         if !prof_section.is_empty() {
             section.push_str(&prof_section);
         }
-        let preferred_dest = matching_project_folder_dest(&mems, prompt, &self.roots);
+        let legacy_mems = retrieve_top_memory_rows(&self.store, user_id, prompt, 5)?;
+        let preferred_dest = matching_project_folder_dest(&legacy_mems, prompt, &self.roots);
         Ok((section, preferred_dest))
     }
 

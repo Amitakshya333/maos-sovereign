@@ -6,7 +6,7 @@ use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
 use sovereign::ring_api::coworker_router;
 use sovereign::server::{build_app_state, build_router, generate_session_token};
-use sovereign::services::build_app_services;
+use sovereign::services::{build_app_services, workstation_user_id};
 use sovereign_agent::ring::UpsertThreadDocInput;
 use std::fs;
 use std::path::PathBuf;
@@ -101,7 +101,10 @@ documents = "./roots/documents"
     let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
 
     let app = Router::new()
-        .nest("/api", coworker_router(state.clone()))
+        .nest(
+            "/api",
+            coworker_router(state.clone()).with_state(state.clone()),
+        )
         .merge(build_router(state));
 
     let handle = tokio::spawn(async move {
@@ -183,7 +186,13 @@ async fn memory_v2_grouped_patch_journal_undo_and_thread_files_routes() {
         .await
         .unwrap();
     assert_eq!(listed["about_me"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["coworker_memory"]["always"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        listed["coworker_memory"]["always"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(listed["coworker_memory"]["relevant"]
         .as_array()
         .unwrap()
@@ -206,7 +215,10 @@ async fn memory_v2_grouped_patch_journal_undo_and_thread_files_routes() {
         .unwrap();
     assert_eq!(over.status(), StatusCode::CONFLICT);
     let over_body: Value = over.json().await.unwrap();
-    assert!(over_body["error"].as_str().unwrap().starts_with("memory_full:"));
+    assert!(over_body["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("memory_full:"));
 
     // 5. Undo patch via POST /api/memory/undo/{journal_id}
     let undo_resp = client
@@ -266,14 +278,15 @@ async fn memory_v2_grouped_patch_journal_undo_and_thread_files_routes() {
     assert_eq!(del.status(), StatusCode::OK);
 
     // 8. GET /api/threads/{id}/files returns thread doc list (CONTRACTS §5.6)
+    let ws_user = workstation_user_id();
     let (tid, _) = srv
         .store
-        .create_or_resolve_thread("local:admin", Some("thr_api_files"), "Files")
+        .create_or_resolve_thread(&ws_user, None, "Files")
         .unwrap();
     srv.store
         .upsert_thread_doc(&UpsertThreadDocInput {
             thread_id: &tid,
-            user_id: "local:admin",
+            user_id: &ws_user,
             vpath: "desktop:/memo.txt",
             name: "memo.txt",
             kind: "txt",

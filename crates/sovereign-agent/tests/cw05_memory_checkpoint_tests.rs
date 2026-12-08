@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "common/scripted_llm.rs"]
 mod scripted_llm;
 
@@ -5,15 +6,14 @@ use async_trait::async_trait;
 use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign_agent::ring::memory::{
-    build_memory_section_for_prompt, deterministic_checkpoint_fallback,
-    generate_thread_checkpoint, run_memory_capture, should_run_memory_capture,
-    verify_user_fact_quote,
+    build_memory_section_for_prompt, deterministic_checkpoint_fallback, generate_thread_checkpoint,
+    run_memory_capture, should_run_memory_capture, verify_user_fact_quote,
 };
 use sovereign_agent::ring::{
-    AutoApprove, CaptureTriggerContext, CreateMemoryV2Input, LocalFileHost, PlainTextExtractor,
-    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunStatus, StartRun,
-    UpsertThreadDocInput, ABOUT_ME_CAP_CHARS, CAPTURE_MAX_OPS, CHECKPOINT_HEADING_CAP_CHARS,
-    CHECKPOINT_TOTAL_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
+    load_recipes_dir, AutoApprove, CaptureTriggerContext, CreateMemoryV2Input, LocalFileHost,
+    PlainTextExtractor, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunStatus,
+    StartRun, UpsertThreadDocInput, ABOUT_ME_CAP_CHARS, CAPTURE_MAX_OPS,
+    CHECKPOINT_HEADING_CAP_CHARS, CHECKPOINT_TOTAL_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -60,7 +60,10 @@ impl Cw05Env {
 
     fn roots(&self) -> RingRoots {
         let mut map = BTreeMap::new();
-        map.insert("desktop".into(), self.desktop.to_string_lossy().into_owned());
+        map.insert(
+            "desktop".into(),
+            self.desktop.to_string_lossy().into_owned(),
+        );
         map.insert(
             "downloads".into(),
             self.downloads.to_string_lossy().into_owned(),
@@ -134,7 +137,9 @@ impl AgentLlm for FailingLlm {
         _options: CompletionOptions,
         _delta_tx: mpsc::UnboundedSender<String>,
     ) -> SovResult<CompletionResponse> {
-        Err(SovereignError::Unavailable("mock llm unavailable".to_owned()))
+        Err(SovereignError::Unavailable(
+            "mock llm unavailable".to_owned(),
+        ))
     }
 }
 
@@ -211,11 +216,18 @@ async fn memory_capture_rejects_unquoted_user_fact() {
     .await
     .unwrap();
 
-    assert_eq!(written.len(), 1, "only the verbatim-quoted item should persist");
+    assert_eq!(
+        written.len(),
+        1,
+        "only the verbatim-quoted item should persist"
+    );
     let grouped = store
         .list_memory_v2("local:u1", Some("analyst"), DEFAULT_MEMORY_CAP_CHARS)
         .unwrap();
-    assert!(grouped.about_me.is_empty(), "unquoted about_me fact must be rejected");
+    assert!(
+        grouped.about_me.is_empty(),
+        "unquoted about_me fact must be rejected"
+    );
     assert_eq!(grouped.coworker_memory.relevant.len(), 1);
     assert_eq!(grouped.coworker_memory.relevant[0].key, "shift_hours");
 }
@@ -325,7 +337,9 @@ fn memory_journal_undo_restores_exact_state() {
         .unwrap();
 
     // Delete item
-    let del_jid = store.delete_memory_v2("local:u1", item_id, "coworker").unwrap();
+    let del_jid = store
+        .delete_memory_v2("local:u1", item_id, "coworker")
+        .unwrap();
 
     let after_del = store
         .list_memory_v2("local:u1", Some("doc-writer"), DEFAULT_MEMORY_CAP_CHARS)
@@ -412,13 +426,19 @@ async fn tainted_run_writes_nothing_to_memory_and_tainted_thread_doc_persists() 
     assert!(grouped.about_me.is_empty());
     assert!(grouped.coworker_memory.always.is_empty());
     assert!(grouped.coworker_memory.relevant.is_empty());
-    assert!(store.list_memory_journal("local:u1", 20).unwrap().is_empty());
+    assert!(store
+        .list_memory_journal("local:u1", 20)
+        .unwrap()
+        .is_empty());
 
     // Thread doc marked tainted retains tainted = 1 across reuse.
     fs::write(env.downloads.join("untrusted.txt"), "External note content").unwrap();
+    let (tid_taint, _) = store
+        .create_or_resolve_thread("local:u1", None, "Untrusted")
+        .unwrap();
     let doc = store
         .upsert_thread_doc(&UpsertThreadDocInput {
-            thread_id: "thr_taint",
+            thread_id: &tid_taint,
             user_id: "local:u1",
             vpath: "downloads:/untrusted.txt",
             name: "untrusted.txt",
@@ -431,9 +451,13 @@ async fn tainted_run_writes_nothing_to_memory_and_tainted_thread_doc_persists() 
         .unwrap();
     assert!(doc.tainted);
 
-    let rt = env.runtime(store.clone(), Arc::new(ApprovalHub::new()), Arc::new(ScriptedLlm::new(vec![
-        "The document contains External note content.".to_owned(),
-    ])));
+    let rt = Arc::new(env.runtime(
+        store.clone(),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(ScriptedLlm::new(vec![
+            "The document contains External note content.".to_owned(),
+        ])),
+    ));
     let follow_id = rt
         .start_run(StartRun {
             user_id: "local:u1".to_owned(),
@@ -441,13 +465,15 @@ async fn tainted_run_writes_nothing_to_memory_and_tainted_thread_doc_persists() 
             prompt: "Tell me more about untrusted.txt".to_owned(),
             mode: RunMode::Run,
             auto_approve: AutoApprove::Safe,
-            thread_id: Some("thr_taint".to_owned()),
+            thread_id: Some(tid_taint.clone()),
             attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
         })
         .unwrap();
     wait_for_run_status(&store, &follow_id, RunStatus::Completed).await;
 
-    let docs = store.list_thread_docs("local:u1", "thr_taint").unwrap();
+    let docs = store.list_thread_docs("local:u1", &tid_taint).unwrap();
     assert_eq!(docs.len(), 1);
     assert!(docs[0].tainted, "tainted=1 must remain preserved on reuse");
 }
@@ -510,7 +536,10 @@ fn inclusion_always_vs_relevant_and_fts5_injection() {
         DEFAULT_MEMORY_CAP_CHARS,
     )
     .unwrap();
-    assert!(sec_invoices.contains("always_rule"), "always line must appear");
+    assert!(
+        sec_invoices.contains("always_rule"),
+        "always line must appear"
+    );
     assert!(
         sec_invoices.contains("billing_gst"),
         "relevant FTS/keyword match must appear"
@@ -661,7 +690,9 @@ fn nightly_tidy_deletes_expired_and_dedupes_deterministically() {
         })
         .unwrap();
 
-    let report = store.tidy_memory("local:u1", "2026-12-08T00:00:00Z").unwrap();
+    let report = store
+        .tidy_memory("local:u1", "2026-12-08T00:00:00Z")
+        .unwrap();
     assert_eq!(report.expired_deleted, 1);
     assert_eq!(report.duplicates_removed, 1);
     assert!(!report.journal_ids.is_empty());
@@ -701,6 +732,12 @@ async fn checkpoint_headings_fallback_and_last_two_exchanges_verbatim() {
         &["Unverified external estimate on Freight-9".to_owned()],
     )
     .await;
+    let fb = deterministic_checkpoint_fallback(
+        &turns,
+        "",
+        &["Unverified external estimate on Freight-9".to_owned()],
+    );
+    assert_eq!(fb, cp);
     assert!(cp.goal.chars().count() <= CHECKPOINT_HEADING_CAP_CHARS);
     assert!(cp.decisions.chars().count() <= CHECKPOINT_HEADING_CAP_CHARS);
     assert!(cp.open_asks.chars().count() <= CHECKPOINT_HEADING_CAP_CHARS);
@@ -727,7 +764,7 @@ async fn checkpoint_headings_fallback_and_last_two_exchanges_verbatim() {
         Arc::new(ScriptedLlm::new(vec![])),
     );
     let (thread_id, _) = store
-        .create_or_resolve_thread("local:u1", Some("thr_cp"), "Check")
+        .create_or_resolve_thread("local:u1", None, "Check")
         .unwrap();
     for (idx, (q, a)) in turns.iter().enumerate() {
         let rid = format!("rr_cp_{idx}");
@@ -840,4 +877,105 @@ fn thread_docs_200k_cap_truncated_and_card_lifecycle() {
         store.get_card(&icard.card_id).unwrap().unwrap().status,
         "inactive"
     );
+}
+
+#[tokio::test]
+async fn live_runtime_emits_thread_files_and_persists_nullable_interactive_card() {
+    let env = Cw05Env::new("live_cards_files");
+    let store = env.store();
+    let recipes =
+        load_recipes_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes"))
+            .unwrap();
+
+    // 1. read_document emits thread_files SSE event and stores 200k-capped thread doc.
+    fs::write(env.downloads.join("big_live.txt"), "B".repeat(205_000)).unwrap();
+    let llm_read = Arc::new(ScriptedLlm::new(vec![
+        json!({ "source": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "name_filter": "big_live" }).to_string(),
+        json!({ "file": "f1" }).to_string(),
+        "Read big_live.txt successfully.".to_owned(),
+    ]));
+    let rt_read = Arc::new(
+        RingRuntime::new(
+            store.clone(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.data_dir.join("ring").join("quarantine"),
+            recipes.clone(),
+            llm_read,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAudit::default()),
+            RingRuntimeConfig::default(),
+        )
+        .with_extractor(Arc::new(PlainTextExtractor)),
+    );
+    let rid_read = rt_read
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Read downloads:/big_live.txt".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: None,
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_read, RunStatus::Completed).await;
+    let evs = store.list_events_after(&rid_read, 0).unwrap();
+    let tf_ev = evs
+        .iter()
+        .find(|e| e.event == "thread_files")
+        .expect("expected thread_files event");
+    assert_eq!(tf_ev.data["files"][0]["char_count"], json!(205_000));
+
+    // 2. Interactive approval card persists in ring_cards with expires_at=NULL and becomes 'inactive' on cancel.
+    fs::write(env.downloads.join("item.txt"), "data").unwrap();
+    let llm_apr = Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "source": { "root": "downloads", "rel": "" },
+            "dest": { "root": "desktop", "rel": "Archive" }
+        })
+        .to_string(),
+        json!({ "name_filter": null }).to_string(),
+        json!({ "groups": [{ "folder": "Misc", "files": ["f1"] }] }).to_string(),
+    ]));
+    let rt_apr = Arc::new(
+        RingRuntime::new(
+            store.clone(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.data_dir.join("ring").join("quarantine"),
+            recipes,
+            llm_apr,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAudit::default()),
+            RingRuntimeConfig::default(),
+        )
+        .with_extractor(Arc::new(PlainTextExtractor)),
+    );
+    let rid_apr = rt_apr
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Organize downloads into desktop:/Archive".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: None,
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_apr, RunStatus::WaitingApproval).await;
+    let cards_pending = store.list_cards_for_run(&rid_apr).unwrap();
+    assert_eq!(cards_pending.len(), 1);
+    assert_eq!(cards_pending[0].status, "pending");
+    assert!(cards_pending[0].expires_at.is_none());
+
+    rt_apr.cancel(&rid_apr, "local:u1").unwrap();
+    wait_for_run_status(&store, &rid_apr, RunStatus::Cancelled).await;
+    let cards_after = store.list_cards_for_run(&rid_apr).unwrap();
+    assert_eq!(cards_after[0].status, "inactive");
 }

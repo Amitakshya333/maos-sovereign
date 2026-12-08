@@ -1,8 +1,18 @@
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
-use crate::ring::types::{ContactRow, MemoryItem, ProfileEntry, RingError, RingResult};
+use crate::ring::types::{
+    now_utc_rfc3339, CaptureCandidate, CaptureTriggerContext, ContactRow, CreateMemoryV2Input,
+    MemoryItem, MemoryV2WriteResult, ProfileEntry, RingError, RingResult, ThreadCheckpoint,
+    ABOUT_ME_CAP_CHARS, CAPTURE_IDLE_MIN_TURNS, CAPTURE_IDLE_SECS, CAPTURE_MAX_OPS,
+    CAPTURE_TURN_INTERVAL, DEFAULT_MEMORY_CAP_CHARS,
+};
+use crate::AgentLlm;
+use serde_json::{json, Value};
+use sovereign_llm::{CompletionOptions, JsonSchemaResponseFormat};
+use sovereign_types::{ChatMessage, ChatRole, ModelRole};
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactMatch {
@@ -424,4 +434,440 @@ pub fn record_untainted_profile_signal(
     }
     let entry = store.upsert_profile(user_id, category, key, value, run_id, confidence, false)?;
     Ok(Some(entry))
+}
+
+/// Build `<memory>` lines for a coworker turn: `inclusion = 'always'` first, then FTS5 + keyword
+/// `relevant` matches, strictly bounded by `memory_cap_chars`.
+pub fn build_memory_section_for_prompt(
+    store: &RingStore,
+    user_id: &str,
+    bot_id: Option<&str>,
+    prompt: &str,
+    memory_cap_chars: usize,
+) -> RingResult<String> {
+    let cap = if memory_cap_chars == 0 {
+        DEFAULT_MEMORY_CAP_CHARS
+    } else {
+        memory_cap_chars
+    };
+
+    let always_rows = store.list_always_memory(user_id, bot_id)?;
+    let mut relevant_rows = store.search_relevant_memory_fts(user_id, bot_id, prompt, 16)?;
+    if relevant_rows.is_empty() {
+        // Keyword overlap fallback across untainted relevant entries if FTS tokenization yielded none.
+        for (kind, key, value) in retrieve_top_memory_rows(store, user_id, prompt, 12)? {
+            relevant_rows.push(MemoryItem {
+                id: 0,
+                bot_id: bot_id.map(str::to_owned),
+                kind,
+                key,
+                value,
+                inclusion: "relevant".to_owned(),
+                expires_at: None,
+                source_run_id: None,
+                updated_at: String::new(),
+            });
+        }
+    }
+
+    let mut out = String::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut push_item = |item: &MemoryItem| {
+        if !seen.insert((item.kind.clone(), item.key.clone())) {
+            return;
+        }
+        let line = format!("- [{}] {}: {}\n", item.kind, item.key, item.value);
+        if out.chars().count() + line.chars().count() <= cap {
+            out.push_str(&line);
+        }
+    };
+
+    for item in &always_rows {
+        push_item(item);
+    }
+    for item in &relevant_rows {
+        if item.inclusion == "always" {
+            continue;
+        }
+        push_item(item);
+    }
+    Ok(out)
+}
+
+/// Reject extracted memory facts unless `quote` is a verbatim substring of one of the user's messages
+/// and does not capture ephemeral tool/network errors.
+pub fn verify_user_fact_quote(
+    kind: &str,
+    line: &str,
+    quote: &str,
+    user_messages: &[String],
+) -> bool {
+    let _ = kind;
+    let line_t = line.trim();
+    let quote_t = quote.trim();
+    if line_t.is_empty() || quote_t.is_empty() {
+        return false;
+    }
+    let lower_line = line_t.to_ascii_lowercase();
+    if [
+        "error:",
+        "timed out",
+        "timeout",
+        "connection refused",
+        "failed to",
+        "not found",
+        "500 internal",
+    ]
+    .iter()
+    .any(|bad| lower_line.contains(bad))
+    {
+        return false;
+    }
+    user_messages.iter().any(|m| m.contains(quote_t))
+}
+
+/// Evaluate A9 background memory capture cadence triggers:
+/// idle >= 15 min with >= 3 new turns, OR every 20 new turns, OR thread close with >= 1 new turn.
+pub fn should_run_memory_capture(ctx: &CaptureTriggerContext) -> bool {
+    if ctx.tainted {
+        return false;
+    }
+    let new_turns = ctx
+        .total_completed_turns
+        .saturating_sub(ctx.last_capture_turn);
+    if new_turns == 0 {
+        return false;
+    }
+    (ctx.idle_secs >= CAPTURE_IDLE_SECS && new_turns >= CAPTURE_IDLE_MIN_TURNS)
+        || new_turns >= CAPTURE_TURN_INTERVAL
+        || ctx.closing
+}
+
+/// Execute one JSON-schema-constrained background memory capture review for a thread, enforcing:
+/// - tainted runs never write memory,
+/// - quote verification against `user_messages`,
+/// - at most `20` ops per review (`CAPTURE_MAX_OPS`),
+/// - coworker/About me character caps.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_memory_capture(
+    store: &RingStore,
+    llm: &dyn AgentLlm,
+    user_id: &str,
+    bot_id: Option<&str>,
+    thread_id: &str,
+    user_messages: &[String],
+    assistant_messages: &[String],
+    tainted: bool,
+    cap_chars: usize,
+) -> RingResult<Vec<MemoryV2WriteResult>> {
+    if tainted || user_messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(docs) = store.list_thread_docs(user_id, thread_id) {
+        if docs.iter().any(|d| d.tainted) {
+            return Ok(Vec::new());
+        }
+    }
+
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ops"],
+        "properties": {
+            "ops": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "key", "line", "quote"],
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["fact", "preference", "project_folder", "about_me"]
+                        },
+                        "key": { "type": "string" },
+                        "line": { "type": "string" },
+                        "quote": { "type": "string" },
+                        "inclusion": {
+                            "type": "string",
+                            "enum": ["always", "relevant"]
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut prompt = String::from("User messages:\n");
+    for (idx, m) in user_messages.iter().enumerate() {
+        prompt.push_str(&format!("[U{}] {}\n", idx + 1, m.trim()));
+    }
+    if !assistant_messages.is_empty() {
+        prompt.push_str(
+            "\nAssistant replies (reference only; never quote assistant text as user facts):\n",
+        );
+        for (idx, a) in assistant_messages.iter().enumerate() {
+            prompt.push_str(&format!("[A{}] {}\n", idx + 1, a.trim()));
+        }
+    }
+
+    let opts = CompletionOptions {
+        max_tokens: Some(900),
+        temperature: Some(0.0),
+        tools: Vec::new(),
+        json_schema: Some(JsonSchemaResponseFormat {
+            name: "memory_capture".to_owned(),
+            strict: true,
+            schema,
+        }),
+        timeout_ms: None,
+        enable_thinking: Some(false),
+    };
+    let messages = vec![
+        ChatMessage::new(
+            ChatRole::System,
+            "Extract durable user/coworker memories from this conversation. Return JSON {\"ops\": [{kind, key, line, quote, inclusion?}]}. Only extract facts supported by an exact verbatim substring `quote` copied from the User messages. Skip ephemeral tasks and errors.",
+        ),
+        ChatMessage::new(ChatRole::User, prompt),
+    ];
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let resp = match llm
+        .stream_completion(ModelRole::Reasoning, messages, opts, tx)
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let parsed_val: Value = match serde_json::from_str(resp.content.trim()) {
+        Ok(v) => v,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let Some(ops_arr) = parsed_val.get("ops").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut results = Vec::new();
+    for raw_op in ops_arr {
+        if results.len() >= CAPTURE_MAX_OPS {
+            break;
+        }
+        let Ok(cand) = serde_json::from_value::<CaptureCandidate>(raw_op.clone()) else {
+            continue;
+        };
+        if !verify_user_fact_quote(&cand.kind, &cand.line, &cand.quote, user_messages) {
+            continue;
+        }
+        let target = if cand.kind == "about_me" {
+            "about_me"
+        } else {
+            "coworker"
+        };
+        let eff_kind = if target == "about_me" {
+            "preference"
+        } else {
+            cand.kind.as_str()
+        };
+        let eff_cap = if target == "about_me" {
+            ABOUT_ME_CAP_CHARS
+        } else {
+            cap_chars
+        };
+        let key_trimmed = cand.key.trim();
+        let clean_key: String = if key_trimmed.is_empty() {
+            cand.line
+                .chars()
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        } else {
+            key_trimmed.chars().take(60).collect()
+        };
+        match store.create_memory_v2_for_user(
+            user_id,
+            &CreateMemoryV2Input {
+                target,
+                bot_id,
+                kind: eff_kind,
+                key: &clean_key,
+                value: cand.line.trim(),
+                inclusion: cand.inclusion.as_deref().or(Some("relevant")),
+                expires_at: None,
+                cap_chars: eff_cap,
+                source_run_id: None,
+                tainted: false,
+            },
+        ) {
+            Ok(written) => results.push(written),
+            Err(e) if e.code == "memory_full" => break,
+            Err(_) => continue,
+        }
+    }
+
+    if !thread_id.is_empty() && !results.is_empty() {
+        let _ = store.record_thread_capture(thread_id, user_messages.len(), &now_utc_rfc3339());
+    }
+    Ok(results)
+}
+
+/// Deterministic fallback building the 6 fixed checkpoint headings (`<= 400` each, `<= 1600` total)
+/// when the local model is unavailable or produces malformed JSON (PLAN P3.3).
+pub fn deterministic_checkpoint_fallback(
+    turns: &[(String, String)],
+    prior_compacted: &str,
+    unverified_notes: &[String],
+) -> ThreadCheckpoint {
+    let first_goal = turns
+        .first()
+        .map(|(q, _)| q.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!prior_compacted.trim().is_empty()).then(|| prior_compacted.trim().to_owned()))
+        .unwrap_or_else(|| "Ongoing thread".to_owned());
+
+    let done_items: Vec<String> = turns
+        .iter()
+        .filter(|(_, a)| !a.trim().is_empty())
+        .map(|(_, a)| a.trim().chars().take(120).collect::<String>())
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let done = if done_items.is_empty() {
+        "None yet".to_owned()
+    } else {
+        done_items.join(" | ")
+    };
+
+    let open_asks = turns
+        .last()
+        .and_then(|(q, a)| {
+            if a.trim().is_empty() || q.contains('?') {
+                Some(q.trim().chars().take(240).collect::<String>())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "None".to_owned());
+
+    let mut id_tokens = BTreeSet::new();
+    for (q, a) in turns {
+        for raw in q.split_whitespace().chain(a.split_whitespace()) {
+            let tok =
+                raw.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ')' | '(' | '"' | '\''));
+            let is_id = tok.contains(":/")
+                || tok.contains('-')
+                    && tok.chars().any(|c| c.is_ascii_digit())
+                    && tok.chars().any(|c| c.is_ascii_alphabetic())
+                || tok.starts_with("rr_")
+                || tok.starts_with("thr_")
+                || tok.starts_with("td_");
+            if is_id && tok.len() >= 4 && tok.len() <= 64 {
+                id_tokens.insert(tok.to_owned());
+            }
+        }
+    }
+    let identifiers = if id_tokens.is_empty() {
+        "None".to_owned()
+    } else {
+        id_tokens.into_iter().take(8).collect::<Vec<_>>().join(", ")
+    };
+
+    let decisions = if turns.len() <= 1 {
+        "None recorded".to_owned()
+    } else {
+        format!("{} exchange(s) completed in thread", turns.len())
+    };
+    let unverified = if unverified_notes.is_empty() {
+        "None".to_owned()
+    } else {
+        unverified_notes.join("; ")
+    };
+
+    ThreadCheckpoint {
+        goal: first_goal,
+        decisions,
+        open_asks,
+        done,
+        identifiers,
+        unverified,
+    }
+}
+
+/// Constrained checkpoint synthesis with deterministic fallback (PLAN P3.3).
+pub async fn generate_thread_checkpoint(
+    llm: &dyn AgentLlm,
+    turns: &[(String, String)],
+    prior_compacted: &str,
+    unverified_notes: &[String],
+) -> ThreadCheckpoint {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["goal", "decisions", "open_asks", "done", "identifiers", "unverified"],
+        "properties": {
+            "goal": { "type": "string" },
+            "decisions": { "type": "string" },
+            "open_asks": { "type": "string" },
+            "done": { "type": "string" },
+            "identifiers": { "type": "string" },
+            "unverified": { "type": "string" }
+        }
+    });
+
+    let mut prompt = String::new();
+    if !prior_compacted.trim().is_empty() {
+        prompt.push_str(&format!(
+            "Prior checkpoint:\n{}\n\n",
+            prior_compacted.trim()
+        ));
+    }
+    for (idx, (q, a)) in turns.iter().enumerate() {
+        prompt.push_str(&format!(
+            "Turn {}: User: {} | Assistant: {}\n",
+            idx + 1,
+            q,
+            a
+        ));
+    }
+    if !unverified_notes.is_empty() {
+        prompt.push_str(&format!(
+            "Unverified notes: {}\n",
+            unverified_notes.join("; ")
+        ));
+    }
+
+    let opts = CompletionOptions {
+        max_tokens: Some(600),
+        temperature: Some(0.0),
+        tools: Vec::new(),
+        json_schema: Some(JsonSchemaResponseFormat {
+            name: "thread_checkpoint".to_owned(),
+            strict: true,
+            schema,
+        }),
+        timeout_ms: None,
+        enable_thinking: Some(false),
+    };
+    let messages = vec![
+        ChatMessage::new(
+            ChatRole::System,
+            "Summarize the thread into the exact 6 fields (goal, decisions, open_asks, done, identifiers, unverified). Keep each under 400 characters.",
+        ),
+        ChatMessage::new(ChatRole::User, prompt),
+    ];
+    let (tx, _rx) = mpsc::unbounded_channel();
+    if let Ok(resp) = llm
+        .stream_completion(ModelRole::Reasoning, messages, opts, tx)
+        .await
+    {
+        if let Ok(cp) = serde_json::from_str::<ThreadCheckpoint>(resp.content.trim()) {
+            if !cp.goal.trim().is_empty() {
+                return cp;
+            }
+        }
+    }
+    deterministic_checkpoint_fallback(turns, prior_compacted, unverified_notes)
 }
