@@ -1,0 +1,236 @@
+[
+  {
+    "ts": "2026-11-08T12:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-08T12:00:00Z",
+    "truck_id": "TRK-06",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-09T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-10T12:00:00Z",
+    "truck_id": "TRK-03",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-11T12:00:00Z",
+    "truck_id": "TRK-04",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-12T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "thermal_excursion",
+    "door_open_mins": 18
+  },
+  {
+    "ts": "2026-11-12T12:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-13T12:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-13T12:00:00Z",
+    "truck_id": "TRK-06",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-14T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-15T12:00:00Z",
+    "truck_id": "TRK-03",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-16T12:00:00Z",
+    "truck_id": "TRK-04",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-17T12:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-18T12:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-18T12:00:00Z",
+    "truck_id": "TRK-06",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-19T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-19T18:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "seal_warning",
+    "door_open_mins": 24
+  },
+  {
+    "ts": "2026-11-20T12:00:00Z",
+    "truck_id": "TRK-03",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-21T12:00:00Z",
+    "truck_id": "TRK-04",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-22T12:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-23T12:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-23T12:00:00Z",
+    "truck_id": "TRK-06",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-24T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-25T12:00:00Z",
+    "truck_id": "TRK-03",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-26T12:00:00Z",
+    "truck_id": "TRK-04",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-27T12:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-28T06:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "door_held_open",
+    "door_open_mins": 47
+  },
+  {
+    "ts": "2026-11-28T12:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-28T12:00:00Z",
+    "truck_id": "TRK-06",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-29T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-11-30T12:00:00Z",
+    "truck_id": "TRK-03",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-01T12:00:00Z",
+    "truck_id": "TRK-04",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-02T12:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-03T12:00:00Z",
+    "truck_id": "TRK-01",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-03T12:00:00Z",
+    "truck_id": "TRK-06",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-04T12:00:00Z",
+    "truck_id": "TRK-02",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-05T12:00:00Z",
+    "truck_id": "TRK-03",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-06T12:00:00Z",
+    "truck_id": "TRK-04",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  },
+  {
+    "ts": "2026-12-07T12:00:00Z",
+    "truck_id": "TRK-05",
+    "event": "routine_drop",
+    "door_open_mins": 2
+  }
+]

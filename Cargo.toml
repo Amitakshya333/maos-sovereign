@@ -11,6 +11,7 @@ members = [
     "crates/sovereign-office",
     "crates/sovereign-sandbox",
     "crates/sovereign-netmon",
+    "crates/sovereign-vault",
 ]
 
 [workspace.package]
