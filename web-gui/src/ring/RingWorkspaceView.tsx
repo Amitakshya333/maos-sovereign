@@ -1,66 +1,116 @@
-// Ring workspace view (#/ring, #/ring/<run_id>): multi-thread sidebar,
-// scrollable conversation canvas with pinned multiline composer + Steer/Stop bar,
-// inline Agent Cards, and collapsible right drawer (Agents | Memory & Contacts | Telemetry & Profile).
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchNetmon } from '../api/client';
+// P1.1–P1.7 Coworker Workspace (#/ring, #/ring/<run_id>):
+// Roster + day-grouped threads with search, reply-first conversation canvas,
+// collapsed "Worked for Xs · N steps" row, Inspector drawer, right Context panel,
+// non-blocking inline cards, one-line Undo toast, and drop/chip/@ composer.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { downloadArtifact, fetchNetmon } from '../api/client';
 import { ComposerModelControls } from '../components/ComposerModelControls';
+import { AtSignIcon, PaperclipIcon, SearchIcon } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
 import { ApprovalCard } from './ApprovalCard';
-import { useModelSelector } from './useModelSelector';
-import { DelegationTree } from './DelegationTree';
-import { DoneCard } from './DoneCard';
+import { ContextPanel } from './ContextPanel';
+import {
+  buildCoworkerRoster,
+  buildPlainActivitySteps,
+  buildSuggestionChips,
+  cleanThreadTitle,
+  displayNameForFilePath,
+  extractPathsFromText,
+  formatRelativeTime,
+  groupThreadsByDay,
+  type CoworkerProfile,
+} from './coworkerHelpers';
+import { CoworkerInspectorDrawer } from './CoworkerInspectorDrawer';
+import { publishRingStage, seedDisplayPrefsFromConfig, useDisplayPrefs } from './displayPrefs';
 import { PlanCard } from './PlanCard';
-import { StepFeed } from './StepFeed';
 import {
   addContact,
-  deleteContact,
-  deleteMemory,
-  deleteProfile,
+  fetchArtifactTextPreview,
+  getDiscoveryStatus,
   getRingConfig,
   getThreadDetail,
+  getThreadFiles,
   isRingDisabled,
   listContacts,
-  listMemory,
-  listProfile,
+  listRecipes,
+  listRoutines,
   listRuns,
   listThreads,
   listUndo,
-  queryTelemetry,
-  recordTelemetry,
-  saveMemory,
-  upsertProfile,
+  patchRoutine,
+  undoMemoryJournal,
 } from './ringClient';
-import { useRingRun } from './useRingRun';
 import type {
+  CardPayload,
+  DomainModel,
   JournalSummary,
-  ProfileCategory,
-  ProfileEntry,
+  MemoryChangedPayload,
+  RingAgentInfo,
   RingContact,
-  RingMemoryItem,
-  RingRunStatus,
+  RingPlan,
+  RingRecipe,
   RingRunSummary,
   RingThreadSummary,
-  TelemetryEntry,
+  RoutineRow,
+  ThreadFileItem,
 } from './ringTypes';
+import { StepFeed } from './StepFeed';
+import { useModelSelector } from './useModelSelector';
+import { useRingRun } from './useRingRun';
 import './ring.css';
 
-const EXPAND_KEY = 'maos:ring:expand-run';
+const PINNED_KEY = 'maos:cw:pinned-threads';
+const TITLES_KEY = 'maos:cw:thread-titles';
+const HIDDEN_KEY = 'maos:cw:hidden-threads';
 
 function runHashId(): string | null {
   const m = /^#\/ring\/([A-Za-z0-9_]+)\/?$/.exec(window.location.hash);
   return m ? m[1] : null;
 }
 
-function statusGlyph(s: RingRunStatus): string {
-  if (s === 'completed') return '✓';
-  if (s === 'partial' || s === 'interrupted') return '◐';
-  if (s === 'failed' || s === 'cancelled') return '✗';
-  return '◌';
+function readJsonSet(key: string): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    const arr = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(arr) ? new Set(arr.filter((x): x is string => typeof x === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
 }
 
-function statusWord(s: RingRunStatus): string {
-  if (s === 'waiting_approval') return 'waiting approval';
-  return s;
+function writeJsonSet(key: string, set: Set<string>): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify([...set]));
+  } catch {
+    // storage optional
+  }
+}
+
+function readJsonMap(key: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    const obj = raw ? (JSON.parse(raw) as unknown) : {};
+    return obj && typeof obj === 'object' ? (obj as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonMap(key: string, map: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // storage optional
+  }
+}
+
+function planHasSideEffects(plan: RingPlan | null): boolean {
+  if (!plan?.steps) return false;
+  return plan.steps.some((s) => {
+    if (s.effect && s.effect !== 'read') return true;
+    const t = s.tool.toLowerCase();
+    return /(move|write|delete|send|email|mkdir|archive|create|save|patch)/.test(t);
+  });
 }
 
 function runsToFallbackThreads(runs: RingRunSummary[]): RingThreadSummary[] {
@@ -90,56 +140,205 @@ function runsToFallbackThreads(runs: RingRunSummary[]): RingThreadSummary[] {
   return [...byThread.values()];
 }
 
-type SideTab = 'agents' | 'memory' | 'telemetry';
+function inferCoworkerForText(text: string, roster: CoworkerProfile[]): CoworkerProfile {
+  const lead = roster[0] ?? {
+    id: 'lead',
+    name: 'Ring',
+    role: 'Front desk · routes work',
+    avatar: 'RI',
+    colorIndex: 0,
+    greeting: 'Hi — tell me what you need done, or tag a coworker with @.',
+    persona: '',
+    skills: [],
+  };
+  const m = /@([A-Za-z0-9_-]+)/.exec(text);
+  if (m) {
+    const needle = m[1].toLowerCase();
+    const hit = roster.find((c) => c.id.toLowerCase() === needle || c.name.toLowerCase() === needle);
+    if (hit) return hit;
+  }
+  return lead;
+}
+
+interface PreviewState {
+  name: string;
+  vpath?: string;
+  loading: boolean;
+  text: string;
+  truncated: boolean;
+  error: string | null;
+}
+
+interface InlineCardViewProps {
+  card: CardPayload;
+  onAction: (cardId: string, actionId: string) => void;
+}
+
+interface CardActionBtn {
+  id: string;
+  label: string;
+  style?: string;
+}
+
+function InlineCardView({ card, onAction }: InlineCardViewProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!card.expires_at) return;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [card.expires_at]);
+
+  const expired = Boolean(card.expires_at && Number.isFinite(Date.parse(card.expires_at)) && Date.parse(card.expires_at) <= nowMs);
+  const rawTier = typeof card.payload?.tier === 'string' ? card.payload.tier : '';
+  const isStrict = rawTier === 'strict';
+  const rawActions = Array.isArray(card.payload?.actions) ? (card.payload.actions as CardActionBtn[]) : null;
+  const actions: CardActionBtn[] =
+    rawActions ??
+    (card.kind === 'approval'
+      ? [
+          { id: 'deny', label: 'Deny', style: 'deny' },
+          { id: 'allow', label: 'Allow', style: 'primary' },
+        ]
+      : [{ id: 'dismiss', label: 'OK' }]);
+
+  return (
+    <div className="cw-inline-card" role="region" aria-label={card.title}>
+      <div className="cw-inline-card-head">
+        <span className="cw-inline-card-title">{card.title}</span>
+        {expired && <span className="cw-pill-denied">Expired · denied</span>}
+      </div>
+      {card.body && <p className="cw-inline-card-body">{card.body}</p>}
+      {actions.length > 0 && (
+        <div className="cw-inline-card-actions">
+          {actions.map((act) => {
+            if (isStrict && /always/i.test(act.id + act.label)) return null;
+            const disabled = expired && act.style !== 'deny';
+            return (
+              <button
+                key={act.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => onAction(card.card_id, act.id)}
+                className={
+                  act.style === 'primary'
+                    ? 'ring-btn ring-btn-primary'
+                    : act.style === 'deny'
+                      ? 'ring-btn ring-btn-deny'
+                      : 'ring-btn'
+                }
+              >
+                {act.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function RingWorkspaceView() {
   const run = useRingRun();
   const { state } = run;
   const modelSel = useModelSelector();
+  const [displayPrefs] = useDisplayPrefs();
+
+  const [agents, setAgents] = useState<RingAgentInfo[]>([]);
+  const [domain, setDomain] = useState<DomainModel | null>(null);
+  const [recipes, setRecipes] = useState<RingRecipe[]>([]);
   const [runs, setRuns] = useState<RingRunSummary[]>([]);
   const [threads, setThreads] = useState<RingThreadSummary[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [threadTurns, setThreadTurns] = useState<RingRunSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(() => runHashId());
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => runHashId());
+  const [activeCoworkerId, setActiveCoworkerId] = useState<string>('lead');
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => readJsonSet(PINNED_KEY));
+  const [customTitles, setCustomTitles] = useState<Record<string, string>>(() => readJsonMap(TITLES_KEY));
+  const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => readJsonSet(HIDDEN_KEY));
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [menuThreadId, setMenuThreadId] = useState<string | null>(null);
+
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(true);
+  const [stepsExpanded, setStepsExpanded] = useState(false);
   const [editable, setEditable] = useState(false);
+
   const [instruction, setInstruction] = useState('');
-  const [steerNote, setSteerNote] = useState('');
-  const [drawerOpen, setDrawerOpen] = useState(true);
-  const [sideTab, setSideTab] = useState<SideTab>('agents');
-  const [agentNames, setAgentNames] = useState<Record<string, string>>({});
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [attachPathInput, setAttachPathInput] = useState('');
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
   const [availableRoots, setAvailableRoots] = useState<string[]>(['downloads', 'documents', 'desktop', 'workspace']);
-  const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [journals, setJournals] = useState<JournalSummary[]>([]);
-  const [memory, setMemory] = useState<RingMemoryItem[]>([]);
   const [contacts, setContacts] = useState<RingContact[]>([]);
-  const [telemetry, setTelemetry] = useState<TelemetryEntry[]>([]);
-  const [telFilter, setTelFilter] = useState({ scope: '', q: '', metric_key: '' });
-  const [telDraft, setTelDraft] = useState({
-    scope_id: 'plant',
-    source: 'operator',
-    metric_key: '',
-    metric_val: '',
-    tags: '',
-    summary: '',
-  });
-  const [showTelForm, setShowTelForm] = useState(false);
-  const [profile, setProfile] = useState<ProfileEntry[]>([]);
-  const [profileDraft, setProfileDraft] = useState<{ category: ProfileCategory; key: string; value: string }>({
-    category: 'style',
-    key: '',
-    value: '',
-  });
-  const [showContactForm, setShowContactForm] = useState(false);
-  const [contactDraft, setContactDraft] = useState({ name: '', email: '', role: '' });
-  const [memoryDraft, setMemoryDraft] = useState({ kind: 'fact', key: '', value: '' });
-  const [panelError, setPanelError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [disabled, setDisabled] = useState(false);
+  const [routines, setRoutines] = useState<RoutineRow[]>([]);
+  const [threadFiles, setThreadFiles] = useState<ThreadFileItem[]>([]);
   const [netmon, setNetmon] = useState<{ text: string; ok: boolean } | null>(null);
+
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, 'up' | 'down'>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: string; text: string; journalId?: string } | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [dismissedCards, setDismissedCards] = useState<Set<string>>(new Set());
+  const [quickContact, setQuickContact] = useState({ name: '', email: '' });
+  const [quickContactMsg, setQuickContactMsg] = useState<string | null>(null);
+
+  const [disabled, setDisabled] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const filePickerRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const seenMemToastRef = useRef<Set<string>>(new Set());
 
   const active = state.run_id !== null && state.terminal === null && !state.interrupted;
+
+  const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
+
+  const agentNames = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of roster) map[c.id] = c.name;
+    return map;
+  }, [roster]);
+
+  const currentBotId = useMemo(() => {
+    if (state.bot_id) return state.bot_id;
+    const firstDelegated = state.delegations[0]?.bot_id;
+    if (firstDelegated) return firstDelegated;
+    if (state.prompt) return inferCoworkerForText(state.prompt, roster).id;
+    return activeCoworkerId;
+  }, [activeCoworkerId, roster, state.bot_id, state.delegations, state.prompt]);
+
+  const activeCoworker = useMemo(
+    () => roster.find((c) => c.id === currentBotId) ?? roster[0],
+    [currentBotId, roster],
+  );
+
+  // Publish live stage to StatusBar (when Developer mode is enabled).
+  useEffect(() => {
+    if (!state.run_id) {
+      publishRingStage(null);
+      return;
+    }
+    if (state.pending_approval) {
+      publishRingStage({ label: 'Approval', status: 'WAITING' });
+    } else if (active) {
+      publishRingStage({ label: activeCoworker?.name ?? 'Ring', status: 'RUNNING' });
+    } else if (state.terminal === 'error' || state.done?.status === 'failed') {
+      publishRingStage({ label: activeCoworker?.name ?? 'Ring', status: 'FAILED' });
+    } else if (state.done) {
+      publishRingStage({ label: activeCoworker?.name ?? 'Ring', status: 'DONE' });
+    } else {
+      publishRingStage(null);
+    }
+    return () => publishRingStage(null);
+  }, [active, activeCoworker?.name, state.done, state.pending_approval, state.run_id, state.terminal]);
 
   const refreshLists = useCallback(async () => {
     const [r, t] = await Promise.all([listRuns(50), listThreads(50)]);
@@ -148,27 +347,20 @@ export function RingWorkspaceView() {
     return r;
   }, []);
 
-  const refreshPanels = useCallback(async () => {
-    try {
-      const [m, c, p, tel] = await Promise.all([
-        listMemory(),
-        listContacts(),
-        listProfile(),
-        queryTelemetry({
-          scope: telFilter.scope || undefined,
-          q: telFilter.q || undefined,
-          metric_key: telFilter.metric_key || undefined,
-          limit: 30,
-        }),
-      ]);
-      setMemory(m);
-      setContacts(c);
-      setProfile(p);
-      setTelemetry(tel);
-    } catch (err) {
-      setPanelError(err instanceof Error ? err.message : 'Could not refresh Ring panels.');
+  const refreshAuxiliary = useCallback(async () => {
+    const [cRes, rRes, jRes, dRes] = await Promise.allSettled([
+      listContacts(),
+      listRoutines(),
+      listUndo(),
+      getDiscoveryStatus(),
+    ]);
+    if (cRes.status === 'fulfilled') setContacts(cRes.value);
+    if (rRes.status === 'fulfilled') setRoutines(rRes.value);
+    if (jRes.status === 'fulfilled') setJournals(jRes.value);
+    if (dRes.status === 'fulfilled' && dRes.value?.domain) {
+      setDomain(dRes.value.domain);
     }
-  }, [telFilter.metric_key, telFilter.q, telFilter.scope]);
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -178,531 +370,1325 @@ export function RingWorkspaceView() {
           setDisabled(true);
           return;
         }
-        setAvailableRoots((cfg.roots ?? []).filter((r) => r.available).map((r) => r.name));
-        setAllowedDomains(cfg.mail?.allowed_recipient_domains ?? []);
-        const names: Record<string, string> = {};
-        for (const a of cfg.agents ?? []) names[a.id] = a.name;
-        setAgentNames(names);
-        const [, u] = await Promise.all([refreshLists(), listUndo(), refreshPanels()]);
-        setJournals(u);
+        seedDisplayPrefsFromConfig(cfg.display);
+        if (cfg.agents) setAgents(cfg.agents);
+        if (cfg.roots?.length) {
+          const avail = cfg.roots.filter((r) => r.available).map((r) => r.name);
+          if (avail.length > 0) setAvailableRoots(avail);
+        }
+        const [r, rec] = await Promise.all([refreshLists(), listRecipes().catch(() => [])]);
+        setRecipes(rec);
+        await refreshAuxiliary();
+        try {
+          const nm = await fetchNetmon();
+          if (nm.net_status.status === 'clean') {
+            setNetmon({ text: `${nm.observations.length} external connections`, ok: true });
+          } else if (nm.net_status.status === 'violation') {
+            setNetmon({ text: `network violation: ${nm.net_status.detail.length}`, ok: false });
+          } else {
+            setNetmon({ text: `network monitor: ${nm.net_status.detail}`, ok: false });
+          }
+        } catch {
+          setNetmon(null);
+        }
+        const initialId = runHashId() ?? r[0]?.run_id ?? null;
+        if (initialId) {
+          setSelectedRunId(initialId);
+          await run.attach(initialId);
+          const match = r.find((x) => x.run_id === initialId);
+          if (match?.thread_id) setSelectedThreadId(match.thread_id);
+        }
       } catch (err) {
         if (isRingDisabled(err)) setDisabled(true);
-        else setLoadError(err instanceof Error ? err.message : 'Could not reach the Ring service.');
+        else setLoadError(err instanceof Error ? err.message : 'Failed to load workspace.');
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Follow #/ring/<run_id>; bare #/ring consumes the overlay Expand handoff.
+  // Load turns + files whenever selectedThreadId changes.
   useEffect(() => {
-    const onHash = () => {
-      const id = runHashId();
-      if (id) {
-        setSelectedId(id);
-        return;
-      }
-      let handoff: string | null = null;
-      try {
-        handoff = window.localStorage.getItem(EXPAND_KEY);
-        if (handoff) window.localStorage.removeItem(EXPAND_KEY);
-      } catch {
-        // storage unavailable
-      }
-      setSelectedId(handoff);
-      if (handoff) window.location.hash = `#/ring/${handoff}`;
-    };
-    onHash();
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
-
-  // Load thread turns when selecting a run or thread.
-  const loadThreadFor = useCallback(
-    async (threadId: string | null, fallbackRunId: string | null) => {
-      if (!threadId) {
-        setThreadTurns([]);
-        return;
-      }
-      try {
-        const detail = await getThreadDetail(threadId);
-        setThreadTurns(detail.runs);
-      } catch {
-        // Fallback for v1 daemons without /api/ring/threads/{id}
-        const matching = runs.filter((r) => (r.thread_id || r.run_id) === threadId);
-        if (matching.length > 0) {
-          setThreadTurns([...matching].reverse());
-        } else if (fallbackRunId) {
-          const single = runs.find((r) => r.run_id === fallbackRunId);
-          setThreadTurns(single ? [single] : []);
-        }
-      }
-    },
-    [runs],
-  );
-
-  // Attach to the selected run, preserving background thread streams.
-  useEffect(() => {
-    setEditable(false);
-    if (selectedId) {
-      const match = runs.find((r) => r.run_id === selectedId);
-      const tid = match?.thread_id ?? selectedThreadId ?? selectedId;
-      if (tid) setSelectedThreadId(tid);
-      void run.attach(selectedId, tid ?? undefined);
-      void loadThreadFor(tid, selectedId);
-    } else if (!selectedThreadId) {
-      run.reset(true);
+    if (!selectedThreadId) {
       setThreadTurns([]);
+      setThreadFiles([]);
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId]);
-
-  useEffect(() => {
-    if (!state.terminal) return;
-    void refreshLists();
-    listUndo().then(setJournals).catch(() => {});
-    if (selectedThreadId || state.thread_id) {
-      void loadThreadFor(state.thread_id ?? selectedThreadId, state.run_id);
-    }
-    fetchNetmon()
-      .then((snap) => {
-        if (snap.net_status.status === 'clean') {
-          setNetmon({ text: `${snap.observations.length} external connections`, ok: true });
-        } else if (snap.net_status.status === 'violation') {
-          setNetmon({ text: `network violation: ${snap.net_status.detail.length} external connection(s)`, ok: false });
-        } else {
-          setNetmon({ text: `network monitor error: ${snap.net_status.detail}`, ok: false });
-        }
-      })
-      .catch(() => setNetmon(null));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.terminal]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'p' || e.key === 'P')) {
-        e.preventDefault();
-        setEditable((v) => !v);
-      } else if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === '.') {
-        e.preventDefault();
-        if (active) void run.cancel();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [active, run]);
-
-  useEffect(() => {
-    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    endRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
-  }, [state.feed.length, state.thinking.length, state.done, state.pending_approval, threadTurns.length]);
-
-  const selectRun = useCallback((id: string, threadId?: string | null) => {
-    if (threadId) setSelectedThreadId(threadId);
-    window.location.hash = `#/ring/${id}`;
-    setSelectedId(id);
-  }, []);
-
-  const selectThread = useCallback(
-    async (t: RingThreadSummary) => {
-      setSelectedThreadId(t.thread_id);
-      run.selectThreadKey(t.thread_id);
-      const cached = run.threadIndicators[t.thread_id];
-      const targetRunId = cached?.run_id ?? t.active_run_id;
-      if (targetRunId) {
-        selectRun(targetRunId, t.thread_id);
-        return;
-      }
+    let cancelled = false;
+    (async () => {
       try {
-        const detail = await getThreadDetail(t.thread_id);
-        setThreadTurns(detail.runs);
-        const latest = detail.runs[detail.runs.length - 1];
-        if (latest) selectRun(latest.run_id, t.thread_id);
+        const [detail, files] = await Promise.all([
+          getThreadDetail(selectedThreadId).catch(() => null),
+          getThreadFiles(selectedThreadId).catch(() => []),
+        ]);
+        if (cancelled) return;
+        if (detail?.runs) setThreadTurns(detail.runs);
+        setThreadFiles(files);
       } catch {
-        const fallback = runs.find((r) => (r.thread_id || r.run_id) === t.thread_id);
-        if (fallback) selectRun(fallback.run_id, t.thread_id);
+        // fallback to run list
       }
-    },
-    [run, runs, selectRun],
-  );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedThreadId, state.done, state.run_id]);
 
-  const newThread = useCallback(() => {
-    run.reset(true);
-    setSelectedId(null);
+  // Refresh lists and journals when a run reaches a terminal point.
+  useEffect(() => {
+    if (!state.done && !state.terminal) return;
+    void refreshLists();
+    void listUndo().then(setJournals).catch(() => {});
+  }, [refreshLists, state.done, state.terminal]);
+
+  // Show a calm one-line Undo toast for self-changes (memory_changed). Never a modal.
+  useEffect(() => {
+    const latest: MemoryChangedPayload | undefined = state.memory_changes[state.memory_changes.length - 1];
+    if (!latest) return;
+    const key = `${latest.journal_id}:${latest.line}`;
+    if (seenMemToastRef.current.has(key)) return;
+    seenMemToastRef.current.add(key);
+    setToast({
+      id: key,
+      text: `Saved to memory: ${latest.line}`,
+      journalId: latest.journal_id,
+    });
+  }, [state.memory_changes]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 8000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Keep selectedRunId & URL hash in sync.
+  useEffect(() => {
+    if (state.run_id && state.run_id !== selectedRunId) {
+      setSelectedRunId(state.run_id);
+      if (window.location.hash !== `#/ring/${state.run_id}`) {
+        window.history.replaceState(null, '', `#/ring/${state.run_id}`);
+      }
+    }
+  }, [selectedRunId, state.run_id]);
+
+  // Auto-select latest thread if attach matched one.
+  useEffect(() => {
+    if (state.thread_id && state.thread_id !== selectedThreadId) {
+      setSelectedThreadId(state.thread_id);
+    }
+  }, [selectedThreadId, state.thread_id]);
+
+  // Collapse steps accordion cleanly when starting a fresh run.
+  useEffect(() => {
+    setStepsExpanded(false);
+    setDismissedCards(new Set());
+  }, [state.run_id]);
+
+  const scrollToEnd = () => {
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  };
+
+  useEffect(() => {
+    if (state.reply || state.done || state.pending_approval) {
+      scrollToEnd();
+    }
+  }, [state.done, state.pending_approval, state.reply]);
+
+  const selectThread = async (thread: RingThreadSummary) => {
+    setMenuThreadId(null);
+    setSelectedThreadId(thread.thread_id);
+    run.selectThreadKey(thread.thread_id);
+    try {
+      const detail = await getThreadDetail(thread.thread_id);
+      setThreadTurns(detail.runs);
+      const targetRunId =
+        detail.thread.active_run_id ?? detail.runs[detail.runs.length - 1]?.run_id ?? null;
+      if (targetRunId) {
+        setSelectedRunId(targetRunId);
+        await run.attach(targetRunId, thread.thread_id);
+      }
+    } catch {
+      const fallback = runs.find((r) => (r.thread_id || r.run_id) === thread.thread_id);
+      if (fallback) {
+        setSelectedRunId(fallback.run_id);
+        await run.attach(fallback.run_id, thread.thread_id);
+      }
+    }
+  };
+
+  const selectRun = async (run_id: string, openInspector = false) => {
+    setSelectedRunId(run_id);
+    await run.attach(run_id, selectedThreadId ?? undefined);
+    if (openInspector) setInspectorOpen(true);
+  };
+
+  const newThread = (coworkerId = 'lead') => {
+    setActiveCoworkerId(coworkerId);
     setSelectedThreadId(null);
     setThreadTurns([]);
-    setEditable(false);
-    setInstruction('');
-    window.location.hash = '#/ring';
+    setThreadFiles([]);
+    setSelectedRunId(null);
+    run.reset(true);
+    window.history.replaceState(null, '', '#/ring');
     inputRef.current?.focus();
-  }, [run]);
+  };
 
-  const sendPrompt = async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || active || run.busy) return;
-    const tid = selectedThreadId ?? state.thread_id ?? undefined;
-    const res = await run.start(trimmed, {
+  const addAttachments = (paths: string[]) => {
+    setAttachments((prev) => {
+      const next = [...prev];
+      for (const raw of paths) {
+        const clean = raw.trim();
+        if (clean && !next.includes(clean)) next.push(clean);
+      }
+      return next;
+    });
+  };
+
+  const sendPrompt = async (promptText: string, extraAttachments = attachments) => {
+    const trimmed = promptText.trim();
+    if (!trimmed && extraAttachments.length === 0) return;
+
+    const finalPrompt =
+      trimmed || `Review the attached file${extraAttachments.length === 1 ? '' : 's'}.`;
+
+    if (active) {
+      const ok = await run.steer('note', finalPrompt);
+      if (ok) {
+        setInstruction('');
+        setToast({ id: `steer-${Date.now()}`, text: `Note sent to ${activeCoworker.name}.` });
+      }
+      return;
+    }
+
+    const res = await run.start(finalPrompt, {
       client: 'gui',
-      thread_id: tid,
+      thread_id: selectedThreadId ?? undefined,
+      attachments: extraAttachments.length > 0 ? extraAttachments : undefined,
       model_id: modelSel.selectedModelId ?? undefined,
-      enable_thinking: modelSel.enableThinking,
+      enable_thinking: modelSel.enableThinking || undefined,
     });
     if (res) {
-      const nextTid = res.thread_id ?? tid ?? res.run_id;
-      setSelectedThreadId(nextTid);
-      window.location.hash = `#/ring/${res.run_id}`;
-      setSelectedId(res.run_id);
+      setInstruction('');
+      setAttachments([]);
+      if (res.thread_id) setSelectedThreadId(res.thread_id);
+      setSelectedRunId(res.run_id);
       void refreshLists();
     }
   };
 
-  const handleSend = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const text = instruction.trim();
-    if (!text || active || run.busy) return;
-    setInstruction('');
-    void sendPrompt(text);
-  };
-
-  const handleSteer = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const note = steerNote.trim();
-    if (!note || !active || run.busy) return;
-    setSteerNote('');
-    void run.steer('note', note);
-  };
-
-  const addMemoryItem = async () => {
-    setPanelError(null);
-    try {
-      await saveMemory(memoryDraft.kind.trim(), memoryDraft.key.trim(), memoryDraft.value.trim());
-      setMemoryDraft({ kind: 'fact', key: '', value: '' });
-      await refreshPanels();
-    } catch (err) {
-      setPanelError(err instanceof Error ? err.message : 'Could not save the memory.');
+  const handleComposerChange = (val: string) => {
+    setInstruction(val);
+    const cursor = inputRef.current?.selectionStart ?? val.length;
+    const beforeCursor = val.slice(0, cursor);
+    if (/(?:^|\s)@[A-Za-z0-9_-]*$/.test(beforeCursor)) {
+      setMentionOpen(true);
+      setMentionIndex(0);
+    } else {
+      setMentionOpen(false);
     }
   };
 
-  const addContactItem = async () => {
-    setPanelError(null);
-    try {
-      await addContact(contactDraft.name.trim(), contactDraft.email.trim(), contactDraft.role.trim());
-      setContactDraft({ name: '', email: '', role: '' });
-      setShowContactForm(false);
-      await refreshPanels();
-    } catch (err) {
-      setPanelError(err instanceof Error ? err.message : 'Could not add the contact.');
+  const insertMention = (coworker: CoworkerProfile) => {
+    const token = `@${coworker.name} `;
+    const val = instruction;
+    const cursor = inputRef.current?.selectionStart ?? val.length;
+    const before = val.slice(0, cursor);
+    const after = val.slice(cursor);
+    const match = /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(before);
+    let nextVal: string;
+    if (match) {
+      const startIdx = before.length - match[0].length + (match[0].startsWith(' ') ? 1 : 0);
+      nextVal = `${before.slice(0, startIdx)}${token}${after}`;
+    } else {
+      const needsSpace = before.length > 0 && !/\s$/.test(before);
+      nextVal = `${before}${needsSpace ? ' ' : ''}${token}${after}`;
     }
+    setInstruction(nextVal);
+    setActiveCoworkerId(coworker.id);
+    setMentionOpen(false);
+    setTimeout(() => inputRef.current?.focus(), 0);
   };
 
-  const addTelemetryItem = async () => {
-    setPanelError(null);
-    try {
-      await recordTelemetry({
-        scope_id: telDraft.scope_id.trim() || 'plant',
-        source: telDraft.source.trim() || 'operator',
-        metric_key: telDraft.metric_key.trim(),
-        metric_val: telDraft.metric_val.trim(),
-        tags: telDraft.tags.trim(),
-        summary: telDraft.summary.trim() || `${telDraft.metric_key} = ${telDraft.metric_val}`,
-        raw_json: JSON.stringify({
-          metric_key: telDraft.metric_key.trim(),
-          metric_val: telDraft.metric_val.trim(),
-        }),
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text/plain');
+    if (!pasted) return;
+    const { paths, cleanedText } = extractPathsFromText(pasted);
+    if (paths.length === 0) return;
+    e.preventDefault();
+    addAttachments(paths);
+    if (cleanedText) {
+      setInstruction((prev) => (prev ? `${prev} ${cleanedText}` : cleanedText));
+    }
+    setToast({
+      id: `chip-${Date.now()}`,
+      text: `Attached ${paths.length} path${paths.length === 1 ? '' : 's'} as chip${paths.length === 1 ? '' : 's'}.`,
+    });
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    const dropped: string[] = [];
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      for (const f of Array.from(e.dataTransfer.files)) {
+        const pathMaybe = (f as File & { path?: string }).path;
+        dropped.push(pathMaybe || f.name);
+      }
+    }
+    const text = e.dataTransfer.getData('text/plain');
+    if (text) {
+      const { paths } = extractPathsFromText(text);
+      for (const p of paths) dropped.push(p);
+    }
+    if (dropped.length > 0) addAttachments(dropped);
+  };
+
+  const handlePreviewFile = async (item: { name: string; id?: string; vpath?: string }) => {
+    if (!item.id) {
+      setPreview({
+        name: item.name,
+        vpath: item.vpath,
+        loading: false,
+        text: item.vpath
+          ? `Path: ${item.vpath}\n\nThis file is linked in the conversation.`
+          : `${item.name} is attached to this conversation.`,
+        truncated: false,
+        error: null,
       });
-      setTelDraft({ scope_id: telDraft.scope_id, source: 'operator', metric_key: '', metric_val: '', tags: '', summary: '' });
-      setShowTelForm(false);
-      await refreshPanels();
-    } catch (err) {
-      setPanelError(err instanceof Error ? err.message : 'Could not record telemetry.');
+      return;
     }
-  };
-
-  const addProfileItem = async () => {
-    setPanelError(null);
+    setPreview({ name: item.name, vpath: item.vpath, loading: true, text: '', truncated: false, error: null });
     try {
-      await upsertProfile(profileDraft.category, profileDraft.key.trim(), profileDraft.value.trim());
-      setProfileDraft({ category: 'style', key: '', value: '' });
-      await refreshPanels();
+      const res = await fetchArtifactTextPreview(item.id);
+      setPreview({
+        name: item.name,
+        vpath: item.vpath,
+        loading: false,
+        text: res.text,
+        truncated: res.truncated,
+        error: null,
+      });
     } catch (err) {
-      setPanelError(err instanceof Error ? err.message : 'Could not save profile preference.');
+      setPreview({
+        name: item.name,
+        vpath: item.vpath,
+        loading: false,
+        text: '',
+        truncated: false,
+        error: err instanceof Error ? err.message : 'Preview unavailable for this file type.',
+      });
     }
   };
 
-  const summary: RingRunSummary | undefined = runs.find((r) => r.run_id === state.run_id);
-  const status: RingRunStatus =
-    summary?.status ??
-    (state.terminal === 'error'
-      ? 'failed'
-      : state.done
-        ? state.done.status
-        : active
-          ? 'running'
-          : 'completed');
-  let duration = '';
-  if (summary?.finished_at && summary.created_at) {
-    const secs = Math.max(0, Math.round((Date.parse(summary.finished_at) - Date.parse(summary.created_at)) / 1000));
-    duration = ` · ${secs} s`;
-  }
+  const handleRevealPath = (p: string) => {
+    try {
+      void navigator.clipboard?.writeText(p);
+    } catch {
+      // clipboard optional
+    }
+    setToast({ id: `reveal-${Date.now()}`, text: `Path copied: ${p}` });
+  };
+
+  const handleUndoMemory = async (journalId: string) => {
+    try {
+      await undoMemoryJournal(journalId);
+      setToast({ id: `undone-${Date.now()}`, text: 'Memory change undone.' });
+      await listUndo().then(setJournals).catch(() => {});
+    } catch (err) {
+      setToast({
+        id: `undo-err-${Date.now()}`,
+        text: err instanceof Error ? err.message : 'Could not undo memory change.',
+      });
+    }
+  };
+
+  const handleToggleRoutine = async (routine: RoutineRow) => {
+    try {
+      const updated = await patchRoutine(routine.id, { enabled: !routine.enabled });
+      setRoutines((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    } catch (err) {
+      setToast({
+        id: `routine-err-${Date.now()}`,
+        text: err instanceof Error ? err.message : 'Could not update routine.',
+      });
+    }
+  };
+
+  const copyText = (id: string, text: string) => {
+    try {
+      void navigator.clipboard?.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
+    } catch {
+      // optional
+    }
+  };
+
+  const togglePin = (tid: string) => {
+    setPinnedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tid)) next.delete(tid);
+      else next.add(tid);
+      writeJsonSet(PINNED_KEY, next);
+      return next;
+    });
+    setMenuThreadId(null);
+  };
+
+  const hideThread = (tid: string) => {
+    setHiddenIds((prev) => {
+      const next = new Set(prev);
+      next.add(tid);
+      writeJsonSet(HIDDEN_KEY, next);
+      return next;
+    });
+    setMenuThreadId(null);
+    if (selectedThreadId === tid) newThread();
+  };
+
+  const commitRename = (tid: string) => {
+    const trimmed = renameDraft.trim();
+    if (trimmed) {
+      setCustomTitles((prev) => {
+        const next = { ...prev, [tid]: trimmed };
+        writeJsonMap(TITLES_KEY, next);
+        return next;
+      });
+    }
+    setRenamingId(null);
+  };
+
+  // Filtered + day-grouped threads (excluding hidden).
+  const groupedThreads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const visible = threads.filter((t) => {
+      if (hiddenIds.has(t.thread_id)) return false;
+      if (!q) return true;
+      const title = (customTitles[t.thread_id] ?? cleanThreadTitle(t.title)).toLowerCase();
+      return title.includes(q) || t.compacted_summary.toLowerCase().includes(q);
+    });
+    return groupThreadsByDay(visible, pinnedIds);
+  }, [customTitles, hiddenIds, pinnedIds, searchQuery, threads]);
+
+  const activeThreadObj = useMemo(
+    () => threads.find((t) => t.thread_id === selectedThreadId) ?? null,
+    [selectedThreadId, threads],
+  );
+
+  const threadHeadingTitle = activeThreadObj
+    ? customTitles[activeThreadObj.thread_id] ?? cleanThreadTitle(activeThreadObj.title)
+    : state.prompt
+      ? cleanThreadTitle(state.prompt)
+      : 'New conversation';
+
+  const priorTurns = useMemo(
+    () => threadTurns.filter((t) => t.run_id !== state.run_id),
+    [state.run_id, threadTurns],
+  );
+
+  const suggestionChips = useMemo(
+    () => buildSuggestionChips(activeCoworker, domain, threadFiles, recipes),
+    [activeCoworker, domain, recipes, threadFiles],
+  );
+
+  const { durationSecs, steps: plainSteps } = useMemo(() => buildPlainActivitySteps(state), [state]);
+
+  const replyMd = state.reply?.text_md ?? state.done?.summary ?? '';
+  const hasCurrentTurn = state.run_id !== null || state.prompt !== '';
+  const showInlinePlan =
+    planHasSideEffects(state.plan) && !state.done && state.terminal !== 'error';
+  const showRawFeedInline =
+    displayPrefs.reasoning === 'on' || displayPrefs.toolActivity === 'full';
+
+  // Status summary text while actively running (when final reply isn't settled yet).
+  const activeStepNote = useMemo(() => {
+    for (let i = state.feed.length - 1; i >= 0; i--) {
+      const f = state.feed[i];
+      if (f.kind === 'tool' && f.status === 'running') {
+        return `${f.name.replace(/_/g, ' ')}…`;
+      }
+      if (f.kind === 'line' && f.text) return f.text;
+    }
+    return state.live_text ? 'Writing reply…' : 'Working on it…';
+  }, [state.feed, state.live_text]);
+
+  // Citations merged from reply.citations and artifacts without duplicating names.
+  const citationItems = useMemo(() => {
+    const out: Array<{ name: string; id?: string; vpath?: string }> = [];
+    const seen = new Set<string>();
+    for (const c of state.reply?.citations ?? []) {
+      const key = c.ref || c.label;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const artMatch = state.artifacts.find((a) => a.path === c.ref || a.id === c.ref);
+        out.push({
+          name: c.label || displayNameForFilePath(c.ref),
+          id: artMatch?.id,
+          vpath: c.ref,
+        });
+      }
+    }
+    for (const a of state.artifacts) {
+      const key = a.path || a.id;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ name: displayNameForFilePath(a.path), id: a.id, vpath: a.path });
+      }
+    }
+    return out;
+  }, [state.artifacts, state.reply?.citations]);
+
+  const effectiveFiles = state.thread_files.length > 0 ? state.thread_files : threadFiles;
 
   if (disabled) {
     return (
-      <div className="ring-workspace">
-        <div>Ring is switched off in sovereign.toml</div>
+      <div className="ring-ws-empty">
+        <h2>Coworker workspace is off</h2>
+        <p>Enable the Ring orchestrator in settings to work with your coworkers.</p>
       </div>
     );
   }
 
-  const priorTurns = threadTurns.filter((t) => t.run_id !== state.run_id);
-
   return (
-    <div className={drawerOpen ? 'ring-workspace' : 'ring-workspace ring-workspace-no-side'}>
-      <aside className="ring-ws-runs" aria-label="Threads">
-        <button type="button" onClick={newThread} className="ring-btn ring-ws-new">
-          + New thread
-        </button>
-        <ul className="ring-ws-run-list" aria-label="Runs">
-          {threads.map((t) => {
-            const liveInd = run.threadIndicators[t.thread_id];
-            const isSelected = (selectedThreadId ?? state.thread_id ?? state.run_id) === t.thread_id;
-            const isLive = liveInd?.active ?? Boolean(t.active_run_id);
-            const isWaiting = liveInd?.waiting_approval ?? t.waiting_approval;
-            const glyphStatus: RingRunStatus = isWaiting
-              ? 'waiting_approval'
-              : isLive
-                ? 'running'
-                : 'completed';
-            return (
-              <li key={t.thread_id}>
-                <button
-                  type="button"
-                  onClick={() => void selectThread(t)}
-                  data-run-id={t.active_run_id ?? t.thread_id}
-                  aria-current={isSelected ? 'true' : undefined}
-                  className={isSelected ? 'ring-ws-run ring-ws-run-active' : 'ring-ws-run'}
-                  aria-label={`${t.title}, ${statusWord(glyphStatus)}`}
-                >
-                  <span aria-hidden="true" className="ring-ws-run-glyph">
-                    {statusGlyph(glyphStatus)}
-                  </span>
-                  <span className="ring-ws-run-body">
-                    <span className="ring-ws-run-title">{t.title}</span>
-                    <span className="ring-ws-run-meta">
-                      <span className="ring-muted tabular">{t.run_count}t</span>
-                      {isWaiting && <span className="pill amber">needs you</span>}
-                      {!isWaiting && isLive && <span className="pill green">live</span>}
-                    </span>
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      </aside>
-
-      <section className="ring-ws-centre">
-        <div className="ring-ws-headbar">
-          <div className="ring-ws-run-head">
-            {state.run_id ? (
-              <>
-                {state.thread_id ? `Thread ${state.thread_id} · ` : ''}
-                Run {state.run_id} · {statusWord(status)}
-                {duration}
-              </>
-            ) : (
-              'Ring Sovereign Canvas'
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => setDrawerOpen((v) => !v)}
-            className="ring-btn"
-            aria-expanded={drawerOpen}
-          >
-            {drawerOpen ? 'Hide panel' : 'Show panel'}
+    <div className="cw-shell" data-testid="coworker-workspace">
+      {/* Left sidebar: Search + Coworker Roster + Day-grouped Threads */}
+      <aside className="cw-sidebar" aria-label="Coworkers and conversations">
+        <div className="cw-sidebar-top">
+          <button type="button" onClick={() => newThread(activeCoworker.id)} className="cw-new-btn">
+            + New conversation
           </button>
+          <label className="cw-search-wrap">
+            <SearchIcon size={14} className="cw-search-icon" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search conversations…"
+              aria-label="Search conversations"
+              className="cw-search-input"
+            />
+          </label>
         </div>
 
-        <div className="ring-ws-feed">
+        <div className="cw-roster" aria-label="Coworker roster">
+          <div className="cw-section-label">COWORKERS</div>
+          <div className="cw-roster-list">
+            {roster.map((cw) => {
+              const isSelected = cw.id === activeCoworker.id && !selectedThreadId;
+              const isDelegatedBusy =
+                active &&
+                (currentBotId === cw.id ||
+                  state.delegations.some((d) => d.bot_id === cw.id && d.status === 'started'));
+              const isWaiting = Boolean(state.pending_approval && currentBotId === cw.id);
+              return (
+                <button
+                  key={cw.id}
+                  type="button"
+                  onClick={() => newThread(cw.id)}
+                  className={isSelected ? 'cw-roster-item active' : 'cw-roster-item'}
+                  title={`${cw.name} — ${cw.role}`}
+                >
+                  <span className={`cw-avatar cw-avatar-sm cw-avatar-c${cw.colorIndex}`}>
+                    {cw.avatar}
+                    <span
+                      className={
+                        isWaiting
+                          ? 'cw-presence-dot waiting'
+                          : isDelegatedBusy
+                            ? 'cw-presence-dot busy'
+                            : 'cw-presence-dot online'
+                      }
+                      aria-hidden="true"
+                    />
+                  </span>
+                  <span className="cw-roster-meta">
+                    <span className="cw-roster-name">{cw.name}</span>
+                    <span className="cw-roster-role">{cw.role}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="cw-thread-list" role="navigation" aria-label="Conversations">
           {loadError && (
             <div role="alert" className="ring-error">
               {loadError}
             </div>
           )}
+          {groupedThreads.length === 0 && (
+            <div className="cw-empty-hint">
+              {searchQuery.trim() ? 'No matching conversations.' : 'Start a conversation with any coworker.'}
+            </div>
+          )}
+          {groupedThreads.map((group) => (
+            <div key={group.label} className="cw-thread-group">
+              <div className="cw-section-label">{group.label.toUpperCase()}</div>
+              {group.items.map((t) => {
+                const isSelected = t.thread_id === selectedThreadId;
+                const live = run.threadIndicators[t.thread_id];
+                const isLive = live ? live.active : Boolean(t.active_run_id);
+                const isWait = live ? live.waiting_approval : t.waiting_approval;
+                const isPinned = pinnedIds.has(t.thread_id);
+                const title = customTitles[t.thread_id] ?? cleanThreadTitle(t.title);
+                const cw = inferCoworkerForText(t.title, roster);
+                const rel = formatRelativeTime(t.updated_at || t.created_at);
+
+                if (renamingId === t.thread_id) {
+                  return (
+                    <form
+                      key={t.thread_id}
+                      className="cw-thread-rename-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        commitRename(t.thread_id);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onBlur={() => commitRename(t.thread_id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') setRenamingId(null);
+                        }}
+                        aria-label="Rename conversation"
+                        className="cw-rename-input"
+                      />
+                    </form>
+                  );
+                }
+
+                return (
+                  <div
+                    key={t.thread_id}
+                    className={isSelected ? 'cw-thread-row active' : 'cw-thread-row'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void selectThread(t)}
+                      className="cw-thread-btn"
+                      aria-current={isSelected ? 'page' : undefined}
+                    >
+                      <span className={`cw-avatar cw-avatar-xs cw-avatar-c${cw.colorIndex}`}>
+                        {cw.avatar}
+                      </span>
+                      <span className="cw-thread-body">
+                        <span className="cw-thread-title-row">
+                          <span className="cw-thread-title">{title}</span>
+                          {isPinned && (
+                            <span className="cw-pin-mark" title="Pinned" aria-label="Pinned">
+                              •
+                            </span>
+                          )}
+                        </span>
+                        <span className="cw-thread-sub">
+                          <span>{cw.name}</span>
+                          {rel && <span> · {rel}</span>}
+                        </span>
+                      </span>
+                      {(isLive || isWait) && (
+                        <span
+                          className={isWait ? 'cw-dot cw-dot-waiting' : 'cw-dot cw-dot-live'}
+                          aria-label={isWait ? 'Waiting for your decision' : 'Working'}
+                        />
+                      )}
+                    </button>
+
+                    <div className="cw-thread-menu-wrap">
+                      <button
+                        type="button"
+                        className="cw-thread-more-btn"
+                        aria-label={`Actions for ${title}`}
+                        aria-expanded={menuThreadId === t.thread_id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setMenuThreadId((cur) => (cur === t.thread_id ? null : t.thread_id));
+                        }}
+                      >
+                        ⋯
+                      </button>
+                      {menuThreadId === t.thread_id && (
+                        <div className="cw-thread-menu" role="menu">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setRenamingId(t.thread_id);
+                              setRenameDraft(title);
+                              setMenuThreadId(null);
+                            }}
+                          >
+                            Rename
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => togglePin(t.thread_id)}
+                          >
+                            {isPinned ? 'Unpin' : 'Pin'}
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="cw-menu-danger"
+                            onClick={() => hideThread(t.thread_id)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      {/* Center Conversation Column */}
+      <section className="cw-main" aria-label="Conversation">
+        <header className="cw-thread-header">
+          <div className="cw-thread-header-left">
+            <span className={`cw-avatar cw-avatar-md cw-avatar-c${activeCoworker.colorIndex}`}>
+              {activeCoworker.avatar}
+            </span>
+            <div className="cw-thread-header-meta">
+              <div className="cw-thread-header-title">{threadHeadingTitle}</div>
+              <div className="cw-thread-header-sub">
+                {activeCoworker.name} · {activeCoworker.role}
+              </div>
+            </div>
+          </div>
+          <div className="cw-thread-header-actions">
+            <button
+              type="button"
+              onClick={() => setInspectorOpen((v) => !v)}
+              aria-expanded={inspectorOpen}
+              className={inspectorOpen ? 'cw-header-btn active' : 'cw-header-btn'}
+            >
+              Inspect
+            </button>
+            <button
+              type="button"
+              onClick={() => setContextOpen((v) => !v)}
+              aria-expanded={contextOpen}
+              className={contextOpen ? 'cw-header-btn active' : 'cw-header-btn'}
+            >
+              Details
+            </button>
+          </div>
+        </header>
+
+        <div
+          className="cw-feed"
+          aria-live="polite"
+          aria-relevant="additions text"
+        >
           {run.opError && (
-            <div role="alert" className="ring-error">
-              {run.opError}{' '}
-              <button type="button" onClick={run.clearOpError} aria-label="Dismiss error" className="ring-link-btn">
-                dismiss
+            <div role="status" className="cw-calm-note">
+              <span>{run.opError}</span>
+              <button type="button" onClick={run.clearOpError} className="ring-link-btn">
+                Dismiss
               </button>
             </div>
           )}
 
-          {priorTurns.length > 0 && (
-            <div className="ring-prior-turns" aria-label="Earlier turns in thread">
-              {priorTurns.map((turn) => (
-                <div key={turn.run_id} className="ring-prior-turn">
-                  <div className="ring-user-msg">
-                    <div className="ring-user-msg-label">
-                      YOU · Turn {turn.turn_index ?? '?'}
-                    </div>
-                    {turn.prompt}
-                  </div>
-                  <div className="ring-card ring-prior-reply">
-                    <div className="ring-prior-reply-head">
-                      <span className="ring-card-title">
-                        RING · {statusWord(turn.status)}
-                      </span>
-                      <button
-                        type="button"
-                        className="ring-link-btn ring-muted"
-                        onClick={() => selectRun(turn.run_id, turn.thread_id ?? selectedThreadId)}
-                      >
-                        Inspect run
-                      </button>
-                    </div>
-                    {turn.summary && <MarkdownText text={turn.summary} />}
+          {/* P1.1 Empty / Greeting View */}
+          {!hasCurrentTurn && priorTurns.length === 0 && (
+            <div className="cw-empty-greeting" data-testid="cw-empty-greeting">
+              <span className={`cw-avatar cw-avatar-lg cw-avatar-c${activeCoworker.colorIndex}`}>
+                {activeCoworker.avatar}
+              </span>
+              <h2 className="cw-greeting-name">{activeCoworker.name}</h2>
+              <p className="cw-greeting-role">{activeCoworker.role}</p>
+              <p className="cw-greeting-text">{activeCoworker.greeting}</p>
+              <div className="cw-suggestion-chips" role="list" aria-label="Suggested prompts">
+                {suggestionChips.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    role="listitem"
+                    className="cw-suggestion-chip"
+                    onClick={() => void sendPrompt(chip)}
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Prior turns in the selected thread */}
+          {priorTurns.map((t) => {
+            const turnBot = inferCoworkerForText(t.prompt, roster);
+            const rel = formatRelativeTime(t.finished_at || t.created_at);
+            return (
+              <div key={t.run_id} className="cw-turn-pair">
+                <div className="cw-msg cw-msg-user">
+                  <div className="cw-bubble-user">
+                    <div className="cw-bubble-text">{t.prompt}</div>
+                    {rel && <div className="cw-bubble-time">{rel}</div>}
                   </div>
                 </div>
+
+                <div className="cw-msg cw-msg-bot">
+                  <span className={`cw-avatar cw-avatar-sm cw-avatar-c${turnBot.colorIndex}`}>
+                    {turnBot.avatar}
+                  </span>
+                  <div className="cw-bot-col">
+                    <div className="cw-bot-head">
+                      <span className="cw-bot-name">{turnBot.name}</span>
+                      {rel && <span className="cw-bot-time">{rel}</span>}
+                    </div>
+                    <div className="cw-bubble-bot">
+                      <MarkdownText text={t.summary || '(Finished)'} />
+                    </div>
+                    <div className="cw-msg-actions">
+                      <button
+                        type="button"
+                        className="cw-action-btn"
+                        onClick={() => copyText(t.run_id, t.summary || '')}
+                      >
+                        {copiedId === t.run_id ? 'Copied' : 'Copy'}
+                      </button>
+                      <button
+                        type="button"
+                        className="cw-action-btn"
+                        onClick={() => void sendPrompt(t.prompt)}
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        className={feedbackMap[t.run_id] === 'up' ? 'cw-action-btn active' : 'cw-action-btn'}
+                        aria-label="Helpful"
+                        onClick={() =>
+                          setFeedbackMap((f) => ({
+                            ...f,
+                            [t.run_id]: f[t.run_id] === 'up' ? 'down' : 'up',
+                          }))
+                        }
+                      >
+                        👍
+                      </button>
+                      <button
+                        type="button"
+                        className={feedbackMap[t.run_id] === 'down' ? 'cw-action-btn active' : 'cw-action-btn'}
+                        aria-label="Needs improvement"
+                        onClick={() =>
+                          setFeedbackMap((f) => ({
+                            ...f,
+                            [t.run_id]: 'down',
+                          }))
+                        }
+                      >
+                        👎
+                      </button>
+                      <button
+                        type="button"
+                        className="cw-action-btn"
+                        onClick={() => void selectRun(t.run_id, true)}
+                      >
+                        Inspect
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Current turn */}
+          {hasCurrentTurn && (
+            <div className="cw-turn-pair" data-testid="cw-current-turn">
+              <div className="cw-msg cw-msg-user">
+                <div className="cw-bubble-user">
+                  <div className="cw-bubble-text">{state.prompt}</div>
+                  <div className="cw-bubble-time">just now</div>
+                </div>
+              </div>
+
+              <div className="cw-msg cw-msg-bot">
+                <span className={`cw-avatar cw-avatar-sm cw-avatar-c${activeCoworker.colorIndex}`}>
+                  {activeCoworker.avatar}
+                </span>
+                <div className="cw-bot-col">
+                  <div className="cw-bot-head">
+                    <span className="cw-bot-name">{activeCoworker.name}</span>
+                    {active ? (
+                      <span className="cw-bot-working">
+                        <span className="cw-working-dot" aria-hidden="true" />
+                        {activeStepNote}
+                      </span>
+                    ) : (
+                      <span className="cw-bot-time">just now</span>
+                    )}
+                  </div>
+
+                  {/* Opt-in Developer detail feed when reasoning or full tool activity is on */}
+                  {showRawFeedInline && (
+                    <div className="cw-inline-debug">
+                      <StepFeed
+                        feed={state.feed}
+                        thinking={state.thinking}
+                        live_text={state.live_text}
+                        live={active}
+                        live_draft={state.live_draft}
+                        live_verified={state.live_verified}
+                      />
+                    </div>
+                  )}
+
+                  {/* Plan card inline ONLY when the plan contains side-effect steps (P1.5) */}
+                  {showInlinePlan && state.plan && (
+                    <PlanCard
+                      plan={state.plan}
+                      agent_names={agentNames}
+                      availableRoots={availableRoots}
+                      contacts={contacts}
+                      editable={editable}
+                      collapsed={false}
+                      run_id={state.run_id}
+                      canEdit={active}
+                      onEditableChange={setEditable}
+                    />
+                  )}
+
+                  {/* Non-blocking Approval Card */}
+                  {state.pending_approval && (
+                    <ApprovalCard
+                      approval={state.pending_approval}
+                      busy={run.busy}
+                      onAllow={(edits, exclude_ops) =>
+                        void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                      }
+                      onAllowAlways={
+                        state.pending_approval.preview.kind === 'email' ||
+                        state.pending_approval.tier === 'strict'
+                          ? undefined
+                          : (edits, exclude_ops) =>
+                              void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                      }
+                      onDeny={() => void run.decide(state.pending_approval!.id, false)}
+                    />
+                  )}
+
+                  {/* Interactive CARDS from CONTRACTS.md */}
+                  {state.cards
+                    .filter((c) => !dismissedCards.has(c.card_id))
+                    .map((card) => (
+                      <InlineCardView
+                        key={card.card_id}
+                        card={card}
+                        onAction={(cid, actId) => {
+                          setDismissedCards((prev) => new Set(prev).add(cid));
+                          if (/deny|cancel|dismiss/i.test(actId) && state.pending_approval) {
+                            void run.decide(state.pending_approval.id, false);
+                          }
+                        }}
+                      />
+                    ))}
+
+                  {/* Primary Reply Bubble */}
+                  {(replyMd || (active && state.live_text)) && (
+                    <div className="cw-bubble-bot">
+                      <MarkdownText text={replyMd || state.live_text} />
+                      {citationItems.length > 0 && (
+                        <div className="cw-citations" aria-label="Cited files">
+                          {citationItems.map((c) => (
+                            <button
+                              key={c.vpath || c.name}
+                              type="button"
+                              className="cw-citation-chip"
+                              onClick={() => void handlePreviewFile(c)}
+                            >
+                              📄 {c.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Calm plain-language error note (P1.2) */}
+                  {(state.terminal === 'error' || state.done?.status === 'failed') && (
+                    <div className="cw-calm-note" role="status">
+                      <span>
+                        {state.error?.message || 'Stopped before finishing. You can try again or check the details.'}
+                      </span>
+                      <div className="cw-calm-note-actions">
+                        <button
+                          type="button"
+                          className="ring-btn ring-btn-primary"
+                          onClick={() => void sendPrompt(state.prompt)}
+                        >
+                          Try again
+                        </button>
+                        <button
+                          type="button"
+                          className="ring-btn"
+                          onClick={() => setInspectorOpen(true)}
+                        >
+                          Open Inspector
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Interrupted resume notice */}
+                  {state.interrupted && !state.done && (
+                    <div className="cw-calm-note" role="status">
+                      <span>Paused before finishing. Resume from where it stopped?</span>
+                      <div className="cw-calm-note-actions">
+                        <button
+                          type="button"
+                          disabled={run.busy}
+                          onClick={() => void run.resume()}
+                          className="ring-btn ring-btn-primary"
+                        >
+                          Resume
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Missing contact inline quick-add */}
+                  {state.missing_input && (
+                    <div className="cw-inline-card">
+                      <div className="cw-inline-card-head">
+                        <span className="cw-inline-card-title">
+                          Add {state.missing_input.query || 'contact'} to send to them
+                        </span>
+                      </div>
+                      <div className="cw-quick-contact-row">
+                        <input
+                          type="text"
+                          value={quickContact.name || state.missing_input.query || ''}
+                          onChange={(e) => setQuickContact({ ...quickContact, name: e.target.value })}
+                          placeholder="Name"
+                          aria-label="Contact name"
+                        />
+                        <input
+                          type="email"
+                          value={quickContact.email}
+                          onChange={(e) => setQuickContact({ ...quickContact, email: e.target.value })}
+                          placeholder="Email address"
+                          aria-label="Contact email"
+                        />
+                        <button
+                          type="button"
+                          className="ring-btn ring-btn-primary"
+                          onClick={() => {
+                            const n = (quickContact.name || state.missing_input?.query || '').trim();
+                            const em = quickContact.email.trim();
+                            if (!n || !em) return;
+                            void addContact(n, em, '')
+                              .then(() => {
+                                setQuickContactMsg(`Added ${n}. Retry to continue.`);
+                                void refreshAuxiliary();
+                              })
+                              .catch((err: unknown) =>
+                                setQuickContactMsg(err instanceof Error ? err.message : 'Failed to save contact.'),
+                              );
+                          }}
+                        >
+                          Save
+                        </button>
+                      </div>
+                      {quickContactMsg && <div className="ring-muted">{quickContactMsg}</div>}
+                    </div>
+                  )}
+
+                  {/* P1.2 "Worked for Xs · N steps" collapsed activity row */}
+                  {!active && (plainSteps.length > 0 || state.done || state.activity_summary) && (
+                    <div className="cw-worked-wrap">
+                      <button
+                        type="button"
+                        className="cw-worked-toggle"
+                        aria-expanded={stepsExpanded}
+                        onClick={() => setStepsExpanded((v) => !v)}
+                      >
+                        <span aria-hidden="true">{stepsExpanded ? '▾' : '▸'}</span>{' '}
+                        Worked for {durationSecs}s · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'}
+                      </button>
+                      {stepsExpanded && (
+                        <ul className="cw-worked-list">
+                          {plainSteps.map((s) => (
+                            <li key={s.step_id} className="cw-worked-step">
+                              <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>
+                                {s.ok ? '✓' : '·'}
+                              </span>
+                              <span>{s.label}</span>
+                              {s.agent && agentNames[s.agent] && (
+                                <span className="cw-step-agent">{agentNames[s.agent]}</span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Hover / keyboard-accessible message action bar */}
+                  {!active && replyMd && (
+                    <div className="cw-msg-actions">
+                      <button
+                        type="button"
+                        className="cw-action-btn"
+                        onClick={() => copyText(state.run_id ?? 'cur', replyMd)}
+                      >
+                        {copiedId === (state.run_id ?? 'cur') ? 'Copied' : 'Copy'}
+                      </button>
+                      <button
+                        type="button"
+                        className="cw-action-btn"
+                        onClick={() => void sendPrompt(state.prompt)}
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        className={feedbackMap[state.run_id ?? 'cur'] === 'up' ? 'cw-action-btn active' : 'cw-action-btn'}
+                        aria-label="Helpful"
+                        onClick={() =>
+                          setFeedbackMap((f) => ({ ...f, [state.run_id ?? 'cur']: 'up' }))
+                        }
+                      >
+                        👍
+                      </button>
+                      <button
+                        type="button"
+                        className={feedbackMap[state.run_id ?? 'cur'] === 'down' ? 'cw-action-btn active' : 'cw-action-btn'}
+                        aria-label="Needs improvement"
+                        onClick={() =>
+                          setFeedbackMap((f) => ({ ...f, [state.run_id ?? 'cur']: 'down' }))
+                        }
+                      >
+                        👎
+                      </button>
+                      <button
+                        type="button"
+                        className="cw-action-btn"
+                        onClick={() => setInspectorOpen((v) => !v)}
+                      >
+                        Inspect
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div ref={endRef} />
+        </div>
+
+        {/* Non-blocking one-line Undo toast for self-changes */}
+        {toast && (
+          <div className="cw-toast" role="status" aria-live="polite">
+            <span>{toast.text}</span>
+            {toast.journalId && (
+              <button
+                type="button"
+                className="cw-toast-undo"
+                onClick={() => void handleUndoMemory(toast.journalId!)}
+              >
+                Undo
+              </button>
+            )}
+            <button
+              type="button"
+              className="cw-toast-close"
+              aria-label="Dismiss notification"
+              onClick={() => setToast(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {/* Composer with 📎, drag-drop, path→chip conversion, @ picker, primary Send */}
+        <div
+          className={dragOver ? 'cw-composer-wrap drag-over' : 'cw-composer-wrap'}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+        >
+          {attachments.length > 0 && (
+            <div className="cw-attach-chips" aria-label="Attached files">
+              {attachments.map((p) => (
+                <span key={p} className="cw-attach-chip">
+                  <span>📄 {displayNameForFilePath(p)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${displayNameForFilePath(p)}`}
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x !== p))}
+                  >
+                    ×
+                  </button>
+                </span>
               ))}
             </div>
           )}
 
-          {state.run_id ? (
-            <>
-              {state.prompt && (
-                <div className="ring-user-msg">
-                  <div className="ring-user-msg-label">
-                    YOU{state.turn_index ? ` · Turn ${state.turn_index}` : ''}
-                  </div>
-                  {state.prompt}
-                </div>
-              )}
-              {state.plan && (
-                <PlanCard
-                  plan={state.plan}
-                  agent_names={agentNames}
-                  availableRoots={availableRoots}
-                  contacts={contacts}
-                  editable={editable}
-                  collapsed={state.done !== null}
-                  run_id={state.run_id}
-                  canEdit={active}
-                  onEditableChange={setEditable}
-                />
-              )}
-              <DelegationTree
-                delegations={state.delegations}
-                agent_names={agentNames}
-                progress_by_agent={state.progress_by_agent}
-                agent_thoughts={state.agent_thoughts}
-                variant="cards"
-                step_agent={state.step_agent}
-                steps={state.plan?.steps}
-                step_titles={state.step_titles}
-                step_status={state.step_status}
-              />
-              <StepFeed
-                feed={state.feed}
-                thinking={state.thinking}
-                live_text={state.live_text}
-                live={active}
-                live_draft={state.live_draft}
-                live_verified={state.live_verified}
-              />
-              {state.pending_approval && (
-                <ApprovalCard
-                  approval={state.pending_approval}
-                  busy={run.busy}
-                  onAllow={(edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)}
-                  onDeny={() => void run.decide(state.pending_approval!.id, false)}
-                />
-              )}
-              {(state.done || state.interrupted) && (
-                <DoneCard
-                  done={state.done}
-                  run_status={state.interrupted && !state.done ? 'interrupted' : (state.done?.status ?? '')}
-                  artifacts={state.artifacts}
-                  journals={state.undo_available}
-                  undoOutcomes={run.undoOutcomes}
-                  busy={run.busy}
-                  netmon={netmon}
-                  usage={state.usage}
-                  missingInput={state.missing_input}
-                  allowedDomains={allowedDomains}
-                  onUndo={(jid) => void run.undo(jid)}
-                  onResume={() => void run.resume()}
-                  onDiscard={() => newThread()}
-                  onTryAgain={() => {
-                    setInstruction(state.prompt);
-                    inputRef.current?.focus();
-                  }}
-                  onContactAddedRetry={() => {
-                    void refreshPanels();
-                    void sendPrompt(state.prompt);
-                  }}
-                />
-              )}
-              {state.terminal === 'error' && state.error && (
-                <div role="alert" className="ring-card ring-error-card">
-                  <div className="ring-error">
-                    {state.error.code}: {state.error.message}
-                  </div>
-                  <div className="ring-approval-btns">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setInstruction(state.prompt);
-                        inputRef.current?.focus();
-                      }}
-                      className="ring-btn ring-btn-primary"
-                    >
-                      Try again
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="ring-ws-empty">Select a thread, or start a new conversation below.</div>
+          {mentionOpen && (
+            <div className="cw-mention-popover" role="listbox" aria-label="Mention coworker">
+              {roster.map((cw, idx) => (
+                <button
+                  key={cw.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === mentionIndex}
+                  className={idx === mentionIndex ? 'cw-mention-opt active' : 'cw-mention-opt'}
+                  onClick={() => insertMention(cw)}
+                >
+                  <span className={`cw-avatar cw-avatar-xs cw-avatar-c${cw.colorIndex}`}>{cw.avatar}</span>
+                  <span className="cw-mention-name">@{cw.name}</span>
+                  <span className="cw-mention-role">{cw.role}</span>
+                </button>
+              ))}
+            </div>
           )}
-          <div ref={endRef} />
-        </div>
 
-        <div className="ring-ws-composer">
-          {active ? (
-            <form onSubmit={handleSteer} className="ring-steer-bar">
+          {attachOpen && (
+            <div className="cw-attach-popover" role="region" aria-label="Attach file or folder">
+              <div className="cw-attach-popover-row">
+                <input
+                  type="text"
+                  value={attachPathInput}
+                  onChange={(e) => setAttachPathInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && attachPathInput.trim()) {
+                      e.preventDefault();
+                      addAttachments([attachPathInput.trim()]);
+                      setAttachPathInput('');
+                      setAttachOpen(false);
+                    } else if (e.key === 'Escape') {
+                      setAttachOpen(false);
+                    }
+                  }}
+                  placeholder="Paste file path or documents:/file.pdf…"
+                  aria-label="File path to attach"
+                />
+                <button
+                  type="button"
+                  className="ring-btn ring-btn-primary"
+                  onClick={() => {
+                    if (!attachPathInput.trim()) return;
+                    addAttachments([attachPathInput.trim()]);
+                    setAttachPathInput('');
+                    setAttachOpen(false);
+                  }}
+                >
+                  Attach
+                </button>
+                <button
+                  type="button"
+                  className="ring-btn"
+                  onClick={() => filePickerRef.current?.click()}
+                >
+                  Browse…
+                </button>
+              </div>
               <input
-                type="text"
-                aria-label="Steer active run"
-                value={steerNote}
-                onChange={(e) => setSteerNote(e.target.value)}
-                placeholder="Send steering note to active run…"
-              />
-              <button type="submit" disabled={run.busy || !steerNote.trim()} className="ring-btn">
-                Steer
-              </button>
-              <button type="button" onClick={() => void run.cancel()} className="ring-btn">
-                Stop
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleSend} className="ring-composer-box">
-              <textarea
-                aria-label="Ask Ring"
-                ref={inputRef}
-                rows={2}
-                className="ring-textarea ring-composer-textarea"
-                value={instruction}
-                onChange={(e) => setInstruction(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    handleSend();
+                ref={filePickerRef}
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const files = e.target.files ? Array.from(e.target.files) : [];
+                  if (files.length > 0) {
+                    addAttachments(files.map((f) => (f as File & { path?: string }).path || f.name));
+                    setAttachOpen(false);
                   }
+                  e.target.value = '';
                 }}
-                placeholder={selectedThreadId ? 'Continue this thread… (Shift+Enter for newline)' : 'Ask Ring…'}
               />
-              <div className="ring-composer-footer">
+            </div>
+          )}
+
+          <form
+            className="cw-composer-box"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendPrompt(instruction);
+            }}
+          >
+            <textarea
+              ref={inputRef}
+              rows={2}
+              value={instruction}
+              onChange={(e) => handleComposerChange(e.target.value)}
+              onPaste={handlePaste}
+              onKeyDown={(e) => {
+                if (mentionOpen) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i + 1) % roster.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i - 1 + roster.length) % roster.length);
+                    return;
+                  }
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (roster[mentionIndex]) insertMention(roster[mentionIndex]);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setMentionOpen(false);
+                    return;
+                  }
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void sendPrompt(instruction);
+                }
+              }}
+              placeholder={
+                active
+                  ? `Send a note to ${activeCoworker.name} while working…`
+                  : `Message ${activeCoworker.name}… (drag files, paste paths, or @ to pick a coworker)`
+              }
+              aria-label={`Message ${activeCoworker.name}`}
+              className="cw-composer-textarea"
+            />
+            <div className="cw-composer-footer">
+              <div className="cw-composer-tools">
+                <button
+                  type="button"
+                  className="cw-tool-icon-btn"
+                  aria-label="Attach file or path"
+                  title="Attach file or path"
+                  aria-expanded={attachOpen}
+                  onClick={() => {
+                    setAttachOpen((v) => !v);
+                    setMentionOpen(false);
+                  }}
+                >
+                  <PaperclipIcon size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="cw-tool-icon-btn"
+                  aria-label="Tag coworker with @"
+                  title="Tag coworker with @"
+                  aria-expanded={mentionOpen}
+                  onClick={() => {
+                    setMentionOpen((v) => !v);
+                    setAttachOpen(false);
+                  }}
+                >
+                  <AtSignIcon size={15} />
+                </button>
                 <ComposerModelControls
                   models={modelSel.models}
                   modelResident={modelSel.modelResident}
@@ -714,369 +1700,110 @@ export function RingWorkspaceView() {
                   disabled={run.busy}
                   modelError={modelSel.modelError}
                 />
-                <button type="submit" disabled={run.busy || !instruction.trim()} className="ring-btn ring-btn-primary">
-                  Send
+              </div>
+
+              <div className="cw-composer-submit-row">
+                {active && (
+                  <button
+                    type="button"
+                    onClick={() => void run.cancel()}
+                    className="cw-stop-btn"
+                  >
+                    Stop
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={!instruction.trim() && attachments.length === 0}
+                  className={
+                    instruction.trim() || attachments.length > 0
+                      ? 'cw-send-btn ready'
+                      : 'cw-send-btn'
+                  }
+                >
+                  {active ? 'Send note' : 'Send'}
                 </button>
               </div>
-            </form>
-          )}
+            </div>
+          </form>
         </div>
       </section>
 
-      {drawerOpen && (
-        <aside className="ring-ws-side" aria-label="Workspace Inspector">
-          <div className="ring-drawer-tabs" role="tablist" aria-label="Inspector sections">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sideTab === 'agents'}
-              className={sideTab === 'agents' ? 'ring-drawer-tab active' : 'ring-drawer-tab'}
-              onClick={() => setSideTab('agents')}
-            >
-              Agents
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sideTab === 'memory'}
-              className={sideTab === 'memory' ? 'ring-drawer-tab active' : 'ring-drawer-tab'}
-              onClick={() => setSideTab('memory')}
-            >
-              Memory
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sideTab === 'telemetry'}
-              className={sideTab === 'telemetry' ? 'ring-drawer-tab active' : 'ring-drawer-tab'}
-              onClick={() => setSideTab('telemetry')}
-            >
-              Telemetry
-            </button>
-          </div>
+      {/* P1.3 Right Context Panel + P1.2 Inspector Drawer */}
+      {contextOpen && !inspectorOpen && (
+        <ContextPanel
+          coworker={activeCoworker}
+          agentNames={agentNames}
+          state={{ ...state, thread_files: effectiveFiles }}
+          journals={journals}
+          undoOutcomes={run.undoOutcomes}
+          routines={routines}
+          contacts={contacts}
+          onPreviewFile={(item) => void handlePreviewFile(item)}
+          onDownloadArtifact={(id, name) => void downloadArtifact(id, name)}
+          onRevealPath={handleRevealPath}
+          onUndoMemory={(jid) => void handleUndoMemory(jid)}
+          onUndoJournal={(jid) => void run.undo(jid)}
+          onToggleRoutine={(r) => void handleToggleRoutine(r)}
+          onJumpToApproval={() => {
+            document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }}
+        />
+      )}
 
-          {panelError && (
-            <div role="alert" className="ring-error">
-              {panelError}
+      <CoworkerInspectorDrawer
+        open={inspectorOpen}
+        onClose={() => setInspectorOpen(false)}
+        state={state}
+        active={active}
+        agentNames={agentNames}
+        availableRoots={availableRoots}
+        contacts={contacts}
+        editable={editable}
+        onEditableChange={setEditable}
+        netmon={netmon}
+      />
+
+      {/* File / Artifact Preview Modal */}
+      {preview && (
+        <div
+          className="cw-modal-backdrop"
+          role="presentation"
+          onClick={() => setPreview(null)}
+        >
+          <div
+            className="cw-preview-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${preview.name}`}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setPreview(null);
+            }}
+          >
+            <div className="cw-preview-head">
+              <div>
+                <div className="cw-preview-title">{preview.name}</div>
+                {preview.vpath && <div className="cw-preview-vpath font-mono">{preview.vpath}</div>}
+              </div>
+              <button type="button" className="ring-btn" onClick={() => setPreview(null)}>
+                Close
+              </button>
             </div>
-          )}
-
-          {sideTab === 'agents' && (
-            <>
-              <DelegationTree
-                delegations={state.delegations}
-                agent_names={agentNames}
-                progress_by_agent={state.progress_by_agent}
-                agent_thoughts={state.agent_thoughts}
-                variant="tree"
-                step_agent={state.step_agent}
-                steps={state.plan?.steps}
-                step_titles={state.step_titles}
-                step_status={state.step_status}
-              />
-              <div className="ring-card ring-side-block" aria-label="Undo">
-                <div className="ring-card-title">UNDO</div>
-                {journals.length === 0 && <div className="ring-muted">Nothing to undo.</div>}
-                {journals.map((j) => {
-                  const outcome = run.undoOutcomes.find((o) => o.journal_id === j.journal_id);
-                  return (
-                    <div key={j.journal_id} className="ring-undo-row">
-                      <span>{j.label}</span>
-                      {outcome ? (
-                        <span>Undone: {outcome.result.undone} moved back</span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void run.undo(j.journal_id)}
-                          aria-label={`Undo ${j.label}`}
-                          className="ring-btn"
-                        >
-                          ↶
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {sideTab === 'memory' && (
-            <>
-              <div className="ring-card ring-side-block" aria-label="Memory">
-                <div className="ring-card-title">MEMORY</div>
-                {memory.map((m) => (
-                  <div key={m.id} className="ring-mem-row">
-                    <span>
-                      <span className="role-tag">{m.kind}</span> {m.key} = {m.value}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!window.confirm(`Delete memory "${m.key}"? This cannot be undone.`)) return;
-                        void deleteMemory(m.id)
-                          .then(refreshPanels)
-                          .catch((err: unknown) =>
-                            setPanelError(err instanceof Error ? err.message : 'Could not delete the memory.'),
-                          );
-                      }}
-                      aria-label={`Delete memory ${m.key}`}
-                      className="ring-btn"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-                <div className="ring-side-form">
-                  <select
-                    value={memoryDraft.kind}
-                    onChange={(e) => setMemoryDraft({ ...memoryDraft, kind: e.target.value })}
-                    aria-label="Memory kind"
-                  >
-                    <option value="fact">fact</option>
-                    <option value="project_folder">project_folder</option>
-                    <option value="preference">preference</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={memoryDraft.key}
-                    onChange={(e) => setMemoryDraft({ ...memoryDraft, key: e.target.value })}
-                    aria-label="Memory key"
-                    placeholder="key"
-                  />
-                  <input
-                    type="text"
-                    value={memoryDraft.value}
-                    onChange={(e) => setMemoryDraft({ ...memoryDraft, value: e.target.value })}
-                    aria-label="Memory value"
-                    placeholder="value"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void addMemoryItem()}
-                    disabled={!memoryDraft.key.trim() || !memoryDraft.value.trim()}
-                    className="ring-btn"
-                  >
-                    Add memory
-                  </button>
-                </div>
-              </div>
-
-              <div className="ring-card ring-side-block" aria-label="Contacts">
-                <div className="ring-card-title">CONTACTS</div>
-                {contacts.map((c) => (
-                  <div key={c.id} className="ring-contact-row">
-                    <span>
-                      <span>{c.name}</span> <span className="ring-muted">{c.email}</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!window.confirm(`Delete contact "${c.name}"? This cannot be undone.`)) return;
-                        void deleteContact(c.id)
-                          .then(refreshPanels)
-                          .catch((err: unknown) =>
-                            setPanelError(err instanceof Error ? err.message : 'Could not delete the contact.'),
-                          );
-                      }}
-                      aria-label={`Delete contact ${c.name}`}
-                      className="ring-btn"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-                {showContactForm ? (
-                  <div className="ring-side-form">
-                    <input
-                      type="text"
-                      value={contactDraft.name}
-                      onChange={(e) => setContactDraft({ ...contactDraft, name: e.target.value })}
-                      aria-label="Contact name"
-                      placeholder="name"
-                    />
-                    <input
-                      type="text"
-                      value={contactDraft.email}
-                      onChange={(e) => setContactDraft({ ...contactDraft, email: e.target.value })}
-                      aria-label="Contact address"
-                      placeholder="address"
-                    />
-                    <input
-                      type="text"
-                      value={contactDraft.role}
-                      onChange={(e) => setContactDraft({ ...contactDraft, role: e.target.value })}
-                      aria-label="Contact role (optional)"
-                      placeholder="role (optional)"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void addContactItem()}
-                      disabled={!contactDraft.name.trim() || !contactDraft.email.trim()}
-                      className="ring-btn ring-btn-primary"
-                    >
-                      Add
-                    </button>
-                    <button type="button" onClick={() => setShowContactForm(false)} className="ring-btn">
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button type="button" onClick={() => setShowContactForm(true)} className="ring-btn">
-                    + Add contact
-                  </button>
-                )}
-              </div>
-            </>
-          )}
-
-          {sideTab === 'telemetry' && (
-            <>
-              <div className="ring-card ring-side-block" aria-label="Company Telemetry">
-                <div className="ring-card-title">TELEMETRY · {telemetry.length}</div>
-                <div className="ring-side-form">
-                  <input
-                    type="text"
-                    value={telFilter.scope}
-                    onChange={(e) => setTelFilter({ ...telFilter, scope: e.target.value })}
-                    aria-label="Telemetry scope filter"
-                    placeholder="scope (e.g. plant)"
-                  />
-                  <input
-                    type="text"
-                    value={telFilter.q}
-                    onChange={(e) => setTelFilter({ ...telFilter, q: e.target.value })}
-                    aria-label="Telemetry search query"
-                    placeholder="search telemetry…"
-                  />
-                  <button type="button" onClick={() => void refreshPanels()} className="ring-btn">
-                    Query
-                  </button>
-                </div>
-                {telemetry.length === 0 && <div className="ring-muted">No telemetry records match.</div>}
-                {telemetry.map((t) => (
-                  <div key={t.id} className="ring-telemetry-row">
-                    <div>
-                      <span className="role-tag">{t.scope_id}</span>{' '}
-                      <strong>{t.metric_key}</strong> = <span className="font-mono">{t.metric_val}</span>
-                    </div>
-                    <div className="ring-muted">{t.summary}</div>
-                  </div>
-                ))}
-                {showTelForm ? (
-                  <div className="ring-side-form">
-                    <input
-                      type="text"
-                      value={telDraft.scope_id}
-                      onChange={(e) => setTelDraft({ ...telDraft, scope_id: e.target.value })}
-                      aria-label="Telemetry scope"
-                      placeholder="scope_id"
-                    />
-                    <input
-                      type="text"
-                      value={telDraft.metric_key}
-                      onChange={(e) => setTelDraft({ ...telDraft, metric_key: e.target.value })}
-                      aria-label="Telemetry metric key"
-                      placeholder="metric_key (e.g. p12_rms)"
-                    />
-                    <input
-                      type="text"
-                      value={telDraft.metric_val}
-                      onChange={(e) => setTelDraft({ ...telDraft, metric_val: e.target.value })}
-                      aria-label="Telemetry metric value"
-                      placeholder="metric_val (e.g. 4.8 mm/s)"
-                    />
-                    <input
-                      type="text"
-                      value={telDraft.summary}
-                      onChange={(e) => setTelDraft({ ...telDraft, summary: e.target.value })}
-                      aria-label="Telemetry summary"
-                      placeholder="summary"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void addTelemetryItem()}
-                      disabled={!telDraft.metric_key.trim() || !telDraft.metric_val.trim()}
-                      className="ring-btn ring-btn-primary"
-                    >
-                      Save metric
-                    </button>
-                    <button type="button" onClick={() => setShowTelForm(false)} className="ring-btn">
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button type="button" onClick={() => setShowTelForm(true)} className="ring-btn">
-                    + Record telemetry
-                  </button>
-                )}
-              </div>
-
-              <div className="ring-card ring-side-block" aria-label="Learned Profile">
-                <div className="ring-card-title">LEARNED PROFILE · {profile.length}</div>
-                {profile.length === 0 && <div className="ring-muted">No learned style/workflow rules yet.</div>}
-                {profile.map((p) => (
-                  <div key={p.id} className="ring-mem-row">
-                    <span>
-                      <span className="role-tag">{p.category}</span> {p.key} = {p.value}
-                      {p.tainted && <span className="pill amber">tainted</span>}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void deleteProfile(p.id)
-                          .then(refreshPanels)
-                          .catch((err: unknown) =>
-                            setPanelError(err instanceof Error ? err.message : 'Could not delete profile entry.'),
-                          )
-                      }
-                      aria-label={`Delete profile ${p.key}`}
-                      className="ring-btn"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-                <div className="ring-side-form">
-                  <select
-                    value={profileDraft.category}
-                    onChange={(e) =>
-                      setProfileDraft({ ...profileDraft, category: e.target.value as ProfileCategory })
-                    }
-                    aria-label="Profile category"
-                  >
-                    <option value="style">style</option>
-                    <option value="preference">preference</option>
-                    <option value="workflow">workflow</option>
-                    <option value="reaction">reaction</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={profileDraft.key}
-                    onChange={(e) => setProfileDraft({ ...profileDraft, key: e.target.value })}
-                    aria-label="Profile key"
-                    placeholder="key (e.g. brief_tone)"
-                  />
-                  <input
-                    type="text"
-                    value={profileDraft.value}
-                    onChange={(e) => setProfileDraft({ ...profileDraft, value: e.target.value })}
-                    aria-label="Profile value"
-                    placeholder="value"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void addProfileItem()}
-                    disabled={!profileDraft.key.trim() || !profileDraft.value.trim()}
-                    className="ring-btn"
-                  >
-                    Save rule
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </aside>
+            <div className="cw-preview-body">
+              {preview.loading && <div className="ring-muted">Loading preview…</div>}
+              {preview.error && <div className="ring-muted">{preview.error}</div>}
+              {!preview.loading && !preview.error && (
+                <>
+                  <pre className="ring-preview-pre">{preview.text}</pre>
+                  {preview.truncated && (
+                    <div className="ring-muted">Showing first part of file.</div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

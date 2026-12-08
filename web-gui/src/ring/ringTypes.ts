@@ -18,6 +18,17 @@ export interface RingMailConfig {
 export interface RingAgentInfo {
   id: string;
   name: string;
+  role?: string;
+  avatar?: string;
+  greeting?: string;
+  persona?: string;
+  skills?: string[];
+}
+
+export interface RingDisplayConfig {
+  reasoning?: 'off' | 'on';
+  tool_activity?: 'off' | 'summary' | 'full';
+  developer_mode?: boolean;
 }
 
 export interface RingLimits {
@@ -35,6 +46,7 @@ export interface RingConfig {
   mail: RingMailConfig;
   agents: RingAgentInfo[];
   limits: RingLimits;
+  display?: RingDisplayConfig;
 }
 
 export interface StartRunRequest {
@@ -77,6 +89,7 @@ export interface RingRunSummary {
   thread_id?: string | null;
   turn_index?: number;
   thinking_summary?: string | null;
+  bot_id?: string | null;
 }
 
 export interface RingThreadSummary {
@@ -89,6 +102,7 @@ export interface RingThreadSummary {
   run_count: number;
   created_at: string;
   updated_at: string;
+  bot_id?: string | null;
 }
 
 export interface RingThreadDetail {
@@ -526,4 +540,134 @@ export interface EditPlanRequest {
   remove_steps?: string[];
   set_intent?: Record<string, string>;
   set_slots?: Record<string, Record<string, string>>;
+}
+
+// --- Coworker v2 contracts (docs/coworker/CONTRACTS.md Section 1, 5, 6) ---
+
+export interface ReplyCitation {
+  kind: string;
+  ref: string;
+  label: string;
+  scope?: string;
+}
+
+export interface ReplyPayload {
+  run_id: string;
+  thread_id?: string;
+  bot_id?: string;
+  text_md: string;
+  citations?: ReplyCitation[];
+}
+
+export interface ActivitySummaryStep {
+  step_id: string;
+  label: string;
+  ok: boolean;
+  agent?: string;
+}
+
+export interface ActivitySummaryPayload {
+  run_id: string;
+  duration_ms: number;
+  steps: ActivitySummaryStep[];
+  tools_used: number;
+  on_device: boolean;
+}
+
+export interface MemoryChangedPayload {
+  user_id?: string;
+  bot_id?: string | null;
+  op: 'add' | 'update' | 'delete' | 'consolidate' | 'undo';
+  line: string;
+  journal_id: string;
+}
+
+export interface CardPayload {
+  card_id: string;
+  thread_id?: string;
+  run_id?: string;
+  kind: 'approval' | 'question' | 'plan';
+  title: string;
+  body: string;
+  status: 'pending' | 'resolved' | 'expired' | 'denied';
+  expires_at: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface InboxItemPayload {
+  item_id: string;
+  tab: 'needs_you' | 'fyi' | 'done';
+  source: 'run' | 'routine' | 'brief' | 'discovery';
+  thread_id?: string;
+  run_id?: string;
+  routine_id?: string;
+  card_id?: string;
+  title: string;
+  summary: string;
+  ref_json?: Record<string, unknown>;
+  read_at?: string | null;
+  resolved_at?: string | null;
+  created_at: string;
+}
+
+export interface ThreadFileItem {
+  doc_handle?: string;
+  vpath: string;
+  name: string;
+  kind: string;
+  role: 'read' | 'produced';
+  sha256?: string;
+  char_count?: number;
+  created_at?: string;
+}
+
+export interface ThreadFilesPayload {
+  thread_id: string;
+  files: ThreadFileItem[];
+}
+
+export interface RoutineRow {
+  id: string;
+  user_id: string;
+  bot_id: string;
+  title_sentence: string;
+  trigger_kind: string;
+  schedule: string;
+  recipe_id: string;
+  mode: string;
+  enabled: boolean;
+  fail_count: number;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  thread_id?: string | null;
+}
+
+export interface DomainModel {
+  version?: number;
+  confirmed: boolean;
+  org_kind_guess?: string;
+  glossary?: Record<string, string>;
+  entities?: Array<{ name: string; plural: string; id_column: string; sources: string[] }>;
+  metrics?: Array<{ name: string; unit: string; entity: string; source_column: string; good_direction: string }>;
+  suggested_coworkers?: Array<{
+    id: string;
+    role_template: string;
+    display_name: string;
+    persona: string;
+    greeting: string;
+  }>;
+  suggested_routines?: Array<{
+    title_sentence: string;
+    trigger_kind: string;
+    schedule: string;
+    recipe_id: string;
+    mode: string;
+  }>;
+}
+
+export interface DiscoveryStatusResponse {
+  has_domain: boolean;
+  confirmed: boolean;
+  sources_profiled: number;
+  domain: DomainModel | null;
 }

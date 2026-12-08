@@ -1,13 +1,17 @@
 // Pure event reducer: RingViewState is derived from the C4 + V2 event stream.
 // Unknown event names are ignored, never thrown on.
 import type {
+  ActivitySummaryPayload,
   AgentThoughtPayload,
   ApprovalRequiredPayload,
   ApprovalResolvedPayload,
+  CardPayload,
   DelegationPayload,
   DonePayload,
   ErrorPayload,
+  MemoryChangedPayload,
   MissingInputPayload,
+  ReplyPayload,
   RingArtifact,
   RingPlan,
   RingStreamEvent,
@@ -15,6 +19,8 @@ import type {
   StepResultPayload,
   StepStartedPayload,
   ThinkingPayload,
+  ThreadFileItem,
+  ThreadFilesPayload,
   TokenPayload,
   TokenUsage,
   ToolCallPayload,
@@ -78,6 +84,7 @@ export interface RingViewState {
   run_id: string | null;
   thread_id: string | null;
   turn_index: number | null;
+  bot_id: string | null;
   prompt: string;
   plan: RingPlan | null;
   saw_step_started: boolean;
@@ -88,6 +95,11 @@ export interface RingViewState {
   feed: FeedEntry[];
   thinking: ThinkingEntry[];
   agent_thoughts: AgentThoughtEntry[];
+  reply: ReplyPayload | null;
+  activity_summary: ActivitySummaryPayload | null;
+  memory_changes: MemoryChangedPayload[];
+  cards: CardPayload[];
+  thread_files: ThreadFileItem[];
   live_text: string;
   live_step: string | null;
   live_draft: boolean;
@@ -113,6 +125,7 @@ export function initialRingState(): RingViewState {
     run_id: null,
     thread_id: null,
     turn_index: null,
+    bot_id: null,
     prompt: '',
     plan: null,
     saw_step_started: false,
@@ -123,6 +136,11 @@ export function initialRingState(): RingViewState {
     feed: [],
     thinking: [],
     agent_thoughts: [],
+    reply: null,
+    activity_summary: null,
+    memory_changes: [],
+    cards: [],
+    thread_files: [],
     live_text: '',
     live_step: null,
     live_draft: false,
@@ -433,6 +451,38 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       next.missing_input = p;
       return next;
     }
+    case 'reply': {
+      const p = as<ReplyPayload>(evt.data);
+      next.reply = p;
+      if (p.bot_id) next.bot_id = p.bot_id;
+      if (p.thread_id) next.thread_id = p.thread_id;
+      return next;
+    }
+    case 'activity_summary': {
+      const p = as<ActivitySummaryPayload>(evt.data);
+      next.activity_summary = p;
+      return next;
+    }
+    case 'memory_changed': {
+      const p = as<MemoryChangedPayload>(evt.data);
+      if (p.op === 'undo') {
+        next.memory_changes = next.memory_changes.filter((m) => m.journal_id !== p.journal_id);
+      } else if (!next.memory_changes.some((m) => m.journal_id === p.journal_id)) {
+        next.memory_changes = [...next.memory_changes, p];
+      }
+      return next;
+    }
+    case 'card': {
+      const p = as<CardPayload>(evt.data);
+      const idx = next.cards.findIndex((c) => c.card_id === p.card_id);
+      next.cards = idx >= 0 ? next.cards.map((c, i) => (i === idx ? p : c)) : [...next.cards, p];
+      return next;
+    }
+    case 'thread_files': {
+      const p = as<ThreadFilesPayload>(evt.data);
+      next.thread_files = p.files ?? [];
+      return next;
+    }
     case 'undo_available': {
       const p = as<UndoAvailablePayload>(evt.data);
       if (!next.undo_available.some((u) => u.journal_id === p.journal_id)) {
@@ -514,6 +564,10 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     ev('delegation', { run_id, delegation_id: 'dg_self', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', status: 'finished', depth: 1, tokens_used: 120, report: { summary: 'Checked.', findings: [], remaining: [] }, ts: '2026-01-01T00:00:21.000Z' }),
     ev('token', { run_id, step_id: 'chat', delta: 'Draft 4.5 ', draft: true, verified: false }),
     ev('token', { run_id, step_id: 'chat', delta: 'Verified 4.5 mm/s', draft: false, verified: true }),
+    ev('reply', { run_id, thread_id: 'th_1', bot_id: 'analyst', text_md: 'Verified 4.5 mm/s', citations: [] }),
+    ev('activity_summary', { run_id, duration_ms: 1200, steps: [{ step_id: 'a.scan', label: 'Checked files', ok: true, agent: 'analyst' }], tools_used: 1, on_device: true }),
+    ev('memory_changed', { bot_id: 'analyst', op: 'add', line: 'Prefer tabular summaries', journal_id: 'mj_1' }),
+    ev('thread_files', { thread_id: 'th_1', files: [{ vpath: 'downloads:/a.xlsx', name: 'a.xlsx', kind: 'xlsx', role: 'produced' }] }),
     ev('artifact', { run_id, id: 'art_self', kind: 'xlsx', path: 'a.xlsx', sha256: '00' }),
     ev('undo_available', { run_id, journal_id: 'jr_self', kind: 'file_ops', label: 'Moved', op_count: 1 }),
     ev('plan', { run_id, plan: { ...plan, revision: 2 } }),
@@ -523,7 +577,7 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     'thinking', 'thinking', 'plan', 'plan',
     'running', 'running', 'running', 'running',
     'approval',
-    'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running',
+    'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running',
     'done',
   ];
   let s = initialRingState();
@@ -554,6 +608,10 @@ export function selfCheckRingReducer(): { ok: boolean; diff: string } {
     sawDraftFlag &&
     sawVerifiedFlag &&
     s.usage?.completion_tokens === 20 &&
+    s.reply?.bot_id === 'analyst' &&
+    s.activity_summary?.tools_used === 1 &&
+    s.memory_changes.length === 1 &&
+    s.thread_files.length === 1 &&
     resumeReplayCursor(s.last_seq, 5) === s.last_seq;
   let s2 = initialRingState();
   const dgBase = { run_id, delegation_id: 'dg_nots', parent_step_id: 'a.move', agent_path: ['lead', 'analyst'], bot_id: 'analyst', task: 'Check', depth: 1, report: null };

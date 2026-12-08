@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ActiveView } from '../types';
+import { useDisplayPrefs } from '../ring/displayPrefs';
 import { RingMark } from '../ring/RingMark';
 import {
   ApprovalsIcon,
@@ -55,6 +56,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   onToggleDrawer,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [prefs] = useDisplayPrefs();
   const mountedRef = useRef<boolean>(false);
   const [scrollState, setScrollState] = useState<{ left: boolean; right: boolean }>({
     left: false,
@@ -171,20 +173,22 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           })}
         </div>
 
-        <div className="activity-group activity-group-end">
-          <button
-            type="button"
-            className={`activity-btn ${isDrawerOpen ? 'active' : ''}`}
-            onClick={onToggleDrawer}
-            title="Toggle Context Drawer (Ctrl+J or Alt+C)"
-            aria-label="Toggle Context Drawer"
-            aria-expanded={isDrawerOpen}
-            data-testid="toggle-drawer-btn"
-          >
-            <TerminalIcon size={17} />
-            <span className="activity-mobile-label">Logs</span>
-          </button>
-        </div>
+        {prefs.developerMode && (
+          <div className="activity-group activity-group-end">
+            <button
+              type="button"
+              className={`activity-btn ${isDrawerOpen ? 'active' : ''}`}
+              onClick={onToggleDrawer}
+              title="Toggle Context Drawer (Ctrl+J or Alt+C)"
+              aria-label="Toggle Context Drawer"
+              aria-expanded={isDrawerOpen}
+              data-testid="toggle-drawer-btn"
+            >
+              <TerminalIcon size={17} />
+              <span className="activity-mobile-label">Logs</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {scrollState.right && (

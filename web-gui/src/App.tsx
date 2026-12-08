@@ -8,6 +8,7 @@ import { NavigationSidebar } from './components/NavigationSidebar';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
+import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
 import { RingWorkspaceView } from './ring/RingWorkspaceView';
 import { ApprovalsView } from './views/ApprovalsView';
@@ -49,6 +50,7 @@ export function App() {
   );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [tokenDraft, setTokenDraft] = useState<string>('');
+  const [displayPrefs] = useDisplayPrefs();
   const { toggleTheme } = useTheme();
   const {
     authNeeded,
@@ -251,14 +253,16 @@ export function App() {
               {activeView === 'models' && <ModelsView />}
             </main>
 
-            <ContextDrawer
-              isOpen={drawerOpen}
-              onToggle={() => setDrawerOpen((prev) => !prev)}
-            />
+            {displayPrefs.developerMode && (
+              <ContextDrawer
+                isOpen={drawerOpen}
+                onToggle={() => setDrawerOpen((prev) => !prev)}
+              />
+            )}
           </div>
         </div>
 
-        <StatusBar />
+        {displayPrefs.developerMode && <StatusBar />}
       </div>
     </div>
   );

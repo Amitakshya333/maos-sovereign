@@ -2,6 +2,7 @@
 // Uses getSessionToken() because authHeaders() is not exported from api/client.ts.
 import { getSessionToken } from '../api/client';
 import type {
+  DiscoveryStatusResponse,
   EditPlanRequest,
   InsertTelemetryInput,
   JournalSummary,
@@ -17,9 +18,11 @@ import type {
   RingStreamEvent,
   RingThreadDetail,
   RingThreadSummary,
+  RoutineRow,
   StartRunRequest,
   StartRunResponse,
   TelemetryEntry,
+  ThreadFileItem,
   UndoResult,
 } from './ringTypes';
 
@@ -278,6 +281,52 @@ export async function addContact(name: string, email: string, role: string): Pro
 
 export async function deleteContact(id: number): Promise<{ ok: boolean }> {
   return apiJson(`/api/ring/contacts/${id}`, { method: 'DELETE' });
+}
+
+export async function getThreadFiles(thread_id: string): Promise<ThreadFileItem[]> {
+  try {
+    const data = await apiJson<{ files: ThreadFileItem[] }>(`/api/threads/${encodeURIComponent(thread_id)}/files`);
+    return data.files ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function undoMemoryJournal(journal_id: string): Promise<{ undone: boolean; journal_id: string }> {
+  return apiJson(`/api/memory/undo/${encodeURIComponent(journal_id)}`, { method: 'POST' });
+}
+
+export async function listRoutines(bot_id?: string): Promise<RoutineRow[]> {
+  const qs = bot_id ? `?bot_id=${encodeURIComponent(bot_id)}` : '';
+  try {
+    const data = await apiJson<{ routines: RoutineRow[] }>(`/api/routines${qs}`);
+    return data.routines ?? [];
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function patchRoutine(
+  id: string,
+  patch: { enabled?: boolean; schedule?: string; quiet_hours?: string; mode?: string },
+): Promise<RoutineRow> {
+  const data = await apiJson<{ routine: RoutineRow }>(`/api/routines/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return data.routine;
+}
+
+export async function getDiscoveryStatus(): Promise<DiscoveryStatusResponse | null> {
+  try {
+    return await apiJson<DiscoveryStatusResponse>('/api/discovery/status');
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return null;
+    throw err;
+  }
 }
 
 // GET /api/ring/runs/{id}/events. Parses id:/event:/data: lines by hand like

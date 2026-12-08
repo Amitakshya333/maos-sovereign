@@ -220,11 +220,13 @@ export function ApprovalCard({
   approval,
   busy,
   onAllow,
+  onAllowAlways,
   onDeny,
 }: {
   approval: ApprovalRequiredPayload;
   busy: boolean;
   onAllow: (edits?: { subject?: string; body?: string }, exclude_ops?: number[]) => void;
+  onAllowAlways?: (edits?: { subject?: string; body?: string }, exclude_ops?: number[]) => void;
   onDeny: () => void;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -238,15 +240,29 @@ export function ApprovalCard({
   const [quickEmail, setQuickEmail] = useState('');
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickMsg, setQuickMsg] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const isEmail = approval.preview.kind === 'email';
+  const isStrict = isEmail || approval.tier === 'strict';
+  const expiresMs = Date.parse(approval.expires_at);
+  const expired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
   const titleId = `ring-approval-title-${approval.id}`;
+
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     setExcluded(new Set());
     setSubject(email?.subject ?? '');
     setBody(email?.body ?? '');
-    // Focus Allow, except email approvals focus Deny.
+    // Only focus when user isn't actively typing in a text field (P1.5: cards never block typing).
+    const activeEl = document.activeElement;
+    const isTyping =
+      activeEl instanceof HTMLTextAreaElement ||
+      (activeEl instanceof HTMLInputElement && activeEl.type !== 'button' && activeEl.type !== 'submit');
+    if (isTyping) return;
     const t = setTimeout(() => {
       (isEmail ? denyRef.current : allowRef.current)?.focus();
     }, 0);
@@ -312,13 +328,12 @@ export function ApprovalCard({
   return (
     <div
       ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
+      role="region"
       aria-labelledby={titleId}
       className={isEmail ? 'ring-card ring-approval ring-approval-email' : 'ring-card ring-approval'}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
-          // Esc never denies or hides here: it moves focus to Deny.
+          // Esc moves focus to Deny without discarding the card.
           e.preventDefault();
           e.stopPropagation();
           denyRef.current?.focus();
@@ -332,23 +347,6 @@ export function ApprovalCard({
         if (!isEmail && e.altKey && (e.key === 'd' || e.key === 'D')) {
           e.preventDefault();
           handleDeny();
-          return;
-        }
-        // Minimal focus trap.
-        if (e.key === 'Tab' && dialogRef.current) {
-          const items = [...dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          )].filter((el) => el.offsetParent !== null);
-          if (items.length === 0) return;
-          const first = items[0];
-          const last = items[items.length - 1];
-          if (e.shiftKey && document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          }
         }
       }}
     >
@@ -417,20 +415,39 @@ export function ApprovalCard({
       )}
 
       <TaintBanner taint={approval.taint} />
-      {fileOps && <div className="ring-muted">You can undo this afterwards.</div>}
+      {fileOps && !expired && <div className="ring-muted">You can undo this afterwards.</div>}
+      {expired && (
+        <div role="status" className="ring-violation">
+          This approval expired and counts as denied.
+        </div>
+      )}
 
       <div className="ring-approval-btns">
         <button ref={denyRef} type="button" disabled={busy} onClick={handleDeny} className="ring-btn">
-          Deny
+          {expired ? 'Dismiss (Expired)' : 'Deny'}
         </button>
+        {!isStrict && onAllowAlways && !expired && (
+          <button
+            type="button"
+            disabled={busy || sendBlocked}
+            onClick={() => onAllowAlways(undefined, fileOps ? [...excluded] : undefined)}
+            className="ring-btn"
+          >
+            Always for this skill &amp; folder
+          </button>
+        )}
         <button
           ref={allowRef}
           type="button"
-          disabled={busy || sendBlocked}
+          disabled={busy || sendBlocked || expired}
           onClick={handleAllow}
           className="ring-btn ring-btn-primary"
         >
-          {isEmail ? 'Send' : fileOps ? `Allow ${includedMoves} move${includedMoves === 1 ? '' : 's'}` : 'Allow'}
+          {isEmail
+            ? 'Send'
+            : fileOps
+              ? `Allow once (${includedMoves} move${includedMoves === 1 ? '' : 's'})`
+              : 'Allow once'}
         </button>
       </div>
     </div>

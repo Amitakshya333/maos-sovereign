@@ -1,13 +1,18 @@
 // Ring overlay page (#/ring-overlay): prompt, plan card, expandable inline Agent Cards,
 // thinking + redacted tool feed, approval dialogs, Markdown/preview done card, drawer toggle, and Steer/Stop.
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchNetmon } from '../api/client';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ComposerModelControls } from '../components/ComposerModelControls';
-import { selfCheckMarkdownText } from '../components/MarkdownText';
+import { AtSignIcon, PaperclipIcon } from '../components/icons';
 import { useModelSelector } from './useModelSelector';
 import { ApprovalCard, selfCheckEmailSendGate } from './ApprovalCard';
+import {
+  buildCoworkerRoster,
+  buildPlainActivitySteps,
+  displayNameForFilePath,
+  extractPathsFromText,
+} from './coworkerHelpers';
 import { DelegationTree } from './DelegationTree';
-import { DoneCard } from './DoneCard';
+import { MarkdownText, selfCheckMarkdownText } from '../components/MarkdownText';
 import { PlanCard, selfCheckPlanSlots } from './PlanCard';
 import { RingMark } from './RingMark';
 import { StepFeed } from './StepFeed';
@@ -50,17 +55,18 @@ export function RingOverlay() {
   const [steerNote, setSteerNote] = useState('');
   const [lastPrompt, setLastPrompt] = useState('');
   const [editable, setEditable] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [mentionOpen, setMentionOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [recipes, setRecipes] = useState<RingRecipe[]>([]);
   const [journals, setJournals] = useState<JournalSummary[]>([]);
   const [contacts, setContacts] = useState<RingContact[]>([]);
   const [availableRoots, setAvailableRoots] = useState<string[]>(['downloads', 'documents', 'desktop', 'workspace']);
-  const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [agentNames, setAgentNames] = useState<Record<string, string>>({});
   const [hotkey, setHotkey] = useState('Ctrl+Shift+Space');
   const [hint, setHint] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [netmon, setNetmon] = useState<{ text: string; ok: boolean } | null>(null);
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -126,7 +132,6 @@ export function RingOverlay() {
         }
         setHotkey(cfg.hotkey || 'Ctrl+Shift+Space');
         setAvailableRoots((cfg.roots ?? []).filter((r) => r.available).map((r) => r.name));
-        setAllowedDomains(cfg.mail?.allowed_recipient_domains ?? []);
         const names: Record<string, string> = {};
         for (const a of cfg.agents ?? []) names[a.id] = a.name;
         setAgentNames(names);
@@ -157,17 +162,6 @@ export function RingOverlay() {
     inputRef.current?.focus();
     listUndo().then(setJournals).catch(() => {});
     run.refreshLastRun().catch(() => {});
-    fetchNetmon()
-      .then((snap) => {
-        if (snap.net_status.status === 'clean') {
-          setNetmon({ text: `${snap.observations.length} external connections`, ok: true });
-        } else if (snap.net_status.status === 'violation') {
-          setNetmon({ text: `network violation: ${snap.net_status.detail.length} external connection(s)`, ok: false });
-        } else {
-          setNetmon({ text: `network monitor error: ${snap.net_status.detail}`, ok: false });
-        }
-      })
-      .catch(() => setNetmon(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.done]);
 
@@ -274,15 +268,19 @@ export function RingOverlay() {
   const handleSend = (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = instruction.trim();
-    if (!text || active || run.busy) return;
+    if ((!text && attachments.length === 0) || active || run.busy) return;
+    const prompt = text || `Review the attached file${attachments.length === 1 ? '' : 's'}.`;
     const thread_id = state.thread_id ?? undefined;
     if (state.run_id) run.reset();
-    setLastPrompt(text);
+    setLastPrompt(prompt);
     setInstruction('');
+    setAttachments([]);
+    setMentionOpen(false);
     setHint(null);
-    void run.start(text, {
+    void run.start(prompt, {
       client: 'overlay',
       thread_id,
+      attachments: attachments.length > 0 ? attachments : undefined,
       model_id: modelSel.selectedModelId ?? undefined,
       enable_thinking: modelSel.enableThinking,
     });
@@ -307,6 +305,10 @@ export function RingOverlay() {
       enable_thinking: modelSel.enableThinking,
     });
   };
+
+  const roster = useMemo(() => buildCoworkerRoster([], null), []);
+  const { durationSecs, steps: plainSteps } = useMemo(() => buildPlainActivitySteps(state), [state]);
+  const replyMd = state.reply?.text_md ?? state.done?.summary ?? '';
 
   const opaque = new URLSearchParams(window.location.search).has('opaque');
   const elapsed =
@@ -357,9 +359,9 @@ export function RingOverlay() {
           onClick={toggleDrawer}
           aria-expanded={drawerOpen}
           className="ring-btn"
-          title={drawerOpen ? 'Collapse details drawer' : 'Expand details drawer'}
+          title={drawerOpen ? 'Hide inspector' : 'Open inspector'}
         >
-          {drawerOpen ? 'Compact' : 'Drawer'}
+          {drawerOpen ? 'Hide' : 'Inspect'}
         </button>
         {active ? (
           <button type="button" data-tauri-drag-region="false" onClick={() => void run.cancel()} className="ring-btn">
@@ -388,17 +390,17 @@ export function RingOverlay() {
       )}
 
       <div className={drawerOpen ? 'ring-overlay-body ring-overlay-body-split' : 'ring-overlay-body'}>
-        <div className="ring-transcript">
-          {visual === 'disabled' && <div>Ring is switched off in sovereign.toml</div>}
+        <div className="ring-transcript" aria-live="polite" aria-relevant="additions text">
+          {visual === 'disabled' && <div>Ring is switched off in settings.</div>}
           {loadError && (
-            <div role="alert" className="ring-error">
+            <div role="status" className="cw-calm-note">
               {loadError}
             </div>
           )}
           {run.opError && (
-            <div role="alert" className="ring-error">
-              {run.opError}{' '}
-              <button type="button" onClick={run.clearOpError} aria-label="Dismiss error" className="ring-link-btn">
+            <div role="status" className="cw-calm-note">
+              <span>{run.opError}</span>
+              <button type="button" onClick={run.clearOpError} aria-label="Dismiss notice" className="ring-link-btn">
                 dismiss
               </button>
             </div>
@@ -406,131 +408,132 @@ export function RingOverlay() {
 
           {visual === 'idle' && (
             <>
-              <div>Ask Ring to do something.</div>
+              <div className="cw-overlay-greeting">Ask Ring or tag a coworker with @.</div>
               {suggestions.length > 0 && (
                 <div className="ring-suggest">
-                  <span>Try:</span>
-                  {suggestions.map((s) => (
+                  {suggestions.slice(0, 3).map((s) => (
                     <button
                       key={s}
                       type="button"
-                      className="ring-suggest-btn"
+                      className="cw-suggestion-chip"
                       onClick={() => {
                         setInstruction(s);
                         inputRef.current?.focus();
                       }}
                     >
-                      · {s}
+                      {s}
                     </button>
                   ))}
                 </div>
               )}
               {run.lastRun && (
                 <div className="ring-last-run">
-                  <span>Last run: {run.lastRun.summary || run.lastRun.prompt}</span>
+                  <span>Recent: {run.lastRun.summary || run.lastRun.prompt}</span>
                   {idleUndo && !idleUndoOutcome && (
                     <button type="button" onClick={() => void run.undo(idleUndo.journal_id)} className="ring-btn">
                       Undo
                     </button>
                   )}
-                  {idleUndoOutcome && <span>Undone: {idleUndoOutcome.result.undone} moved back</span>}
+                  {idleUndoOutcome && <span>Undone: {idleUndoOutcome.result.undone} restored</span>}
                 </div>
               )}
             </>
           )}
 
           {state.run_id && state.prompt && (
-            <div className="ring-user-msg">
-              <div className="ring-user-msg-label">YOU</div>
-              {state.prompt}
+            <div className="cw-msg cw-msg-user">
+              <div className="cw-bubble-user">{state.prompt}</div>
             </div>
           )}
-          {state.plan && (
-            <PlanCard
-              plan={state.plan}
-              agent_names={agentNames}
-              availableRoots={availableRoots}
-              contacts={contacts}
-              editable={editable}
-              collapsed={state.done !== null}
-              run_id={state.run_id}
-              canEdit={active}
-              onEditableChange={setEditable}
-            />
-          )}
-          <DelegationTree
-            delegations={state.delegations}
-            agent_names={agentNames}
-            progress_by_agent={state.progress_by_agent}
-            agent_thoughts={state.agent_thoughts}
-            variant="strip"
-            step_agent={state.step_agent}
-            steps={state.plan?.steps}
-            step_titles={state.step_titles}
-            step_status={state.step_status}
-          />
-          <StepFeed
-            feed={state.feed}
-            thinking={state.thinking}
-            live_text={state.live_text}
-            live={active}
-            live_draft={state.live_draft}
-            live_verified={state.live_verified}
-          />
+
           {state.pending_approval && (
             <ApprovalCard
               approval={state.pending_approval}
               busy={run.busy}
               onAllow={(edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)}
+              onAllowAlways={
+                state.pending_approval.preview.kind === 'email' || state.pending_approval.tier === 'strict'
+                  ? undefined
+                  : (edits, exclude_ops) => void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+              }
               onDeny={() => void run.decide(state.pending_approval!.id, false)}
             />
           )}
-          {(state.done || state.interrupted) && (
-            <DoneCard
-              done={state.done}
-              run_status={state.interrupted && !state.done ? 'interrupted' : (state.done?.status ?? '')}
-              artifacts={state.artifacts}
-              journals={state.undo_available}
-              undoOutcomes={run.undoOutcomes}
-              busy={run.busy}
-              netmon={netmon}
-              usage={state.usage}
-              missingInput={state.missing_input}
-              allowedDomains={allowedDomains}
-              onUndo={(jid) => void run.undo(jid)}
-              onResume={() => void run.resume()}
-              onDiscard={() => run.reset()}
-              onTryAgain={() => {
-                setInstruction(state.prompt);
-                inputRef.current?.focus();
-              }}
-              onContactAddedRetry={() => retryPrompt(state.prompt)}
-            />
+
+          {(replyMd || (active && state.live_text)) && (
+            <div className="cw-bubble-bot">
+              <MarkdownText text={replyMd || state.live_text} />
+            </div>
           )}
+
+          {(state.run_id && (active || plainSteps.length > 0 || state.done || state.activity_summary)) && (
+            <div className="cw-worked-wrap">
+              {active ? (
+                <div className="cw-bot-working">
+                  <span className="cw-working-dot" aria-hidden="true" />
+                  <span>{STATUS_WORD[visual]}{elapsed ? ` · ${elapsed}` : ''}</span>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="cw-worked-toggle"
+                    aria-expanded={stepsOpen}
+                    onClick={() => setStepsOpen((v) => !v)}
+                  >
+                    <span aria-hidden="true">{stepsOpen ? '▾' : '▸'}</span>{' '}
+                    Worked for {durationSecs}s · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'}
+                  </button>
+                  {stepsOpen && (
+                    <ul className="cw-worked-list">
+                      {plainSteps.map((s) => (
+                        <li key={s.step_id} className="cw-worked-step">
+                          <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>{s.ok ? '✓' : '·'}</span>
+                          <span>{s.label}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {state.interrupted && !state.done && (
+            <div className="cw-calm-note" role="status">
+              <span>Paused before finishing.</span>
+              <button type="button" disabled={run.busy} onClick={() => void run.resume()} className="ring-btn ring-btn-primary">
+                Resume
+              </button>
+            </div>
+          )}
+
           {state.terminal === 'error' && state.error && (
-            <div role="alert" className="ring-card ring-error-card">
-              <div className="ring-error">
-                {state.error.code}: {state.error.message}
-              </div>
-              <div className="ring-approval-btns">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInstruction(state.prompt);
-                    inputRef.current?.focus();
-                  }}
-                  className="ring-btn ring-btn-primary"
-                >
-                  Try again
-                </button>
-              </div>
+            <div role="status" className="cw-calm-note">
+              <span>{state.error.message || 'Stopped before finishing.'}</span>
+              <button type="button" onClick={() => retryPrompt(state.prompt)} className="ring-btn ring-btn-primary">
+                Try again
+              </button>
             </div>
           )}
           <div ref={endRef} />
         </div>
 
         {drawerOpen && (
-          <aside className="ring-overlay-drawer" aria-label="Overlay details drawer">
+          <aside className="ring-overlay-drawer" aria-label="Inspector details">
+            {state.plan && (
+              <PlanCard
+                plan={state.plan}
+                agent_names={agentNames}
+                availableRoots={availableRoots}
+                contacts={contacts}
+                editable={editable}
+                collapsed={false}
+                run_id={state.run_id}
+                canEdit={active}
+                onEditableChange={setEditable}
+              />
+            )}
             <DelegationTree
               delegations={state.delegations}
               agent_names={agentNames}
@@ -542,18 +545,27 @@ export function RingOverlay() {
               step_titles={state.step_titles}
               step_status={state.step_status}
             />
-            <div className="ring-card ring-side-block">
-              <div className="ring-card-title">UNDO · {journals.length}</div>
-              {journals.length === 0 && <div className="ring-muted">Nothing to undo.</div>}
-              {journals.slice(0, 5).map((j) => (
-                <div key={j.journal_id} className="ring-undo-row">
-                  <span>{j.label}</span>
-                  <button type="button" onClick={() => void run.undo(j.journal_id)} className="ring-btn">
-                    ↶
-                  </button>
-                </div>
-              ))}
-            </div>
+            <StepFeed
+              feed={state.feed}
+              thinking={state.thinking}
+              live_text={state.live_text}
+              live={active}
+              live_draft={state.live_draft}
+              live_verified={state.live_verified}
+            />
+            {journals.length > 0 && (
+              <div className="ring-card ring-side-block">
+                <div className="ring-card-title">CAN UNDO · {journals.length}</div>
+                {journals.slice(0, 5).map((j) => (
+                  <div key={j.journal_id} className="ring-undo-row">
+                    <span>{j.label}</span>
+                    <button type="button" onClick={() => void run.undo(j.journal_id)} className="ring-btn">
+                      Undo
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </aside>
         )}
       </div>
@@ -578,13 +590,61 @@ export function RingOverlay() {
         </form>
       ) : (
         <form onSubmit={handleSend} className="ring-composer-box compact">
+          {attachments.length > 0 && (
+            <div className="cw-attach-chips">
+              {attachments.map((p) => (
+                <span key={p} className="cw-attach-chip">
+                  <span>📄 {displayNameForFilePath(p)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${displayNameForFilePath(p)}`}
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x !== p))}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {mentionOpen && (
+            <div className="cw-mention-popover" role="listbox" aria-label="Mention coworker">
+              {roster.map((cw) => (
+                <button
+                  key={cw.id}
+                  type="button"
+                  className="cw-mention-opt"
+                  onClick={() => {
+                    setInstruction((prev) => `${prev.replace(/@[A-Za-z0-9_-]*$/, '')}@${cw.name} `);
+                    setMentionOpen(false);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <span className={`cw-avatar cw-avatar-xs cw-avatar-c${cw.colorIndex}`}>{cw.avatar}</span>
+                  <span className="cw-mention-name">@{cw.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <textarea
             aria-label="Ask Ring"
             ref={inputRef}
             rows={1}
             className="ring-textarea ring-composer-textarea"
             value={instruction}
-            onChange={(e) => setInstruction(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setInstruction(val);
+              setMentionOpen(/(?:^|\s)@[A-Za-z0-9_-]*$/.test(val));
+            }}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text/plain');
+              if (!pasted) return;
+              const { paths, cleanedText } = extractPathsFromText(pasted);
+              if (paths.length === 0) return;
+              e.preventDefault();
+              setAttachments((prev) => [...new Set([...prev, ...paths])]);
+              if (cleanedText) setInstruction((prev) => (prev ? `${prev} ${cleanedText}` : cleanedText));
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -592,24 +652,51 @@ export function RingOverlay() {
               } else if (e.key === 'ArrowUp' && instruction === '' && lastPrompt) {
                 e.preventDefault();
                 setInstruction(lastPrompt);
+              } else if (e.key === 'Escape' && mentionOpen) {
+                setMentionOpen(false);
               }
             }}
-            placeholder={state.thread_id ? 'Follow up in this thread… (Shift+Enter for newline)' : 'Ask Ring…'}
+            placeholder={state.thread_id ? 'Follow up… (Shift+Enter for newline)' : 'Ask Ring…'}
           />
           <div className="ring-composer-footer">
-            <ComposerModelControls
-              compact
-              models={modelSel.models}
-              modelResident={modelSel.modelResident}
-              selectedModelId={modelSel.selectedModelId}
-              loadingModelId={modelSel.loadingModelId}
-              enableThinking={modelSel.enableThinking}
-              onSelectModel={(id) => void modelSel.selectModel(id)}
-              onToggleThinking={() => void modelSel.toggleThinking()}
-              disabled={run.busy}
-              modelError={modelSel.modelError}
-            />
-            <button type="submit" disabled={run.busy || !instruction.trim()} className="ring-btn ring-btn-primary">
+            <div className="cw-composer-tools">
+              <button
+                type="button"
+                className="cw-tool-icon-btn"
+                aria-label="Attach path"
+                title="Paste a path to attach"
+                onClick={() => inputRef.current?.focus()}
+              >
+                <PaperclipIcon size={14} />
+              </button>
+              <button
+                type="button"
+                className="cw-tool-icon-btn"
+                aria-label="Tag coworker with @"
+                onClick={() => setMentionOpen((v) => !v)}
+              >
+                <AtSignIcon size={14} />
+              </button>
+              <ComposerModelControls
+                compact
+                models={modelSel.models}
+                modelResident={modelSel.modelResident}
+                selectedModelId={modelSel.selectedModelId}
+                loadingModelId={modelSel.loadingModelId}
+                enableThinking={modelSel.enableThinking}
+                onSelectModel={(id) => void modelSel.selectModel(id)}
+                onToggleThinking={() => void modelSel.toggleThinking()}
+                disabled={run.busy}
+                modelError={modelSel.modelError}
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={run.busy || (!instruction.trim() && attachments.length === 0)}
+              className={
+                instruction.trim() || attachments.length > 0 ? 'cw-send-btn ready' : 'cw-send-btn'
+              }
+            >
               Send
             </button>
           </div>

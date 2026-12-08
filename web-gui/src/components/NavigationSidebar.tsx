@@ -1,6 +1,7 @@
 import React from 'react';
 import { useSession } from '../api/sessionStore';
 import type { ActiveView } from '../types';
+import { useDisplayPrefs } from '../ring/displayPrefs';
 import { VIEW_NAV_ITEMS } from './ActivityBar';
 import { CloseIcon, TerminalIcon } from './icons';
 
@@ -30,6 +31,7 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
   onToggleDrawer,
 }) => {
   const { status, kbStatus, pendingApprovals, runs } = useSession();
+  const [prefs] = useDisplayPrefs();
   const navRef = React.useRef<HTMLElement | null>(null);
 
   React.useEffect(() => {
@@ -138,19 +140,21 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          className={`sidebar-drawer-btn ${isDrawerOpen ? 'active' : ''}`}
-          onClick={onToggleDrawer}
-          aria-expanded={isDrawerOpen}
-          data-testid={ownsPrimaryTestIds ? 'toggle-drawer-btn' : undefined}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <TerminalIcon size={14} />
-            <span>Telemetry Drawer</span>
-          </span>
-          <span className="kbd-hint">Ctrl+J</span>
-        </button>
+        {prefs.developerMode && (
+          <button
+            type="button"
+            className={`sidebar-drawer-btn ${isDrawerOpen ? 'active' : ''}`}
+            onClick={onToggleDrawer}
+            aria-expanded={isDrawerOpen}
+            data-testid={ownsPrimaryTestIds ? 'toggle-drawer-btn' : undefined}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <TerminalIcon size={14} />
+              <span>Telemetry Drawer</span>
+            </span>
+            <span className="kbd-hint">Ctrl+J</span>
+          </button>
+        )}
       </div>
     </nav>
   );
