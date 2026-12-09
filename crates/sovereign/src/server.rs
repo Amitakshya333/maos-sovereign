@@ -20,7 +20,7 @@ use sovereign_agent::{
 };
 use sovereign_ingest::{FailedFile, IngestPipeline, IngestWarning};
 use sovereign_kb::{
-    vault::{Caller, UserStore},
+    vault::{Caller, UserStore, VaultDb},
     SqliteKbStore,
 };
 use sovereign_llm::{ConfiguredModelInfo, GpuCoordinator, VramCache};
@@ -61,6 +61,7 @@ pub struct AppState {
     pub netmon_snapshot: Arc<RwLock<NetmonSnapshot>>,
     pub vram_cache: Arc<VramCache>,
     pub ring: Option<Arc<RingRuntime>>,
+    pub vault: Option<Arc<VaultDb>>, // None when [vault].enabled is false or raw_db cannot open
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -242,6 +243,20 @@ pub fn build_app_state(
     let initial_net = SovereignNetMonitor::new().snapshot(root_pid);
     let observations = extract_observations(&initial_net);
     let lan_allowed_cidrs = Arc::new(config.lan_allowed_cidrs.clone());
+    let vault = if config.vault.enabled {
+        match VaultDb::open(&config.vault.raw_db) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(e) => {
+                tracing::warn!(
+                    "vault api disabled: cannot open {}: {e}",
+                    config.vault.raw_db.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     AppState {
         config: Arc::new(config),
         token,
@@ -268,6 +283,7 @@ pub fn build_app_state(
         })),
         vram_cache: Arc::new(VramCache::default()),
         ring: services.ring,
+        vault,
     }
 }
 
@@ -300,6 +316,7 @@ pub fn build_router(state: AppState) -> Router {
             crate::ring_api::router(state.clone()).layer(middleware::from_fn(require_agent_admin)),
         )
         .merge(crate::ring_api::coworker_router(state.clone()))
+        .merge(crate::vault_api::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mut router = Router::new()
@@ -1439,7 +1456,7 @@ async fn missing_gui_fallback() -> Response {
         .into_response()
 }
 
-fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 

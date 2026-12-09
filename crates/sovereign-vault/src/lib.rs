@@ -4,9 +4,11 @@
 //! (CW-04) plus connectors, profiler, rollups, and retention (CW-07).
 
 pub mod access;
+pub mod baselines;
 pub mod caller;
 pub mod connectors;
 pub mod db;
+pub mod discovery;
 pub mod filter;
 pub mod packs;
 pub mod profile;
@@ -16,6 +18,7 @@ pub mod tables;
 pub mod users;
 
 pub use access::{authorize_write, DocAccess};
+pub use baselines::{detect_anomalies, Anomaly, AnomalyKind, BaselineQuery};
 pub use caller::{workstation_user_id, Caller, ClearanceLevel};
 pub use connectors::{
     ingest_file, poll_drop_dir_as, poll_drop_folder_once, scan_watched_dir_as,
@@ -25,6 +28,11 @@ pub use db::{
     FactQuery, FactRow, HourlyQuery, HourlyRow, ManifestRow, NewFact, NewManifest, NewNote,
     NewRecord, NewSeriesPoint, NewSource, NoteRow, RecordQuery, RecordRow, SeriesQuery, SeriesRow,
     SourceRow, VaultDb,
+};
+pub use discovery::{
+    draft_prompt, load_domain, parse_draft_response, profile_source, save_domain, utc_now_stamp,
+    validate_domain, DomainEntity, DomainEvent, DomainMetric, DomainModel, SuggestedCoworker,
+    SuggestedRoutine,
 };
 pub use filter::{build_caller_filter, CallerFilter};
 pub use packs::{

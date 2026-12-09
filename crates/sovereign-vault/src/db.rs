@@ -550,6 +550,23 @@ impl VaultDb {
         Ok(())
     }
 
+    /// Delete a source row and its rows via foreign-key cascade (admin only).
+    /// Returns false when the id is unknown.
+    pub fn delete_source(&self, caller: &Caller, source_id: &str) -> Result<bool> {
+        if !caller.is_admin() {
+            return Err(SovereignError::PolicyDenied(
+                "source deletion is admin-only".into(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM vault_sources WHERE source_id = ?1",
+            params![source_id.trim()],
+        )
+        .map_err(sqlite_err)?;
+        Ok(conn.changes() > 0)
+    }
+
     /// Insert one series point under an authorized access label.
     pub fn insert_series_point(
         &self,
@@ -1018,6 +1035,26 @@ impl VaultDb {
         })
         .optional()
         .map_err(sqlite_err)
+    }
+
+    /// Count of stored profiles visible to the caller.
+    pub fn count_profiles(&self, caller: &Caller) -> Result<u64> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let sql = format!(
+            "SELECT COUNT(*) FROM source_profiles WHERE {}",
+            filter.clause
+        );
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(&sql, params_from_iter(filter.params), |r| r.get(0))
+            .map_err(sqlite_err)?;
+        Ok(count as u64)
     }
 
     /// Insert or refresh a manifest row. A known (source, path, sha) triple

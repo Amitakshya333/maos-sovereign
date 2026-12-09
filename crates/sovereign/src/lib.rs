@@ -12,3 +12,4 @@ pub mod ring_mail;
 pub mod server;
 pub mod services;
 pub mod tui;
+pub mod vault_api;
