@@ -4,6 +4,7 @@
 //! touch `domain.toml`; only confirm writes it.
 
 use crate::server::{api_error, AppState};
+use crate::services::DaemonAuditSink;
 use axum::body::Body;
 use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{Request, StatusCode};
@@ -14,11 +15,16 @@ use axum::{Json, Router};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sovereign_kb::vault::{
-    detect_anomalies, draft_prompt, load_domain, parse_draft_response, profile_source, save_domain,
-    validate_domain, BaselineQuery, Caller, DomainModel, NewSource, SourceRow, VaultDb,
+    build_brief, detect_anomalies, draft_prompt, list_daily_notes_as, list_links_as,
+    list_note_index_as, list_note_tags_as, load_domain, local_today_ymd, note_backlinks_as,
+    parse_draft_response, profile_source, run_digest, save_domain, search_notes_as,
+    validate_digest_scope, validate_domain, AuditSink, BaselineQuery, Caller, DomainModel,
+    NewSource, SourceRow, VaultDb,
 };
 use sovereign_llm::{CompletionOptions, JobPriority};
-use sovereign_types::{ChatMessage, ChatRole, ModelRole};
+use sovereign_types::{ChatMessage, ChatRole, ModelRole, SovereignError};
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 pub fn router() -> Router<AppState> {
@@ -33,6 +39,15 @@ pub fn router() -> Router<AppState> {
             post(discovery_confirm).layer(middleware::from_fn(require_vault_admin)),
         )
         .route("/discovery/baselines", get(discovery_baselines))
+        .route("/vault/digest/run", post(digest_run))
+        .route("/vault/tree", get(vault_tree))
+        .route("/vault/note", get(vault_note))
+        .route("/vault/backlinks", get(vault_backlinks))
+        .route("/vault/tags", get(vault_tags))
+        .route("/vault/graph", get(vault_graph))
+        .route("/vault/calendar", get(vault_calendar))
+        .route("/vault/search", get(vault_search))
+        .route("/inbox/brief", get(inbox_brief))
 }
 
 /// Admin gate for vault/discovery mutations (CONTRACTS 5 exact message).
@@ -667,5 +682,509 @@ async fn discovery_baselines(
         Ok(Ok(anomalies)) => Json(serde_json::json!({ "anomalies": anomalies })).into_response(),
         Ok(Err(err)) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
         Err(err) => blocking_failed("discovery baselines task", err),
+    }
+}
+
+// --- CW-10 nightly digest + vault viewer + brief (CONTRACTS 5.3-5.5) ---
+
+/// Map vault errors to HTTP: caller errors 400, denials 403, rest 500.
+fn vault_err(err: SovereignError) -> Response {
+    match err {
+        SovereignError::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, msg),
+        SovereignError::PolicyDenied(msg) => api_error(StatusCode::FORBIDDEN, msg),
+        other => api_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+fn clean_opt(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[derive(Debug, Deserialize)]
+struct DigestRunBody {
+    #[serde(default)]
+    scope: Option<String>,
+    date: String,
+}
+
+/// Trigger the nightly digest now (admin only): one scope, or every known
+/// scope when `scope` is omitted. Clears the brief cache on success.
+async fn digest_run(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<DigestRunBody>,
+) -> Response {
+    if !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: admin required");
+    }
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let notes_dir = state.config.vault.notes_dir.clone();
+    let sink = DaemonAuditSink(state.audit.clone());
+    let cache = state.brief_cache.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if let Some(scope) = clean_opt(&body.scope) {
+            validate_digest_scope(&scope)?;
+            let known = vault.list_source_scopes_as(&caller)?;
+            if !known.iter().any(|s| s == &scope) {
+                return Err(SovereignError::InvalidInput(format!(
+                    "unknown scope '{scope}'"
+                )));
+            }
+            let audit: &dyn AuditSink = &sink;
+            run_digest(
+                &vault,
+                &caller,
+                &notes_dir,
+                Some(audit),
+                Some(&scope),
+                &body.date,
+                None,
+            )
+        } else {
+            let audit: &dyn AuditSink = &sink;
+            run_digest(
+                &vault,
+                &caller,
+                &notes_dir,
+                Some(audit),
+                None,
+                &body.date,
+                None,
+            )
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(report)) => {
+            if let Ok(mut cached) = cache.lock() {
+                cached.clear();
+            }
+            Json(serde_json::json!({
+                "digests_written": report.digests_written,
+                "scopes": report.scopes,
+                "date": report.date,
+                "notes": report.notes,
+                "warnings": report.warnings,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("digest run task", err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ScopeFilter {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn vault_tree(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<ScopeFilter>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let scope = clean_opt(&query.scope);
+    let res =
+        tokio::task::spawn_blocking(move || list_note_index_as(&vault, &caller, scope.as_deref()))
+            .await;
+    match res {
+        Ok(Ok(rows)) => {
+            let mut by_scope: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+            for row in rows {
+                let name = row.path.rsplit('/').next().unwrap_or(&row.path).to_owned();
+                by_scope
+                    .entry(row.scope.clone())
+                    .or_default()
+                    .push(serde_json::json!({
+                        "path": row.path,
+                        "kind": row.note_kind,
+                        "name": name,
+                        "title": row.title,
+                        "date": row.date,
+                        "tags": row.tags,
+                        "anomaly_count": row.anomaly_count,
+                    }));
+            }
+            let scopes: Vec<serde_json::Value> = by_scope
+                .into_iter()
+                .map(|(scope, nodes)| serde_json::json!({ "scope": scope, "nodes": nodes }))
+                .collect();
+            Json(serde_json::json!({ "scopes": scopes })).into_response()
+        }
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault tree task", err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NoteQuery {
+    path: String,
+}
+
+/// Lexically safe note path: normal segments only (no parents, roots,
+/// prefixes, backslashes, or control characters), so joins stay inside the
+/// notes directory without touching the filesystem.
+fn clean_note_path(raw: &str) -> Option<String> {
+    let path = raw.trim();
+    if path.is_empty() || path.len() > 512 {
+        return None;
+    }
+    if path.contains('\\') || path.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    for component in Path::new(path).components() {
+        if !matches!(component, Component::Normal(_)) {
+            return None;
+        }
+    }
+    Some(path.to_owned())
+}
+
+async fn vault_note(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<NoteQuery>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let Some(path) = clean_note_path(&query.path) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid note path");
+    };
+    let notes_dir = state.config.vault.notes_dir.clone();
+    let res = tokio::task::spawn_blocking(
+        move || -> std::result::Result<Option<serde_json::Value>, SovereignError> {
+            let Some(row) = vault.get_note_as(&caller, &path)? else {
+                return Ok(None);
+            };
+            let Ok(body) = std::fs::read_to_string(notes_dir.join(&row.path)) else {
+                return Ok(None);
+            };
+            let links = vault.note_links_as(&caller, &row.path)?;
+            Ok(Some(serde_json::json!({
+                "path": row.path,
+                "scope": row.scope,
+                "title": row.title,
+                "kind": row.note_kind,
+                "date": row.date,
+                "tags": row.tags,
+                "anomaly_count": row.anomaly_count,
+                "sha256": row.sha256,
+                "content_md": body,
+                "links": links,
+                "frontmatter": {
+                    "title": row.title,
+                    "kind": row.note_kind,
+                    "scope": row.scope,
+                    "date": row.date,
+                    "tags": row.tags,
+                },
+            })))
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(Some(shape))) => Json(shape).into_response(),
+        Ok(Ok(None)) => api_error(
+            StatusCode::NOT_FOUND,
+            format!("not found: note '{}'", query.path.trim()),
+        ),
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault note task", err),
+    }
+}
+
+/// First ~160 chars past the frontmatter (falls back to the title).
+fn note_snippet(body: &str, title: &str) -> String {
+    let text = body
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(_, after)| after)
+        .unwrap_or(body);
+    let snippet: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect();
+    let snippet = snippet.trim().to_owned();
+    if snippet.is_empty() {
+        title.to_owned()
+    } else {
+        snippet
+    }
+}
+
+async fn vault_backlinks(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<NoteQuery>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let Some(path) = clean_note_path(&query.path) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid note path");
+    };
+    let notes_dir = state.config.vault.notes_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let backs = note_backlinks_as(&vault, &caller, &path)?;
+        let mut out = Vec::new();
+        for (source_path, title) in backs {
+            let snippet = std::fs::read_to_string(notes_dir.join(&source_path))
+                .map(|body| note_snippet(&body, &title))
+                .unwrap_or_else(|_| title.clone());
+            out.push(serde_json::json!({
+                "source_path": source_path,
+                "title": title,
+                "snippet": snippet,
+            }));
+        }
+        Ok::<Vec<serde_json::Value>, SovereignError>(out)
+    })
+    .await;
+    match res {
+        Ok(Ok(backlinks)) => Json(serde_json::json!({
+            "path": query.path.trim(),
+            "backlinks": backlinks,
+        }))
+        .into_response(),
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault backlinks task", err),
+    }
+}
+
+async fn vault_tags(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<ScopeFilter>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let scope = clean_opt(&query.scope);
+    let res =
+        tokio::task::spawn_blocking(move || list_note_tags_as(&vault, &caller, scope.as_deref()))
+            .await;
+    match res {
+        Ok(Ok(rows)) => {
+            let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+            for (tag, count, _tag_scope) in rows {
+                *counts.entry(tag).or_default() += count;
+            }
+            let tags: Vec<serde_json::Value> = counts
+                .into_iter()
+                .map(|(tag, count)| serde_json::json!({ "tag": tag, "count": count }))
+                .collect();
+            Json(serde_json::json!({ "scope": clean_opt(&query.scope), "tags": tags }))
+                .into_response()
+        }
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault tags task", err),
+    }
+}
+
+async fn vault_graph(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<ScopeFilter>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let scope = clean_opt(&query.scope);
+    let res = tokio::task::spawn_blocking(move || {
+        let rows = list_note_index_as(&vault, &caller, scope.as_deref())?;
+        let edges = list_links_as(&vault, &caller, scope.as_deref())?;
+        Ok::<_, SovereignError>((rows, edges))
+    })
+    .await;
+    match res {
+        Ok(Ok((rows, edges))) => {
+            let mut degree: BTreeMap<String, u64> = BTreeMap::new();
+            for edge in &edges {
+                *degree.entry(edge.src.clone()).or_default() += 1;
+                *degree.entry(edge.dst.clone()).or_default() += 1;
+            }
+            let nodes: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "path": row.path,
+                        "kind": row.note_kind,
+                        "scope": row.scope,
+                        "degree": degree.get(&row.path).copied().unwrap_or(0),
+                    })
+                })
+                .collect();
+            let edges: Vec<serde_json::Value> = edges
+                .into_iter()
+                .map(|edge| {
+                    serde_json::json!({
+                        "source": edge.src,
+                        "target": edge.dst,
+                        "kind": edge.kind,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "scope": clean_opt(&query.scope), "nodes": nodes, "edges": edges }))
+                .into_response()
+        }
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault graph task", err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CalendarQuery {
+    #[serde(default)]
+    month: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn vault_calendar(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<CalendarQuery>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let Some(month) = clean_opt(&query.month) else {
+        return api_error(StatusCode::BAD_REQUEST, "month is required (YYYY-MM)");
+    };
+    let scope = clean_opt(&query.scope);
+    let res = tokio::task::spawn_blocking(move || {
+        list_daily_notes_as(&vault, &caller, &month, scope.as_deref()).map(|days| (month, days))
+    })
+    .await;
+    match res {
+        Ok(Ok((month, days))) => {
+            let days: Vec<serde_json::Value> = days
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "date": row.date,
+                        "path": row.path,
+                        "title": row.title,
+                        "anomaly_count": row.anomaly_count,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "month": month, "days": days })).into_response()
+        }
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault calendar task", err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn vault_search(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let q = query.q.as_deref().unwrap_or("").to_owned();
+    let scope = clean_opt(&query.scope);
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    // Note: the query is deliberately not echoed: outsider responses must
+    // carry zero entity bytes, even their own query string.
+    let res = tokio::task::spawn_blocking(move || {
+        search_notes_as(&vault, &caller, &q, scope.as_deref(), limit)
+    })
+    .await;
+    match res {
+        Ok(Ok(hits)) => Json(serde_json::json!({ "hits": hits })).into_response(),
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("vault search task", err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BriefQuery {
+    #[serde(default)]
+    date: Option<String>,
+}
+
+/// Deterministic daily brief, cached per caller + date (built without any
+/// LLM call; the digest run clears the cache).
+async fn inbox_brief(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<BriefQuery>,
+) -> Response {
+    let Some(vault) = vault_handle(&state) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    };
+    let date = clean_opt(&query.date).unwrap_or_else(local_today_ymd);
+    let key = format!("{}|{date}", caller.user_id);
+    if let Ok(cached) = state.brief_cache.lock() {
+        if let Some(hit) = cached.get(&key) {
+            return Json(hit.clone()).into_response();
+        }
+    }
+    let cache = state.brief_cache.clone();
+    let res = tokio::task::spawn_blocking(move || build_brief(&vault, &caller, &date)).await;
+    match res {
+        Ok(Ok(brief)) => {
+            let value = serde_json::to_value(&brief).unwrap_or(serde_json::Value::Null);
+            if let Ok(mut cached) = cache.lock() {
+                cached.insert(key, value.clone());
+            }
+            Json(value).into_response()
+        }
+        Ok(Err(err)) => vault_err(err),
+        Err(err) => blocking_failed("inbox brief task", err),
     }
 }

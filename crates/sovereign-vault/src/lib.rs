@@ -8,6 +8,7 @@ pub mod baselines;
 pub mod caller;
 pub mod connectors;
 pub mod db;
+pub mod digest;
 pub mod discovery;
 pub mod filter;
 pub mod packs;
@@ -16,6 +17,7 @@ pub mod retention;
 pub mod rollup;
 pub mod tables;
 pub mod users;
+pub mod viewer;
 
 pub use access::{authorize_write, DocAccess};
 pub use baselines::{detect_anomalies, Anomaly, AnomalyKind, BaselineQuery};
@@ -25,9 +27,14 @@ pub use connectors::{
     scan_watched_folder_once, FileOutcome, PollReport,
 };
 pub use db::{
-    FactQuery, FactRow, HourlyQuery, HourlyRow, ManifestRow, NewFact, NewManifest, NewNote,
-    NewRecord, NewSeriesPoint, NewSource, NoteRow, RecordQuery, RecordRow, SeriesQuery, SeriesRow,
-    SourceRow, VaultDb,
+    DigestRunRow, FactQuery, FactRow, HourlyQuery, HourlyRow, LinkRow, ManifestRow, NewFact,
+    NewManifest, NewNote, NewRecord, NewSeriesPoint, NewSource, NoteHit, NoteRow, RecordQuery,
+    RecordRow, SeriesQuery, SeriesRow, SourceRow, VaultDb,
+};
+pub use digest::{
+    build_brief, check_numerals, fmt_num, local_today_ymd, past_local_hhmm, run_digest,
+    upsert_fact, validate_digest_scope, Brief, BriefBullet, BriefSection, DigestNarrator,
+    DigestReport,
 };
 pub use discovery::{
     draft_prompt, load_domain, parse_draft_response, profile_source, save_domain, utc_now_stamp,
@@ -53,6 +60,10 @@ pub use tables::{
     Table,
 };
 pub use users::{NewUser, UserRecord, UserStore, RING_USERS_SCHEMA};
+pub use viewer::{
+    list_daily_notes_as, list_digest_runs, list_links_as, list_note_index_as, list_note_tags_as,
+    note_backlinks_as, note_links_as, search_notes_as,
+};
 
 /// Sink for connector/retention audit events. Tests pass `&AuditLog` directly;
 /// the daemon passes a closure over its `AuditStore` (no second ledger handle).
