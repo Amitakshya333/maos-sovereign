@@ -167,6 +167,12 @@ CREATE TABLE IF NOT EXISTS vault_links (
 );
 CREATE INDEX IF NOT EXISTS idx_vault_links_dst
   ON vault_links(dst_path);
+CREATE TABLE IF NOT EXISTS retention_completions (
+  purge_seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at   TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  emitted_at   TEXT
+);
 "#;
 
 /// New source registration (test/setup helper; CW-07 gates this behind admin Caller).
@@ -481,6 +487,10 @@ impl VaultDb {
     /// Register a source row (admin only). Re-registration updates config
     /// columns in place; data, `created_at`, poll stamp, and schema hash
     /// survive (never OR REPLACE: that cascade-deletes the source's rows).
+    /// The access triple (scope/labels/clearance) is immutable while the
+    /// source owns rows: mixed-label points would corrupt hourly buckets
+    /// (`MIN(labels_json)` drops label sets), so relabeling requires purging
+    /// the source data first. Empty sources may be relabeled freely.
     pub fn insert_source(&self, caller: &Caller, spec: &NewSource) -> Result<()> {
         if !caller.is_admin() {
             return Err(SovereignError::PolicyDenied(
@@ -493,7 +503,35 @@ impl VaultDb {
             ));
         }
         let access = DocAccess::new(&spec.scope, spec.labels.clone(), &spec.clearance)?;
+        let new_labels_json = labels_json(&access.labels)?;
         let conn = self.lock_conn()?;
+        let existing: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT scope, labels_json, clearance_level FROM vault_sources WHERE source_id = ?1",
+                params![spec.source_id.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if let Some((scope, labels_json_text, clearance_level)) = existing {
+            if scope != access.scope
+                || labels_json_text != new_labels_json
+                || clearance_level != access.clearance_level
+            {
+                let rows: i64 = conn
+                    .query_row(
+                        "SELECT (SELECT COUNT(*) FROM series_points WHERE source_id = ?1) + (SELECT COUNT(*) FROM records WHERE source_id = ?1) + (SELECT COUNT(*) FROM doc_manifest WHERE source_id = ?1)",
+                        params![spec.source_id.trim()],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err)?;
+                if rows > 0 {
+                    return Err(SovereignError::PolicyDenied(
+                        "source scope/labels/clearance are immutable while rows exist; purge the source data first".into(),
+                    ));
+                }
+            }
+        }
         let now = now_rfc3339();
         conn.execute(
             "INSERT INTO vault_sources (source_id, kind, location, scope, labels_json, clearance_level, retention_days, schema_hash, enabled, last_polled_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', 1, NULL, ?8, ?8) ON CONFLICT(source_id) DO UPDATE SET kind = excluded.kind, location = excluded.location, scope = excluded.scope, labels_json = excluded.labels_json, clearance_level = excluded.clearance_level, retention_days = excluded.retention_days, updated_at = excluded.updated_at",
@@ -502,7 +540,7 @@ impl VaultDb {
                 spec.kind.trim(),
                 spec.location.trim(),
                 access.scope,
-                labels_json(&access.labels)?,
+                new_labels_json,
                 access.clearance_level,
                 spec.retention_days,
                 now,
@@ -1253,6 +1291,44 @@ impl VaultDb {
         expire_manifests_on(&conn, now_rfc3339, source_id)
     }
 
+    /// Retention completions queued but never emitted to the audit ledger,
+    /// oldest first (recoverable completion records).
+    pub fn pending_retention_completions(&self) -> Result<Vec<(i64, serde_json::Value)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT purge_seq, payload_json FROM retention_completions WHERE emitted_at IS NULL ORDER BY purge_seq",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let seq: i64 = r.get(0)?;
+                let payload: String = r.get(1)?;
+                Ok((seq, payload))
+            })
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, payload) = row.map_err(sqlite_err)?;
+            let event: serde_json::Value = serde_json::from_str(&payload).map_err(|e| {
+                SovereignError::Internal(format!("bad retention completion payload: {e}"))
+            })?;
+            out.push((seq, event));
+        }
+        Ok(out)
+    }
+
+    /// Mark a queued retention completion emitted (idempotent).
+    pub fn mark_retention_completion_emitted(&self, purge_seq: i64) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE retention_completions SET emitted_at = ?1 WHERE purge_seq = ?2",
+            params![now_rfc3339(), purge_seq],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
     /// Visible series point count for one source (Caller + lifecycle filtered).
     pub fn count_series(&self, caller: &Caller, source_id: &str) -> Result<u64> {
         self.count_visible(
@@ -1391,6 +1467,8 @@ pub(crate) fn upsert_manifest_on(
         manifest.sha256.trim(),
     );
     let now = now_rfc3339();
+    let retention_until = (chrono::Utc::now() + chrono::Duration::days(retention_days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let existing: Option<String> = conn
         .query_row(
             "SELECT status FROM doc_manifest WHERE doc_id = ?1",
@@ -1404,6 +1482,8 @@ pub(crate) fn upsert_manifest_on(
             return Ok((doc_id, false));
         }
         // Re-activate a deleted/superseded hash; retire the other active row.
+        // The retention window restarts: a stale `retention_until` would let
+        // the next expiry pass purge the reactivated row immediately.
         conn.execute(
             "UPDATE doc_manifest SET status = 'superseded', updated_at = ?1 WHERE source_id = ?2 AND source_path = ?3 AND status = 'active' AND doc_id <> ?4",
             params![
@@ -1415,8 +1495,8 @@ pub(crate) fn upsert_manifest_on(
         )
         .map_err(sqlite_err)?;
         conn.execute(
-            "UPDATE doc_manifest SET status = 'active', updated_at = ?1 WHERE doc_id = ?2",
-            params![now, doc_id],
+            "UPDATE doc_manifest SET status = 'active', retention_until = ?1, updated_at = ?2 WHERE doc_id = ?3",
+            params![retention_until, now, doc_id],
         )
         .map_err(sqlite_err)?;
         return Ok((doc_id, true));
@@ -1426,8 +1506,6 @@ pub(crate) fn upsert_manifest_on(
         params![now, manifest.source_id.trim(), manifest.source_path.trim()],
     )
     .map_err(sqlite_err)?;
-    let retention_until = (chrono::Utc::now() + chrono::Duration::days(retention_days))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     conn.execute(
         "INSERT INTO doc_manifest (doc_id, source_id, source_path, filename, media_type, sha256, size_bytes, scope, labels_json, clearance_level, status, retention_until, ingested_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?12)",
         params![
@@ -1617,6 +1695,21 @@ pub(crate) fn expire_manifests_on(
     conn.execute(&sql, params_from_iter(update_params))
         .map_err(sqlite_err)?;
     Ok(conn.changes())
+}
+
+/// Queue a retention completion payload inside the purge tx; the sequence
+/// keys the audit event so a crash between append and mark stays dedupable.
+pub(crate) fn insert_retention_completion_on(
+    conn: &Connection,
+    created_at: &str,
+    payload_json: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO retention_completions (created_at, payload_json, emitted_at) VALUES (?1, ?2, NULL)",
+        params![created_at, payload_json],
+    )
+    .map_err(sqlite_err)?;
+    Ok(conn.last_insert_rowid())
 }
 
 /// Add `column` to `table` when an older database lacks it (closed inputs only).

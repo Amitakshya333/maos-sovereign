@@ -35,7 +35,9 @@ pub use profile::{
     classify_table, extract_md_headings, profile_files, schema_hash_for, DocEntry, EntityColumn,
     EventColumn, NumericColumn, SourceProfile, TableLayout, TsColumn, PROFILE_SCHEMA_VERSION,
 };
-pub use retention::{apply_retention, apply_retention_now, RetentionReport};
+pub use retention::{
+    apply_retention, apply_retention_now, reconcile_retention_completions, RetentionReport,
+};
 pub use rollup::rebuild_hourly;
 pub use tables::{
     media_type_for_path, normalize_ts, parse_csv_bytes, parse_json_table, parse_ndjson_table,

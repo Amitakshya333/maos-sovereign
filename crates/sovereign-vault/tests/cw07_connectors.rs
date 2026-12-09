@@ -6,8 +6,9 @@
 mod support;
 
 use sovereign_vault::{
-    apply_retention, poll_drop_folder_once, rebuild_hourly, scan_watched_folder_once, Caller,
-    DocAccess, HourlyQuery, NewSeriesPoint, NewSource, RecordQuery, SeriesQuery,
+    apply_retention, poll_drop_folder_once, rebuild_hourly, reconcile_retention_completions,
+    scan_watched_folder_once, Caller, DocAccess, HourlyQuery, NewSeriesPoint, NewSource,
+    RecordQuery, SeriesQuery, VaultDb,
 };
 use support::*;
 
@@ -873,12 +874,14 @@ fn reregistering_source_preserves_data_and_created_at() {
     rebuild_hourly(&db, &caller, Some("src_mfg")).unwrap();
     let before = db.get_source(&caller, "src_mfg").unwrap().expect("source");
 
+    // Same access triple (relabeling with rows present is rejected); the
+    // config columns still update in place.
     let updated = NewSource {
         source_id: "src_mfg".into(),
         kind: "watched_folder".into(),
         location: dir.join("moved").to_string_lossy().into_owned(),
         scope: "manufacturing".into(),
-        labels: vec!["relabeled".into()],
+        labels: Vec::new(),
         clearance: "internal".into(),
         retention_days: 30,
     };
@@ -890,9 +893,265 @@ fn reregistering_source_preserves_data_and_created_at() {
     assert_eq!(db.count_manifest(&caller, "src_mfg", None).unwrap(), 4);
     let after = db.get_source(&caller, "src_mfg").unwrap().expect("source");
     assert_eq!(after.retention_days, 30);
-    assert_eq!(after.labels, vec!["relabeled".to_owned()]);
+    assert!(after.labels.is_empty());
     assert_eq!(after.created_at, before.created_at);
     assert_eq!(after.last_polled_at, before.last_polled_at);
     assert_eq!(after.schema_hash, before.schema_hash);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// R2-F1: a failed completion audit never loses the purge record: the purge
+/// commits, the completion stays pending, and reconcile emits it exactly once.
+#[test]
+fn retention_completion_audit_failure_recovers_pending_record() {
+    let root = fresh_dir("retention_completion_recover");
+    let dir = root.join("mfg");
+    copy_fixture_set("manufacturing", &dir);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    scan_watched_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &watched_source("src_mfg", &dir, "manufacturing"),
+    )
+    .unwrap();
+    rebuild_hourly(&db, &caller, Some("src_mfg")).unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339("2028-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    // Ledger accepts `started` but fails the completion write.
+    let fail_completion = |event: serde_json::Value| -> sovereign_types::Result<()> {
+        if event.get("kind").and_then(|v| v.as_str()) == Some("retention_purge") {
+            return Err(sovereign_types::SovereignError::Io(
+                "completion ledger down".into(),
+            ));
+        }
+        Ok(())
+    };
+    // Committed purge + pending completion, NOT an error with a missing record.
+    let report =
+        apply_retention(&db, &caller, Some(&fail_completion), Some("src_mfg"), now).unwrap();
+    assert!(report.completion_pending);
+    assert_eq!(report.deleted_series, 1440);
+    assert_eq!(db.count_series(&caller, "src_mfg").unwrap(), 0);
+    // Recover with the real ledger: exactly one completion, with run-1 counts.
+    assert_eq!(
+        reconcile_retention_completions(&db, &caller, &audit).unwrap(),
+        1
+    );
+    let completions: Vec<_> = audit
+        .events_since(0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event.get("kind").and_then(|v| v.as_str()) == Some("retention_purge"))
+        .collect();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0]
+            .event
+            .get("deleted_series")
+            .and_then(|v| v.as_u64()),
+        Some(1440)
+    );
+    assert!(completions[0]
+        .event
+        .get("purge_seq")
+        .and_then(|v| v.as_i64())
+        .is_some());
+    // Reconcile is idempotent.
+    assert_eq!(
+        reconcile_retention_completions(&db, &caller, &audit).unwrap(),
+        0
+    );
+    assert!(audit.verify().unwrap().ok);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// R2-F2: reactivating a previously expired hash refreshes `retention_until`
+/// so the next expiry pass does not immediately purge it again.
+#[test]
+fn reactivated_manifest_gets_fresh_retention_window() {
+    let root = fresh_dir("reactivate_retention");
+    let drop = root.join("drop");
+    std::fs::create_dir_all(&drop).unwrap();
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    let mut source = drop_source("src_rret", &drop, "manufacturing");
+    source.retention_days = 30;
+    let file = drop.join("data.csv");
+    let v1 = "timestamp,entity_id,reading\n2026-03-01T00:00:05Z,E-01,10.0\n";
+    let v2 = "timestamp,entity_id,reading\n2026-03-01T00:00:05Z,E-01,20.0\n";
+    std::fs::write(&file, v1).unwrap();
+    poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    let until_v1 = db
+        .list_manifest_as(&caller, Some("src_rret"), Some("active"))
+        .unwrap()
+        .pop()
+        .expect("active v1")
+        .retention_until
+        .expect("retention_until");
+    // Expire v1 while active, then ingest v2.
+    let far = chrono::DateTime::parse_from_rfc3339("2028-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    apply_retention(&db, &caller, Some(&audit), Some("src_rret"), far).unwrap();
+    assert_eq!(
+        db.count_manifest(&caller, "src_rret", Some("deleted"))
+            .unwrap(),
+        1
+    );
+    std::fs::rename(drop.join("done").join("data.csv"), &file).unwrap();
+    std::fs::write(&file, v2).unwrap();
+    poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    // Widen the window, then revert to v1 bytes: deleted v1 re-activates.
+    source.retention_days = 120;
+    db.insert_source(&caller, &source).unwrap();
+    std::fs::rename(drop.join("done").join("data.csv"), &file).unwrap();
+    std::fs::write(&file, v1).unwrap();
+    let repoll = poll_drop_folder_once(&db, &caller, Some(&audit), &source, &drop).unwrap();
+    assert_eq!(repoll.ingested, 1);
+    let active = db
+        .list_manifest_as(&caller, Some("src_rret"), Some("active"))
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    let until_v2 = active[0].retention_until.clone().expect("retention_until");
+    let parse = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    assert!(
+        (parse(&until_v2) - parse(&until_v1)) > chrono::Duration::days(89),
+        "reactivation must refresh retention_until ({until_v1} -> {until_v2})"
+    );
+    // An expiry pass inside the fresh window keeps the reactivated row
+    // (the stale window would already have expired).
+    let soon = chrono::Utc::now() + chrono::Duration::days(45);
+    apply_retention(&db, &caller, Some(&audit), Some("src_rret"), soon).unwrap();
+    assert_eq!(
+        db.count_manifest(&caller, "src_rret", Some("active"))
+            .unwrap(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// R2-F3: scope/label/clearance mutation is rejected while a source has rows
+/// (mixed-label hourly buckets would leak across label sets); empty sources
+/// may be relabeled and non-access config still updates.
+#[test]
+fn source_access_labels_immutable_while_rows_exist() {
+    let root = fresh_dir("source_labels_locked");
+    let dir = root.join("mfg");
+    copy_fixture_set("manufacturing", &dir);
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    scan_watched_folder_once(
+        &db,
+        &caller,
+        Some(&audit),
+        &watched_source("src_mfg", &dir, "manufacturing"),
+    )
+    .unwrap();
+    // Label mutation rejected; data and labels intact.
+    let mut relabeled = watched_source("src_mfg", &dir, "manufacturing");
+    relabeled.labels = vec!["relabeled".into()];
+    let err = db.insert_source(&caller, &relabeled).unwrap_err();
+    assert!(
+        matches!(err, sovereign_types::SovereignError::PolicyDenied(_)),
+        "want PolicyDenied, got {err:?}"
+    );
+    // Scope and clearance mutation rejected too.
+    let rescoped = watched_source("src_mfg", &dir, "other_scope");
+    assert!(db.insert_source(&caller, &rescoped).is_err());
+    let mut recleared = watched_source("src_mfg", &dir, "manufacturing");
+    recleared.clearance = "restricted".into();
+    assert!(db.insert_source(&caller, &recleared).is_err());
+    assert_eq!(db.count_series(&caller, "src_mfg").unwrap(), 1440);
+    let row = db.get_source(&caller, "src_mfg").unwrap().expect("source");
+    assert!(row.labels.is_empty());
+    // Empty sources may still be relabeled (nothing to leak).
+    db.insert_source(&caller, &watched_source("src_empty", &dir, "manufacturing"))
+        .unwrap();
+    let mut fresh = watched_source("src_empty", &dir, "manufacturing");
+    fresh.labels = vec!["fresh".into()];
+    db.insert_source(&caller, &fresh).unwrap();
+    let empty = db
+        .get_source(&caller, "src_empty")
+        .unwrap()
+        .expect("source");
+    assert_eq!(empty.labels, vec!["fresh".to_owned()]);
+    // Non-access config updates still work with data present.
+    let mut cfg = watched_source("src_mfg", &dir, "manufacturing");
+    cfg.retention_days = 30;
+    db.insert_source(&caller, &cfg).unwrap();
+    assert_eq!(
+        db.get_source(&caller, "src_mfg")
+            .unwrap()
+            .expect("source")
+            .retention_days,
+        30
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// R2-F4: databases created before the profile access columns open cleanly
+/// (idempotent PRAGMA + ALTER migration) and store/read profiles.
+#[test]
+fn open_migrates_legacy_source_profiles_columns() {
+    let root = fresh_dir("profiles_migration");
+    let db_path = root.join("vault/raw.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    // 69f0027-era table: five columns, no access triple, one legacy row.
+    {
+        let legacy = rusqlite::Connection::open(&db_path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE source_profiles (profile_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, schema_hash TEXT NOT NULL, profile_json TEXT NOT NULL, profiled_at TEXT NOT NULL); INSERT INTO source_profiles (profile_id, source_id, schema_hash, profile_json, profiled_at) VALUES ('prf_legacy', 'src_old', 'deadbeef', '{}', '2026-01-01T00:00:00Z')",
+            )
+            .unwrap();
+    }
+    let column_names = |path: &std::path::Path| -> Vec<String> {
+        let probe = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = probe
+            .prepare("SELECT name FROM pragma_table_info('source_profiles')")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<String>, _>>()
+            .unwrap()
+    };
+    assert_eq!(column_names(&db_path).len(), 5);
+    let db = VaultDb::open(&db_path).unwrap();
+    let after = column_names(&db_path);
+    for col in ["scope", "labels_json", "clearance_level"] {
+        assert!(
+            after.iter().any(|c| c == col),
+            "missing migrated column {col}"
+        );
+    }
+    // Functional roundtrip on the migrated table (legacy row stays invisible).
+    let caller = admin();
+    let dir = root.join("mfg");
+    std::fs::create_dir_all(&dir).unwrap();
+    db.insert_source(&caller, &watched_source("src_mig", &dir, "manufacturing"))
+        .unwrap();
+    let id = db
+        .store_profile(&caller, "src_mig", "{}", "abc123")
+        .unwrap();
+    let latest = db
+        .get_latest_profile(&caller, "src_mig")
+        .unwrap()
+        .expect("profile");
+    assert_eq!(latest.0, id);
+    assert_eq!(latest.1, "abc123");
+    // Reopen is idempotent.
+    drop(db);
+    let db2 = VaultDb::open(&db_path).unwrap();
+    assert!(db2
+        .get_latest_profile(&caller, "src_mig")
+        .unwrap()
+        .is_some());
     let _ = std::fs::remove_dir_all(&root);
 }
