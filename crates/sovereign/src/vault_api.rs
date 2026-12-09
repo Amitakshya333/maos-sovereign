@@ -1040,6 +1040,7 @@ async fn vault_graph(
                 .map(|row| {
                     serde_json::json!({
                         "path": row.path,
+                        "title": row.title,
                         "kind": row.note_kind,
                         "scope": row.scope,
                         "degree": degree.get(&row.path).copied().unwrap_or(0),

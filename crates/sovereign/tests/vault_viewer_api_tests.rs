@@ -282,6 +282,16 @@ async fn viewer_endpoints_serve_contract_shapes() {
         .await
         .unwrap();
     assert!(!graph["nodes"].as_array().unwrap().is_empty());
+    assert!(graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| !n["title"].as_str().unwrap_or("").trim().is_empty()));
+    assert!(graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["kind"] != "daily" && !n["title"].as_str().unwrap_or("").trim().is_empty()));
     assert!(graph["edges"]
         .as_array()
         .unwrap()
