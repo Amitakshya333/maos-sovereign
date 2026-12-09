@@ -54,14 +54,16 @@ interface ForceEdge extends SimulationLinkDatum<ForceNode> {
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function formatGraphNodeLabel(node: VaultGraphNode): string {
+  const id = node.id || node.path || '';
+  const rawLabel = node.label || node.title || id.split('/').pop()?.replace(/\.md$/, '') || id;
   if (node.kind === 'daily') {
-    const m = /(\d{4})-(\d{2})-(\d{2})/.exec(`${node.id} ${node.label}`);
+    const m = /(\d{4})-(\d{2})-(\d{2})/.exec(`${id} ${rawLabel}`);
     if (m) {
       const monthName = SHORT_MONTHS[Number(m[2]) - 1] ?? m[2];
       return `Daily · ${monthName} ${m[3]}`;
     }
   }
-  return node.label.length > 22 ? `${node.label.slice(0, 20)}…` : node.label;
+  return rawLabel.length > 22 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
 }
 
 function VaultForceGraph({
@@ -77,11 +79,17 @@ function VaultForceGraph({
 }) {
   const layout = useMemo(() => {
     if (nodes.length === 0) return { simNodes: [] as ForceNode[], simEdges: [] as ForceEdge[] };
-    const simNodes: ForceNode[] = nodes.map((n, i) => ({
-      ...n,
-      x: 360 + Math.cos(i * 1.4) * 180,
-      y: 210 + Math.sin(i * 1.4) * 140,
-    }));
+    const simNodes: ForceNode[] = nodes.map((n, i) => {
+      const id = n.id || n.path || '';
+      const label = n.label || n.title || id.split('/').pop()?.replace(/\.md$/, '') || id;
+      return {
+        ...n,
+        id,
+        label,
+        x: 360 + Math.cos(i * 1.4) * 180,
+        y: 210 + Math.sin(i * 1.4) * 140,
+      };
+    });
     const nodeIds = new Set(simNodes.map((n) => n.id));
     const simEdges: ForceEdge[] = edges
       .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
@@ -261,7 +269,54 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
     [treeScopes],
   );
 
+  const nodeMetaByPath = useMemo(() => {
+    const map = new Map<string, { title: string; tags: string[] }>();
+    for (const group of treeScopes) {
+      for (const n of group.nodes) {
+        map.set(n.path, {
+          title: n.title || n.name || n.path.split('/').pop() || n.path,
+          tags: n.tags ?? [],
+        });
+      }
+    }
+    return map;
+  }, [treeScopes]);
+
+  const normalizedGraphNodes = useMemo(
+    () =>
+      graphData.nodes.map((n) => {
+        const id = n.path || n.id || '';
+        const label =
+          n.label ||
+          n.title ||
+          nodeMetaByPath.get(id)?.title ||
+          id.split('/').pop()?.replace(/\.md$/, '') ||
+          id;
+        return { ...n, id, label };
+      }),
+    [graphData.nodes, nodeMetaByPath],
+  );
+
+  const selectedTagNotes = useMemo(() => {
+    if (!selectedTag) return [] as Array<{ path: string; title: string }>;
+    const row = tags.find((t) => t.tag === selectedTag);
+    if (row?.notes && row.notes.length > 0) {
+      return row.notes.map((p) => ({
+        path: p,
+        title: nodeMetaByPath.get(p)?.title || p,
+      }));
+    }
+    const out: Array<{ path: string; title: string }> = [];
+    for (const [p, meta] of nodeMetaByPath.entries()) {
+      if (meta.tags.includes(selectedTag)) {
+        out.push({ path: p, title: meta.title });
+      }
+    }
+    return out;
+  }, [selectedTag, tags, nodeMetaByPath]);
+
   const activeNoteTitle =
+    activeNote?.title ||
     (typeof activeNote?.frontmatter?.title === 'string' && activeNote.frontmatter.title) ||
     activeNote?.path.split('/').pop() ||
     'Note';
@@ -318,7 +373,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
                       data-testid={`vault-node-${node.path}`}
                     >
                       <span className="cw-vault-node-kind">{node.kind}</span>
-                      <span className="cw-vault-node-name">{node.name}</span>
+                      <span className="cw-vault-node-name">{node.title || node.name}</span>
                     </button>
                   ))}
                 </div>
@@ -377,14 +432,14 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
               </div>
               {selectedTag && (
                 <div className="cw-mem-list">
-                  {(tags.find((t) => t.tag === selectedTag)?.notes ?? []).map((p) => (
+                  {selectedTagNotes.map((n) => (
                     <button
-                      key={p}
+                      key={n.path}
                       type="button"
-                      className={`cw-nav-item ${activeNote?.path === p ? 'active' : ''}`}
-                      onClick={() => void openNote(p)}
+                      className={`cw-nav-item ${activeNote?.path === n.path ? 'active' : ''}`}
+                      onClick={() => void openNote(n.path)}
                     >
-                      <span className="cw-vault-node-name">{p}</span>
+                      <span className="cw-vault-node-name">{n.title}</span>
                     </button>
                   ))}
                 </div>
@@ -475,7 +530,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
         {centerMode === 'graph' ? (
           <div className="cw-vault-body">
             <VaultForceGraph
-              nodes={graphData.nodes}
+              nodes={normalizedGraphNodes}
               edges={graphData.edges}
               activePath={activeNote?.path ?? null}
               onSelectNode={(p) => void openNote(p)}

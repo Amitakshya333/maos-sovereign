@@ -30,6 +30,42 @@ export interface MemoryViewProps {
   onBack?: () => void;
 }
 
+function parseJsonObject(raw?: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatJournalSummary(entry: MemoryJournalEntry): string {
+  if (entry.summary && entry.summary.trim()) return entry.summary;
+  const afterObj = parseJsonObject(entry.after_json);
+  const beforeObj = parseJsonObject(entry.before_json);
+  const value =
+    (typeof afterObj?.value === 'string' && afterObj.value) ||
+    (typeof beforeObj?.value === 'string' && beforeObj.value) ||
+    '';
+  const key =
+    entry.item_key ||
+    (typeof afterObj?.key === 'string' && afterObj.key) ||
+    (typeof beforeObj?.key === 'string' && beforeObj.key) ||
+    'memory';
+  const verb =
+    entry.op === 'add'
+      ? 'Added'
+      : entry.op === 'update'
+        ? 'Updated'
+        : entry.op === 'delete'
+          ? 'Removed'
+          : entry.op === 'undo'
+            ? 'Reverted'
+            : entry.op;
+  return value ? `${verb} (${key}): ${value}` : `${verb} ${key}`;
+}
+
 export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) => {
   const [agents, setAgents] = useState<RingAgentInfo[]>([]);
   const [domain, setDomain] = useState<DomainModel | null>(null);
@@ -145,7 +181,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
         target: isAboutMe ? 'about_me' : 'coworker',
         bot_id: isAboutMe ? undefined : activeCoworker.id,
         kind: isAboutMe ? 'preference' : 'fact',
-        key: 'note',
+        key: `note_${Date.now().toString(36)}`,
         value: val,
         ...(isAboutMe ? {} : { inclusion: addInclusion }),
       });
@@ -160,18 +196,25 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     }
   };
 
-  const handleSaveEdit = async (id: string | number) => {
+  const handleSaveEdit = async (id: string | number, profileItemArg?: ProfileEntry) => {
     const val = editValue.trim();
     if (!val) return;
     setErrorMsg(null);
     try {
-      const res = await patchMemoryV2(id, {
-        value: val,
-        target: isAboutMe ? 'about_me' : 'coworker',
-        ...(isAboutMe ? {} : { bot_id: activeCoworker.id }),
-      });
+      const res = isAboutMe
+        ? await addMemoryV2({
+            target: 'about_me',
+            kind: profileItemArg?.category || 'preference',
+            key: profileItemArg?.key || `note_${String(id)}`,
+            value: val,
+          })
+        : await patchMemoryV2(id, {
+            value: val,
+            target: 'coworker',
+            bot_id: activeCoworker.id,
+          });
       setEditingId(null);
-      showUndoToast(`Updated memory`, res.journal_id);
+      showUndoToast('Updated memory', res.journal_id);
       await loadMemory(scope);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not update memory.');
@@ -182,7 +225,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     const nextMode: MemoryInclusion = item.inclusion === 'always' ? 'relevant' : 'always';
     setErrorMsg(null);
     try {
-      const res = await patchMemoryV2(item.id, { inclusion: nextMode, target: 'coworker' });
+      const res = await patchMemoryV2(item.id, {
+        inclusion: nextMode,
+        target: 'coworker',
+        bot_id: activeCoworker.id,
+      });
       showUndoToast(
         nextMode === 'always' ? 'Moved to Always used' : 'Moved to Used when relevant',
         res.journal_id,
@@ -214,7 +261,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     try {
       const target = isAboutMe ? 'about_me' : 'coworker';
       const botId = isAboutMe ? undefined : activeCoworker.id;
-      const res = await clearMemoryV2(target, botId);
+      const ids = isAboutMe
+        ? aboutMeItems.map((i) => i.id)
+        : [...alwaysItems, ...relevantItems].map((i) => i.id);
+      const res = await clearMemoryV2(target, botId, ids);
       setClearConfirm(false);
       setMoreOpen(false);
       if (res.journal_id) {
@@ -650,7 +700,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
                     {journal.map((entry) => (
                       <div key={entry.journal_id} className="cw-mem-row" data-testid={`journal-row-${entry.journal_id}`}>
                         <div className="cw-mem-row-body">
-                          <div className="cw-mem-val">{entry.summary}</div>
+                          <div className="cw-mem-val">{formatJournalSummary(entry)}</div>
                           {entry.quote && <div className="cw-mem-quote">“{entry.quote}”</div>}
                           <div className="cw-mem-quote">
                             {entry.op} · {formatRelativeTime(entry.created_at)}

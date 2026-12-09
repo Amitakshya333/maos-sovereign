@@ -552,14 +552,20 @@ const COWORKER_MEMORY_V2 = [
 const MEMORY_JOURNAL_V2 = [
   {
     journal_id: 'mj_seed_1',
-    target: 'coworker',
+    target_kind: 'memory',
     bot_id: 'analyst',
+    item_key: 'table_format',
     op: 'add',
-    summary: 'Remembered: Present budget comparisons in a compact Markdown table with delta %.',
-    quote: 'Always show a delta % column next to budget variance.',
-    item_id: 'mem_1',
+    before_json: null,
+    after_json: JSON.stringify({
+      key: 'table_format',
+      value: 'Present budget comparisons in a compact Markdown table with delta %.',
+    }),
+    source_run_id: null,
+    tainted: false,
     undone: false,
     created_at: new Date(Date.now() - 45 * 60_000).toISOString(),
+    undone_at: null,
     snapshot: null,
   },
 ];
@@ -2582,6 +2588,33 @@ const server = http.createServer(async (req, res) => {
     const stats = computeMemoryStats(botId);
 
     if (target === 'about_me') {
+      const existing = ABOUT_ME_V2.find((m) => m.category === kind && m.key === key);
+      if (existing) {
+        const delta = value.length - existing.value.length;
+        if (stats.about_me_chars + delta > ABOUT_ME_CAP) {
+          return sendJson(res, 409, { error: `memory_full: About me limit is ${ABOUT_ME_CAP} characters` });
+        }
+        const prev = { ...existing };
+        existing.value = value;
+        existing.updated_at = new Date().toISOString();
+        const journal_id = `mj_${ringHex(5)}`;
+        MEMORY_JOURNAL_V2.unshift({
+          journal_id,
+          target_kind: 'profile',
+          bot_id: null,
+          item_key: existing.key,
+          op: 'update',
+          before_json: JSON.stringify({ key: prev.key, value: prev.value }),
+          after_json: JSON.stringify({ key: existing.key, value: existing.value }),
+          source_run_id: null,
+          tainted: false,
+          undone: false,
+          created_at: new Date().toISOString(),
+          undone_at: null,
+          snapshot: { action: 'update', target: 'about_me', prev },
+        });
+        return sendJson(res, 200, { item: existing, journal_id });
+      }
       if (stats.about_me_chars + value.length > ABOUT_ME_CAP) {
         return sendJson(res, 409, { error: `memory_full: About me limit is ${ABOUT_ME_CAP} characters` });
       }
@@ -2600,14 +2633,17 @@ const server = http.createServer(async (req, res) => {
       const journal_id = `mj_${ringHex(5)}`;
       MEMORY_JOURNAL_V2.unshift({
         journal_id,
-        target: 'about_me',
+        target_kind: 'profile',
         bot_id: null,
+        item_key: key,
         op: 'add',
-        summary: `Remembered: ${value.slice(0, 64)}`,
-        quote: body.quote ?? null,
-        item_id: String(id),
+        before_json: null,
+        after_json: JSON.stringify({ key, value }),
+        source_run_id: null,
+        tainted: false,
         undone: false,
         created_at: new Date().toISOString(),
+        undone_at: null,
         snapshot: { action: 'add', target: 'about_me', id },
       });
       return sendJson(res, 201, { item, journal_id });
@@ -2634,14 +2670,17 @@ const server = http.createServer(async (req, res) => {
     const journal_id = `mj_${ringHex(5)}`;
     MEMORY_JOURNAL_V2.unshift({
       journal_id,
-      target: 'coworker',
+      target_kind: 'memory',
       bot_id: botId,
+      item_key: key,
       op: 'add',
-      summary: `Remembered: ${value.slice(0, 64)}`,
-      quote: body.quote ?? null,
-      item_id: id,
+      before_json: null,
+      after_json: JSON.stringify({ key, value }),
+      source_run_id: null,
+      tainted: false,
       undone: false,
       created_at: new Date().toISOString(),
+      undone_at: null,
       snapshot: { action: 'add', target: 'coworker', id },
     });
     return sendJson(res, 201, { item, journal_id });
@@ -2690,6 +2729,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       jEntry.undone = true;
+      jEntry.undone_at = new Date().toISOString();
       return sendJson(res, 200, { undone: true, journal_id: jid });
     }
     if (RING_UNDONE.has(jid)) {
@@ -2767,14 +2807,17 @@ const server = http.createServer(async (req, res) => {
       const journal_id = `mj_${ringHex(5)}`;
       MEMORY_JOURNAL_V2.unshift({
         journal_id,
-        target: 'coworker',
+        target_kind: 'memory',
         bot_id: cwItem.bot_id,
+        item_key: cwItem.key,
         op: 'update',
-        summary: `Updated memory: ${cwItem.value.slice(0, 60)}`,
-        quote: null,
-        item_id: cwItem.id,
+        before_json: JSON.stringify({ key: prev.key, value: prev.value }),
+        after_json: JSON.stringify({ key: cwItem.key, value: cwItem.value }),
+        source_run_id: null,
+        tainted: false,
         undone: false,
         created_at: new Date().toISOString(),
+        undone_at: null,
         snapshot: { action: 'update', target: 'coworker', prev },
       });
       return sendJson(res, 200, { item: cwItem, journal_id });
@@ -2820,14 +2863,17 @@ const server = http.createServer(async (req, res) => {
       const journal_id = `mj_${ringHex(5)}`;
       MEMORY_JOURNAL_V2.unshift({
         journal_id,
-        target: 'about_me',
+        target_kind: 'profile',
         bot_id: null,
+        item_key: removed.key,
         op: 'delete',
-        summary: `Removed profile note: ${removed.value.slice(0, 60)}`,
-        quote: null,
-        item_id: String(removed.id),
+        before_json: JSON.stringify({ key: removed.key, value: removed.value }),
+        after_json: null,
+        source_run_id: null,
+        tainted: false,
         undone: false,
         created_at: new Date().toISOString(),
+        undone_at: null,
         snapshot: { action: 'delete', target: 'about_me', prev: removed },
       });
       return sendJson(res, 200, { deleted: true, journal_id });
@@ -2838,14 +2884,17 @@ const server = http.createServer(async (req, res) => {
     const journal_id = `mj_${ringHex(5)}`;
     MEMORY_JOURNAL_V2.unshift({
       journal_id,
-      target: 'coworker',
+      target_kind: 'memory',
       bot_id: removed.bot_id,
+      item_key: removed.key,
       op: 'delete',
-      summary: `Removed memory: ${removed.value.slice(0, 60)}`,
-      quote: null,
-      item_id: removed.id,
+      before_json: JSON.stringify({ key: removed.key, value: removed.value }),
+      after_json: null,
+      source_run_id: null,
+      tainted: false,
       undone: false,
       created_at: new Date().toISOString(),
+      undone_at: null,
       snapshot: { action: 'delete', target: 'coworker', prev: removed },
     });
     return sendJson(res, 200, { deleted: true, journal_id });
@@ -3056,9 +3105,12 @@ const server = http.createServer(async (req, res) => {
       if (!byScope.has(n.scope)) byScope.set(n.scope, []);
       byScope.get(n.scope).push({
         path: n.path,
-        name: n.path.split('/').pop(),
         kind: n.kind,
-        updated_at: new Date().toISOString(),
+        name: n.path.split('/').pop(),
+        title: n.title,
+        date: n.date ?? null,
+        tags: n.tags ?? [],
+        anomaly_count: n.anomaly_count ?? 0,
       });
     }
     return sendJson(res, 200, {
@@ -3073,18 +3125,18 @@ const server = http.createServer(async (req, res) => {
     const note = visible.find((n) => n.path === notePath);
     if (!note) return sendJson(res, 404, { error: 'note_not_found' });
     const links = extractWikiLinks(note.content_md).filter((p) => visible.some((v) => v.path === p));
-    const backlinks = visible
-      .filter((other) => other.path !== note.path && extractWikiLinks(other.content_md).includes(note.path))
-      .map((other) => other.path);
     return sendJson(res, 200, {
       path: note.path,
       scope: note.scope,
-      frontmatter: { title: note.title, kind: note.kind, clearance: note.clearance, date: note.date },
+      title: note.title,
+      kind: note.kind,
+      date: note.date ?? null,
+      tags: note.tags,
+      anomaly_count: note.anomaly_count ?? 0,
+      sha256: crypto.createHash('sha256').update(note.content_md).digest('hex'),
       content_md: note.content_md,
       links,
-      backlinks,
-      tags: note.tags,
-      sha256: crypto.createHash('sha256').update(note.content_md).digest('hex'),
+      frontmatter: { title: note.title, kind: note.kind, date: note.date ?? null },
     });
   }
 
@@ -3108,12 +3160,12 @@ const server = http.createServer(async (req, res) => {
     const tagMap = new Map();
     for (const n of visible) {
       for (const t of n.tags) {
-        if (!tagMap.has(t)) tagMap.set(t, []);
-        tagMap.get(t).push(n.path);
+        tagMap.set(t, (tagMap.get(t) ?? 0) + 1);
       }
     }
     return sendJson(res, 200, {
-      tags: [...tagMap.entries()].map(([tag, notes]) => ({ tag, count: notes.length, notes })),
+      scope: scopeFilter || null,
+      tags: [...tagMap.entries()].map(([tag, count]) => ({ tag, count })),
     });
   }
 
@@ -3135,10 +3187,9 @@ const server = http.createServer(async (req, res) => {
     }
     return sendJson(res, 200, {
       nodes: visible.map((n) => ({
-        id: n.path,
-        label: n.title,
-        scope: n.scope,
+        path: n.path,
         kind: n.kind,
+        scope: n.scope,
         degree: degreeMap.get(n.path) ?? 0,
       })),
       edges,
@@ -3152,7 +3203,7 @@ const server = http.createServer(async (req, res) => {
     const visible = visibleVaultNotes(clearance, scopeFilter);
     const days = visible
       .filter((n) => n.kind === 'daily' && n.date && n.date.startsWith(month))
-      .map((n) => ({ date: n.date, path: n.path, scope: n.scope, anomaly_count: n.anomaly_count ?? 0 }));
+      .map((n) => ({ date: n.date, path: n.path, title: n.title, anomaly_count: n.anomaly_count ?? 0 }));
     return sendJson(res, 200, { month, days });
   }
 
@@ -3166,9 +3217,8 @@ const server = http.createServer(async (req, res) => {
       .filter((n) => !q || n.title.toLowerCase().includes(q) || n.content_md.toLowerCase().includes(q) || n.tags.some((t) => t.includes(q)))
       .slice(0, limit)
       .map((n, idx) => ({
-        doc_id: `vn_${idx}`,
-        title: n.title,
         path: n.path,
+        title: n.title,
         scope: n.scope,
         snippet: n.content_md.split('\n').find((l) => l.trim() && !l.startsWith('#')) ?? n.title,
         score: 0.9 - idx * 0.05,
@@ -3178,8 +3228,11 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && path === '/api/vault/digest/run') {
     const body = await readJsonBody(req).catch(() => ({}));
+    if (!body.date || typeof body.date !== 'string') {
+      return sendJson(res, 422, { error: 'missing field: date' });
+    }
     const scope = body.scope || 'operations';
-    const date = body.date || TODAY_DATE;
+    const date = body.date;
     return sendJson(res, 200, { digests_written: 1, notes: [`${scope}/daily/${date}.md`] });
   }
 
