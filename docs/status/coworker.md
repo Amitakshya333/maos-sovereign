@@ -27,7 +27,7 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-10 | platform | 4 | CW-09 | merged (`cw-10-digest-kb-vault-viewer` `74610f8`) | f7110a8 (74610f8) |
 | CW-11 | core | 4 | CW-08, CW-10 | merged (`cw-11-company-tools-group-acl` `cd035df`; executed by `wH:pE`) | f2877e7 (cd035df) |
 | CW-12 | ui | 4 | CW-06, CW-09, CW-10 | merged (`cw-12-vault-routines-onboarding` `9f1df6b` + live wiring `a006efd`) | `a006efd` |
-| CW-13 | lead | 5 | CW-11, CW-12 | in_progress (`cw-13-eval-demo`, `lead` in `C:\maos-sovereign-wt\lead`) | — |
+| CW-13 | lead | 5 | CW-11, CW-12 | merged (`cw-13-eval-demo` `10dff4c`, `DEMO.md` polish `e1530ac`) | 2e69ad4 (10dff4c) |
 
 ## Ownership Exceptions & Rulings (Claude)
 - **`CW-02` (`crates/sovereign/src/bots.rs`):** Core granted edit rights for `CW-02` only to add additive `#[serde(default)]` coworker fields (`persona`, `greeting`, `memory_cap_chars`, `avatar_color`, `avatar_glyph`).
