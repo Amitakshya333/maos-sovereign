@@ -3420,6 +3420,11 @@ impl RingRuntime {
                         tool_deps: self.tool_deps.as_deref(),
                         allow_vision: step_agent == "inspector",
                     };
+                    let active_step_bot = if step_agent.trim().is_empty() {
+                        "lead".to_owned()
+                    } else {
+                        step_agent.trim().to_owned()
+                    };
                     let mut tool_ctx = ToolRunCtx {
                         host: self.host.as_ref(),
                         roots: &self.roots,
@@ -3430,6 +3435,7 @@ impl RingRuntime {
                         step_id: &step_id,
                         user_id: &req.user_id,
                         has_content_taint,
+                        bot_id: Some(active_step_bot),
                     };
                     let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<Value>();
                     let run_llm = self.llm_for_run(run_id);
@@ -4401,6 +4407,11 @@ impl RingRuntime {
                         PreparedAction::EmailSend { .. } | PreparedAction::RunControl { .. } => 0,
                     };
 
+                    let active_step_bot = if step_agent.trim().is_empty() {
+                        "lead".to_owned()
+                    } else {
+                        step_agent.trim().to_owned()
+                    };
                     let mut tool_ctx = ToolRunCtx {
                         host: self.host.as_ref(),
                         roots: &self.roots,
@@ -4414,6 +4425,7 @@ impl RingRuntime {
                             .taint
                             .iter()
                             .any(|t| t.level == TaintLevel::Content),
+                        bot_id: Some(active_step_bot),
                     };
                     let mut excluded_before_apply = !exclude_ops.is_empty();
                     let applied_val = match apply_with_artifacts(
@@ -4617,13 +4629,18 @@ impl RingRuntime {
                             .and_then(|v| v.as_str())
                             .map(str::to_owned)
                             .unwrap_or_else(|| generate_prefixed_id("mj_", 12));
+                        let active_step_bot = if step_agent.trim().is_empty() {
+                            "lead"
+                        } else {
+                            step_agent.trim()
+                        };
                         self.emit_persisted(
                             run_id,
                             "memory_changed",
                             json!({
                                 "run_id": run_id,
                                 "user_id": &req.user_id,
-                                "bot_id": Value::Null,
+                                "bot_id": active_step_bot,
                                 "op": "add",
                                 "line": line,
                                 "journal_id": journal_id,
@@ -4788,6 +4805,7 @@ impl RingRuntime {
                 step_id,
                 user_id,
                 has_content_taint,
+                bot_id: Some("lead".to_owned()),
             };
             if let PreviewOutcome::Result { value, taint_added } =
                 preview("search_files", per_args, &mut tool_ctx).await?
@@ -7544,6 +7562,7 @@ impl RingRuntime {
                                 has_content_taint: child_taint
                                     .iter()
                                     .any(|t| t.level == TaintLevel::Content),
+                                bot_id: Some(bot_id.to_owned()),
                             };
                             let run_llm = self.llm_for_run(run_id);
                             let mut ext_ctx = ExtractRunCtx {

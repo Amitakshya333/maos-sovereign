@@ -13,12 +13,17 @@ use sovereign::server::{
     build_app_state, build_router, generate_session_token, resolve_caller_from_token, AppState,
 };
 use sovereign::services::{build_app_services, workstation_user_id};
-use sovereign_agent::ring::UpsertThreadDocInput;
+use sovereign_agent::ring::{AutoApprove, RunMode, RunRow, RunStatus, UpsertThreadDocInput};
+use sovereign_agent::AgentLlm;
 use sovereign_kb::vault::{NewUser, UserStore};
+use sovereign_llm::{CompletionOptions, CompletionResponse};
+use sovereign_types::{ChatMessage, ModelRole, Result as SovResult};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -41,6 +46,13 @@ impl Drop for ApiTestServer {
 }
 
 async fn spawn_cw05_server(label: &str) -> ApiTestServer {
+    spawn_cw05_server_with_llm(label, None).await
+}
+
+async fn spawn_cw05_server_with_llm(
+    label: &str,
+    llm_override: Option<Arc<dyn AgentLlm>>,
+) -> ApiTestServer {
     let root =
         std::env::temp_dir().join(format!("maos_cw05_api_{label}_{}", Uuid::new_v4().simple()));
     let data_dir = root.join("data");
@@ -100,7 +112,7 @@ documents = "./roots/documents"
     let key_cleanup = audit.key_path().to_path_buf();
     audit.append(json!({ "kind": "test_boot" })).unwrap();
 
-    let services = build_app_services(&cfg, audit, None).unwrap();
+    let services = build_app_services(&cfg, audit, llm_override).unwrap();
     let ring_store = Arc::clone(&services.ring.as_ref().unwrap().store);
     let users = Arc::clone(&services.users);
 
@@ -531,4 +543,159 @@ async fn cw05_reopen_8_coworker_router_enforces_caller_isolation_and_auth() {
         .await
         .unwrap();
     assert!(bob_journal["entries"].as_array().unwrap().is_empty());
+}
+
+struct MockCaptureLlm {
+    responses: Mutex<VecDeque<String>>,
+}
+
+#[async_trait::async_trait]
+impl AgentLlm for MockCaptureLlm {
+    async fn stream_completion(
+        &self,
+        _role: ModelRole,
+        _messages: Vec<ChatMessage>,
+        _options: CompletionOptions,
+        _delta_tx: mpsc::UnboundedSender<String>,
+    ) -> SovResult<CompletionResponse> {
+        let content = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| r#"{"ops":[]}"#.to_owned());
+        Ok(CompletionResponse {
+            content,
+            tool_calls: Vec::new(),
+            model: "mock-capture".to_owned(),
+            finish_reason: Some("stop".to_owned()),
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn cw05_reopen_close_thread_route_captures_and_enforces_caller() {
+    let llm: Arc<dyn AgentLlm> = Arc::new(MockCaptureLlm {
+        responses: Mutex::new(VecDeque::from(vec![json!({
+            "ops": [{
+                "kind": "preference",
+                "key": "csv_delim",
+                "line": "Semicolon CSV delimiter",
+                "quote": "Use semicolon CSV delimiter"
+            }]
+        })
+        .to_string()])),
+    });
+    let srv = spawn_cw05_server_with_llm("close_thread", Some(llm)).await;
+    let client = reqwest::Client::new();
+
+    let tok_alice = "tok_alice_close_cw05";
+    let tok_bob = "tok_bob_close_cw05";
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_alice",
+                "Alice",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_alice,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_bob",
+                "Bob",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_bob,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let (alice_tid, _) = srv
+        .store
+        .create_or_resolve_thread("usr_alice", None, "Close API thread")
+        .unwrap();
+    srv.store
+        .insert_run(&RunRow {
+            run_id: "rr_api_close_1".to_owned(),
+            user_id: "usr_alice".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "Use semicolon CSV delimiter".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            status: RunStatus::Completed,
+            route_kind: Some("chat".to_owned()),
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: Some("Got it".to_owned()),
+            created_at: "2026-12-08T11:00:00Z".to_owned(),
+            updated_at: "2026-12-08T11:00:01Z".to_owned(),
+            finished_at: Some("2026-12-08T11:00:01Z".to_owned()),
+            thread_id: Some(alice_tid.clone()),
+            turn_index: 0,
+            thinking_summary: None,
+        })
+        .unwrap();
+
+    // 1. Unauthenticated -> 401
+    let unauth = client
+        .post(format!("{}/api/threads/{alice_tid}/close", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Different user (Bob) -> 403 policy_denied
+    let bob_close = client
+        .post(format!("{}/api/threads/{alice_tid}/close", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_close.status(), StatusCode::FORBIDDEN);
+
+    // 3. Missing thread -> 404
+    let missing_close = client
+        .post(format!("{}/api/threads/thr_missing/close", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_close.status(), StatusCode::NOT_FOUND);
+
+    // 4. Alice closes her own thread -> 200 and captures memory immediately
+    let ok_close = client
+        .post(format!("{}/api/threads/{alice_tid}/close", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_close.status(), StatusCode::OK);
+    let close_body: Value = ok_close.json().await.unwrap();
+    assert_eq!(close_body["ok"], json!(true));
+    assert_eq!(close_body["thread_id"], json!(alice_tid));
+    assert_eq!(close_body["captured"], json!(1));
+
+    let alice_mem: Value = client
+        .get(format!("{}/api/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_mem["coworker_memory"]["relevant"][0]["key"],
+        json!("csv_delim")
+    );
 }

@@ -65,6 +65,7 @@ pub fn coworker_router(state: AppState) -> Router<AppState> {
             patch(patch_coworker_memory).delete(delete_coworker_memory),
         )
         .route("/threads/{thread_id}/files", get(get_thread_files))
+        .route("/threads/{thread_id}/close", post(post_thread_close))
         .layer(middleware::from_fn_with_state(state, require_ring_enabled))
 }
 
@@ -568,6 +569,80 @@ async fn get_thread_detail(
             "thread_not_found",
             format!("thread '{thread_id}' not found"),
         )),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CloseThreadBody {
+    #[serde(default)]
+    bot_id: Option<String>,
+}
+
+async fn post_thread_close(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    AxumPath(thread_id): AxumPath<String>,
+    body: Body,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return ring_err_response(RingError::invalid_input(format!("invalid close body: {e}")));
+        }
+    };
+    let parsed_bot_id = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        match serde_json::from_slice::<CloseThreadBody>(&bytes) {
+            Ok(b) => b
+                .bot_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            Err(e) => {
+                return ring_err_response(RingError::invalid_input(format!(
+                    "invalid close JSON body: {e}"
+                )));
+            }
+        }
+    };
+
+    let user_id = caller.user_id;
+    match ring.store.get_thread_detail(&user_id, &thread_id) {
+        Ok(None) => match ring.store.get_thread_owner(&thread_id) {
+            Ok(Some(owner)) if owner != user_id => {
+                ring_err_response(RingError::policy_denied("thread belongs to another user"))
+            }
+            Ok(_) => ring_err_response(RingError::not_found(
+                "not_found",
+                format!("thread '{thread_id}' not found"),
+            )),
+            Err(e) => ring_err_response(e),
+        },
+        Ok(Some(_)) => match ring
+            .close_thread(
+                &user_id,
+                &thread_id,
+                parsed_bot_id.as_deref().or(Some("lead")),
+            )
+            .await
+        {
+            Ok(written) => Json(json!({
+                "ok": true,
+                "thread_id": thread_id,
+                "captured": written.len(),
+            }))
+            .into_response(),
+            Err(e) => ring_err_response(e),
+        },
         Err(e) => ring_err_response(e),
     }
 }

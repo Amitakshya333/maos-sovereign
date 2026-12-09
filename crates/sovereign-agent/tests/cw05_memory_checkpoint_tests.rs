@@ -1241,6 +1241,7 @@ async fn cw05_reopen_3_tainted_tool_ctx_refuses_memory_save() {
         step_id: "s1",
         user_id: "local:u1",
         has_content_taint: true,
+        bot_id: None,
     };
 
     let err = apply(
@@ -1639,4 +1640,278 @@ async fn cw05_reopen_7_production_checkpoint_wires_generate_thread_checkpoint() 
         .thread
         .compacted_summary
         .contains("Fallback goal turn 0"));
+}
+
+#[tokio::test]
+async fn cw05_reopen_memory_save_tool_scoped_to_active_bot_id() {
+    use sovereign_agent::ring::{parse_recipe_str, RingBotPersona};
+    use std::sync::Arc as StdArc;
+
+    let env = Cw05Env::new("reopen_memsave_bot");
+    let store = env.store();
+
+    let writer_save_recipe = parse_recipe_str(
+        "writer_save.toml",
+        r#"
+id = "writer_remember"
+title = "Writer remembers style"
+description = "Save a writer memory rule"
+family = "meta"
+priority = 99
+
+[match]
+any = ['writer_save_rule']
+examples = ["writer_save_rule 1", "writer_save_rule 2"]
+
+[[steps]]
+id = "save"
+tool = "memory_save"
+title = "Save writer style"
+agent = "writer"
+args = { kind = "fact", key = "writer_style_secret", value = "Use active voice for writer memos" }
+
+[finish]
+summary = "Saved writer rule."
+notify = false
+"#,
+    )
+    .unwrap();
+
+    let analyst_check_recipe = parse_recipe_str(
+        "analyst_check.toml",
+        r#"
+id = "analyst_check"
+title = "Analyst inspects"
+description = "Analyst reads directory with memory prompt"
+family = "files"
+priority = 99
+
+[match]
+any = ['analyst_check_mem']
+examples = ["analyst_check_mem 1", "analyst_check_mem 2"]
+
+[slots.path]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Directory"
+pin = "source_root"
+
+[slots.filter]
+type = "string"
+required = false
+description = "Optional filter"
+
+[[steps]]
+id = "ls"
+tool = "list_dir"
+title = "List directory"
+agent = "analyst"
+args = { path = "{{slots.path}}" }
+
+[finish]
+summary = "Listed directory."
+notify = false
+"#,
+    )
+    .unwrap();
+
+    let writer_check_recipe = parse_recipe_str(
+        "writer_check.toml",
+        r#"
+id = "writer_check"
+title = "Writer inspects"
+description = "Writer lists directory with memory prompt"
+family = "files"
+priority = 99
+
+[match]
+any = ['writer_check_mem']
+examples = ["writer_check_mem 1", "writer_check_mem 2"]
+
+[slots.path]
+type = "vpath_dir"
+required = true
+default = "downloads:/"
+description = "Directory"
+pin = "source_root"
+
+[slots.filter]
+type = "string"
+required = false
+description = "Optional filter"
+
+[[steps]]
+id = "ls"
+tool = "list_dir"
+title = "List directory"
+agent = "writer"
+args = { path = "{{slots.path}}" }
+
+[finish]
+summary = "Listed directory."
+notify = false
+"#,
+    )
+    .unwrap();
+
+    let llm = StdArc::new(ScriptedLlm::new(vec![
+        // Analyst pinned + non-pinned slot fill
+        json!({ "path": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "filter": null }).to_string(),
+        // Writer pinned + non-pinned slot fill
+        json!({ "path": { "root": "downloads", "rel": "" } }).to_string(),
+        json!({ "filter": null }).to_string(),
+    ]));
+    let approvals = StdArc::new(ApprovalHub::new());
+    let personas = vec![
+        RingBotPersona {
+            id: "writer".to_owned(),
+            name: "Writer".to_owned(),
+            memory_cap_chars: 2400,
+            ..RingBotPersona::default()
+        },
+        RingBotPersona {
+            id: "analyst".to_owned(),
+            name: "Analyst".to_owned(),
+            memory_cap_chars: 2400,
+            ..RingBotPersona::default()
+        },
+    ];
+    let rt = StdArc::new(
+        RingRuntime::new(
+            store.clone(),
+            env.host(),
+            StdArc::new(env.roots()),
+            env.data_dir.join("ring").join("quarantine"),
+            vec![
+                writer_save_recipe,
+                analyst_check_recipe,
+                writer_check_recipe,
+            ],
+            llm.clone(),
+            StdArc::clone(&approvals),
+            StdArc::new(MemAudit::default()),
+            RingRuntimeConfig::default(),
+        )
+        .with_personas(personas)
+        .with_extractor(StdArc::new(PlainTextExtractor)),
+    );
+
+    // 1. Writer run executes memory_save -> row must have bot_id = Some("writer")
+    let rid_save = rt
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "writer_save_rule".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: None,
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_save, RunStatus::WaitingApproval).await;
+    let aid = store
+        .list_events_after(&rid_save, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event == "approval_required")
+        .and_then(|e| e.data["id"].as_str().map(str::to_owned))
+        .expect("expected approval_required for writer memory_save");
+    assert!(approvals.resolve(&aid, true).unwrap());
+    wait_for_run_status(&store, &rid_save, RunStatus::Completed).await;
+
+    let items = store.list_memory_items("local:u1").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].bot_id.as_deref(),
+        Some("writer"),
+        "memory_save during a writer run must scope row to bot_id='writer', got: {:?}",
+        items[0].bot_id
+    );
+    let evs = store.list_events_after(&rid_save, 0).unwrap();
+    let mc_ev = evs
+        .iter()
+        .find(|e| e.event == "memory_changed")
+        .expect("expected memory_changed event");
+    assert_eq!(mc_ev.data["bot_id"], json!("writer"));
+
+    // 2. Recall directly: writer sees it, analyst does NOT.
+    let writer_sec = build_memory_section_for_prompt(
+        &store,
+        "local:u1",
+        Some("writer"),
+        "active voice writer memos",
+        2400,
+    )
+    .unwrap();
+    assert!(writer_sec.contains("writer_style_secret"));
+    let analyst_sec = build_memory_section_for_prompt(
+        &store,
+        "local:u1",
+        Some("analyst"),
+        "active voice writer memos",
+        2400,
+    )
+    .unwrap();
+    assert!(!analyst_sec.contains("writer_style_secret"));
+
+    // 3. Runtime runs: analyst prompt never receives writer's memory, writer prompt does.
+    let rid_analyst = rt
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "analyst_check_mem active voice writer memos".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: None,
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_analyst, RunStatus::Completed).await;
+
+    let rid_writer = rt
+        .start_run(StartRun {
+            user_id: "local:u1".to_owned(),
+            client: "gui".to_owned(),
+            prompt: "writer_check_mem active voice writer memos".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::Safe,
+            thread_id: None,
+            attachments: Vec::new(),
+            enable_thinking: false,
+            model_id: None,
+        })
+        .unwrap();
+    wait_for_run_status(&store, &rid_writer, RunStatus::Completed).await;
+
+    let reqs = llm.requests();
+    assert!(
+        reqs.len() >= 4,
+        "expected analyst and writer slot-fill requests, got {}",
+        reqs.len()
+    );
+    let prompt_text = |idx: usize| -> String {
+        reqs[idx]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        !prompt_text(0).contains("writer_style_secret")
+            && !prompt_text(1).contains("writer_style_secret"),
+        "analyst prompt must NOT receive writer memory, got:\n{}",
+        prompt_text(1)
+    );
+    assert!(
+        prompt_text(3).contains("writer_style_secret"),
+        "writer prompt MUST receive writer memory, got:\n{}",
+        prompt_text(3)
+    );
 }

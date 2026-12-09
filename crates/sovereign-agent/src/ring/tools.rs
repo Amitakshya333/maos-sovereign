@@ -269,6 +269,7 @@ pub struct ToolRunCtx<'a> {
     pub step_id: &'a str,
     pub user_id: &'a str,
     pub has_content_taint: bool,
+    pub bot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1462,7 +1463,7 @@ pub async fn apply_with_artifacts(
             }
             let (row_id, journal_id) = ctx.store.upsert_memory_with_taint_journaled(
                 ctx.user_id,
-                None,
+                ctx.bot_id.as_deref(),
                 &kind,
                 &key,
                 &value,
