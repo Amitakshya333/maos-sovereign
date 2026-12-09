@@ -430,6 +430,8 @@ fn vault_facts_and_notes_are_caller_filtered_in_sql() {
             note_kind: "daily".into(),
             date: Some("2026-12-01".into()),
             sha256: "0".repeat(64),
+            tags: Vec::new(),
+            anomaly_count: 0,
         },
         &restricted,
     )

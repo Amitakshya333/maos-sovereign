@@ -155,10 +155,20 @@ CREATE TABLE IF NOT EXISTS vault_notes (
   note_kind       TEXT NOT NULL,
   date            TEXT,
   sha256          TEXT NOT NULL,
+  tags_json       TEXT NOT NULL DEFAULT '[]',
+  anomaly_count   INTEGER NOT NULL DEFAULT 0,
   updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vault_notes_scope_kind_date
   ON vault_notes(scope, clearance_level, note_kind, date);
+CREATE VIRTUAL TABLE IF NOT EXISTS note_fts USING fts5(path UNINDEXED, title, body, tags);
+CREATE TABLE IF NOT EXISTS digest_runs (
+  scope         TEXT NOT NULL,
+  date          TEXT NOT NULL,
+  finished_at   TEXT NOT NULL,
+  notes_written INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope, date)
+);
 CREATE TABLE IF NOT EXISTS vault_links (
   src_path TEXT NOT NULL REFERENCES vault_notes(path) ON DELETE CASCADE,
   dst_path TEXT NOT NULL,
@@ -269,6 +279,8 @@ pub struct NewNote {
     pub note_kind: String,
     pub date: Option<String>,
     pub sha256: String,
+    pub tags: Vec<String>,
+    pub anomaly_count: u64,
 }
 
 /// One note row visible to the caller.
@@ -280,6 +292,49 @@ pub struct NoteRow {
     pub note_kind: String,
     pub date: Option<String>,
     pub sha256: String,
+    pub tags: Vec<String>,
+    pub anomaly_count: u64,
+    pub updated_at: String,
+}
+
+/// Raw note columns (tags parsed outside the rusqlite closure).
+type NoteRowTuple = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    i64,
+    String,
+);
+
+/// One FTS note hit visible to the caller.
+#[derive(Debug, Clone, Serialize)]
+pub struct NoteHit {
+    pub path: String,
+    pub title: String,
+    pub scope: String,
+    pub snippet: String,
+    pub score: f64,
+}
+
+/// One completed per-scope digest run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestRunRow {
+    pub scope: String,
+    pub date: String,
+    pub finished_at: String,
+    pub notes_written: u64,
+}
+
+/// One wikilink edge between two notes (both ends visible to the caller).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRow {
+    pub src: String,
+    pub dst: String,
+    pub kind: String,
 }
 
 /// One registered source row.
@@ -430,6 +485,19 @@ impl VaultDb {
         ensure_column(&conn, "source_profiles", "scope", "TEXT")?;
         ensure_column(&conn, "source_profiles", "labels_json", "TEXT")?;
         ensure_column(&conn, "source_profiles", "clearance_level", "INTEGER")?;
+        // CW-10 review columns for databases created before the digest work.
+        ensure_column(
+            &conn,
+            "vault_notes",
+            "tags_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &conn,
+            "vault_notes",
+            "anomaly_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
             packs: builtin_packs(),
@@ -713,6 +781,45 @@ impl VaultDb {
         Ok(id)
     }
 
+    /// Close one live fact row at `valid_to`, linked from `superseded_by`.
+    /// The caller must be authorized to write the row's own access label;
+    /// unknown or already-closed ids are idempotent no-ops.
+    pub fn close_fact_as(
+        &self,
+        caller: &Caller,
+        id: &str,
+        valid_to: &str,
+        superseded_by: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT scope, labels_json, clearance_level FROM kb_facts WHERE id = ?1",
+                params![id.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some((scope, labels_json, clearance_level)) = row else {
+            return Ok(());
+        };
+        authorize_write(
+            caller,
+            &self.packs,
+            &DocAccess {
+                scope,
+                labels: parse_labels(labels_json)?,
+                clearance_level,
+            },
+        )?;
+        conn.execute(
+            "UPDATE kb_facts SET valid_to = ?1, superseded_by = ?2 WHERE id = ?3 AND valid_to IS NULL",
+            params![valid_to, superseded_by, id.trim()],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
     /// Query facts; the Caller predicate runs inside SQL before `LIMIT`.
     pub fn query_facts_as(&self, caller: &Caller, q: &FactQuery) -> Result<Vec<FactRow>> {
         let filter = build_caller_filter(
@@ -743,9 +850,15 @@ impl VaultDb {
             query_params.push(Value::Text(scope.to_owned()));
         }
         if let Some(as_of) = q.as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            // A bare YYYY-MM-DD means end of that day ("true on date X").
+            let as_of = if as_of.len() == 10 {
+                format!("{as_of}T23:59:59Z")
+            } else {
+                as_of.to_owned()
+            };
             sql.push_str(" AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)");
-            query_params.push(Value::Text(as_of.to_owned()));
-            query_params.push(Value::Text(as_of.to_owned()));
+            query_params.push(Value::Text(as_of.clone()));
+            query_params.push(Value::Text(as_of));
         }
         sql.push_str(" ORDER BY valid_from ASC");
         let conn = self.lock_conn()?;
@@ -786,7 +899,7 @@ impl VaultDb {
         let authed = authorize_write(caller, &self.packs, &requested)?;
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT OR REPLACE INTO vault_notes (path, scope, labels_json, clearance_level, title, note_kind, date, sha256, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO vault_notes (path, scope, labels_json, clearance_level, title, note_kind, date, sha256, tags_json, anomaly_count, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 note.path.trim(),
                 authed.scope,
@@ -796,6 +909,8 @@ impl VaultDb {
                 note.note_kind.trim(),
                 note.date,
                 note.sha256,
+                labels_json(&note.tags)?,
+                note.anomaly_count as i64,
                 now_rfc3339(),
             ],
         )
@@ -813,24 +928,54 @@ impl VaultDb {
             "labels_json",
         );
         let sql = format!(
-            "SELECT path, scope, title, note_kind, date, sha256 FROM vault_notes WHERE path = ? AND ({})",
+            "SELECT path, scope, title, note_kind, date, sha256, tags_json, anomaly_count, updated_at FROM vault_notes WHERE path = ? AND ({})",
             filter.clause
         );
         let mut query_params = vec![Value::Text(path.to_owned())];
         query_params.extend(filter.params);
         let conn = self.lock_conn()?;
-        conn.query_row(&sql, params_from_iter(query_params), |row| {
-            Ok(NoteRow {
-                path: row.get(0)?,
-                scope: row.get(1)?,
-                title: row.get(2)?,
-                note_kind: row.get(3)?,
-                date: row.get(4)?,
-                sha256: row.get(5)?,
+        let raw: Option<NoteRowTuple> = conn
+            .query_row(&sql, params_from_iter(query_params), |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
             })
-        })
-        .optional()
-        .map_err(sqlite_err)
+            .optional()
+            .map_err(sqlite_err)?;
+        raw.map(
+            |(
+                path,
+                scope,
+                title,
+                note_kind,
+                date,
+                sha256,
+                tags_json,
+                anomaly_count,
+                updated_at,
+            )| {
+                Ok(NoteRow {
+                    path,
+                    scope,
+                    title,
+                    note_kind,
+                    date,
+                    sha256,
+                    tags: parse_labels(tags_json)?,
+                    anomaly_count: anomaly_count as u64,
+                    updated_at,
+                })
+            },
+        )
+        .transpose()
     }
 
     /// List notes; the Caller predicate runs inside SQL (hidden notes never counted).
@@ -843,7 +988,7 @@ impl VaultDb {
             "labels_json",
         );
         let mut sql = String::from(
-            "SELECT path, scope, title, note_kind, date, sha256 FROM vault_notes WHERE ",
+            "SELECT path, scope, title, note_kind, date, sha256, tags_json, anomaly_count, updated_at FROM vault_notes WHERE ",
         );
         sql.push_str(&filter.clause);
         let mut query_params = filter.params;
@@ -854,20 +999,50 @@ impl VaultDb {
         sql.push_str(" ORDER BY path ASC");
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
-        let rows = stmt
+        let raw: Vec<NoteRowTuple> = stmt
             .query_map(params_from_iter(query_params), |row| {
-                Ok(NoteRow {
-                    path: row.get(0)?,
-                    scope: row.get(1)?,
-                    title: row.get(2)?,
-                    note_kind: row.get(3)?,
-                    date: row.get(4)?,
-                    sha256: row.get(5)?,
-                })
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
             })
+            .map_err(sqlite_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(sqlite_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_err)
+        raw.into_iter()
+            .map(
+                |(
+                    path,
+                    scope,
+                    title,
+                    note_kind,
+                    date,
+                    sha256,
+                    tags_json,
+                    anomaly_count,
+                    updated_at,
+                )| {
+                    Ok(NoteRow {
+                        path,
+                        scope,
+                        title,
+                        note_kind,
+                        date,
+                        sha256,
+                        tags: parse_labels(tags_json)?,
+                        anomaly_count: anomaly_count as u64,
+                        updated_at,
+                    })
+                },
+            )
+            .collect()
     }
     /// Fetch one source row by id; invisible sources read as `None`.
     pub fn get_source(&self, caller: &Caller, source_id: &str) -> Result<Option<SourceRow>> {
@@ -944,6 +1119,547 @@ impl VaultDb {
             .into_iter()
             .map(SourceColumns::into_row)
             .collect()
+    }
+
+    // ---- CW-10 note links, FTS index, viewer reads, digest runs ----
+
+    /// Replace the outgoing links of one note (digest rebuilds + note sync).
+    /// The caller must be authorized to write the note's own access label.
+    pub fn replace_note_links(
+        &self,
+        caller: &Caller,
+        src_path: &str,
+        dst_paths: &[String],
+    ) -> Result<()> {
+        let src = src_path.trim();
+        if src.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "note path must not be empty".into(),
+            ));
+        }
+        let access = self
+            .note_access_unfiltered(src)?
+            .ok_or_else(|| SovereignError::InvalidInput(format!("unknown note '{src}'")))?;
+        authorize_write(caller, &self.packs, &access)?;
+        let dsts: Vec<String> = dst_paths
+            .iter()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.in_transaction(|tx| {
+            tx.execute("DELETE FROM vault_links WHERE src_path = ?1", params![src])
+                .map_err(sqlite_err)?;
+            for dst in &dsts {
+                tx.execute(
+                    "INSERT OR IGNORE INTO vault_links (src_path, dst_path, kind) VALUES (?1, ?2, 'wikilink')",
+                    params![src, dst],
+                )
+                .map_err(sqlite_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Unfiltered access label of one note (taint merge + link auth only).
+    pub(crate) fn note_access_unfiltered(&self, path: &str) -> Result<Option<DocAccess>> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT scope, labels_json, clearance_level FROM vault_notes WHERE path = ?1",
+                params![path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        row.map(|(scope, labels_json, clearance_level)| {
+            Ok(DocAccess {
+                scope,
+                labels: parse_labels(labels_json)?,
+                clearance_level,
+            })
+        })
+        .transpose()
+    }
+
+    /// Sync one note body into the FTS index (every FTS read re-joins
+    /// `vault_notes` under the Caller filter, so index writes need no caller).
+    pub fn index_note_body(
+        &self,
+        path: &str,
+        title: &str,
+        body: &str,
+        tags: &[String],
+    ) -> Result<()> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "note path must not be empty".into(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM note_fts WHERE path = ?1", params![path])
+            .map_err(sqlite_err)?;
+        conn.execute(
+            "INSERT INTO note_fts (path, title, body, tags) VALUES (?1, ?2, ?3, ?4)",
+            params![path, title, body, tags.join(" ")],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Outgoing links of one note, resolved to caller-visible destinations.
+    /// Unknown source paths read empty, never error.
+    pub fn note_links_as(&self, caller: &Caller, path: &str) -> Result<Vec<String>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "n.scope",
+            "n.clearance_level",
+            "n.labels_json",
+        );
+        let sql = format!(
+            "SELECT l.dst_path FROM vault_links l JOIN vault_notes n ON n.path = l.dst_path WHERE l.src_path = ? AND ({}) ORDER BY l.dst_path ASC",
+            filter.clause
+        );
+        let mut query_params = vec![Value::Text(path.trim().to_owned())];
+        query_params.extend(filter.params);
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |row| row.get(0))
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<String>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Backlinks of one note as `(source_path, source_title)` over
+    /// caller-visible sources; restricted sources stay hidden and uncounted.
+    pub fn note_backlinks_as(&self, caller: &Caller, path: &str) -> Result<Vec<(String, String)>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "n.scope",
+            "n.clearance_level",
+            "n.labels_json",
+        );
+        let sql = format!(
+            "SELECT l.src_path, n.title FROM vault_links l JOIN vault_notes n ON n.path = l.src_path WHERE l.dst_path = ? AND ({}) ORDER BY l.src_path ASC",
+            filter.clause
+        );
+        let mut query_params = vec![Value::Text(path.trim().to_owned())];
+        query_params.extend(filter.params);
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<(String, String)>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Every link edge with both ends visible to the caller (graph view).
+    pub fn list_links_as(&self, caller: &Caller, scope: Option<&str>) -> Result<Vec<LinkRow>> {
+        let src_filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "s.scope",
+            "s.clearance_level",
+            "s.labels_json",
+        );
+        let dst_filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "d.scope",
+            "d.clearance_level",
+            "d.labels_json",
+        );
+        let mut sql = format!(
+            "SELECT l.src_path, l.dst_path, l.kind FROM vault_links l JOIN vault_notes s ON s.path = l.src_path JOIN vault_notes d ON d.path = l.dst_path WHERE ({}) AND ({})",
+            src_filter.clause, dst_filter.clause
+        );
+        let mut query_params = src_filter.params;
+        query_params.extend(dst_filter.params);
+        if let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND s.scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        sql.push_str(" ORDER BY l.src_path ASC, l.dst_path ASC, l.kind ASC");
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok(LinkRow {
+                    src: row.get(0)?,
+                    dst: row.get(1)?,
+                    kind: row.get(2)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<LinkRow>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Tag usage over caller-visible notes as `(tag, note_count, scope)`,
+    /// ordered by scope then tag. Restricted notes contribute nothing.
+    pub fn list_note_tags_as(
+        &self,
+        caller: &Caller,
+        scope: Option<&str>,
+    ) -> Result<Vec<(String, u64, String)>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let mut sql = String::from("SELECT scope, tags_json FROM vault_notes WHERE ");
+        sql.push_str(&filter.clause);
+        let mut query_params = filter.params;
+        if let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let raw = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sqlite_err)?
+            .collect::<std::result::Result<Vec<(String, String)>, _>>()
+            .map_err(sqlite_err)?;
+        let mut counts: std::collections::BTreeMap<(String, String), u64> =
+            std::collections::BTreeMap::new();
+        for (row_scope, tags_json) in raw {
+            for tag in parse_labels(tags_json)? {
+                *counts.entry((row_scope.clone(), tag)).or_default() += 1;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((row_scope, tag), count)| (tag, count, row_scope))
+            .collect())
+    }
+
+    /// FTS search over caller-visible notes. The query is tokenized to bare
+    /// alphanumeric terms (special characters can never break the MATCH), and
+    /// the score is always positive with SQL rank order preserved.
+    pub fn search_notes_as(
+        &self,
+        caller: &Caller,
+        query: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NoteHit>> {
+        let tokens = fts_tokens(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matched = tokens
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "n.scope",
+            "n.clearance_level",
+            "n.labels_json",
+        );
+        let mut sql = format!(
+            "SELECT n.path, n.title, n.scope, snippet(note_fts, 2, '', '', '...', 24), MAX(1e-9, -bm25(note_fts)) FROM note_fts JOIN vault_notes n ON n.path = note_fts.path WHERE note_fts MATCH ? AND ({})",
+            filter.clause
+        );
+        let mut query_params = vec![Value::Text(matched)];
+        query_params.extend(filter.params);
+        if let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND n.scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        sql.push_str(" ORDER BY bm25(note_fts) ASC LIMIT ?");
+        query_params.push(Value::Integer(limit.clamp(1, 200) as i64));
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok(NoteHit {
+                    path: row.get(0)?,
+                    title: row.get(1)?,
+                    scope: row.get(2)?,
+                    snippet: row.get(3)?,
+                    score: row.get(4)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<NoteHit>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Daily notes of one `YYYY-MM` month visible to the caller.
+    pub fn list_daily_notes_as(
+        &self,
+        caller: &Caller,
+        month: &str,
+        scope: Option<&str>,
+    ) -> Result<Vec<NoteRow>> {
+        let month = month.trim();
+        let bytes = month.as_bytes();
+        let valid = bytes.len() == 7
+            && bytes[4] == b'-'
+            && bytes[..4].iter().all(|b| b.is_ascii_digit())
+            && bytes[5..].iter().all(|b| b.is_ascii_digit());
+        if !valid {
+            return Err(SovereignError::InvalidInput("month must be YYYY-MM".into()));
+        }
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let mut sql = format!(
+            "SELECT path, scope, title, note_kind, date, sha256, tags_json, anomaly_count, updated_at FROM vault_notes WHERE ({}) AND note_kind = 'daily' AND substr(date, 1, 7) = ?",
+            filter.clause
+        );
+        let mut query_params = filter.params;
+        query_params.push(Value::Text(month.to_owned()));
+        if let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        sql.push_str(" ORDER BY date ASC, path ASC");
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let raw: Vec<NoteRowTuple> = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })
+            .map_err(sqlite_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        raw.into_iter()
+            .map(
+                |(
+                    path,
+                    scope,
+                    title,
+                    note_kind,
+                    date,
+                    sha256,
+                    tags_json,
+                    anomaly_count,
+                    updated_at,
+                )| {
+                    Ok(NoteRow {
+                        path,
+                        scope,
+                        title,
+                        note_kind,
+                        date,
+                        sha256,
+                        tags: parse_labels(tags_json)?,
+                        anomaly_count: anomaly_count as u64,
+                        updated_at,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Distinct fact subjects visible to the caller (red-team sweep helper).
+    pub fn list_fact_subjects_as(
+        &self,
+        caller: &Caller,
+        scope: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let mut sql = String::from("SELECT DISTINCT subject FROM kb_facts WHERE ");
+        sql.push_str(&filter.clause);
+        let mut query_params = filter.params;
+        if let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND scope = ?");
+            query_params.push(Value::Text(scope.to_owned()));
+        }
+        sql.push_str(" ORDER BY subject ASC");
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |row| row.get(0))
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<String>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Record one completed per-scope digest run (scheduler resume/idempotency).
+    pub fn record_digest_run(
+        &self,
+        caller: &Caller,
+        scope: &str,
+        date: &str,
+        notes_written: u64,
+    ) -> Result<()> {
+        let scope = scope.trim();
+        if scope.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "digest scope must not be empty".into(),
+            ));
+        }
+        if !scope_visible_to(caller, scope) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "scope '{scope}' is not visible to '{}'",
+                caller.user_id
+            )));
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO digest_runs (scope, date, finished_at, notes_written) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (scope, date) DO UPDATE SET finished_at = excluded.finished_at, notes_written = excluded.notes_written",
+            params![scope, date.trim(), now_rfc3339(), notes_written as i64],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// True when a digest run already completed for this scope + date.
+    pub fn digest_run_exists(&self, caller: &Caller, scope: &str, date: &str) -> Result<bool> {
+        if !scope_visible_to(caller, scope.trim()) {
+            return Ok(false);
+        }
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM digest_runs WHERE scope = ?1 AND date = ?2)",
+                params![scope.trim(), date.trim()],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        Ok(exists != 0)
+    }
+
+    /// Completed digest runs visible to the caller, ordered by scope + date.
+    pub fn list_digest_runs(&self, caller: &Caller) -> Result<Vec<DigestRunRow>> {
+        let groups: Vec<String> = caller
+            .groups
+            .iter()
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let mut sql =
+            String::from("SELECT scope, date, finished_at, notes_written FROM digest_runs");
+        let mut query_params = Vec::new();
+        if !caller.is_admin() {
+            if groups.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = groups.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            sql.push_str(&format!(" WHERE scope IN ({placeholders})"));
+            for group in groups {
+                query_params.push(Value::Text(group));
+            }
+        }
+        sql.push_str(" ORDER BY scope ASC, date ASC");
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok(DigestRunRow {
+                    scope: row.get(0)?,
+                    date: row.get(1)?,
+                    finished_at: row.get(2)?,
+                    notes_written: row.get::<_, i64>(3)? as u64,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<DigestRunRow>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Distinct source scopes visible to the caller (digest scheduling).
+    pub fn list_source_scopes_as(&self, caller: &Caller) -> Result<Vec<String>> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let sql = format!(
+            "SELECT DISTINCT scope FROM vault_sources WHERE ({}) ORDER BY scope ASC",
+            filter.clause
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(filter.params), |row| row.get(0))
+            .map_err(sqlite_err)?;
+        rows.collect::<std::result::Result<Vec<String>, _>>()
+            .map_err(sqlite_err)
+    }
+
+    /// Taint of one scope/day window: the max clearance plus the union of
+    /// labels over the caller's visible series points (digest note labeling).
+    pub fn series_day_access_as(
+        &self,
+        caller: &Caller,
+        scope: &str,
+        from_ts: &str,
+        to_ts: &str,
+    ) -> Result<(i64, Vec<String>)> {
+        let filter = build_caller_filter(
+            caller,
+            &self.packs,
+            "scope",
+            "clearance_level",
+            "labels_json",
+        );
+        let sql = format!(
+            "SELECT DISTINCT clearance_level, labels_json FROM series_points WHERE scope = ? AND ts >= ? AND ts < ? AND ({})",
+            filter.clause
+        );
+        let mut query_params = vec![
+            Value::Text(scope.trim().to_owned()),
+            Value::Text(from_ts.to_owned()),
+            Value::Text(to_ts.to_owned()),
+        ];
+        query_params.extend(filter.params);
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let raw = stmt
+            .query_map(params_from_iter(query_params), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sqlite_err)?
+            .collect::<std::result::Result<Vec<(i64, String)>, _>>()
+            .map_err(sqlite_err)?;
+        let mut level = crate::caller::ClearanceLevel::INTERNAL.level();
+        let mut labels = std::collections::BTreeSet::new();
+        for (row_level, row_labels) in raw {
+            level = level.max(row_level);
+            labels.extend(parse_labels(row_labels)?);
+        }
+        Ok((level, labels.into_iter().collect()))
     }
 
     /// Stamp a source's last poll time.
@@ -1870,4 +2586,32 @@ fn labels_json(labels: &[String]) -> Result<String> {
 
 fn sqlite_err(err: rusqlite::Error) -> SovereignError {
     SovereignError::Internal(format!("sqlite error: {err}"))
+}
+
+/// True when the caller may see digest-run bookkeeping for this scope.
+fn scope_visible_to(caller: &Caller, scope: &str) -> bool {
+    caller.is_admin()
+        || caller.groups.iter().any(|g| g.trim() == scope)
+        || caller.private_scope() == scope
+}
+
+/// Tokenize an FTS query to bare alphanumeric terms (at most 32); anything
+/// else is a separator, so user input can never break the MATCH expression.
+fn fts_tokens(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in query.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        if tokens.len() >= 32 {
+            break;
+        }
+    }
+    if !current.is_empty() && tokens.len() < 32 {
+        tokens.push(current);
+    }
+    tokens
 }

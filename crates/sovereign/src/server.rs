@@ -28,11 +28,12 @@ use sovereign_netmon::SovereignNetMonitor;
 use sovereign_types::{
     ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
 };
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -62,6 +63,9 @@ pub struct AppState {
     pub vram_cache: Arc<VramCache>,
     pub ring: Option<Arc<RingRuntime>>,
     pub vault: Option<Arc<VaultDb>>, // None when [vault].enabled is false or raw_db cannot open
+    /// Cached daily briefs by `user_id|date` (built deterministically, no
+    /// LLM; cleared on every digest run).
+    pub brief_cache: Arc<Mutex<HashMap<String, serde_json::Value>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +288,7 @@ pub fn build_app_state(
         vram_cache: Arc::new(VramCache::default()),
         ring: services.ring,
         vault,
+        brief_cache: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 

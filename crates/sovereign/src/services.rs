@@ -19,9 +19,9 @@ use sovereign_ingest::{
 use sovereign_kb::{
     shared_ort_environment,
     vault::{
-        apply_retention_now, load_label_packs, poll_drop_dir_as, rebuild_hourly,
-        scan_watched_dir_as, AuditSink, Caller, NewSource, NewUser, RetentionReport, UserStore,
-        VaultDb,
+        apply_retention_now, load_label_packs, local_today_ymd, past_local_hhmm, poll_drop_dir_as,
+        rebuild_hourly, run_digest, scan_watched_dir_as, AuditSink, Caller, NewSource, NewUser,
+        RetentionReport, UserStore, VaultDb,
     },
     OnnxMiniLmEmbedder, SqliteKbStore,
 };
@@ -730,6 +730,7 @@ mod deny_root_tests {
 #[derive(Debug, Clone, Default)]
 pub struct VaultMaintenanceReport {
     pub drop_dirs_polled: usize,
+    pub digest_scopes: usize,
     pub drop_ingested: usize,
     pub drop_moved: usize,
     pub watched_ingested: usize,
@@ -816,6 +817,31 @@ pub fn run_vault_maintenance_once<A: AuditSink>(
     }
     if run_retention {
         report.retention = Some(apply_retention_now(db, &caller, audit, None)?);
+    }
+    // Nightly digest: once per scope + local day, past [vault].digest_time.
+    // A scope that fails warns and continues (completion is recorded only
+    // after a successful run, so a missed scope retries on the next cycle).
+    if past_local_hhmm(&cfg.digest_time) {
+        let today = local_today_ymd();
+        let scopes = db.list_source_scopes_as(&caller)?;
+        let audit_ref: Option<&dyn AuditSink> = audit.map(|sink| sink as &dyn AuditSink);
+        for scope in &scopes {
+            if db.digest_run_exists(&caller, scope, &today)? {
+                continue;
+            }
+            match run_digest(
+                db,
+                &caller,
+                &cfg.notes_dir,
+                audit_ref,
+                Some(scope),
+                &today,
+                None,
+            ) {
+                Ok(outcome) => report.digest_scopes += outcome.digests_written,
+                Err(err) => tracing::warn!("vault digest for scope '{scope}' failed: {err}"),
+            }
+        }
     }
     Ok(report)
 }
