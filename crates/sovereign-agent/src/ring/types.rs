@@ -1852,3 +1852,192 @@ impl ThreadCheckpoint {
         md
     }
 }
+
+pub const MAX_ROUTINE_CATCH_UP: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineMissedPolicy {
+    #[default]
+    Skip,
+    RunOnce,
+    CatchUp,
+}
+
+impl RoutineMissedPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::RunOnce => "run_once",
+            Self::CatchUp => "catch_up",
+        }
+    }
+
+    pub fn parse(s: &str) -> RingResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "skip" => Ok(Self::Skip),
+            "run_once" => Ok(Self::RunOnce),
+            "catch_up" => Ok(Self::CatchUp),
+            other => Err(RingError::invalid_input(format!(
+                "invalid missed_policy '{other}' (expected skip|run_once|catch_up)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineOverlapPolicy {
+    #[default]
+    Skip,
+    #[serde(alias = "queue")]
+    Wait,
+    Replace,
+}
+
+impl RoutineOverlapPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Wait => "wait",
+            Self::Replace => "replace",
+        }
+    }
+
+    pub fn parse(s: &str) -> RingResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "skip" => Ok(Self::Skip),
+            "wait" | "queue" => Ok(Self::Wait),
+            "replace" => Ok(Self::Replace),
+            other => Err(RingError::invalid_input(format!(
+                "invalid overlap_policy '{other}' (expected skip|wait|queue|replace)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineRunLocation {
+    #[default]
+    Thread,
+    Main,
+}
+
+impl RoutineRunLocation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::Main => "main",
+        }
+    }
+
+    pub fn parse(s: &str) -> RingResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "thread" => Ok(Self::Thread),
+            "main" => Ok(Self::Main),
+            other => Err(RingError::invalid_input(format!(
+                "invalid run_location '{other}' (expected thread|main)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRow {
+    pub id: String,
+    pub user_id: String,
+    pub bot_id: String,
+    pub title_sentence: String,
+    pub trigger_kind: String,
+    pub schedule: String,
+    pub recipe_id: String,
+    pub slots_json: String,
+    pub mode: String,
+    pub watch_query_json: String,
+    pub last_hash: Option<String>,
+    pub quiet_hours: String,
+    pub missed_policy: RoutineMissedPolicy,
+    pub overlap_policy: RoutineOverlapPolicy,
+    pub run_location: RoutineRunLocation,
+    pub until_at: Option<String>,
+    pub enabled: bool,
+    pub fail_count: i64,
+    pub running_since: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub next_run_at: Option<String>,
+    pub created_from_run_id: Option<String>,
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub queued_trigger: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRunRow {
+    pub id: String,
+    pub routine_id: String,
+    pub run_id: Option<String>,
+    pub triggered_at: String,
+    pub finished_at: Option<String>,
+    pub gate_outcome: String,
+    pub notify_outcome: String,
+    pub status: String,
+    pub result_hash: Option<String>,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRoutineInput {
+    pub user_id: String,
+    pub bot_id: String,
+    pub title_sentence: String,
+    pub trigger_kind: String,
+    pub schedule: String,
+    pub recipe_id: String,
+    pub slots_json: String,
+    pub mode: String,
+    pub watch_query_json: String,
+    pub quiet_hours: String,
+    pub missed_policy: RoutineMissedPolicy,
+    pub overlap_policy: RoutineOverlapPolicy,
+    pub run_location: RoutineRunLocation,
+    pub until_at: Option<String>,
+    pub next_run_at: Option<String>,
+    pub created_from_run_id: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchRoutineInput {
+    pub enabled: Option<bool>,
+    pub schedule: Option<String>,
+    pub quiet_hours: Option<String>,
+    pub mode: Option<String>,
+    pub missed_policy: Option<RoutineMissedPolicy>,
+    pub overlap_policy: Option<RoutineOverlapPolicy>,
+    pub run_location: Option<RoutineRunLocation>,
+    pub until_at: Option<Option<String>>,
+    pub next_run_at: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingInboxRow {
+    pub item_id: String,
+    pub user_id: String,
+    pub tab: String,
+    pub source: String,
+    pub thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub routine_id: Option<String>,
+    pub card_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub ref_json: String,
+    pub read_at: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+}

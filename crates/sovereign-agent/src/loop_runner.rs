@@ -84,16 +84,33 @@ pub trait AgentLlm: Send + Sync {
     ) -> Result<CompletionResponse> {
         self.stream_completion(role, messages, opts, delta_tx).await
     }
+
+    /// Return a background-priority clone for scheduled routines (`JobPriority::Background`),
+    /// so interactive chat calls always preempt background routine inference.
+    fn as_background_llm(&self) -> Option<Arc<dyn AgentLlm>> {
+        None
+    }
 }
 
-/// Production [`AgentLlm`] backed by [`GpuCoordinator`] at [`JobPriority::Interactive`].
+/// Production [`AgentLlm`] backed by [`GpuCoordinator`] (default [`JobPriority::Interactive`]).
 pub struct CoordinatorAgentLlm {
     coordinator: Arc<GpuCoordinator>,
+    priority: JobPriority,
 }
 
 impl CoordinatorAgentLlm {
     pub fn new(coordinator: Arc<GpuCoordinator>) -> Self {
-        Self { coordinator }
+        Self {
+            coordinator,
+            priority: JobPriority::Interactive,
+        }
+    }
+
+    pub fn new_background(coordinator: Arc<GpuCoordinator>) -> Self {
+        Self {
+            coordinator,
+            priority: JobPriority::Background,
+        }
     }
 }
 
@@ -138,17 +155,16 @@ impl AgentLlm for CoordinatorAgentLlm {
 
         let result = self
             .coordinator
-            .stream_complete_for_model(
-                role,
-                model_id,
-                JobPriority::Interactive,
-                messages,
-                opts,
-                chunk_tx,
-            )
+            .stream_complete_for_model(role, model_id, self.priority, messages, opts, chunk_tx)
             .await;
         let _ = forwarder.await;
         result
+    }
+
+    fn as_background_llm(&self) -> Option<Arc<dyn AgentLlm>> {
+        Some(Arc::new(Self::new_background(Arc::clone(
+            &self.coordinator,
+        ))))
     }
 }
 

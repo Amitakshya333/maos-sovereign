@@ -1893,6 +1893,7 @@ async fn email_send_rejects_draft_owned_by_another_run() {
         user_id: "local:test",
         has_content_taint: false,
         bot_id: None,
+        thread_id: None,
     };
     let facts = BTreeMap::new();
     let mail_ctx = MailToolCtx {

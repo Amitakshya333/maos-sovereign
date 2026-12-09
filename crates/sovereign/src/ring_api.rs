@@ -14,10 +14,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
-    create_contact, delete_contact, delete_memory, list_contacts, list_memory, upsert_memory,
-    AutoApprove, CreateMemoryV2Input, InsertTelemetryInput, JournalKind, Plan, RingError,
-    RingEvent, RingRuntime, RunMode, RunRow, RunStatus, StartRun, ABOUT_ME_CAP_CHARS,
-    DEFAULT_MEMORY_CAP_CHARS,
+    create_contact, delete_contact, delete_memory, list_contacts, list_memory, now_utc_rfc3339,
+    upsert_memory, AutoApprove, CreateMemoryV2Input, CreateRoutineInput, InsertTelemetryInput,
+    JournalKind, PatchRoutineInput, Plan, RingError, RingEvent, RingRuntime, RoutineMissedPolicy,
+    RoutineOverlapPolicy, RoutineRunLocation, RunMode, RunRow, RunStatus, StartRun,
+    ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
 };
 use sovereign_kb::vault::Caller;
 use std::convert::Infallible;
@@ -51,9 +52,16 @@ pub fn router(state: AppState) -> Router<AppState> {
         .layer(middleware::from_fn_with_state(state, require_ring_enabled))
 }
 
-/// Top-level Coworker REST routes (`CONTRACTS.md` §5.4 & §5.6) merged under `/api` by `server.rs`.
+/// Top-level Coworker REST routes (`CONTRACTS.md` §5.3, §5.4 & §5.6) merged under `/api` by `server.rs`.
 pub fn coworker_router(state: AppState) -> Router<AppState> {
     Router::new()
+        .route("/routines", get(get_routines).post(post_routines))
+        .route(
+            "/routines/{id}",
+            patch(patch_routine_route).delete(delete_routine_route),
+        )
+        .route("/routines/{id}/run", post(post_routine_run))
+        .route("/routines/{id}/runs", get(get_routine_runs))
         .route(
             "/memory",
             get(get_coworker_memory).post(post_coworker_memory),
@@ -1195,6 +1203,317 @@ async fn post_memory_undo_route(
     let user_id = caller.user_id;
     match ring.store.undo_memory_journal(&user_id, &journal_id) {
         Ok(_) => Json(json!({ "undone": true, "journal_id": journal_id })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RoutinesQuery {
+    bot_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RoutineRunsQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct PostRoutineBody {
+    bot_id: String,
+    title_sentence: String,
+    #[serde(default = "default_routine_trigger_kind")]
+    trigger_kind: String,
+    schedule: String,
+    recipe_id: String,
+    #[serde(default)]
+    slots_json: Option<Value>,
+    #[serde(default = "default_routine_mode")]
+    mode: String,
+    #[serde(default)]
+    watch_query_json: Option<Value>,
+    #[serde(default)]
+    quiet_hours: String,
+    #[serde(default)]
+    missed_policy: Option<String>,
+    #[serde(default)]
+    overlap_policy: Option<String>,
+    #[serde(default)]
+    run_location: Option<String>,
+    #[serde(default)]
+    until_at: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+fn default_routine_trigger_kind() -> String {
+    "schedule".to_owned()
+}
+
+fn default_routine_mode() -> String {
+    "tell".to_owned()
+}
+
+#[derive(Deserialize)]
+struct PatchRoutineBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    schedule: Option<String>,
+    #[serde(default)]
+    quiet_hours: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    missed_policy: Option<String>,
+    #[serde(default)]
+    overlap_policy: Option<String>,
+    #[serde(default)]
+    run_location: Option<String>,
+    #[serde(default)]
+    until_at: Option<Option<String>>,
+}
+
+fn json_field_or_empty(v: Option<Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                "{}".to_owned()
+            } else {
+                s
+            }
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+async fn get_routines(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    Query(query): Query<RoutinesQuery>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    match ring
+        .store
+        .list_routines(&caller.user_id, query.bot_id.as_deref())
+    {
+        Ok(routines) => Json(json!({ "routines": routines })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_routines(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    payload: std::result::Result<Json<PostRoutineBody>, JsonRejection>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let missed = match body
+        .missed_policy
+        .as_deref()
+        .map(RoutineMissedPolicy::parse)
+        .transpose()
+    {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => return ring_err_response(e),
+    };
+    let overlap = match body
+        .overlap_policy
+        .as_deref()
+        .map(RoutineOverlapPolicy::parse)
+        .transpose()
+    {
+        Ok(o) => o.unwrap_or_default(),
+        Err(e) => return ring_err_response(e),
+    };
+    let run_location = match body
+        .run_location
+        .as_deref()
+        .map(RoutineRunLocation::parse)
+        .transpose()
+    {
+        Ok(l) => l.unwrap_or_default(),
+        Err(e) => return ring_err_response(e),
+    };
+    let inp = CreateRoutineInput {
+        user_id: caller.user_id,
+        bot_id: body.bot_id,
+        title_sentence: body.title_sentence,
+        trigger_kind: body.trigger_kind,
+        schedule: body.schedule,
+        recipe_id: body.recipe_id,
+        slots_json: json_field_or_empty(body.slots_json),
+        mode: body.mode,
+        watch_query_json: json_field_or_empty(body.watch_query_json),
+        quiet_hours: body.quiet_hours,
+        missed_policy: missed,
+        overlap_policy: overlap,
+        run_location,
+        until_at: body.until_at,
+        next_run_at: None,
+        created_from_run_id: None,
+        thread_id: body.thread_id,
+    };
+    match ring.store.insert_routine(&inp) {
+        Ok(routine) => (StatusCode::CREATED, Json(json!({ "routine": routine }))).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn patch_routine_route(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    AxumPath(id): AxumPath<String>,
+    payload: std::result::Result<Json<PatchRoutineBody>, JsonRejection>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let missed = match body
+        .missed_policy
+        .as_deref()
+        .map(RoutineMissedPolicy::parse)
+        .transpose()
+    {
+        Ok(m) => m,
+        Err(e) => return ring_err_response(e),
+    };
+    let overlap = match body
+        .overlap_policy
+        .as_deref()
+        .map(RoutineOverlapPolicy::parse)
+        .transpose()
+    {
+        Ok(o) => o,
+        Err(e) => return ring_err_response(e),
+    };
+    let run_location = match body
+        .run_location
+        .as_deref()
+        .map(RoutineRunLocation::parse)
+        .transpose()
+    {
+        Ok(l) => l,
+        Err(e) => return ring_err_response(e),
+    };
+    let patch = PatchRoutineInput {
+        enabled: body.enabled,
+        schedule: body.schedule,
+        quiet_hours: body.quiet_hours,
+        mode: body.mode,
+        missed_policy: missed,
+        overlap_policy: overlap,
+        run_location,
+        until_at: body.until_at,
+        next_run_at: None,
+    };
+    match ring.store.patch_routine(&caller.user_id, &id, &patch) {
+        Ok(Some(routine)) => Json(json!({ "routine": routine })).into_response(),
+        Ok(None) => ring_err_response(RingError::not_found(
+            "not_found",
+            format!("routine '{id}' not found"),
+        )),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn delete_routine_route(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    match ring.store.delete_routine(&caller.user_id, &id) {
+        Ok(true) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Ok(false) => ring_err_response(RingError::not_found(
+            "not_found",
+            format!("routine '{id}' not found"),
+        )),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_routine_run(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let now = now_utc_rfc3339();
+    match ring.trigger_routine_now(&caller.user_id, &id, &now).await {
+        Ok(routine_run) => Json(json!({ "routine_run": routine_run })).into_response(),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn get_routine_runs(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<RoutineRunsQuery>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    match ring.store.get_routine_for_user(&caller.user_id, &id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return ring_err_response(RingError::not_found(
+                "not_found",
+                format!("routine '{id}' not found"),
+            ))
+        }
+        Err(e) => return ring_err_response(e),
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    match ring.store.list_routine_runs(&id, limit) {
+        Ok(runs) => Json(json!({ "runs": runs })).into_response(),
         Err(e) => ring_err_response(e),
     }
 }
