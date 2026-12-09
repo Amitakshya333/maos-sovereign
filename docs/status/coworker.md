@@ -18,11 +18,11 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-02 | core | 1 | CW-01 | merged (`cw-02-events-personas`) | 8db6158 (bab2635) |
 | CW-03 | ui | 1/2 | CW-00, CW-02 | mocks merged (live events on main `8db6158`) | 9291c12 (ab65e6c) |
 | CW-03b | ui | 1/2 | CW-03 | merged (`cw-03b-visual-system`, G1-G4 `3494f65`) | 72e7741 (3494f65) |
-| CW-04 | platform | 1 | CW-00 | merged (`cw-04-identity-acl` `4f5e96c`, temp admin gate on `/api/chat` + `/api/ring/*` until CW-11; check `/api/approvals` gate before CW-07) | 4f5e96c |
-| CW-05 | core | 2 | CW-02 | review (`cw-05-memory-checkpoint-docs` `26cffe0`, tab 2 wH:p5 -> Claude review) | — |
-| CW-06 | ui | 3 | CW-03b, CW-05 | merged (`cw-06-inbox-memory-cards`, `H1-H3` `e798a94`; live pending CW-05) | c1fd75c (e798a94) |
-| CW-07 | platform | 2 | CW-04 | pending | — |
-| CW-08 | core | 3 | CW-05 | pending | — |
+| CW-04 | platform | 1 | CW-00 | merged (`cw-04-identity-acl` `4f5e96c`, temp admin gate on `/api/chat` + `/api/ring/*` until CW-11; `/api/approvals` gated in CW-07) | 4f5e96c |
+| CW-05 | core | 2 | CW-02 | merged (`cw-05-memory-checkpoint-docs` `0e9f339` incl. 1-line `coworker_router` mount) | af091dd (0e9f339) |
+| CW-06 | ui | 3 | CW-03b, CW-05 | merged (`cw-06-inbox-memory-cards`, `H1-H3` `e798a94`; live API merged in CW-05 `af091dd`) | c1fd75c (e798a94) |
+| CW-07 | platform | 2 | CW-04 | review (`cw-07-connectors-raw-profiler`, tab 4 wH:pE fixing 4 REOPEN findings on `5880d47`) | — |
+| CW-08 | core | 3 | CW-05 | in_progress (`cw-08-routines-engine`, tab 2 wH:p5) | — |
 | CW-09 | platform | 3 | CW-07 | pending | — |
 | CW-10 | platform | 4 | CW-09 | pending | — |
 | CW-11 | core | 4 | CW-08, CW-10 | pending | — |
@@ -32,6 +32,6 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 ## Ownership Exceptions & Rulings (Claude)
 - **`CW-02` (`crates/sovereign/src/bots.rs`):** Core granted edit rights for `CW-02` only to add additive `#[serde(default)]` coworker fields (`persona`, `greeting`, `memory_cap_chars`, `avatar_color`, `avatar_glyph`).
 - **`CW-02` (`crates/sovereign/src/services.rs`, `BotPublic` ~lines 230–246):** Core granted edit rights for `CW-02` only for the `BotPublic` block. Platform (`cw-04-identity-acl`) does not touch it today; if `CW-04` merges after `CW-02` and conflicts there, Platform rebases onto `main`.
-- **`CW-05` / `CW-04` (`ring_api::coworker_router` in `crates/sovereign/src/server.rs`):** Core adds `pub fn coworker_router(state: AppState) -> Router<AppState>` in `crates/sovereign/src/ring_api.rs` (top-level `/api/memory*` and `/api/threads/{id}/files`), and must NOT edit `server.rs`. Platform adds `.merge(crate::ring_api::coworker_router(state.clone()))` inside `server.rs` authenticated `/api` router (either in `CW-04` if merging after `CW-05`, or as a one-line follow-up after `CW-05` lands).
+- **`CW-05` (`crates/sovereign/src/server.rs`):** Core added `pub fn coworker_router(state: AppState) -> Router<AppState>` in `crates/sovereign/src/ring_api.rs` (top-level `/api/memory*`, `/api/threads/{id}/files`, `/api/threads/{id}/close`) and was granted a 1-line Ownership Exception on `server.rs` (`build_router::api_protected`) to add `.merge(crate::ring_api::coworker_router(state.clone()))` verified by `0e9f339` / `af091dd`.
 - **`CW-04` (`crates/sovereign/src/main.rs`):** Platform granted edit rights for `CW-04` only for the 5 `sovereign user add` parts (`User` variant, `UserAction::Add`, dispatch arm, `cmd_user_add`, one help line; hash only in storage, never log raw token).
 - **`CW-04` -> `CW-11` Security Gate:** Platform adds a temporary admin-only gate on `/api/chat` and `/api/ring/*` (403 for non-admin `ring_users` tokens) in `CW-04`. Core removes it in `CW-11` after threading `Caller` into `kb_search` (`crates/sovereign-agent/src/tools.rs`) and all agent runs.
