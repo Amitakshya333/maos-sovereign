@@ -123,7 +123,11 @@ fn caller_clearance_math_is_fail_closed() {
 #[test]
 fn allowed_labels_follow_pack_clearances_with_fail_closed_default() {
     let packs = builtin_packs();
-    let with_pii = Caller::new("u", vec!["ops".into()], vec!["internal".into(), "pii".into()]);
+    let with_pii = Caller::new(
+        "u",
+        vec!["ops".into()],
+        vec!["internal".into(), "pii".into()],
+    );
     let allowed = allowed_labels_for(&with_pii, &packs);
     assert!(allowed.contains("email"));
     assert!(allowed.contains("phone"));
@@ -257,24 +261,38 @@ fn user_store_roundtrips_token_lookup() {
     assert_eq!(caller.user_id, "usr_ops");
     assert_eq!(caller.max_clearance_level(), 2);
 
-    assert!(store.find_by_token("no-such-token").expect("lookup").is_none());
+    assert!(store
+        .find_by_token("no-such-token")
+        .expect("lookup")
+        .is_none());
 
     let dup = store.add_user(
-        &NewUser::new("usr_ops", "Dup", vec![], vec!["internal".into()], "other-token").unwrap(),
+        &NewUser::new(
+            "usr_ops",
+            "Dup",
+            vec![],
+            vec!["internal".into()],
+            "other-token",
+        )
+        .unwrap(),
     );
     assert!(dup.is_err());
 }
 
 fn seed_source(db: &VaultDb) {
-    db.insert_source(&NewSource {
-        source_id: "src_test".into(),
-        kind: "drop_folder".into(),
-        location: "/tmp/cw04-drop".into(),
-        scope: "ops".into(),
-        labels: vec![],
-        clearance: "internal".into(),
-        retention_days: 90,
-    })
+    // CW-07: source registration is admin-only.
+    db.insert_source(
+        &Caller::workstation_admin(),
+        &NewSource {
+            source_id: "src_test".into(),
+            kind: "drop_folder".into(),
+            location: "/tmp/cw04-drop".into(),
+            scope: "ops".into(),
+            labels: vec![],
+            clearance: "internal".into(),
+            retention_days: 90,
+        },
+    )
     .expect("insert source");
 }
 
@@ -295,6 +313,7 @@ fn vault_series_reads_are_caller_filtered_in_sql() {
             unit: "u".into(),
             quality: "good".into(),
             source_id: "src_test".into(),
+            doc_id: String::new(),
         },
         &restricted,
     )
@@ -309,6 +328,7 @@ fn vault_series_reads_are_caller_filtered_in_sql() {
             unit: "u".into(),
             quality: "good".into(),
             source_id: "src_test".into(),
+            doc_id: String::new(),
         },
         &internal,
     )
@@ -414,16 +434,14 @@ fn vault_facts_and_notes_are_caller_filtered_in_sql() {
         &restricted,
     )
     .unwrap();
-    assert!(
-        db.get_note_as(&finance_reader, "finance/daily/2026-12-01.md")
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        db.get_note_as(&cleared_caller(), "finance/daily/2026-12-01.md")
-            .unwrap()
-            .is_some()
-    );
+    assert!(db
+        .get_note_as(&finance_reader, "finance/daily/2026-12-01.md")
+        .unwrap()
+        .is_none());
+    assert!(db
+        .get_note_as(&cleared_caller(), "finance/daily/2026-12-01.md")
+        .unwrap()
+        .is_some());
     assert!(db.list_notes_as(&finance_reader, None).unwrap().is_empty());
     assert_eq!(db.list_notes_as(&cleared_caller(), None).unwrap().len(), 1);
 }

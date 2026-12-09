@@ -3449,6 +3449,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "chrono",
  "clap",
  "console",
  "futures-util",
@@ -3628,6 +3629,7 @@ dependencies = [
 name = "sovereign-vault"
 version = "0.1.0"
 dependencies = [
+ "calamine",
  "chrono",
  "hex",
  "regex",
