@@ -293,6 +293,7 @@ pub fn build_router(state: AppState) -> Router {
             "/ring",
             crate::ring_api::router(state.clone()).layer(middleware::from_fn(require_agent_admin)),
         )
+        .merge(crate::ring_api::coworker_router(state.clone()))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mut router = Router::new()

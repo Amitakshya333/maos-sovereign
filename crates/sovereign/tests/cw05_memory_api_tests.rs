@@ -1,17 +1,9 @@
-use axum::body::Body;
-use axum::http::Request;
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::Router;
 use reqwest::header::AUTHORIZATION;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
-use sovereign::ring_api::coworker_router;
-use sovereign::server::{
-    build_app_state, build_router, generate_session_token, resolve_caller_from_token, AppState,
-};
+use sovereign::server::{build_app_state, build_router, generate_session_token};
 use sovereign::services::{build_app_services, workstation_user_id};
 use sovereign_agent::ring::{AutoApprove, RunMode, RunRow, RunStatus, UpsertThreadDocInput};
 use sovereign_agent::AgentLlm;
@@ -120,38 +112,7 @@ documents = "./roots/documents"
     let addr = listener.local_addr().unwrap();
     let token = generate_session_token();
     let state = build_app_state(cfg, token.clone(), false, addr.port(), services);
-
-    async fn test_auth(
-        axum::extract::State(st): axum::extract::State<AppState>,
-        mut req: Request<Body>,
-        next: Next,
-    ) -> Response {
-        let tok = req
-            .headers()
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        match tok.and_then(|t| resolve_caller_from_token(&st.users, &st.token, t)) {
-            Some(c) => {
-                req.extensions_mut().insert(c);
-                next.run(req).await
-            }
-            None => (
-                StatusCode::UNAUTHORIZED,
-                axum::Json(json!({ "error": "unauthorized" })),
-            )
-                .into_response(),
-        }
-    }
-
-    let app = Router::new()
-        .nest(
-            "/api",
-            coworker_router(state.clone())
-                .layer(middleware::from_fn_with_state(state.clone(), test_auth))
-                .with_state(state.clone()),
-        )
-        .merge(build_router(state));
+    let app = build_router(state);
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -433,13 +394,20 @@ async fn cw05_reopen_8_coworker_router_enforces_caller_isolation_and_auth() {
         )
         .unwrap();
 
-    // Unauthenticated /api/memory rejected with 401
+    // Unauthenticated /api/memory & /api/threads/{id}/files rejected with 401 by real require_auth
     let unauth = client
         .get(format!("{}/api/memory", srv.base))
         .send()
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let unauth_post = client
+        .post(format!("{}/api/memory", srv.base))
+        .json(&json!({ "target": "coworker", "kind": "fact", "key": "k", "value": "v" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
 
     // Alice stores memory & thread file using her non-admin bearer token
     let post_a = client
@@ -521,6 +489,26 @@ async fn cw05_reopen_8_coworker_router_enforces_caller_isolation_and_auth() {
         .await
         .unwrap();
     assert_eq!(bob_files.status(), StatusCode::FORBIDDEN);
+
+    let alice_files = client
+        .get(format!("{}/api/threads/{alice_tid}/files", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_files.status(), StatusCode::OK);
+    let alice_files_body: Value = alice_files.json().await.unwrap();
+    assert_eq!(alice_files_body["thread_id"], json!(alice_tid));
+    assert_eq!(alice_files_body["files"][0]["name"], json!("alice.txt"));
+
+    // Non-admin caller still blocked from admin-only /api/ring/memory while /api/memory works
+    let alice_legacy = client
+        .get(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_legacy.status(), StatusCode::FORBIDDEN);
 
     let bob_del = client
         .delete(format!(
