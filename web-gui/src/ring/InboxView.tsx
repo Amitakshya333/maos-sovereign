@@ -339,7 +339,15 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const started = await startRun({ prompt: text, bot_id: selectedCoworker.id });
+      const routedPrompt =
+        selectedCoworker.id !== 'lead' && !text.startsWith(`@${selectedCoworker.id}`)
+          ? `@${selectedCoworker.id} ${text}`
+          : text;
+      const started = await startRun({
+        prompt: routedPrompt,
+        bot_id: selectedCoworker.id,
+        client: 'gui',
+      });
       const optimistic: InboxItemPayload = {
         item_id: `inb_live_${started.run_id}`,
         tab: 'fyi',

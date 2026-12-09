@@ -366,12 +366,27 @@ export async function deleteMemoryV2(
 export async function clearMemoryV2(
   target: 'about_me' | 'coworker',
   bot_id?: string,
+  ids?: Array<string | number>,
 ): Promise<{ cleared: number; journal_id: string }> {
-  return apiJson('/api/memory/clear', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target, ...(bot_id ? { bot_id } : {}) }),
-  });
+  try {
+    return await apiJson('/api/memory/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target, ...(bot_id ? { bot_id } : {}) }),
+    });
+  } catch (err) {
+    if (err instanceof RingApiError && (err.status === 404 || err.status === 405) && ids && ids.length > 0) {
+      let cleared = 0;
+      let lastJournalId = '';
+      for (const id of ids) {
+        const res = await deleteMemoryV2(id, target, bot_id);
+        if (res.deleted) cleared += 1;
+        if (res.journal_id) lastJournalId = res.journal_id;
+      }
+      return { cleared, journal_id: lastJournalId };
+    }
+    throw err;
+  }
 }
 
 export async function getMemoryJournal(limit = 50): Promise<MemoryJournalEntry[]> {
@@ -610,10 +625,11 @@ export async function searchVault(q: string, scope?: string, limit = 20): Promis
 }
 
 export async function runVaultDigest(scope?: string, date?: string): Promise<{ digests_written: number; notes: string[] }> {
+  const resolvedDate = date || new Date().toISOString().slice(0, 10);
   return apiJson('/api/vault/digest/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...(scope ? { scope } : {}), ...(date ? { date } : {}) }),
+    body: JSON.stringify({ date: resolvedDate, ...(scope ? { scope } : {}) }),
   });
 }
 
@@ -621,11 +637,22 @@ export async function exportVaultScope(
   scope: string,
   dest_dir: string,
 ): Promise<{ exported_files: number; scope: string; dest_dir: string }> {
-  return apiJson('/api/vault/export', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ scope, dest_dir }),
-  });
+  try {
+    return await apiJson('/api/vault/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope, dest_dir }),
+    });
+  } catch (err) {
+    if (err instanceof RingApiError && (err.status === 404 || err.status === 405)) {
+      throw new RingApiError(
+        err.status,
+        'export_unavailable',
+        'External Markdown export is not enabled on this server.',
+      );
+    }
+    throw err;
+  }
 }
 
 // GET /api/ring/runs/{id}/events. Parses id:/event:/data: lines by hand like

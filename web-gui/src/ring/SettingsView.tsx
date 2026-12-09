@@ -353,9 +353,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     className="cw-btn"
                     onClick={() =>
-                      void runVaultDigest().then((r) =>
-                        setStatusNote(`Built ${r.digests_written} digest note cleanly.`),
-                      )
+                      void runVaultDigest(undefined, new Date().toISOString().slice(0, 10))
+                        .then((r) =>
+                          setStatusNote(`Built ${r.digests_written} digest note cleanly.`),
+                        )
+                        .catch((err: unknown) =>
+                          setStatusNote(err instanceof Error ? err.message : 'Digest failed.'),
+                        )
                     }
                   >
                     Build digest

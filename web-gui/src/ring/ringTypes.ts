@@ -676,7 +676,7 @@ export interface DomainModel {
   glossary?: Record<string, string>;
   entities?: Array<{ name: string; plural: string; id_column: string; sources: string[] }>;
   metrics?: Array<{ name: string; unit: string; entity: string; source_column: string; good_direction: string }>;
-  events?: string[];
+  events?: Array<string | { name: string; source_column?: string; description?: string }>;
   suggested_scopes?: string[];
   suggested_coworkers?: Array<{
     id: string;
@@ -740,6 +740,10 @@ export interface VaultTreeNode {
   path: string;
   name: string;
   kind: 'daily' | 'entity' | 'topic' | 'folder' | 'note' | string;
+  title?: string;
+  date?: string | null;
+  tags?: string[];
+  anomaly_count?: number;
   updated_at?: string;
   children?: VaultTreeNode[];
 }
@@ -752,10 +756,14 @@ export interface VaultTreeScope {
 export interface VaultNoteResponse {
   path: string;
   scope: string;
+  title?: string;
+  kind?: string;
+  date?: string | null;
+  anomaly_count?: number;
   frontmatter: Record<string, unknown>;
   content_md: string;
   links: string[];
-  backlinks: string[];
+  backlinks?: string[];
   tags: string[];
   sha256: string;
 }
@@ -769,12 +777,14 @@ export interface VaultBacklinkRow {
 export interface VaultTagRow {
   tag: string;
   count: number;
-  notes: string[];
+  notes?: string[];
 }
 
 export interface VaultGraphNode {
-  id: string;
-  label: string;
+  id?: string;
+  path?: string;
+  label?: string;
+  title?: string;
   scope: string;
   kind: string;
   degree: number;
@@ -794,7 +804,8 @@ export interface VaultGraphResponse {
 export interface VaultCalendarDay {
   date: string;
   path: string;
-  scope: string;
+  scope?: string;
+  title?: string;
   anomaly_count: number;
 }
 
@@ -804,7 +815,7 @@ export interface VaultCalendarResponse {
 }
 
 export interface VaultSearchHit {
-  doc_id: string;
+  doc_id?: string;
   title: string;
   path: string;
   scope: string;
@@ -817,7 +828,7 @@ export interface VaultSearchHit {
 export type MemoryInclusion = 'always' | 'relevant';
 
 export interface MemoryV2Item {
-  id: string;
+  id: string | number;
   bot_id?: string | null;
   kind: string;
   key: string;
@@ -845,15 +856,24 @@ export interface MemoryGetResponse {
 }
 
 export interface MemoryJournalEntry {
+  id?: number;
   journal_id: string;
-  target: 'about_me' | 'coworker';
+  user_id?: string;
+  target?: 'about_me' | 'coworker';
+  target_kind?: 'profile' | 'memory' | string;
   bot_id?: string | null;
-  op: 'add' | 'update' | 'delete' | 'consolidate' | 'undo';
-  summary: string;
+  item_key?: string;
+  op: 'add' | 'update' | 'delete' | 'consolidate' | 'undo' | 'bulk_clear' | string;
+  summary?: string;
   quote?: string | null;
-  item_id?: string | null;
+  item_id?: string | number | null;
+  before_json?: string | null;
+  after_json?: string | null;
+  source_run_id?: string | null;
+  tainted?: boolean;
   undone: boolean;
   created_at: string;
+  undone_at?: string | null;
 }
 
 export interface BriefSectionBullet {

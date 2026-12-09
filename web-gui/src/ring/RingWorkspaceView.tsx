@@ -310,7 +310,7 @@ export function RingWorkspaceView() {
   const [instructionsOpen, setInstructionsOpen] = useState(false);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [clearMemConfirm, setClearMemConfirm] = useState(false);
-  const [coworkerMemIds, setCoworkerMemIds] = useState<string[]>([]);
+  const [coworkerMemIds, setCoworkerMemIds] = useState<Array<string | number>>([]);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   // Resizable + collapsible Contacts column (D2)
@@ -2726,7 +2726,7 @@ export function RingWorkspaceView() {
                           type="button"
                           className="cw-btn cw-btn-danger"
                           onClick={() => {
-                            void clearMemoryV2('coworker', activeCoworker.id).then((res) => {
+                            void clearMemoryV2('coworker', activeCoworker.id, coworkerMemIds).then((res) => {
                               setCoworkerMemIds([]);
                               setClearMemConfirm(false);
                               setSettingsNotice(
