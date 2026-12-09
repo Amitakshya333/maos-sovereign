@@ -501,14 +501,52 @@ async fn cw05_reopen_8_coworker_router_enforces_caller_isolation_and_auth() {
     assert_eq!(alice_files_body["thread_id"], json!(alice_tid));
     assert_eq!(alice_files_body["files"][0]["name"], json!("alice.txt"));
 
-    // Non-admin caller still blocked from admin-only /api/ring/memory while /api/memory works
+    // CW-11: /api/ring/memory is per-caller (temporary admin gate removed). Alice writes
+    // one ring-memory item, reads it back, and Bob sees zero of her items.
+    let alice_ring_before: Value = client
+        .get(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let before_n = alice_ring_before["items"].as_array().unwrap().len();
+    let alice_ring_post = client
+        .post(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "kind": "fact", "key": "alice-ring-key", "value": "alice-ring-value" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_ring_post.status(), StatusCode::OK);
     let alice_legacy = client
         .get(format!("{}/api/ring/memory", srv.base))
         .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(alice_legacy.status(), StatusCode::FORBIDDEN);
+    assert_eq!(alice_legacy.status(), StatusCode::OK);
+    let alice_ring_items: Value = alice_legacy.json().await.unwrap();
+    assert_eq!(
+        alice_ring_items["items"].as_array().unwrap().len(),
+        before_n + 1
+    );
+    assert!(alice_ring_items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["key"] == json!("alice-ring-key")));
+    let bob_legacy = client
+        .get(format!("{}/api/ring/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_legacy.status(), StatusCode::OK);
+    let bob_ring_items: Value = bob_legacy.json().await.unwrap();
+    assert_eq!(bob_ring_items["items"].as_array().unwrap().len(), 0);
 
     let bob_del = client
         .delete(format!(

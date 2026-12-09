@@ -176,7 +176,9 @@ pub fn check_numerals(text: &str, allowed: &[f64]) -> Vec<String> {
         if chars[idx] == '$' {
             idx += 1;
         }
+        let mut negative = false;
         if idx < chars.len() && chars[idx] == '-' {
+            negative = true;
             idx += 1;
         }
         let mut digits = String::new();
@@ -214,7 +216,8 @@ pub fn check_numerals(text: &str, allowed: &[f64]) -> Vec<String> {
             continue;
         }
         let span: String = chars[start..idx].iter().collect();
-        let value: f64 = match digits.parse() {
+        let value: f64 = match digits.parse::<f64>() {
+            Ok(v) if negative => -v,
             Ok(v) => v,
             Err(_) => continue,
         };

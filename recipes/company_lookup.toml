@@ -1,0 +1,33 @@
+id = "company_lookup"
+title = "Query company knowledge and metrics"
+description = "Search caller-scoped company notes, time series, historical facts, and period comparisons."
+family = "report"
+priority = 65
+
+[match]
+any = [
+  '\b(?:company|vault|historical\s+fact|facts?\s+at|compare\s+periods|time\s+series|entity\s+history)\b.*\b(?:search|lookup|query|check|history|compare|summary)\b',
+]
+all = []
+none = ['\b(undo|cancel|stop|delete|remove|email)\b']
+verbs = ["search", "query", "compare", "check"]
+examples = [
+  "company lookup for period stats",
+  "compare periods and check the delta",
+  "vault search for threshold facts",
+]
+
+[slots.query]
+type = "string"
+required = true
+description = "Search query or topic to look up in the company vault"
+
+[[steps]]
+id = "lookup"
+tool = "company_search"
+title = "Search company records for '{{slots.query}}'"
+args = { query = "{{slots.query}}" }
+
+[finish]
+summary = "Found {{steps.lookup.count}} company result(s) for '{{slots.query}}'."
+notify = false

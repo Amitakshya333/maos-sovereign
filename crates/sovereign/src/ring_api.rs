@@ -1,5 +1,5 @@
 use crate::server::AppState;
-use crate::services::workstation_user_id;
+use crate::services::{agent_caller_from_caller, workstation_user_id};
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -230,13 +230,19 @@ struct PostRunBody {
     model_id: Option<String>,
     #[serde(default)]
     enable_thinking: bool,
+    #[serde(default)]
+    bot_id: Option<String>,
 }
 
 fn default_client() -> String {
     "api".to_owned()
 }
 
-async fn post_runs(State(state): State<AppState>, Json(body): Json<PostRunBody>) -> Response {
+async fn post_runs(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<PostRunBody>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
@@ -278,7 +284,13 @@ async fn post_runs(State(state): State<AppState>, Json(body): Json<PostRunBody>)
         }
     }
 
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
+    let bot_id = body
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     match ring.start_run(StartRun {
         prompt: body.prompt,
         attachments: body.attachments,
@@ -294,6 +306,8 @@ async fn post_runs(State(state): State<AppState>, Json(body): Json<PostRunBody>)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         enable_thinking: body.enable_thinking,
+        bot_id,
+        caller: Some(agent_caller_from_caller(&caller)),
     }) {
         Ok(run_id) => {
             let row_meta = ring.get_run(&run_id).ok().flatten();
@@ -320,7 +334,11 @@ struct ListRunsQuery {
     status: Option<String>,
 }
 
-async fn get_runs(State(state): State<AppState>, Query(query): Query<ListRunsQuery>) -> Response {
+async fn get_runs(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<ListRunsQuery>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
@@ -333,7 +351,7 @@ async fn get_runs(State(state): State<AppState>, Query(query): Query<ListRunsQue
         _ => None,
     };
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.list_runs(&user_id, status, limit) {
         Ok(rows) => {
             let summaries: Vec<Value> = rows
@@ -346,12 +364,16 @@ async fn get_runs(State(state): State<AppState>, Query(query): Query<ListRunsQue
     }
 }
 
-async fn get_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> Response {
+async fn get_run(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     let row = match ring.get_run(&run_id) {
         Ok(Some(r)) if r.user_id == user_id => r,
         Ok(Some(_)) => {
@@ -410,6 +432,7 @@ struct EventsQuery {
 
 async fn get_run_events(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(run_id): AxumPath<String>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
@@ -418,6 +441,21 @@ async fn get_run_events(
         Ok(r) => r,
         Err(resp) => return *resp,
     };
+
+    // Owner check first: event streams must not leak across callers.
+    match ring.get_run(&run_id) {
+        Ok(Some(row)) if row.user_id == caller.user_id => {}
+        Ok(Some(_)) => {
+            return ring_err_response(RingError::policy_denied("run belongs to another user"))
+        }
+        Ok(None) => {
+            return ring_err_response(RingError::not_found(
+                "run_not_found",
+                format!("run '{run_id}' not found"),
+            ));
+        }
+        Err(e) => return ring_err_response(e),
+    }
 
     let after_seq = query.after.unwrap_or_else(|| {
         headers
@@ -462,6 +500,7 @@ fn ring_event_to_sse(ev: RingEvent) -> Event {
 
 async fn post_plan_edit(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(run_id): AxumPath<String>,
     payload: Result<Json<EditPlanRequest>, JsonRejection>,
 ) -> Response {
@@ -473,7 +512,7 @@ async fn post_plan_edit(
         Ok(j) => j,
         Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.edit_plan(&run_id, &user_id, body) {
         Ok(plan) => Json(json!({ "ok": true, "plan": plan })).into_response(),
         Err(e) => ring_err_response(e),
@@ -482,13 +521,14 @@ async fn post_plan_edit(
 
 async fn post_cancel(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.cancel(&run_id, &user_id) {
         Ok(()) => Json(json!({ "ok": true, "status": "cancelled" })).into_response(),
         Err(e) => ring_err_response(e),
@@ -497,13 +537,14 @@ async fn post_cancel(
 
 async fn post_resume(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.resume(&run_id, &user_id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => ring_err_response(e),
@@ -519,6 +560,7 @@ struct SteerBody {
 
 async fn post_steer(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(run_id): AxumPath<String>,
     payload: Result<Json<SteerBody>, JsonRejection>,
 ) -> Response {
@@ -530,7 +572,7 @@ async fn post_steer(
         Ok(j) => j,
         Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.steer(&run_id, &user_id, &body.action, body.note.as_deref()) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => ring_err_response(e),
@@ -542,13 +584,17 @@ struct ThreadsQuery {
     limit: Option<usize>,
 }
 
-async fn get_threads(State(state): State<AppState>, Query(query): Query<ThreadsQuery>) -> Response {
+async fn get_threads(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<ThreadsQuery>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.store.list_threads(&user_id, limit) {
         Ok(threads) => Json(json!({ "threads": threads })).into_response(),
         Err(e) => ring_err_response(e),
@@ -557,13 +603,14 @@ async fn get_threads(State(state): State<AppState>, Query(query): Query<ThreadsQ
 
 async fn get_thread_detail(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(thread_id): AxumPath<String>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.store.get_thread_detail(&user_id, &thread_id) {
         Ok(Some(detail)) => {
             let runs: Vec<Value> = detail
@@ -715,6 +762,7 @@ struct TelemetryQueryParams {
 
 async fn get_telemetry(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(query): Query<TelemetryQueryParams>,
 ) -> Response {
     let ring = match require_ring(&state) {
@@ -722,7 +770,7 @@ async fn get_telemetry(
         Err(resp) => return *resp,
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.store.query_telemetry(
         &user_id,
         query.scope.as_deref(),
@@ -737,6 +785,7 @@ async fn get_telemetry(
 
 async fn post_telemetry(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     payload: Result<Json<InsertTelemetryInput>, JsonRejection>,
 ) -> Response {
     let ring = match require_ring(&state) {
@@ -747,7 +796,7 @@ async fn post_telemetry(
         Ok(j) => j,
         Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     let entry = match ring.store.insert_telemetry(&user_id, &body) {
         Ok(entry) => entry,
         Err(e) => return ring_err_response(e),
@@ -785,12 +834,15 @@ fn default_profile_confidence() -> f64 {
     0.9
 }
 
-async fn get_profile(State(state): State<AppState>) -> Response {
+async fn get_profile(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.store.list_profile(&user_id, false) {
         Ok(items) => Json(json!({ "items": items })).into_response(),
         Err(e) => ring_err_response(e),
@@ -799,6 +851,7 @@ async fn get_profile(State(state): State<AppState>) -> Response {
 
 async fn put_profile(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     payload: Result<Json<PutProfileBody>, JsonRejection>,
 ) -> Response {
     let ring = match require_ring(&state) {
@@ -809,7 +862,7 @@ async fn put_profile(
         Ok(j) => j,
         Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.store.upsert_profile(
         &user_id,
         &body.category,
@@ -826,13 +879,14 @@ async fn put_profile(
 
 async fn delete_profile_route(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.store.delete_profile(&user_id, id) {
         Ok(deleted) if deleted => Json(json!({ "deleted": true })).into_response(),
         Ok(_) => (
@@ -844,12 +898,15 @@ async fn delete_profile_route(
     }
 }
 
-async fn get_undo_list(State(state): State<AppState>) -> Response {
+async fn get_undo_list(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.list_undo(&user_id) {
         Ok(journals) => {
             let items: Vec<Value> = journals
@@ -890,13 +947,14 @@ async fn get_undo_list(State(state): State<AppState>) -> Response {
 
 async fn post_undo(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(journal_id): AxumPath<String>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match ring.undo(&journal_id, &user_id).await {
         Ok(res) => Json(json!({
             "ok": true,
@@ -944,24 +1002,31 @@ struct PostMemoryBody {
     value: String,
 }
 
-async fn get_memory(State(state): State<AppState>) -> Response {
+async fn get_memory(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match list_memory(&ring.store, &user_id) {
         Ok(items) => Json(json!({ "items": items })).into_response(),
         Err(e) => ring_err_response(e),
     }
 }
 
-async fn post_memory(State(state): State<AppState>, Json(body): Json<PostMemoryBody>) -> Response {
+async fn post_memory(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<PostMemoryBody>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match upsert_memory(
         &ring.store,
         &user_id,
@@ -977,13 +1042,14 @@ async fn post_memory(State(state): State<AppState>, Json(body): Json<PostMemoryB
 
 async fn delete_memory_route(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match delete_memory(&ring.store, &user_id, id) {
         Ok(true) => Json(json!({ "ok": true })).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
@@ -1533,12 +1599,16 @@ struct PostContactBody {
     aliases: String,
 }
 
-async fn get_contacts(State(state): State<AppState>, Query(q): Query<ContactsQuery>) -> Response {
+async fn get_contacts(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<ContactsQuery>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match list_contacts(&ring.store, &user_id, q.q.as_deref()) {
         Ok(contacts) => Json(json!({ "contacts": contacts })).into_response(),
         Err(e) => ring_err_response(e),
@@ -1547,13 +1617,14 @@ async fn get_contacts(State(state): State<AppState>, Query(q): Query<ContactsQue
 
 async fn post_contacts(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(body): Json<PostContactBody>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match create_contact(
         &ring.store,
         &user_id,
@@ -1571,13 +1642,14 @@ async fn post_contacts(
 
 async fn delete_contact_route(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let user_id = workstation_user_id();
+    let user_id = caller.user_id.clone();
     match delete_contact(&ring.store, &user_id, id) {
         Ok(true) => Json(json!({ "ok": true })).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),

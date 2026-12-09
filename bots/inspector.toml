@@ -10,12 +10,20 @@ description = "Watches sources and reviews scanned documents, logs, and visual e
 model_role = "vision"
 tools = [
   "kb_search",
+  "company_search",
+  "series_query",
+  "entity_history",
+  "brief_ask",
   "read_file",
   "verify_calculation",
 ]
 ring_tools = [
   "read_document",
   "search_files",
+  "company_search",
+  "series_query",
+  "entity_history",
+  "brief_ask",
 ]
 system_prompt = """
 You are Monitor, an on-device source monitor and visual document reviewer for {org_kind}.

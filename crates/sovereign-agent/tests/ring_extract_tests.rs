@@ -96,6 +96,7 @@ impl ExtractEnv {
             office: Arc::new(SovereignOfficeWriter::new(&templates_dir)),
             sandbox: Arc::new(SovereignSandbox::new()),
             artifacts,
+            company_vault: None,
         });
         Self {
             base,
@@ -115,6 +116,7 @@ impl ExtractEnv {
             extractor: Some(extractor),
             tool_deps: Some(&self.tool_deps),
             allow_vision: false,
+            caller: None,
         }
     }
 
@@ -1615,6 +1617,7 @@ async fn verify_calculation_resolves_ring_vpath_without_ads_error() {
         extractor: None,
         tool_deps: Some(env.tool_deps.as_ref()),
         allow_vision: false,
+        caller: None,
     };
     let outcome = preview_with_extract(
         "verify_calculation",

@@ -10,6 +10,11 @@ description = "Runs isolated diagnostic checks, data transforms, and structured 
 model_role = "code"
 tools = [
   "kb_search",
+  "company_search",
+  "series_query",
+  "facts_at",
+  "entity_history",
+  "compare_periods",
   "read_file",
   "write_file",
   "run_sandbox",
@@ -21,6 +26,11 @@ ring_tools = [
   "search_files",
   "list_dir",
   "kb_search",
+  "company_search",
+  "series_query",
+  "facts_at",
+  "entity_history",
+  "compare_periods",
 ]
 system_prompt = """
 You are Specialist, an on-device domain technical specialist for {org_kind}.

@@ -404,6 +404,12 @@ async fn cmd_chat(
                 }
                 eprintln!("[tool] {} {}", tc.name, tc.arguments);
             }
+            AgentEvent::ToolResult {
+                name, ok, output, ..
+            } => {
+                let preview: String = output.chars().take(300).collect();
+                eprintln!("[tool-result] {name} ok={ok} {preview}");
+            }
             AgentEvent::ApprovalRequired(req) => {
                 if auto_approve {
                     eprintln!("[approval:auto] {} ({}) id={}", req.tool, req.risk, req.id);

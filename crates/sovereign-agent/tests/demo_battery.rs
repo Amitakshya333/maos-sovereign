@@ -245,6 +245,7 @@ async fn twenty_prompt_demo_battery_succeeds_without_context_overflow() {
         office: Arc::new(SovereignOfficeWriter::default()),
         sandbox: Arc::new(SovereignSandbox::new()),
         artifacts: Arc::clone(&artifacts),
+        company_vault: None,
     });
 
     struct BatteryCase {

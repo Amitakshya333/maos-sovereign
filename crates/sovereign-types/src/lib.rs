@@ -166,6 +166,8 @@ pub enum SovereignError {
     InvalidInput(String),
     #[error("policy denied: {0}")]
     PolicyDenied(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("timeout: {0}")]
     Timeout(String),
     #[error("internal error: {0}")]

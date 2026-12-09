@@ -10,12 +10,20 @@ description = "Watches connected sources and runs scheduled checks across {entit
 model_role = "vision"
 tools = [
   "kb_search",
+  "company_search",
+  "series_query",
+  "entity_history",
+  "brief_ask",
   "read_file",
   "verify_calculation",
 ]
 ring_tools = [
   "read_document",
   "search_files",
+  "company_search",
+  "series_query",
+  "entity_history",
+  "brief_ask",
 ]
 system_prompt = """
 You are Monitor for {org_kind}. Watch data sources, logs, and visual records for {entity_plural}, surface abnormal changes for each {entity_singular}, and verify reported figures.

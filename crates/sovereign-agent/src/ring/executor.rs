@@ -3,11 +3,12 @@ use crate::artifacts::ArtifactRegistry;
 use crate::loop_runner::{AgentAuditSink, AgentLlm};
 use crate::ring::delegate::{
     budget_exceeded_report, child_tool_catalogue, eligible_delegation_bots,
-    extract_facts_from_child_tool_result, match_explicit_delegation, wrap_untrusted_context_value,
-    BudgetExceededContext, ChildBudget, CHILD_WALL_CLOCK_SECS, DEFAULT_DELEGATION_MAX_TOKENS,
-    DEFAULT_MAX_DELEGATION_DEPTH, MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET,
-    REPORT_BUDGET_RESERVE,
+    extract_facts_from_child_tool_result, match_explicit_delegation, parse_at_mentions,
+    wrap_untrusted_context_value, BudgetExceededContext, ChildBudget, CHILD_WALL_CLOCK_SECS,
+    DEFAULT_DELEGATION_MAX_TOKENS, DEFAULT_MAX_DELEGATION_DEPTH, MAX_COWORKER_REPLIES,
+    MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
 };
+use crate::tools::AgentCaller;
 
 type DelegationFuture<'a> =
     Pin<Box<dyn Future<Output = RingResult<(AgentReport, String)>> + Send + 'a>>;
@@ -104,6 +105,11 @@ impl Default for RingRuntimeConfig {
     }
 }
 
+/// Resolves the [`AgentCaller`] (groups + clearances) for persisted/background runs (CW-11).
+pub trait CallerResolver: Send + Sync {
+    fn resolve_caller(&self, user_id: &str) -> Option<AgentCaller>;
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StartRun {
     pub prompt: String,
@@ -115,6 +121,8 @@ pub struct StartRun {
     pub thread_id: Option<String>,
     pub model_id: Option<String>,
     pub enable_thinking: bool,
+    pub bot_id: Option<String>,
+    pub caller: Option<AgentCaller>,
 }
 
 struct RingRunLlmAdapter {
@@ -235,6 +243,7 @@ pub struct RingRuntime {
     pub artifacts: Option<Arc<ArtifactRegistry>>,
     pub extractor: Option<Arc<dyn DocExtractor>>,
     pub tool_deps: Option<Arc<ToolDependencies>>,
+    pub caller_resolver: Option<Arc<dyn CallerResolver>>,
     pub personas: Vec<RingBotPersona>,
     broadcasters: Mutex<HashMap<String, broadcast::Sender<RingEvent>>>,
     cancel_signals: Mutex<HashMap<String, CancelSignal>>,
@@ -244,6 +253,7 @@ pub struct RingRuntime {
     edit_before_commit_hook: Mutex<Option<EditPlanHook>>,
     steer_notes: Mutex<HashMap<String, Vec<String>>>,
     run_llms: Mutex<HashMap<String, Arc<dyn AgentLlm>>>,
+    callers_by_run: Mutex<HashMap<String, AgentCaller>>,
     maintenance_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -286,6 +296,7 @@ impl RingRuntime {
             artifacts: None,
             extractor: None,
             tool_deps: None,
+            caller_resolver: None,
             personas: Vec::new(),
             broadcasters: Mutex::new(HashMap::new()),
             cancel_signals: Mutex::new(HashMap::new()),
@@ -295,6 +306,7 @@ impl RingRuntime {
             edit_before_commit_hook: Mutex::new(None),
             steer_notes: Mutex::new(HashMap::new()),
             run_llms: Mutex::new(HashMap::new()),
+            callers_by_run: Mutex::new(HashMap::new()),
             maintenance_task: Mutex::new(None),
         }
     }
@@ -332,6 +344,11 @@ impl RingRuntime {
 
     pub fn with_tool_deps(mut self, tool_deps: Arc<ToolDependencies>) -> Self {
         self.tool_deps = Some(tool_deps);
+        self
+    }
+
+    pub fn with_caller_resolver(mut self, resolver: Arc<dyn CallerResolver>) -> Self {
+        self.caller_resolver = Some(resolver);
         self
     }
 
@@ -476,6 +493,16 @@ impl RingRuntime {
         let cancel = CancelSignal::new();
         let (btx, _) = broadcast::channel(256);
         self.register_run_channels(&run_id, btx, cancel.clone());
+        let resolved_caller = req.caller.clone().or_else(|| {
+            self.caller_resolver
+                .as_ref()
+                .and_then(|r| r.resolve_caller(&req.user_id))
+        });
+        if let Some(ref c) = resolved_caller {
+            if let Ok(mut g) = self.callers_by_run.lock() {
+                g.insert(run_id.clone(), c.clone());
+            }
+        }
 
         let rt = Arc::clone(self);
         let spawned_id = run_id.clone();
@@ -587,6 +614,8 @@ impl RingRuntime {
             thread_id: eff_thread,
             model_id: None,
             enable_thinking: false,
+            bot_id: None,
+            caller: None,
         };
         let exec_res = self
             .execute_run_inner(&run_id, &req, &cancel, false, Instant::now())
@@ -1102,6 +1131,23 @@ impl RingRuntime {
         if let Ok(mut g) = self.run_llms.lock() {
             g.remove(run_id);
         }
+        if let Ok(mut g) = self.callers_by_run.lock() {
+            g.remove(run_id);
+        }
+    }
+
+    fn resolve_caller_for_run(&self, run_id: &str, req: &StartRun) -> Option<AgentCaller> {
+        if let Some(ref c) = req.caller {
+            return Some(c.clone());
+        }
+        if let Ok(g) = self.callers_by_run.lock() {
+            if let Some(c) = g.get(run_id) {
+                return Some(c.clone());
+            }
+        }
+        self.caller_resolver
+            .as_ref()
+            .and_then(|r| r.resolve_caller(&req.user_id))
     }
 
     fn llm_for_run(&self, run_id: &str) -> Arc<dyn AgentLlm> {
@@ -2135,13 +2181,40 @@ impl RingRuntime {
                 .filter(|r| r.client == "routine")
                 .and_then(|r| r.recipe_id.clone());
 
+            let at_mentions = if routine_seeded_recipe.is_none() {
+                parse_at_mentions(&req.prompt, &self.personas)
+            } else {
+                Vec::new()
+            };
+
+            let explicit_fallback_bot = if at_mentions.is_empty() && routine_seeded_recipe.is_none()
+            {
+                req.bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| {
+                        !b.is_empty()
+                            && *b != "lead"
+                            && eligible_delegation_bots(&self.personas)
+                                .iter()
+                                .any(|id| id == b)
+                    })
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+
             let route_decision = if let Some(ref forced_rid) = routine_seeded_recipe {
                 Route::Recipe(forced_rid.clone())
+            } else if !at_mentions.is_empty() {
+                Route::Chat
             } else {
                 match route(&req.prompt, &self.recipes) {
                     r @ Route::Refusal(_) => r,
                     other => {
                         if should_use_direct_delegation(&req.prompt, &self.personas, &self.recipes)
+                            || (explicit_fallback_bot.is_some()
+                                && matches!(other, Route::Chat | Route::Planner(_)))
                         {
                             Route::Chat
                         } else {
@@ -2482,8 +2555,99 @@ impl RingRuntime {
                         }
                     }
                     Route::Chat => {
-                        if let Some((bot_id, task)) =
-                            match_explicit_delegation(&req.prompt, &self.personas)
+                        if !at_mentions.is_empty() {
+                            let capped: Vec<(String, String)> = at_mentions
+                                .iter()
+                                .take(MAX_COWORKER_REPLIES)
+                                .cloned()
+                                .collect();
+                            routed_kind = "planner";
+                            plan_source = PlanSource::Planner;
+                            routed_recipes.push("ask_agent".to_owned());
+                            let steps: Vec<RecipeStepDef> = capped
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, (bot_id, task))| {
+                                    let mut args_map = BTreeMap::new();
+                                    args_map.insert("bot_id".to_owned(), json!(bot_id));
+                                    args_map.insert("task".to_owned(), json!(task));
+                                    args_map.insert("inputs".to_owned(), json!([]));
+                                    RecipeStepDef {
+                                        id: format!("mention_{}", idx + 1),
+                                        tool: "ask_agent".to_owned(),
+                                        title: format!(
+                                            "Ask {bot_id}: {}",
+                                            task.chars().take(48).collect::<String>()
+                                        ),
+                                        args: args_map,
+                                        fill: Vec::new(),
+                                        hint: None,
+                                        context: Vec::new(),
+                                        agent: Some("lead".to_owned()),
+                                        on_error: "abort".to_owned(),
+                                        effect: Some(Effect::Meta),
+                                        only_when_slot: None,
+                                        only_when_nonempty: None,
+                                    }
+                                })
+                                .collect();
+                            let selected_recipe = Recipe {
+                                id: "delegate_mentions".to_owned(),
+                                title: "Route @mention group request".to_owned(),
+                                description:
+                                    "Route @mentioned coworkers with A11 max-2 reply guard."
+                                        .to_owned(),
+                                family: "agents".to_owned(),
+                                priority: 50,
+                                matcher: RecipeMatch {
+                                    any: vec![".*".to_owned()],
+                                    all: Vec::new(),
+                                    none: Vec::new(),
+                                    examples: Vec::new(),
+                                    verbs: Vec::new(),
+                                },
+                                slots: BTreeMap::new(),
+                                steps,
+                                finish: None,
+                                valid: true,
+                                compiled_any: Vec::new(),
+                                compiled_all: Vec::new(),
+                                compiled_none: Vec::new(),
+                            };
+                            adhoc_recipes
+                                .insert(selected_recipe.id.clone(), selected_recipe.clone());
+                            plan_entries.push(PlanEntry {
+                                use_tool: selected_recipe.id.clone(),
+                                intent: req.prompt.clone(),
+                            });
+                            self.store.update_run_route(
+                                run_id,
+                                routed_kind,
+                                Some(&selected_recipe.id),
+                            )?;
+                            self.record_audit(
+                                run_id,
+                                &req.user_id,
+                                &req.client,
+                                "ring_route",
+                                json!({ "route": routed_kind, "recipes": &routed_recipes }),
+                            )?;
+                            self.emit_persisted(
+                                run_id,
+                                "route",
+                                json!({
+                                    "run_id": run_id,
+                                    "kind": routed_kind,
+                                    "recipes": &routed_recipes,
+                                    "family": selected_recipe.family,
+                                }),
+                            )?;
+                        } else if let Some((bot_id, task)) =
+                            match_explicit_delegation(&req.prompt, &self.personas).or_else(|| {
+                                explicit_fallback_bot
+                                    .as_ref()
+                                    .map(|b| (b.clone(), req.prompt.clone()))
+                            })
                         {
                             let mut args_map = BTreeMap::new();
                             args_map.insert("bot_id".to_owned(), json!(bot_id));
@@ -3570,10 +3734,12 @@ impl RingRuntime {
                         evidence: &evidence,
                         facts: &state.facts,
                     };
+                    let run_caller = self.resolve_caller_for_run(run_id, req);
                     let doc_ctx = DocToolCtx {
                         extractor: self.extractor.as_deref(),
                         tool_deps: self.tool_deps.as_deref(),
                         allow_vision: step_agent == "inspector",
+                        caller: run_caller.as_ref(),
                     };
                     let active_step_bot = if step_agent.trim().is_empty() {
                         "lead".to_owned()
@@ -6162,21 +6328,24 @@ impl RingRuntime {
 
         let rx = self
             .approvals
-            .register_request(ApprovalRequest {
-                id: approval_id.clone(),
-                tool: tool_name.to_owned(),
-                args: json!({
-                    "ring": true,
-                    "run_id": run_id,
-                    "step_id": step_id,
-                    "tier": tier,
-                    "effect": effect,
-                    "taint": state.taint,
-                    "summary": step_title,
-                    "preview": preview_val,
-                }),
-                risk: risk_for_tier(tier).to_owned(),
-            })
+            .register_request_for_user(
+                ApprovalRequest {
+                    id: approval_id.clone(),
+                    tool: tool_name.to_owned(),
+                    args: json!({
+                        "ring": true,
+                        "run_id": run_id,
+                        "step_id": step_id,
+                        "tier": tier,
+                        "effect": effect,
+                        "taint": state.taint,
+                        "summary": step_title,
+                        "preview": preview_val,
+                    }),
+                    risk: risk_for_tier(tier).to_owned(),
+                },
+                Some(req.user_id.clone()),
+            )
             .map_err(RingError::from)?;
 
         if let Some(st) = plan.steps.iter_mut().find(|s| s.id == step_id) {
@@ -7804,10 +7973,12 @@ impl RingRuntime {
                                 evidence: &child_evidence,
                                 facts: &child_facts,
                             };
+                            let run_caller = self.resolve_caller_for_run(run_id, req);
                             let doc_ctx = DocToolCtx {
                                 extractor: self.extractor.as_deref(),
                                 tool_deps: self.tool_deps.as_deref(),
                                 allow_vision: bot_id == "inspector",
+                                caller: run_caller.as_ref(),
                             };
                             let mut tool_ctx = ToolRunCtx {
                                 host: self.host.as_ref(),

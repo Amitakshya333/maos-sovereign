@@ -5,12 +5,12 @@ use crate::ring_extract::RingExtract;
 use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::{generate_session_token, AppServices};
 use sovereign_agent::ring::{
-    load_recipes_dir, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader, MailTransport,
-    RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
+    load_recipes_dir, CallerResolver, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader,
+    MailTransport, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
 };
 use sovereign_agent::{
-    AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CoordinatorAgentLlm, ToolDependencies,
-    DEFAULT_APPROVAL_TIMEOUT,
+    AgentAuditSink, AgentCaller, AgentLlm, ApprovalHub, ArtifactRegistry, CompanyVaultBackend,
+    CoordinatorAgentLlm, ToolDependencies, DEFAULT_APPROVAL_TIMEOUT,
 };
 use sovereign_ingest::{
     install_ocr_ort_environment, IngestPipeline, OarOcrConfig, OarOcrEngine, PdfExtractor,
@@ -19,9 +19,10 @@ use sovereign_ingest::{
 use sovereign_kb::{
     shared_ort_environment,
     vault::{
-        apply_retention_now, load_label_packs, local_today_ymd, past_local_hhmm, poll_drop_dir_as,
-        rebuild_hourly, run_digest, scan_watched_dir_as, AuditSink, Caller, NewSource, NewUser,
-        RetentionReport, UserStore, VaultDb,
+        apply_retention_now, build_brief, load_label_packs, local_today_ymd, past_local_hhmm,
+        poll_drop_dir_as, rebuild_hourly, run_digest, scan_watched_dir_as, AuditSink, Caller,
+        FactQuery, NewSource, NewUser, RecordQuery, RetentionReport, SeriesQuery, UserStore,
+        VaultDb,
     },
     OnnxMiniLmEmbedder, SqliteKbStore,
 };
@@ -32,7 +33,9 @@ use sovereign_llm::{
 use sovereign_office::SovereignOfficeWriter;
 use sovereign_safety::default_mail_secret_path;
 use sovereign_sandbox::{sweep_stale_sandbox_state, SovereignSandbox};
-use sovereign_types::{ChatMessage, ModelRole, OcrEngine, Result, SovereignError, VisionClient};
+use sovereign_types::{
+    ChatMessage, KbHit, ModelRole, OcrEngine, Result, SovereignError, VisionClient,
+};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -190,7 +193,421 @@ pub fn vision_client_from_llm(llm: Option<&LlmServices>) -> Option<Arc<dyn Visio
     ))))
 }
 
-/// Construct complete daemon [`AppServices`] cleanly shared by `sovereign daemon` and tests.
+// Construct complete daemon [`AppServices`] cleanly shared by `sovereign daemon` and tests.
+// --- CW-11 company vault backend + caller resolver ---
+
+/// Convert a vault [`Caller`] into the agent-plane [`AgentCaller`].
+pub fn agent_caller_from_caller(caller: &Caller) -> AgentCaller {
+    AgentCaller {
+        user_id: caller.user_id.clone(),
+        groups: caller.groups.clone(),
+        clearances: caller.clearances.clone(),
+        is_admin: caller.is_admin(),
+    }
+}
+
+fn vault_caller_from_agent(caller: &AgentCaller) -> Caller {
+    Caller::new(
+        &caller.user_id,
+        caller.groups.clone(),
+        caller.clearances.clone(),
+    )
+}
+
+/// Bare entity ids match any `|`-joined composite segment (exact keys match
+/// too); ids already containing `|` match exactly.
+fn entity_matches(row_entity: &str, filter: &str) -> bool {
+    row_entity == filter
+        || (!filter.contains('|') && row_entity.split('|').any(|seg| seg == filter))
+}
+
+/// Fail-closed [`CompanyVaultBackend`] wired by the daemon: Caller-filtered
+/// KB search plus vault reads. Without an open vault every vault-backed
+/// tool reports unavailable instead of leaking across scopes.
+pub struct DaemonCompanyVault {
+    kb: Arc<SqliteKbStore>,
+    vault: Option<Arc<VaultDb>>,
+}
+
+impl DaemonCompanyVault {
+    pub fn new(kb: Arc<SqliteKbStore>, vault: Option<Arc<VaultDb>>) -> Self {
+        Self { kb, vault }
+    }
+
+    fn vault(&self) -> Result<Arc<VaultDb>> {
+        self.vault.clone().ok_or_else(|| {
+            SovereignError::Unavailable("company vault unavailable (vault disabled)".into())
+        })
+    }
+}
+
+impl CompanyVaultBackend for DaemonCompanyVault {
+    fn kb_search_as(
+        &self,
+        caller: &AgentCaller,
+        query: &str,
+        scope: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KbHit>> {
+        let vc = vault_caller_from_agent(caller);
+        self.kb.search_scoped_as(&vc, query, scope, since, limit)
+    }
+
+    fn company_search(
+        &self,
+        caller: &AgentCaller,
+        query: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
+        let vault = self.vault()?;
+        let vc = vault_caller_from_agent(caller);
+        let notes = vault.search_notes_as(&vc, query, scope, limit)?;
+        let kb_hits = self.kb.search_scoped_as(&vc, query, scope, None, limit)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "notes": notes,
+            "kb_hits": kb_hits,
+            "count": notes.len() + kb_hits.len(),
+        }))
+    }
+
+    fn series_query(
+        &self,
+        caller: &AgentCaller,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let vault = self.vault()?;
+        let vc = vault_caller_from_agent(caller);
+        let entity = args.get("entity").and_then(|v| v.as_str());
+        // Bare ids match composite segments; the SQL filter can only express
+        // exact keys, so bare ids fetch a bounded window and filter in Rust
+        // (post-ACL, can only remove rows).
+        let bare = entity.map(|e| !e.contains('|')).unwrap_or(false);
+        let rows: Vec<_> = vault
+            .query_series_as(
+                &vc,
+                &SeriesQuery {
+                    entity: if bare {
+                        None
+                    } else {
+                        entity.map(str::to_owned)
+                    },
+                    metric: args
+                        .get("metric")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    scope: args
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    from_ts: args
+                        .get("from_ts")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    to_ts: args
+                        .get("to_ts")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    limit: if bare {
+                        5000
+                    } else {
+                        args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize
+                    },
+                },
+            )?
+            .into_iter()
+            .filter(|r| entity.is_none_or(|e| entity_matches(&r.entity, e)))
+            .collect();
+        let nums: Vec<f64> = rows.iter().map(|r| r.val).collect();
+        let sum: f64 = nums.iter().sum();
+        let avg = if nums.is_empty() {
+            0.0
+        } else {
+            sum / nums.len() as f64
+        };
+        let mut allowed_numbers = nums;
+        allowed_numbers.push(sum);
+        allowed_numbers.push(avg);
+        allowed_numbers.push(rows.len() as f64);
+        // Bound the payload (aggregates stay exact over all rows).
+        let shown: Vec<_> = rows.iter().take(10).cloned().collect();
+        Ok(serde_json::json!({
+            "ok": true,
+            "rows": shown,
+            "count": rows.len(),
+            "truncated": rows.len() > shown.len(),
+            "sum": sum,
+            "avg": avg,
+            "allowed_numbers": allowed_numbers,
+        }))
+    }
+
+    fn facts_at(
+        &self,
+        caller: &AgentCaller,
+        subject: &str,
+        date: Option<&str>,
+        predicate: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let vault = self.vault()?;
+        let vc = vault_caller_from_agent(caller);
+        let facts = vault.query_facts_as(
+            &vc,
+            &FactQuery {
+                subject: subject.to_owned(),
+                predicate: predicate.map(str::to_owned),
+                scope: scope.map(str::to_owned),
+                as_of: date.map(str::to_owned),
+            },
+        )?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "subject": subject,
+            "as_of": date,
+            "facts": facts,
+            "count": facts.len(),
+        }))
+    }
+
+    fn entity_history(
+        &self,
+        caller: &AgentCaller,
+        entity: &str,
+        scope: Option<&str>,
+        from_ts: Option<&str>,
+        to_ts: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
+        let vault = self.vault()?;
+        let vc = vault_caller_from_agent(caller);
+        let facts = vault.query_facts_as(
+            &vc,
+            &FactQuery {
+                subject: entity.to_owned(),
+                predicate: None,
+                scope: scope.map(str::to_owned),
+                as_of: None,
+            },
+        )?;
+        let bare = !entity.contains('|');
+        let series: Vec<_> = vault
+            .query_series_as(
+                &vc,
+                &SeriesQuery {
+                    entity: if bare { None } else { Some(entity.to_owned()) },
+                    metric: None,
+                    scope: scope.map(str::to_owned),
+                    from_ts: from_ts.map(str::to_owned),
+                    to_ts: to_ts.map(str::to_owned),
+                    limit: if bare { 5000 } else { limit },
+                },
+            )?
+            .into_iter()
+            .filter(|r| entity_matches(&r.entity, entity))
+            .collect();
+        let records = vault
+            .query_records_as(
+                &vc,
+                &RecordQuery {
+                    scope: scope.map(str::to_owned),
+                    from_ts: from_ts.map(str::to_owned),
+                    to_ts: to_ts.map(str::to_owned),
+                    limit: limit.max(200),
+                },
+            )?
+            .into_iter()
+            .filter(|r| r.row_key.contains(entity) || r.row_json.contains(entity))
+            .collect::<Vec<_>>();
+        let mut allowed_numbers: Vec<f64> = series.iter().map(|s| s.val).collect();
+        allowed_numbers.push(facts.len() as f64);
+        allowed_numbers.push(series.len() as f64);
+        allowed_numbers.push(records.len() as f64);
+        let fact_rows: Vec<serde_json::Value> = facts
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "subject": f.subject,
+                    "predicate": f.predicate,
+                    "object": f.object,
+                    "unit": f.unit,
+                    "valid_from": f.valid_from,
+                    "valid_to": f.valid_to,
+                })
+            })
+            .collect();
+        let series_rows: Vec<serde_json::Value> = series
+            .iter()
+            .take(10)
+            .map(|s| {
+                serde_json::json!({
+                    "entity": s.entity,
+                    "metric": s.metric,
+                    "ts": s.ts,
+                    "val": s.val,
+                    "unit": s.unit,
+                })
+            })
+            .collect();
+        let record_rows: Vec<serde_json::Value> = records
+            .iter()
+            .take(10)
+            .map(|r| {
+                serde_json::json!({
+                    "row_key": r.row_key,
+                    "row_json": r.row_json,
+                    "ts": r.ts,
+                    "scope": r.scope,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "ok": true,
+            "entity": entity,
+            "facts": fact_rows,
+            "series": series_rows,
+            "series_count": series.len(),
+            "records": record_rows,
+            "records_count": records.len(),
+            "allowed_numbers": allowed_numbers,
+        }))
+    }
+
+    fn brief_ask(
+        &self,
+        caller: &AgentCaller,
+        date: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let vault = self.vault()?;
+        let vc = vault_caller_from_agent(caller);
+        let mut brief = build_brief(&vault, &vc, date.unwrap_or("2026-12-06"))?;
+        if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            brief.sections.retain(|s| s.title == sc);
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "brief": brief,
+        }))
+    }
+
+    fn compare_periods(
+        &self,
+        caller: &AgentCaller,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let vault = self.vault()?;
+        let vc = vault_caller_from_agent(caller);
+        let metric = args.get("metric").and_then(|v| v.as_str()).ok_or_else(|| {
+            SovereignError::InvalidInput("compare_periods requires metric".into())
+        })?;
+        let entity = args
+            .get("entity")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let scope = args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let bare = entity.as_deref().map(|e| !e.contains('|')).unwrap_or(false);
+        let fetch = |from_ts: Option<String>, to_ts: Option<String>| {
+            vault
+                .query_series_as(
+                    &vc,
+                    &SeriesQuery {
+                        entity: if bare { None } else { entity.clone() },
+                        metric: Some(metric.to_owned()),
+                        scope: scope.clone(),
+                        from_ts,
+                        to_ts,
+                        limit: 5000,
+                    },
+                )
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|r| {
+                            entity
+                                .as_deref()
+                                .is_none_or(|e| entity_matches(&r.entity, e))
+                        })
+                        .collect::<Vec<_>>()
+                })
+        };
+        let a = fetch(
+            args.get("period_a_from")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            args.get("period_a_to")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        )?;
+        let b = fetch(
+            args.get("period_b_from")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            args.get("period_b_to")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        )?;
+        let a_sum: f64 = a.iter().map(|r| r.val).sum();
+        let b_sum: f64 = b.iter().map(|r| r.val).sum();
+        let a_avg = if a.is_empty() {
+            0.0
+        } else {
+            a_sum / a.len() as f64
+        };
+        let b_avg = if b.is_empty() {
+            0.0
+        } else {
+            b_sum / b.len() as f64
+        };
+        let delta_sum = b_sum - a_sum;
+        let delta_avg = b_avg - a_avg;
+        Ok(serde_json::json!({
+            "ok": true,
+            "period_a": { "count": a.len(), "sum": a_sum, "avg": a_avg },
+            "period_b": { "count": b.len(), "sum": b_sum, "avg": b_avg },
+            "delta_sum": delta_sum,
+            "delta_avg": delta_avg,
+            "allowed_numbers": [a.len() as f64, a_sum, a_avg, b.len() as f64, b_sum, b_avg, delta_sum, delta_avg],
+        }))
+    }
+}
+
+/// Resolve run owners to agent callers through `ring_users` (fail closed:
+/// unknown or disabled users resolve to `None`).
+pub struct DaemonCallerResolver {
+    users: Arc<UserStore>,
+}
+
+impl DaemonCallerResolver {
+    pub fn new(users: Arc<UserStore>) -> Self {
+        Self { users }
+    }
+}
+
+impl CallerResolver for DaemonCallerResolver {
+    fn resolve_caller(&self, user_id: &str) -> Option<AgentCaller> {
+        if user_id == workstation_user_id() {
+            return Some(AgentCaller::workstation_admin(user_id));
+        }
+        let record = self.users.find_by_id(user_id).ok()??;
+        if !record.enabled {
+            return None;
+        }
+        let caller = record.to_caller();
+        let is_admin = caller.is_admin();
+        Some(AgentCaller {
+            user_id: caller.user_id,
+            groups: caller.groups,
+            clearances: caller.clearances,
+            is_admin,
+        })
+    }
+}
+
 pub fn build_app_services(
     cfg: &SovereignConfig,
     audit: Arc<AuditStore>,
@@ -284,6 +701,20 @@ pub fn build_app_services_with_ring_extractor(
     }
 
     let artifacts = Arc::new(ArtifactRegistry::open(&cfg.data_dir)?);
+    let company_vault_db = if cfg.vault.enabled {
+        match VaultDb::open(&cfg.vault.raw_db) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(e) => {
+                tracing::warn!(
+                    "company tools: cannot open vault {}: {e}",
+                    cfg.vault.raw_db.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let tool_deps = Arc::new(ToolDependencies {
         workspace_root: cfg.workspace_root.clone(),
         sandbox_root,
@@ -292,6 +723,10 @@ pub fn build_app_services_with_ring_extractor(
         office: Arc::new(SovereignOfficeWriter::new(&cfg.templates_dir)),
         sandbox: Arc::new(SovereignSandbox::new()),
         artifacts: Arc::clone(&artifacts),
+        company_vault: Some(
+            Arc::new(DaemonCompanyVault::new(kb.clone(), company_vault_db))
+                as Arc<dyn CompanyVaultBackend>,
+        ),
     });
     let approvals = Arc::new(ApprovalHub::new());
     let ring = if cfg.ring.enabled {
@@ -392,6 +827,7 @@ pub fn build_app_services_with_ring_extractor(
             )
             .with_artifacts(Arc::clone(&artifacts))
             .with_tool_deps(Arc::clone(&tool_deps))
+            .with_caller_resolver(Arc::new(DaemonCallerResolver::new(Arc::clone(&users))))
             .with_extractor(extractor)
             .with_personas(ring_bots)
             .with_mail(mail_policy_cfg, mail_transport, mail_reader),
@@ -452,7 +888,13 @@ pub fn run_user_add(cfg: &SovereignConfig, spec: UserAddSpec) -> Result<CreatedU
         .map(str::to_owned)
         .unwrap_or_else(|| user_id.clone());
     let store = UserStore::open(UserStore::ring_db_path(&cfg.data_dir))?;
-    let request = NewUser::new(&user_id, &display_name, spec.groups, spec.clearances, &token)?;
+    let request = NewUser::new(
+        &user_id,
+        &display_name,
+        spec.groups,
+        spec.clearances,
+        &token,
+    )?;
     let record = store.add_user(&request)?;
     let audit = AuditStore::open(&cfg.data_dir)?;
     audit.append(serde_json::json!({

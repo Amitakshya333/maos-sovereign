@@ -164,6 +164,7 @@ fn setup_deps(
         office: Arc::new(SovereignOfficeWriter::default()),
         sandbox: Arc::new(SovereignSandbox::new()),
         artifacts: Arc::clone(&artifacts),
+        company_vault: None,
     });
     (deps, audit, artifacts)
 }
@@ -940,6 +941,7 @@ async fn agent_tools_deny_reading_or_writing_protected_data_dir_and_tokens() {
         office: Arc::clone(&base_deps.office),
         sandbox: Arc::clone(&base_deps.sandbox),
         artifacts: Arc::clone(&base_deps.artifacts),
+        company_vault: None,
     });
 
     let external_tok = tmp

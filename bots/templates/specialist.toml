@@ -10,6 +10,11 @@ description = "Domain specialist filled from the {org_kind} glossary for {entity
 model_role = "code"
 tools = [
   "kb_search",
+  "company_search",
+  "series_query",
+  "facts_at",
+  "entity_history",
+  "compare_periods",
   "read_file",
   "write_file",
   "run_sandbox",
@@ -21,6 +26,11 @@ ring_tools = [
   "search_files",
   "list_dir",
   "kb_search",
+  "company_search",
+  "series_query",
+  "facts_at",
+  "entity_history",
+  "compare_periods",
 ]
 system_prompt = """
 You are Specialist for {org_kind}. Apply structured domain rules for {entity_singular} and {entity_plural} records, run isolated checks when needed, and ground every verdict in local evidence.

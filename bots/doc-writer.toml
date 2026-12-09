@@ -10,6 +10,10 @@ description = "Produces spreadsheets, approval memos, and structured briefs."
 model_role = "reasoning"
 tools = [
   "kb_search",
+  "company_search",
+  "facts_at",
+  "brief_ask",
+  "compare_periods",
   "read_file",
   "write_file",
   "make_xlsx",
@@ -19,6 +23,10 @@ tools = [
 ring_tools = [
   "read_document",
   "search_files",
+  "company_search",
+  "facts_at",
+  "brief_ask",
+  "compare_periods",
   "make_docx",
   "make_pptx",
 ]
