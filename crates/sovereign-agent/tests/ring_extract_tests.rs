@@ -128,6 +128,8 @@ impl ExtractEnv {
             run_id: "run_test",
             step_id: "s1",
             user_id: "local:test",
+            has_content_taint: false,
+            bot_id: None,
         }
     }
 }
@@ -1604,6 +1606,8 @@ async fn verify_calculation_resolves_ring_vpath_without_ads_error() {
         run_id: "rr_test_calc",
         step_id: "s1",
         user_id: "local:test",
+        has_content_taint: false,
+        bot_id: None,
     };
     let doc_ctx = DocToolCtx {
         extractor: None,

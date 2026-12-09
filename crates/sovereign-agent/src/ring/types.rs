@@ -1338,12 +1338,22 @@ pub struct DecisionExtras {
     pub exclude_ops: Vec<usize>,
 }
 
+fn default_memory_inclusion() -> String {
+    "relevant".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryItem {
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     pub kind: String,
     pub key: String,
     pub value: String,
+    #[serde(default = "default_memory_inclusion")]
+    pub inclusion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub source_run_id: Option<String>,
     pub updated_at: String,
 }
@@ -1646,4 +1656,199 @@ pub struct StoredTable {
     #[serde(default)]
     pub requires_review: bool,
     pub source: String,
+}
+
+/// Hard character budget for `"About me"` (`ring_profile`) per CONTRACTS §5.4 / PLAN P3.1.
+pub const ABOUT_ME_CAP_CHARS: usize = 1400;
+/// Default coworker memory budget (`memory_cap_chars`) per CONTRACTS §7.1.
+pub const DEFAULT_MEMORY_CAP_CHARS: usize = 2400;
+/// Maximum character count per thread checkpoint heading (PLAN P3.3).
+pub const CHECKPOINT_HEADING_CAP_CHARS: usize = 400;
+/// Maximum total formatted length of a thread checkpoint (PLAN P3.3).
+pub const CHECKPOINT_TOTAL_CAP_CHARS: usize = 1600;
+/// Maximum operations applied during one background memory capture review (CONTRACTS §7.2 / A9).
+pub const CAPTURE_MAX_OPS: usize = 20;
+/// Idle threshold (seconds) before background memory capture runs with >= 3 new turns (CONTRACTS §7.2 / A9).
+pub const CAPTURE_IDLE_SECS: i64 = 15 * 60;
+/// Minimum uncaptured turns needed to trigger idle memory capture (CONTRACTS §7.2 / A9).
+pub const CAPTURE_IDLE_MIN_TURNS: usize = 3;
+/// Turn cadence interval for automatic memory capture (CONTRACTS §7.2 / A9).
+pub const CAPTURE_TURN_INTERVAL: usize = 20;
+/// Default expiration window (hours) for unattended routine approval cards (CONTRACTS §2.1 / A8).
+pub const ROUTINE_CARD_TTL_HOURS: i64 = 24;
+
+/// Row in `ring_memory_journal` recording every memory/profile change for deterministic Undo (CONTRACTS §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryJournalEntry {
+    pub id: i64,
+    pub journal_id: String,
+    pub user_id: String,
+    pub bot_id: Option<String>,
+    pub op: String,
+    pub target_kind: String,
+    pub item_key: String,
+    pub before_json: Option<String>,
+    pub after_json: Option<String>,
+    pub source_run_id: Option<String>,
+    pub tainted: bool,
+    pub undone: bool,
+    pub created_at: String,
+    pub undone_at: Option<String>,
+}
+
+/// Character accounting stats returned by `GET /api/memory` (CONTRACTS §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub about_me_chars: usize,
+    pub about_me_cap: usize,
+    pub coworker_chars: usize,
+    pub coworker_cap: usize,
+}
+
+/// Coworker memory rows grouped by A6 `inclusion` (`always` vs `relevant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoworkerMemoryGroups {
+    pub always: Vec<MemoryItem>,
+    pub relevant: Vec<MemoryItem>,
+}
+
+/// Response body for `GET /api/memory` matching CONTRACTS §5.4 / A6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupedMemoryResponse {
+    pub about_me: Vec<ProfileEntry>,
+    pub coworker_memory: CoworkerMemoryGroups,
+    pub stats: MemoryStats,
+}
+
+/// Input parameters for transactional v2 memory/profile creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateMemoryV2Input<'a> {
+    pub target: &'a str,
+    pub bot_id: Option<&'a str>,
+    pub kind: &'a str,
+    pub key: &'a str,
+    pub value: &'a str,
+    pub inclusion: Option<&'a str>,
+    pub expires_at: Option<&'a str>,
+    pub cap_chars: usize,
+    pub source_run_id: Option<&'a str>,
+    pub tainted: bool,
+}
+
+/// Result of a v2 memory write or patch containing the persisted item JSON and journal ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryV2WriteResult {
+    pub item: serde_json::Value,
+    pub journal_id: String,
+}
+
+/// Summary returned by deterministic nightly memory tidying (`RingStore::tidy_memory`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryTidyReport {
+    pub expired_deleted: usize,
+    pub duplicates_removed: usize,
+    pub journal_ids: Vec<String>,
+}
+
+/// Persistent interactive or routine card row in `ring_cards` (CONTRACTS §2.1 / A8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingCardRow {
+    pub card_id: String,
+    pub thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub user_id: String,
+    pub kind: String,
+    pub status: String,
+    pub approval_id: Option<String>,
+    pub expires_at: Option<String>,
+    pub payload_json: String,
+    pub resolution_json: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+/// Trigger inputs evaluated for A9 background memory capture cadence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureTriggerContext {
+    pub total_completed_turns: usize,
+    pub last_capture_turn: usize,
+    pub idle_secs: i64,
+    pub closing: bool,
+    pub tainted: bool,
+}
+
+/// Candidate memory operation emitted by constrained capture inference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureCandidate {
+    pub kind: String,
+    pub key: String,
+    pub line: String,
+    pub quote: String,
+    #[serde(default)]
+    pub inclusion: Option<String>,
+}
+
+/// Structured 6-heading thread checkpoint (PLAN P3.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCheckpoint {
+    pub goal: String,
+    pub decisions: String,
+    pub open_asks: String,
+    pub done: String,
+    pub identifiers: String,
+    pub unverified: String,
+}
+
+impl ThreadCheckpoint {
+    /// Enforce per-heading (`<= 400`) and total (`<= 1600`) character budgets and render Markdown.
+    pub fn to_markdown(&self) -> String {
+        fn cap(s: &str, max_chars: usize) -> String {
+            let trimmed = s.trim();
+            if trimmed.chars().count() <= max_chars {
+                return trimmed.to_owned();
+            }
+            if max_chars <= 3 {
+                return trimmed.chars().take(max_chars).collect();
+            }
+            let head: String = trimmed.chars().take(max_chars - 3).collect();
+            format!("{head}...")
+        }
+
+        let mut secs = [
+            cap(&self.goal, CHECKPOINT_HEADING_CAP_CHARS),
+            cap(&self.decisions, CHECKPOINT_HEADING_CAP_CHARS),
+            cap(&self.open_asks, CHECKPOINT_HEADING_CAP_CHARS),
+            cap(&self.done, CHECKPOINT_HEADING_CAP_CHARS),
+            cap(&self.identifiers, CHECKPOINT_HEADING_CAP_CHARS),
+            cap(&self.unverified, CHECKPOINT_HEADING_CAP_CHARS),
+        ];
+
+        let render = |s: &[String; 6]| -> String {
+            format!(
+                "## Goal\n{}\n\n## Decisions\n{}\n\n## Open asks\n{}\n\n## Done\n{}\n\n## Identifiers\n{}\n\n## Unverified\n{}",
+                s[0], s[1], s[2], s[3], s[4], s[5]
+            )
+        };
+
+        let mut md = render(&secs);
+        while md.chars().count() > CHECKPOINT_TOTAL_CAP_CHARS {
+            let Some((longest_idx, longest_len)) = secs
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i, v.chars().count()))
+                .max_by_key(|&(_, len)| len)
+            else {
+                break;
+            };
+            if longest_len <= 12 {
+                return md.chars().take(CHECKPOINT_TOTAL_CAP_CHARS).collect();
+            }
+            let excess = md.chars().count() - CHECKPOINT_TOTAL_CAP_CHARS;
+            let trim_by = (excess / 2).max(16).min(longest_len.saturating_sub(8));
+            let target = longest_len.saturating_sub(trim_by);
+            secs[longest_idx] = cap(&secs[longest_idx], target);
+            md = render(&secs);
+        }
+        md
+    }
 }

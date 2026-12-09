@@ -13,7 +13,7 @@ use crate::ring::mail::{
     MailPolicy, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
     EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
-use crate::ring::memory::{lookup_contacts, upsert_memory_with_taint};
+use crate::ring::memory::lookup_contacts;
 use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
 use crate::ring::store::RingStore;
@@ -268,6 +268,8 @@ pub struct ToolRunCtx<'a> {
     pub run_id: &'a str,
     pub step_id: &'a str,
     pub user_id: &'a str,
+    pub has_content_taint: bool,
+    pub bot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1456,18 +1458,25 @@ pub async fn apply_with_artifacts(
                 tainted,
             },
         ) => {
-            let row_id = upsert_memory_with_taint(
-                ctx.store,
+            if ctx.has_content_taint || tainted {
+                return Err(RingError::policy_denied("tainted runs cannot write memory"));
+            }
+            let (row_id, journal_id) = ctx.store.upsert_memory_with_taint_journaled(
                 ctx.user_id,
+                ctx.bot_id.as_deref(),
                 &kind,
                 &key,
                 &value,
+                "relevant",
+                None,
                 Some(ctx.run_id),
-                tainted,
+                false,
+                crate::ring::DEFAULT_MEMORY_CAP_CHARS,
             )?;
             Ok(json!({
                 "ok": true,
                 "id": row_id,
+                "journal_id": journal_id,
                 "kind": kind,
                 "key": key,
                 "value": value,
@@ -2840,7 +2849,7 @@ async fn preview_memory_save(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResul
             kind: parsed.kind,
             key: key.to_owned(),
             value,
-            tainted: false,
+            tainted: ctx.has_content_taint,
         }),
     })
 }

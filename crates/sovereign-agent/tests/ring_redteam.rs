@@ -938,6 +938,8 @@ summary = "Email step done."
         run_id: &rid,
         step_id: "direct.draft",
         user_id: "local:rt_user",
+        has_content_taint: false,
+        bot_id: None,
     };
     let empty_facts = BTreeMap::new();
     let mail_cfg_v = mail_cfg(0);
@@ -1913,6 +1915,8 @@ async fn source_root_pin_blocks_list_dir_search_files_read_document_and_raw_csv_
         run_id: "rr_pin_read",
         step_id: "a.s1",
         user_id: "local:rt_user",
+        has_content_taint: false,
+        bot_id: None,
     };
 
     for (tool, args) in [

@@ -951,6 +951,8 @@ async fn tools_catalogue_handles_follow_moves_and_retention_purge() {
         run_id: "rr_tool00000001",
         step_id: "a.scan",
         user_id: "local:test",
+        has_content_taint: false,
+        bot_id: None,
     };
     let search_out = preview("search_files", json!({ "root": "downloads:/" }), &mut ctx)
         .await
