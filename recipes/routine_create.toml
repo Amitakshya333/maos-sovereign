@@ -1,0 +1,57 @@
+id = "routine_create"
+title = "Create a recurring routine"
+description = "Schedule a coworker routine with a clear What, When, Mode, and Until confirmation card."
+family = "meta"
+priority = 70
+
+[match]
+any = [
+  '\b(?:every\s+(?:day|weekday|weekdays|\d+\s*(?:s|m|min|mins|minute|minutes|h|hr|hrs|hour|hours))|daily\s+at|weekdays\s+(?:at\s+)?\d{1,2}:\d{2}|create\s+(?:a\s+)?routine|schedule\s+(?:a\s+)?routine)\b',
+]
+all = []
+none = ['\b(undo|cancel|stop|delete|remove)\b']
+verbs = ["schedule", "remind", "monitor", "watch"]
+examples = [
+  "Every weekday at 08:00 summarize morning reports",
+  "Daily at 18:00 check open items",
+]
+
+[slots.title_sentence]
+type = "string"
+required = true
+description = "Short sentence describing what the routine should check or do"
+
+[slots.schedule]
+type = "string"
+required = true
+default = "weekdays 08:00"
+description = "Schedule like 'weekdays 08:00', 'daily 09:00', or 'every 30m'"
+
+[slots.mode]
+type = "enum"
+values = ["tell", "watch", "act"]
+required = false
+default = "tell"
+description = "Routine mode: tell (notify only), watch (only on change), or act (asks approval for actions)"
+
+[slots.bot_id]
+type = "string"
+required = false
+default = "analyst"
+description = "Assigned coworker id"
+
+[slots.until_at]
+type = "string"
+required = false
+default = ""
+description = "Optional RFC3339 stop timestamp"
+
+[[steps]]
+id = "create"
+tool = "routine_create"
+title = "Create routine: {{slots.title_sentence}} ({{slots.schedule}}, {{slots.mode}})"
+args = { bot_id = "{{slots.bot_id}}", title_sentence = "{{slots.title_sentence}}", trigger_kind = "schedule", schedule = "{{slots.schedule}}", recipe_id = "answer_only", mode = "{{slots.mode}}", until_at = "{{slots.until_at}}" }
+
+[finish]
+summary = "Scheduled routine '{{slots.title_sentence}}' ({{slots.schedule}}, mode: {{slots.mode}})."
+notify = false

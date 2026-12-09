@@ -940,6 +940,7 @@ summary = "Email step done."
         user_id: "local:rt_user",
         has_content_taint: false,
         bot_id: None,
+        thread_id: None,
     };
     let empty_facts = BTreeMap::new();
     let mail_cfg_v = mail_cfg(0);
@@ -1917,6 +1918,7 @@ async fn source_root_pin_blocks_list_dir_search_files_read_document_and_raw_csv_
         user_id: "local:rt_user",
         has_content_taint: false,
         bot_id: None,
+        thread_id: None,
     };
 
     for (tool, args) in [

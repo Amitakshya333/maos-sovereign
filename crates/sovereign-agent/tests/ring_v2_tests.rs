@@ -727,6 +727,7 @@ async fn cl10_doc_summary_multi_root_without_folder_and_unique_bare_filename_rea
         user_id: "local:test",
         has_content_taint: false,
         bot_id: None,
+        thread_id: None,
     };
     let PreviewOutcome::Result { value: sv, .. } = preview(
         "search_files",

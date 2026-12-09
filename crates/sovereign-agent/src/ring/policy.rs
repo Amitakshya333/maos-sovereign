@@ -168,7 +168,8 @@ pub fn tier_for(effect: Effect, tool: &str, taint: &[Taint], planned_before_tain
                     Tier::None
                 }
             }
-            "memory_save" | "run_cancel" | "run_resume" => Tier::Confirm,
+            "memory_save" | "routine_create" | "run_cancel" | "run_resume" => Tier::Confirm,
+            "check_back" => Tier::None,
             "telemetry_record" => {
                 if has_content_taint {
                     Tier::Confirm

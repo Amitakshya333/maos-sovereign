@@ -1,12 +1,13 @@
 use crate::ring::types::{
     generate_prefixed_id, now_utc_rfc3339, AutoApprove, ContactRow, CoworkerMemoryGroups,
-    CreateMemoryV2Input, DraftRow, DraftStatus, EmailAttachmentMeta, GroupedMemoryResponse,
-    InsertTelemetryInput, JournalKind, JournalOpRow, JournalRow, JournalStatus, MemoryItem,
-    MemoryJournalEntry, MemoryStats, MemoryTidyReport, MemoryV2WriteResult, OpKind, OpStatus,
-    ProfileEntry, RingCardRow, RingError, RingEvent, RingResult, RingThreadDetail,
-    RingThreadSummary, RunMode, RunRow, RunStatus, TelemetryEntry, ThreadDocRow,
-    UpsertThreadDocInput, VPath, ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
-    ROUTINE_CARD_TTL_HOURS,
+    CreateMemoryV2Input, CreateRoutineInput, DraftRow, DraftStatus, EmailAttachmentMeta,
+    GroupedMemoryResponse, InsertTelemetryInput, JournalKind, JournalOpRow, JournalRow,
+    JournalStatus, MemoryItem, MemoryJournalEntry, MemoryStats, MemoryTidyReport,
+    MemoryV2WriteResult, OpKind, OpStatus, PatchRoutineInput, ProfileEntry, RingCardRow, RingError,
+    RingEvent, RingInboxRow, RingResult, RingThreadDetail, RingThreadSummary, RoutineMissedPolicy,
+    RoutineOverlapPolicy, RoutineRow, RoutineRunLocation, RoutineRunRow, RunMode, RunRow,
+    RunStatus, TelemetryEntry, ThreadDocRow, UpsertThreadDocInput, VPath, ABOUT_ME_CAP_CHARS,
+    DEFAULT_MEMORY_CAP_CHARS, ROUTINE_CARD_TTL_HOURS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
@@ -251,6 +252,56 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ring_memory_fts USING fts5(
 );
 "#;
 
+const MIGRATION_CW08_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ring_routines (
+  id                   TEXT PRIMARY KEY,
+  user_id              TEXT NOT NULL,
+  bot_id               TEXT NOT NULL,
+  title_sentence       TEXT NOT NULL,
+  trigger_kind         TEXT NOT NULL,
+  schedule             TEXT NOT NULL,
+  recipe_id            TEXT NOT NULL,
+  slots_json           TEXT NOT NULL DEFAULT '{}',
+  mode                 TEXT NOT NULL,
+  watch_query_json     TEXT NOT NULL DEFAULT '{}',
+  last_hash            TEXT,
+  quiet_hours          TEXT NOT NULL DEFAULT '',
+  missed_policy        TEXT NOT NULL DEFAULT 'skip',
+  overlap_policy       TEXT NOT NULL DEFAULT 'skip',
+  run_location         TEXT NOT NULL DEFAULT 'thread',
+  until_at             TEXT,
+  enabled              INTEGER NOT NULL DEFAULT 1,
+  fail_count           INTEGER NOT NULL DEFAULT 0,
+  running_since        TEXT,
+  last_run_at          TEXT,
+  last_status          TEXT,
+  next_run_at          TEXT,
+  created_from_run_id  TEXT,
+  thread_id            TEXT,
+  queued_trigger       INTEGER NOT NULL DEFAULT 0,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ring_routines_due
+  ON ring_routines(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS ring_routine_runs (
+  id             TEXT PRIMARY KEY,
+  routine_id     TEXT NOT NULL REFERENCES ring_routines(id) ON DELETE CASCADE,
+  run_id         TEXT,
+  triggered_at   TEXT NOT NULL,
+  finished_at    TEXT,
+  gate_outcome   TEXT NOT NULL,
+  notify_outcome TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  result_hash    TEXT,
+  summary        TEXT NOT NULL DEFAULT '',
+  error          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ring_routine_runs_rtn
+  ON ring_routine_runs(routine_id, triggered_at DESC);
+"#;
+
 pub struct RingStore {
     conn: Mutex<Connection>,
 }
@@ -365,6 +416,29 @@ impl RingStore {
             backfill_memory_fts_tx(&tx)?;
             tx.commit().map_err(sql_err)?;
         }
+        {
+            let tx = conn.transaction().map_err(sql_err)?;
+            tx.execute_batch(MIGRATION_CW08_SQL).map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+        ensure_column_exists(
+            &conn,
+            "ring_routines",
+            "until_at",
+            "ALTER TABLE ring_routines ADD COLUMN until_at TEXT;",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_routines",
+            "last_status",
+            "ALTER TABLE ring_routines ADD COLUMN last_status TEXT;",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_routines",
+            "queued_trigger",
+            "ALTER TABLE ring_routines ADD COLUMN queued_trigger INTEGER NOT NULL DEFAULT 0;",
+        )?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1491,6 +1565,556 @@ impl RingStore {
         )
         .map_err(sql_err)?;
         Ok(id)
+    }
+
+    pub fn list_inbox(
+        &self,
+        user_id: &str,
+        tab: Option<&str>,
+        limit: usize,
+    ) -> RingResult<Vec<RingInboxRow>> {
+        let conn = self.lock()?;
+        let cap = limit.max(1) as i64;
+        let sql = if tab.is_some() {
+            "SELECT item_id, user_id, tab, source, thread_id, run_id, routine_id, card_id, title, summary, ref_json, read_at, resolved_at, created_at
+             FROM ring_inbox WHERE user_id = ?1 AND tab = ?2 ORDER BY created_at DESC LIMIT ?3"
+        } else {
+            "SELECT item_id, user_id, tab, source, thread_id, run_id, routine_id, card_id, title, summary, ref_json, read_at, resolved_at, created_at
+             FROM ring_inbox WHERE user_id = ?1 ORDER BY created_at DESC LIMIT ?2"
+        };
+        let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+        let rows = if let Some(t) = tab {
+            stmt.query_map(params![user_id, t, cap], row_to_inbox_item)
+                .map_err(sql_err)?
+        } else {
+            stmt.query_map(params![user_id, cap], row_to_inbox_item)
+                .map_err(sql_err)?
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_routine(&self, inp: &CreateRoutineInput) -> RingResult<RoutineRow> {
+        let title = inp.title_sentence.trim();
+        let schedule = inp.schedule.trim();
+        let mode = inp.mode.trim().to_ascii_lowercase();
+        let trigger_kind = inp.trigger_kind.trim().to_ascii_lowercase();
+        if title.is_empty() {
+            return Err(RingError::invalid_input("title_sentence must not be empty"));
+        }
+        if !matches!(mode.as_str(), "watch" | "tell" | "act") {
+            return Err(RingError::invalid_input(format!(
+                "invalid routine mode '{mode}' (expected watch|tell|act)"
+            )));
+        }
+        if !matches!(trigger_kind.as_str(), "schedule" | "watch" | "check_back") {
+            return Err(RingError::invalid_input(format!(
+                "invalid trigger_kind '{trigger_kind}' (expected schedule|watch|check_back)"
+            )));
+        }
+        crate::ring::routines::parse_routine_schedule(schedule)?;
+        let now = now_utc_rfc3339();
+        let next_run = match &inp.next_run_at {
+            Some(n) => Some(n.clone()),
+            None => crate::ring::routines::next_occurrence_after_str(schedule, &now)?,
+        };
+        let id = generate_prefixed_id("rtn_", 12);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_routines (
+                id, user_id, bot_id, title_sentence, trigger_kind, schedule, recipe_id,
+                slots_json, mode, watch_query_json, last_hash, quiet_hours,
+                missed_policy, overlap_policy, run_location, until_at,
+                enabled, fail_count, running_since, last_run_at, last_status, next_run_at,
+                created_from_run_id, thread_id, queued_trigger, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, NULL, ?11,
+                ?12, ?13, ?14, ?15,
+                1, 0, NULL, NULL, NULL, ?16,
+                ?17, ?18, 0, ?19, ?19
+             )",
+            params![
+                &id,
+                &inp.user_id,
+                &inp.bot_id,
+                title,
+                &trigger_kind,
+                schedule,
+                &inp.recipe_id,
+                &inp.slots_json,
+                &mode,
+                &inp.watch_query_json,
+                &inp.quiet_hours,
+                inp.missed_policy.as_str(),
+                inp.overlap_policy.as_str(),
+                inp.run_location.as_str(),
+                inp.until_at.as_deref(),
+                next_run.as_deref(),
+                inp.created_from_run_id.as_deref(),
+                inp.thread_id.as_deref(),
+                &now,
+            ],
+        )
+        .map_err(sql_err)?;
+        drop(conn);
+        self.get_routine(&id)?
+            .ok_or_else(|| RingError::internal("inserted routine missing"))
+    }
+
+    pub fn get_routine(&self, id: &str) -> RingResult<Option<RoutineRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, user_id, bot_id, title_sentence, trigger_kind, schedule, recipe_id,
+                    slots_json, mode, watch_query_json, last_hash, quiet_hours,
+                    missed_policy, overlap_policy, run_location, until_at,
+                    enabled, fail_count, running_since, last_run_at, last_status, next_run_at,
+                    created_from_run_id, thread_id, queued_trigger, created_at, updated_at
+             FROM ring_routines WHERE id = ?1",
+            params![id],
+            row_to_routine,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn get_routine_for_user(&self, user_id: &str, id: &str) -> RingResult<Option<RoutineRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, user_id, bot_id, title_sentence, trigger_kind, schedule, recipe_id,
+                    slots_json, mode, watch_query_json, last_hash, quiet_hours,
+                    missed_policy, overlap_policy, run_location, until_at,
+                    enabled, fail_count, running_since, last_run_at, last_status, next_run_at,
+                    created_from_run_id, thread_id, queued_trigger, created_at, updated_at
+             FROM ring_routines WHERE id = ?1 AND user_id = ?2",
+            params![id, user_id],
+            row_to_routine,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn list_routines(
+        &self,
+        user_id: &str,
+        bot_id: Option<&str>,
+    ) -> RingResult<Vec<RoutineRow>> {
+        let conn = self.lock()?;
+        let sql = if bot_id.is_some() {
+            "SELECT id, user_id, bot_id, title_sentence, trigger_kind, schedule, recipe_id,
+                    slots_json, mode, watch_query_json, last_hash, quiet_hours,
+                    missed_policy, overlap_policy, run_location, until_at,
+                    enabled, fail_count, running_since, last_run_at, last_status, next_run_at,
+                    created_from_run_id, thread_id, queued_trigger, created_at, updated_at
+             FROM ring_routines WHERE user_id = ?1 AND bot_id = ?2 ORDER BY created_at DESC"
+        } else {
+            "SELECT id, user_id, bot_id, title_sentence, trigger_kind, schedule, recipe_id,
+                    slots_json, mode, watch_query_json, last_hash, quiet_hours,
+                    missed_policy, overlap_policy, run_location, until_at,
+                    enabled, fail_count, running_since, last_run_at, last_status, next_run_at,
+                    created_from_run_id, thread_id, queued_trigger, created_at, updated_at
+             FROM ring_routines WHERE user_id = ?1 ORDER BY created_at DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+        let rows = if let Some(b) = bot_id {
+            stmt.query_map(params![user_id, b], row_to_routine)
+                .map_err(sql_err)?
+        } else {
+            stmt.query_map(params![user_id], row_to_routine)
+                .map_err(sql_err)?
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_due_or_queued_routines(&self, now_rfc3339: &str) -> RingResult<Vec<RoutineRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, user_id, bot_id, title_sentence, trigger_kind, schedule, recipe_id,
+                        slots_json, mode, watch_query_json, last_hash, quiet_hours,
+                        missed_policy, overlap_policy, run_location, until_at,
+                        enabled, fail_count, running_since, last_run_at, last_status, next_run_at,
+                        created_from_run_id, thread_id, queued_trigger, created_at, updated_at
+                 FROM ring_routines
+                 WHERE enabled = 1
+                   AND (
+                        (next_run_at IS NOT NULL AND next_run_at <= ?1)
+                        OR (queued_trigger = 1 AND running_since IS NULL)
+                   )
+                 ORDER BY next_run_at ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![now_rfc3339], row_to_routine)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn patch_routine(
+        &self,
+        user_id: &str,
+        id: &str,
+        patch: &PatchRoutineInput,
+    ) -> RingResult<Option<RoutineRow>> {
+        let Some(existing) = self.get_routine_for_user(user_id, id)? else {
+            return Ok(None);
+        };
+        let schedule = match &patch.schedule {
+            Some(s) => {
+                crate::ring::routines::parse_routine_schedule(s.trim())?;
+                s.trim().to_owned()
+            }
+            None => existing.schedule.clone(),
+        };
+        let mode = match &patch.mode {
+            Some(m) => {
+                let lower = m.trim().to_ascii_lowercase();
+                if !matches!(lower.as_str(), "watch" | "tell" | "act") {
+                    return Err(RingError::invalid_input(format!(
+                        "invalid routine mode '{lower}'"
+                    )));
+                }
+                lower
+            }
+            None => existing.mode.clone(),
+        };
+        let enabled = patch.enabled.unwrap_or(existing.enabled);
+        let quiet_hours = patch
+            .quiet_hours
+            .as_deref()
+            .unwrap_or(&existing.quiet_hours)
+            .to_owned();
+        let missed = patch.missed_policy.unwrap_or(existing.missed_policy);
+        let overlap = patch.overlap_policy.unwrap_or(existing.overlap_policy);
+        let run_loc = patch.run_location.unwrap_or(existing.run_location);
+        let until_at = match &patch.until_at {
+            Some(v) => v.clone(),
+            None => existing.until_at.clone(),
+        };
+        let next_run_at = match &patch.next_run_at {
+            Some(v) => v.clone(),
+            None if patch.schedule.is_some() => {
+                crate::ring::routines::next_occurrence_after_str(&schedule, &now_utc_rfc3339())?
+            }
+            None => existing.next_run_at.clone(),
+        };
+        let fail_count = if patch.enabled == Some(true) && !existing.enabled {
+            0
+        } else {
+            existing.fail_count
+        };
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines
+             SET enabled = ?1, schedule = ?2, quiet_hours = ?3, mode = ?4,
+                 missed_policy = ?5, overlap_policy = ?6, run_location = ?7,
+                 until_at = ?8, next_run_at = ?9, fail_count = ?10, updated_at = ?11
+             WHERE id = ?12 AND user_id = ?13",
+            params![
+                if enabled { 1 } else { 0 },
+                &schedule,
+                &quiet_hours,
+                &mode,
+                missed.as_str(),
+                overlap.as_str(),
+                run_loc.as_str(),
+                until_at.as_deref(),
+                next_run_at.as_deref(),
+                fail_count,
+                &now,
+                id,
+                user_id,
+            ],
+        )
+        .map_err(sql_err)?;
+        drop(conn);
+        self.get_routine_for_user(user_id, id)
+    }
+
+    pub fn delete_routine(&self, user_id: &str, id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_routines WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn set_routine_next_run_and_queue(
+        &self,
+        id: &str,
+        next_run_at: Option<&str>,
+        queued_trigger: bool,
+    ) -> RingResult<()> {
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines SET next_run_at = ?1, queued_trigger = ?2, updated_at = ?3 WHERE id = ?4",
+            params![next_run_at, if queued_trigger { 1 } else { 0 }, &now, id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn set_routine_queued_trigger(&self, id: &str, queued: bool) -> RingResult<()> {
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines SET queued_trigger = ?1, last_status = CASE WHEN ?1 = 1 THEN 'queued' ELSE last_status END, updated_at = ?2 WHERE id = ?3",
+            params![if queued { 1 } else { 0 }, &now, id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn mark_routine_running(&self, id: &str, started_at: &str) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines SET running_since = ?1, last_status = 'running', updated_at = ?1 WHERE id = ?2",
+            params![started_at, id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn clear_routine_running(
+        &self,
+        id: &str,
+        last_status: Option<&str>,
+        last_run_at: Option<&str>,
+    ) -> RingResult<()> {
+        let now = last_run_at
+            .map(str::to_owned)
+            .unwrap_or_else(now_utc_rfc3339);
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines
+             SET running_since = NULL,
+                 last_status = COALESCE(?1, last_status),
+                 last_run_at = COALESCE(?2, last_run_at),
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![last_status, last_run_at, &now, id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn update_routine_watch_hash(&self, id: &str, hash: &str, at: &str) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines
+             SET last_hash = ?1, fail_count = 0, last_run_at = ?2, last_status = 'done', running_since = NULL, updated_at = ?2
+             WHERE id = ?3",
+            params![hash, at, id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn record_routine_success(
+        &self,
+        id: &str,
+        finished_at: &str,
+        disable_after: bool,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routines
+             SET fail_count = 0,
+                 running_since = NULL,
+                 last_run_at = ?1,
+                 last_status = 'done',
+                 enabled = CASE WHEN ?2 = 1 THEN 0 ELSE enabled END,
+                 next_run_at = CASE WHEN ?2 = 1 THEN NULL ELSE next_run_at END,
+                 updated_at = ?1
+             WHERE id = ?3",
+            params![finished_at, if disable_after { 1 } else { 0 }, id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn record_routine_failure(
+        &self,
+        id: &str,
+        finished_at: &str,
+        max_failures: i64,
+    ) -> RingResult<(i64, bool)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let cur: i64 = tx
+            .query_row(
+                "SELECT fail_count FROM ring_routines WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(0);
+        let next_fail = cur + 1;
+        let disabled = next_fail >= max_failures;
+        tx.execute(
+            "UPDATE ring_routines
+             SET fail_count = ?1,
+                 running_since = NULL,
+                 last_run_at = ?2,
+                 last_status = 'failed',
+                 enabled = CASE WHEN ?3 = 1 THEN 0 ELSE enabled END,
+                 updated_at = ?2
+             WHERE id = ?4",
+            params![next_fail, finished_at, if disabled { 1 } else { 0 }, id],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok((next_fail, disabled))
+    }
+
+    pub fn insert_routine_run(
+        &self,
+        routine_id: &str,
+        run_id: Option<&str>,
+        triggered_at: &str,
+        gate_outcome: &str,
+        notify_outcome: &str,
+        status: &str,
+    ) -> RingResult<RoutineRunRow> {
+        let id = generate_prefixed_id("rrn_", 12);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_routine_runs (
+                id, routine_id, run_id, triggered_at, finished_at, gate_outcome, notify_outcome, status, result_hash, summary, error
+             ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, NULL, '', NULL)",
+            params![&id, routine_id, run_id, triggered_at, gate_outcome, notify_outcome, status],
+        )
+        .map_err(sql_err)?;
+        drop(conn);
+        self.get_routine_run(&id)?
+            .ok_or_else(|| RingError::internal("inserted routine_run missing"))
+    }
+
+    pub fn get_routine_run(&self, id: &str) -> RingResult<Option<RoutineRunRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, routine_id, run_id, triggered_at, finished_at, gate_outcome, notify_outcome, status, result_hash, summary, error
+             FROM ring_routine_runs WHERE id = ?1",
+            params![id],
+            row_to_routine_run,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn get_routine_run_by_run_id(&self, run_id: &str) -> RingResult<Option<RoutineRunRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, routine_id, run_id, triggered_at, finished_at, gate_outcome, notify_outcome, status, result_hash, summary, error
+             FROM ring_routine_runs WHERE run_id = ?1 ORDER BY triggered_at DESC LIMIT 1",
+            params![run_id],
+            row_to_routine_run,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_routine_run(
+        &self,
+        id: &str,
+        run_id: Option<&str>,
+        finished_at: Option<&str>,
+        gate_outcome: Option<&str>,
+        notify_outcome: Option<&str>,
+        status: Option<&str>,
+        result_hash: Option<&str>,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ring_routine_runs
+             SET run_id = COALESCE(?1, run_id),
+                 finished_at = COALESCE(?2, finished_at),
+                 gate_outcome = COALESCE(?3, gate_outcome),
+                 notify_outcome = COALESCE(?4, notify_outcome),
+                 status = COALESCE(?5, status),
+                 result_hash = COALESCE(?6, result_hash),
+                 summary = COALESCE(?7, summary),
+                 error = COALESCE(?8, error)
+             WHERE id = ?9",
+            params![
+                run_id,
+                finished_at,
+                gate_outcome,
+                notify_outcome,
+                status,
+                result_hash,
+                summary,
+                error,
+                id,
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_active_routine_runs(&self, routine_id: &str) -> RingResult<Vec<RoutineRunRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, routine_id, run_id, triggered_at, finished_at, gate_outcome, notify_outcome, status, result_hash, summary, error
+                 FROM ring_routine_runs
+                 WHERE routine_id = ?1 AND status IN ('running', 'waiting_approval', 'needs_attention')
+                 ORDER BY triggered_at DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![routine_id], row_to_routine_run)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_routine_runs(
+        &self,
+        routine_id: &str,
+        limit: usize,
+    ) -> RingResult<Vec<RoutineRunRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, routine_id, run_id, triggered_at, finished_at, gate_outcome, notify_outcome, status, result_hash, summary, error
+                 FROM ring_routine_runs
+                 WHERE routine_id = ?1
+                 ORDER BY triggered_at DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![routine_id, limit.max(1) as i64], row_to_routine_run)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
     }
 
     pub fn get_thread_capture_state(
@@ -4153,5 +4777,75 @@ fn row_to_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<RingCardRow> {
         resolution_json: row.get(9)?,
         created_at: row.get(10)?,
         resolved_at: row.get(11)?,
+    })
+}
+
+fn row_to_inbox_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RingInboxRow> {
+    Ok(RingInboxRow {
+        item_id: row.get(0)?,
+        user_id: row.get(1)?,
+        tab: row.get(2)?,
+        source: row.get(3)?,
+        thread_id: row.get(4)?,
+        run_id: row.get(5)?,
+        routine_id: row.get(6)?,
+        card_id: row.get(7)?,
+        title: row.get(8)?,
+        summary: row.get(9)?,
+        ref_json: row.get(10)?,
+        read_at: row.get(11)?,
+        resolved_at: row.get(12)?,
+        created_at: row.get(13)?,
+    })
+}
+
+fn row_to_routine(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRow> {
+    let missed_raw: String = row.get(12)?;
+    let overlap_raw: String = row.get(13)?;
+    let loc_raw: String = row.get(14)?;
+    Ok(RoutineRow {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        bot_id: row.get(2)?,
+        title_sentence: row.get(3)?,
+        trigger_kind: row.get(4)?,
+        schedule: row.get(5)?,
+        recipe_id: row.get(6)?,
+        slots_json: row.get(7)?,
+        mode: row.get(8)?,
+        watch_query_json: row.get(9)?,
+        last_hash: row.get(10)?,
+        quiet_hours: row.get(11)?,
+        missed_policy: RoutineMissedPolicy::parse(&missed_raw).unwrap_or_default(),
+        overlap_policy: RoutineOverlapPolicy::parse(&overlap_raw).unwrap_or_default(),
+        run_location: RoutineRunLocation::parse(&loc_raw).unwrap_or_default(),
+        until_at: row.get(15)?,
+        enabled: row.get::<_, i64>(16)? != 0,
+        fail_count: row.get(17)?,
+        running_since: row.get(18)?,
+        last_run_at: row.get(19)?,
+        last_status: row.get(20)?,
+        next_run_at: row.get(21)?,
+        created_from_run_id: row.get(22)?,
+        thread_id: row.get(23)?,
+        queued_trigger: row.get::<_, i64>(24)? != 0,
+        created_at: row.get(25)?,
+        updated_at: row.get(26)?,
+    })
+}
+
+fn row_to_routine_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRunRow> {
+    Ok(RoutineRunRow {
+        id: row.get(0)?,
+        routine_id: row.get(1)?,
+        run_id: row.get(2)?,
+        triggered_at: row.get(3)?,
+        finished_at: row.get(4)?,
+        gate_outcome: row.get(5)?,
+        notify_outcome: row.get(6)?,
+        status: row.get(7)?,
+        result_hash: row.get(8)?,
+        summary: row.get(9)?,
+        error: row.get(10)?,
     })
 }

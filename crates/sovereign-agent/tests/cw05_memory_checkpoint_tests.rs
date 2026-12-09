@@ -1242,6 +1242,7 @@ async fn cw05_reopen_3_tainted_tool_ctx_refuses_memory_save() {
         user_id: "local:u1",
         has_content_taint: true,
         bot_id: None,
+        thread_id: None,
     };
 
     let err = apply(

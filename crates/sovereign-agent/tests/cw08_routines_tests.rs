@@ -158,8 +158,8 @@ fn base_routine_input(schedule: &str, next_run_at: &str) -> CreateRoutineInput {
         title_sentence: "Check status report daily".into(),
         trigger_kind: "schedule".into(),
         schedule: schedule.into(),
-        recipe_id: "summarize".into(),
-        slots_json: json!({"path": "workspace:/report.txt"}).to_string(),
+        recipe_id: "answer_only".into(),
+        slots_json: json!({"source": "workspace:/"}).to_string(),
         mode: "tell".into(),
         watch_query_json: "{}".into(),
         quiet_hours: "".into(),
@@ -253,7 +253,10 @@ async fn quiet_hours_skips_and_watch_drops_unchanged_or_notifies_on_change() {
     let runs = h.store.list_routine_runs(&rtn.id, 10).unwrap();
     assert_eq!(runs[0].notify_outcome, "notified");
     assert_eq!(
-        h.store.list_inbox("local:u", Some("fyi"), 10).unwrap().len(),
+        h.store
+            .list_inbox("local:u", Some("fyi"), 10)
+            .unwrap()
+            .len(),
         1
     );
 
@@ -275,7 +278,10 @@ async fn quiet_hours_skips_and_watch_drops_unchanged_or_notifies_on_change() {
     let runs = h.store.list_routine_runs(&rtn.id, 10).unwrap();
     assert_eq!(runs[0].notify_outcome, "dropped_unchanged");
     assert_eq!(
-        h.store.list_inbox("local:u", Some("fyi"), 10).unwrap().len(),
+        h.store
+            .list_inbox("local:u", Some("fyi"), 10)
+            .unwrap()
+            .len(),
         1
     );
 
@@ -298,7 +304,10 @@ async fn quiet_hours_skips_and_watch_drops_unchanged_or_notifies_on_change() {
     let runs = h.store.list_routine_runs(&rtn.id, 10).unwrap();
     assert_eq!(runs[0].notify_outcome, "notified");
     assert_eq!(
-        h.store.list_inbox("local:u", Some("fyi"), 10).unwrap().len(),
+        h.store
+            .list_inbox("local:u", Some("fyi"), 10)
+            .unwrap()
+            .len(),
         2
     );
 }
@@ -360,13 +369,10 @@ async fn overlap_policy_skip_queue_and_replace() {
             prompt: "Long work".into(),
             user_id: "local:u".into(),
             client: "routine".into(),
-            mode: RunMode::Act,
+            mode: RunMode::Run,
             auto_approve: AutoApprove::None,
-            model_override: None,
-            thread_id: Some("thr_cw08".into()),
-            bot_id: Some("analyst".into()),
-            attachments: Vec::new(),
-            allow_auto_delegate: false,
+            thread_id: None,
+            ..StartRun::default()
         })
         .unwrap();
     h.store
@@ -398,17 +404,13 @@ async fn auto_disables_after_three_failures_and_posts_fyi() {
     let llm = Arc::new(QueueLlm::new(vec![]));
     let h = Harness::new("autofail", llm);
     let mut inp = base_routine_input("every 1h", "2026-12-10T08:00:00Z");
-    inp.slots_json = json!({"path": "workspace:/missing_file.txt"}).to_string();
+    inp.recipe_id = "missing_recipe_cw08".into();
     let rtn = h.store.insert_routine(&inp).unwrap();
 
     for step in 1..=3 {
         let _ = h
             .runtime
-            .trigger_routine_now(
-                "local:u",
-                &rtn.id,
-                &format!("2026-12-10T0{step}:00:00Z"),
-            )
+            .trigger_routine_now("local:u", &rtn.id, &format!("2026-12-10T0{step}:00:00Z"))
             .await;
     }
 
@@ -426,17 +428,16 @@ async fn auto_disables_after_three_failures_and_posts_fyi() {
 #[tokio::test]
 async fn act_routine_never_auto_approves_pauses_needs_attention_and_expires_at_24h() {
     let llm = Arc::new(QueueLlm::new(vec![
-        r#"{"content":"written by routine"}"#.into(),
-        r#"{"content":"written after approval"}"#.into(),
+        r#"{"paths":["workspace:/routine_dir"]}"#.into(),
+        r#"{"paths":["workspace:/routine_dir"]}"#.into(),
     ]));
     let h = Harness::new("act_ttl", llm);
-    let target = h.workspace.join("out.txt");
+    let target = h.workspace.join("routine_dir");
 
     let mut inp = base_routine_input("every 1h", "2026-12-10T08:00:00Z");
     inp.mode = "act".into();
-    inp.recipe_id = "note".into();
-    inp.slots_json =
-        json!({"path": "workspace:/out.txt", "content": "written by routine"}).to_string();
+    inp.recipe_id = "make_dirs".into();
+    inp.slots_json = json!({"parent": "workspace:/"}).to_string();
     let rtn = h.store.insert_routine(&inp).unwrap();
 
     let rt_clone = Arc::clone(&h.runtime);
@@ -511,7 +512,10 @@ async fn act_routine_never_auto_approves_pauses_needs_attention_and_expires_at_2
     h.approvals.resolve(&aid, true).unwrap();
     let res2 = handle2.await.unwrap().unwrap();
     assert_eq!(res2.status, "completed");
-    assert!(target.exists(), "answering Allow must resume and write file");
+    assert!(
+        target.exists(),
+        "answering Allow must resume and write file"
+    );
 }
 
 #[tokio::test]
@@ -562,7 +566,9 @@ async fn check_back_and_routine_create_tools_and_recipe() {
     let cb_id = match preview("check_back", cb_args, &mut tctx).await.unwrap() {
         PreviewOutcome::Result { value, .. } => value["routine_id"].as_str().unwrap().to_owned(),
         PreviewOutcome::Approval { prepared, .. } => {
-            let out = apply("check_back", *prepared, &[], &mut tctx).await.unwrap();
+            let out = apply("check_back", *prepared, &[], &mut tctx)
+                .await
+                .unwrap();
             out["routine_id"].as_str().unwrap().to_owned()
         }
     };
@@ -606,7 +612,10 @@ async fn check_back_and_routine_create_tools_and_recipe() {
             let rc_out = apply("routine_create", *prepared, &[], &mut tctx)
                 .await
                 .unwrap();
-            assert!(rc_out["routine"]["id"].as_str().unwrap().starts_with("rtn_"));
+            assert!(rc_out["routine"]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("rtn_"));
         }
         PreviewOutcome::Result { .. } => {
             panic!("routine_create must require Tier::Confirm approval")
@@ -764,4 +773,68 @@ async fn gpu_coordinator_interactive_preempts_background_routine_calls() {
         recorded[1].contains("interactive_chat") && recorded[2].contains("bg_routine"),
         "expected interactive job to preempt background routine on GpuCoordinator, got {recorded:?}"
     );
+}
+
+#[tokio::test]
+async fn tell_suppresses_normal_delivers_alert_refuses_writes_and_weekdays_skips_weekend() {
+    use sovereign_agent::ring::routines::next_occurrence_after_str;
+
+    // 2026-12-11 is Friday -> next weekdays 08:00 after Fri 09:00 must skip Sat/Sun to Mon 2026-12-14.
+    let next = next_occurrence_after_str("weekdays 08:00", "2026-12-11T09:00:00Z")
+        .unwrap()
+        .unwrap();
+    assert_eq!(next, "2026-12-14T08:00:00Z");
+
+    let llm = Arc::new(QueueLlm::new(vec![
+        r#"{"answer":"All normal."}"#.into(),
+        r#"{"answer":"Invoice #42 overdue."}"#.into(),
+        r#"{"paths":["workspace:/blocked_by_tell"]}"#.into(),
+    ]));
+    let h = Harness::new("tell_guard", llm);
+    let inp = base_routine_input("weekdays 08:00", "2026-12-10T08:00:00Z");
+    let rtn = h.store.insert_routine(&inp).unwrap();
+
+    let normal_run = h
+        .runtime
+        .trigger_routine_now("local:u", &rtn.id, "2026-12-10T08:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(normal_run.notify_outcome, "dropped_normal");
+    assert_eq!(
+        h.store
+            .list_inbox("local:u", Some("fyi"), 10)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let alert_run = h
+        .runtime
+        .trigger_routine_now("local:u", &rtn.id, "2026-12-10T09:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(alert_run.notify_outcome, "notified");
+    assert_eq!(
+        h.store
+            .list_inbox("local:u", Some("fyi"), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // tell routine attempting LocalWrite (make_dirs) MUST be denied without touching disk or requesting approval.
+    let mut tell_write = base_routine_input("every 1h", "2026-12-10T10:00:00Z");
+    tell_write.mode = "tell".into();
+    tell_write.recipe_id = "make_dirs".into();
+    tell_write.slots_json = json!({"parent": "workspace:/"}).to_string();
+    let rtn_w = h.store.insert_routine(&tell_write).unwrap();
+
+    let blocked = h
+        .runtime
+        .trigger_routine_now("local:u", &rtn_w.id, "2026-12-10T10:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(blocked.status, "failed");
+    assert!(!h.workspace.join("blocked_by_tell").exists());
+    assert_eq!(h.approvals.pending_count(), 0);
 }

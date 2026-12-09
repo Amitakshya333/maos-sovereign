@@ -11,6 +11,7 @@ pub mod policy;
 pub mod recipe;
 pub mod roots;
 pub mod router;
+pub mod routines;
 pub mod store;
 pub mod tools;
 pub mod types;
@@ -80,20 +81,22 @@ pub use types::{
     format_compact_number, generate_prefixed_id, is_valid_root_name, now_utc_rfc3339,
     sanitize_display_name, AgentFinding, AgentReport, AgentReportError, AppliedOp, ApprovalId,
     AutoApprove, CaptureCandidate, CaptureTriggerContext, ConflictPolicy, ContactRecord,
-    ContactRow, CoworkerMemoryGroups, CreateMemoryV2Input, DecisionExtras, DelegationId, DocTable,
-    DoneStatus, DraftId, DraftRow, DraftStatus, Effect, EmailAttachmentMeta, EmailEdits, FileMeta,
-    FileOp, FileOpPreviewItem, FileOpsCounts, FileOpsPreview, FileRecord, FileRef, FileTypeFilter,
-    GroupedMemoryResponse, InsertTelemetryInput, JournalId, JournalKind, JournalOpRow, JournalRow,
-    JournalStatus, MailSummaryRecord, MemoryItem, MemoryJournalEntry, MemoryStats,
-    MemoryTidyReport, MemoryV2WriteResult, OpKind, OpOutcome, OpStatus, Plan, PlanId, PlanPins,
+    ContactRow, CoworkerMemoryGroups, CreateMemoryV2Input, CreateRoutineInput, DecisionExtras,
+    DelegationId, DocTable, DoneStatus, DraftId, DraftRow, DraftStatus, Effect,
+    EmailAttachmentMeta, EmailEdits, FileMeta, FileOp, FileOpPreviewItem, FileOpsCounts,
+    FileOpsPreview, FileRecord, FileRef, FileTypeFilter, GroupedMemoryResponse,
+    InsertTelemetryInput, JournalId, JournalKind, JournalOpRow, JournalRow, JournalStatus,
+    MailSummaryRecord, MemoryItem, MemoryJournalEntry, MemoryStats, MemoryTidyReport,
+    MemoryV2WriteResult, OpKind, OpOutcome, OpStatus, PatchRoutineInput, Plan, PlanId, PlanPins,
     PlanSlotInfo, PlanSource, PlanStep, PreviewConflict, ProfileEntry, RingBotPersona, RingCardRow,
-    RingError, RingEvent, RingResult, RingThreadDetail, RingThreadSummary, RootInfo, RunId,
-    RunMode, RunRow, RunState, RunStatus, SearchOutcome, SearchQuery, SearchSort, StepStatus,
-    StoredCell, StoredTable, TableCellValue, Taint, TaintLevel, TaintSource, TelemetryEntry,
-    ThreadCheckpoint, ThreadDocRow, Tier, UndoPreview, UpsertThreadDocInput, VPath,
+    RingError, RingEvent, RingInboxRow, RingResult, RingThreadDetail, RingThreadSummary, RootInfo,
+    RoutineMissedPolicy, RoutineOverlapPolicy, RoutineRow, RoutineRunLocation, RoutineRunRow,
+    RunId, RunMode, RunRow, RunState, RunStatus, SearchOutcome, SearchQuery, SearchSort,
+    StepStatus, StoredCell, StoredTable, TableCellValue, Taint, TaintLevel, TaintSource,
+    TelemetryEntry, ThreadCheckpoint, ThreadDocRow, Tier, UndoPreview, UpsertThreadDocInput, VPath,
     ABOUT_ME_CAP_CHARS, CAPTURE_IDLE_MIN_TURNS, CAPTURE_IDLE_SECS, CAPTURE_MAX_OPS,
     CAPTURE_TURN_INTERVAL, CHECKPOINT_HEADING_CAP_CHARS, CHECKPOINT_TOTAL_CAP_CHARS,
-    DEFAULT_MEMORY_CAP_CHARS, ROUTINE_CARD_TTL_HOURS,
+    DEFAULT_MEMORY_CAP_CHARS, MAX_ROUTINE_CATCH_UP, ROUTINE_CARD_TTL_HOURS,
 };
 pub use verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,

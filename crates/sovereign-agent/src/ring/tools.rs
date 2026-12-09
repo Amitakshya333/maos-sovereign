@@ -16,13 +16,15 @@ use crate::ring::mail::{
 use crate::ring::memory::lookup_contacts;
 use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
 use crate::ring::roots::RingRoots;
+use crate::ring::routines::{normalize_check_back_when, parse_routine_schedule};
 use crate::ring::store::RingStore;
 use crate::ring::types::{
-    format_compact_number, now_utc_rfc3339, ConflictPolicy, ContactRecord, ContactRow, DraftId,
-    DraftRow, DraftStatus, Effect, EmailAttachmentMeta, FileMeta, FileRecord, FileRef,
-    InsertTelemetryInput, MailSummaryRecord, PlanPins, RingError, RingResult, RunStatus,
-    SearchQuery, SearchSort, StoredCell, StoredTable, TableCellValue, Taint, TaintLevel,
-    TaintSource, UndoPreview, VPath,
+    format_compact_number, now_utc_rfc3339, ConflictPolicy, ContactRecord, ContactRow,
+    CreateRoutineInput, DraftId, DraftRow, DraftStatus, Effect, EmailAttachmentMeta, FileMeta,
+    FileRecord, FileRef, InsertTelemetryInput, MailSummaryRecord, PlanPins, RingError, RingResult,
+    RoutineMissedPolicy, RoutineOverlapPolicy, RoutineRunLocation, RunStatus, SearchQuery,
+    SearchSort, StoredCell, StoredTable, TableCellValue, Taint, TaintLevel, TaintSource,
+    UndoPreview, VPath,
 };
 use crate::ring::verify::{check_numerals, substitute_facts, VerifierReport};
 use crate::tools::{execute_tool_call_with_evidence, ToolDependencies, MAX_TOOL_OUTPUT_BYTES};
@@ -270,6 +272,7 @@ pub struct ToolRunCtx<'a> {
     pub user_id: &'a str,
     pub has_content_taint: bool,
     pub bot_id: Option<String>,
+    pub thread_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +317,9 @@ pub enum PreparedAction {
         kind: RunControlKind,
         target_run_id: String,
         reason: Option<String>,
+    },
+    RoutineCreate {
+        input: CreateRoutineInput,
     },
 }
 
@@ -500,6 +506,16 @@ pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
         name: "telemetry_record",
         effect: Effect::Meta,
         schema: schema_telemetry_record,
+    },
+    RingToolSpec {
+        name: "check_back",
+        effect: Effect::Meta,
+        schema: schema_check_back,
+    },
+    RingToolSpec {
+        name: "routine_create",
+        effect: Effect::Meta,
+        schema: schema_routine_create,
     },
 ];
 
@@ -1262,6 +1278,8 @@ pub async fn preview_with_extract(
         "run_resume" => preview_run_control(args, ctx, RunControlKind::Resume).await,
         "telemetry_query" => preview_telemetry_query(args, ctx).await,
         "telemetry_record" => preview_telemetry_record(args, ctx).await,
+        "check_back" => preview_check_back(args, ctx).await,
+        "routine_create" => preview_routine_create(args, ctx).await,
         "ask_agent" => Err(RingError::internal(
             "ask_agent must be dispatched through RingRuntime delegation",
         )),
@@ -1488,6 +1506,14 @@ pub async fn apply_with_artifacts(
                 "ok": true,
                 "entry": entry,
                 "summary": format!("Recorded telemetry metric '{}={}' in scope '{}'.", entry.metric_key, entry.metric_val, entry.scope_id),
+            }))
+        }
+        ("routine_create", PreparedAction::RoutineCreate { input }) => {
+            let routine = ctx.store.insert_routine(&input)?;
+            Ok(json!({
+                "ok": true,
+                "routine": routine,
+                "summary": format!("Created routine '{}'.", routine.title_sentence),
             }))
         }
         _ => Err(RingError::invalid_input(format!(
@@ -4436,5 +4462,239 @@ async fn preview_telemetry_record(
     Ok(PreviewOutcome::Approval {
         preview,
         prepared: Box::new(PreparedAction::TelemetryRecord { input }),
+    })
+}
+
+fn schema_check_back(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["when", "note"],
+        "additionalProperties": false,
+        "properties": {
+            "when": { "type": "string", "description": "RFC3339 timestamp or interval (e.g. 'every 30m') for the one-shot follow-up" },
+            "note": { "type": "string", "description": "Short reminder note describing what to check back on" },
+            "bot_id": { "type": "string", "description": "Coworker bot id (defaults to current bot or lead)" },
+            "recipe_id": { "type": "string", "description": "Recipe id (defaults to answer_only)" }
+        }
+    })
+}
+
+fn schema_routine_create(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["title_sentence", "schedule"],
+        "additionalProperties": false,
+        "properties": {
+            "bot_id": { "type": "string", "description": "Assigned coworker bot id" },
+            "title_sentence": { "type": "string", "description": "Plain-English sentence describing what the routine does" },
+            "trigger_kind": { "type": "string", "enum": ["schedule", "watch"] },
+            "schedule": { "type": "string", "description": "Schedule like 'weekdays 08:00', 'daily 23:30', or 'every 30m'" },
+            "recipe_id": { "type": "string", "description": "Recipe id to run" },
+            "slots_json": { "type": "string" },
+            "mode": { "type": "string", "enum": ["watch", "tell", "act"] },
+            "quiet_hours": { "type": "string" },
+            "missed_policy": { "type": "string", "enum": ["skip", "run_once", "catch_up"] },
+            "overlap_policy": { "type": "string", "enum": ["skip", "wait", "queue", "replace"] },
+            "run_location": { "type": "string", "enum": ["thread", "main"] },
+            "until_at": { "type": "string" }
+        }
+    })
+}
+
+async fn preview_check_back(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CheckBackArgs {
+        when: String,
+        note: String,
+        #[serde(default)]
+        bot_id: Option<String>,
+        #[serde(default)]
+        recipe_id: Option<String>,
+    }
+    let parsed: CheckBackArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let note = parsed.note.trim();
+    if note.is_empty() {
+        return Err(RingError::invalid_input(
+            "check_back note must not be empty",
+        ));
+    }
+    let now = now_utc_rfc3339();
+    let target_at = normalize_check_back_when(&parsed.when, &now)?;
+    let bot_id = parsed
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| ctx.bot_id.clone())
+        .unwrap_or_else(|| "lead".to_owned());
+    let recipe_id = parsed
+        .recipe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("answer_only")
+        .to_owned();
+    let routine = ctx.store.insert_routine(&CreateRoutineInput {
+        user_id: ctx.user_id.to_owned(),
+        bot_id,
+        title_sentence: note.to_owned(),
+        trigger_kind: "check_back".to_owned(),
+        schedule: target_at.clone(),
+        recipe_id,
+        slots_json: "{}".to_owned(),
+        mode: "tell".to_owned(),
+        watch_query_json: "{}".to_owned(),
+        quiet_hours: String::new(),
+        missed_policy: RoutineMissedPolicy::RunOnce,
+        overlap_policy: RoutineOverlapPolicy::Skip,
+        run_location: RoutineRunLocation::Thread,
+        until_at: None,
+        next_run_at: Some(target_at.clone()),
+        created_from_run_id: Some(ctx.run_id.to_owned()),
+        thread_id: ctx.thread_id.map(str::to_owned),
+    })?;
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "routine_id": routine.id,
+            "when": target_at,
+            "note": routine.title_sentence,
+            "summary": format!("Scheduled one-shot check back '{}' at {}.", routine.title_sentence, target_at),
+        }),
+        taint_added: Vec::new(),
+    })
+}
+
+async fn preview_routine_create(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+) -> RingResult<PreviewOutcome> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RoutineCreateArgs {
+        #[serde(default)]
+        bot_id: Option<String>,
+        title_sentence: String,
+        #[serde(default)]
+        trigger_kind: Option<String>,
+        schedule: String,
+        #[serde(default)]
+        recipe_id: Option<String>,
+        #[serde(default)]
+        slots_json: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        quiet_hours: Option<String>,
+        #[serde(default)]
+        missed_policy: Option<String>,
+        #[serde(default)]
+        overlap_policy: Option<String>,
+        #[serde(default)]
+        run_location: Option<String>,
+        #[serde(default)]
+        until_at: Option<String>,
+    }
+    let parsed: RoutineCreateArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let title = parsed.title_sentence.trim().to_owned();
+    let schedule = parsed.schedule.trim().to_owned();
+    if title.is_empty() {
+        return Err(RingError::invalid_input("title_sentence must not be empty"));
+    }
+    parse_routine_schedule(&schedule)?;
+    let mode = parsed
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tell")
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "watch" | "tell" | "act") {
+        return Err(RingError::invalid_input(format!(
+            "invalid routine mode '{mode}'"
+        )));
+    }
+    let trigger_kind = parsed
+        .trigger_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("schedule")
+        .to_ascii_lowercase();
+    let missed = parsed
+        .missed_policy
+        .as_deref()
+        .map(RoutineMissedPolicy::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let overlap = parsed
+        .overlap_policy
+        .as_deref()
+        .map(RoutineOverlapPolicy::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let run_location = parsed
+        .run_location
+        .as_deref()
+        .map(RoutineRunLocation::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let bot_id = parsed
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| ctx.bot_id.clone())
+        .unwrap_or_else(|| "analyst".to_owned());
+    let recipe_id = parsed
+        .recipe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("answer_only")
+        .to_owned();
+    let until_at = parsed
+        .until_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let until_label = until_at.clone().unwrap_or_else(|| "no end date".to_owned());
+    let input = CreateRoutineInput {
+        user_id: ctx.user_id.to_owned(),
+        bot_id,
+        title_sentence: title.clone(),
+        trigger_kind,
+        schedule: schedule.clone(),
+        recipe_id,
+        slots_json: parsed.slots_json.unwrap_or_else(|| "{}".to_owned()),
+        mode: mode.clone(),
+        watch_query_json: "{}".to_owned(),
+        quiet_hours: parsed.quiet_hours.unwrap_or_default(),
+        missed_policy: missed,
+        overlap_policy: overlap,
+        run_location,
+        until_at,
+        next_run_at: None,
+        created_from_run_id: Some(ctx.run_id.to_owned()),
+        thread_id: ctx.thread_id.map(str::to_owned),
+    };
+    let preview = json!({
+        "kind": "routine",
+        "tool": "routine_create",
+        "what": title,
+        "when": schedule,
+        "mode": mode,
+        "until": until_label,
+        "summary": format!("What: {} | When: {} | Mode: {} | Until: {}", title, schedule, mode, until_label),
+    });
+    Ok(PreviewOutcome::Approval {
+        preview,
+        prepared: Box::new(PreparedAction::RoutineCreate { input }),
     })
 }

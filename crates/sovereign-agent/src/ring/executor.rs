@@ -54,10 +54,11 @@ use crate::ring::types::{
     CaptureTriggerContext, DecisionExtras, DelegationId, DoneStatus, DraftRow, DraftStatus,
     EditPlanRequest, Effect, FileRecord, JournalId, JournalKind, JournalRow, JournalStatus,
     MemoryV2WriteResult, Plan, PlanId, PlanInstanceMeta, PlanPins, PlanSlotInfo, PlanSource,
-    PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RunId, RunMode,
-    RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel, TaintSource, ThreadCheckpoint,
-    ThreadDocRow, Tier, UpsertThreadDocInput, CAPTURE_IDLE_MIN_TURNS, CAPTURE_IDLE_SECS,
-    CHECKPOINT_TOTAL_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
+    PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RoutineRow,
+    RoutineRunLocation, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel,
+    TaintSource, ThreadCheckpoint, ThreadDocRow, Tier, UpsertThreadDocInput,
+    CAPTURE_IDLE_MIN_TURNS, CAPTURE_IDLE_SECS, CHECKPOINT_TOTAL_CAP_CHARS,
+    DEFAULT_MEMORY_CAP_CHARS,
 };
 use crate::ring::verify::{
     build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
@@ -392,6 +393,7 @@ impl RingRuntime {
                 if guard.is_none() {
                     let store = Arc::clone(&self.store);
                     let llm = Arc::clone(&self.llm);
+                    let approvals = Arc::clone(&self.approvals);
                     let personas = self.personas.clone();
                     let handle = tokio::spawn(async move {
                         let start = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -402,6 +404,7 @@ impl RingRuntime {
                             let _ = run_maintenance_tick_parts(
                                 &store,
                                 llm.as_ref(),
+                                Some(&approvals),
                                 &personas,
                                 &tick_now,
                             )
@@ -487,6 +490,131 @@ impl RingRuntime {
         });
 
         Ok(run_id)
+    }
+
+    pub(crate) fn background_llm(&self) -> Arc<dyn AgentLlm> {
+        self.llm
+            .as_background_llm()
+            .unwrap_or_else(|| Arc::clone(&self.llm))
+    }
+
+    pub(crate) async fn run_routine_recipe_and_await(
+        self: &Arc<Self>,
+        routine: &RoutineRow,
+        routine_run_id: &str,
+        now_rfc3339: &str,
+    ) -> RingResult<(String, String)> {
+        let mut init_slots: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&routine.slots_json) {
+            let mut slot_map = BTreeMap::new();
+            for (k, v) in obj {
+                slot_map.insert(k, v);
+            }
+            if !slot_map.is_empty() {
+                init_slots.insert("a".to_owned(), slot_map);
+            }
+        }
+        let init_state = RunState {
+            model_used: self.config.default_model_name.clone(),
+            slots: init_slots,
+            ..RunState::default()
+        };
+        let state_json = serde_json::to_string(&init_state)
+            .map_err(|e| RingError::internal(format!("failed serializing routine state: {e}")))?;
+
+        let eff_thread = if routine.run_location == RoutineRunLocation::Thread {
+            routine.thread_id.clone()
+        } else {
+            None
+        };
+        let run_id = RunId::new().0;
+        let row = RunRow {
+            run_id: run_id.clone(),
+            user_id: routine.user_id.clone(),
+            client: "routine".to_owned(),
+            prompt: routine.title_sentence.clone(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::None,
+            status: RunStatus::Running,
+            route_kind: Some("routine".to_owned()),
+            recipe_id: Some(routine.recipe_id.clone()),
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: Some(state_json),
+            summary: None,
+            thread_id: eff_thread.clone(),
+            turn_index: 0,
+            thinking_summary: None,
+            created_at: now_rfc3339.to_owned(),
+            updated_at: now_rfc3339.to_owned(),
+            finished_at: None,
+        };
+        self.store.insert_run(&row)?;
+        self.store.update_routine_run(
+            routine_run_id,
+            Some(&run_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        let cancel = CancelSignal::new();
+        let (btx, _) = broadcast::channel(256);
+        self.register_run_channels(&run_id, btx, cancel.clone());
+        let bg_adapter: Arc<dyn AgentLlm> = Arc::new(RingRunLlmAdapter {
+            inner: self.background_llm(),
+            runtime: Arc::clone(self),
+            run_id: run_id.clone(),
+            model_id: None,
+            enable_thinking: false,
+        });
+        if let Ok(mut g) = self.run_llms.lock() {
+            g.insert(run_id.clone(), bg_adapter);
+        }
+
+        let req = StartRun {
+            prompt: routine.title_sentence.clone(),
+            attachments: Vec::new(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::None,
+            user_id: routine.user_id.clone(),
+            client: "routine".to_owned(),
+            thread_id: eff_thread,
+            model_id: None,
+            enable_thinking: false,
+        };
+        let exec_res = self
+            .execute_run_inner(&run_id, &req, &cancel, false, Instant::now())
+            .await;
+        if let Err(ref err) = exec_res {
+            self.fail_run(&run_id, err.code, &err.message);
+        }
+        if let Ok(mut g) = self.steer_notes.lock() {
+            g.remove(&run_id);
+        }
+        self.cleanup_run_channels(&run_id);
+        exec_res?;
+
+        let final_run = self.store.get_run(&run_id)?;
+        match final_run {
+            Some(r) if r.status == RunStatus::Completed => {
+                Ok((run_id, r.summary.unwrap_or_default()))
+            }
+            Some(r) if r.status == RunStatus::Cancelled => {
+                Err(RingError::new("cancelled", "routine run cancelled"))
+            }
+            Some(r) => Err(RingError::new(
+                "routine_run_failed",
+                r.summary
+                    .unwrap_or_else(|| format!("routine ended with status {}", r.status.as_str())),
+            )),
+            None => Err(RingError::internal("routine run record vanished")),
+        }
     }
 
     pub fn resume(self: &Arc<Self>, run_id: &str, user_id: &str) -> RingResult<()> {
@@ -1972,10 +2100,22 @@ impl RingRuntime {
                 }),
             )?;
 
-            state = RunState {
-                model_used: self.config.default_model_name.clone(),
-                user_attachments: req.attachments.clone(),
-                ..RunState::default()
+            state = if run_meta.as_ref().is_some_and(|r| r.client == "routine") {
+                run_meta
+                    .as_ref()
+                    .and_then(|r| r.state_json.as_deref())
+                    .and_then(|s| serde_json::from_str::<RunState>(s).ok())
+                    .unwrap_or_else(|| RunState {
+                        model_used: self.config.default_model_name.clone(),
+                        user_attachments: req.attachments.clone(),
+                        ..RunState::default()
+                    })
+            } else {
+                RunState {
+                    model_used: self.config.default_model_name.clone(),
+                    user_attachments: req.attachments.clone(),
+                    ..RunState::default()
+                }
             };
 
             let thread_ctx = self
@@ -1990,13 +2130,23 @@ impl RingRuntime {
             let mut extra_pins = PlanPins::default();
             let available_roots = self.roots.available_names();
 
-            let route_decision = match route(&req.prompt, &self.recipes) {
-                r @ Route::Refusal(_) => r,
-                other => {
-                    if should_use_direct_delegation(&req.prompt, &self.personas, &self.recipes) {
-                        Route::Chat
-                    } else {
-                        other
+            let routine_seeded_recipe = run_meta
+                .as_ref()
+                .filter(|r| r.client == "routine")
+                .and_then(|r| r.recipe_id.clone());
+
+            let route_decision = if let Some(ref forced_rid) = routine_seeded_recipe {
+                Route::Recipe(forced_rid.clone())
+            } else {
+                match route(&req.prompt, &self.recipes) {
+                    r @ Route::Refusal(_) => r,
+                    other => {
+                        if should_use_direct_delegation(&req.prompt, &self.personas, &self.recipes)
+                        {
+                            Route::Chat
+                        } else {
+                            other
+                        }
                     }
                 }
             };
@@ -2466,7 +2616,12 @@ impl RingRuntime {
                             .iter()
                             .find(|r| r.id == recipe_id)
                             .cloned()
-                            .ok_or_else(|| RingError::internal("routed recipe vanished"))?;
+                            .ok_or_else(|| {
+                                RingError::not_found(
+                                    "recipe_not_found",
+                                    format!("recipe '{recipe_id}' not found"),
+                                )
+                            })?;
                         routed_recipes.push(selected_recipe.id.clone());
                         plan_entries.push(PlanEntry {
                             use_tool: selected_recipe.id.clone(),
@@ -3436,6 +3591,7 @@ impl RingRuntime {
                         user_id: &req.user_id,
                         has_content_taint,
                         bot_id: Some(active_step_bot),
+                        thread_id: thread_id.as_deref(),
                     };
                     let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<Value>();
                     let run_llm = self.llm_for_run(run_id);
@@ -3828,6 +3984,25 @@ impl RingRuntime {
                     preview: preview_val,
                     mut prepared,
                 }) => {
+                    if req.client == "routine"
+                        && matches!(
+                            plan.steps[step_idx].effect,
+                            Effect::LocalWrite | Effect::Send
+                        )
+                    {
+                        let is_tell = self
+                            .store
+                            .get_routine_run_by_run_id(run_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|rrn| self.store.get_routine(&rrn.routine_id).ok().flatten())
+                            .is_some_and(|rtn| rtn.mode == "tell");
+                        if is_tell {
+                            return Err(RingError::policy_denied(
+                                "routine in 'tell' mode cannot execute write/send steps",
+                            ));
+                        }
+                    }
                     if req.mode == RunMode::DryRun
                         && (matches!(
                             plan.steps[step_idx].effect,
@@ -4375,6 +4550,20 @@ impl RingRuntime {
                                 }),
                             )?;
                         }
+                        PreparedAction::RoutineCreate { input } => {
+                            self.record_audit(
+                                run_id,
+                                &req.user_id,
+                                &req.client,
+                                "ring_routine_create",
+                                json!({
+                                    "phase": "intent",
+                                    "title": input.title_sentence,
+                                    "schedule": input.schedule,
+                                    "mode": input.mode,
+                                }),
+                            )?;
+                        }
                         PreparedAction::EmailSend { .. } | PreparedAction::RunControl { .. } => {
                             unreachable!("handled above")
                         }
@@ -4394,6 +4583,9 @@ impl RingRuntime {
                         PreparedAction::TelemetryRecord { input } => {
                             format!("Record telemetry '{}'", input.metric_key)
                         }
+                        PreparedAction::RoutineCreate { input } => {
+                            format!("Create routine '{}'", input.title_sentence)
+                        }
                         PreparedAction::EmailSend { .. } | PreparedAction::RunControl { .. } => {
                             unreachable!("handled above")
                         }
@@ -4404,6 +4596,7 @@ impl RingRuntime {
                         PreparedAction::Undo { .. } => 0,
                         PreparedAction::MemorySave { .. } => 0,
                         PreparedAction::TelemetryRecord { .. } => 0,
+                        PreparedAction::RoutineCreate { .. } => 0,
                         PreparedAction::EmailSend { .. } | PreparedAction::RunControl { .. } => 0,
                     };
 
@@ -4426,6 +4619,7 @@ impl RingRuntime {
                             .iter()
                             .any(|t| t.level == TaintLevel::Content),
                         bot_id: Some(active_step_bot),
+                        thread_id: thread_id.as_deref(),
                     };
                     let mut excluded_before_apply = !exclude_ops.is_empty();
                     let applied_val = match apply_with_artifacts(
@@ -4806,6 +5000,7 @@ impl RingRuntime {
                 user_id,
                 has_content_taint,
                 bot_id: Some("lead".to_owned()),
+                thread_id: None,
             };
             if let PreviewOutcome::Result { value, taint_added } =
                 preview("search_files", per_args, &mut tool_ctx).await?
@@ -5408,7 +5603,12 @@ impl RingRuntime {
                 } else {
                     crate::ring::router::pin_explicit_slot_values(&req.prompt, rec, available_roots)
                 };
+                let preseeded = state.slots.get(&inst.prefix).cloned().unwrap_or_default();
                 let has_pinned = rec.slots.values().any(|s| s.pin.is_some());
+                let has_unfilled_pinned = rec
+                    .slots
+                    .iter()
+                    .any(|(sname, sdef)| sdef.pin.is_some() && !preseeded.contains_key(sname));
                 if has_pinned {
                     let mut p1_ctx = String::new();
                     // S3: Phase-1 pins see ONLY original prompt, memory (via system heading), and
@@ -5429,37 +5629,46 @@ impl RingRuntime {
                     } else {
                         Some(p1_ctx.as_str())
                     };
-                    let run_llm = self.llm_for_run(run_id);
-                    let pinned_raw = fill_slots(
-                        run_llm.as_ref(),
-                        rec,
-                        &req.prompt,
-                        available_roots,
-                        true,
-                        summary_opt,
-                        pinned_mem_section.as_deref(),
-                        &mut state.model_calls,
-                        &mut state.model_used,
-                    )
-                    .await?;
+                    let pinned_raw = if has_unfilled_pinned {
+                        let run_llm = self.llm_for_run(run_id);
+                        fill_slots(
+                            run_llm.as_ref(),
+                            rec,
+                            &req.prompt,
+                            available_roots,
+                            true,
+                            summary_opt,
+                            pinned_mem_section.as_deref(),
+                            &mut state.model_calls,
+                            &mut state.model_used,
+                        )
+                        .await?
+                    } else {
+                        BTreeMap::new()
+                    };
 
                     for (sname, sdef) in &rec.slots {
                         if sdef.pin.is_some() {
-                            let model_val_owned: Option<Value> = match code_pins.get(sname) {
-                                Some(pin)
-                                    if matches!(
-                                        sdef.slot_type.as_str(),
-                                        "vpath_dir" | "vpath_file"
-                                    ) =>
-                                {
-                                    Some(crate::ring::router::merge_vpath_slot_pin(
-                                        pin,
-                                        pinned_raw.get(sname),
-                                    ))
-                                }
-                                Some(pin) => Some(pin.clone()),
-                                None => pinned_raw.get(sname).cloned(),
-                            };
+                            let model_val_owned: Option<Value> =
+                                if let Some(preset) = preseeded.get(sname) {
+                                    Some(preset.clone())
+                                } else {
+                                    match code_pins.get(sname) {
+                                        Some(pin)
+                                            if matches!(
+                                                sdef.slot_type.as_str(),
+                                                "vpath_dir" | "vpath_file"
+                                            ) =>
+                                        {
+                                            Some(crate::ring::router::merge_vpath_slot_pin(
+                                                pin,
+                                                pinned_raw.get(sname),
+                                            ))
+                                        }
+                                        Some(pin) => Some(pin.clone()),
+                                        None => pinned_raw.get(sname).cloned(),
+                                    }
+                                };
                             let val = resolve_slot_value(
                                 sname,
                                 sdef,
@@ -6059,19 +6268,51 @@ impl RingRuntime {
             "tool": tool_name,
             "allow_always": allow_always,
         });
-        let card_id = self
-            .store
-            .insert_card(
+        let routine_run_opt = self.store.get_routine_run_by_run_id(run_id).ok().flatten();
+        let is_routine_run = routine_run_opt.is_some() || req.client == "routine";
+        let routine_id_opt = routine_run_opt.as_ref().map(|r| r.routine_id.as_str());
+        let (card_id, card_expires_at) = if is_routine_run {
+            let card = self.store.insert_routine_approval_card(
                 thread_id.as_deref(),
                 Some(run_id),
                 &req.user_id,
-                "approval",
                 Some(&approval_id),
-                None,
                 &card_payload.to_string(),
-            )
-            .map(|c| c.card_id)
-            .unwrap_or_else(|_| generate_prefixed_id("crd_", 12));
+                None,
+            );
+            match card {
+                Ok(c) => (c.card_id, c.expires_at),
+                Err(_) => (generate_prefixed_id("crd_", 12), None),
+            }
+        } else {
+            let card_id = self
+                .store
+                .insert_card(
+                    thread_id.as_deref(),
+                    Some(run_id),
+                    &req.user_id,
+                    "approval",
+                    Some(&approval_id),
+                    None,
+                    &card_payload.to_string(),
+                )
+                .map(|c| c.card_id)
+                .unwrap_or_else(|_| generate_prefixed_id("crd_", 12));
+            (card_id, None)
+        };
+        if let Some(ref rrn) = routine_run_opt {
+            let _ = self.store.update_routine_run(
+                &rrn.id,
+                None,
+                None,
+                None,
+                Some("pending_approval"),
+                Some("needs_attention"),
+                None,
+                None,
+                None,
+            );
+        }
         self.emit_persisted(
             run_id,
             "card",
@@ -6083,26 +6324,29 @@ impl RingRuntime {
                 "title": step_title,
                 "body": &card_body,
                 "status": "pending",
-                "expires_at": Value::Null,
+                "is_routine": is_routine_run,
+                "expires_at": card_expires_at,
                 "payload": &card_payload,
             }),
         )?;
+        let inbox_source = if is_routine_run { "routine" } else { "run" };
         let item_id = self
             .store
             .insert_inbox_item(
                 None,
                 &req.user_id,
                 "needs_you",
-                "run",
+                inbox_source,
                 thread_id.as_deref(),
                 Some(run_id),
-                None,
+                routine_id_opt,
                 Some(&card_id),
                 step_title,
                 &card_body,
                 &json!({
                     "card_id": &card_id,
                     "approval_id": &approval_id,
+                    "routine_id": routine_id_opt,
                 })
                 .to_string(),
             )
@@ -6113,7 +6357,8 @@ impl RingRuntime {
             json!({
                 "item_id": item_id,
                 "tab": "needs_you",
-                "source": "run",
+                "source": inbox_source,
+                "routine_id": routine_id_opt,
                 "thread_id": &thread_id,
                 "run_id": run_id,
                 "title": step_title,
@@ -6121,6 +6366,7 @@ impl RingRuntime {
                 "ref_json": {
                     "card_id": &card_id,
                     "approval_id": &approval_id,
+                    "routine_id": routine_id_opt,
                 },
                 "created_at": now_utc_rfc3339(),
             }),
@@ -6218,6 +6464,19 @@ impl RingRuntime {
                 Ok(RingApprovalDecision::Denied { err_code, err_msg })
             }
             ApprovalOutcome::Allowed => {
+                if let Some(ref rrn) = routine_run_opt {
+                    let _ = self.store.update_routine_run(
+                        &rrn.id,
+                        None,
+                        None,
+                        None,
+                        Some("notified"),
+                        Some("running"),
+                        None,
+                        None,
+                        None,
+                    );
+                }
                 self.record_audit(
                     run_id,
                     &req.user_id,
@@ -7563,6 +7822,7 @@ impl RingRuntime {
                                     .iter()
                                     .any(|t| t.level == TaintLevel::Content),
                                 bot_id: Some(bot_id.to_owned()),
+                                thread_id: None,
                             };
                             let run_llm = self.llm_for_run(run_id);
                             let mut ext_ctx = ExtractRunCtx {
@@ -9076,11 +9336,19 @@ impl RingRuntime {
     }
 
     pub async fn run_maintenance_tick(
-        &self,
+        self: &Arc<Self>,
         now_rfc3339: &str,
     ) -> RingResult<(usize, usize, usize)> {
-        run_maintenance_tick_parts(&self.store, self.llm.as_ref(), &self.personas, now_rfc3339)
-            .await
+        let res = run_maintenance_tick_parts(
+            &self.store,
+            self.llm.as_ref(),
+            Some(&self.approvals),
+            &self.personas,
+            now_rfc3339,
+        )
+        .await?;
+        let _ = self.tick_routines(now_rfc3339).await?;
+        Ok(res)
     }
 
     async fn hydrate_thread_context(
@@ -9584,10 +9852,19 @@ async fn sweep_idle_memory_captures_parts(
 async fn run_maintenance_tick_parts(
     store: &RingStore,
     llm: &dyn AgentLlm,
+    approvals: Option<&ApprovalHub>,
     personas: &[RingBotPersona],
     now_rfc3339: &str,
 ) -> RingResult<(usize, usize, usize)> {
-    let expired_cards = store.expire_due_cards(now_rfc3339)?.len();
+    let expired = store.expire_due_cards(now_rfc3339)?;
+    if let Some(hub) = approvals {
+        for card in &expired {
+            if let Some(ref aid) = card.approval_id {
+                let _ = hub.resolve(aid, false);
+            }
+        }
+    }
+    let expired_cards = expired.len();
     let captures = sweep_idle_memory_captures_parts(store, llm, personas, now_rfc3339).await?;
     let mut tidied = 0usize;
     for uid in store.list_distinct_memory_users()? {

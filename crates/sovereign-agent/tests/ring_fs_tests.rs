@@ -953,6 +953,7 @@ async fn tools_catalogue_handles_follow_moves_and_retention_purge() {
         user_id: "local:test",
         has_content_taint: false,
         bot_id: None,
+        thread_id: None,
     };
     let search_out = preview("search_files", json!({ "root": "downloads:/" }), &mut ctx)
         .await
