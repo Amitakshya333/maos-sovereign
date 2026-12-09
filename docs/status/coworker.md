@@ -25,13 +25,13 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-08 | core | 3 | CW-05 | merged (`cw-08-routines-engine` `64cee0d`) | 3797385 (64cee0d) |
 | CW-09 | platform | 3 | CW-07 | merged (`cw-09-discovery-baselines` `e284f86`) | b4b54cf (e284f86) |
 | CW-10 | platform | 4 | CW-09 | merged (`cw-10-digest-kb-vault-viewer` `74610f8`) | f7110a8 (74610f8) |
-| CW-11 | core | 4 | CW-08, CW-10 | in_progress (`cw-11-company-tools-group-acl`, tab 2 wH:p5) | — |
+| CW-11 | core | 4 | CW-08, CW-10 | merged (`cw-11-company-tools-group-acl` `cd035df`; executed by `wH:pE`) | f2877e7 (cd035df) |
 | CW-12 | ui | 4 | CW-06, CW-09, CW-10 | merged (`cw-12-vault-routines-onboarding` `9f1df6b` + live wiring `a006efd`) | `a006efd` |
-| CW-13 | lead | 5 | CW-11, CW-12 | pending | — |
+| CW-13 | lead | 5 | CW-11, CW-12 | in_progress (`cw-13-eval-demo`, `lead` in `C:\maos-sovereign-wt\lead`) | — |
 
 ## Ownership Exceptions & Rulings (Claude)
 - **`CW-02` (`crates/sovereign/src/bots.rs`):** Core granted edit rights for `CW-02` only to add additive `#[serde(default)]` coworker fields (`persona`, `greeting`, `memory_cap_chars`, `avatar_color`, `avatar_glyph`).
 - **`CW-02` (`crates/sovereign/src/services.rs`, `BotPublic` ~lines 230–246):** Core granted edit rights for `CW-02` only for the `BotPublic` block. Platform (`cw-04-identity-acl`) does not touch it today; if `CW-04` merges after `CW-02` and conflicts there, Platform rebases onto `main`.
 - **`CW-05` (`crates/sovereign/src/server.rs`):** Core added `pub fn coworker_router(state: AppState) -> Router<AppState>` in `crates/sovereign/src/ring_api.rs` (top-level `/api/memory*`, `/api/threads/{id}/files`, `/api/threads/{id}/close`) and was granted a 1-line Ownership Exception on `server.rs` (`build_router::api_protected`) to add `.merge(crate::ring_api::coworker_router(state.clone()))` verified by `0e9f339` / `af091dd`.
 - **`CW-04` (`crates/sovereign/src/main.rs`):** Platform granted edit rights for `CW-04` only for the 5 `sovereign user add` parts (`User` variant, `UserAction::Add`, dispatch arm, `cmd_user_add`, one help line; hash only in storage, never log raw token).
-- **`CW-04` -> `CW-11` Security Gate & `Caller` Threading:** Platform added a temporary admin-only gate on `/api/chat`, `/api/ring/*`, and `/api/approvals` (403 for non-admin `ring_users` tokens) in `CW-04`/`CW-07`. Core is granted an Ownership Exception in `CW-11` on `crates/sovereign/src/server.rs` + `services.rs` + `crates/sovereign-agent` ONLY to wire `VaultDb`/`Caller` into `ToolDependencies`/`RingRuntime`, thread `Caller` fail-closed into `kb_search` (`crates/sovereign-agent/src/tools.rs`) and all company tools/agent runs (enforcing per-caller approval/thread checks), and remove the temporary admin gate after passing the non-admin `0 bytes` red-team suite.
+- **`CW-04` -> `CW-11` Security Gate & `Caller` Threading:** Completed in `CW-11` (`cd035df` / `f2877e7`): temporary `require_agent_admin` gate removed from `/api/chat`, `/api/ring/*`, and `/api/approvals` after fail-closed `Caller` threading into `kb_search_as`, company tools, per-caller approvals/threads, `tool_call` SSE arg masking, and `cw11_acl_security_tests` (`0 CANARY-A7/B7/C7` bytes). Also includes 1 compiler-forced `AgentEvent::ToolResult` arm in `crates/sovereign/src/main.rs` and 2/5 additive lines in `sovereign-types`/`digest.rs`.
