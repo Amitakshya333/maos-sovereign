@@ -745,6 +745,7 @@ async fn cl10_doc_summary_multi_root_without_folder_and_unique_bare_filename_rea
         extractor: Some(&PlainTextExtractor),
         tool_deps: None,
         allow_vision: false,
+        caller: None,
     };
     let PreviewOutcome::Result { value: rv, .. } = preview_with_extract(
         "read_document",

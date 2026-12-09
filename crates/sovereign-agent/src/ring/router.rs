@@ -26,7 +26,30 @@ pub enum MetaControlAction {
 /// Progressive domain tool group index (C3-N01) injected compactly into planner prompts
 /// without inflating `PLANNER_MAX_ENUM = 8`.
 pub fn domain_tool_group_index() -> &'static str {
-    "Tool groups: files(search_files,list_dir,move_files,copy_files,rename_files,trash_files), email(email_search,email_read,email_draft,email_send), report(kb_search,telemetry_query,telemetry_record,extract_fields,make_docx,make_xlsx), meta(runs_list,daemon_status,run_cancel,run_resume,undo_last,memory_save)."
+    "Tool groups: files(search_files,list_dir,move_files,copy_files,rename_files,trash_files), email(email_search,email_read,email_draft,email_send), report(kb_search,company_search,series_query,facts_at,entity_history,brief_ask,compare_periods,telemetry_query,telemetry_record,extract_fields,make_docx,make_xlsx), meta(runs_list,daemon_status,run_cancel,run_resume,undo_last,memory_save,routine_create,check_back)."
+}
+
+pub fn all_coworker_tool_names() -> &'static [&'static str] {
+    &[
+        "company_search",
+        "series_query",
+        "facts_at",
+        "entity_history",
+        "brief_ask",
+        "compare_periods",
+        "check_back",
+        "routine_create",
+        "kb_search",
+        "read_document",
+        "search_files",
+        "list_dir",
+        "extract_fields",
+        "extract_table",
+        "verify_calculation",
+        "make_docx",
+        "make_xlsx",
+        "table_to_xlsx",
+    ]
 }
 
 /// Deterministic user-intent parser for Ring daemon/run self-control queries (CL-03).
@@ -181,7 +204,7 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "email_draft",
             "email_send",
         ],
-        "extract" | "report" => &[
+        "extract" | "report" | "company" => &[
             "search_files",
             "read_document",
             "extract_fields",
@@ -190,6 +213,12 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "extract_table",
             "verify_calculation",
             "kb_search",
+            "company_search",
+            "series_query",
+            "facts_at",
+            "entity_history",
+            "brief_ask",
+            "compare_periods",
             "telemetry_query",
             "telemetry_record",
             "make_pptx",

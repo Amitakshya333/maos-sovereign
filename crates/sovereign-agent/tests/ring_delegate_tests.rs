@@ -106,6 +106,7 @@ impl DelegateEnv {
             office: Arc::new(SovereignOfficeWriter::new(&templates_dir)),
             sandbox: Arc::new(SovereignSandbox::new()),
             artifacts,
+            company_vault: None,
         });
         Self {
             base,
@@ -859,6 +860,7 @@ async fn read_document_returns_text_with_markers_and_content_taint() {
         extractor: Some(&PlainTextExtractor),
         tool_deps: None,
         allow_vision: false,
+        caller: None,
     };
     let mut ctx = ToolRunCtx {
         host: env.host.as_ref(),
@@ -908,6 +910,7 @@ async fn read_document_unsupported_type_is_extract_unsupported() {
         extractor: Some(&PlainTextExtractor),
         tool_deps: None,
         allow_vision: false,
+        caller: None,
     };
     let mut ctx = ToolRunCtx {
         host: env.host.as_ref(),

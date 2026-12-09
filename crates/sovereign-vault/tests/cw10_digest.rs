@@ -279,6 +279,13 @@ fn check_numerals_grounds_text_in_facts() {
     assert_eq!(violations, vec!["999.9".to_owned()]);
     let units = "up 4.2% ($1,200 total)";
     assert!(check_numerals(units, &[4.2, 1200.0]).is_empty());
+    // CW-11: negatives keep their sign.
+    let neg = "Sum -2210.5, low -18.9";
+    assert!(check_numerals(neg, &[-2210.5, -18.9]).is_empty());
+    assert_eq!(
+        check_numerals(neg, &[2210.5, 18.9]),
+        vec!["-2210.5".to_owned(), "-18.9".to_owned()]
+    );
 }
 
 /// A failing narrative is dropped while fact tables survive.

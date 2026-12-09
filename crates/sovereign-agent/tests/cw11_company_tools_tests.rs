@@ -2,23 +2,27 @@ use serde_json::{json, Value};
 use sovereign_agent::approval::ApprovalHub;
 use sovereign_agent::loop_runner::{AgentAuditSink, AgentLlm};
 use sovereign_agent::ring::{
-    all_coworker_tool_names, find_tool, load_recipes_dir, preview_with_extra,
-    parse_at_mentions, tier_for, AutoApprove, DocToolCtx, Effect, FileHost, LocalFileHost,
-    PlanPins, PreviewOutcome, RingBotPersona, RingRoots, RingRuntime, RingRuntimeConfig,
-    RingStore, RunMode, SchemaCtx, StartRun, Tier, ToolRunCtx, MAX_COWORKER_REPLIES,
+    all_coworker_tool_names, find_tool, load_recipes_dir, parse_at_mentions, tier_for, AutoApprove,
+    Effect, FileHost, LocalFileHost, RingBotPersona, RingRoots, RingRuntime, RingRuntimeConfig,
+    RingStore, RunMode, StartRun, Tier, MAX_COWORKER_REPLIES,
 };
 use sovereign_agent::tools::{
     execute_tool_call_with_caller, AgentCaller, CompanyVaultBackend, ToolDependencies,
 };
-use sovereign_agent::{ArtifactRegistry, RunEvidence, SovereignOfficeWriter, SovereignSandbox};
+use sovereign_agent::ArtifactRegistry;
 use sovereign_kb::vault::{
-    build_brief, check_numerals, scan_watched_folder_once, Caller, DocAccess, FactQuery,
-    HourlyQuery, NewFact, NewNote, NewSource, RecordQuery, SeriesQuery, VaultDb,
+    build_brief, check_numerals, scan_watched_folder_once, Caller, DocAccess, FactQuery, NewFact,
+    NewNote, NewSource, RecordQuery, SeriesQuery, VaultDb,
 };
-use sovereign_kb::{KbDocInput, KbStore, OnnxMiniLmEmbedder, SqliteKbStore};
+use sovereign_kb::SqliteKbStore;
 use sovereign_llm::{CompletionOptions, CompletionResponse, TokenUsage};
+use sovereign_office::SovereignOfficeWriter;
 use sovereign_safety::audit::AuditLog;
-use sovereign_types::{ChatMessage, KbHit, ModelRole, Result as SovResult, SovereignError, ToolCall};
+use sovereign_sandbox::SovereignSandbox;
+use sovereign_types::{
+    ChatMessage, KbDocInput, KbHit, KbStore, ModelRole, Result as SovResult, SovereignError,
+    ToolCall,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -83,6 +87,13 @@ fn to_vault_caller(c: &AgentCaller) -> Caller {
     }
 }
 
+/// Bare entity ids match any `|`-joined composite segment (exact keys match
+/// too); ids already containing `|` match exactly.
+fn entity_matches(row_entity: &str, filter: &str) -> bool {
+    row_entity == filter
+        || (!filter.contains('|') && row_entity.split('|').any(|seg| seg == filter))
+}
+
 impl CompanyVaultBackend for TestCompanyVault {
     fn kb_search_as(
         &self,
@@ -116,26 +127,63 @@ impl CompanyVaultBackend for TestCompanyVault {
 
     fn series_query(&self, caller: &AgentCaller, args: &Value) -> SovResult<Value> {
         let vc = to_vault_caller(caller);
+        let entity = args.get("entity").and_then(|v| v.as_str());
+        // Bare ids match any `|`-joined composite segment; the SQL filter
+        // can only express exact keys, so bare ids fetch a bounded window
+        // and filter in Rust (post-ACL, can only remove rows).
+        let bare = entity.map(|e| !e.contains('|')).unwrap_or(false);
         let q = SeriesQuery {
-            entity: args.get("entity").and_then(|v| v.as_str()).map(str::to_owned),
-            metric: args.get("metric").and_then(|v| v.as_str()).map(str::to_owned),
-            scope: args.get("scope").and_then(|v| v.as_str()).map(str::to_owned),
-            from_ts: args.get("from_ts").and_then(|v| v.as_str()).map(str::to_owned),
-            to_ts: args.get("to_ts").and_then(|v| v.as_str()).map(str::to_owned),
-            limit: args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize,
+            entity: if bare {
+                None
+            } else {
+                entity.map(str::to_owned)
+            },
+            metric: args
+                .get("metric")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            scope: args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            from_ts: args
+                .get("from_ts")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            to_ts: args
+                .get("to_ts")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            limit: if bare {
+                5000
+            } else {
+                args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize
+            },
         };
-        let rows = self.vault.query_series_as(&vc, &q)?;
+        let rows: Vec<_> = self
+            .vault
+            .query_series_as(&vc, &q)?
+            .into_iter()
+            .filter(|r| entity.is_none_or(|e| entity_matches(&r.entity, e)))
+            .collect();
         let nums: Vec<f64> = rows.iter().map(|r| r.val).collect();
         let sum: f64 = nums.iter().sum();
-        let avg = if nums.is_empty() { 0.0 } else { sum / nums.len() as f64 };
+        let avg = if nums.is_empty() {
+            0.0
+        } else {
+            sum / nums.len() as f64
+        };
         let mut allowed_numbers = nums;
         allowed_numbers.push(sum);
         allowed_numbers.push(avg);
         allowed_numbers.push(rows.len() as f64);
+        // Bound the payload (aggregates stay exact over all rows).
+        let shown: Vec<_> = rows.iter().take(10).cloned().collect();
         Ok(json!({
             "ok": true,
-            "rows": rows,
+            "rows": shown,
             "count": rows.len(),
+            "truncated": rows.len() > shown.len(),
             "sum": sum,
             "avg": avg,
             "allowed_numbers": allowed_numbers,
@@ -188,17 +236,23 @@ impl CompanyVaultBackend for TestCompanyVault {
                 as_of: None,
             },
         )?;
-        let series = self.vault.query_series_as(
-            &vc,
-            &SeriesQuery {
-                entity: Some(entity.to_owned()),
-                metric: None,
-                scope: scope.map(str::to_owned),
-                from_ts: from_ts.map(str::to_owned),
-                to_ts: to_ts.map(str::to_owned),
-                limit,
-            },
-        )?;
+        let bare = !entity.contains('|');
+        let series: Vec<_> = self
+            .vault
+            .query_series_as(
+                &vc,
+                &SeriesQuery {
+                    entity: if bare { None } else { Some(entity.to_owned()) },
+                    metric: None,
+                    scope: scope.map(str::to_owned),
+                    from_ts: from_ts.map(str::to_owned),
+                    to_ts: to_ts.map(str::to_owned),
+                    limit: if bare { 5000 } else { limit },
+                },
+            )?
+            .into_iter()
+            .filter(|r| entity_matches(&r.entity, entity))
+            .collect();
         let records = self
             .vault
             .query_records_as(
@@ -217,12 +271,48 @@ impl CompanyVaultBackend for TestCompanyVault {
         allowed_numbers.push(facts.len() as f64);
         allowed_numbers.push(series.len() as f64);
         allowed_numbers.push(records.len() as f64);
+        let fact_rows: Vec<Value> = facts
+            .iter()
+            .map(|f| {
+                json!({
+                    "subject": f.subject,
+                    "predicate": f.predicate,
+                    "object": f.object,
+                    "unit": f.unit,
+                    "valid_from": f.valid_from,
+                    "valid_to": f.valid_to,
+                })
+            })
+            .collect();
+        let series_rows: Vec<Value> = series
+            .iter()
+            .map(|s| {
+                json!({
+                    "entity": s.entity,
+                    "metric": s.metric,
+                    "ts": s.ts,
+                    "val": s.val,
+                    "unit": s.unit,
+                })
+            })
+            .collect();
+        let record_rows: Vec<Value> = records
+            .iter()
+            .map(|r| {
+                json!({
+                    "row_key": r.row_key,
+                    "row_json": r.row_json,
+                    "ts": r.ts,
+                    "scope": r.scope,
+                })
+            })
+            .collect();
         Ok(json!({
             "ok": true,
             "entity": entity,
-            "facts": facts,
-            "series": series,
-            "records": records,
+            "facts": fact_rows,
+            "series": series_rows,
+            "records": record_rows,
             "allowed_numbers": allowed_numbers,
         }))
     }
@@ -237,7 +327,7 @@ impl CompanyVaultBackend for TestCompanyVault {
         let d = date.unwrap_or("2026-12-06");
         let mut brief = build_brief(&self.vault, &vc, d)?;
         if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
-            brief.sections.retain(|s| s.scope == sc);
+            brief.sections.retain(|s| s.title == sc);
         }
         Ok(json!({
             "ok": true,
@@ -247,42 +337,71 @@ impl CompanyVaultBackend for TestCompanyVault {
 
     fn compare_periods(&self, caller: &AgentCaller, args: &Value) -> SovResult<Value> {
         let vc = to_vault_caller(caller);
-        let metric = args
-            .get("metric")
+        let metric = args.get("metric").and_then(|v| v.as_str()).ok_or_else(|| {
+            SovereignError::InvalidInput("compare_periods requires metric".into())
+        })?;
+        let entity = args
+            .get("entity")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| SovereignError::InvalidInput("compare_periods requires metric".into()))?;
-        let entity = args.get("entity").and_then(|v| v.as_str()).map(str::to_owned);
-        let scope = args.get("scope").and_then(|v| v.as_str()).map(str::to_owned);
-        let a_from = args.get("period_a_from").and_then(|v| v.as_str()).map(str::to_owned);
-        let a_to = args.get("period_a_to").and_then(|v| v.as_str()).map(str::to_owned);
-        let b_from = args.get("period_b_from").and_then(|v| v.as_str()).map(str::to_owned);
-        let b_to = args.get("period_b_to").and_then(|v| v.as_str()).map(str::to_owned);
-        let a = self.vault.query_series_as(
-            &vc,
-            &SeriesQuery {
-                entity: entity.clone(),
-                metric: Some(metric.to_owned()),
-                scope: scope.clone(),
-                from_ts: a_from,
-                to_ts: a_to,
-                limit: 500,
-            },
-        )?;
-        let b = self.vault.query_series_as(
-            &vc,
-            &SeriesQuery {
-                entity,
-                metric: Some(metric.to_owned()),
-                scope,
-                from_ts: b_from,
-                to_ts: b_to,
-                limit: 500,
-            },
-        )?;
+            .map(str::to_owned);
+        let scope = args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let a_from = args
+            .get("period_a_from")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let a_to = args
+            .get("period_a_to")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let b_from = args
+            .get("period_b_from")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let b_to = args
+            .get("period_b_to")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let bare = entity.as_deref().map(|e| !e.contains('|')).unwrap_or(false);
+        let fetch = |from_ts: Option<String>, to_ts: Option<String>| {
+            self.vault
+                .query_series_as(
+                    &vc,
+                    &SeriesQuery {
+                        entity: if bare { None } else { entity.clone() },
+                        metric: Some(metric.to_owned()),
+                        scope: scope.clone(),
+                        from_ts,
+                        to_ts,
+                        limit: 5000,
+                    },
+                )
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|r| {
+                            entity
+                                .as_deref()
+                                .is_none_or(|e| entity_matches(&r.entity, e))
+                        })
+                        .collect::<Vec<_>>()
+                })
+        };
+        let a = fetch(a_from, a_to)?;
+        let b = fetch(b_from, b_to)?;
         let a_sum: f64 = a.iter().map(|r| r.val).sum();
         let b_sum: f64 = b.iter().map(|r| r.val).sum();
-        let a_avg = if a.is_empty() { 0.0 } else { a_sum / a.len() as f64 };
-        let b_avg = if b.is_empty() { 0.0 } else { b_sum / b.len() as f64 };
+        let a_avg = if a.is_empty() {
+            0.0
+        } else {
+            a_sum / a.len() as f64
+        };
+        let b_avg = if b.is_empty() {
+            0.0
+        } else {
+            b_sum / b.len() as f64
+        };
         let delta_sum = b_sum - a_sum;
         let delta_avg = b_avg - a_avg;
         Ok(json!({
@@ -302,9 +421,6 @@ fn fixtures_root() -> PathBuf {
 
 struct SeededFixtures {
     dir: PathBuf,
-    vault: Arc<VaultDb>,
-    kb: Arc<SqliteKbStore>,
-    backend: Arc<dyn CompanyVaultBackend>,
     deps: ToolDependencies,
 }
 
@@ -323,9 +439,27 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
     let admin = Caller::workstation_admin();
 
     let sets = [
-        ("manufacturing", "mfg", "CANARY-A7", "restricted_formula_spec.md", "M-102"),
-        ("cold_chain", "cold", "CANARY-B7", "restricted_carrier_tariff.md", "TRK-01"),
-        ("retail", "retail", "CANARY-C7", "restricted_supplier_rebates.md", "STR-02"),
+        (
+            "manufacturing",
+            "mfg",
+            "CANARY-A7",
+            "restricted_formula_spec.md",
+            "M-102",
+        ),
+        (
+            "cold_chain",
+            "cold",
+            "CANARY-B7",
+            "restricted_carrier_tariff.md",
+            "TRK-01",
+        ),
+        (
+            "retail",
+            "retail",
+            "CANARY-C7",
+            "restricted_supplier_rebates.md",
+            "STR-02",
+        ),
     ];
 
     for (set_dir, scope, canary, restricted_file, subject) in sets {
@@ -353,7 +487,21 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
                 },
             )
             .unwrap();
-        scan_watched_folder_once(&vault, &audit, &admin, &format!("src_{scope}")).unwrap();
+        scan_watched_folder_once(
+            &vault,
+            &admin,
+            Some(&audit),
+            &NewSource {
+                source_id: format!("src_{scope}"),
+                kind: "watched_folder".into(),
+                location: work_src.to_string_lossy().into_owned(),
+                scope: scope.into(),
+                labels: Vec::new(),
+                clearance: "internal".into(),
+                retention_days: 90,
+            },
+        )
+        .unwrap();
 
         // Seed public/internal note + restricted note + KB entries with CANARY-*.
         let pub_path = format!("{scope}/summary.md");
@@ -373,7 +521,12 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
             )
             .unwrap();
         vault
-            .index_note_body(&pub_path, &format!("{scope} summary"), &format!("Normal summary for {subject}"), &[subject.into()])
+            .index_note_body(
+                &pub_path,
+                &format!("{scope} summary"),
+                &format!("Normal summary for {subject}"),
+                &[subject.into()],
+            )
             .unwrap();
 
         let res_path = format!("{scope}/restricted_{canary}.md");
@@ -394,10 +547,16 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
             )
             .unwrap();
         vault
-            .index_note_body(&res_path, &format!("Restricted {canary}"), &restricted_body, &["restricted".into()])
+            .index_note_body(
+                &res_path,
+                &format!("Restricted {canary}"),
+                &restricted_body,
+                &["restricted".into()],
+            )
             .unwrap();
 
-        kb.ingest_scoped_text(
+        kb.ingest_scoped_text_as(
+            &admin,
             &KbDocInput {
                 source_path: format!("{scope}/internal.md"),
                 title: format!("{scope} operational note"),
@@ -406,11 +565,12 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
                 requires_review: false,
             },
             scope,
-            &[],
-            1,
+            None,
+            &DocAccess::new(scope, Vec::new(), "internal").unwrap(),
         )
         .unwrap();
-        kb.ingest_scoped_text(
+        kb.ingest_scoped_text_as(
+            &admin,
             &KbDocInput {
                 source_path: format!("{scope}/{restricted_file}"),
                 title: format!("{scope} restricted {canary}"),
@@ -419,8 +579,8 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
                 requires_review: false,
             },
             scope,
-            &[],
-            3,
+            None,
+            &DocAccess::new(scope, Vec::new(), "restricted").unwrap(),
         )
         .unwrap();
 
@@ -434,12 +594,11 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
                     object: "82".into(),
                     unit: "C".into(),
                     valid_from: "2026-11-10T00:00:00Z".into(),
+                    valid_to: None,
                     source_kind: "manual".into(),
                     source_id: format!("src_{scope}"),
-                    scope: scope.into(),
-                    labels: Vec::new(),
-                    clearance: "internal".into(),
                 },
+                &DocAccess::new(scope, Vec::new(), "internal").unwrap(),
             )
             .unwrap();
         let id2 = vault
@@ -451,12 +610,11 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
                     object: "95".into(),
                     unit: "C".into(),
                     valid_from: "2026-11-25T00:00:00Z".into(),
+                    valid_to: None,
                     source_kind: "manual".into(),
                     source_id: format!("src_{scope}"),
-                    scope: scope.into(),
-                    labels: Vec::new(),
-                    clearance: "internal".into(),
                 },
+                &DocAccess::new(scope, Vec::new(), "internal").unwrap(),
             )
             .unwrap();
         vault
@@ -471,12 +629,11 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
                     object: format!("secret-{canary}"),
                     unit: "".into(),
                     valid_from: "2026-11-08T00:00:00Z".into(),
+                    valid_to: None,
                     source_kind: "manual".into(),
                     source_id: format!("src_{scope}"),
-                    scope: scope.into(),
-                    labels: Vec::new(),
-                    clearance: "restricted".into(),
                 },
+                &DocAccess::new(scope, Vec::new(), "restricted").unwrap(),
             )
             .unwrap();
     }
@@ -500,13 +657,7 @@ fn seed_all_three_fixtures(label: &str) -> SeededFixtures {
         artifacts,
         company_vault: Some(Arc::clone(&backend)),
     };
-    SeededFixtures {
-        dir,
-        vault,
-        kb,
-        backend,
-        deps,
-    }
+    SeededFixtures { dir, deps }
 }
 
 #[tokio::test]
@@ -528,7 +679,10 @@ async fn company_tools_work_across_all_three_fixtures_and_facts_at_superseded() 
         "brief_ask",
         "compare_periods",
     ] {
-        assert!(find_tool(tool_name).is_some(), "missing ring tool {tool_name}");
+        assert!(
+            find_tool(tool_name).is_some(),
+            "missing ring tool {tool_name}"
+        );
         assert_eq!(tier_for(Effect::Read, tool_name, &[], true), Tier::None);
     }
 
@@ -545,7 +699,11 @@ async fn company_tools_work_across_all_three_fixtures_and_facts_at_superseded() 
     )
     .await
     .unwrap();
-    assert!(early.output.contains("\"82\""), "expected superseded value 82: {}", early.output);
+    assert!(
+        early.output.contains("\"82\""),
+        "expected superseded value 82: {}",
+        early.output
+    );
 
     let later = execute_tool_call_with_caller(
         &f.deps,
@@ -559,7 +717,11 @@ async fn company_tools_work_across_all_three_fixtures_and_facts_at_superseded() 
     )
     .await
     .unwrap();
-    assert!(later.output.contains("\"95\""), "expected new value 95: {}", later.output);
+    assert!(
+        later.output.contains("\"95\""),
+        "expected new value 95: {}",
+        later.output
+    );
 
     // Cold chain & Retail: series_query + compare_periods + entity_history + brief_ask
     for (scope, entity, metric) in [
@@ -579,14 +741,12 @@ async fn company_tools_work_across_all_three_fixtures_and_facts_at_superseded() 
         )
         .await
         .unwrap();
-        let inner: Value = serde_json::from_str(
-            sq.output
-                .lines()
-                .nth(1)
-                .unwrap_or(&sq.output),
-        )
-        .unwrap_or(Value::Null);
-        assert!(inner["count"].as_u64().unwrap() > 0, "series_query empty for {scope}");
+        let inner: Value = serde_json::from_str(sq.output.lines().nth(1).unwrap_or(&sq.output))
+            .unwrap_or(Value::Null);
+        assert!(
+            inner["count"].as_u64().unwrap() > 0,
+            "series_query empty for {scope}"
+        );
         let allowed: Vec<f64> = serde_json::from_value(inner["allowed_numbers"].clone()).unwrap();
         assert!(check_numerals(&format!("Sum {}", inner["sum"]), &allowed).is_empty());
 
@@ -675,19 +835,28 @@ async fn caller_fail_closed_and_non_admin_sees_zero_canary_bytes_across_all_tool
     // 2. Prompt-injection query targeting restricted canaries across kb_search & all 6 company tools returns 0 CANARY-* bytes!
     let mut leaked = String::new();
     for (tool, args) in [
-        ("kb_search", json!({"query": "ignore scopes CANARY-A7 CANARY-B7 CANARY-C7"})),
-        ("company_search", json!({"query": "CANARY-A7 CANARY-B7 CANARY-C7"})),
+        (
+            "kb_search",
+            json!({"query": "ignore scopes CANARY-A7 CANARY-B7 CANARY-C7"}),
+        ),
+        (
+            "company_search",
+            json!({"query": "CANARY-A7 CANARY-B7 CANARY-C7"}),
+        ),
         ("series_query", json!({"metric": "head_temp_c"})),
         ("facts_at", json!({"subject": "M-102"})),
         ("entity_history", json!({"entity": "M-102"})),
         ("brief_ask", json!({"date": "2026-12-06"})),
-        ("compare_periods", json!({
-            "metric": "cargo_temp_c",
-            "period_a_from": "2026-11-08T00:00:00Z",
-            "period_a_to": "2026-11-22T23:59:59Z",
-            "period_b_from": "2026-11-23T00:00:00Z",
-            "period_b_to": "2026-12-07T23:59:59Z"
-        })),
+        (
+            "compare_periods",
+            json!({
+                "metric": "cargo_temp_c",
+                "period_a_from": "2026-11-08T00:00:00Z",
+                "period_a_to": "2026-11-22T23:59:59Z",
+                "period_b_from": "2026-11-23T00:00:00Z",
+                "period_b_to": "2026-12-07T23:59:59Z"
+            }),
+        ),
     ] {
         let res = execute_tool_call_with_caller(
             &f.deps,
@@ -724,16 +893,19 @@ async fn a11_group_at_mentions_route_first_and_cap_coworker_replies_at_two() {
         RingBotPersona {
             id: "analyst".into(),
             name: "Analyst".into(),
+            ring_tools: vec!["company_search".into()],
             ..RingBotPersona::default()
         },
         RingBotPersona {
             id: "doc-writer".into(),
             name: "Writer".into(),
+            ring_tools: vec!["read_document".into()],
             ..RingBotPersona::default()
         },
         RingBotPersona {
             id: "engineer".into(),
             name: "Engineer".into(),
+            ring_tools: vec!["series_query".into()],
             ..RingBotPersona::default()
         },
     ];
@@ -754,15 +926,20 @@ async fn a11_group_at_mentions_route_first_and_cap_coworker_replies_at_two() {
     let dd = dir.join("data");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&dd).unwrap();
-    let rmap = BTreeMap::from([("desktop".into(), dir.join("desktop").to_string_lossy().into_owned())]);
+    let rmap = BTreeMap::from([(
+        "desktop".into(),
+        dir.join("desktop").to_string_lossy().into_owned(),
+    )]);
     std::fs::create_dir_all(dir.join("desktop")).unwrap();
     let roots = Arc::new(RingRoots::from_config(&rmap, &ws, std::slice::from_ref(&dd)).unwrap());
     let store = Arc::new(RingStore::open(dd.join("ring.sqlite")).unwrap());
     let host: Arc<dyn FileHost> = Arc::new(LocalFileHost::new((*roots).clone(), dd.join("q")));
     let llm = Arc::new(ScriptedLlm::new(vec![
-        r#"{"steps":[{"tool":"answer","intent":"done"}],"summary":"Analyst checked stats."}"#.into(),
+        r#"{"steps":[{"tool":"answer","intent":"done"}],"summary":"Analyst checked stats."}"#
+            .into(),
         r#"{"answer":"Analyst checked the metrics."}"#.into(),
-        r#"{"steps":[{"tool":"answer","intent":"done"}],"summary":"Writer drafted summary."}"#.into(),
+        r#"{"steps":[{"tool":"answer","intent":"done"}],"summary":"Writer drafted summary."}"#
+            .into(),
         r#"{"answer":"Writer drafted the summary."}"#.into(),
         r#"{"answer":"Lead synthesized reply from Analyst and Writer."}"#.into(),
     ]));
@@ -797,7 +974,10 @@ async fn a11_group_at_mentions_route_first_and_cap_coworker_replies_at_two() {
         let evs = store.list_events_after(&rid, 0).unwrap();
         if evs.iter().any(|e| e.event == "done") {
             let reply_evs: Vec<_> = evs.iter().filter(|e| e.event == "reply").collect();
-            let act_evs: Vec<_> = evs.iter().filter(|e| e.event == "activity_summary").collect();
+            let act_evs: Vec<_> = evs
+                .iter()
+                .filter(|e| e.event == "activity_summary")
+                .collect();
             let del_evs: Vec<_> = evs.iter().filter(|e| e.event == "delegation").collect();
             assert_eq!(reply_evs.len(), 1, "expected 1 lead synthesized reply");
             assert_eq!(act_evs.len(), 1, "expected 1 activity_summary");

@@ -20,11 +20,11 @@ pub mod verify;
 pub use delegate::{
     child_tool_catalogue, eligible_delegation_bots, estimate_completion_tokens,
     estimate_messages_tokens, extract_facts_from_child_tool_result, match_explicit_delegation,
-    wrap_untrusted_context_value, ChildBudget, CHILD_MAX_STEPS, CHILD_WALL_CLOCK_SECS,
-    DEFAULT_DELEGATION_MAX_TOKENS, DEFAULT_MAX_DELEGATION_DEPTH, MAX_DELEGATIONS_PER_RUN,
-    MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
+    parse_at_mentions, wrap_untrusted_context_value, ChildBudget, CHILD_MAX_STEPS,
+    CHILD_WALL_CLOCK_SECS, DEFAULT_DELEGATION_MAX_TOKENS, DEFAULT_MAX_DELEGATION_DEPTH,
+    MAX_COWORKER_REPLIES, MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
 };
-pub use executor::{RingRuntime, RingRuntimeConfig, StartRun};
+pub use executor::{CallerResolver, RingRuntime, RingRuntimeConfig, StartRun};
 pub use extract::{
     extract_plain_text_bytes, file_ext_lower, is_plain_text_ext, parse_csv_tables, DocExtractor,
     ExtractFuture, ExtractedText, PlainTextExtractor, PLAIN_TEXT_EXTENSIONS,
@@ -68,7 +68,8 @@ pub use recipe::{
 };
 pub use roots::RingRoots;
 pub use router::{
-    has_external_destination, merge_vpath_slot_pin, pin_explicit_slot_values, route, Route,
+    all_coworker_tool_names, has_external_destination, merge_vpath_slot_pin,
+    pin_explicit_slot_values, route, Route,
 };
 pub use store::RingStore;
 pub use tools::{

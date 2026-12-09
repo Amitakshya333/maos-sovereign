@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 pub const MAX_DELEGATIONS_PER_RUN: usize = 3;
+pub const MAX_COWORKER_REPLIES: usize = 2;
 pub const CHILD_MAX_STEPS: usize = 4;
 pub const CHILD_WALL_CLOCK_SECS: u64 = 120;
 pub const DEFAULT_MAX_DELEGATION_DEPTH: usize = 2;
@@ -297,6 +298,97 @@ pub fn match_explicit_delegation(
         }
     }
     None
+}
+
+/// A11 group-chat `@mention` routing parser.
+/// Finds `@<bot_id>` or `@<name>` tokens at word starts (ignoring email addresses like `a@b.c`),
+/// preserves appearance order, deduplicates by `bot_id`, and returns `(bot_id, clean_task)` pairs.
+pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(String, String)> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || !trimmed.contains('@') {
+        return Vec::new();
+    }
+    let eligible = eligible_delegation_bots(personas);
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for bot_id in &eligible {
+        aliases.push((bot_id.to_ascii_lowercase(), bot_id.clone()));
+        let underscored = bot_id.replace('-', "_").to_ascii_lowercase();
+        if underscored != bot_id.to_ascii_lowercase() {
+            aliases.push((underscored, bot_id.clone()));
+        }
+        if let Some(p) = personas.iter().find(|p| &p.id == bot_id) {
+            let clean_name = p.name.trim().replace(' ', "_").to_ascii_lowercase();
+            if !clean_name.is_empty() {
+                aliases.push((clean_name, bot_id.clone()));
+            }
+            let raw_name = p.name.trim().to_ascii_lowercase();
+            if !raw_name.is_empty() && !raw_name.contains(' ') {
+                aliases.push((raw_name, bot_id.clone()));
+            }
+        }
+    }
+    aliases.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
+
+    let bytes = trimmed.as_bytes();
+    let mut found: Vec<String> = Vec::new();
+    let mut cleaned_parts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let preceded_by_boundary = i == 0
+                || !trimmed[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            if preceded_by_boundary {
+                let after_at = &trimmed[i + 1..];
+                let after_lower = after_at.to_ascii_lowercase();
+                if let Some((alias, bot_id)) = aliases.iter().find(|(alias, _)| {
+                    after_lower.starts_with(alias.as_str())
+                        && after_at[alias.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_')
+                }) {
+                    let end = i + 1 + alias.len();
+                    cleaned_parts.push((i, end));
+                    if !found.iter().any(|b| b == bot_id) {
+                        found.push(bot_id.clone());
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    if found.is_empty() {
+        return Vec::new();
+    }
+
+    let mut clean_task = String::with_capacity(trimmed.len());
+    let mut cursor = 0usize;
+    for (start, end) in cleaned_parts {
+        clean_task.push_str(&trimmed[cursor..start]);
+        cursor = end;
+    }
+    clean_task.push_str(&trimmed[cursor..]);
+    let task_str = clean_task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let final_task = if task_str.is_empty() {
+        trimmed.to_owned()
+    } else {
+        task_str
+    };
+
+    found
+        .into_iter()
+        .map(|bot_id| (bot_id, final_task.clone()))
+        .collect()
 }
 
 fn is_wrapped(s: &str) -> bool {

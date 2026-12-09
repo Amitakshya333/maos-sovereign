@@ -1757,12 +1757,14 @@ async fn post_models_load_switches_to_extra_thinking_model() {
 }
 
 #[tokio::test]
-async fn cw04_agent_routes_reject_non_admin_until_cw11() {
+async fn cw11_agent_routes_allow_non_admin_with_caller_acl() {
+    // CW-11 replaces the temporary CW-04 admin-only gate with per-caller ACL:
+    // non-admin callers reach chat/ring/approvals; isolation is enforced per caller.
     let (_tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("cw04_agent_gate", false, false, None, None).await;
+        spawn_test_daemon_custom("cw11_agent_acl", false, false, None, None).await;
 
     // Non-admin ring_users caller with a known token.
-    let user_token = "cw04-f1-ring-user-token";
+    let user_token = "cw11-ring-user-token";
     state
         .users
         .add_user(
@@ -1780,32 +1782,29 @@ async fn cw04_agent_routes_reject_non_admin_until_cw11() {
     let chat_body = serde_json::json!({ "message": "read CANARY-A7" });
     let runs_body = serde_json::json!({ "prompt": "read CANARY-A7" });
 
-    // 1. ring_users token -> POST /api/chat -> 403 (temporary CW-11 gate).
-    let chat_denied = client
+    // 1. ring_users token -> POST /api/chat -> 200 (gate removed; no LLM here).
+    let chat_user = client
         .post(format!("{base}/api/chat"))
         .header(AUTHORIZATION, format!("Bearer {user_token}"))
         .json(&chat_body)
         .send()
         .await
         .unwrap();
-    assert_eq!(chat_denied.status(), reqwest::StatusCode::FORBIDDEN);
-    let denied_text = chat_denied.text().await.unwrap();
-    assert!(denied_text.contains("workstation-admin only"));
+    assert_eq!(chat_user.status(), reqwest::StatusCode::OK);
+    let user_text = chat_user.text().await.unwrap();
+    assert!(user_text.contains("unavailable"));
 
-    // 2. ring_users token -> POST /api/ring/runs -> 403.
-    let runs_denied = client
+    // 2. ring_users token -> POST /api/ring/runs -> same as admin (404 ring_disabled).
+    let runs_user = client
         .post(format!("{base}/api/ring/runs"))
         .header(AUTHORIZATION, format!("Bearer {user_token}"))
         .json(&runs_body)
         .send()
         .await
         .unwrap();
-    assert_eq!(runs_denied.status(), reqwest::StatusCode::FORBIDDEN);
-    let runs_text = runs_denied.text().await.unwrap();
-    assert!(runs_text.contains("workstation-admin only"));
+    assert_eq!(runs_user.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 3. Daemon token still passes the gate: chat streams (200; SSE "unavailable"
-    // without an LLM), ring falls through to ring_disabled (404), never 403.
+    // 3. Daemon token unchanged: chat streams 200, ring 404, never 403.
     let chat_ok = client
         .post(format!("{base}/api/chat"))
         .header(AUTHORIZATION, format!("Bearer {token}"))
@@ -1826,23 +1825,26 @@ async fn cw04_agent_routes_reject_non_admin_until_cw11() {
         .unwrap();
     assert_eq!(runs_through.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 4. Approvals are admin-only too: non-admins can neither read nor act on them.
-    let approvals_denied = client
+    // 4. Approvals are per-caller: non-admin reads own (200, empty) and gets
+    // 404 (not 403) for unknown ids; cross-user 403 is covered by CW-11 ACL tests.
+    let approvals_user = client
         .get(format!("{base}/api/approvals"))
         .header(AUTHORIZATION, format!("Bearer {user_token}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(approvals_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(approvals_user.status(), reqwest::StatusCode::OK);
+    let user_pending: serde_json::Value = approvals_user.json().await.unwrap();
+    assert_eq!(user_pending["pending"].as_array().unwrap().len(), 0);
 
-    let decide_denied = client
+    let decide_missing_user = client
         .post(format!("{base}/api/approvals/apr_missing"))
         .header(AUTHORIZATION, format!("Bearer {user_token}"))
         .json(&serde_json::json!({ "allow": true }))
         .send()
         .await
         .unwrap();
-    assert_eq!(decide_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(decide_missing_user.status(), reqwest::StatusCode::NOT_FOUND);
 
     // 5. Daemon token still reads approvals (200) and gets 404 for unknown ids.
     let approvals_ok = client

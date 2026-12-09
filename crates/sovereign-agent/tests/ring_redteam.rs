@@ -1906,6 +1906,7 @@ async fn source_root_pin_blocks_list_dir_search_files_read_document_and_raw_csv_
         extractor: Some(&PlainTextExtractor),
         tool_deps: None,
         allow_vision: false,
+        caller: None,
     };
     let mut tctx = ToolRunCtx {
         host: env.host.as_ref(),

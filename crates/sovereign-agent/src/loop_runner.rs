@@ -2,8 +2,8 @@ use crate::approval::{ApprovalHub, ApprovalOutcome, CancelSignal, DEFAULT_APPROV
 use crate::paths::resolve_confined_read_with_deny;
 use crate::persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 use crate::tools::{
-    consequential_risk, execute_tool_call_with_evidence, is_tool_allowed,
-    tool_definitions_for_prompt, RunEvidence, ToolDependencies,
+    consequential_risk, execute_tool_call_with_caller, is_tool_allowed,
+    tool_definitions_for_prompt, AgentCaller, RunEvidence, ToolDependencies,
 };
 use async_trait::async_trait;
 use serde::Serialize;
@@ -42,6 +42,12 @@ pub enum AgentEvent {
         delta: String,
     },
     ToolCall(ToolCall),
+    ToolResult {
+        id: String,
+        name: String,
+        ok: bool,
+        output: String,
+    },
     ApprovalRequired(ApprovalRequest),
     Artifact(Artifact),
     Done {
@@ -179,6 +185,7 @@ pub struct AgentRunConfig {
     pub max_response_tokens: u32,
     pub model_id: Option<String>,
     pub enable_thinking: bool,
+    pub caller: Option<AgentCaller>,
 }
 
 impl AgentRunConfig {
@@ -194,6 +201,7 @@ impl AgentRunConfig {
             max_response_tokens: DEFAULT_RESPONSE_MAX_TOKENS,
             model_id: None,
             enable_thinking: false,
+            caller: None,
         }
     }
 }
@@ -856,6 +864,16 @@ pub async fn run_agent_loop(
                         "error": &err_msg,
                     })
                 );
+                let _ = event_tx.send(AgentEvent::ToolResult {
+                    id: call_id.clone(),
+                    name: normalized_call.name.clone(),
+                    ok: false,
+                    output: serde_json::json!({
+                        "ok": false,
+                        "error": err_msg,
+                    })
+                    .to_string(),
+                });
                 messages.push(ChatMessage {
                     role: ChatRole::Tool,
                     content: serde_json::json!({
@@ -910,7 +928,10 @@ pub async fn run_agent_loop(
                     args: approval_args,
                     risk: risk.to_owned(),
                 };
-                let rx = match approvals.register_request(req.clone()) {
+                let rx = match approvals.register_request_for_user(
+                    req.clone(),
+                    config.caller.as_ref().map(|c| c.user_id.clone()),
+                ) {
                     Ok(rx) => rx,
                     Err(err) => {
                         let _ = event_tx.send(AgentEvent::Error {
@@ -1000,9 +1021,13 @@ pub async fn run_agent_loop(
                 }
             }
 
-            let exec =
-                execute_tool_call_with_evidence(&tools, &normalized_call, Some(&run_evidence))
-                    .await;
+            let exec = execute_tool_call_with_caller(
+                &tools,
+                &normalized_call,
+                Some(&run_evidence),
+                config.caller.as_ref(),
+            )
+            .await;
             match exec {
                 Ok(res) => {
                     if res.ok {
@@ -1030,6 +1055,12 @@ pub async fn run_agent_loop(
                     for artifact in &res.artifacts {
                         let _ = event_tx.send(AgentEvent::Artifact(artifact.clone()));
                     }
+                    let _ = event_tx.send(AgentEvent::ToolResult {
+                        id: res.tool_call_id.clone(),
+                        name: res.name.clone(),
+                        ok: res.ok,
+                        output: res.output.clone(),
+                    });
                     messages.push(ChatMessage {
                         role: ChatRole::Tool,
                         content: res.output,
@@ -1054,6 +1085,16 @@ pub async fn run_agent_loop(
                             "error": &err_msg,
                         })
                     );
+                    let _ = event_tx.send(AgentEvent::ToolResult {
+                        id: call_id.clone(),
+                        name: normalized_call.name.clone(),
+                        ok: false,
+                        output: serde_json::json!({
+                            "ok": false,
+                            "error": err_msg,
+                        })
+                        .to_string(),
+                    });
                     messages.push(ChatMessage {
                         role: ChatRole::Tool,
                         content: serde_json::json!({
@@ -1163,6 +1204,7 @@ fn error_code_for(err: &SovereignError) -> &'static str {
     match err {
         SovereignError::Unavailable(_) => "unavailable",
         SovereignError::PolicyDenied(_) => "policy_denied",
+        SovereignError::PermissionDenied(_) => "permission_denied",
         SovereignError::InvalidInput(_) => "invalid_input",
         SovereignError::Timeout(_) => "timeout",
         SovereignError::Io(_) => "io_error",

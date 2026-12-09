@@ -80,6 +80,7 @@ impl From<sovereign_types::SovereignError> for RingError {
             SovereignError::Io(m) => Self::new("io_error", m),
             SovereignError::InvalidInput(m) => Self::new("invalid_input", m),
             SovereignError::PolicyDenied(m) => Self::new("policy_denied", m),
+            SovereignError::PermissionDenied(m) => Self::new("permission_denied", m),
             SovereignError::Timeout(m) => Self::new("timeout", m),
             SovereignError::Internal(m) => Self::new("internal", m),
         }

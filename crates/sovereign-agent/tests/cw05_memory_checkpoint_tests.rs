@@ -471,6 +471,8 @@ async fn tainted_run_writes_nothing_to_memory_and_tainted_thread_doc_persists() 
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &follow_id, RunStatus::Completed).await;
@@ -922,6 +924,8 @@ async fn live_runtime_emits_thread_files_and_persists_nullable_interactive_card(
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_read, RunStatus::Completed).await;
@@ -968,6 +972,8 @@ async fn live_runtime_emits_thread_files_and_persists_nullable_interactive_card(
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_apr, RunStatus::WaitingApproval).await;
@@ -1055,6 +1061,8 @@ async fn cw05_reopen_1_cadence_wired_20_turn_idle_and_close() {
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_20, RunStatus::Completed).await;
@@ -1540,6 +1548,8 @@ async fn cw05_reopen_7_production_checkpoint_wires_generate_thread_checkpoint() 
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid, RunStatus::Completed).await;
@@ -1629,6 +1639,8 @@ async fn cw05_reopen_7_production_checkpoint_wires_generate_thread_checkpoint() 
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_fb, RunStatus::Completed).await;
@@ -1811,6 +1823,8 @@ notify = false
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_save, RunStatus::WaitingApproval).await;
@@ -1871,6 +1885,8 @@ notify = false
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_analyst, RunStatus::Completed).await;
@@ -1886,6 +1902,8 @@ notify = false
             attachments: Vec::new(),
             enable_thinking: false,
             model_id: None,
+            bot_id: None,
+            caller: None,
         })
         .unwrap();
     wait_for_run_status(&store, &rid_writer, RunStatus::Completed).await;

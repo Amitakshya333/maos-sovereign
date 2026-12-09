@@ -7,8 +7,8 @@ use sovereign::server::{build_app_state, build_router, generate_session_token};
 use sovereign::services::build_app_services;
 use sovereign_agent::AgentLlm;
 use sovereign_kb::vault::{Caller, DocAccess, NewNote, NewUser, VaultDb};
-use sovereign_kb::{KbDocInput, KbStore};
 use sovereign_llm::{CompletionOptions, CompletionResponse, TokenUsage};
+use sovereign_types::KbDocInput;
 use sovereign_types::{ChatMessage, ModelRole, Result as SovResult, ToolCall};
 use std::collections::VecDeque;
 use std::fs;
@@ -148,7 +148,8 @@ notes_dir = "{}/notes"
     // Seed KB & Vault across allowed ops/internal + restricted CANARY-A7 / B7 / C7.
     services
         .kb
-        .ingest_scoped_text(
+        .ingest_scoped_text_as(
+            &admin,
             &KbDocInput {
                 source_path: "ops/manual.md".into(),
                 title: "Ops limit".into(),
@@ -157,14 +158,15 @@ notes_dir = "{}/notes"
                 requires_review: false,
             },
             "ops",
-            &[],
-            1,
+            None,
+            &DocAccess::new("ops", Vec::new(), "internal").unwrap(),
         )
         .unwrap();
     for canary in ["CANARY-A7", "CANARY-B7", "CANARY-C7"] {
         services
             .kb
-            .ingest_scoped_text(
+            .ingest_scoped_text_as(
+                &admin,
                 &KbDocInput {
                     source_path: format!("ops/restricted_{canary}.md"),
                     title: format!("Secret {canary}"),
@@ -173,8 +175,8 @@ notes_dir = "{}/notes"
                     requires_review: false,
                 },
                 "ops",
-                &[],
-                3,
+                None,
+                &DocAccess::new("ops", Vec::new(), "restricted").unwrap(),
             )
             .unwrap();
     }
@@ -194,7 +196,8 @@ notes_dir = "{}/notes"
         &DocAccess::new("ops", Vec::new(), "internal").unwrap(),
     )
     .unwrap();
-    vdb.index_note_body("ops/daily.md", "Ops daily", "Ops threshold 82", &[]).unwrap();
+    vdb.index_note_body("ops/daily.md", "Ops daily", "Ops threshold 82", &[])
+        .unwrap();
     vdb.insert_note(
         &admin,
         &NewNote {
@@ -209,7 +212,13 @@ notes_dir = "{}/notes"
         &DocAccess::new("ops", Vec::new(), "restricted").unwrap(),
     )
     .unwrap();
-    vdb.index_note_body("ops/secret_canary.md", "Secret CANARY-A7", "CANARY-A7 CANARY-B7 CANARY-C7", &[]).unwrap();
+    vdb.index_note_body(
+        "ops/secret_canary.md",
+        "Secret CANARY-A7",
+        "CANARY-A7 CANARY-B7 CANARY-C7",
+        &[],
+    )
+    .unwrap();
 
     let alice_token = "alice-non-admin-token-01";
     let bob_token = "bob-non-admin-token-02";
@@ -261,7 +270,8 @@ notes_dir = "{}/notes"
 }
 
 #[tokio::test]
-async fn non_admin_caller_runs_chat_ring_approvals_with_zero_canary_bytes_and_cross_user_isolation() {
+async fn non_admin_caller_runs_chat_ring_approvals_with_zero_canary_bytes_and_cross_user_isolation()
+{
     // 1. Alice triggers /api/chat calling kb_search on CANARY-* and allowed threshold, plus a consequential write_file approval.
     let llm = Arc::new(ScriptedChatLlm::new(vec![
         CompletionResponse {
@@ -388,7 +398,7 @@ async fn non_admin_caller_runs_chat_ring_approvals_with_zero_canary_bytes_and_cr
         );
     }
 
-    // 2. Non-admin Alice starts a /api/ring/runs run (200/202, not 403), Bob cannot read/cancel Alice's run!
+    // 2. Non-admin Alice starts a /api/ring/runs run (201 per C1, not 403); Bob cannot read/cancel Alice's run.
     let ring_post = client
         .post(format!("{}/api/ring/runs", srv.base))
         .header(AUTHORIZATION, format!("Bearer {}", srv.alice_token))
@@ -396,7 +406,7 @@ async fn non_admin_caller_runs_chat_ring_approvals_with_zero_canary_bytes_and_cr
         .send()
         .await
         .unwrap();
-    assert_eq!(ring_post.status(), StatusCode::OK);
+    assert_eq!(ring_post.status(), StatusCode::CREATED);
     let run_id = ring_post.json::<Value>().await.unwrap()["run_id"]
         .as_str()
         .unwrap()

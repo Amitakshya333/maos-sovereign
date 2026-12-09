@@ -25,9 +25,7 @@ use sovereign_kb::{
 };
 use sovereign_llm::{ConfiguredModelInfo, GpuCoordinator, VramCache};
 use sovereign_netmon::SovereignNetMonitor;
-use sovereign_types::{
-    ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError,
-};
+use sovereign_types::{ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{IsTerminal, Write};
@@ -306,20 +304,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/audit/verify", get(get_audit_verify))
         .route("/netmon", get(get_netmon))
         .route("/chat", post(post_chat))
-        .route(
-            "/approvals",
-            get(get_approvals).layer(middleware::from_fn(require_agent_admin)),
-        )
-        .route(
-            "/approvals/{id}",
-            post(post_approval).layer(middleware::from_fn(require_agent_admin)),
-        )
+        .route("/approvals", get(get_approvals))
+        .route("/approvals/{id}", post(post_approval))
         .route("/artifacts", get(get_artifacts))
         .route("/artifacts/{id}", get(get_artifact))
-        .nest(
-            "/ring",
-            crate::ring_api::router(state.clone()).layer(middleware::from_fn(require_agent_admin)),
-        )
+        .nest("/ring", crate::ring_api::router(state.clone()))
         .merge(crate::ring_api::coworker_router(state.clone()))
         .merge(crate::vault_api::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -691,22 +680,6 @@ fn unauthorized_response() -> Response {
         }),
     )
         .into_response()
-}
-
-/// Temporary CW-04 F1 gate: agent-running routes stay workstation-admin-only
-/// until caller-scoped retrieval ships in CW-11, which removes this gate.
-const AGENT_RUNS_ADMIN_ONLY: &str =
-    "forbidden: agent runs are workstation-admin only until caller-scoped retrieval ships (CW-11)";
-
-async fn require_agent_admin(req: Request<Body>, next: Next) -> Response {
-    let allowed = req
-        .extensions()
-        .get::<Caller>()
-        .is_some_and(Caller::is_admin);
-    if !allowed {
-        return api_error(StatusCode::FORBIDDEN, AGENT_RUNS_ADMIN_ONLY);
-    }
-    next.run(req).await
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
@@ -1231,6 +1204,24 @@ fn single_error_sse(code: &str, message: &str) -> Response {
     Sse::new(s).keep_alive(KeepAlive::default()).into_response()
 }
 
+/// CW-11: `tool_call` SSE carries argument keys but never raw values. Tool arguments
+/// echo caller/LLM terms (queries, file content) that may contain restricted probe
+/// tokens, so values are masked while the `{id, name, arguments}` shape stays intact.
+/// Same-caller approval review still receives full args via `approval_required`.
+fn mask_tool_arguments(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(mask_tool_arguments).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), mask_tool_arguments(v)))
+                .collect(),
+        ),
+        _ => serde_json::Value::String("[REDACTED]".to_owned()),
+    }
+}
+
 fn agent_event_to_sse(ev: AgentEvent) -> Event {
     match ev {
         AgentEvent::Thinking { delta } => Event::default()
@@ -1239,9 +1230,22 @@ fn agent_event_to_sse(ev: AgentEvent) -> Event {
         AgentEvent::Token { delta } => Event::default()
             .event("token")
             .data(serde_json::json!({ "delta": delta }).to_string()),
-        AgentEvent::ToolCall(tc) => Event::default()
-            .event("tool_call")
-            .data(serde_json::to_string(&tc).unwrap_or_else(|_| "{}".to_owned())),
+        AgentEvent::ToolCall(tc) => Event::default().event("tool_call").data(
+            serde_json::json!({
+                "id": tc.id,
+                "name": tc.name,
+                "arguments": mask_tool_arguments(&tc.arguments),
+            })
+            .to_string(),
+        ),
+        AgentEvent::ToolResult {
+            id,
+            name,
+            ok,
+            output,
+        } => Event::default().event("tool_result").data(
+            serde_json::json!({ "id": id, "name": name, "ok": ok, "output": output }).to_string(),
+        ),
         AgentEvent::ApprovalRequired(req) => Event::default()
             .event("approval_required")
             .data(serde_json::to_string(&req).unwrap_or_else(|_| "{}".to_owned())),
@@ -1275,11 +1279,9 @@ async fn post_chat(
     Extension(caller): Extension<Caller>,
     Json(body): Json<ChatRequestBody>,
 ) -> Response {
-    // CW-04 F1 (temporary; removed by CW-11): the agent's kb_search tool reads
-    // the KB unfiltered, so agent-running routes stay workstation-admin-only.
-    if !caller.is_admin() {
-        return api_error(StatusCode::FORBIDDEN, AGENT_RUNS_ADMIN_ONLY);
-    }
+    // CW-11: kb_search + company tools filter by this caller, so non-admin
+    // callers may run agents within their own access scope.
+    let agent_caller = crate::services::agent_caller_from_caller(&caller);
     let message = body.message.trim().to_owned();
     if message.is_empty() {
         return single_error_sse("invalid_input", "chat message must not be empty");
@@ -1322,6 +1324,7 @@ async fn post_chat(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     run_cfg.enable_thinking = body.enable_thinking;
+    run_cfg.caller = Some(agent_caller);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancelSignal::new();
@@ -1354,17 +1357,48 @@ async fn post_chat(
         .into_response()
 }
 
-async fn get_approvals(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "pending": state.approvals.list_pending() }))
+async fn get_approvals(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    // Admins see every pending approval; other callers see only their own.
+    let pending = if caller.is_admin() {
+        state.approvals.list_pending()
+    } else {
+        state.approvals.list_pending_for_user(&caller.user_id)
+    };
+    Json(serde_json::json!({ "pending": pending }))
 }
 
 async fn post_approval(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ApprovalDecisionBody>,
 ) -> Response {
+    // Owner check first: callers resolve only their own approvals (admins
+    // may resolve any); unknown ids 404 without revealing ownership.
+    match state.approvals.owner_of(&id) {
+        None => return api_error(StatusCode::NOT_FOUND, format!("approval_not_found: {id}")),
+        // Legacy unowned approvals stay admin-only (fail closed).
+        Some(None) if !caller.is_admin() => {
+            return api_error(StatusCode::FORBIDDEN, "forbidden: approval is admin-only")
+        }
+        Some(Some(owner)) if owner != caller.user_id && !caller.is_admin() => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                format!("forbidden: approval '{id}' belongs to another user"),
+            )
+        }
+        Some(_) => {}
+    }
+    let visible_pending = if caller.is_admin() {
+        state.approvals.list_pending()
+    } else {
+        state.approvals.list_pending_for_user(&caller.user_id)
+    };
     if let Some(ref ring) = state.ring {
-        let is_ring_approval = state.approvals.list_pending().into_iter().any(|req| {
+        let is_ring_approval = visible_pending.into_iter().any(|req| {
             req.id == id
                 && req
                     .args

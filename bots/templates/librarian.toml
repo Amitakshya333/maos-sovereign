@@ -10,6 +10,10 @@ description = "Finds and reads documents and answers questions from {org_kind} a
 model_role = "reasoning"
 tools = [
   "kb_search",
+  "company_search",
+  "facts_at",
+  "entity_history",
+  "brief_ask",
   "read_file",
 ]
 ring_tools = [
@@ -17,6 +21,10 @@ ring_tools = [
   "search_files",
   "list_dir",
   "kb_search",
+  "company_search",
+  "facts_at",
+  "entity_history",
+  "brief_ask",
 ]
 system_prompt = """
 You are Librarian for {org_kind}. Locate and read local documents covering {entity_plural}, answer directly from already-read files when unchanged, and cite exact document names and sections.

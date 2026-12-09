@@ -27,7 +27,9 @@ use crate::ring::types::{
     UndoPreview, VPath,
 };
 use crate::ring::verify::{check_numerals, substitute_facts, VerifierReport};
-use crate::tools::{execute_tool_call_with_evidence, ToolDependencies, MAX_TOOL_OUTPUT_BYTES};
+use crate::tools::{
+    execute_tool_call_with_caller, AgentCaller, ToolDependencies, MAX_TOOL_OUTPUT_BYTES,
+};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -248,6 +250,7 @@ pub struct DocToolCtx<'a> {
     pub extractor: Option<&'a dyn DocExtractor>,
     pub tool_deps: Option<&'a ToolDependencies>,
     pub allow_vision: bool,
+    pub caller: Option<&'a AgentCaller>,
 }
 
 pub struct MailToolCtx<'a> {
@@ -516,6 +519,36 @@ pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
         name: "routine_create",
         effect: Effect::Meta,
         schema: schema_routine_create,
+    },
+    RingToolSpec {
+        name: "company_search",
+        effect: Effect::Read,
+        schema: schema_company_search,
+    },
+    RingToolSpec {
+        name: "series_query",
+        effect: Effect::Read,
+        schema: schema_series_query,
+    },
+    RingToolSpec {
+        name: "facts_at",
+        effect: Effect::Read,
+        schema: schema_facts_at,
+    },
+    RingToolSpec {
+        name: "entity_history",
+        effect: Effect::Read,
+        schema: schema_entity_history,
+    },
+    RingToolSpec {
+        name: "brief_ask",
+        effect: Effect::Read,
+        schema: schema_brief_ask,
+    },
+    RingToolSpec {
+        name: "compare_periods",
+        effect: Effect::Read,
+        schema: schema_compare_periods,
     },
 ];
 
@@ -1269,9 +1302,9 @@ pub async fn preview_with_extract(
         "email_send" => preview_email_send(args, ctx, mail_ctx).await,
         "notify_user" => preview_notify_user(args).await,
         "memory_save" => preview_memory_save(args, ctx).await,
-        "kb_search" | "verify_calculation" | "make_xlsx" | "make_docx" | "make_pptx" => {
-            preview_reused_tool(name, args, ctx, doc_ctx).await
-        }
+        "kb_search" | "verify_calculation" | "make_xlsx" | "make_docx" | "make_pptx"
+        | "company_search" | "series_query" | "facts_at" | "entity_history" | "brief_ask"
+        | "compare_periods" => preview_reused_tool(name, args, ctx, doc_ctx).await,
         "runs_list" => preview_runs_list(args, ctx).await,
         "daemon_status" => preview_daemon_status(args, ctx).await,
         "run_cancel" => preview_run_control(args, ctx, RunControlKind::Cancel).await,
@@ -2962,7 +2995,8 @@ async fn preview_reused_tool(
         name: name.to_owned(),
         arguments: args.clone(),
     };
-    let res = execute_tool_call_with_evidence(deps, &call, None)
+    let caller = doc_ctx.and_then(|d| d.caller);
+    let res = execute_tool_call_with_caller(deps, &call, None, caller)
         .await
         .map_err(RingError::from)?;
 
@@ -4462,6 +4496,94 @@ async fn preview_telemetry_record(
     Ok(PreviewOutcome::Approval {
         preview,
         prepared: Box::new(PreparedAction::TelemetryRecord { input }),
+    })
+}
+
+fn schema_company_search(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["query"],
+        "additionalProperties": false,
+        "properties": {
+            "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "scope": { "type": "string", "maxLength": 64 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+        }
+    })
+}
+
+fn schema_series_query(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+            "entity": { "type": "string", "maxLength": 64 },
+            "metric": { "type": "string", "maxLength": 64 },
+            "scope": { "type": "string", "maxLength": 64 },
+            "from_ts": { "type": "string", "maxLength": 40 },
+            "to_ts": { "type": "string", "maxLength": 40 },
+            "agg": { "type": "string", "enum": ["raw", "hourly", "sum", "avg", "min", "max", "count"] },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+        }
+    })
+}
+
+fn schema_facts_at(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["subject"],
+        "additionalProperties": false,
+        "properties": {
+            "subject": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "date": { "type": "string", "maxLength": 40 },
+            "predicate": { "type": "string", "maxLength": 64 },
+            "scope": { "type": "string", "maxLength": 64 }
+        }
+    })
+}
+
+fn schema_entity_history(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["entity"],
+        "additionalProperties": false,
+        "properties": {
+            "entity": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "scope": { "type": "string", "maxLength": 64 },
+            "from_ts": { "type": "string", "maxLength": 40 },
+            "to_ts": { "type": "string", "maxLength": 40 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+    })
+}
+
+fn schema_brief_ask(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+            "date": { "type": "string", "maxLength": 40 },
+            "scope": { "type": "string", "maxLength": 64 }
+        }
+    })
+}
+
+fn schema_compare_periods(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["metric", "period_a_from", "period_a_to", "period_b_from", "period_b_to"],
+        "additionalProperties": false,
+        "properties": {
+            "entity": { "type": "string", "maxLength": 64 },
+            "metric": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "scope": { "type": "string", "maxLength": 64 },
+            "period_a_from": { "type": "string", "maxLength": 40 },
+            "period_a_to": { "type": "string", "maxLength": 40 },
+            "period_b_from": { "type": "string", "maxLength": 40 },
+            "period_b_to": { "type": "string", "maxLength": 40 }
+        }
     })
 }
 

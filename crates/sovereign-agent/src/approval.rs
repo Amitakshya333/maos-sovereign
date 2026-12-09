@@ -55,6 +55,7 @@ impl CancelSignal {
 struct PendingApproval {
     tx: oneshot::Sender<bool>,
     request: Option<ApprovalRequest>,
+    owner_user_id: Option<String>,
 }
 
 /// Tracks pending tool approvals across active chat runs and enforces timeouts.
@@ -76,12 +77,24 @@ impl ApprovalHub {
             .map_err(|_| SovereignError::Internal("approval hub mutex poisoned".into()))?;
         guard.insert(
             approval_id.to_owned(),
-            PendingApproval { tx, request: None },
+            PendingApproval {
+                tx,
+                request: None,
+                owner_user_id: None,
+            },
         );
         Ok(rx)
     }
 
     pub fn register_request(&self, request: ApprovalRequest) -> Result<oneshot::Receiver<bool>> {
+        self.register_request_for_user(request, None)
+    }
+
+    pub fn register_request_for_user(
+        &self,
+        request: ApprovalRequest,
+        owner_user_id: Option<String>,
+    ) -> Result<oneshot::Receiver<bool>> {
         let (tx, rx) = oneshot::channel();
         let mut guard = self
             .pending
@@ -92,6 +105,7 @@ impl ApprovalHub {
             PendingApproval {
                 tx,
                 request: Some(request),
+                owner_user_id,
             },
         );
         Ok(rx)
@@ -105,6 +119,25 @@ impl ApprovalHub {
             guard.values().filter_map(|p| p.request.clone()).collect();
         items.sort_by(|a, b| a.id.cmp(&b.id));
         items
+    }
+
+    pub fn list_pending_for_user(&self, user_id: &str) -> Vec<ApprovalRequest> {
+        let Ok(guard) = self.pending.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<ApprovalRequest> = guard
+            .values()
+            .filter(|p| p.owner_user_id.as_deref() == Some(user_id))
+            .filter_map(|p| p.request.clone())
+            .collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        items
+    }
+
+    /// Returns `None` if no such pending approval exists, `Some(owner_opt)` if it exists.
+    pub fn owner_of(&self, approval_id: &str) -> Option<Option<String>> {
+        let guard = self.pending.lock().ok()?;
+        guard.get(approval_id).map(|p| p.owner_user_id.clone())
     }
 
     pub async fn wait_for_decision(
