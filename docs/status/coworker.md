@@ -26,7 +26,7 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-09 | platform | 3 | CW-07 | merged (`cw-09-discovery-baselines` `e284f86`) | b4b54cf (e284f86) |
 | CW-10 | platform | 4 | CW-09 | merged (`cw-10-digest-kb-vault-viewer` `74610f8`) | f7110a8 (74610f8) |
 | CW-11 | core | 4 | CW-08, CW-10 | in_progress (`cw-11-company-tools-group-acl`, tab 2 wH:p5) | — |
-| CW-12 | ui | 4 | CW-06, CW-09, CW-10 | live wiring pass (`cw-12-live-wiring` against real `CW-05..10` endpoints, tab 3 wH:pA) | caf1d4c (9f1df6b) |
+| CW-12 | ui | 4 | CW-06, CW-09, CW-10 | merged (`cw-12-vault-routines-onboarding` `9f1df6b` + live wiring `a006efd`) | `a006efd` |
 | CW-13 | lead | 5 | CW-11, CW-12 | pending | — |
 
 ## Ownership Exceptions & Rulings (Claude)
