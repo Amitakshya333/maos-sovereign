@@ -23,8 +23,8 @@ Tracked by Orchestrator (`lead`) per `docs/coworker/PLAN.md` P7.
 | CW-06 | ui | 3 | CW-03b, CW-05 | merged (`cw-06-inbox-memory-cards`, `H1-H3` `e798a94`; live API merged in CW-05 `af091dd`) | c1fd75c (e798a94) |
 | CW-07 | platform | 2 | CW-04 | merged (`cw-07-connectors-raw-profiler` `4452872` + `/api/approvals` gate) | 3a15fd4 (4452872) |
 | CW-08 | core | 3 | CW-05 | merged (`cw-08-routines-engine` `64cee0d`) | 3797385 (64cee0d) |
-| CW-09 | platform | 3 | CW-07 | in_progress (`cw-09-discovery-baselines`, tab 4 wH:pE) | — |
-| CW-10 | platform | 4 | CW-09 | pending | — |
+| CW-09 | platform | 3 | CW-07 | merged (`cw-09-discovery-baselines` `e284f86`) | b4b54cf (e284f86) |
+| CW-10 | platform | 4 | CW-09 | in_progress (`cw-10-digest-kb-vault-viewer`, tab 4 wH:pE) | — |
 | CW-11 | core | 4 | CW-08, CW-10 | pending | — |
 | CW-12 | ui | 4 | CW-06, CW-09, CW-10 | merged (`cw-12-vault-routines-onboarding`, `V1-V3` `9f1df6b`; live check in CW-13) | caf1d4c (9f1df6b) |
 | CW-13 | lead | 5 | CW-11, CW-12 | pending | — |
