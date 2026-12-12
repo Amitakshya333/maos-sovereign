@@ -559,6 +559,11 @@ const RING_WINDOW_MIN_H: f64 = 480.0;
 const RING_MARGIN: f64 = 24.0;
 const RING_HOTKEY_ENV: &str = "MAOS_RING_HOTKEY";
 
+// --- Main window shell (W-01): frameless 40 px custom titlebar, matching the
+// ring overlay. Native OS decorations stay off; caption buttons, drag regions
+// and the 40 px bar live in web-gui Header behind `tauri:*-drag` regions.
+const MAIN_WINDOW_DECORATIONS: bool = false;
+
 #[derive(Debug, Clone)]
 struct RingShellConfig {
     enabled: bool,
@@ -1262,6 +1267,7 @@ fn main() {
             }
             let main_builder = WebviewWindowBuilder::new(app, "main", target)
                 .title("MAOS Sovereign")
+                .decorations(MAIN_WINDOW_DECORATIONS)
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 640.0);
             // WebView2: no SmartScreen phone-home from the shell (C5-15).
@@ -1916,5 +1922,57 @@ mod tests {
         assert!(resolve_socket_addr("127.0.0.1:7341").is_some());
         assert!(resolve_socket_addr("localhost:7341").is_some());
         assert!(resolve_socket_addr("256.256.256.256:1").is_none());
+    }
+
+    const REQUIRED_WINDOW_PERMS: &[&str] = &[
+        "core:window:allow-start-dragging",
+        "core:window:allow-minimize",
+        "core:window:allow-toggle-maximize",
+        "core:window:allow-is-maximized",
+        "core:window:allow-close",
+    ];
+
+    fn capability_permissions(name: &str) -> Vec<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let val: serde_json::Value =
+            serde_json::from_str(&text).expect("capability file must be valid JSON");
+        val.get("permissions")
+            .and_then(|v| v.as_array())
+            .expect("capabilities file must have a permissions array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn frameless_main_window_capabilities_grant_window_control() {
+        for file in ["default.json", "ring.json"] {
+            let perms = capability_permissions(file);
+            for required in REQUIRED_WINDOW_PERMS {
+                assert!(
+                    perms.iter().any(|p| p == required),
+                    "{file} must grant {required}"
+                );
+            }
+        }
+        // Existing grants must survive: ring remote-control commands and the
+        // loopback-only remote URL constraints.
+        let ring = capability_permissions("ring.json");
+        for kept in [
+            "allow-ring-hide",
+            "allow-ring-expand",
+            "allow-ring-notify",
+            "allow-ring-set-overlay-expanded",
+        ] {
+            assert!(ring.iter().any(|p| p == kept), "ring.json lost {kept}");
+        }
+        assert!(
+            !MAIN_WINDOW_DECORATIONS,
+            "main window must stay frameless (decorations(false))"
+        );
     }
 }

@@ -11,6 +11,10 @@
     "allow-ring-expand",
     "allow-ring-notify",
     "allow-ring-set-overlay-expanded",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close"
   ]
 }
