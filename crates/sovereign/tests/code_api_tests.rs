@@ -270,7 +270,9 @@ async fn code_api_requires_admin_and_respects_disabled_flag() {
 
     for (method, path) in [
         ("GET", "/api/code/config"),
+        ("GET", "/api/code/sessions"),
         ("POST", "/api/code/sessions"),
+        ("GET", "/api/code/sessions/s1/files"),
         ("POST", "/api/code/sessions/s1/messages"),
         ("GET", "/api/code/sessions/s1/events"),
         ("POST", "/api/code/sessions/s1/cancel"),
@@ -662,4 +664,320 @@ async fn chat_session_id_persists_multi_turn_history_and_enforces_acl() {
         .await
         .unwrap();
     assert_eq!(cross.status(), 403);
+}
+
+#[tokio::test]
+async fn cm05_code_message_routes_model_id_thinking_and_rejects_unknown_or_missing() {
+    struct ModelCaptureBackend {
+        calls: Mutex<Vec<(String, Option<bool>)>>,
+    }
+    #[async_trait]
+    impl LlmBackend for ModelCaptureBackend {
+        async fn ensure_loaded(&self, _model: &ModelEntry) -> Result<()> {
+            Ok(())
+        }
+        async fn complete(
+            &self,
+            _model: &ModelEntry,
+            _messages: &[ChatMessage],
+            _opts: &CompletionOptions,
+        ) -> Result<CompletionResponse> {
+            unreachable!()
+        }
+        async fn stream_complete(
+            &self,
+            model: &ModelEntry,
+            _messages: &[ChatMessage],
+            opts: &CompletionOptions,
+            tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+        ) -> Result<CompletionResponse> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((model.id.clone(), opts.enable_thinking));
+            if model.id == "missing-on-disk" {
+                return Err(SovereignError::Unavailable(
+                    "required asset missing or unreadable".into(),
+                ));
+            }
+            let resp = CompletionResponse {
+                content: "Done.".to_owned(),
+                tool_calls: Vec::new(),
+                model: model.id.clone(),
+                finish_reason: Some("stop".to_owned()),
+                usage: None,
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(StreamChunk::Token("Done.".to_owned()));
+                let _ = tx.send(StreamChunk::Done(resp.clone()));
+            }
+            Ok(resp)
+        }
+        async fn unload(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn resident_info(&self) -> Option<ResidentModelInfo> {
+            None
+        }
+    }
+
+    let tmp = TempDirGuard::new("cm05_model_thinking");
+    let data_dir = tmp.path().join("data");
+    let ws = tmp.path().join("workspace");
+    let repo = ws.join("repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(tmp.path().join("bots")).unwrap();
+    fs::create_dir_all(tmp.path().join("templates")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\ntemplates_dir = \"./templates\"\n\n[code]\nenabled = true\nrepo_root = \"./workspace/repo\"\ncontext_window = 16384\n",
+    )
+    .unwrap();
+
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&data_dir).unwrap());
+    let mut services = build_app_services(&cfg, audit, None).unwrap();
+
+    let backend = Arc::new(ModelCaptureBackend {
+        calls: Mutex::new(Vec::new()),
+    });
+    let registry = ModelRegistry {
+        code: Some(ModelEntry {
+            id: "fake-code".into(),
+            role: ModelRole::Code,
+            model_path: PathBuf::from("fake-code.gguf"),
+            size_bytes: None,
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+            supports_thinking: false,
+        }),
+        reasoning: None,
+        vision: None,
+        extra: vec![
+            ModelEntry {
+                id: "alt-code".into(),
+                role: ModelRole::Code,
+                model_path: PathBuf::from("alt-code.gguf"),
+                size_bytes: None,
+                sha256: None,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
+                mmproj_sha256: None,
+                supports_thinking: true,
+            },
+            ModelEntry {
+                id: "missing-on-disk".into(),
+                role: ModelRole::Code,
+                model_path: tmp.path().join("does-not-exist.gguf"),
+                size_bytes: None,
+                sha256: None,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
+                mmproj_sha256: None,
+                supports_thinking: false,
+            },
+        ],
+    };
+    let gpu = GpuCoordinator::new(registry, Arc::clone(&backend) as Arc<dyn LlmBackend>);
+    services.agent_llm = Some(Arc::new(sovereign_agent::CoordinatorAgentLlm::new(
+        Arc::clone(&gpu),
+    )));
+    services.gpu = Some(gpu);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = generate_session_token();
+    let state = build_app_state(cfg, token.clone(), false, port, services);
+    let app = build_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    let sess_json: Value = client
+        .post(format!("{base_url}/api/code/sessions"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess_json["session_id"].as_str().unwrap();
+
+    // 1. Explicit model_id + enable_thinking=true pass cleanly to GpuCoordinator.
+    let ok_resp = client
+        .post(format!("{base_url}/api/code/sessions/{sid}/messages"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({
+            "prompt": "Say done",
+            "model_id": "alt-code",
+            "enable_thinking": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    let _ = ok_resp.text().await.unwrap();
+    {
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls.as_slice(), &[("alt-code".to_owned(), Some(true))]);
+    }
+
+    // 2. Unknown model_id must fail without calling backend (no silent fallback).
+    let unknown_resp = client
+        .post(format!("{base_url}/api/code/sessions/{sid}/messages"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({
+            "prompt": "Say done",
+            "model_id": "no-such-model",
+            "enable_thinking": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        unknown_resp.status().is_client_error(),
+        "expected 4xx on unknown model_id, got {}",
+        unknown_resp.status()
+    );
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
+
+    // 3. Configured model failing load / missing on disk emits error, never falls back to default.
+    let miss_resp = client
+        .post(format!("{base_url}/api/code/sessions/{sid}/messages"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({
+            "prompt": "Say done",
+            "model_id": "missing-on-disk",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let miss_status = miss_resp.status();
+    let miss_body = miss_resp.text().await.unwrap();
+    assert!(
+        !miss_status.is_success()
+            || (miss_body.contains("code.error") && !miss_body.contains("fake-code")),
+        "missing model should fail cleanly without fallback: status={miss_status}, body={miss_body}"
+    );
+    assert!(
+        !backend.calls.lock().unwrap().iter().any(|(id, _)| id == "fake-code"),
+        "missing-on-disk must never silently fall back to fake-code"
+    );
+}
+
+#[tokio::test]
+async fn cm03_cm01_code_sessions_list_and_confined_files_endpoints() {
+    let srv = spawn_test_server(
+        "cm03_cm01",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // Seed skipped/sensitive directories inside repo to verify confinement & exclusions.
+    let repo = srv._tmp.path().join("workspace/repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+    fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    fs::write(repo.join("node_modules/pkg/index.js"), "module.exports={};").unwrap();
+    fs::create_dir_all(repo.join("target/debug")).unwrap();
+    fs::write(repo.join("target/debug/bin"), "bin").unwrap();
+
+    // Create two sessions for two separate admin callers.
+    let admin2_tok = "tok-admin-2";
+    srv.state
+        .users
+        .add_user(
+            &NewUser::new(
+                "usr_admin2",
+                "Admin 2",
+                vec!["admin".into()],
+                vec!["internal".into()],
+                admin2_tok,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let s1_json: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s1 = s1_json["session_id"].as_str().unwrap().to_owned();
+
+    let s2_json: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {admin2_tok}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s2 = s2_json["session_id"].as_str().unwrap().to_owned();
+
+    // GET /api/code/sessions is caller-scoped.
+    let list1 = client
+        .get(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list1.status(), 200);
+    let list1_json: Value = list1.json().await.unwrap();
+    let sessions1 = list1_json["sessions"].as_array().unwrap();
+    assert!(sessions1.iter().any(|s| s["session_id"] == json!(s1)));
+    assert!(!sessions1.iter().any(|s| s["session_id"] == json!(s2)));
+    let row = sessions1.iter().find(|s| s["session_id"] == json!(s1)).unwrap();
+    assert!(row["repo_root"].as_str().is_some_and(|r| !r.is_empty()));
+    assert!(row["created_at"].as_str().is_some_and(|c| !c.is_empty()));
+
+    // GET /api/code/sessions/{id}/files returns confined entries/files without .git/target/node_modules.
+    let files_resp = client
+        .get(format!("{}/api/code/sessions/{s1}/files", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(files_resp.status(), 200);
+    let files_json: Value = files_resp.json().await.unwrap();
+    let files = files_json["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| f == "src/lib.rs"));
+    assert!(!files.iter().any(|f| f.as_str().unwrap().contains(".git")));
+    assert!(!files.iter().any(|f| f.as_str().unwrap().contains("node_modules")));
+    assert!(!files.iter().any(|f| f.as_str().unwrap().contains("target")));
+
+    // Traversal outside repo_root is denied.
+    let escape_resp = client
+        .get(format!(
+            "{}/api/code/sessions/{s1}/files?path=../../data",
+            srv.base_url
+        ))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        escape_resp.status() == 400 || escape_resp.status() == 403,
+        "expected 400/403 on escaped path, got {}",
+        escape_resp.status()
+    );
 }
