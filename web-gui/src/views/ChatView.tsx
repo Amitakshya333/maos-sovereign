@@ -4,6 +4,7 @@ import { useSession } from '../api/sessionStore';
 import { BrandMark } from '../components/BrandMark';
 import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
+import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
 import { AlertCircleIcon, ChatIcon, CheckCircleIcon, ChevronRightIcon, CloseIcon } from '../components/icons';
 import { useModelSelector } from '../ring/useModelSelector';
 
@@ -335,7 +336,7 @@ export const ChatView: React.FC = () => {
                     msg.sender === 'user' ? (
                       <span style={{ whiteSpace: 'pre-wrap' }}>{msg.text}</span>
                     ) : (
-                      <MarkdownText text={msg.text} />
+                      <MarkdownText text={sanitizeToolLeak(msg.text)} />
                     )
                   ) : msg.streaming ? (
                     '…'

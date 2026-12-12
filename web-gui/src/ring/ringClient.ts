@@ -396,28 +396,12 @@ export async function clearMemoryV2(
   bot_id?: string,
   ids?: Array<string | number>,
 ): Promise<{ cleared: number; journal_id: string }> {
-  try {
-    return await apiJson('/api/memory/clear', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target, ...(bot_id ? { bot_id } : {}) }),
-    });
-  } catch (err) {
-    if (err instanceof RingApiError && (err.status === 404 || err.status === 405)) {
-      if (!ids || ids.length === 0) {
-        return { cleared: 0, journal_id: '' };
-      }
-      let cleared = 0;
-      let lastJournalId = '';
-      for (const id of ids) {
-        const res = await deleteMemoryV2(id, target, bot_id);
-        if (res.deleted) cleared += 1;
-        if (res.journal_id) lastJournalId = res.journal_id;
-      }
-      return { cleared, journal_id: lastJournalId };
-    }
-    throw err;
-  }
+  void ids; // bulk clear is server-side only; per-item fallback broke Undo (M-07).
+  return apiJson('/api/memory/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target, ...(bot_id ? { bot_id } : {}) }),
+  });
 }
 
 export async function getMemoryJournal(limit = 50): Promise<MemoryJournalEntry[]> {

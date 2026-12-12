@@ -12,6 +12,7 @@ import {
   TerminalIcon,
 } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
+import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
 import {
   cancelCodeSession,
   createCodeSession,
@@ -555,7 +556,7 @@ export function CodeView() {
                   </div>
                 ) : (
                   <div key={m.id} className="code-msg-assistant">
-                    <MarkdownText text={dedupeConsecutiveLines(m.text)} />
+                    <MarkdownText text={dedupeConsecutiveLines(sanitizeToolLeak(m.text))} />
                   </div>
                 ),
               )}
