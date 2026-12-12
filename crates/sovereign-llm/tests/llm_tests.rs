@@ -1325,13 +1325,15 @@ async fn supervisor_early_process_exit_returns_unavailable() {
 
 #[tokio::test]
 async fn extra_gemma4_model_supports_thinking_request_and_sse_streaming() {
+    let tmp = TempDirGuard::new("gemma4_model");
+    fs::write(tmp.path().join("gemma4.gguf"), b"fake weights").unwrap();
     let toml_cfg = r#"
 [[models.extra]]
 id = "gemma4:e2b"
 role = "reasoning"
 model_path = "gemma4.gguf"
 "#;
-    let parsed = LlmRuntimeConfig::from_toml_str(toml_cfg, Path::new("."), None).unwrap();
+    let parsed = LlmRuntimeConfig::from_toml_str(toml_cfg, tmp.path(), None).unwrap();
     let entry = parsed.registry.resolve_by_id("gemma4:e2b").unwrap();
     assert!(entry.supports_thinking);
     assert_eq!(entry.role, ModelRole::Reasoning);
@@ -1366,4 +1368,75 @@ model_path = "gemma4.gguf"
     assert!(loaded.supports_thinking);
     assert!(loaded.resident);
     assert_eq!(coord.status().model_resident.as_deref(), Some("gemma4:e2b"));
+}
+
+#[tokio::test]
+async fn configured_models_report_disk_availability_and_missing_load_fails_early() {
+    let tmp = TempDirGuard::new("model_availability");
+    let backend = Arc::new(MockBackend::new(0));
+    let coord = GpuCoordinator::new(sample_registry(tmp.path()), backend.clone());
+
+    let models = coord.configured_models();
+    let coder = models.iter().find(|model| model.id == "qwen2.5-coder-7b").unwrap();
+    assert!(!coder.available);
+    assert!(coder
+        .missing_reason
+        .as_deref()
+        .unwrap()
+        .contains("Model weights missing on disk"));
+
+    let err = coord
+        .load_model("qwen2.5-coder-7b")
+        .await
+        .expect_err("missing weights must be rejected before starting the backend");
+    assert!(matches!(err, SovereignError::Unavailable(_)), "{err:?}");
+    assert!(err.to_string().contains("Model weights missing on disk"));
+    assert!(backend.state.lock().unwrap().events.is_empty());
+
+    let coder_path = tmp.path().join("coder.gguf");
+    fs::write(&coder_path, b"fake weights").unwrap();
+    let coder = coord
+        .configured_models()
+        .into_iter()
+        .find(|model| model.id == "qwen2.5-coder-7b")
+        .unwrap();
+    assert!(coder.available);
+    assert!(coder.missing_reason.is_none());
+    let coder_json = serde_json::to_value(&coder).unwrap();
+    assert_eq!(coder_json["available"], true);
+    assert!(coder_json.get("missing_reason").is_none());
+
+    fs::write(tmp.path().join("vl.gguf"), b"fake weights").unwrap();
+    let vision = coord
+        .configured_models()
+        .into_iter()
+        .find(|model| model.id == "qwen2.5-vl-7b")
+        .unwrap();
+    assert!(!vision.available);
+    assert!(vision
+        .missing_reason
+        .as_deref()
+        .unwrap()
+        .contains("Multimodal projector missing on disk"));
+
+    fs::write(tmp.path().join("mmproj.gguf"), b"fake projector").unwrap();
+    let vision = coord
+        .configured_models()
+        .into_iter()
+        .find(|model| model.id == "qwen2.5-vl-7b")
+        .unwrap();
+    assert!(vision.available);
+    assert!(vision.missing_reason.is_none());
+
+    let old_payload = serde_json::json!({
+        "id": "old-daemon-model",
+        "role": "code",
+        "has_mmproj": false,
+        "resident": false,
+        "size_bytes": null,
+    });
+    let old_info: sovereign_llm::ConfiguredModelInfo =
+        serde_json::from_value(old_payload).unwrap();
+    assert!(!old_info.available);
+    assert!(old_info.missing_reason.is_none());
 }
