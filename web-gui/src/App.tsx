@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from './api/sessionStore';
 import { VIEW_NAV_ITEMS } from './components/ActivityBar';
+import { CommandOverlay, type CommandOverlayMode } from './components/CommandOverlay';
 import { ContextDrawer } from './components/ContextDrawer';
 import { Header } from './components/Header';
 import { IconRail } from './components/IconRail';
@@ -66,6 +67,7 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
   );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [overlayMode, setOverlayMode] = useState<CommandOverlayMode | null>(null);
   const [tokenDraft, setTokenDraft] = useState<string>('');
   const [memoryScope, setMemoryScope] = useState<string>('analyst');
   const [displayPrefs] = useDisplayPrefs();
@@ -180,28 +182,54 @@ export function App() {
       const detail = (ev as CustomEvent<{ view?: ActiveView }>).detail;
       if (detail?.view) selectView(detail.view);
     };
+    const onOpenSwitcher = () => setOverlayMode('switch');
+    const onOpenPalette = () => setOverlayMode('palette');
+    const onFocusToken = () => {
+      window.setTimeout(() => {
+        document.querySelector<HTMLInputElement>('[data-testid="token-input"]')?.focus();
+      }, 0);
+    };
     window.addEventListener('hashchange', onHash);
     window.addEventListener('maos:open-memory', onOpenMemory);
     window.addEventListener('maos:open-view', onOpenView);
+    window.addEventListener('maos:open-switcher', onOpenSwitcher);
+    window.addEventListener('maos:open-palette', onOpenPalette);
+    window.addEventListener('maos:focus-token', onFocusToken);
     return () => {
       window.removeEventListener('hashchange', onHash);
       window.removeEventListener('maos:open-memory', onOpenMemory);
       window.removeEventListener('maos:open-view', onOpenView);
+      window.removeEventListener('maos:open-switcher', onOpenSwitcher);
+      window.removeEventListener('maos:open-palette', onOpenPalette);
+      window.removeEventListener('maos:focus-token', onFocusToken);
     };
   }, [navIds, selectView]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setOverlayMode('palette');
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setOverlayMode('switch');
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        const idx = e.key === '0' ? navItems.length : Number.parseInt(e.key, 10);
-        if (idx >= 1 && idx <= navItems.length) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && /^[0-9]$/.test(e.key)) {
+        const target = navItems.find((v) => v.shortcut === `Alt+${e.key}`);
+        if (target) {
           e.preventDefault();
-          selectView(navItems[idx - 1].id);
+          selectView(target.id);
           return;
         }
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
         const key = e.key.toLowerCase();
         if (key === 't') {
           e.preventDefault();
@@ -351,6 +379,16 @@ export function App() {
 
         {displayPrefs.developerMode && <StatusBar />}
       </div>
+
+      {overlayMode && (
+        <CommandOverlay
+          mode={overlayMode}
+          navItems={navItems}
+          onClose={() => setOverlayMode(null)}
+          onSelectView={selectView}
+          onToggleTheme={toggleTheme}
+        />
+      )}
     </div>
   );
 }

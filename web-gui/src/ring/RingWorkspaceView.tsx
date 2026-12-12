@@ -1,5 +1,5 @@
 // DESIGN.md D2-D8 Coworker Workspace (#/ring, #/ring/<run_id>):
-// - Resizable chat-app Contacts column (All/Unread, Search Ctrl+K, 44px D4 avatars,
+// - Resizable chat-app Contacts column (All/Unread, Search Ctrl+Shift+F /, 44px D4 avatars,
 //   last message time/preview, working dots)
 // - Thread header tabs per coworker ([Coworker] [thread x] [+]), Auto model popover, right-panel toggle
 // - Conversation feed with centred date separators, flat assistant bubbles, teal user bubbles,
@@ -710,14 +710,25 @@ export function RingWorkspaceView() {
     setDismissedCards(new Set());
   }, [state.run_id]);
 
-  // Global D8 shortcuts: Ctrl+K search, Ctrl+N new thread, Esc close overlays/panels
+  // Global D8 shortcuts: Ctrl+Shift+F (or /) search, Ctrl+N new thread, Esc close overlays/panels
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      // Ctrl+K is the app-wide switcher (App-level); Ring search lives on
+      // Ctrl+Shift+F, or plain / when not typing in a field.
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setContactsCollapsed(false);
         setTimeout(() => searchRef.current?.focus(), 0);
         return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/') {
+        const focusTag = (e.target as HTMLElement | null)?.tagName;
+        if (focusTag !== 'INPUT' && focusTag !== 'TEXTAREA' && focusTag !== 'SELECT') {
+          e.preventDefault();
+          setContactsCollapsed(false);
+          setTimeout(() => searchRef.current?.focus(), 0);
+          return;
+        }
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
@@ -1299,7 +1310,7 @@ export function RingWorkspaceView() {
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search (Ctrl+K)…"
+                  placeholder="Search (Ctrl+Shift+F)…"
                   aria-label="Search coworkers"
                   className="cw-search-input"
                 />
