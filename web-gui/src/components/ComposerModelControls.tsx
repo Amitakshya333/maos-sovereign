@@ -19,7 +19,10 @@ export interface ComposerModelControlsProps {
 
 function shortModelLabel(id: string): string {
   const low = id.toLowerCase();
-  if (low === 'gemma4:e2b') return 'Gemma 4 E2B';
+  if (low.includes('gemma')) {
+    const size = low.match(/e\d+b/)?.[0];
+    return size ? `Gemma 4 ${size.toUpperCase()}` : 'Gemma 4';
+  }
   if (low === 'qwen2.5-7b-instruct') return 'Qwen 2.5 7B';
   if (low === 'qwen2.5-coder-7b') return 'Qwen Coder 7B';
   if (low === 'qwen2.5-vl-7b') return 'Qwen VL 7B';
@@ -159,8 +162,6 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
             );
           })}
 
-          {hasAnyThinkingModel && (
-            <>
               <div className="cw-model-pop-sep" />
               <button
                 type="button"
@@ -168,20 +169,23 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
                 aria-checked={enableThinking}
                 className={`cw-model-opt ${enableThinking ? 'active' : ''}`}
                 data-testid="thinking-toggle-btn"
+                disabled={!hasAnyThinkingModel}
                 onClick={onToggleThinking}
               >
                 <div className="cw-model-opt-main">
                   <span className="cw-model-opt-name">Deeper reasoning</span>
                   <span className="cw-model-opt-sub">
-                    {enableThinking ? 'Enabled (shown inside Steps)' : 'Enable step-by-step reasoning'}
+                    {!hasAnyThinkingModel
+                      ? 'Requires a thinking-capable local model (e.g. Gemma 4)'
+                      : enableThinking
+                        ? 'Enabled (shown inside Steps)'
+                        : 'Enable step-by-step reasoning'}
                   </span>
                 </div>
                 <span className={`cw-switch ${enableThinking ? 'on' : ''}`}>
                   {enableThinking ? 'On' : 'Off'}
                 </span>
               </button>
-            </>
-          )}
         </div>
       )}
 

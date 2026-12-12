@@ -6,6 +6,7 @@ import { fetchAudit, fetchModels, loadModel, verifyAudit } from '../api/client';
 import type { AuditEvent, ConfiguredModelInfo } from '../types';
 import { CheckIcon } from '../components/icons';
 import { useTheme } from '../components/ThemeContext';
+import { useSession } from '../api/sessionStore';
 import { useDisplayPrefs } from './displayPrefs';
 import {
   confirmDiscoveryDomain,
@@ -100,6 +101,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [section, setSection] = useState<SettingsSection>('org-general');
   const { theme, setTheme } = useTheme();
   const [prefs, setPrefs] = useDisplayPrefs();
+  const { refreshModels } = useSession();
 
   const [orgName, setOrgName] = useState(() => window.localStorage.getItem('maos:org:name') || 'Local Workspace');
   const [briefTime, setBriefTime] = useState(() => window.localStorage.getItem('maos:brief:time') || '08:00');
@@ -112,6 +114,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [auditVerified, setAuditVerified] = useState<boolean | null>(null);
   const [verifyingAudit, setVerifyingAudit] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+  const [confirmingDiscovery, setConfirmingDiscovery] = useState(false);
 
   useEffect(() => {
     void Promise.all([
@@ -119,10 +123,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setModels(m.models);
         const cur = m.models.find((x) => x.resident);
         if (cur) setActiveModel(cur.id);
-      }).catch(() => {}),
-      listVaultSources().then(setSources).catch(() => {}),
-      getDiscoveryStatus().then(setDiscovery).catch(() => {}),
-      fetchAudit(0).then(setAuditEvents).catch(() => {}),
+      }).catch((err: unknown) => setStatusNote(`Models unavailable: ${err instanceof Error ? err.message : 'request failed'}`)),
+      listVaultSources().then(setSources).catch((err: unknown) => setStatusNote(`Vault sources unavailable: ${err instanceof Error ? err.message : 'request failed'}`)),
+      getDiscoveryStatus().then(setDiscovery).catch((err: unknown) => setStatusNote(`Discovery status unavailable: ${err instanceof Error ? err.message : 'request failed'}`)),
+      fetchAudit(0).then(setAuditEvents).catch((err: unknown) => setStatusNote(`Audit ledger unavailable: ${err instanceof Error ? err.message : 'request failed'}`)),
     ]);
   }, []);
 
@@ -214,6 +218,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {section === 'org-models' && (
             <div className="cw-settings-cards">
+              {modelError && (
+                <div className="inline-card approval" role="alert">
+                  <div className="hit-head">
+                    <span className="hit-title">{modelError}</span>
+                  </div>
+                </div>
+              )}
               {renderSettingRow(
                 'Active local model',
                 'Used on-device for coworker replies and document summaries.',
@@ -222,15 +233,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   aria-label="Active local model"
                   onChange={(e) => {
                     const id = e.target.value;
+                    const prevModel = activeModel;
                     setActiveModel(id);
+                    setModelError(null);
                     if (id) {
-                      void loadModel(id).then(() => setStatusNote(`Loaded ${id} cleanly.`));
+                      void loadModel(id)
+                        .then(() => {
+                          void refreshModels().catch(() => undefined);
+                          setStatusNote(`Loaded ${id} cleanly.`);
+                        })
+                        .catch((err: unknown) => {
+                          setActiveModel(prevModel);
+                          setModelError(err instanceof Error ? err.message : `Could not load ${id}.`);
+                        });
                     }
                   }}
                 >
                   <option value="">Auto (role routed)</option>
                   {models.map((m) => (
-                    <option key={m.id} value={m.id}>
+                    <option key={m.id} value={m.id} disabled={m.available === false}>
                       {m.id}
                     </option>
                   ))}
@@ -311,12 +332,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                   {discovery?.domain && !discovery.confirmed && (
                     <button
+                      disabled={confirmingDiscovery}
                       type="button"
                       className="cw-btn cw-btn-primary"
                       onClick={() =>
-                        void confirmDiscoveryDomain(discovery.domain!).then(() =>
-                          setStatusNote('Domain model confirmed.'),
-                        )
+                        void (async () => { setConfirmingDiscovery(true); try { await confirmDiscoveryDomain(discovery.domain!);
+                          setStatusNote('Domain model confirmed.'); } catch (err: unknown) { setStatusNote(err instanceof Error ? err.message : 'Could not confirm domain model.'); } finally { setConfirmingDiscovery(false); } })()
                       }
                     >
                       Confirm now

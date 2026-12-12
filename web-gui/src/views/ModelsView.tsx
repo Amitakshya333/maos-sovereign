@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import { loadModel } from '../api/client';
 import { VramGauge } from '../components/TelemetryCharts';
 import { AlertCircleIcon, ModelsIcon, RefreshIcon } from '../components/icons';
 
@@ -16,6 +17,7 @@ export const ModelsView: React.FC = () => {
 
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [busyModelId, setBusyModelId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setRefreshing(true);
@@ -28,6 +30,22 @@ export const ModelsView: React.FC = () => {
       setRefreshing(false);
     }
   }, [refreshModels]);
+
+  const handleLoadModel = useCallback(
+    async (id: string) => {
+      setBusyModelId(id);
+      setLocalError(null);
+      try {
+        await loadModel(id);
+        await refreshModels();
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyModelId(null);
+      }
+    },
+    [refreshModels],
+  );
 
   useEffect(() => {
     void load();
@@ -162,8 +180,9 @@ export const ModelsView: React.FC = () => {
                   <th>Model ID</th>
                   <th>Role</th>
                   <th>Multimodal (mmproj)</th>
-                  <th className="num">Verified Size</th>
+                  <th className="num">Declared Size</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -177,8 +196,33 @@ export const ModelsView: React.FC = () => {
                     <td className="num tabular">{formatBytes(m.size_bytes)}</td>
                     <td>
                       <span className={`status-tag ${m.resident ? 'status-done' : ''}`}>
-                        {m.resident ? 'RESIDENT' : 'UNLOADED'}
+                        {m.available === false ? 'MISSING ON DISK' : m.resident ? 'RESIDENT' : 'UNLOADED'}
                       </span>
+                    </td>
+                    <td>
+                      {m.resident ? (
+                        <span className="status-tag status-done">Loaded</span>
+                      ) : m.available === false ? (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled
+                          data-testid={`models-load-btn-${m.id}`}
+                          title={m.missing_reason ?? 'Model file is missing on disk.'}
+                        >
+                          Missing
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={busyModelId === m.id}
+                          onClick={() => void handleLoadModel(m.id)}
+                          data-testid={`models-load-btn-${m.id}`}
+                        >
+                          {busyModelId === m.id ? 'Loading…' : 'Load'}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

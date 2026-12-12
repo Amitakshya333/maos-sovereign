@@ -185,6 +185,8 @@ export interface ConfiguredModelInfo {
   resident: boolean;
   size_bytes: number | null;
   supports_thinking?: boolean;
+  available?: boolean;
+  missing_reason?: string | null;
 }
 
 export interface LoadModelResponse {
