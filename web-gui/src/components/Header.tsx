@@ -6,7 +6,8 @@ import type { ActiveView } from '../types';
 import { VIEW_NAV_ITEMS } from './ActivityBar';
 import { BrandMark } from './BrandMark';
 import { useTheme } from './ThemeContext';
-import { MoonIcon, SettingsIcon, SunIcon, TerminalIcon } from './icons';
+import { MoonIcon, SearchIcon, SettingsIcon, SunIcon, TerminalIcon } from './icons';
+import { WindowControls } from './WindowControls';
 
 interface HeaderProps {
   activeView: ActiveView;
@@ -95,6 +96,10 @@ export const Header: React.FC<HeaderProps> = ({
 
   const modeTag = health?.mode ? (health.mode.toLowerCase() === 'lan' ? 'LAN' : 'Loopback') : 'Offline';
 
+  const vramUsed = status?.vram_used_mb ?? null;
+  const vramTotal = status?.vram_total_mb ?? null;
+  const queueDepth = status?.gpu_queue_depth ?? 0;
+
   // Single calm sovereignty badge summary (P1.1)
   const hasViolation = netStatus === 'violation' || status?.audit_ok === false || apiOnline === false;
   const hasWarn = !hasViolation && (apiOnline == null || netStatus === 'monitor_error' || !token || authNeeded);
@@ -104,8 +109,8 @@ export const Header: React.FC<HeaderProps> = ({
     : `on-device · 0 external · ${status?.audit_ok === false ? 'audit alert' : 'audited'}`;
 
   return (
-    <header className="app-header cw-topbar" role="banner">
-      <div className="header-brand">
+    <header className="app-header cw-topbar" role="banner" data-tauri-drag-region="deep">
+      <div className="header-brand" data-tauri-drag-region="deep">
         <div className="brand-lockup">
           <BrandMark size={18} />
           <div className="brand-copy">
@@ -124,7 +129,7 @@ export const Header: React.FC<HeaderProps> = ({
         )}
       </div>
 
-      <div className="cw-topbar-center">
+      <div className="cw-topbar-center" data-tauri-drag-region="false">
         <FloatingIsland
           workingCoworker={island.workingCoworker}
           needsYouCount={island.needsYouCount}
@@ -134,9 +139,26 @@ export const Header: React.FC<HeaderProps> = ({
             requestActivateIsland(island.workingCoworker?.id);
           }}
         />
+        <button
+          type="button"
+          className="quick-switcher-chip"
+          data-testid="quick-switcher-chip"
+          title="Switch or search (Ctrl+K)"
+          aria-label="Quick switcher (Ctrl+K)"
+          data-tauri-drag-region="false"
+          onClick={() => window.dispatchEvent(new CustomEvent('maos:open-switcher'))}
+        >
+          <SearchIcon size={13} />
+          <span>Ctrl+K · Switch or Search</span>
+        </button>
       </div>
 
-      <div className="header-actions">
+      <div className="header-actions" data-tauri-drag-region="false">
+        <span className="vram-chip tabular" data-testid="vram-chip" title="Local GPU memory">
+          {vramUsed != null && vramTotal != null && vramTotal > 0
+            ? `VRAM ${(vramUsed / 1024).toFixed(1)}/${(vramTotal / 1024).toFixed(1)} GB${queueDepth > 0 ? ` · Queue ${queueDepth}` : ''}`
+            : 'GPU Unavailable'}
+        </span>
         <div className="header-popover-wrap" ref={sovRef}>
           <button
             type="button"
@@ -169,11 +191,25 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className="sov-check-name">Local Daemon</span>
                   <span className="sov-check-val tabular">{apiLabel}</span>
                 </button>
-                <div className="sov-check-row">
+                <button
+                  type="button"
+                  className="sov-check-row"
+                  onClick={() => {
+                    setSovOpen(false);
+                    if (authNeeded) {
+                      window.setTimeout(
+                        () => window.dispatchEvent(new CustomEvent('maos:focus-token')),
+                        0,
+                      );
+                    } else {
+                      onSelectView('settings');
+                    }
+                  }}
+                >
                   <span className={`status-dot ${tokenTone}`} />
                   <span className="sov-check-name">Authentication</span>
                   <span className="sov-check-val tabular">{tokenLabel}</span>
-                </div>
+                </button>
                 <button
                   type="button"
                   className="sov-check-row"
@@ -334,6 +370,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           )}
         </div>
+        <WindowControls />
       </div>
     </header>
   );
