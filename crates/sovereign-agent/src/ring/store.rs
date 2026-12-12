@@ -964,6 +964,153 @@ impl RingStore {
         Ok(jid)
     }
 
+    /// Atomically clear all entries for `target` (`coworker` scoped optionally by `bot_id`, or
+    /// `about_me`), recording one batch journal entry for atomic Undo.
+    pub fn clear_memory_v2(
+        &self,
+        user_id: &str,
+        target: &str,
+        bot_id: Option<&str>,
+    ) -> RingResult<(usize, String)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_utc_rfc3339();
+        let res = match target.trim() {
+            "about_me" | "profile" => {
+                let entries = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, category, key, value, source_run_id, confidence, tainted, updated_at
+                             FROM ring_profile WHERE user_id = ?1 ORDER BY id ASC",
+                        )
+                        .map_err(sql_err)?;
+                    let rows = stmt
+                        .query_map(params![user_id], row_to_profile)
+                        .map_err(sql_err)?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push(r.map_err(sql_err)?);
+                    }
+                    out
+                };
+                if entries.is_empty() {
+                    return Ok((0, String::new()));
+                }
+                let count = entries.len();
+                let tainted = entries.iter().any(|e| e.tainted);
+                let before_json = serde_json::to_string(&entries)
+                    .map_err(|e| RingError::internal(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM ring_profile WHERE user_id = ?1",
+                    params![user_id],
+                )
+                .map_err(sql_err)?;
+                let jid = insert_memory_journal_tx(
+                    &tx,
+                    user_id,
+                    None,
+                    "clear",
+                    "profile",
+                    "*",
+                    Some(&before_json),
+                    None,
+                    None,
+                    tainted,
+                    &now,
+                )?;
+                (count, jid)
+            }
+            "coworker" | "memory" | "" => {
+                let norm_bot = normalize_opt_bot_id(bot_id);
+                let snaps = {
+                    let mut out = Vec::new();
+                    if let Some(bid) = norm_bot.as_deref() {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+                                 FROM ring_memory WHERE user_id = ?1 AND bot_id = ?2 ORDER BY id ASC",
+                            )
+                            .map_err(sql_err)?;
+                        let rows = stmt
+                            .query_map(params![user_id, bid], |row| {
+                                Ok((row_to_memory_item(row)?, row.get::<_, i64>(9)? != 0))
+                            })
+                            .map_err(sql_err)?;
+                        for r in rows {
+                            let (item, tainted) = r.map_err(sql_err)?;
+                            out.push(build_memory_snapshot(user_id, &item, tainted));
+                        }
+                    } else {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at, tainted
+                                 FROM ring_memory WHERE user_id = ?1 ORDER BY id ASC",
+                            )
+                            .map_err(sql_err)?;
+                        let rows = stmt
+                            .query_map(params![user_id], |row| {
+                                Ok((row_to_memory_item(row)?, row.get::<_, i64>(9)? != 0))
+                            })
+                            .map_err(sql_err)?;
+                        for r in rows {
+                            let (item, tainted) = r.map_err(sql_err)?;
+                            out.push(build_memory_snapshot(user_id, &item, tainted));
+                        }
+                    }
+                    out
+                };
+                if snaps.is_empty() {
+                    return Ok((0, String::new()));
+                }
+                let count = snaps.len();
+                let tainted = snaps.iter().any(|s| s.tainted);
+                let before_json = serde_json::to_string(&snaps)
+                    .map_err(|e| RingError::internal(e.to_string()))?;
+                for snap in &snaps {
+                    tx.execute(
+                        "DELETE FROM ring_memory_fts WHERE mem_id = ?1",
+                        params![snap.id],
+                    )
+                    .map_err(sql_err)?;
+                }
+                if let Some(bid) = norm_bot.as_deref() {
+                    tx.execute(
+                        "DELETE FROM ring_memory WHERE user_id = ?1 AND bot_id = ?2",
+                        params![user_id, bid],
+                    )
+                    .map_err(sql_err)?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM ring_memory WHERE user_id = ?1",
+                        params![user_id],
+                    )
+                    .map_err(sql_err)?;
+                }
+                let jid = insert_memory_journal_tx(
+                    &tx,
+                    user_id,
+                    norm_bot.as_deref(),
+                    "clear",
+                    "memory",
+                    "*",
+                    Some(&before_json),
+                    None,
+                    None,
+                    tainted,
+                    &now,
+                )?;
+                (count, jid)
+            }
+            other => {
+                return Err(RingError::invalid_input(format!(
+                    "invalid memory target '{other}'"
+                )));
+            }
+        };
+        tx.commit().map_err(sql_err)?;
+        Ok(res)
+    }
+
     pub fn list_memory_v2(
         &self,
         user_id: &str,
@@ -4363,8 +4510,8 @@ struct MemoryRowSnapshot {
     updated_at: String,
 }
 
-fn memory_snapshot_json(user_id: &str, item: &MemoryItem, tainted: bool) -> String {
-    let snap = MemoryRowSnapshot {
+fn build_memory_snapshot(user_id: &str, item: &MemoryItem, tainted: bool) -> MemoryRowSnapshot {
+    MemoryRowSnapshot {
         id: item.id,
         user_id: user_id.to_owned(),
         bot_id: item.bot_id.clone(),
@@ -4376,7 +4523,11 @@ fn memory_snapshot_json(user_id: &str, item: &MemoryItem, tainted: bool) -> Stri
         source_run_id: item.source_run_id.clone(),
         tainted,
         updated_at: item.updated_at.clone(),
-    };
+    }
+}
+
+fn memory_snapshot_json(user_id: &str, item: &MemoryItem, tainted: bool) -> String {
+    let snap = build_memory_snapshot(user_id, item, tainted);
     serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
 }
 
@@ -4434,13 +4585,36 @@ fn has_newer_active_journal_for_item(
     tx: &Transaction<'_>,
     entry: &MemoryJournalEntry,
 ) -> RingResult<bool> {
-    let newer: Option<i64> = tx
-        .query_row(
+    let newer: Option<i64> = if entry.op == "clear" {
+        tx.query_row(
             "SELECT id FROM ring_memory_journal
              WHERE user_id = ?1
                AND target_kind = ?2
-               AND COALESCE(bot_id, '') = COALESCE(?3, '')
-               AND item_key = ?4
+               AND (?3 IS NULL OR bot_id IS NULL OR bot_id = ?3)
+               AND id > ?4
+               AND undone = 0
+               AND op != 'undo'
+             LIMIT 1",
+            params![
+                &entry.user_id,
+                &entry.target_kind,
+                entry.bot_id.as_deref(),
+                entry.id,
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    } else {
+        tx.query_row(
+            "SELECT id FROM ring_memory_journal
+             WHERE user_id = ?1
+               AND target_kind = ?2
+               AND (
+                 COALESCE(bot_id, '') = COALESCE(?3, '')
+                 OR (item_key = '*' AND (?3 IS NULL OR bot_id IS NULL OR bot_id = ?3))
+               )
+               AND (item_key = ?4 OR item_key = '*')
                AND id > ?5
                AND undone = 0
                AND op != 'undo'
@@ -4455,7 +4629,8 @@ fn has_newer_active_journal_for_item(
             |r| r.get(0),
         )
         .optional()
-        .map_err(sql_err)?;
+        .map_err(sql_err)?
+    };
     Ok(newer.is_some())
 }
 
@@ -4542,6 +4717,30 @@ fn replay_memory_journal_undo_tx(
                     ));
                 }
                 restore_memory_snapshot_tx(tx, &snap)
+            }
+            "clear" => {
+                let before_str = entry.before_json.as_deref().ok_or_else(|| {
+                    RingError::new("not_undoable", "missing before_json on clear journal")
+                })?;
+                let snaps: Vec<MemoryRowSnapshot> =
+                    serde_json::from_str(before_str).map_err(|e| {
+                        RingError::internal(format!("corrupt journal clear before_json: {e}"))
+                    })?;
+                for snap in &snaps {
+                    if memory_row_conflicts_for_restore(tx, snap)? {
+                        return Err(RingError::new(
+                            "not_undoable",
+                            format!(
+                                "memory item for clear journal '{}' already exists or was replaced",
+                                entry.journal_id
+                            ),
+                        ));
+                    }
+                }
+                for snap in &snaps {
+                    restore_memory_snapshot_tx(tx, snap)?;
+                }
+                Ok(())
             }
             other => Err(RingError::new(
                 "not_undoable",
@@ -4654,39 +4853,21 @@ fn replay_memory_journal_undo_tx(
                 let prof: ProfileEntry = serde_json::from_str(before_str).map_err(|e| {
                     RingError::internal(format!("corrupt profile before_json: {e}"))
                 })?;
-                let conflict: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM ring_profile WHERE id = ?1 OR (user_id = ?2 AND category = ?3 AND key = ?4)",
-                        params![prof.id, &entry.user_id, &prof.category, &prof.key],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                if conflict.is_some() {
-                    return Err(RingError::new(
+                restore_profile_entry_tx(tx, &entry.user_id, &entry.journal_id, &prof)
+            }
+            "clear" => {
+                let before_str = entry.before_json.as_deref().ok_or_else(|| {
+                    RingError::new(
                         "not_undoable",
-                        format!(
-                            "profile entry for journal '{}' already exists or was replaced",
-                            entry.journal_id
-                        ),
-                    ));
+                        "missing before_json on profile clear journal",
+                    )
+                })?;
+                let entries: Vec<ProfileEntry> = serde_json::from_str(before_str).map_err(|e| {
+                    RingError::internal(format!("corrupt profile clear before_json: {e}"))
+                })?;
+                for prof in &entries {
+                    restore_profile_entry_tx(tx, &entry.user_id, &entry.journal_id, prof)?;
                 }
-                tx.execute(
-                    "INSERT INTO ring_profile (id, user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        prof.id,
-                        &entry.user_id,
-                        &prof.category,
-                        &prof.key,
-                        &prof.value,
-                        &prof.source_run_id,
-                        prof.confidence,
-                        i64::from(prof.tainted),
-                        &prof.updated_at,
-                    ],
-                )
-                .map_err(sql_err)?;
                 Ok(())
             }
             other => Err(RingError::new(
@@ -4699,6 +4880,45 @@ fn replay_memory_journal_undo_tx(
             format!("unsupported target_kind '{other}'"),
         )),
     }
+}
+
+fn restore_profile_entry_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    journal_id: &str,
+    prof: &ProfileEntry,
+) -> RingResult<()> {
+    let conflict: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ring_profile WHERE id = ?1 OR (user_id = ?2 AND category = ?3 AND key = ?4)",
+            params![prof.id, user_id, &prof.category, &prof.key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if conflict.is_some() {
+        return Err(RingError::new(
+            "not_undoable",
+            format!("profile entry for journal '{journal_id}' already exists or was replaced"),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO ring_profile (id, user_id, category, key, value, source_run_id, confidence, tainted, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            prof.id,
+            user_id,
+            &prof.category,
+            &prof.key,
+            &prof.value,
+            &prof.source_run_id,
+            prof.confidence,
+            i64::from(prof.tainted),
+            &prof.updated_at,
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(())
 }
 
 fn restore_memory_snapshot_tx(tx: &Transaction<'_>, snap: &MemoryRowSnapshot) -> RingResult<()> {

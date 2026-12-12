@@ -875,3 +875,271 @@ async fn inbox_api_routes_list_resolve_enforce_strict_and_unknown_api_404s() {
         "resolved"
     );
 }
+
+#[tokio::test]
+async fn m07_atomic_memory_clear_and_bulk_undo_for_coworker_and_about_me() {
+    let srv = spawn_cw05_server("m07_clear").await;
+    let client = reqwest::Client::new();
+
+    let tok_alice = "tok_alice_m07";
+    let tok_bob = "tok_bob_m07";
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_alice_m07",
+                "Alice",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_alice,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_bob_m07",
+                "Bob",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_bob,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Add 3 coworker memories for analyst + 1 for lead (Alice), plus 1 for Bob.
+    for (i, (bot, inc)) in [
+        ("analyst", "always"),
+        ("analyst", "relevant"),
+        ("analyst", "relevant"),
+        ("lead", "always"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = client
+            .post(format!("{}/api/memory", srv.base))
+            .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+            .json(&json!({
+                "target": "coworker",
+                "bot_id": bot,
+                "kind": "preference",
+                "key": format!("k_{i}"),
+                "value": format!("val_{i}"),
+                "inclusion": inc,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+    let bob_post = client
+        .post(format!("{}/api/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .json(&json!({
+            "target": "coworker",
+            "bot_id": "analyst",
+            "kind": "fact",
+            "key": "bob_k",
+            "value": "bob secret",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_post.status(), StatusCode::CREATED);
+
+    // Clear analyst memories for Alice -> 200 { cleared: 3, journal_id }
+    let clear_cw = client
+        .post(format!("{}/api/memory/clear", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "target": "coworker", "bot_id": "analyst" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_cw.status(), StatusCode::OK);
+    let clear_cw_body: Value = clear_cw.json().await.unwrap();
+    assert_eq!(clear_cw_body["cleared"], json!(3));
+    let cw_jid = clear_cw_body["journal_id"].as_str().unwrap().to_owned();
+    assert!(!cw_jid.is_empty());
+
+    // Analyst is now empty for Alice, while Lead (1) and Bob's Analyst (1) remain intact.
+    let alice_analyst: Value = client
+        .get(format!("{}/api/memory?bot_id=analyst", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_analyst["coworker_memory"]["always"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        alice_analyst["coworker_memory"]["relevant"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let alice_lead: Value = client
+        .get(format!("{}/api/memory?bot_id=lead", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_lead["coworker_memory"]["always"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let bob_analyst: Value = client
+        .get(format!("{}/api/memory?bot_id=analyst", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_analyst["coworker_memory"]["relevant"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Bob cannot undo Alice's clear journal.
+    let bob_undo = client
+        .post(format!("{}/api/memory/undo/{cw_jid}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_undo.status(), StatusCode::NOT_FOUND);
+
+    // Alice undoes clear -> all 3 analyst memories restored cleanly.
+    let undo_cw = client
+        .post(format!("{}/api/memory/undo/{cw_jid}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo_cw.status(), StatusCode::OK);
+    let restored_analyst: Value = client
+        .get(format!("{}/api/memory?bot_id=analyst", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_analyst["coworker_memory"]["always"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        restored_analyst["coworker_memory"]["relevant"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 2. Add 3 about_me entries for Alice -> clear -> empty -> bulk undo restores all 3.
+    for i in 0..3 {
+        let r = client
+            .post(format!("{}/api/memory", srv.base))
+            .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+            .json(&json!({
+                "target": "about_me",
+                "kind": "preference",
+                "key": format!("bio_{i}"),
+                "value": format!("Bio item {i}"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+    let clear_me = client
+        .post(format!("{}/api/memory/clear", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "target": "about_me" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_me.status(), StatusCode::OK);
+    let clear_me_body: Value = clear_me.json().await.unwrap();
+    assert_eq!(clear_me_body["cleared"], json!(3));
+    let me_jid = clear_me_body["journal_id"].as_str().unwrap().to_owned();
+    assert!(!me_jid.is_empty());
+
+    let after_clear_me: Value = client
+        .get(format!("{}/api/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_clear_me["about_me"].as_array().unwrap().len(), 0);
+
+    // Clearing empty about_me returns cleared: 0, journal_id: "".
+    let clear_empty = client
+        .post(format!("{}/api/memory/clear", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "target": "about_me" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_empty.status(), StatusCode::OK);
+    let empty_body: Value = clear_empty.json().await.unwrap();
+    assert_eq!(empty_body["cleared"], json!(0));
+    assert_eq!(empty_body["journal_id"], json!(""));
+
+    // Undo about_me clear restores all 3 entries.
+    let undo_me = client
+        .post(format!("{}/api/memory/undo/{me_jid}", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo_me.status(), StatusCode::OK);
+    let restored_me: Value = client
+        .get(format!("{}/api/memory", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored_me["about_me"].as_array().unwrap().len(), 3);
+
+    // Invalid target returns 400 Bad Request.
+    let bad_target = client
+        .post(format!("{}/api/memory/clear", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "target": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_target.status(), StatusCode::BAD_REQUEST);
+}

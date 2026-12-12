@@ -66,6 +66,7 @@ pub fn coworker_router(state: AppState) -> Router<AppState> {
             "/memory",
             get(get_coworker_memory).post(post_coworker_memory),
         )
+        .route("/memory/clear", post(post_memory_clear_route))
         .route("/memory/journal", get(get_memory_journal_route))
         .route("/memory/undo/{journal_id}", post(post_memory_undo_route))
         .route(
@@ -1098,6 +1099,14 @@ struct DeleteCoworkerMemoryQuery {
 }
 
 #[derive(Deserialize, Default)]
+struct ClearMemoryBody {
+    #[serde(default = "default_coworker_target")]
+    target: String,
+    #[serde(default)]
+    bot_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct MemoryJournalQuery {
     limit: Option<usize>,
 }
@@ -1229,6 +1238,30 @@ async fn delete_coworker_memory(
     match ring.store.delete_memory_v2(&user_id, id, &query.target) {
         Ok(journal_id) => {
             Json(json!({ "deleted": true, "journal_id": journal_id })).into_response()
+        }
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn post_memory_clear_route(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    Json(body): Json<ClearMemoryBody>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    match ring
+        .store
+        .clear_memory_v2(&caller.user_id, &body.target, body.bot_id.as_deref())
+    {
+        Ok((cleared, journal_id)) => {
+            Json(json!({ "cleared": cleared, "journal_id": journal_id })).into_response()
         }
         Err(e) => ring_err_response(e),
     }
