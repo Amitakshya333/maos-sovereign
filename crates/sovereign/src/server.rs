@@ -67,6 +67,7 @@ pub struct AppState {
     pub brief_cache: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub code_sessions: Arc<crate::code_api::CodeSessionStore>,
     pub chat_sessions: Arc<ChatSessionStore>,
+    pub mail_non_loopback_warning: Option<String>,
 }
 
 struct ChatSessionEntry {
@@ -165,6 +166,8 @@ struct StatusResponse {
     audit_ok: bool,
     sandbox_tier: &'static str,
     kb_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mail_non_loopback_warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +309,7 @@ pub struct AppServices {
     pub tool_deps: Arc<ToolDependencies>,
     pub approval_timeout: Duration,
     pub ring: Option<Arc<RingRuntime>>,
+    pub mail_non_loopback_warning: Option<String>,
 }
 
 pub fn build_app_state(
@@ -359,6 +363,7 @@ pub fn build_app_state(
         })),
         vram_cache: Arc::new(VramCache::default()),
         ring: services.ring,
+        mail_non_loopback_warning: services.mail_non_loopback_warning,
         vault,
         discovery_draft_lock: Arc::new(tokio::sync::Mutex::new(())),
         brief_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -915,6 +920,7 @@ async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
         audit_ok,
         sandbox_tier: current_sandbox_tier(),
         kb_mode: state.config.kb_mode(),
+        mail_non_loopback_warning: state.mail_non_loopback_warning,
     })
 }
 

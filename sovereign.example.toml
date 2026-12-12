@@ -73,6 +73,12 @@ mmproj_path = "./gguf/mmproj-F16.gguf"
 mmproj_size_bytes = 1354163040
 mmproj_sha256 = "987dd0733033fb5dd9b124d1ca926ae865572e432384eee7618b2eec3e735e17"
 
+# Optional Gemma 4 E2B model (record its source URL and SHA-256 before downloading).
+# [[models.extra]]
+# id = "gemma4:e2b"
+# role = "reasoning"
+# model_path = "./gguf/gemma-4-E2B-it-Q4_K_M.gguf"
+# supports_thinking = true
 
 [ring]
 enabled = false

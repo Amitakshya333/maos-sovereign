@@ -252,7 +252,18 @@ impl LlmRuntimeConfig {
             .models
             .extra
             .into_iter()
-            .filter_map(|raw| to_entry(Some(raw), ModelRole::Reasoning))
+            .filter_map(|raw| {
+                if raw.id.trim().is_empty() || raw.model_path.trim().is_empty() {
+                    tracing::warn!(
+                        id = %raw.id,
+                        model_path = %raw.model_path,
+                        "skipping malformed [[models.extra]] entry: id and model_path are required"
+                    );
+                    None
+                } else {
+                    to_entry(Some(raw), ModelRole::Reasoning)
+                }
+            })
             .collect();
 
         let draft_model_path = parsed

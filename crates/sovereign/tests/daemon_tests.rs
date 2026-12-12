@@ -8,7 +8,7 @@ use sovereign::server::{
     generate_session_token, is_allowed_origin, is_loopback_host, run_daemon, AppState,
     TokenFileGuard,
 };
-use sovereign::services::build_app_services;
+use sovereign::services::{build_app_services, build_gpu_coordinator};
 use sovereign_agent::{AgentLlm, CoordinatorAgentLlm};
 use sovereign_kb::vault::NewUser;
 use sovereign_llm::{
@@ -71,7 +71,7 @@ async fn spawn_test_daemon(
     with_gui: bool,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
     let (tmp, base, token, _state, handle) =
-        spawn_test_daemon_custom(label, with_bots, with_gui, None, None).await;
+        spawn_test_daemon_custom(label, with_bots, with_gui, None, None, None).await;
     (tmp, base, token, handle)
 }
 
@@ -82,7 +82,7 @@ async fn spawn_test_daemon_with_gpu(
     gpu: Option<Arc<GpuCoordinator>>,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
     let (tmp, base, token, _state, handle) =
-        spawn_test_daemon_custom(label, with_bots, with_gui, gpu, None).await;
+        spawn_test_daemon_custom(label, with_bots, with_gui, gpu, None, None).await;
     (tmp, base, token, handle)
 }
 
@@ -92,6 +92,7 @@ async fn spawn_test_daemon_custom(
     with_gui: bool,
     gpu: Option<Arc<GpuCoordinator>>,
     llm_override: Option<Arc<dyn AgentLlm>>,
+    mail_allowed_host_cidrs: Option<&str>,
 ) -> (
     TempDirGuard,
     String,
@@ -143,9 +144,12 @@ system_prompt = "Analyse telemetry."
     }
 
     let cfg_path = tmp.path().join("sovereign.toml");
+    let mail_config = mail_allowed_host_cidrs
+        .map(|cidrs| format!("\n[ring.mail]\nallowed_host_cidrs = {cidrs}\n"))
+        .unwrap_or_default();
     fs::write(
         &cfg_path,
-        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./space data dir\"\nweb_gui_dist = \"./web-gui/dist\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\n",
+        format!("[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./space data dir\"\nweb_gui_dist = \"./web-gui/dist\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\n{mail_config}"),
     )
     .unwrap();
 
@@ -696,7 +700,7 @@ async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
     ]);
 
     let (tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("c4_full_sse", true, false, None, Some(llm)).await;
+        spawn_test_daemon_custom("c4_full_sse", true, false, None, Some(llm), None).await;
     let client = reqwest::Client::new();
 
     // 1. Streaming SSE /api/chat with 2 interactive approvals and 1 .xlsx artifact download
@@ -1528,7 +1532,7 @@ fn token_file_guard_enforces_0600_and_resets_permissive_mode() {
 #[tokio::test]
 async fn kb_ingest_records_started_completed_failed_and_fails_closed_when_audit_fails() {
     let (tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("kb_ingest_audit", false, false, None, None).await;
+        spawn_test_daemon_custom("kb_ingest_audit", false, false, None, None, None).await;
 
     let good_file = tmp.path().join("workspace").join("good.txt");
     let empty_dir = tmp.path().join("workspace").join("empty_dir");
@@ -1616,7 +1620,7 @@ async fn kb_ingest_records_started_completed_failed_and_fails_closed_when_audit_
 #[tokio::test]
 async fn kb_search_respects_optional_scope_filter_via_http() {
     let (_tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("kb_scope_http", false, false, None, None).await;
+        spawn_test_daemon_custom("kb_scope_http", false, false, None, None, None).await;
 
     state
         .kb
@@ -1687,11 +1691,12 @@ async fn kb_search_respects_optional_scope_filter_via_http() {
 
 #[tokio::test]
 async fn post_models_load_switches_to_extra_thinking_model() {
+    let mock_weights = std::env::current_exe().unwrap();
     let registry = ModelRegistry {
         code: Some(ModelEntry {
             id: "qwen2.5-coder-7b".to_owned(),
             role: ModelRole::Code,
-            model_path: PathBuf::from("mock-coder.gguf"),
+            model_path: mock_weights.clone(),
             size_bytes: None,
             sha256: None,
             mmproj_path: None,
@@ -1704,7 +1709,7 @@ async fn post_models_load_switches_to_extra_thinking_model() {
         extra: vec![ModelEntry {
             id: "gemma4:e2b".to_owned(),
             role: ModelRole::Reasoning,
-            model_path: PathBuf::from("mock-gemma4.gguf"),
+            model_path: mock_weights,
             size_bytes: Some(3_502_493_472),
             sha256: None,
             mmproj_path: None,
@@ -1762,7 +1767,7 @@ async fn cw11_agent_routes_allow_non_admin_with_caller_acl() {
     // CW-11 replaces the temporary CW-04 admin-only gate with per-caller ACL:
     // non-admin callers reach chat/ring/approvals; isolation is enforced per caller.
     let (_tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("cw11_agent_acl", false, false, None, None).await;
+        spawn_test_daemon_custom("cw11_agent_acl", false, false, None, None, None).await;
 
     // Non-admin ring_users caller with a known token.
     let user_token = "cw11-ring-user-token";
@@ -1988,5 +1993,73 @@ async fn cw11_agent_routes_allow_non_admin_with_caller_acl() {
     assert_eq!(admin_load.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
     drop(state);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn extra_only_model_config_initializes_gpu_coordinator() {
+    let tmp = TempDirGuard::new("extra_only_model");
+    fs::create_dir_all(tmp.path().join("workspace")).unwrap();
+    fs::write(tmp.path().join("llama-server.exe"), b"placeholder binary").unwrap();
+    let config_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &config_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n[runtime]\nllama_server_bin = \"./llama-server.exe\"\n\n[[models.extra]]\nid = \"gemma4:e2b\"\nrole = \"reasoning\"\nmodel_path = \"./gemma4.gguf\"\nsupports_thinking = true\n",
+    )
+    .unwrap();
+    let cfg = SovereignConfig::load(Some(&config_path), None).unwrap();
+    let llm_config = sovereign_llm::LlmRuntimeConfig::from_toml_file(
+        cfg.config_path.as_deref().unwrap(),
+        Some(&cfg.data_dir),
+    )
+    .unwrap();
+    assert!(llm_config.llama_server_bin.as_ref().unwrap().is_file());
+    assert_eq!(llm_config.registry.extra.len(), 1);
+
+    let services = build_gpu_coordinator(&cfg)
+        .expect("extra-only registry should initialize the GPU coordinator");
+    let models = services.coordinator.configured_models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gemma4:e2b");
+    assert!(models[0].supports_thinking);
+}
+
+#[tokio::test]
+async fn status_exposes_non_loopback_mail_warning_and_omits_default_loopback() {
+    let (_tmp, base, token, _state, handle) = spawn_test_daemon_custom(
+        "mail_non_loopback_warning",
+        false,
+        false,
+        None,
+        None,
+        Some("[\"127.0.0.0/8\", \"::1/128\", \"10.0.0.0/8\"]"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["mail_non_loopback_warning"]
+        .as_str()
+        .is_some_and(|warning| warning.contains("non-loopback")));
+    handle.abort();
+
+    let (_tmp, base, token, handle) = spawn_test_daemon("mail_loopback_default", false, false).await;
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/status"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status.get("mail_non_loopback_warning").is_none());
     handle.abort();
 }

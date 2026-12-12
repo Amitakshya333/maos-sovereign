@@ -32,6 +32,10 @@ pub struct ConfiguredModelInfo {
     pub size_bytes: Option<u64>,
     #[serde(default)]
     pub supports_thinking: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_reason: Option<String>,
 }
 
 struct QueuedJob {
@@ -118,14 +122,29 @@ impl GpuCoordinator {
         self.registry
             .all_entries()
             .into_iter()
-            .map(|entry| ConfiguredModelInfo {
-                id: entry.id.clone(),
-                role: entry.role,
-                has_mmproj: entry.mmproj_path.is_some(),
-                resident: resident_role == Some(entry.role)
-                    && resident_model.as_deref() == Some(entry.id.as_str()),
-                size_bytes: entry.size_bytes,
-                supports_thinking: entry.supports_thinking,
+            .map(|entry| {
+                let missing_reason = if !entry.model_path.is_file() {
+                    Some("Model weights missing on disk".to_owned())
+                } else if entry
+                    .mmproj_path
+                    .as_ref()
+                    .is_some_and(|path| !path.is_file())
+                {
+                    Some("Multimodal projector missing on disk".to_owned())
+                } else {
+                    None
+                };
+                ConfiguredModelInfo {
+                    id: entry.id.clone(),
+                    role: entry.role,
+                    has_mmproj: entry.mmproj_path.is_some(),
+                    resident: resident_role == Some(entry.role)
+                        && resident_model.as_deref() == Some(entry.id.as_str()),
+                    size_bytes: entry.size_bytes,
+                    supports_thinking: entry.supports_thinking,
+                    available: missing_reason.is_none(),
+                    missing_reason,
+                }
             })
             .collect()
     }
@@ -201,6 +220,18 @@ impl GpuCoordinator {
     pub async fn load_model(&self, model_id: &str) -> Result<ConfiguredModelInfo> {
         let trimmed = model_id.trim();
         let entry = self.registry.resolve_by_id(trimmed)?.clone();
+        if !entry.model_path.is_file() {
+            return Err(SovereignError::Unavailable(format!(
+                "Model weights missing on disk at {}",
+                entry.model_path.display()
+            )));
+        }
+        if let Some(path) = entry.mmproj_path.as_ref().filter(|path| !path.is_file()) {
+            return Err(SovereignError::Unavailable(format!(
+                "Multimodal projector missing on disk at {}",
+                path.display()
+            )));
+        }
         let _ = self
             .submit_inner(
                 entry.role,
@@ -223,6 +254,8 @@ impl GpuCoordinator {
                 resident: true,
                 size_bytes: entry.size_bytes,
                 supports_thinking: entry.supports_thinking,
+                available: true,
+                missing_reason: None,
             }))
     }
 
