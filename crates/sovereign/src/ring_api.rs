@@ -38,6 +38,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/threads", get(get_threads))
         .route("/threads/{thread_id}", get(get_thread_detail))
         .route("/threads/{thread_id}/files", get(get_thread_files))
+        .route("/files", get(get_ring_files))
         .route("/telemetry", get(get_telemetry).post(post_telemetry))
         .route("/profile", get(get_profile).put(put_profile))
         .route("/profile/{id}", delete(delete_profile_route))
@@ -756,6 +757,97 @@ async fn get_thread_files(
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct RingFilesQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn get_ring_files(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<Caller>>,
+    Query(query): Query<RingFilesQuery>,
+) -> Response {
+    let caller = match require_caller(caller_ext) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = caller.user_id.clone();
+    let is_admin = caller.is_admin();
+    let threads = match ring.store.list_threads(&user_id, 100) {
+        Ok(t) => t,
+        Err(e) => return ring_err_response(e),
+    };
+    let mut files: Vec<Value> = Vec::new();
+    for thread in &threads {
+        match ring.store.list_thread_docs(&user_id, &thread.thread_id) {
+            Ok(docs) => {
+                for d in docs {
+                    files.push(json!({
+                        "id": d.doc_handle,
+                        "name": d.name,
+                        "kind": d.kind,
+                        "vpath": d.vpath,
+                        "bot_id": "",
+                        "created_at": d.created_at,
+                        "role": d.role,
+                        "artifact_id": Value::Null,
+                        "thread_id": d.thread_id,
+                    }));
+                }
+            }
+            Err(e) => return ring_err_response(e),
+        }
+    }
+    for artifact in state.artifacts.list_for_caller(&user_id, is_admin) {
+        let name = artifact
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&artifact.id)
+            .to_owned();
+        let kind = serde_json::to_value(&artifact.kind)
+            .and_then(|v| match v {
+                Value::String(s) => Ok(s),
+                other => Ok(other.to_string()),
+            })
+            .unwrap_or_else(|_| "file".to_owned());
+        files.push(json!({
+            "id": artifact.id,
+            "name": name,
+            "kind": kind,
+            "vpath": artifact.path,
+            "bot_id": "",
+            "created_at": now_utc_rfc3339(),
+            "role": "produced",
+            "artifact_id": artifact.id,
+            "thread_id": Value::Null,
+        }));
+    }
+    files.sort_by(|a, b| {
+        a.get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .cmp(b.get("id").and_then(|v| v.as_str()).unwrap_or_default())
+    });
+    let total = files.len();
+    let offset = query.offset.unwrap_or(0);
+    let paged: Vec<Value> = match query.limit {
+        Some(l) => {
+            let lim = l.clamp(1, 200);
+            files.into_iter().skip(offset).take(lim).collect()
+        }
+        None => files.into_iter().skip(offset).collect(),
+    };
+    let count = paged.len();
+    Json(json!({ "files": paged, "total": total, "count": count })).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct TelemetryQueryParams {
     q: Option<String>,
     scope: Option<String>,
@@ -1325,7 +1417,8 @@ struct PostRoutineBody {
     #[serde(default = "default_routine_trigger_kind")]
     trigger_kind: String,
     schedule: String,
-    recipe_id: String,
+    #[serde(default)]
+    recipe_id: Option<String>,
     #[serde(default)]
     slots_json: Option<Value>,
     #[serde(default = "default_routine_mode")]
@@ -1454,13 +1547,20 @@ async fn post_routines(
         Ok(l) => l.unwrap_or_default(),
         Err(e) => return ring_err_response(e),
     };
+    let recipe_id = body
+        .recipe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("freeform")
+        .to_owned();
     let inp = CreateRoutineInput {
         user_id: caller.user_id,
         bot_id: body.bot_id,
         title_sentence: body.title_sentence,
         trigger_kind: body.trigger_kind,
         schedule: body.schedule,
-        recipe_id: body.recipe_id,
+        recipe_id,
         slots_json: json_field_or_empty(body.slots_json),
         mode: body.mode,
         watch_query_json: json_field_or_empty(body.watch_query_json),
