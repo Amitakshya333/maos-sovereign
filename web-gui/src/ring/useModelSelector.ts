@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchModels, loadModel } from '../api/client';
-import type { ConfiguredModelInfo, ModelsResponse } from '../types';
-
+import { useOptionalSession } from '../api/sessionStore';
+import type { ConfiguredModelInfo, LoadModelResponse, ModelsResponse } from '../types';
 const MODEL_PREF_KEY = 'maos:composer:model-id';
 const THINK_PREF_KEY = 'maos:composer:enable-thinking';
 const PREF_EVENT = 'maos:composer-model-pref';
@@ -38,28 +38,55 @@ function writePrefs(modelId: string | null, thinking: boolean): void {
 }
 
 export function useModelSelector(externalModelsData?: ModelsResponse | null) {
+  const session = useOptionalSession();
+  const sessionModelsData = session?.modelsData ?? null;
+  const sessionRefreshModels = session?.refreshModels;
+  const sessionApplyLoadedModel = session?.applyLoadedModel;
   const [internalModels, setInternalModels] = useState<ModelsResponse | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(() => readStoredModel());
   const [enableThinking, setEnableThinking] = useState<boolean>(() => readStoredThinking());
   const [loadingModelId, setLoadingModelId] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
 
-  const modelsResp = externalModelsData ?? internalModels;
+  const modelsResp = sessionModelsData ?? externalModelsData ?? internalModels;
   const models: ConfiguredModelInfo[] = modelsResp?.models ?? [];
   const modelResident = modelsResp?.model_resident ?? null;
 
-  const refreshModels = useCallback(async () => {
+  const refreshModels = useCallback(async (): Promise<ModelsResponse | null> => {
     try {
-      const next = await fetchModels();
+      const next = sessionRefreshModels ? await sessionRefreshModels() : await fetchModels();
       setInternalModels(next);
       return next;
     } catch {
       return null;
     }
-  }, []);
+  }, [sessionRefreshModels]);
+
+  const applyLoadedLocal = useCallback(
+    (loaded: LoadModelResponse) => {
+      if (sessionApplyLoadedModel) {
+        sessionApplyLoadedModel(loaded);
+        return;
+      }
+      setInternalModels((prev) =>
+        prev
+          ? {
+              ...prev,
+              model_resident: loaded.model_resident,
+              model_role: loaded.model_role,
+              models: prev.models.map((m) => ({
+                ...m,
+                resident: m.id === loaded.model_resident,
+              })),
+            }
+          : prev,
+      );
+    },
+    [sessionApplyLoadedModel],
+  );
 
   useEffect(() => {
-    if (externalModelsData === undefined) {
+    if (externalModelsData === undefined && !sessionRefreshModels) {
       void refreshModels();
       const id = window.setInterval(() => {
         void refreshModels();
@@ -67,7 +94,7 @@ export function useModelSelector(externalModelsData?: ModelsResponse | null) {
       return () => window.clearInterval(id);
     }
     return undefined;
-  }, [externalModelsData, refreshModels]);
+  }, [externalModelsData, sessionRefreshModels, refreshModels]);
 
   useEffect(() => {
     const onSync = (ev: Event) => {
@@ -93,72 +120,90 @@ export function useModelSelector(externalModelsData?: ModelsResponse | null) {
   const selectModel = useCallback(
     async (modelId: string | null) => {
       setModelError(null);
+      const prevSelected = selectedModelId;
+      const prevThinking = enableThinking;
       const targetEntry = modelId ? models.find((m) => m.id === modelId) ?? null : null;
+      if (modelId && targetEntry?.available === false) {
+        setModelError(targetEntry.missing_reason || 'This model file is missing on disk.');
+        return;
+      }
       const nextThinking = targetEntry?.supports_thinking ? enableThinking : false;
-      setSelectedModelId(modelId);
-      setEnableThinking(nextThinking);
-      writePrefs(modelId, nextThinking);
-
-      if (modelId) {
-        setLoadingModelId(modelId);
-        try {
-          const loaded = await loadModel(modelId);
-          setInternalModels((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  model_resident: loaded.model_resident,
-                  model_role: loaded.model_role,
-                  models: prev.models.map((m) => ({
-                    ...m,
-                    resident: m.id === loaded.model_resident,
-                  })),
-                }
-              : prev,
-          );
-          await refreshModels();
-        } catch (err) {
-          setModelError(err instanceof Error ? err.message : 'Failed loading model');
-        } finally {
-          setLoadingModelId(null);
-        }
+      if (!modelId) {
+        setSelectedModelId(null);
+        setEnableThinking(false);
+        writePrefs(null, false);
+        return;
+      }
+      setLoadingModelId(modelId);
+      try {
+        const loaded = await loadModel(modelId);
+        setSelectedModelId(modelId);
+        setEnableThinking(nextThinking);
+        writePrefs(modelId, nextThinking);
+        applyLoadedLocal(loaded);
+        await refreshModels();
+      } catch (err) {
+        setSelectedModelId(prevSelected);
+        setEnableThinking(prevThinking);
+        writePrefs(prevSelected, prevThinking);
+        setModelError(err instanceof Error ? err.message : 'Failed loading model');
+        void refreshModels();
+      } finally {
+        setLoadingModelId(null);
       }
     },
-    [enableThinking, models, refreshModels],
+    [enableThinking, models, refreshModels, selectedModelId, applyLoadedLocal],
   );
 
   const toggleThinking = useCallback(async () => {
     setModelError(null);
     const thinkingCapable = models.find((m) => m.supports_thinking);
-    if (!thinkingCapable) return;
+    if (!thinkingCapable) {
+      setModelError('Requires a thinking-capable local model (e.g. Gemma 4).');
+      return;
+    }
+    const prevSelected = selectedModelId;
+    const prevThinking = enableThinking;
+
+    if (enableThinking) {
+      setEnableThinking(false);
+      writePrefs(selectedModelId, false);
+      return;
+    }
 
     const current = selectedModelId
       ? models.find((m) => m.id === selectedModelId) ?? null
       : models.find((m) => m.resident) ?? models[0] ?? null;
 
-    if (!enableThinking) {
-      if (!current?.supports_thinking) {
-        setSelectedModelId(thinkingCapable.id);
-        setEnableThinking(true);
-        writePrefs(thinkingCapable.id, true);
-        setLoadingModelId(thinkingCapable.id);
-        try {
-          await loadModel(thinkingCapable.id);
-          await refreshModels();
-        } catch (err) {
-          setModelError(err instanceof Error ? err.message : 'Failed loading thinking model');
-        } finally {
-          setLoadingModelId(null);
-        }
-      } else {
-        setEnableThinking(true);
-        writePrefs(selectedModelId, true);
-      }
-    } else {
-      setEnableThinking(false);
-      writePrefs(selectedModelId, false);
+    if (current?.supports_thinking && current.resident) {
+      setEnableThinking(true);
+      writePrefs(selectedModelId, true);
+      return;
     }
-  }, [enableThinking, models, refreshModels, selectedModelId]);
+
+    const target = current?.supports_thinking ? current : thinkingCapable;
+    if (target.available === false) {
+      setModelError(target.missing_reason || 'This model file is missing on disk.');
+      return;
+    }
+    setLoadingModelId(target.id);
+    try {
+      const loaded = await loadModel(target.id);
+      setSelectedModelId(target.id);
+      setEnableThinking(true);
+      writePrefs(target.id, true);
+      applyLoadedLocal(loaded);
+      await refreshModels();
+    } catch (err) {
+      setSelectedModelId(prevSelected);
+      setEnableThinking(prevThinking);
+      writePrefs(prevSelected, prevThinking);
+      setModelError(err instanceof Error ? err.message : 'Failed loading thinking model');
+      void refreshModels();
+    } finally {
+      setLoadingModelId(null);
+    }
+  }, [enableThinking, models, refreshModels, selectedModelId, applyLoadedLocal]);
 
   return {
     models,
@@ -172,3 +217,4 @@ export function useModelSelector(externalModelsData?: ModelsResponse | null) {
     refreshModels,
   };
 }
+

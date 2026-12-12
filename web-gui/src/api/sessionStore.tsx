@@ -26,6 +26,7 @@ import type {
   HealthResponse,
   KbStatus,
   LiveSessionRun,
+  LoadModelResponse,
   ModelsResponse,
   NetmonSnapshot,
   SessionEventEntry,
@@ -166,6 +167,7 @@ interface SessionContextValue {
   refreshAudit: () => Promise<AuditEvent[]>;
   refreshArtifacts: () => Promise<ArtifactItem[]>;
   refreshModels: () => Promise<ModelsResponse | null>;
+  applyLoadedModel: (resp: LoadModelResponse) => void;
   refreshNetmon: () => Promise<NetmonSnapshot | null>;
   refreshApprovals: () => Promise<ApprovalItem[]>;
 }
@@ -384,6 +386,24 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       throw err;
     }
   }, [handlePossible401]);
+
+  const applyLoadedModel = useCallback((resp: LoadModelResponse) => {
+    setModelsData((prev) =>
+      prev
+        ? {
+            ...prev,
+            model_resident: resp.model_resident,
+            model_role: resp.model_role,
+            models: prev.models.map((m) =>
+              m.id === resp.model.id
+                ? { ...m, ...resp.model, resident: m.id === resp.model_resident }
+                : { ...m, resident: m.id === resp.model_resident },
+            ),
+          }
+        : prev,
+    );
+    setModelsError(null);
+  }, []);
 
   const refreshNetmon = useCallback(async (): Promise<NetmonSnapshot | null> => {
     try {
@@ -927,6 +947,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshAudit,
         refreshArtifacts,
         refreshModels,
+        applyLoadedModel,
         refreshNetmon,
         refreshApprovals,
       }}
@@ -940,4 +961,8 @@ export function useSession(): SessionContextValue {
   const ctx = useContext(SessionContext);
   if (!ctx) throw new Error('useSession must be used inside SessionProvider');
   return ctx;
+}
+
+export function useOptionalSession(): SessionContextValue | null {
+  return useContext(SessionContext);
 }
