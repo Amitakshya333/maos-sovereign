@@ -4,8 +4,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, PaperclipIcon, RefreshIcon, SendArrowIcon } from '../components/icons';
 import { useSession } from '../api/sessionStore';
 import { getApprovalButtonModel, resolveCardLifecycleStatus } from './ApprovalCard';
+import { ComposerModelControls } from '../components/ComposerModelControls';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime, type CoworkerProfile } from './coworkerHelpers';
+import { useModelSelector } from './useModelSelector';
 import {
   getDiscoveryStatus,
   getInboxBrief,
@@ -333,6 +335,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
     return m;
   }, [roster]);
   const selectedCoworker = coworkerById.get(selectedBotId) ?? roster[0];
+  const modelSel = useModelSelector();
 
   const loadAll = useCallback(async () => {
     setErrorMsg(null);
@@ -411,6 +414,8 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
         prompt: text,
         bot_id: selectedCoworker.id,
         client: 'gui',
+        model_id: modelSel.selectedModelId ?? undefined,
+        enable_thinking: modelSel.enableThinking,
       });
       const optimistic: InboxItemPayload = {
         item_id: `inb_live_${started.run_id}`,
@@ -553,6 +558,20 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
               )}
             </div>
 
+            {modelSel.models.length > 0 && (
+              <ComposerModelControls
+                models={modelSel.models}
+                modelResident={modelSel.modelResident}
+                selectedModelId={modelSel.selectedModelId}
+                loadingModelId={modelSel.loadingModelId}
+                enableThinking={modelSel.enableThinking}
+                onSelectModel={(id) => void modelSel.selectModel(id)}
+                onToggleThinking={() => void modelSel.toggleThinking()}
+                disabled={submitting}
+                modelError={modelSel.modelError}
+              />
+            )}
+
             <input
               type="text"
               className="cw-inbox-composer-input"
@@ -633,6 +652,8 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
                             setBriefPersistNote(
                               'Saved on this device only — daemon brief storage is unavailable.',
                             );
+                          } else {
+                            setBriefPersistNote(null);
                           }
                         })
                         .catch((err: unknown) => {

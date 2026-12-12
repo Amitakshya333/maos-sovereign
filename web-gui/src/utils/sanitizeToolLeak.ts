@@ -70,6 +70,13 @@ export function sanitizeToolLeak(text: string): string {
   let out = text.replace(/```[^\n`]*\n([\s\S]*?)```/g, (whole, body: string) =>
     isToolObject(body) ? NOTE : whole,
   );
+  // Mask remaining fenced code blocks so the bare-span scan below can never
+  // mangle legitimate JSON/object literals inside prose code fences.
+  const fences: string[] = [];
+  out = out.replace(/```[^\n`]*\n[\s\S]*?```/g, (whole) => {
+    fences.push(whole);
+    return `\u0000FENCE${fences.length - 1}\u0000`;
+  });
   const spans = balancedSpans(out);
   for (let i = spans.length - 1; i >= 0; i--) {
     const [s, e] = spans[i];
@@ -77,5 +84,8 @@ export function sanitizeToolLeak(text: string): string {
       out = out.slice(0, s) + NOTE + out.slice(e);
     }
   }
+  fences.forEach((fence, i) => {
+    out = out.replace(`\u0000FENCE${i}\u0000`, () => fence);
+  });
   return out.replace(/\n{3,}/g, '\n\n');
 }
