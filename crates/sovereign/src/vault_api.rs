@@ -53,7 +53,7 @@ pub fn router() -> Router<AppState> {
         .route("/vault/graph", get(vault_graph))
         .route("/vault/calendar", get(vault_calendar))
         .route("/vault/search", get(vault_search))
-        .route("/inbox/brief", get(inbox_brief))
+        .route("/inbox/brief", get(inbox_brief).put(inbox_brief_put))
 }
 
 /// Admin gate for vault/discovery mutations (CONTRACTS 5 exact message).
@@ -1169,6 +1169,76 @@ struct BriefQuery {
     date: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedBriefBullet {
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    ref_: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedBriefSection {
+    title: String,
+    #[serde(default)]
+    bullets: Vec<SavedBriefBullet>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PutBriefBody {
+    #[serde(default)]
+    date: Option<String>,
+    sections: Vec<SavedBriefSection>,
+}
+
+fn validate_ymd_date(raw: &str) -> Result<String, Response> {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid_date: '{trimmed}' must match YYYY-MM-DD"),
+        )
+    };
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return Err(invalid());
+    }
+    let Ok(y) = trimmed[0..4].parse::<u32>() else {
+        return Err(invalid());
+    };
+    let Ok(m) = trimmed[5..7].parse::<u32>() else {
+        return Err(invalid());
+    };
+    let Ok(d) = trimmed[8..10].parse::<u32>() else {
+        return Err(invalid());
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if (1..=max_d).contains(&d) {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(invalid())
+    }
+}
+
+fn inbox_brief_file_path(data_dir: &Path, user_id: &str, date: &str) -> std::path::PathBuf {
+    use std::fmt::Write;
+    let mut user_hex = String::with_capacity(user_id.len() * 2);
+    for b in user_id.as_bytes() {
+        let _ = write!(&mut user_hex, "{b:02x}");
+    }
+    data_dir
+        .join("inbox_briefs")
+        .join(format!("{user_hex}_{date}.json"))
+}
+
 /// Deterministic daily brief, cached per caller + date (built without any
 /// LLM call; the digest run clears the cache).
 async fn inbox_brief(
@@ -1182,18 +1252,35 @@ async fn inbox_brief(
             "unavailable: vault disabled",
         );
     };
-    let date = clean_opt(&query.date).unwrap_or_else(local_today_ymd);
+    let raw_date = clean_opt(&query.date).unwrap_or_else(local_today_ymd);
+    let date = match validate_ymd_date(&raw_date) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
     let key = format!("{}|{date}", caller.user_id);
     if let Ok(cached) = state.brief_cache.lock() {
         if let Some(hit) = cached.get(&key) {
             return Json(hit.clone()).into_response();
         }
     }
+    let saved_path = inbox_brief_file_path(&state.config.data_dir, &caller.user_id, &date);
     let cache = state.brief_cache.clone();
-    let res = tokio::task::spawn_blocking(move || build_brief(&vault, &caller, &date)).await;
+    let res = tokio::task::spawn_blocking(move || -> sovereign_types::Result<serde_json::Value> {
+        if let Ok(bytes) = std::fs::read(&saved_path) {
+            if let Ok(mut saved) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(obj) = saved.as_object_mut() {
+                    obj.insert("date".to_owned(), serde_json::Value::String(date.clone()));
+                    obj.insert("llm_used".to_owned(), serde_json::Value::Bool(false));
+                }
+                return Ok(saved);
+            }
+        }
+        let brief = build_brief(&vault, &caller, &date)?;
+        Ok(serde_json::to_value(&brief).unwrap_or(serde_json::Value::Null))
+    })
+    .await;
     match res {
-        Ok(Ok(brief)) => {
-            let value = serde_json::to_value(&brief).unwrap_or(serde_json::Value::Null);
+        Ok(Ok(value)) => {
             if let Ok(mut cached) = cache.lock() {
                 cached.insert(key, value.clone());
             }
@@ -1202,4 +1289,85 @@ async fn inbox_brief(
         Ok(Err(err)) => vault_err(err),
         Err(err) => blocking_failed("inbox brief task", err),
     }
+}
+
+/// Save caller-edited daily brief JSON under `data_dir/inbox_briefs` (X-05, zero LLM calls).
+async fn inbox_brief_put(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<BriefQuery>,
+    Json(body): Json<PutBriefBody>,
+) -> Response {
+    if vault_handle(&state).is_none() {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable: vault disabled",
+        );
+    }
+    let query_date = match clean_opt(&query.date) {
+        Some(raw) => match validate_ymd_date(&raw) {
+            Ok(d) => Some(d),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let body_date = match clean_opt(&body.date) {
+        Some(raw) => match validate_ymd_date(&raw) {
+            Ok(d) => Some(d),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let date = match (query_date, body_date) {
+        (Some(qd), Some(bd)) if qd != bd => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("date_mismatch: query date '{qd}' != body date '{bd}'"),
+            );
+        }
+        (Some(d), _) | (_, Some(d)) => d,
+        (None, None) => local_today_ymd(),
+    };
+
+    let payload = serde_json::json!({
+        "date": date,
+        "llm_used": false,
+        "sections": body.sections,
+    });
+    let serialized = match serde_json::to_vec_pretty(&payload) {
+        Ok(b) => b,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("brief serialize failed: {err}"),
+            );
+        }
+    };
+    let target = inbox_brief_file_path(&state.config.data_dir, &caller.user_id, &date);
+    match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = target.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp, serialized)?;
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("save inbox brief failed: {err}"),
+            );
+        }
+        Err(err) => return blocking_failed("save inbox brief task", err),
+    }
+
+    let key = format!("{}|{date}", caller.user_id);
+    if let Ok(mut cached) = state.brief_cache.lock() {
+        cached.insert(key, payload.clone());
+    }
+    Json(payload).into_response()
 }

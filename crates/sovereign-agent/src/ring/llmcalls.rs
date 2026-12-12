@@ -1339,7 +1339,7 @@ pub async fn plan_child_with_budget(
 
     let tools_desc = format_plan_catalogue(&enum_vals, &[]);
     let ctx_text = if inputs_summary.trim().is_empty() {
-        "No file handles are attached yet — NEVER use cannot_do for local files. Step 1 MUST call search_files on a single folder root (downloads:/, documents:/, or desktop:/) to get file handles (f1, f2, ...), then subsequent steps read or extract from those handles."
+        "No file handles are attached yet. If the task names or needs local files and search_files is available, call search_files on a folder root (workspace:/, downloads:/, documents:/, or desktop:/) first instead of inventing filenames. If the task is conceptual or no matching files exist, use cannot_do rather than guessing paths."
     } else {
         inputs_summary
     };
