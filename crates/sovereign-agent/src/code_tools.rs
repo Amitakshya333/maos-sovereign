@@ -3,6 +3,7 @@ use crate::loop_runner::AgentAuditSink;
 use crate::paths::{
     canonicalize_best_effort, relative_display_path, resolve_confined_dir_with_deny,
     resolve_confined_read_with_deny, resolve_confined_write_with_deny,
+    validate_confined_write_with_deny,
 };
 use crate::ring::mail::wrap_evidence;
 use serde::Serialize;
@@ -317,23 +318,27 @@ fn should_skip_walk_dir(name: &str) -> bool {
     matches!(name, ".git" | "target" | "node_modules")
 }
 
-fn exec_code_list(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolResult {
-    let raw_path = args
-        .get("path")
-        .and_then(Value::as_str)
+/// Confined directory listing shared between `code_list` and `GET /api/code/sessions/{id}/files`.
+#[derive(Debug, Clone)]
+pub struct CodeListOutput {
+    pub path: String,
+    pub entries: Vec<String>,
+    pub truncated: bool,
+}
+
+/// List confined entries under `repo_root` (excluding symlinks, `deny_roots`, `.git`, `target`, `node_modules`).
+pub fn list_code_entries(
+    repo_root: &Path,
+    deny: &[PathBuf],
+    rel_dir: Option<&str>,
+    depth: usize,
+) -> sovereign_types::Result<CodeListOutput> {
+    let raw_path = rel_dir
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(".");
-    let depth = args
-        .get("depth")
-        .and_then(Value::as_u64)
-        .unwrap_or(2)
-        .clamp(1, 3) as usize;
-
-    let target_dir = match resolve_confined_dir_with_deny(repo_root, deny, raw_path) {
-        Ok(p) => p,
-        Err(e) => return map_path_err(e),
-    };
+    let depth = depth.clamp(1, 3);
+    let target_dir = resolve_confined_dir_with_deny(repo_root, deny, raw_path)?;
 
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -348,19 +353,34 @@ fn exec_code_list(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolR
     );
     entries.sort();
 
-    let mut body = entries.join("\n");
-    if truncated {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str("... [truncated]");
-    }
+    Ok(CodeListOutput {
+        path: raw_path.to_owned(),
+        entries,
+        truncated,
+    })
+}
+
+fn exec_code_list(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolResult {
+    let depth = args
+        .get("depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(2) as usize;
+    let listed = match list_code_entries(
+        repo_root,
+        deny,
+        args.get("path").and_then(Value::as_str),
+        depth,
+    ) {
+        Ok(l) => l,
+        Err(e) => return map_path_err(e),
+    };
+
     let payload = json!({
         "ok": true,
-        "path": raw_path,
-        "count": entries.len(),
-        "entries": entries,
-        "truncated": truncated,
+        "path": listed.path,
+        "count": listed.entries.len(),
+        "entries": listed.entries,
+        "truncated": listed.truncated,
     })
     .to_string();
     let bounded = clip_utf8_bytes(&payload, MAX_CODE_TOOL_OUTPUT_BYTES);
@@ -368,7 +388,7 @@ fn exec_code_list(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolR
     CodeToolResult {
         ok: true,
         output: bounded,
-        summary: format!("listed {} entries under {raw_path}", entries.len()),
+        summary: format!("listed {} entries under {}", listed.entries.len(), listed.path),
         bytes,
         cancelled: false,
     }
@@ -724,21 +744,18 @@ async fn exec_code_edit(
         .get("create")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let whole_file = call
-        .arguments
-        .get("whole_file")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if create && whole_file {
-        return tool_err_json(
-            "invalid_args",
-            "cannot combine create=true with whole_file=true",
-        );
-    }
+    // CM-10: create=true accepts redundant whole_file=true without error.
+    let whole_file = !create
+        && call
+            .arguments
+            .get("whole_file")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-    let (target_path, rel_path, old_bytes, old_sha256, updated_text, start_line, end_line) =
+    let (mut target_path, rel_path, old_bytes, old_sha256, updated_text, start_line, end_line) =
         if create {
-            let target = match resolve_confined_write_with_deny(ctx.repo_root, deny, raw_path) {
+            // CM-08: validate confinement & parents read-only before approval; mkdir happens after Allowed.
+            let target = match validate_confined_write_with_deny(ctx.repo_root, deny, raw_path) {
                 Ok(p) => p,
                 Err(e) => return map_path_err(e),
             };
@@ -944,6 +961,22 @@ async fn exec_code_edit(
     }
 
     if create {
+        target_path = match resolve_confined_write_with_deny(ctx.repo_root, deny, raw_path) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = ctx.audit.record_event(json!({
+                    "kind": "code_tool",
+                    "phase": "result",
+                    "tool": "code_edit",
+                    "run_id": ctx.turn_id,
+                    "session_id": ctx.session_id,
+                    "path": rel_path,
+                    "approval_id": approval_id,
+                    "outcome": "error",
+                }));
+                return map_path_err(e);
+            }
+        };
         let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1473,24 +1506,6 @@ mod tests {
         assert!(err_res.output.contains("invalid_args"));
         assert!(err_res.output.contains("end_line is required"));
         assert_eq!(approvals.pending_count(), 0);
-
-        let combo_res = execute_code_tool(
-            &mut ctx,
-            &ToolCall {
-                id: "e2".into(),
-                name: "code_edit".into(),
-                arguments: json!({
-                    "path": "src/new.rs",
-                    "new_text": "pub fn n() {}\n",
-                    "create": true,
-                    "whole_file": true
-                }),
-            },
-        )
-        .await;
-        assert!(!combo_res.ok);
-        assert!(combo_res.output.contains("invalid_args"));
-        assert!(combo_res.output.contains("cannot combine create=true with whole_file=true"));
     }
 
     #[tokio::test]
@@ -1639,5 +1654,90 @@ mod tests {
         );
         assert_eq!(summary["whole_file"], true);
         assert!(summary.get("new_text").is_none());
+    }
+
+    #[tokio::test]
+    async fn cm08_denied_create_nested_path_leaves_no_directories_and_cm10_allows_create_whole_file() {
+        let tmp = TempDirGuard::new("cm08_cm10");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let approvals = Arc::new(ApprovalHub::new());
+        let audit = TestAudit::new();
+        let cancel = CancelSignal::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut session_reads = SessionReads::new();
+
+        let approvals_bg = Arc::clone(&approvals);
+        let responder = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Some(ev) = rx.recv().await {
+                if let CodeEvent::ApprovalRequired { approval_id, .. } = ev {
+                    let allow = idx > 0;
+                    idx += 1;
+                    approvals_bg.resolve(&approval_id, allow).unwrap();
+                    if allow {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut ctx = CodeToolExecCtx {
+            repo_root: &repo,
+            deny_roots: &[],
+            approvals: &approvals,
+            audit: &audit,
+            cancel: &cancel,
+            tx: &tx,
+            session_id: "s_cm08",
+            turn_id: "t_cm08",
+            owner_user_id: None,
+            approval_timeout: Duration::from_secs(5),
+            session_reads: &mut session_reads,
+        };
+
+        // CM-08: Denied create=true under nested nonexistent dir must leave zero dirs created.
+        let denied_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "c_deny".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "nested/sub/denied.rs",
+                    "new_text": "pub fn nope() {}\n",
+                    "create": true
+                }),
+            },
+        )
+        .await;
+        assert!(!denied_res.ok);
+        assert!(denied_res.output.contains("denied"));
+        assert!(
+            !repo.join("nested").exists(),
+            "CM-08: denied create must not leave nested parent dirs on disk"
+        );
+
+        // CM-10 + CM-08: create=true + redundant whole_file=true succeeds after approval and creates parents.
+        let ok_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "c_ok".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "nested/sub/ok.rs",
+                    "new_text": "pub fn ok() {}\n",
+                    "create": true,
+                    "whole_file": true
+                }),
+            },
+        )
+        .await;
+        assert!(ok_res.ok, "CM-10 expected ok, got: {}", ok_res.output);
+        assert_eq!(
+            fs::read_to_string(repo.join("nested/sub/ok.rs")).unwrap(),
+            "pub fn ok() {}\n"
+        );
+        let _ = responder.await;
     }
 }

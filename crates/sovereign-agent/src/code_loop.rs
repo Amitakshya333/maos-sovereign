@@ -33,6 +33,8 @@ Rules:\n\
 pub struct CodeSessionState {
     pub history: Vec<ChatMessage>,
     pub session_reads: SessionReads,
+    pub model_id: Option<String>,
+    pub enable_thinking: bool,
 }
 
 pub struct CodeTurnCtx<'a> {
@@ -49,6 +51,22 @@ pub struct CodeTurnCtx<'a> {
     pub code_context_window: usize,
     pub approval_timeout: Duration,
     pub session: &'a mut CodeSessionState,
+}
+
+/// Preserve strict User/Assistant turn alternation for `--jinja` templates before pushing a User nudge.
+fn push_assistant_then_user_nudge(
+    messages: &mut Vec<ChatMessage>,
+    assistant_text: &str,
+    placeholder: &str,
+    nudge: impl Into<String>,
+) {
+    let reply = if assistant_text.trim().is_empty() {
+        placeholder.to_owned()
+    } else {
+        assistant_text.to_owned()
+    };
+    messages.push(ChatMessage::new(ChatRole::Assistant, reply));
+    messages.push(ChatMessage::new(ChatRole::User, nudge));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,7 +173,7 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
             tools: tools.clone(),
             json_schema: None,
             timeout_ms: Some(120_000),
-            enable_thinking: Some(false),
+            enable_thinking: Some(ctx.session.enable_thinking),
         };
 
         let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
@@ -191,7 +209,7 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
 
         let completion_fut = ctx.llm.stream_complete_for_model(
             ModelRole::Code,
-            None,
+            ctx.session.model_id.as_deref(),
             JobPriority::Interactive,
             prompt_messages,
             opts,
@@ -234,12 +252,14 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
                     && msg.contains("invalid JSON arguments for tool")
                 {
                     malformed_tool_retry_used = true;
-                    messages.push(ChatMessage::new(
-                        ChatRole::User,
+                    push_assistant_then_user_nudge(
+                        &mut messages,
+                        "",
+                        "[Malformed tool call]",
                         format!(
                             "Your previous tool call failed because the streamed JSON arguments were malformed or truncated ({msg}). Retry with valid, complete JSON arguments (for large files, use start_line and end_line)."
                         ),
-                    ));
+                    );
                     continue;
                 }
                 let _ = ctx
@@ -281,7 +301,9 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
             .iter()
             .any(|phrase| lower.contains(phrase));
             if prose_nudges < MAX_PROSE_NUDGES && total_prose_nudges < MAX_TOTAL_PROSE_NUDGES {
-                if dirty_since_run && (prompt_wants_tests || (edit_succeeded && has_cargo_toml)) {
+                let nudge_msg: Option<String> = if dirty_since_run
+                    && (prompt_wants_tests || (edit_succeeded && has_cargo_toml))
+                {
                     prose_nudges += 1;
                     total_prose_nudges += 1;
                     last_tool_failed = false;
@@ -291,23 +313,18 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
                     } else {
                         "[\"cargo\", \"check\", \"--offline\"]"
                     };
-                    messages.push(ChatMessage::new(
-                        ChatRole::User,
-                        format!(
-                            "You edited the file, but you have not run cargo test since that edit. Output ONLY a code_run tool call with {verify_cmd} now (zero prose or markdown) to verify it compiles/passes, and fix any failures reported."
-                        ),
-                    ));
-                    continue;
+                    Some(format!(
+                        "You edited the file, but you have not run cargo test since that edit. Output ONLY a code_run tool call with {verify_cmd} now (zero prose or markdown) to verify it compiles/passes, and fix any failures reported."
+                    ))
                 } else if has_cargo_toml && prompt_wants_tests && !run_executed {
                     prose_nudges += 1;
                     total_prose_nudges += 1;
                     last_tool_failed = false;
                     last_failed_stale_read = false;
-                    messages.push(ChatMessage::new(
-                        ChatRole::User,
-                        "You have not executed tests yet. Do NOT claim tests pass or fail from reading alone—output ONLY a code_run tool call with [\"cargo\", \"test\", \"--offline\"] right now to observe the real output.",
-                    ));
-                    continue;
+                    Some(
+                        "You have not executed tests yet. Do NOT claim tests pass or fail from reading alone—output ONLY a code_run tool call with [\"cargo\", \"test\", \"--offline\"] right now to observe the real output."
+                            .to_owned(),
+                    )
                 } else if last_tool_failed
                     || (last_run_failed && !edit_succeeded && has_cargo_toml)
                 {
@@ -325,17 +342,15 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
                     };
                     last_tool_failed = false;
                     last_failed_stale_read = false;
-                    messages.push(ChatMessage::new(ChatRole::User, nudge_msg));
-                    continue;
+                    Some(nudge_msg.to_owned())
                 } else if resp.content.contains("```") && !edit_succeeded && prompt_wants_edit {
                     prose_nudges += 1;
                     total_prose_nudges += 1;
                     last_tool_failed = false;
-                    messages.push(ChatMessage::new(
-                        ChatRole::User,
-                        "You wrote a code block in chat instead of editing the file. Do NOT write prose or markdown fences. Output ONLY a code_edit tool call with path, create=true (if new) or whole_file=true/start_line+end_line, and new_text (no line numbers).",
-                    ));
-                    continue;
+                    Some(
+                        "You wrote a code block in chat instead of editing the file. Do NOT write prose or markdown fences. Output ONLY a code_edit tool call with path, create=true (if new) or whole_file=true/start_line+end_line, and new_text (no line numbers)."
+                            .to_owned(),
+                    )
                 } else if !edit_succeeded && (prose_wants_tool || resp.content.trim().is_empty()) {
                     prose_nudges += 1;
                     total_prose_nudges += 1;
@@ -345,7 +360,17 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
                         "Do not narrate planned checks—output ONLY a code_read, code_search, or code_list tool call directly to inspect the workspace, then answer concisely."
                     };
                     last_tool_failed = false;
-                    messages.push(ChatMessage::new(ChatRole::User, nudge_msg));
+                    Some(nudge_msg.to_owned())
+                } else {
+                    None
+                };
+                if let Some(nudge) = nudge_msg {
+                    push_assistant_then_user_nudge(
+                        &mut messages,
+                        &resp.content,
+                        "[No assistant text]",
+                        nudge,
+                    );
                     continue;
                 }
             }
@@ -465,10 +490,15 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
                         bytes: REDIRECT_MSG.len(),
                     })
                     .await;
-                messages.pop();
-                messages.push(ChatMessage::new(ChatRole::User, REDIRECT_MSG));
+                let popped = messages.pop();
+                let prev_text = popped.as_ref().map(|m| m.content.as_str()).unwrap_or("");
+                push_assistant_then_user_nudge(
+                    &mut messages,
+                    prev_text,
+                    "[Skipped duplicate code_run]",
+                    REDIRECT_MSG,
+                );
                 last_tool_failed = true;
-                total_tool_calls += 1;
                 continue;
             }
 
@@ -1752,7 +1782,8 @@ mod tests {
         let events = events_rx.await.unwrap();
 
         assert_eq!(outcome.status, "ok");
-        assert_eq!(outcome.tool_calls, 4);
+        // CM-06: skipped duplicate code_run redirect does not increment tool_calls (3 real calls: run, read, edit).
+        assert_eq!(outcome.tool_calls, 3);
         assert_eq!(fs::read_to_string(&target).unwrap(), "pub fn v() -> i32 { 2 }\n");
         // Only 1 code.run approval and 1 code.edit approval should have occurred (duplicate run skipped).
         let run_approvals = events
@@ -1928,5 +1959,65 @@ mod tests {
         assert!(session.history.iter().any(|m| {
             m.role == ChatRole::User && m.content.contains("You have not executed tests yet.")
         }));
+    }
+
+    #[tokio::test]
+    async fn cm07_nudges_preserve_user_assistant_turn_alternation() {
+        let dir = TempDirGuard::new("cm07_alt");
+        let llm = test_coordinator(vec![
+            CompletionResponse {
+                content: "Let's inspect src/lib.rs first.".into(),
+                tool_calls: Vec::new(),
+                model: "test-code".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+            CompletionResponse {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                model: "test-code".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+            CompletionResponse {
+                content: "Done.".into(),
+                tool_calls: Vec::new(),
+                model: "test-code".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+        ]);
+        let approvals = Arc::new(ApprovalHub::new());
+        let (tx, _rx) = mpsc::channel(32);
+        let audit = NoopAudit::new();
+        let mut session = CodeSessionState::default();
+        let outcome = run_code_turn(
+            CodeTurnCtx {
+                llm,
+                repo_root: dir.path().to_path_buf(),
+                deny_roots: Vec::new(),
+                approvals,
+                audit: &audit,
+                cancel: CancelSignal::new(),
+                tx,
+                session_id: "cs_cm07".into(),
+                turn_id: "turn_cm07".into(),
+                owner_user_id: None,
+                code_context_window: 16_384,
+                approval_timeout: Duration::from_secs(5),
+                session: &mut session,
+            },
+            "Inspect the workspace.",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.status, "ok");
+        for pair in session.history.windows(2) {
+            assert!(
+                !(pair[0].role == ChatRole::User && pair[1].role == ChatRole::User),
+                "consecutive User turns break --jinja alternation: {pair:?}"
+            );
+        }
     }
 }

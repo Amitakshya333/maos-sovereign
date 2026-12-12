@@ -10,6 +10,8 @@ use axum::{Extension, Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sovereign_agent::code_tools::list_code_entries;
+use sovereign_agent::ring::now_utc_rfc3339;
 use sovereign_agent::{
     effective_deny_roots, resolve_confined_dir_with_deny, run_code_turn, AgentAuditSink,
     CancelSignal, CodeEvent, CodeSessionState, CodeTurnCtx,
@@ -46,6 +48,7 @@ struct CodeSessionEntry {
     session_id: String,
     repo_root: PathBuf,
     owner_user_id: String,
+    created_at: String,
     state: Arc<TokioMutex<CodeSessionState>>,
     active_turn: Arc<StdMutex<Option<CancelSignal>>>,
     events: Arc<StdMutex<Vec<WireCodeEvent>>>,
@@ -73,6 +76,26 @@ impl CodeSessionStore {
             .ok()
             .and_then(|g| g.get(session_id).cloned())
     }
+
+    fn list_for_user(&self, owner_user_id: &str) -> Vec<Arc<CodeSessionEntry>> {
+        let mut out: Vec<Arc<CodeSessionEntry>> = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|g| {
+                g.values()
+                    .filter(|s| s.owner_user_id == owner_user_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out
+    }
 }
 
 struct ActiveTurnGuard {
@@ -90,7 +113,11 @@ impl Drop for ActiveTurnGuard {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/code/config", get(get_code_config))
-        .route("/code/sessions", post(post_code_session))
+        .route(
+            "/code/sessions",
+            get(get_code_sessions).post(post_code_session),
+        )
+        .route("/code/sessions/{id}/files", get(get_code_session_files))
         .route("/code/sessions/{id}/messages", post(post_code_message))
         .route("/code/sessions/{id}/events", get(get_code_events))
         .route("/code/sessions/{id}/cancel", post(post_code_cancel))
@@ -228,11 +255,13 @@ async fn post_code_session(
     };
 
     let session_id = format!("cs_{}", Uuid::new_v4().simple());
+    let created_at = now_utc_rfc3339();
     let repo_display = display_clean_path(&repo_root);
     state.code_sessions.insert(CodeSessionEntry {
         session_id: session_id.clone(),
         repo_root,
         owner_user_id: caller.user_id,
+        created_at: created_at.clone(),
         state: Arc::new(TokioMutex::new(CodeSessionState::default())),
         active_turn: Arc::new(StdMutex::new(None)),
         events: Arc::new(StdMutex::new(Vec::new())),
@@ -242,6 +271,104 @@ async fn post_code_session(
     Json(json!({
         "session_id": session_id,
         "repo_root": repo_display,
+        "created_at": created_at,
+    }))
+    .into_response()
+}
+
+async fn get_code_sessions(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let sessions: Vec<Value> = state
+        .code_sessions
+        .list_for_user(&caller.user_id)
+        .into_iter()
+        .map(|s| {
+            let active = s.active_turn.lock().map(|g| g.is_some()).unwrap_or(false);
+            json!({
+                "session_id": s.session_id,
+                "repo_root": display_clean_path(&s.repo_root),
+                "created_at": s.created_at,
+                "active": active,
+            })
+        })
+        .collect();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CodeFilesQuery {
+    path: Option<String>,
+    depth: Option<usize>,
+}
+
+async fn get_code_session_files(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<CodeFilesQuery>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("session_not_found: {session_id}"),
+        );
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden: code session belongs to another user",
+        );
+    }
+
+    let repo_root = session.repo_root.clone();
+    let base_deny = state.tool_deps.deny_roots.clone();
+    let rel_dir = query.path.clone();
+    let depth = query.depth.unwrap_or(3).clamp(1, 3);
+    let listed = match tokio::task::spawn_blocking(move || {
+        let deny = effective_deny_roots(&repo_root, &base_deny);
+        list_code_entries(&repo_root, &deny, rel_dir.as_deref(), depth)
+    })
+    .await
+    {
+        Ok(Ok(l)) => l,
+        Ok(Err(err)) => {
+            let status = match err {
+                sovereign_types::SovereignError::PolicyDenied(_) => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return api_error(status, err.to_string());
+        }
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("code file listing failed: {err}"),
+            );
+        }
+    };
+
+    let files: Vec<String> = listed
+        .entries
+        .iter()
+        .filter(|e| !e.ends_with('/'))
+        .cloned()
+        .collect();
+    let count = files.len();
+    Json(json!({
+        "session_id": session.session_id,
+        "repo_root": display_clean_path(&session.repo_root),
+        "path": listed.path,
+        "files": files,
+        "entries": listed.entries,
+        "count": count,
+        "truncated": listed.truncated,
     }))
     .into_response()
 }
@@ -250,6 +377,10 @@ async fn post_code_session(
 struct CodeMessageBody {
     #[serde(alias = "message")]
     prompt: String,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    enable_thinking: bool,
 }
 
 async fn post_code_message(
@@ -284,6 +415,22 @@ async fn post_code_message(
     if message.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "code message must not be empty");
     }
+
+    let requested_model_id = body
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref mid) = requested_model_id {
+        if !llm.configured_models().iter().any(|m| m.id == *mid) {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("model_not_found: model '{mid}' is not configured in sovereign.toml"),
+            );
+        }
+    }
+    let enable_thinking = body.enable_thinking;
 
     let cancel = CancelSignal::new();
     {
@@ -329,6 +476,8 @@ async fn post_code_message(
     tokio::spawn(async move {
         let _active = active_guard;
         let mut session_state = session_for_loop.state.lock().await;
+        session_state.model_id = requested_model_id;
+        session_state.enable_thinking = enable_thinking;
         let res = run_code_turn(
             CodeTurnCtx {
                 llm,

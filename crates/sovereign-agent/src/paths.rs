@@ -135,6 +135,16 @@ pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
     resolve_confined_write_with_deny(root, &[], raw)
 }
 
+/// Validate a writable file path strictly within `root` and outside every `deny_roots`
+/// without creating any missing parent directories on disk.
+pub fn validate_confined_write_with_deny(
+    root: &Path,
+    deny_roots: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf> {
+    resolve_confined_write_inner(root, deny_roots, raw, false)
+}
+
 /// Resolve and prepare a writable file path strictly within `root` and outside every `deny_roots`.
 ///
 /// Creates missing intermediate subdirectories inside `root` after verifying every
@@ -143,6 +153,15 @@ pub fn resolve_confined_write_with_deny(
     root: &Path,
     deny_roots: &[PathBuf],
     raw: &str,
+) -> Result<PathBuf> {
+    resolve_confined_write_inner(root, deny_roots, raw, true)
+}
+
+fn resolve_confined_write_inner(
+    root: &Path,
+    deny_roots: &[PathBuf],
+    raw: &str,
+    create_parents: bool,
 ) -> Result<PathBuf> {
     let canon_root = canonical_root(root, true)?;
     let candidate = build_checked_candidate(&canon_root, raw)?;
@@ -180,30 +199,38 @@ pub fn resolve_confined_write_with_deny(
     }
     ensure_outside_deny_roots(&existing_canon, deny_roots, raw)?;
 
-    fs::create_dir_all(parent).map_err(|e| {
-        SovereignError::Io(format!(
-            "failed creating parent directory '{}': {e}",
-            parent.display()
-        ))
-    })?;
-
-    reject_symlinks_along_path(&canon_root, &candidate)?;
-    let canon_parent = fs::canonicalize(parent).map_err(|e| {
-        SovereignError::Io(format!(
-            "failed verifying parent '{}': {e}",
-            parent.display()
-        ))
-    })?;
-    if !canon_parent.starts_with(&canon_root) {
-        return Err(SovereignError::PolicyDenied(format!(
-            "parent directory for '{raw}' escapes workspace_root"
-        )));
-    }
-
     let file_name = candidate
         .file_name()
         .ok_or_else(|| SovereignError::InvalidInput(format!("target '{raw}' missing file name")))?;
-    let final_path = canon_parent.join(file_name);
+
+    let final_path = if create_parents {
+        fs::create_dir_all(parent).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed creating parent directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+
+        reject_symlinks_along_path(&canon_root, &candidate)?;
+        let canon_parent = fs::canonicalize(parent).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed verifying parent '{}': {e}",
+                parent.display()
+            ))
+        })?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "parent directory for '{raw}' escapes workspace_root"
+            )));
+        }
+        canon_parent.join(file_name)
+    } else {
+        let rel_suffix = parent.strip_prefix(existing).map_err(|_| {
+            SovereignError::PolicyDenied(format!("path '{raw}' escapes workspace_root"))
+        })?;
+        existing_canon.join(rel_suffix).join(file_name)
+    };
+
     ensure_outside_deny_roots(&final_path, deny_roots, raw)?;
 
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
