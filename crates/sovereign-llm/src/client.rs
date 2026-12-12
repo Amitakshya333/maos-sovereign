@@ -339,7 +339,7 @@ impl OpenAiCompatClient {
             )));
         }
         let mut parsed = parse_non_stream_completion(&bytes, model)?;
-        extract_fallback_tool_calls(&mut parsed, &opts.tools);
+        extract_fallback_tool_calls(&mut parsed, &opts.tools)?;
         Ok(parsed)
     }
 
@@ -384,7 +384,7 @@ impl OpenAiCompatClient {
         if is_json_fallback {
             let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
             let mut parsed = parse_non_stream_completion(&bytes, model)?;
-            extract_fallback_tool_calls(&mut parsed, &opts.tools);
+            extract_fallback_tool_calls(&mut parsed, &opts.tools)?;
             if let Some(ref sender) = tx {
                 if !parsed.content.is_empty() {
                     let _ = sender.send(StreamChunk::Token(parsed.content.clone()));
@@ -441,7 +441,7 @@ impl OpenAiCompatClient {
         }
 
         let mut final_resp = assembler.finish(model)?;
-        extract_fallback_tool_calls(&mut final_resp, &opts.tools);
+        extract_fallback_tool_calls(&mut final_resp, &opts.tools)?;
         if let Some(ref sender) = tx {
             let _ = sender.send(StreamChunk::Done(final_resp.clone()));
         }
@@ -773,7 +773,7 @@ fn parse_tool_obj(slice: &str) -> Option<serde_json::Map<String, serde_json::Val
 
 fn is_tool_json_object(slice: &str, allowed: &HashSet<&str>) -> bool {
     let Some(obj) = parse_tool_obj(slice) else {
-        return false;
+        return known_tool_name_hint(slice, allowed).is_some();
     };
     if obj
         .get("name")
@@ -814,10 +814,38 @@ fn strip_tool_json_from_body(body: &str, allowed: &HashSet<&str>) -> String {
 }
 
 fn looks_like_truncated_tool_object(s: &str, allowed: &HashSet<&str>) -> bool {
+    known_tool_name_hint(s, allowed).is_some()
+}
+
+fn known_tool_name_hint<'a>(s: &str, allowed: &HashSet<&'a str>) -> Option<&'a str> {
     let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     allowed
         .iter()
-        .any(|name| compact.contains(&format!("\"name\":\"{name}\"")))
+        .copied()
+        .find(|name| compact.contains(&format!("\"name\":\"{name}\"")))
+}
+
+fn malformed_fallback_tool_name<'a>(source: &str, allowed: &HashSet<&'a str>) -> Option<&'a str> {
+    let mut offset = 0;
+    while let Some(rel_start) = source[offset..].find('{') {
+        let start = offset + rel_start;
+        let tail = &source[start..];
+        let Some(end) = find_complete_brace_object(tail) else {
+            if let Some(name) = known_tool_name_hint(tail, allowed) {
+                return Some(name);
+            }
+            offset = start + 1;
+            continue;
+        };
+        let candidate = &tail[..end];
+        if parse_tool_obj(candidate).is_none() {
+            if let Some(name) = known_tool_name_hint(candidate, allowed) {
+                return Some(name);
+            }
+        }
+        offset = start + end;
+    }
+    None
 }
 
 fn looks_like_truncated_tool_fence(s: &str, allowed: &HashSet<&str>) -> bool {
@@ -1006,9 +1034,9 @@ where
 pub fn extract_fallback_tool_calls(
     resp: &mut CompletionResponse,
     allowed_tools: &[ToolDefinition],
-) {
+) -> Result<()> {
     if allowed_tools.is_empty() || resp.content.trim().is_empty() {
-        return;
+        return Ok(());
     }
 
     let allowed: std::collections::HashSet<&str> = allowed_tools
@@ -1017,23 +1045,17 @@ pub fn extract_fallback_tool_calls(
         .collect();
 
     let src = resp.content.as_str();
+    if let Some(name) = malformed_fallback_tool_name(src, &allowed) {
+        return Err(SovereignError::Internal(format!(
+            "malformed_arguments: invalid JSON arguments for tool '{name}': malformed or truncated embedded JSON"
+        )));
+    }
     let mut parsed_spans: Vec<(usize, usize, serde_json::Map<String, serde_json::Value>)> =
         Vec::new();
 
     for (start, end) in top_level_brace_spans(src) {
         let slice = &src[start..end];
-        let parsed = serde_json::from_str::<serde_json::Value>(slice)
-            .ok()
-            .or_else(|| {
-                let inner = slice.strip_prefix('{')?.strip_suffix('}')?.trim();
-                if inner.starts_with('{') && inner.ends_with('}') {
-                    serde_json::from_str::<serde_json::Value>(inner).ok()
-                } else {
-                    None
-                }
-            });
-
-        if let Some(serde_json::Value::Object(obj)) = parsed {
+        if let Some(obj) = parse_tool_obj(slice) {
             parsed_spans.push((start, end, obj));
         }
     }
@@ -1056,11 +1078,24 @@ pub fn extract_fallback_tool_calls(
             Some(serde_json::Value::String(s)) => {
                 match serde_json::from_str::<serde_json::Value>(s) {
                     Ok(serde_json::Value::Object(m)) => serde_json::Value::Object(m),
-                    _ => continue,
+                    Ok(_) => {
+                        return Err(SovereignError::Internal(format!(
+                            "malformed_arguments: invalid JSON arguments for tool '{name}': arguments must be an object"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(SovereignError::Internal(format!(
+                            "malformed_arguments: invalid JSON arguments for tool '{name}': {e}"
+                        )));
+                    }
                 }
             }
             None => serde_json::Value::Object(serde_json::Map::new()),
-            _ => continue,
+            Some(_) => {
+                return Err(SovereignError::Internal(format!(
+                    "malformed_arguments: invalid JSON arguments for tool '{name}': arguments must be an object"
+                )));
+            }
         };
 
         let idx = extracted.len();
@@ -1151,6 +1186,7 @@ pub fn extract_fallback_tool_calls(
             resp.tool_calls.extend(extracted);
         }
     }
+    Ok(())
 }
 
 trait BoolNot {
