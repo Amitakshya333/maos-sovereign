@@ -1031,3 +1031,155 @@ async fn w1_l01_mention_delegates_to_mentioned_bot_keeping_selected_primary() {
     let done = events.iter().find(|e| e.event == "done").expect("done");
     assert_eq!(done.data["status"], json!("completed"));
 }
+
+#[tokio::test]
+async fn w3_l03_zero_evidence_micro_planner_prompt_permits_cannot_do() {
+    let _env = HarnessEnv::new("w3_l03");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "steps": [{
+                "use": "cannot_do",
+                "intent": "Conceptual question; no local file handles exist."
+            }]
+        })
+        .to_string(),
+    ]));
+    let bot = w1_persona("analyst", "Analyst");
+    let mut calls = 0usize;
+    let mut model = String::new();
+    let (entries, _) = sovereign_agent::ring::plan_child(
+        llm.as_ref(),
+        &bot,
+        "What does tail latency mean?",
+        "",
+        &["search_files".to_owned(), "read_document".to_owned()],
+        &mut calls,
+        &mut model,
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].use_tool, "cannot_do");
+    let prompt = &llm.requests()[0].messages[1].content;
+    assert!(
+        !prompt.contains("NEVER use cannot_do"),
+        "L-03 must relax zero-evidence NEVER use cannot_do instruction: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn w3_l04_greeting_in_active_thread_skips_prior_topic_context() {
+    let env = HarnessEnv::new("w3_l04_greeting");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        "Tail latency spikes occur when slow outliers push up p99 response time.".to_owned(),
+        "Hello! How can I help you today?".to_owned(),
+        "I am your local Sovereign assistant.".to_owned(),
+    ]));
+    let rt = make_runtime(
+        &env,
+        load_shipped_recipes(),
+        Arc::clone(&llm) as Arc<dyn AgentLlm>,
+        vec![w1_persona("lead", "Lead")],
+    );
+
+    // Turn 1 sets an active thread topic ("tail latency spikes").
+    let t1 = req(
+        "Explain tail latency spikes in p99 requests.",
+        None,
+        AutoApprove::None,
+    );
+    let r1 = rt.start_run(t1).unwrap();
+    let e1 = collect_events(&rt, &r1).await;
+    let tid = rt.get_run(&r1).unwrap().unwrap().thread_id.unwrap();
+    assert!(e1.iter().any(|e| e.event == "done"));
+
+    // Turn 2: pure greeting in the same thread must NOT inject prior topic context.
+    let mut t2 = req("hello", None, AutoApprove::None);
+    t2.thread_id = Some(tid.clone());
+    let r2 = rt.start_run(t2).unwrap();
+    let _ = collect_events(&rt, &r2).await;
+
+    // Turn 3: identity question in the same thread must also skip prior topic context.
+    let mut t3 = req("who are you?", None, AutoApprove::None);
+    t3.thread_id = Some(tid);
+    let r3 = rt.start_run(t3).unwrap();
+    let _ = collect_events(&rt, &r3).await;
+
+    let reqs = llm.requests();
+    let greeting_chat_reqs: Vec<_> = reqs
+        .iter()
+        .skip(1)
+        .filter(|r| r.messages.iter().any(|m| m.content.contains("User prompt:")))
+        .collect();
+    assert_eq!(greeting_chat_reqs.len(), 2);
+    for (idx, r) in greeting_chat_reqs.iter().enumerate() {
+        let user_msg = r
+            .messages
+            .iter()
+            .filter(|m| m.role == sovereign_types::ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !user_msg.contains("tail latency spikes") && !user_msg.contains("Turn 1:"),
+            "L-04 turn {idx} leaked prior thread topic into greeting prompt: {user_msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn w3_l07_startup_propagates_audit_errors() {
+    struct FailingAuditSink;
+    impl AgentAuditSink for FailingAuditSink {
+        fn record_event(&self, _payload: Value) -> SovResult<u64> {
+            Err(SovereignError::Io("disk full".into()))
+        }
+    }
+
+    let env = HarnessEnv::new("w3_l07_audit");
+    let store = env.store();
+    let now = sovereign_agent::ring::now_utc_rfc3339();
+    // Seed an active run so startup() attempts to mark it interrupted and audit it.
+    store
+        .insert_run(&sovereign_agent::ring::RunRow {
+            run_id: "run_interrupted_l07".into(),
+            user_id: "usr_a".into(),
+            client: "cli".into(),
+            prompt: "Work".into(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::None,
+            status: RunStatus::Running,
+            route_kind: None,
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: None,
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+            thread_id: None,
+            turn_index: 1,
+            thinking_summary: None,
+        })
+        .unwrap();
+
+    let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+    let rt = Arc::new(RingRuntime::new(
+        Arc::clone(&store),
+        env.host(),
+        Arc::new(env.roots()),
+        env.quarantine.clone(),
+        load_shipped_recipes(),
+        llm,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(FailingAuditSink),
+        RingRuntimeConfig::default(),
+    ));
+    let startup_err = rt
+        .startup()
+        .await
+        .expect_err("L-07: startup audit failure must propagate");
+    assert_eq!(startup_err.code, "audit_unavailable");
+}

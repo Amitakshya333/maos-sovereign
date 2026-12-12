@@ -556,3 +556,89 @@ async fn scheduler_runs_daily_digest_once_per_scope() {
     let second = run_vault_maintenance_once(&db, &cfg, Some(&sink), false).unwrap();
     assert_eq!(second.digest_scopes, 0, "digest must not rerun same day");
 }
+
+#[tokio::test]
+async fn w3_x05_put_inbox_brief_persists_edited_brief_per_caller_and_date() {
+    let (_tmp, base, token, state, handle) = spawn_viewer_daemon("x05_put_brief").await;
+    let out_token = "x05-other-user-token";
+    add_user(&state, "usr_other", vec!["other".to_owned()], out_token);
+    let client = reqwest::Client::new();
+    let admin = format!("Bearer {token}");
+
+    let edited_payload = serde_json::json!({
+        "date": "2026-11-15",
+        "sections": [
+            {
+                "title": "manufacturing",
+                "bullets": [
+                    {
+                        "text": "Owner edited brief line for shift handoff",
+                        "ref": "manufacturing/daily/2026-11-15.md"
+                    }
+                ]
+            }
+        ]
+    });
+
+    // 1. PUT /api/inbox/brief saves edited brief JSON to disk + cache.
+    let put_resp = client
+        .put(format!("{base}/api/inbox/brief?date=2026-11-15"))
+        .header(AUTHORIZATION, &admin)
+        .json(&edited_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+    let put_json: serde_json::Value = put_resp.json().await.unwrap();
+    assert_eq!(put_json["date"], "2026-11-15");
+    assert_eq!(put_json["llm_used"], false);
+    assert_eq!(
+        put_json["sections"][0]["bullets"][0]["text"],
+        "Owner edited brief line for shift handoff"
+    );
+
+    // 2. Evict in-memory cache so GET proves persistence under data_dir/inbox_briefs.
+    if let Ok(mut cache) = state.brief_cache.lock() {
+        cache.clear();
+    }
+    let get_resp: serde_json::Value = client
+        .get(format!("{base}/api/inbox/brief?date=2026-11-15"))
+        .header(AUTHORIZATION, &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_resp["date"], "2026-11-15");
+    assert_eq!(get_resp["llm_used"], false);
+    assert_eq!(
+        get_resp["sections"][0]["bullets"][0]["text"],
+        "Owner edited brief line for shift handoff"
+    );
+
+    // 3. Another caller does not see admin's saved brief edit.
+    let other_resp: serde_json::Value = client
+        .get(format!("{base}/api/inbox/brief?date=2026-11-15"))
+        .header(AUTHORIZATION, format!("Bearer {out_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&other_resp["sections"])
+        .unwrap()
+        .contains("Owner edited brief line"));
+
+    // 4. Invalid date returns 400.
+    let bad = client
+        .put(format!("{base}/api/inbox/brief?date=../evil"))
+        .header(AUTHORIZATION, &admin)
+        .json(&serde_json::json!({ "sections": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    handle.abort();
+}

@@ -372,36 +372,36 @@ impl RingRuntime {
     pub async fn startup(&self) -> RingResult<()> {
         let interrupted_ids = self.store.mark_interrupted_on_startup()?;
         for run_id in interrupted_ids {
-            if let Ok(Some(run)) = self.store.get_run(&run_id) {
-                let _ = self.audit.record_event(json!({
+            if let Some(run) = self.store.get_run(&run_id)? {
+                self.record_raw_audit(json!({
                     "kind": "ring_run_interrupted",
                     "run_id": run.run_id,
                     "user": run.user_id,
                     "client": run.client,
-                }));
+                }))?;
             }
         }
         let cancelled_drafts = self.store.cancel_queued_drafts_on_startup()?;
         for draft in cancelled_drafts {
-            let _ = self.audit.record_event(json!({
+            self.record_raw_audit(json!({
                 "kind": "ring_mail_cancelled",
                 "run_id": draft.run_id,
                 "user": draft.user_id,
                 "client": "daemon",
                 "draft_id": draft.draft_id,
                 "reason": "daemon_restart",
-            }));
+            }))?;
         }
         let failed_sending = self.store.fail_sending_drafts_on_startup()?;
         for draft in failed_sending {
-            let _ = self.audit.record_event(json!({
+            self.record_raw_audit(json!({
                 "kind": "ring_mail_failed",
                 "run_id": draft.run_id,
                 "user": draft.user_id,
                 "client": "daemon",
                 "draft_id": draft.draft_id,
                 "reason": "daemon_restart_while_sending",
-            }));
+            }))?;
         }
         fsops::reconcile_after_crash(self.host.as_ref(), &self.store, &self.quarantine_dir).await?;
         fsops::purge_expired(
@@ -411,10 +411,14 @@ impl RingRuntime {
         )
         .await?;
         let now = now_utc_rfc3339();
-        let _ = self.store.expire_due_cards(&now);
+        if let Err(err) = self.store.expire_due_cards(&now) {
+            tracing::warn!(error = %err, "startup expire_due_cards failed");
+        }
         if let Ok(users) = self.store.list_distinct_memory_users() {
             for uid in users {
-                let _ = self.store.tidy_memory(&uid, &now);
+                if let Err(err) = self.store.tidy_memory(&uid, &now) {
+                    tracing::warn!(user = %uid, error = %err, "startup tidy_memory failed");
+                }
             }
         }
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -633,7 +637,14 @@ impl RingRuntime {
             .execute_run_inner(&run_id, &req, &cancel, false, Instant::now())
             .await;
         if let Err(ref err) = exec_res {
-            self.fail_run(&run_id, err.code, &err.message);
+            if let Err(fail_err) = self.fail_run(&run_id, err.code, &err.message) {
+                tracing::error!(
+                    run_id = %run_id,
+                    run_err = %err,
+                    fail_err = %fail_err,
+                    "routine fail_run failed"
+                );
+            }
         }
         if let Ok(mut g) = self.steer_notes.lock() {
             g.remove(&run_id);
@@ -951,7 +962,7 @@ impl RingRuntime {
             ));
         };
         if journal.user_id != user_id {
-            let _ = self.audit.record_event(json!({
+            self.record_raw_audit(json!({
                 "kind": "ring_policy_denied",
                 "run_id": "",
                 "user": user_id,
@@ -960,7 +971,7 @@ impl RingRuntime {
                 "tool": "undo",
                 "rule": "cross_user_journal",
                 "detail": format!("cross-user access denied for journal '{journal_id}'"),
-            }));
+            }))?;
             return Err(RingError::not_found(
                 "journal_not_found",
                 format!("journal '{journal_id}' not found"),
@@ -2039,6 +2050,13 @@ impl RingRuntime {
         Ok(())
     }
 
+    fn record_raw_audit(&self, payload: Value) -> RingResult<u64> {
+        self.audit.record_event(payload).map_err(|err| {
+            tracing::error!(error = %err, "audit sink unavailable");
+            RingError::new("audit_unavailable", "audit sink unavailable")
+        })
+    }
+
     fn record_audit(
         &self,
         run_id: &str,
@@ -2056,35 +2074,54 @@ impl RingRuntime {
         obj.insert("user".into(), json!(user));
         obj.insert("client".into(), json!(client));
 
-        self.audit
-            .record_event(Value::Object(obj))
-            .map_err(|_| RingError::new("audit_unavailable", "audit sink unavailable"))
+        self.record_raw_audit(Value::Object(obj))
     }
 
-    fn fail_run(&self, run_id: &str, code: &str, message: &str) {
-        if let Ok(Some(existing)) = self.store.get_run(run_id) {
-            if matches!(
-                existing.status,
-                RunStatus::Completed | RunStatus::Partial | RunStatus::Cancelled
-            ) {
-                return;
+    fn fail_run(&self, run_id: &str, code: &str, message: &str) -> RingResult<()> {
+        match self.store.get_run(run_id) {
+            Ok(Some(existing))
+                if matches!(
+                    existing.status,
+                    RunStatus::Completed | RunStatus::Partial | RunStatus::Cancelled
+                ) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(run_id = %run_id, error = %err, "fail_run get_run failed");
             }
         }
-        let _ = self.store.update_run_status(
+        let status_res = self.store.update_run_status(
             run_id,
             RunStatus::Failed,
             Some(message),
             Some(&now_utc_rfc3339()),
         );
-        let _ = self.emit_persisted(
-            run_id,
-            "error",
-            json!({
-                "run_id": run_id,
-                "code": code,
-                "message": message,
-            }),
-        );
+        if let Err(ref err) = status_res {
+            tracing::error!(run_id = %run_id, error = %err, "fail_run update_run_status failed");
+        }
+        let payload = json!({
+            "run_id": run_id,
+            "code": code,
+            "message": message,
+        });
+        let emit_res = self.emit_persisted(run_id, "error", payload.clone());
+        if let Err(ref err) = emit_res {
+            tracing::error!(run_id = %run_id, error = %err, "fail_run emit_persisted failed");
+            // Still notify live SSE subscribers even if event persistence failed.
+            self.broadcast(
+                run_id,
+                RingEvent {
+                    seq: 0,
+                    ts: now_utc_rfc3339(),
+                    run_id: run_id.to_owned(),
+                    event: "error".to_owned(),
+                    data: payload,
+                },
+            );
+        }
+        status_res.and(emit_res.map(|_| ()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2168,7 +2205,14 @@ impl RingRuntime {
             .execute_run_inner(&run_id, &req, &cancel, is_resume, started_at)
             .await
         {
-            self.fail_run(&run_id, err.code, &err.message);
+            if let Err(fail_err) = self.fail_run(&run_id, err.code, &err.message) {
+                tracing::error!(
+                    run_id = %run_id,
+                    run_err = %err,
+                    fail_err = %fail_err,
+                    "failed persisting run error state"
+                );
+            }
         }
         if let Ok(mut g) = self.steer_notes.lock() {
             g.remove(&run_id);
@@ -2246,7 +2290,12 @@ impl RingRuntime {
             let thread_ctx = self
                 .hydrate_thread_context(&req.user_id, thread_id.as_deref(), run_id)
                 .await?;
-            let thread_ctx_note = thread_ctx.note.clone();
+            // L-04: Greetings and identity checks start fresh without echoing prior thread topics.
+            let thread_ctx_note = if is_greeting_or_identity_reset(&req.prompt) {
+                None
+            } else {
+                thread_ctx.note.clone()
+            };
 
             let mut routed_kind = "recipe";
             let mut routed_recipes: Vec<String> = Vec::new();
@@ -5709,7 +5758,7 @@ impl RingRuntime {
         )?;
         for rline in replan_remaining {
             if rline.starts_with("Refused model-added") {
-                let _ = self.record_audit(
+                self.record_audit(
                     run_id,
                     &req.user_id,
                     &req.client,
@@ -5720,7 +5769,7 @@ impl RingRuntime {
                         "rule": "replan_taint_refusal",
                         "detail": rline,
                     }),
-                );
+                )?;
             }
             state.remaining.push(rline);
         }
@@ -10950,6 +10999,56 @@ fn redact_and_cap_value(v: &Value, max_chars: usize) -> Value {
     truncate_json_strings_for_summary(&red, max_chars)
 }
 
+/// Detect bare greetings or identity/capability prompts that should not carry prior-thread topics.
+fn is_greeting_or_identity_reset(prompt: &str) -> bool {
+    let mut rest = prompt.trim();
+    while rest.starts_with('@') {
+        let after_at = &rest[1..];
+        let token_len = after_at
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '!' | '?'))
+            .unwrap_or(after_at.len());
+        if token_len == 0 {
+            break;
+        }
+        rest = after_at[token_len..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':'));
+    }
+    let cleaned = rest
+        .trim_end_matches(|c: char| matches!(c, '!' | '?' | '.' | ',') || c.is_whitespace())
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return false;
+    }
+    if matches!(
+        cleaned.as_str(),
+        "hi" | "hey"
+            | "hello"
+            | "helo"
+            | "yo"
+            | "sup"
+            | "hola"
+            | "greetings"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+            | "hi there"
+            | "hello there"
+            | "hey there"
+            | "who are you"
+            | "what are you"
+            | "what can you do"
+            | "introduce yourself"
+    ) {
+        return true;
+    }
+    let first = cleaned.split_whitespace().next().unwrap_or("");
+    cleaned.len() < 8
+        && matches!(
+            first,
+            "hi" | "hey" | "hello" | "yo" | "hola" | "bye" | "thanks" | "thx"
+        )
+}
+
 #[cfg(test)]
 mod v2_unit_tests {
     use super::*;
@@ -10957,6 +11056,65 @@ mod v2_unit_tests {
     use crate::ring::recipe::{SlotDef, TemplateCtx};
     use crate::ring::{LocalFileHost, RingRoots};
     use uuid::Uuid;
+
+    #[test]
+    fn l04_greeting_or_identity_reset_detects_greetings_not_tasks() {
+        assert!(is_greeting_or_identity_reset("hi"));
+        assert!(is_greeting_or_identity_reset("Hello!"));
+        assert!(is_greeting_or_identity_reset("@Analyst hello there"));
+        assert!(is_greeting_or_identity_reset("who are you?"));
+        assert!(is_greeting_or_identity_reset("what are you"));
+        assert!(!is_greeting_or_identity_reset("continue"));
+        assert!(!is_greeting_or_identity_reset("Explain tail latency spikes"));
+        assert!(!is_greeting_or_identity_reset("hi, read quarterly.pdf"));
+    }
+
+    #[test]
+    fn l05_fail_run_returns_error_on_missing_run_and_keeps_terminal_runs() {
+        let dir = std::env::temp_dir().join(format!("maos_l05_{}", Uuid::new_v4().simple()));
+        let ws = dir.join("ws");
+        let q = dir.join("q");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&q).unwrap();
+        let store = Arc::new(RingStore::open(dir.join("ring.sqlite")).unwrap());
+        let roots = RingRoots::from_config(&BTreeMap::new(), &ws, &[]).unwrap();
+        let host = Arc::new(LocalFileHost::new(roots.clone(), q.clone()));
+        struct NoopAudit;
+        impl AgentAuditSink for NoopAudit {
+            fn record_event(&self, _p: Value) -> sovereign_types::Result<u64> {
+                Ok(1)
+            }
+        }
+        struct NoopLlm;
+        #[async_trait::async_trait]
+        impl AgentLlm for NoopLlm {
+            async fn stream_completion(
+                &self,
+                _r: sovereign_types::ModelRole,
+                _m: Vec<sovereign_types::ChatMessage>,
+                _o: sovereign_llm::CompletionOptions,
+                _tx: mpsc::UnboundedSender<String>,
+            ) -> sovereign_types::Result<sovereign_llm::CompletionResponse> {
+                unreachable!()
+            }
+        }
+        let rt = RingRuntime::new(
+            store,
+            host,
+            Arc::new(roots),
+            q,
+            Vec::new(),
+            Arc::new(NoopLlm),
+            Arc::new(ApprovalHub::new()),
+            Arc::new(NoopAudit),
+            RingRuntimeConfig::default(),
+        );
+        let err = rt
+            .fail_run("run_does_not_exist", "err", "boom")
+            .expect_err("L-05 fail_run must propagate update_run_status errors");
+        assert!(!err.message.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn user_facing_failure_summary_maps_unsupported_extensions_only() {
