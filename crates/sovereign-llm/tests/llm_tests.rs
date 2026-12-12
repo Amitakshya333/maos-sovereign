@@ -811,7 +811,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         finish_reason: Some("stop".into()),
         usage: None,
     };
-    extract_fallback_tool_calls(&mut fenced_resp, &allowed);
+    extract_fallback_tool_calls(&mut fenced_resp, &allowed).unwrap();
     assert_eq!(fenced_resp.tool_calls.len(), 1);
     assert_eq!(fenced_resp.tool_calls[0].name, "kb_search");
     assert_eq!(
@@ -826,7 +826,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         finish_reason: Some("stop".into()),
         usage: None,
     };
-    extract_fallback_tool_calls(&mut array_only, &allowed);
+    extract_fallback_tool_calls(&mut array_only, &allowed).unwrap();
     assert_eq!(array_only.tool_calls.len(), 2);
     assert!(array_only.content.is_empty());
 
@@ -848,7 +848,7 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         "docx",
         serde_json::json!({"type": "object"}),
     ));
-    extract_fallback_tool_calls(&mut bare_prose, &with_docx);
+    extract_fallback_tool_calls(&mut bare_prose, &with_docx).unwrap();
     assert!(
         bare_prose.tool_calls.is_empty(),
         "un-fenced JSON in final prose must not trigger Pass 2 tool extraction"
@@ -867,10 +867,10 @@ async fn captured_tool_call_fixtures_prefer_native_and_parse_fallback_variants()
         usage: None,
     };
     // Not extracted unless `make_docx` is in allowed tools.
-    extract_fallback_tool_calls(&mut bare_docx, &allowed);
+    extract_fallback_tool_calls(&mut bare_docx, &allowed).unwrap();
     assert!(bare_docx.tool_calls.is_empty());
 
-    extract_fallback_tool_calls(&mut bare_docx, &with_docx);
+    extract_fallback_tool_calls(&mut bare_docx, &with_docx).unwrap();
     assert_eq!(bare_docx.tool_calls.len(), 1);
     assert_eq!(bare_docx.tool_calls[0].name, "make_docx");
     assert_eq!(bare_docx.tool_calls[0].arguments["title"], "p12_memo");
@@ -1366,4 +1366,146 @@ model_path = "gemma4.gguf"
     assert!(loaded.supports_thinking);
     assert!(loaded.resident);
     assert_eq!(coord.status().model_resident.as_deref(), Some("gemma4:e2b"));
+}
+async fn spawn_malformed_tool_json_server() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
+            let prompt = request["messages"][0]["content"].as_str().unwrap_or_default();
+            let content = if prompt == "truncated" {
+                r#"{"name": "code_edit", "arguments": { ..."#.to_owned()
+            } else {
+                r#"{"name": "code_edit", "arguments": {"path": "src/main.rs", "new_text": "let c = \'X\';"}}"#.to_owned()
+            };
+
+            if request["stream"].as_bool().unwrap_or(false) {
+                let payload = serde_json::json!({
+                    "model": "mock",
+                    "choices": [{"delta": {"content": content}}],
+                });
+                let mut chunks = vec![Ok::<_, std::convert::Infallible>(
+                    format!("data: {payload}\n\n"),
+                )];
+                if prompt != "truncated" {
+                    chunks.push(Ok("data: [DONE]\n\n".to_owned()));
+                }
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .unwrap()
+            } else {
+                let payload = serde_json::json!({
+                    "model": "mock",
+                    "choices": [{
+                        "message": {"content": content},
+                        "finish_reason": "stop",
+                    }],
+                });
+                Response::builder()
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), server)
+}
+
+fn code_edit_tool_options() -> CompletionOptions {
+    CompletionOptions {
+        tools: vec![sovereign_llm::ToolDefinition::function(
+            "code_edit",
+            "edit a file",
+            serde_json::json!({"type": "object"}),
+        )],
+        ..CompletionOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn nonstreaming_invalid_embedded_tool_json_returns_malformed_arguments() {
+    let (base_url, server) = spawn_malformed_tool_json_server().await;
+    let client = OpenAiCompatClient::new();
+    let err = client
+        .complete(
+            &base_url,
+            "mock",
+            &[ChatMessage::new(ChatRole::User, "nonstream")],
+            &code_edit_tool_options(),
+        )
+        .await
+        .expect_err("invalid fallback tool JSON must be rejected, not returned as chat text");
+    server.abort();
+
+    let message = err.to_string();
+    assert!(message.contains("malformed_arguments"), "{message}");
+    assert!(
+        message.contains("invalid JSON arguments for tool 'code_edit'"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_invalid_embedded_tool_json_is_suppressed_and_returns_error() {
+    let (base_url, server) = spawn_malformed_tool_json_server().await;
+    let client = OpenAiCompatClient::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = client
+        .stream_complete(
+            &base_url,
+            "mock",
+            &[ChatMessage::new(ChatRole::User, "stream-invalid")],
+            &code_edit_tool_options(),
+            Some(tx),
+        )
+        .await;
+    server.abort();
+
+    let mut visible = String::new();
+    while let Ok(chunk) = rx.try_recv() {
+        if let StreamChunk::Token(token) = chunk {
+            visible.push_str(&token);
+        }
+    }
+    assert!(
+        !visible.contains("code_edit") && !visible.contains("arguments"),
+        "raw tool JSON leaked to streamed text: {visible}"
+    );
+    let err = result.expect_err("invalid tool JSON should trigger a model retry error");
+    assert!(err.to_string().contains("malformed_arguments"), "{err}");
+}
+
+#[tokio::test]
+async fn truncated_embedded_tool_json_at_stream_eof_is_suppressed_and_returns_error() {
+    let (base_url, server) = spawn_malformed_tool_json_server().await;
+    let client = OpenAiCompatClient::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = client
+        .stream_complete(
+            &base_url,
+            "mock",
+            &[ChatMessage::new(ChatRole::User, "truncated")],
+            &code_edit_tool_options(),
+            Some(tx),
+        )
+        .await;
+    server.abort();
+
+    let mut visible = String::new();
+    while let Ok(chunk) = rx.try_recv() {
+        if let StreamChunk::Token(token) = chunk {
+            visible.push_str(&token);
+        }
+    }
+    assert!(
+        !visible.contains("code_edit") && !visible.contains("arguments"),
+        "truncated tool JSON leaked to streamed text: {visible}"
+    );
+    let err = result.expect_err("truncated tool JSON should trigger a model retry error");
+    assert!(err.to_string().contains("malformed_arguments"), "{err}");
 }
