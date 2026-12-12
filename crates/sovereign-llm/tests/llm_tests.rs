@@ -1510,6 +1510,7 @@ async fn truncated_embedded_tool_json_at_stream_eof_is_suppressed_and_returns_er
     );
     let err = result.expect_err("truncated tool JSON should trigger a model retry error");
     assert!(err.to_string().contains("malformed_arguments"), "{err}");
+}
 
 #[tokio::test]
 async fn configured_models_report_disk_availability_and_missing_load_fails_early() {
