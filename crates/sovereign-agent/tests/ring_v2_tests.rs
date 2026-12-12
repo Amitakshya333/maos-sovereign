@@ -929,3 +929,105 @@ async fn ask_agent_planned_before_taint_still_requires_safe_approval_once_tainte
         .is_err()
     );
 }
+
+fn w1_persona(id: &str, name: &str) -> RingBotPersona {
+    RingBotPersona {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: format!("{name} test persona."),
+        system_prompt: format!("You are {name}.").into(),
+        ring_tools: vec!["kb_search".into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn w1_l01_conceptual_mention_does_not_delegate_or_invent_files() {
+    let env = HarnessEnv::new("w1_l01_conceptual_mention");
+    let personas = vec![
+        w1_persona("analyst", "Analyst"),
+        w1_persona("writer", "Writer"),
+    ];
+    // Single scripted prose reply: the fixed path answers directly with one
+    // model call and never delegates.
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        "There is nothing to analyze yet. Point me at a file or ask a question.".to_string(),
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, personas);
+    let rid = rt
+        .start_run(req(
+            "hey give a task to @Analyst agent to analyze what is going on",
+            None,
+            AutoApprove::None,
+        ))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let blob = serde_json::to_string(&events).unwrap();
+    assert!(
+        !events.iter().any(|e| e.event == "delegation"
+            || (e.event == "tool_call"
+                && e.data.get("name").and_then(|v| v.as_str()) == Some("ask_agent"))),
+        "conceptual @mention must not delegate: {blob}"
+    );
+    assert!(
+        !blob.contains("extract_unsupported"),
+        "raw extraction error leaked: {blob}"
+    );
+    assert!(
+        !blob.contains("main.rs"),
+        "invented filename leaked: {blob}"
+    );
+    let done = events.iter().find(|e| e.event == "done").expect("done");
+    assert_eq!(done.data["status"], json!("completed"));
+}
+
+#[tokio::test]
+async fn w1_l01_mention_delegates_to_mentioned_bot_keeping_selected_primary() {
+    let env = HarnessEnv::new("w1_l01_primary");
+    let personas = vec![
+        w1_persona("analyst", "Analyst"),
+        RingBotPersona {
+            id: "writer".into(),
+            name: "Writer".into(),
+            description: "Writes.".into(),
+            system_prompt: "You are Writer.".into(),
+            ring_tools: vec![
+                "search_files".into(),
+                "read_document".into(),
+                "kb_search".into(),
+            ],
+            ..Default::default()
+        },
+    ];
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({"steps": [{"use": "search_files", "intent": "Find quarterly report"}]}).to_string(),
+        json!({"root": "workspace:/"}).to_string(),
+        json!({"summary": "No quarterly report found.", "findings": [], "remaining": []}).to_string(),
+        "I checked the workspace and found no quarterly report.".to_string(),
+        "spare one".to_string(),
+        "spare two".to_string(),
+        "spare three".to_string(),
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, personas);
+    let mut start = req("@Writer check the quarterly report", None, AutoApprove::None);
+    start.bot_id = Some("analyst".to_owned());
+    let rid = rt.start_run(start).unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let blob = serde_json::to_string(&events).unwrap();
+    assert!(
+        events.iter().any(|e| e.event == "delegation"
+            && e.data.get("bot_id").and_then(|v| v.as_str()) == Some("writer")),
+        "expected delegation to mentioned bot Writer: {blob}"
+    );
+    let reply = events
+        .iter()
+        .find(|e| e.event == "reply")
+        .expect("reply event expected");
+    assert_eq!(
+        reply.data.get("bot_id").and_then(|v| v.as_str()),
+        Some("analyst"),
+        "selected bot must stay primary: {blob}"
+    );
+    let done = events.iter().find(|e| e.event == "done").expect("done");
+    assert_eq!(done.data["status"], json!("completed"));
+}
