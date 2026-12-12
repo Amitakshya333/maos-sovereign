@@ -2266,23 +2266,6 @@ impl RingRuntime {
                 Vec::new()
             };
 
-            let explicit_fallback_bot = if at_mentions.is_empty() && routine_seeded_recipe.is_none()
-            {
-                req.bot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|b| {
-                        !b.is_empty()
-                            && *b != "lead"
-                            && eligible_delegation_bots(&self.personas)
-                                .iter()
-                                .any(|id| id == b)
-                    })
-                    .map(str::to_owned)
-            } else {
-                None
-            };
-
             let route_decision = if let Some(ref forced_rid) = routine_seeded_recipe {
                 Route::Recipe(forced_rid.clone())
             } else if !at_mentions.is_empty() {
@@ -2292,8 +2275,6 @@ impl RingRuntime {
                     r @ Route::Refusal(_) => r,
                     other => {
                         if should_use_direct_delegation(&req.prompt, &self.personas, &self.recipes)
-                            || (explicit_fallback_bot.is_some()
-                                && matches!(other, Route::Chat | Route::Planner(_)))
                         {
                             Route::Chat
                         } else {
@@ -2658,6 +2639,65 @@ impl RingRuntime {
                         }
                     }
                     Route::Chat => {
+                        if !at_mentions.is_empty()
+                            && !Self::prompt_calls_for_specialist_tools(&req.prompt)
+                        {
+                            // Conceptual @mention: answer directly as the first-mentioned
+                            // specialist instead of delegating (zero-handle delegation
+                            // fabricates file args like read_document("main.rs")).
+                            let direct_bot = at_mentions[0].0.clone();
+                            let direct_persona =
+                                self.personas.iter().find(|p| p.id == direct_bot);
+                            let (direct_mem, _) = self.load_prompt_memory(
+                                &req.user_id,
+                                Some(&direct_bot),
+                                &req.prompt,
+                            )?;
+                            let direct_mem_opt = (!direct_mem.trim().is_empty())
+                                .then_some(direct_mem.as_str());
+                            let (kb_evidence, kb_context) =
+                                self.chat_kb_snippets(run_id, req, &req.prompt).await;
+                            let base_ev = build_run_evidence(
+                                &req.prompt,
+                                &state.facts,
+                                &state.step_outputs,
+                            );
+                            let evidence = if kb_evidence.is_empty() {
+                                base_ev
+                            } else {
+                                format!("{base_ev}\n{kb_evidence}")
+                            };
+                            let verify_numerals = Self::should_verify_numerals(
+                                !state.facts.is_empty(),
+                                !state.step_outputs.is_empty(),
+                                !kb_evidence.is_empty(),
+                            );
+                            let summary = self
+                                .call_verified_prose(
+                                    run_id,
+                                    "chat",
+                                    &req.prompt,
+                                    &kb_context,
+                                    &evidence,
+                                    direct_mem_opt,
+                                    direct_persona,
+                                    verify_numerals,
+                                    &mut state,
+                                )
+                                .await?;
+                            return self
+                                .finish_done(
+                                    run_id,
+                                    req,
+                                    DoneStatus::Completed,
+                                    &summary,
+                                    Vec::new(),
+                                    &state,
+                                    None,
+                                    started_at,
+                                )
+                                .await;
+                        }
                         if !at_mentions.is_empty() {
                             let capped: Vec<(String, String)> = at_mentions
                                 .iter()
@@ -2667,6 +2707,14 @@ impl RingRuntime {
                             routed_kind = "planner";
                             plan_source = PlanSource::Planner;
                             routed_recipes.push("ask_agent".to_owned());
+                            // The selected bot stays primary while mentioned coworkers
+                            // are delegated to: the turn summary and memory stay scoped
+                            // to the requester's bot, not "lead".
+                            let primary_bot = Self::resolve_chat_bot_id(
+                                &self.personas,
+                                req.bot_id.as_deref(),
+                                &req.prompt,
+                            );
                             let steps: Vec<RecipeStepDef> = capped
                                 .iter()
                                 .enumerate()
@@ -2686,7 +2734,7 @@ impl RingRuntime {
                                         fill: Vec::new(),
                                         hint: None,
                                         context: Vec::new(),
-                                        agent: Some("lead".to_owned()),
+                                        agent: Some(primary_bot.clone()),
                                         on_error: "abort".to_owned(),
                                         effect: Some(Effect::Meta),
                                         only_when_slot: None,
@@ -2746,11 +2794,7 @@ impl RingRuntime {
                                 }),
                             )?;
                         } else if let Some((bot_id, task)) =
-                            match_explicit_delegation(&req.prompt, &self.personas).or_else(|| {
-                                explicit_fallback_bot
-                                    .as_ref()
-                                    .map(|b| (b.clone(), req.prompt.clone()))
-                            })
+                            match_explicit_delegation(&req.prompt, &self.personas)
                         {
                             if !Self::prompt_calls_for_specialist_tools(&req.prompt) {
                                 // Pure conceptual/analytical/advisory question naming a
@@ -2819,6 +2863,11 @@ impl RingRuntime {
                             routed_kind = "planner";
                             plan_source = PlanSource::Planner;
                             routed_recipes.push("ask_agent".to_owned());
+                            let primary_bot = Self::resolve_chat_bot_id(
+                                &self.personas,
+                                req.bot_id.as_deref(),
+                                &req.prompt,
+                            );
                             let selected_recipe = Recipe {
                                 id: "delegate_direct".to_owned(),
                                 title: format!("Ask {bot_id}"),
@@ -2842,7 +2891,7 @@ impl RingRuntime {
                                     fill: Vec::new(),
                                     hint: None,
                                     context: Vec::new(),
-                                    agent: Some("lead".to_owned()),
+                                    agent: Some(primary_bot),
                                     on_error: "abort".to_owned(),
                                     effect: Some(Effect::Meta),
                                     only_when_slot: None,
@@ -5493,9 +5542,13 @@ impl RingRuntime {
         let tool_name = plan.steps[step_idx].tool.clone();
         let step_title = plan.steps[step_idx].title.clone();
         plan.steps[step_idx].status = StepStatus::Failed;
+        // User-visible summary: map raw internal errors (e.g. extraction
+        // extensions) to plain guidance; the audit record below keeps the raw
+        // code/message for forensics.
+        let user_message = user_facing_failure_summary(err);
         state
             .remaining
-            .push(format!("{step_title}: {}", err.message));
+            .push(format!("{step_title}: {user_message}"));
 
         self.record_audit(
             run_id,
@@ -5518,7 +5571,7 @@ impl RingRuntime {
                 "run_id": run_id,
                 "step_id": step_id,
                 "status": "failed",
-                "summary": err.message,
+                "summary": user_message,
                 "output_preview": Value::Null,
                 "artifacts": [],
                 "taint_added": [],
@@ -8609,11 +8662,23 @@ impl RingRuntime {
     }
 }
 
+/// User-facing summary for failed delegations/steps: raw internal extraction
+/// errors ("unsupported extension ...") are mapped to plain guidance; everything
+/// else passes through untouched so audit records keep the original detail
+/// (which stays in `remaining`/`error`).
+fn user_facing_failure_summary(err: &RingError) -> String {
+    if err.message.contains("unsupported extension") {
+        "I couldn't open that file type here — point me at a PDF, Word, Excel, CSV, Markdown, text or image file instead.".to_owned()
+    } else {
+        err.message.clone()
+    }
+}
+
 /// Build a structured failed `AgentReport` (`ok: false`) for delegation plan/execution errors.
 fn failed_agent_report(err: &RingError) -> AgentReport {
     AgentReport {
         ok: false,
-        summary: err.message.clone(),
+        summary: user_facing_failure_summary(err),
         findings: Vec::new(),
         tables: Vec::new(),
         artifacts: Vec::new(),
@@ -10892,6 +10957,19 @@ mod v2_unit_tests {
     use crate::ring::recipe::{SlotDef, TemplateCtx};
     use crate::ring::{LocalFileHost, RingRoots};
     use uuid::Uuid;
+
+    #[test]
+    fn user_facing_failure_summary_maps_unsupported_extensions_only() {
+        let raw = RingError::new(
+            "extract_unsupported",
+            "unsupported extension for extraction: main.rs",
+        );
+        let clean = user_facing_failure_summary(&raw);
+        assert!(!clean.contains("main.rs"));
+        assert!(!clean.contains("unsupported extension"));
+        let other = RingError::new("policy_denied", "tool 'sh' is not allowlisted");
+        assert_eq!(user_facing_failure_summary(&other), other.message);
+    }
 
     #[test]
     fn render_best_effort_title_never_leaks_placeholders_or_dangling_since() {
