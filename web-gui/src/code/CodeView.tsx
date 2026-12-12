@@ -11,16 +11,21 @@ import {
   StopSquareIcon,
   TerminalIcon,
 } from '../components/icons';
+import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
+import { useModelSelector } from '../ring/useModelSelector';
 import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
 import {
   cancelCodeSession,
   createCodeSession,
   decideCodeApproval,
   getCodeConfig,
+  listCodeFiles,
+  listCodeSessions,
   streamCodeEvents,
   streamCodeMessage,
   type CodeConfig,
+  type CodeSessionListItem,
   type CodeStreamEvent,
 } from './codeClient';
 import './code.css';
@@ -114,28 +119,48 @@ function formatArgsSummary(value: string | Record<string, unknown> | undefined):
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
-function previewSegments(preview: unknown): string[] {
-  if (typeof preview === 'string') return preview ? [preview] : [];
+function previewSegments(preview: unknown): Array<{ label: string; value: string }> {
+  if (typeof preview === 'string') return preview ? [{ label: 'preview', value: preview }] : [];
   if (!preview || typeof preview !== 'object') return [];
   const obj = preview as Record<string, unknown>;
-  const lines: string[] = [];
+  const rows: Array<{ label: string; value: string }> = [];
+  const seen = new Set<string>();
   const push = (label: string, value: unknown) => {
-    if (typeof value === 'string' && value.trim()) lines.push(`${label}: ${value}`);
-    else if (Array.isArray(value) && value.length > 0) {
-      lines.push(`${label}: ${value.map((v) => String(v)).join(' ')}`);
+    seen.add(label);
+    if (typeof value === 'string' && value.trim()) rows.push({ label, value });
+    else if (typeof value === 'number' || typeof value === 'boolean') {
+      rows.push({ label, value: String(value) });
+    } else if (Array.isArray(value) && value.length > 0) {
+      rows.push({ label, value: value.map((v) => String(v)).join(' ') });
     }
   };
   push('path', obj.path);
+  push('cwd', obj.cwd);
   push('command', obj.command ?? obj.cmd);
+  seen.add('cmd');
   push('argv', obj.argv);
   push('diff', obj.diff);
   push('before', obj.before);
   push('after', obj.after);
   push('summary', obj.summary);
   push('reason', obj.reason);
-  if (lines.length === 0) lines.push(JSON.stringify(obj, null, 2));
-  return lines;
+  push('notice', obj.notice);
+  // Unknown keys (incl. alias spellings): labeled rows, one nesting level
+  // flattened — never a raw JSON dump.
+  for (const [key, value] of Object.entries(obj)) {
+    if (seen.has(key)) continue;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const [sub, subVal] of Object.entries(value as Record<string, unknown>)) {
+        push(`${key}.${sub}`, subVal);
+      }
+    } else {
+      push(key, value);
+    }
+  }
+  return rows;
 }
+
+const SESSION_STORAGE_KEY = 'maos:code:session-id';
 
 let msgSeq = 0;
 function nextMsgId(): number {
@@ -162,6 +187,11 @@ export function CodeView() {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [turnStatus, setTurnStatus] = useState<TurnStatus | null>(null);
   const [currentTurnId, setCurrentTurnId] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<CodeSessionListItem[]>([]);
+  const [repoFiles, setRepoFiles] = useState<string[]>([]);
+  const [fileOpen, setFileOpen] = useState(false);
+  const [fileIndex, setFileIndex] = useState(0);
+  const [fileQuery, setFileQuery] = useState<string | null>(null);
 
   const sessionRef = useRef<string | null>(null);
   const busyRef = useRef(false);
@@ -173,6 +203,9 @@ export function CodeView() {
   const turnCounterRef = useRef(0);
   const currentTurnIdRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const restoredRef = useRef<Set<string>>(new Set());
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const filesForRef = useRef<string | null>(null);
   const allowBtnRef = useRef<HTMLButtonElement>(null);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -180,6 +213,16 @@ export function CodeView() {
     busyRef.current = v;
     setBusy(v);
   }, []);
+
+  const modelSel = useModelSelector();
+  const modelOptsRef = useRef<{ model_id: string | null; enable_thinking: boolean }>({
+    model_id: null,
+    enable_thinking: false,
+  });
+  modelOptsRef.current = {
+    model_id: modelSel.selectedModelId,
+    enable_thinking: modelSel.enableThinking,
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -200,6 +243,7 @@ export function CodeView() {
       abortRef.current?.abort();
     };
   }, []);
+
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -248,6 +292,8 @@ export function CodeView() {
         break;
       }
       case 'code.message.delta':
+      // code.message.replace: server correction of already-streamed text —
+      // replaces the current assistant segment instead of appending a delta.
       case 'code.message.replace': {
         const text = typeof d.text === 'string' ? d.text : '';
         if (!text) break;
@@ -377,14 +423,109 @@ export function CodeView() {
     }
   }, [setBusyBoth, tools.length]);
 
+  const handleEventRef = useRef(handleEvent);
+  handleEventRef.current = handleEvent;
+
+  const adoptSession = useCallback((id: string, root?: string) => {
+    sessionRef.current = id;
+    setSessionId(id);
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+    } catch {
+      // storage unavailable: session still works in-memory
+    }
+    if (root) setRepoRoot(root);
+    filesForRef.current = null;
+    setRepoFiles([]);
+    setSessions((prev) =>
+      prev.some((s) => s.session_id === id) ? prev : [{ session_id: id, repo_root: root }, ...prev],
+    );
+  }, []);
+
+  const resetTranscript = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    assistantIdRef.current = null;
+    turnDoneRef.current = false;
+    seqRef.current = 0;
+    currentTurnIdRef.current = null;
+    setMsgs([]);
+    setTools([]);
+    setEdits([]);
+    setApproval(null);
+    setTurnStatus(null);
+    setStatusNote(null);
+    setError(null);
+    setCurrentTurnId(null);
+    setFileOpen(false);
+    setBusyBoth(false);
+  }, [setBusyBoth]);
+
+  const replaySession = useCallback(
+    (id: string) => {
+      const controller = new AbortController();
+      abortRef.current = controller;
+      void streamCodeEvents(id, 0, handleEventRef.current, controller.signal)
+        .then((last) => {
+          seqRef.current = last;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (abortRef.current === controller) abortRef.current = null;
+          setBusyBoth(false);
+        });
+    },
+    [setBusyBoth],
+  );
+
+  const switchSession = useCallback(
+    (id: string) => {
+      if (!id || busyRef.current || sessionRef.current === id) return;
+      resetTranscript();
+      restoredRef.current.add(id);
+      adoptSession(id);
+      replaySession(id);
+    },
+    [adoptSession, replaySession, resetTranscript],
+  );
+
+  const newSession = useCallback(async () => {
+    if (busyRef.current) return;
+    resetTranscript();
+    try {
+      const created = await createCodeSession();
+      restoredRef.current.add(created.session_id);
+      adoptSession(created.session_id, created.repo_root);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create a new code session.');
+    }
+  }, [adoptSession, resetTranscript]);
+
   const ensureSession = useCallback(async (): Promise<string> => {
     if (sessionRef.current) return sessionRef.current;
     const created = await createCodeSession();
-    sessionRef.current = created.session_id;
-    setSessionId(created.session_id);
-    if (created.repo_root) setRepoRoot(created.repo_root);
+    adoptSession(created.session_id, created.repo_root);
     return created.session_id;
-  }, []);
+  }, [adoptSession]);
+
+  useEffect(() => {
+    if (config?.enabled !== true) return;
+    let cancelled = false;
+    void listCodeSessions()
+      .then((lst) => {
+        if (!cancelled && lst.length > 0) setSessions(lst);
+      })
+      .catch(() => undefined);
+    const savedId = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (savedId && !restoredRef.current.has(savedId) && !sessionRef.current) {
+      restoredRef.current.add(savedId);
+      adoptSession(savedId);
+      replaySession(savedId);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [config?.enabled === true, adoptSession, replaySession]);
 
   const sendPrompt = useCallback(
     async (rawPrompt: string) => {
@@ -401,7 +542,13 @@ export function CodeView() {
       setBusyBoth(true);
       try {
         const sid = await ensureSession();
-        let lastSeq = await streamCodeMessage(sid, prompt, handleEvent, controller.signal);
+        let lastSeq = await streamCodeMessage(
+          sid,
+          prompt,
+          handleEvent,
+          controller.signal,
+          modelOptsRef.current,
+        );
         seqRef.current = lastSeq;
         // Stream ended without a terminal event: replay anything missed, but
         // bound the wait — the replay stream itself never terminates.
@@ -437,10 +584,84 @@ export function CodeView() {
     [ensureSession, handleEvent, setBusyBoth],
   );
 
+  const syncFilePicker = useCallback(
+    (val: string) => {
+      const ta = textareaRef.current;
+      const cursor = ta?.selectionStart ?? val.length;
+      const match = /(?:^|\s)@([A-Za-z0-9_./-]*)$/.exec(val.slice(0, cursor));
+      if (!match) {
+        setFileOpen(false);
+        setFileQuery(null);
+        return;
+      }
+      setFileQuery(match[1]);
+      setFileOpen(true);
+      setFileIndex(0);
+      const sid = sessionRef.current;
+      if (sid && filesForRef.current !== sid) {
+        filesForRef.current = sid;
+        void listCodeFiles(sid)
+          .then(setRepoFiles)
+          .catch(() => setRepoFiles([]));
+      } else if (!sid && filesForRef.current !== 'pending') {
+        filesForRef.current = 'pending';
+        void ensureSession()
+          .then((newSid) => {
+            filesForRef.current = newSid;
+            return listCodeFiles(newSid);
+          })
+          .then(setRepoFiles)
+          .catch(() => {
+            filesForRef.current = null;
+            setRepoFiles([]);
+          });
+      }
+    },
+    [ensureSession],
+  );
+
+  const insertFile = useCallback(
+    (path: string) => {
+      const ta = textareaRef.current;
+      const val = draft;
+      const cursor = ta?.selectionStart ?? val.length;
+      const before = val.slice(0, cursor);
+      const after = val.slice(cursor);
+      const match = /(?:^|\s)@([A-Za-z0-9_./-]*)$/.exec(before);
+      const token = `@${path} `;
+      let nextVal: string;
+      if (match) {
+        const startIdx = before.length - match[0].length + (match[0].startsWith(' ') ? 1 : 0);
+        nextVal = `${before.slice(0, startIdx)}${token}${after}`;
+      } else {
+        const needsSpace = before.length > 0 && !/\s$/.test(before);
+        nextVal = `${before}${needsSpace ? ' ' : ''}${token}${after}`;
+      }
+      setDraft(nextVal);
+      setFileOpen(false);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const pos = nextVal.length - after.length;
+          el.setSelectionRange(pos, pos);
+        }
+      }, 0);
+    },
+    [draft],
+  );
+
+  const visibleFiles = (
+    fileQuery
+      ? repoFiles.filter((f) => f.toLowerCase().includes(fileQuery.toLowerCase()))
+      : repoFiles
+  ).slice(0, 8);
+
   const send = useCallback(async () => {
     const prompt = draft.trim();
     if (!prompt || busyRef.current) return;
     setDraft('');
+    setFileOpen(false);
     await sendPrompt(prompt);
   }, [draft, sendPrompt]);
 
@@ -481,7 +702,7 @@ export function CodeView() {
     : approval?.risk.toLowerCase().includes('med')
       ? ' code-risk-med'
       : '';
-  const previewLines = approval ? previewSegments(approval.preview) : [];
+  const previewRows = approval ? previewSegments(approval.preview) : [];
   const editLines = edits.map((e) => {
     const displayPath = stripVerbatimPrefix(e.path);
     const range =
@@ -525,6 +746,35 @@ export function CodeView() {
           {displayRepoRoot || (configChecked ? 'No workspace configured' : 'Loading workspace…')}
         </span>
         <span className="code-header-meta">
+          {sessions.length > 0 && (
+            <select
+              className="code-session-select"
+              data-testid="code-session-select"
+              aria-label="Code session"
+              value={sessionId ?? ''}
+              disabled={busy}
+              onChange={(e) => switchSession(e.target.value)}
+            >
+              <option value="" disabled>
+                Session…
+              </option>
+              {sessions.map((s) => (
+                <option key={s.session_id} value={s.session_id}>
+                  {s.session_id.slice(0, 8)}
+                  {s.repo_root ? ` · ${stripVerbatimPrefix(s.repo_root)}` : ''}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            className="code-btn"
+            data-testid="code-new-session-btn"
+            disabled={busy || disabled}
+            onClick={() => void newSession()}
+          >
+            New session
+          </button>
           {config?.context_window ? (
             <span className="code-meta-badge">Context {config.context_window.toLocaleString()}</span>
           ) : null}
@@ -650,10 +900,15 @@ export function CodeView() {
                       <span className={`code-risk-badge${riskClass}`}>{approval.risk}</span>
                     ) : null}
                   </div>
-                  {previewLines.length > 0 && (
-                    <pre className="code-approval-preview" data-testid="code-approval-preview">
-                      {previewLines.join('\n')}
-                    </pre>
+                  {previewRows.length > 0 && (
+                    <div className="code-approval-preview" data-testid="code-approval-preview">
+                      {previewRows.map((r, i) => (
+                        <div className="code-approval-row" key={`${r.label}-${i}`}>
+                          <span className="code-approval-label">{r.label}</span>
+                          <span className="code-approval-value">{r.value}</span>
+                        </div>
+                      ))}
+                    </div>
                   )}
                   <div className="code-approval-actions">
                     <span className="code-approval-hint">Enter / Alt+A to allow · Alt+D to deny</span>
@@ -721,18 +976,73 @@ export function CodeView() {
           </div>
 
           <div className="code-composer-wrap">
+            {fileOpen && (
+              <div
+                className="code-file-popover"
+                role="listbox"
+                aria-label="Files"
+                data-testid="code-file-popover"
+              >
+                {visibleFiles.length === 0 ? (
+                  <div className="code-file-empty">No matching files</div>
+                ) : (
+                  visibleFiles.map((f, i) => (
+                    <div
+                      key={f}
+                      role="option"
+                      aria-selected={i === fileIndex}
+                      className={`code-file-opt${i === fileIndex ? ' active' : ''}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        insertFile(f);
+                      }}
+                      onMouseEnter={() => setFileIndex(i)}
+                    >
+                      {f}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
             <div className="code-composer">
               <textarea
+                ref={textareaRef}
                 className="code-composer-textarea"
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  syncFilePicker(e.target.value);
+                }}
                 onKeyDown={(e) => {
+                  if (fileOpen && e.key === 'Escape') {
+                    e.preventDefault();
+                    setFileOpen(false);
+                    return;
+                  }
+                  if (fileOpen && visibleFiles.length > 0) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setFileIndex((i) => (i + 1) % visibleFiles.length);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setFileIndex((i) => (i - 1 + visibleFiles.length) % visibleFiles.length);
+                      return;
+                    }
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const chosen = visibleFiles[fileIndex];
+                      if (chosen) insertFile(chosen);
+                      return;
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     void send();
                   }
                 }}
-                placeholder="Describe the change to make…"
+                placeholder="Describe the change to make… (@ to reference a file)"
                 aria-label="Code prompt"
                 data-testid="code-composer-input"
                 rows={2}
@@ -760,6 +1070,21 @@ export function CodeView() {
                 </button>
               )}
             </div>
+            {modelSel.models.length > 0 && (
+              <div className="code-composer-toolbar">
+                <ComposerModelControls
+                  models={modelSel.models}
+                  modelResident={modelSel.modelResident}
+                  selectedModelId={modelSel.selectedModelId}
+                  loadingModelId={modelSel.loadingModelId}
+                  enableThinking={modelSel.enableThinking}
+                  onSelectModel={(id) => void modelSel.selectModel(id)}
+                  onToggleThinking={() => void modelSel.toggleThinking()}
+                  disabled={busy}
+                  modelError={modelSel.modelError}
+                />
+              </div>
+            )}
           </div>
         </>
       )}
