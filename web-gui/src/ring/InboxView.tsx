@@ -9,6 +9,7 @@ import { buildCoworkerRoster, formatRelativeTime, type CoworkerProfile } from '.
 import {
   getDiscoveryStatus,
   getInboxBrief,
+  saveInboxBrief,
   getRingConfig,
   listInbox,
   resolveInboxItem,
@@ -29,6 +30,47 @@ export interface InboxViewProps {
 }
 
 type InboxFilter = 'all' | 'needs_you' | 'working' | 'waiting' | 'done';
+
+const EMPTY_COPY: Record<InboxFilter, { title: string; body: string }> = {
+  all: { title: 'Nothing needs you.', body: 'Routine results and approvals land here.' },
+  needs_you: {
+    title: 'Nothing needs you.',
+    body: 'Approvals and questions from coworkers will appear here.',
+  },
+  working: {
+    title: 'Nothing is running right now.',
+    body: 'Tasks your coworkers are working on will appear here.',
+  },
+  waiting: {
+    title: 'Nothing is waiting.',
+    body: 'Items paused for a reply will appear here.',
+  },
+  done: {
+    title: 'Nothing completed yet.',
+    body: 'Finished work will be kept here.',
+  },
+};
+
+const PLAIN_TOOL_LABELS: Record<string, string> = {
+  write_file: 'Write a file',
+  run_sandbox: 'Run a command',
+  code_run: 'Run code',
+  code_edit: 'Edit code',
+  read_document: 'Read a document',
+  make_docx: 'Create a document',
+  make_pptx: 'Create a presentation',
+  make_xlsx: 'Create a spreadsheet',
+};
+
+function plainToolLabel(tool: string): string {
+  const known = PLAIN_TOOL_LABELS[tool];
+  if (known) return known;
+  const spaced = tool.replace(/_/g, ' ').trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : tool;
+}
+
+
+
 
 function readBotId(item: InboxItemPayload): string {
   const b = item.ref_json?.bot_id;
@@ -261,7 +303,7 @@ function InboxApprovalCard({
 }
 
 export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
-  const { pendingApprovals } = useSession();
+  const { pendingApprovals, decideApproval } = useSession();
   const [agents, setAgents] = useState<RingAgentInfo[]>([]);
   const [domain, setDomain] = useState<DomainModel | null>(null);
   const [items, setItems] = useState<InboxItemPayload[]>([]);
@@ -274,6 +316,9 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
   const [loading, setLoading] = useState(true);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [briefPersistNote, setBriefPersistNote] = useState<string | null>(null);
+  const [inboxQuery, setInboxQuery] = useState('');
+  const [decidingId, setDecidingId] = useState<string | null>(null);
 
   // Hand-off composer state
   const [selectedBotId, setSelectedBotId] = useState<string>('lead');
@@ -291,18 +336,38 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
 
   const loadAll = useCallback(async () => {
     setErrorMsg(null);
+    const warnings: string[] = [];
+    const warn = (label: string) => (err: unknown) => {
+      warnings.push(`${label}: ${err instanceof Error ? err.message : 'failed'}`);
+      return null;
+    };
     try {
       const [cfgRes, domRes, inboxRes, briefRes] = await Promise.all([
-        getRingConfig().catch(() => null),
-        getDiscoveryStatus().catch(() => null),
+        getRingConfig().catch(warn('Config')),
+        getDiscoveryStatus().catch(warn('Discovery')),
         listInbox(undefined, 50),
-        getInboxBrief().catch(() => null),
+        getInboxBrief().catch(warn('Daily brief')),
       ]);
       setAgents(cfgRes?.agents ?? []);
       setDomain(domRes?.domain ?? null);
       setItems(inboxRes.items);
       setCounts(inboxRes.counts);
-      if (briefRes) setBrief(briefRes);
+      if (briefRes) {
+        setBrief(briefRes);
+      } else {
+        try {
+          const raw = window.localStorage.getItem('maos:inbox:brief');
+          if (raw) {
+            setBrief(JSON.parse(raw) as BriefResponse);
+            setBriefPersistNote('Showing your locally saved brief.');
+          }
+        } catch {
+          // malformed local brief: ignore
+        }
+      }
+      if (warnings.length > 0) {
+        setErrorMsg(`Some inbox panels could not load — ${warnings.join(' · ')}`);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load Inbox.');
     } finally {
@@ -368,11 +433,18 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
   };
 
   const grouped = useMemo(() => {
+    const q = inboxQuery.trim().toLowerCase();
+    const source = q
+      ? items.filter(
+          (i) =>
+            i.title.toLowerCase().includes(q) || (i.summary ?? '').toLowerCase().includes(q),
+        )
+      : items;
     const needsYou: InboxItemPayload[] = [];
     const working: InboxItemPayload[] = [];
     const waiting: InboxItemPayload[] = [];
     const done: InboxItemPayload[] = [];
-    for (const item of items) {
+    for (const item of source) {
       const b = readBucket(item);
       if (b === 'needs_you') needsYou.push(item);
       else if (b === 'working') working.push(item);
@@ -380,7 +452,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
       else done.push(item);
     }
     return { needsYou, working, waiting, done };
-  }, [items]);
+  }, [items, inboxQuery]);
 
   const totalNeedsYou = grouped.needsYou.length + pendingApprovals.length;
   const visibleEmpty =
@@ -545,7 +617,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
                         .split(/\n+/)
                         .map((l) => l.replace(/^[-*]\s*/, '').trim())
                         .filter(Boolean);
-                      setBrief({
+                      const nextBrief: BriefResponse = {
                         ...brief,
                         sections: [
                           {
@@ -553,7 +625,21 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
                             bullets: lines.map((text) => ({ text })),
                           },
                         ],
-                      });
+                      };
+                      setBrief(nextBrief);
+                      void saveInboxBrief(nextBrief)
+                        .then((res) => {
+                          if (res.persisted === 'local') {
+                            setBriefPersistNote(
+                              'Saved on this device only — daemon brief storage is unavailable.',
+                            );
+                          }
+                        })
+                        .catch((err: unknown) => {
+                          setErrorMsg(
+                            err instanceof Error ? err.message : 'Could not save the brief.',
+                          );
+                        });
                     }
                     setBriefEditing((v) => !v);
                   }}
@@ -573,7 +659,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
                       'maos:cw:draft-prompt',
                       `Walk me through today's brief: ${summaryText}`,
                     );
-                    onGoCoworkers('analyst');
+                    onGoCoworkers(selectedCoworker.id);
                   }}
                   data-testid="brief-ask-btn"
                 >
@@ -581,6 +667,11 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
                 </button>
               </div>
             </div>
+            {briefPersistNote && (
+              <div className="cw-brief-persist-note" role="status" data-testid="brief-persist-note">
+                {briefPersistNote}
+              </div>
+            )}
             {briefOpen && briefEditing && (
               <div className="cw-brief-edit-wrap">
                 <textarea
@@ -665,10 +756,22 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
           </button>
         </div>
 
+        <div className="cw-inbox-search-row">
+          <input
+            type="search"
+            className="cw-inbox-field"
+            placeholder="Search inbox…"
+            value={inboxQuery}
+            onChange={(e) => setInboxQuery(e.target.value)}
+            aria-label="Search inbox"
+            data-testid="inbox-search-input"
+          />
+        </div>
+
         {visibleEmpty && (
           <div className="cw-d7-card" data-testid="inbox-empty">
-            <h3 className="cw-d7-title">Nothing needs you.</h3>
-            <p className="cw-d7-body">Routine results and approvals land here.</p>
+            <h3 className="cw-d7-title">{EMPTY_COPY[filter].title}</h3>
+            <p className="cw-d7-body">{EMPTY_COPY[filter].body}</p>
             <button type="button" className="cw-btn" onClick={() => onGoCoworkers()}>
               Go to Coworkers
             </button>
@@ -699,15 +802,42 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
                     size={20}
                   />
                   <div className="cw-inbox-row-main">
-                    <div className="cw-inbox-row-title">{ap.tool.replace(/_/g, ' ')}</div>
-                    <div className="cw-inbox-row-sub">Waiting for your decision in Coworkers</div>
+                    <div className="cw-inbox-row-title">{plainToolLabel(ap.tool)}</div>
+                    <div className="cw-inbox-row-sub">
+                      {ap.risk ? `Risk: ${ap.risk} · ` : ''}Waiting for your decision
+                    </div>
                   </div>
                   <button
                     type="button"
                     className="ring-btn ring-btn-primary"
-                    onClick={() => onGoCoworkers(roster[0].id)}
+                    disabled={decidingId === ap.id}
+                    data-testid={`inbox-approve-${ap.id}`}
+                    onClick={() => {
+                      setDecidingId(ap.id);
+                      void decideApproval(ap.id, true)
+                        .catch((err: unknown) =>
+                          setErrorMsg(err instanceof Error ? err.message : 'Could not approve.'),
+                        )
+                        .finally(() => setDecidingId(null));
+                    }}
                   >
-                    Review
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="ring-btn"
+                    disabled={decidingId === ap.id}
+                    data-testid={`inbox-deny-${ap.id}`}
+                    onClick={() => {
+                      setDecidingId(ap.id);
+                      void decideApproval(ap.id, false)
+                        .catch((err: unknown) =>
+                          setErrorMsg(err instanceof Error ? err.message : 'Could not deny.'),
+                        )
+                        .finally(() => setDecidingId(null));
+                    }}
+                  >
+                    Deny
                   </button>
                 </div>
               ))}
