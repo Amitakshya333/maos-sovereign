@@ -119,6 +119,55 @@ export async function createCodeSession(workspace?: string): Promise<CodeSession
   });
 }
 
+export interface CodeSessionListItem {
+  session_id: string;
+  repo_root?: string;
+  [key: string]: unknown;
+}
+
+// GET /api/code/sessions -> [] when the endpoint is absent (404) or malformed.
+export async function listCodeSessions(): Promise<CodeSessionListItem[]> {
+  try {
+    const data = await apiJson<unknown>('/api/code/sessions');
+    const raw = Array.isArray(data) ? data : (data as { sessions?: unknown } | null)?.sessions;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item) =>
+        typeof item === 'string' ? { session_id: item } : (item as CodeSessionListItem | null),
+      )
+      .filter(
+        (item): item is CodeSessionListItem =>
+          typeof item?.session_id === 'string' && item.session_id.length > 0,
+      );
+  } catch (err) {
+    if (isCodeDisabled(err)) return [];
+    throw err;
+  }
+}
+
+// GET /api/code/sessions/{id}/files -> normalized paths, [] on 404/malformed.
+export async function listCodeFiles(sessionId: string): Promise<string[]> {
+  try {
+    const data = await apiJson<unknown>(
+      `/api/code/sessions/${encodeURIComponent(sessionId)}/files`,
+    );
+    const raw = Array.isArray(data) ? data : (data as { files?: unknown } | null)?.files;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((entry) =>
+        typeof entry === 'string'
+          ? entry
+          : typeof (entry as { path?: unknown } | null)?.path === 'string'
+            ? ((entry as { path: string }).path)
+            : '',
+      )
+      .filter((entry) => entry.length > 0);
+  } catch (err) {
+    if (isCodeDisabled(err)) return [];
+    throw err;
+  }
+}
+
 // POST /api/code/sessions/{id}/cancel. Cancels the active turn, if any.
 export async function cancelCodeSession(sessionId: string): Promise<void> {
   const res = await fetch(`/api/code/sessions/${encodeURIComponent(sessionId)}/cancel`, {
@@ -206,11 +255,18 @@ export async function streamCodeMessage(
   prompt: string,
   onEvent: (evt: CodeStreamEvent) => void,
   signal?: AbortSignal,
+  options?: { model_id?: string | null; enable_thinking?: boolean },
 ): Promise<number> {
   const res = await fetch(`/api/code/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: 'POST',
     headers: headers({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify({
+      prompt,
+      ...(options?.model_id ? { model_id: options.model_id } : {}),
+      ...(typeof options?.enable_thinking === 'boolean'
+        ? { enable_thinking: options.enable_thinking }
+        : {}),
+    }),
     signal,
   });
   return readSseStream(res, 0, onEvent);
