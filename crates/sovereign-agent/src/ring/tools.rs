@@ -1284,9 +1284,9 @@ pub async fn preview_with_extract(
         "list_dir" => preview_list_dir(args, ctx).await,
         "search_files" => preview_search_files(args, ctx).await,
         "find_duplicates" => preview_find_duplicates(args, ctx).await,
-        "read_document" => preview_read_document(args, ctx, doc_ctx).await,
-        "extract_table" => preview_extract_table(args, ctx, doc_ctx).await,
-        "extract_fields" => preview_extract_fields(args, ctx, doc_ctx, extract_ctx).await,
+        "read_document" => preview_read_document(args, ctx, mail_ctx, doc_ctx).await,
+        "extract_table" => preview_extract_table(args, ctx, mail_ctx, doc_ctx).await,
+        "extract_fields" => preview_extract_fields(args, ctx, mail_ctx, doc_ctx, extract_ctx).await,
         "table_to_xlsx" => preview_table_to_xlsx(args, ctx, mail_ctx, doc_ctx).await,
         "move_files" => preview_move_or_copy(args, ctx, mail_ctx, doc_ctx, BatchOpKind::Move).await,
         "copy_files" => preview_move_or_copy(args, ctx, mail_ctx, doc_ctx, BatchOpKind::Copy).await,
@@ -2737,6 +2737,7 @@ struct ReadDocumentArgs {
 async fn preview_read_document(
     args: Value,
     ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
     doc_ctx: Option<&DocToolCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
     let parsed: ReadDocumentArgs =
@@ -2798,32 +2799,19 @@ async fn preview_read_document(
         }
     };
 
-    let (_, vp) = match resolve_file_or_unique_name(&parsed.file, ctx) {
+    let raw_is_artifact = parsed
+        .file
+        .as_str()
+        .is_some_and(|s| s.trim_start().starts_with("artifact:/"));
+    let (bytes, name, vpath_str) = match load_document_bytes(&parsed.file, ctx, mail_ctx).await {
         Ok(pair) => pair,
         Err(err) => {
-            if let Some(res) = try_vault_note() {
-                return res;
-            }
-            return Err(err);
-        }
-    };
-    if !ctx.pins.source_root.is_empty()
-        && !ctx
-            .pins
-            .source_root
-            .iter()
-            .any(|p| vpath_matches_pin(&vp, p))
-    {
-        return Err(RingError::pin_violation(format!(
-            "source '{vp}' is outside pinned source_root"
-        )));
-    }
-    let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
-    let bytes = match ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await {
-        Ok(b) => b,
-        Err(err) => {
-            if let Some(res) = try_vault_note() {
-                return res;
+            // Artifact references resolve exclusively via the registry;
+            // never fall back to vault notes for them.
+            if !raw_is_artifact {
+                if let Some(res) = try_vault_note() {
+                    return res;
+                }
             }
             return Err(err);
         }
@@ -2857,14 +2845,14 @@ async fn preview_read_document(
     let taint_added = vec![Taint {
         level: TaintLevel::Content,
         source: TaintSource::File,
-        source_ref: vp.as_str().to_owned(),
+        source_ref: vpath_str.clone(),
         step_id: ctx.step_id.to_owned(),
     }];
 
     Ok(PreviewOutcome::Result {
         value: json!({
             "ok": true,
-            "file": vp.as_str(),
+            "file": vpath_str,
             "kind": extracted.kind,
             "pages": page_count,
             "text": wrapped,
@@ -3373,6 +3361,7 @@ struct ExtractTableArgs {
 async fn preview_extract_table(
     args: Value,
     ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
     doc_ctx: Option<&DocToolCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
     let parsed: ExtractTableArgs =
@@ -3388,20 +3377,7 @@ async fn preview_extract_table(
         .extractor
         .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
 
-    let (_, vp) = resolve_file_or_unique_name(&parsed.file, ctx)?;
-    if !ctx.pins.source_root.is_empty()
-        && !ctx
-            .pins
-            .source_root
-            .iter()
-            .any(|p| vpath_matches_pin(&vp, p))
-    {
-        return Err(RingError::pin_violation(format!(
-            "source '{vp}' is outside pinned source_root"
-        )));
-    }
-    let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
-    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+    let (bytes, name, vpath_str) = load_document_bytes(&parsed.file, ctx, mail_ctx).await?;
     let extracted = extractor
         .extract_for_agent(bytes, &name, dctx.allow_vision)
         .await?;
@@ -3415,14 +3391,14 @@ async fn preview_extract_table(
             .ok_or_else(|| {
                 RingError::not_found(
                     "not_found",
-                    format!("no table found at sheet/page {sp} in '{vp}'"),
+                    format!("no table found at sheet/page {sp} in '{vpath_str}'"),
                 )
             })?
             .clone()
     } else {
         // shortcut: no explicit table selector, add C6.3 amendment if evals need it
         select_table_deterministically(extracted.tables, parsed.header_hint.as_deref())
-            .ok_or_else(|| RingError::invalid_input(format!("no table found in '{vp}'")))?
+            .ok_or_else(|| RingError::invalid_input(format!("no table found in '{vpath_str}'")))?
     };
 
     let cell_verified = !extracted.requires_review;
@@ -3446,7 +3422,7 @@ async fn preview_extract_table(
         headers: doc_table.header,
         rows,
         requires_review: extracted.requires_review,
-        source: vp.as_str().to_owned(),
+        source: vpath_str.clone(),
     });
 
     let numeric_cols: Vec<bool> = (0..stored.headers.len())
@@ -3487,13 +3463,13 @@ async fn preview_extract_table(
             "row_count": stored.rows.len(),
             "preview_rows": preview_rows,
             "requires_review": stored.requires_review,
-            "source": vp.as_str(),
+            "source": vpath_str.clone(),
             "facts": facts,
         }),
         taint_added: vec![Taint {
             level: TaintLevel::Content,
             source: TaintSource::File,
-            source_ref: vp.as_str().to_owned(),
+            source_ref: vpath_str,
             step_id: ctx.step_id.to_owned(),
         }],
     })
@@ -3544,6 +3520,7 @@ struct ExtractFieldsArgs {
 async fn preview_extract_fields(
     args: Value,
     ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
     doc_ctx: Option<&DocToolCtx<'_>>,
     extract_ctx: Option<&mut ExtractRunCtx<'_>>,
 ) -> RingResult<PreviewOutcome> {
@@ -3598,9 +3575,44 @@ async fn preview_extract_fields(
     })?;
 
     let mut seen: HashSet<String> = HashSet::new();
-    let mut targets: Vec<VPath> = Vec::new();
+    // (bytes, display_name, vpath_str). Artifact references resolve via the
+    // registry (never via Roots); everything else via handle/vpath/host.
+    let mut targets: Vec<(Vec<u8>, String, String)> = Vec::new();
     for fref in parsed.files {
+        let artifact_spec: Option<String> = match &fref {
+            FileRef::VPath(vp) if vp.root() == "artifact" => Some(vp.as_str().to_owned()),
+            FileRef::Handle(h) => ctx
+                .schema_ctx
+                .handles
+                .get(h)
+                .filter(|rec| rec.path.root() == "artifact")
+                .map(|rec| rec.path.as_str().to_owned()),
+            _ => None,
+        };
+        if let Some(spec) = artifact_spec {
+            let Some((bytes, name)) = resolve_artifact_bytes(&spec, mail_ctx)? else {
+                return Err(RingError::invalid_input(format!(
+                    "artifact '{spec}' cannot be resolved without an artifact registry"
+                )));
+            };
+            if seen.insert(spec.clone()) {
+                targets.push((bytes, name, spec));
+            }
+            continue;
+        }
         let (key, vp) = resolve_file_ref(&fref, ctx)?;
+        if vp.root() == "artifact" {
+            let spec = vp.as_str().to_owned();
+            let Some((bytes, name)) = resolve_artifact_bytes(&spec, mail_ctx)? else {
+                return Err(RingError::invalid_input(format!(
+                    "artifact '{spec}' cannot be resolved without an artifact registry"
+                )));
+            };
+            if seen.insert(spec.clone()) {
+                targets.push((bytes, name, spec));
+            }
+            continue;
+        }
         if !ctx.pins.source_root.is_empty()
             && !ctx
                 .pins
@@ -3613,7 +3625,9 @@ async fn preview_extract_fields(
             )));
         }
         if seen.insert(key) {
-            targets.push(vp);
+            let display_name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+            let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+            targets.push((bytes, display_name, vp.as_str().to_owned()));
         }
     }
 
@@ -3624,26 +3638,20 @@ async fn preview_extract_fields(
     let mut any_requires_review = false;
     let mut taint_added = Vec::new();
 
-    for (idx, vp) in targets.iter().enumerate() {
-        let display_name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+    for (idx, (bytes, display_name, vpath_str)) in targets.iter().enumerate() {
         if let Some(tx) = ectx.progress_tx {
             let _ = tx.send(json!({
                 "run_id": ctx.run_id,
                 "id": format!("tc_ext_{idx}"),
                 "name": "extract_fields",
-                "arguments": { "file": vp.as_str(), "index": idx + 1, "total": targets.len() },
+                "arguments": { "file": vpath_str, "index": idx + 1, "total": targets.len() },
                 "step_id": ctx.step_id,
             }));
         }
 
-        let extracted_res = match ctx.host.read(vp, READ_DOCUMENT_MAX_BYTES).await {
-            Ok(bytes) => {
-                extractor
-                    .extract_for_agent(bytes, &display_name, dctx.allow_vision)
-                    .await
-            }
-            Err(e) => Err(e),
-        };
+        let extracted_res = extractor
+            .extract_for_agent(bytes.clone(), display_name, dctx.allow_vision)
+            .await;
 
         let mut row = Vec::with_capacity(specs.len() + 1);
         row.push(StoredCell {
@@ -3657,7 +3665,7 @@ async fn preview_extract_fields(
             Ok(doc) => doc,
             Err(_) => {
                 any_requires_review = true;
-                unverified_rows.push(vp.as_str().to_owned());
+                unverified_rows.push(vpath_str.clone());
                 for _ in &specs {
                     unverified_cells += 1;
                     row.push(StoredCell {
@@ -3675,7 +3683,7 @@ async fn preview_extract_fields(
         taint_added.push(Taint {
             level: TaintLevel::Content,
             source: TaintSource::File,
-            source_ref: vp.as_str().to_owned(),
+            source_ref: vpath_str.clone(),
             step_id: ctx.step_id.to_owned(),
         });
         if extracted.requires_review {
@@ -3685,7 +3693,7 @@ async fn preview_extract_fields(
         let full_text = extracted.pages.join("\n\n");
         let claims = call_extract_fields(
             ectx.llm,
-            &display_name,
+            display_name,
             &full_text,
             &specs,
             ectx.model_calls,
@@ -3707,7 +3715,7 @@ async fn preview_extract_fields(
             row.push(cell);
         }
         if row_has_unverified {
-            unverified_rows.push(vp.as_str().to_owned());
+            unverified_rows.push(vpath_str.clone());
         }
         rows.push(row);
     }
@@ -3718,7 +3726,7 @@ async fn preview_extract_fields(
         headers.push(f.name.clone());
     }
     let source_label = if targets.len() == 1 {
-        targets[0].as_str().to_owned()
+        targets[0].2.clone()
     } else {
         format!("{} files", targets.len())
     };
@@ -4201,6 +4209,99 @@ async fn preview_table_to_xlsx(
         }),
         taint_added: Vec::new(),
     })
+}
+
+/// Fix2/P2: resolve an `artifact:/<id>` file reference against the run's
+/// artifact registry (one choke point for read/extract tools).
+///
+/// Returns `Ok(None)` when `spec` is not an artifact URI. Known run
+/// artifacts resolve to `(bytes, display_name)`. Unknown ids, artifacts
+/// outside this run's membership, or a missing registry are hard
+/// `invalid_input` errors — never `root 'artifact' is not available`.
+fn resolve_artifact_bytes(
+    spec: &str,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<Option<(Vec<u8>, String)>> {
+    let Some(art_id) = spec.strip_prefix("artifact:/") else {
+        return Ok(None);
+    };
+    let art_id = art_id.trim();
+    if art_id.is_empty() {
+        return Err(RingError::invalid_input(format!(
+            "invalid artifact reference '{spec}'"
+        )));
+    }
+    let Some(mctx) = mail_ctx else {
+        return Err(RingError::invalid_input(format!(
+            "artifact '{spec}' cannot be resolved without an artifact registry"
+        )));
+    };
+    if !mctx
+        .run_artifacts
+        .iter()
+        .any(|a| a == art_id || a == spec)
+    {
+        return Err(RingError::invalid_input(format!(
+            "artifact '{spec}' is not part of this run"
+        )));
+    }
+    let registry = mctx.artifacts.ok_or_else(|| {
+        RingError::invalid_input(format!(
+            "artifact registry unavailable for '{spec}'"
+        ))
+    })?;
+    let loaded = registry
+        .get_bytes(art_id)
+        .map_err(RingError::from)?
+        .ok_or_else(|| RingError::invalid_input(format!("unknown artifact '{spec}'")))?;
+    let name = Path::new(&loaded.metadata.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(art_id)
+        .to_owned();
+    Ok(Some((loaded.bytes, name)))
+}
+
+/// Load document bytes for `read_document` / `extract_table` / `extract_fields`.
+///
+/// Artifact references (literal `artifact:/<id>` strings *or* file handles
+/// whose recorded path is an artifact URI) resolve via the registry;
+/// everything else follows the normal handle/vpath/host path.
+async fn load_document_bytes(
+    raw: &Value,
+    ctx: &ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+) -> RingResult<(Vec<u8>, String, String)> {
+    if let Some(spec) = raw.as_str() {
+        if let Some((bytes, name)) = resolve_artifact_bytes(spec.trim(), mail_ctx)? {
+            return Ok((bytes, name, spec.trim().to_owned()));
+        }
+    }
+    let (key, vp) = resolve_file_or_unique_name(raw, ctx)?;
+    if vp.root() == "artifact" {
+        if let Some((bytes, name)) = resolve_artifact_bytes(vp.as_str(), mail_ctx)? {
+            return Ok((bytes, name, vp.as_str().to_owned()));
+        }
+        return Err(RingError::invalid_input(format!(
+            "artifact '{vp}' cannot be resolved without an artifact registry"
+        )));
+    }
+    if !ctx.pins.source_root.is_empty()
+        && !ctx
+            .pins
+            .source_root
+            .iter()
+            .any(|p| vpath_matches_pin(&vp, p))
+    {
+        return Err(RingError::pin_violation(format!(
+            "source '{vp}' is outside pinned source_root"
+        )));
+    }
+    let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+    let _ = key;
+    Ok((bytes, name, vp.as_str().to_owned()))
 }
 
 fn resolve_file_or_unique_name(raw: &Value, ctx: &ToolRunCtx<'_>) -> RingResult<(String, VPath)> {

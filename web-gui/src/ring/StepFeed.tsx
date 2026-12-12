@@ -1,6 +1,7 @@
 // Thinking accordion + upgraded ToolChips (full redacted args/preview/duration)
 // + draft/verified streaming status.
 import { useState } from 'react';
+import { plainProgressText, plainToolLabel } from './coworkerHelpers';
 import type { FeedEntry, ThinkingEntry } from './ringReducer';
 
 function formatJsonPreview(val: unknown): string {
@@ -31,7 +32,11 @@ function ToolChip({
   status: string;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const label = args_summary ? `${name} ${args_summary}` : name;
+  const cleanArgs =
+    args_summary && !args_summary.trim().startsWith('{') && !args_summary.includes('artifact:/')
+      ? args_summary
+      : '';
+  const label = `${plainToolLabel(name)}${cleanArgs ? ` · ${cleanArgs}` : ''}`;
   const hasArgs = Object.keys(args).length > 0;
   const previewText = formatJsonPreview(output_preview);
 
@@ -118,7 +123,7 @@ export function StepFeed({
                 <li key={`${t.seq}-${idx}`} className="ring-thinking-item">
                   <span className="role-tag">{t.phase}</span>
                   <span className="ring-muted font-mono">{t.step_id}</span>
-                  <span>{t.text}</span>
+                  <span>{plainProgressText(t.text)}</span>
                 </li>
               ))}
             </ul>

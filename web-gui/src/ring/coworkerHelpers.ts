@@ -351,25 +351,93 @@ export function displayNameForFilePath(p: string): string {
   return last;
 }
 
+const PLAIN_TOOL_LABELS: Record<string, string> = {
+  write_file: 'Write a file',
+  read_document: 'Read a document',
+  ask_agent: 'Ask a coworker',
+  run_sandbox: 'Run a command',
+  code_run: 'Run code',
+  code_edit: 'Edit code',
+  search_files: 'Search files',
+  list_files: 'List files',
+  make_docx: 'Create a document',
+  make_pptx: 'Create a presentation',
+  make_xlsx: 'Create a spreadsheet',
+  create_thread: 'Start a thread',
+  send_message: 'Send a message',
+};
+
+export function plainToolLabel(tool: string): string {
+  const known = PLAIN_TOOL_LABELS[tool];
+  if (known) return known;
+  const spaced = tool.replace(/_/g, ' ').trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : tool;
+}
+
+const JARGON_RE = /artifact:\/|\/art_[a-z]+_|\bcatalogue\b|\bsrtn\b/i;
+
+export function plainStepLabel(raw: string | null | undefined, tool?: string): string {
+  const text = (raw ?? '').trim();
+  const fallback = tool ? plainToolLabel(tool) : 'Completed a step';
+  if (!text) return fallback;
+  if (tool && text.startsWith(`${tool}:`)) return plainToolLabel(tool);
+  if (JARGON_RE.test(text)) return fallback;
+  if (tool && text.includes(tool)) return plainToolLabel(tool);
+  return text;
+}
+
+export function plainProgressText(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return trimmed;
+  if (JARGON_RE.test(trimmed) || trimmed.startsWith('{')) return 'Working on the next step…';
+  return trimmed.replace(/\b[a-z][a-z0-9]*_[a-z0-9_]+\b/g, (w) =>
+    PLAIN_TOOL_LABELS[w] ? PLAIN_TOOL_LABELS[w].toLowerCase() : w.replace(/_/g, ' '),
+  );
+}
+
+function plainStepErrorText(message: string): string {
+  const scrubbed = plainProgressText(message);
+  return scrubbed === 'Working on the next step…' ? 'This step did not complete.' : scrubbed;
+}
+
+export interface PlainActivityStep extends ActivitySummaryStep {
+  error?: string;
+}
+
 export function buildPlainActivitySteps(state: RingViewState): {
   durationSecs: number;
-  steps: ActivitySummaryStep[];
+  steps: PlainActivityStep[];
 } {
   if (state.activity_summary) {
     return {
       durationSecs: Math.max(1, Math.round(state.activity_summary.duration_ms / 1000)),
-      steps: state.activity_summary.steps,
+      steps: state.activity_summary.steps.map((s) => {
+        const rawError = (s as { error?: unknown }).error;
+        const errorText =
+          typeof rawError === 'string'
+            ? rawError
+            : rawError && typeof rawError === 'object'
+              ? String((rawError as { message?: unknown }).message ?? '')
+              : '';
+        return {
+          ...s,
+          label: plainStepLabel(s.label),
+          error: errorText ? plainStepErrorText(errorText) : undefined,
+        };
+      }),
     };
   }
-  const steps: ActivitySummaryStep[] = [];
+  const steps: PlainActivityStep[] = [];
   if (state.plan?.steps) {
     for (const s of state.plan.steps) {
       if (s.status === 'pending' || s.status === 'skipped' || s.status === 'skipped_dry_run') continue;
+      const cleanedTitle = s.title.replace(/\{\{[^}]+\}\}/g, '').trim();
       steps.push({
         step_id: s.id,
-        label: s.title.replace(/\{\{[^}]+\}\}/g, '').trim() || s.tool.replace(/_/g, ' '),
+        label: cleanedTitle ? plainStepLabel(cleanedTitle, s.tool) : plainToolLabel(s.tool),
         ok: s.status === 'done',
         agent: s.agent,
+        error: state.step_errors[s.id] ? plainStepErrorText(state.step_errors[s.id]) : undefined,
       });
     }
   }
@@ -378,8 +446,9 @@ export function buildPlainActivitySteps(state: RingViewState): {
       if (f.kind === 'tool') {
         steps.push({
           step_id: f.step_id,
-          label: f.result_summary || f.name.replace(/_/g, ' '),
+          label: plainStepLabel(f.result_summary, f.name),
           ok: f.status === 'done',
+          error: f.error ? plainStepErrorText(f.error) : undefined,
         });
       }
     }

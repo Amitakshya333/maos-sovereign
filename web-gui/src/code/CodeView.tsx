@@ -78,6 +78,12 @@ function stripVerbatimPrefix(p: string): string {
   return p.replace(/^\\\\\?\\(?:UNC\\)?/i, (m) => (m.toUpperCase().includes('UNC') ? '\\\\' : ''));
 }
 
+function compactRepoLabel(p: string): string {
+  const clean = stripVerbatimPrefix(p).replace(/[\\/]+$/, '');
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? clean;
+}
+
 function formatElapsed(totalSeconds: number): string {
   const m = Math.floor(totalSeconds / 60);
   const s = totalSeconds % 60;
@@ -210,6 +216,10 @@ export function CodeView() {
   const filesForRef = useRef<string | null>(null);
   const allowBtnRef = useRef<HTMLButtonElement>(null);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
+  const pinnedToBottomRef = useRef(true);
+  const lastApprovalScrollRef = useRef<string | null>(null);
+  const seenUserTurnsRef = useRef<Set<string>>(new Set());
+  const livePendingUserRef = useRef<string | null>(null);
 
   const setBusyBoth = useCallback((v: boolean) => {
     busyRef.current = v;
@@ -251,10 +261,24 @@ export function CodeView() {
   }, [authNeeded]);
 
 
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+  }, []);
+
   useEffect(() => {
     const el = scrollRef.current;
+    if (el && pinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [msgs, tools, edits, busy]);
+
+  useEffect(() => {
+    const id = approval?.approvalId ?? null;
+    if (!id || lastApprovalScrollRef.current === id) return;
+    lastApprovalScrollRef.current = id;
+    const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [msgs, tools, edits, busy, approval]);
+  }, [approval?.approvalId]);
 
   useEffect(() => {
     if (!busy) return;
@@ -285,6 +309,18 @@ export function CodeView() {
     el.style.height = `${Math.max(44, Math.min(el.scrollHeight, 160))}px`;
   }, [draft]);
 
+  const recordUserTurn = useCallback((turnId: string | null, rawText: unknown) => {
+    const text = typeof rawText === 'string' ? rawText.trim() : '';
+    if (!text) return;
+    if (turnId && seenUserTurnsRef.current.has(turnId)) return;
+    if (turnId) seenUserTurnsRef.current.add(turnId);
+    if (livePendingUserRef.current && livePendingUserRef.current === text) {
+      livePendingUserRef.current = null;
+      return;
+    }
+    setMsgs((prev) => [...prev, { id: nextMsgId(), role: 'user', text }]);
+  }, []);
+
   const handleEvent = useCallback((evt: CodeStreamEvent) => {
     if (evt.seq !== null) {
       if (seenSeqRef.current.has(evt.seq)) return;
@@ -292,6 +328,11 @@ export function CodeView() {
     }
     const d = evt.data;
     switch (evt.name) {
+      case 'code.user.message': {
+        const tid = typeof d.turn_id === 'string' && d.turn_id ? d.turn_id : null;
+        recordUserTurn(tid, d.text ?? d.prompt);
+        break;
+      }
       case 'code.turn.started': {
         const id = nextMsgId();
         assistantIdRef.current = id;
@@ -300,6 +341,7 @@ export function CodeView() {
         currentTurnIdRef.current = tid;
         setCurrentTurnId(tid);
         turnDoneRef.current = false;
+        recordUserTurn(tid, d.prompt ?? d.user_message);
         setMsgs((prev) => [...prev, { id, role: 'assistant', text: '' }]);
         setBusyBoth(true);
         setError(null);
@@ -428,6 +470,7 @@ export function CodeView() {
       case 'code.turn.completed': {
         turnDoneRef.current = true;
         assistantIdRef.current = null;
+        setMsgs((prev) => prev.filter((m) => m.role !== 'assistant' || m.text.trim().length > 0));
         setBusyBoth(false);
         const calls = typeof d.tool_calls === 'number' ? d.tool_calls : 0;
         const status = typeof d.status === 'string' ? d.status : 'completed';
@@ -451,7 +494,7 @@ export function CodeView() {
       default:
         break;
     }
-  }, [setBusyBoth, tools.length]);
+  }, [recordUserTurn, setBusyBoth, tools.length]);
 
   const handleEventRef = useRef(handleEvent);
   handleEventRef.current = handleEvent;
@@ -482,6 +525,10 @@ export function CodeView() {
     turnDoneRef.current = false;
     seqRef.current = 0;
     seenSeqRef.current.clear();
+    seenUserTurnsRef.current.clear();
+    livePendingUserRef.current = null;
+    pinnedToBottomRef.current = true;
+    lastApprovalScrollRef.current = null;
     currentTurnIdRef.current = null;
     setMsgs([]);
     setTools([]);
@@ -588,6 +635,7 @@ export function CodeView() {
       setTurnStatus(null);
       setPhase('Thinking…');
       turnDoneRef.current = false;
+      livePendingUserRef.current = prompt;
       setMsgs((prev) => [...prev, { id: nextMsgId(), role: 'user', text: prompt }]);
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -626,6 +674,7 @@ export function CodeView() {
       } catch (err) {
         if (controller.signal.aborted) {
           if (!turnDoneRef.current) setStatusNote('Turn cancelled.');
+          setMsgs((prev) => prev.filter((m) => m.role !== 'assistant' || m.text.trim().length > 0));
         } else {
           setError(err instanceof Error ? err.message : 'Code turn failed.');
         }
@@ -724,6 +773,9 @@ export function CodeView() {
     if (sid) {
       void cancelCodeSession(sid).catch(() => undefined);
     }
+    assistantIdRef.current = null;
+    livePendingUserRef.current = null;
+    setMsgs((prev) => prev.filter((m) => m.role !== 'assistant' || m.text.trim().length > 0));
     setBusyBoth(false);
     setStatusNote('Turn cancelled.');
   }, [setBusyBoth]);
@@ -812,9 +864,13 @@ export function CodeView() {
                 Session…
               </option>
               {sessions.map((s) => (
-                <option key={s.session_id} value={s.session_id}>
+                <option
+                  key={s.session_id}
+                  value={s.session_id}
+                  title={s.repo_root ? stripVerbatimPrefix(s.repo_root) : s.session_id}
+                >
                   {s.session_id.slice(0, 8)}
-                  {s.repo_root ? ` · ${stripVerbatimPrefix(s.repo_root)}` : ''}
+                  {s.repo_root ? ` · ${compactRepoLabel(s.repo_root)}` : ''}
                 </option>
               ))}
             </select>
@@ -843,7 +899,7 @@ export function CodeView() {
         </div>
       ) : (
         <>
-          <div className="code-scroll" ref={scrollRef}>
+          <div className="code-scroll" ref={scrollRef} onScroll={handleScroll}>
             <div className="code-feed">
               {msgs.length === 0 && tools.length === 0 && !busy && (
                 <div className="code-empty">

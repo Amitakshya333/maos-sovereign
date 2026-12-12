@@ -50,6 +50,7 @@ export interface FeedToolEntry {
   output_preview: unknown;
   duration_ms?: number;
   status: string;
+  error?: string | null;
 }
 
 export interface FeedLineEntry {
@@ -94,6 +95,7 @@ export interface RingViewState {
   step_status: Record<string, string>;
   feed: FeedEntry[];
   thinking: ThinkingEntry[];
+  step_errors: Record<string, string>;
   agent_thoughts: AgentThoughtEntry[];
   reply: ReplyPayload | null;
   activity_summary: ActivitySummaryPayload | null;
@@ -136,6 +138,7 @@ export function initialRingState(): RingViewState {
     step_status: {},
     feed: [],
     thinking: [],
+    step_errors: {},
     agent_thoughts: [],
     reply: null,
     activity_summary: null,
@@ -250,6 +253,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
   switch (evt.name) {
     case 'run_started': {
       const p = as<RunStartedPayload>(evt.data);
+      next.step_errors = {};
       next.run_id = p.run_id;
       next.prompt = p.prompt;
       next.approval_inactive = false;
@@ -363,12 +367,16 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
           result_summary: null,
           output_preview: null,
           status: 'running',
+          error: null,
         },
       ];
       return next;
     }
     case 'step_result': {
       const p = as<StepResultPayload>(evt.data);
+      if (p.error?.message) {
+        next.step_errors = { ...next.step_errors, [p.step_id]: p.error.message };
+      }
       next.step_status = { ...next.step_status, [p.step_id]: p.status };
       if (next.plan) next.plan = withStepStatus(next.plan, p.step_id, p.status);
       if (next.active_step === p.step_id) next.active_step = null;
@@ -386,6 +394,7 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
             output_preview: p.output_preview ?? null,
             duration_ms: typeof p.duration_ms === 'number' ? p.duration_ms : undefined,
             status: p.status,
+            error: p.error?.message ?? null,
           };
           break;
         }

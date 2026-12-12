@@ -520,3 +520,17 @@
   font-size: var(--text-md);
   text-align: center;
 }
+
+@media (max-width: 960px) {
+  .code-header {
+    flex-wrap: wrap;
+    row-gap: var(--space-6);
+  }
+  .code-repo-root {
+    order: 3;
+    flex: 1 1 100%;
+  }
+  .code-session-select {
+    max-width: 160px;
+  }
+}

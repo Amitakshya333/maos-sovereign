@@ -45,8 +45,11 @@ import {
   extractPathsFromText,
   formatDateSeparator,
   formatRelativeTime,
+  plainProgressText,
+  plainToolLabel,
   type CoworkerProfile,
 } from './coworkerHelpers';
+import { usePinnedScroll } from '../hooks/usePinnedScroll';
 import { CoworkerInspectorDrawer } from './CoworkerInspectorDrawer';
 import {
   onActivateIsland,
@@ -101,6 +104,14 @@ const UNREAD_KEY = 'maos:cw:unread-threads';
 const LOOK_PREFS_KEY = 'maos:cw:avatar-looks';
 const BACKUP_MODEL_KEY = 'maos:cw:backup-models';
 const INSTRUCTIONS_KEY = 'maos:cw:instructions';
+
+function stripMarkdownSyntax(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*`_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const CALM_LINES = [
   'Working on it…',
@@ -361,7 +372,6 @@ export function RingWorkspaceView() {
   // D3 Timing states (400ms delay, 750ms activity row, rotating calm lines, 5s timer, 3s bottom anchor)
   const [runStartMs, setRunStartMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [anchorUntilMs, setAnchorUntilMs] = useState<number>(0);
 
   const [availableRoots, setAvailableRoots] = useState<string[]>(['downloads', 'documents', 'desktop', 'workspace']);
   const [journals, setJournals] = useState<JournalSummary[]>([]);
@@ -389,7 +399,15 @@ export function RingWorkspaceView() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const filePickerRef = useRef<HTMLInputElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
+  const {
+    containerRef: feedScrollRef,
+    endRef,
+    onScroll: onFeedScroll,
+    isPinned: feedPinned,
+    jumpToBottom: jumpFeedToBottom,
+  } = usePinnedScroll<HTMLDivElement>({
+    revealDeps: [state.feed.length, state.live_text, state.reply, state.done],
+  });
   const tabsWrapRef = useRef<HTMLDivElement>(null);
   const tabsOverflowRef = useRef<HTMLDivElement>(null);
   const seenMemToastRef = useRef<Set<string>>(new Set());
@@ -438,37 +456,28 @@ export function RingWorkspaceView() {
     [activeCoworkerId, roster],
   );
 
-  // D3 ticker while run active OR 3s post-stream bottom anchor active
+  // D3 ticker while run active (elapsed display); scroll following is handled
+  // by usePinnedScroll (pinned follow during active runs, no yank when read).
   useEffect(() => {
-    if (!active && Date.now() >= anchorUntilMs) return;
+    if (!active) return;
     const t = setInterval(() => setNowMs(Date.now()), 200);
     return () => clearInterval(t);
-  }, [active, anchorUntilMs]);
+  }, [active]);
 
   useEffect(() => {
     if (active) {
       setRunStartMs((prev) => prev ?? Date.now());
     } else {
       setRunStartMs(null);
-      if (state.done || state.reply) {
-        setAnchorUntilMs(Date.now() + 3000);
-      }
     }
   }, [active, state.done, state.reply, state.run_id]);
-
-  // 3-second bottom anchor after streaming finishes (D3 #5)
-  useEffect(() => {
-    if (Date.now() < anchorUntilMs) {
-      endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-    }
-  }, [anchorUntilMs, nowMs, state.live_text, state.reply, state.done]);
 
   // Status summary text while actively running (plain words only, no jargon!)
   const activeStepNote = useMemo(() => {
     for (let i = state.feed.length - 1; i >= 0; i--) {
       const f = state.feed[i];
       if (f.kind === 'tool' && f.status === 'running') {
-        const cleanTool = f.name.replace(/_/g, ' ');
+        const cleanTool = plainToolLabel(f.name);
         return `${activeCoworker.name} is running ${cleanTool}…`;
       }
       if (f.kind === 'line' && f.text) return f.text;
@@ -1484,7 +1493,7 @@ export function RingWorkspaceView() {
                       <span className="cw-contact-name">{row.cw.name}</span>
                       {timeStr && <span className="cw-contact-time tabular">{timeStr}</span>}
                     </div>
-                    <div className="cw-contact-preview">{row.previewText}</div>
+                    <div className="cw-contact-preview">{stripMarkdownSyntax(row.previewText)}</div>
                   </div>
                 </button>
               );
@@ -1650,6 +1659,8 @@ export function RingWorkspaceView() {
 
         {/* Conversation Feed */}
         <div
+          ref={feedScrollRef}
+          onScroll={onFeedScroll}
           className="cw-feed"
           aria-live="polite"
           aria-relevant="additions text"
@@ -2047,7 +2058,7 @@ export function RingWorkspaceView() {
                                 )}
                                 {!s.ok && shownStepErrors.has(s.step_id) && (
                                   <div className="cw-step-err-detail">
-                                    {state.error?.message || 'Step did not complete.'}
+                                    {s.error || state.error?.message || 'Step did not complete.'}
                                   </div>
                                 )}
                               </li>
@@ -2059,7 +2070,7 @@ export function RingWorkspaceView() {
                               <div className="cw-section-label">REASONING</div>
                               {state.thinking.map((th, idx) => (
                                 <div key={`${th.step_id}-${idx}`} className="cw-steps-reason-line">
-                                  {th.text}
+                                  {plainProgressText(th.text)}
                                 </div>
                               ))}
                             </div>
@@ -2124,6 +2135,16 @@ export function RingWorkspaceView() {
 
           <div ref={endRef} />
         </div>
+        {!feedPinned && (
+          <button
+            type="button"
+            className="cw-scroll-jump-btn"
+            data-testid="cw-jump-latest-btn"
+            onClick={jumpFeedToBottom}
+          >
+            Jump to latest
+          </button>
+        )}
 
         {/* Thread-scoped Undo toast */}
         {toast && (!toast.threadId || toast.threadId === selectedThreadId) && (

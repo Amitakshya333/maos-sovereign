@@ -37,6 +37,19 @@ export interface CompanyVaultViewProps {
   onAskAboutNote: (notePath: string, title: string) => void;
 }
 
+function cleanBacklinkSnippet(raw: string): string {
+  return raw
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/\[\[(?:[^\]|]*\|)?([^\]]*)$/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/(^|\s)#{1,6}\s+/g, '$1')
+    .replace(/(^|\s)[-*+]\s+/g, '$1')
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 interface ForceNode extends SimulationNodeDatum {
   id: string;
   label: string;
@@ -703,7 +716,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
                   data-testid={`backlink-${bl.source_path}`}
                 >
                   <div className="cw-backlink-title">{bl.title}</div>
-                  <div className="cw-mem-quote">{bl.snippet}</div>
+                  <div className="cw-mem-quote">{cleanBacklinkSnippet(bl.snippet)}</div>
                 </button>
               ))}
             </div>

@@ -6,6 +6,7 @@ import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
 import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
 import { AlertCircleIcon, ChatIcon, CheckCircleIcon, ChevronRightIcon, CloseIcon } from '../components/icons';
+import { usePinnedScroll } from '../hooks/usePinnedScroll';
 import { useModelSelector } from '../ring/useModelSelector';
 
 const STARTER_PROMPTS: Record<string, readonly string[]> = {
@@ -101,11 +102,8 @@ export const ChatView: React.FC = () => {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const pinnedToBottomRef = useRef<boolean>(true);
-  const prevClientHeightRef = useRef<number>(0);
 
   useEffect(() => {
     const el = composerRef.current;
@@ -124,44 +122,18 @@ export const ChatView: React.FC = () => {
     ? `${lastMsg.id}:${lastMsg.text.length}:${lastMsg.thinking?.length ?? 0}:${lastMsg.toolCalls.length}:${lastMsg.approvals.length}:${lastMsg.artifacts.length}:${lastMsg.streaming ? 1 : 0}`
     : 'empty';
 
+  const {
+    containerRef: messagesScrollRef,
+    onScroll: handleMessagesScroll,
+    jumpToBottom,
+  } = usePinnedScroll<HTMLDivElement>({
+    revealDeps: [messages.length, effectiveBotId, scrollSignature, chatSending],
+  });
+
   useEffect(() => {
-    pinnedToBottomRef.current = true;
     setToolsOpen(false);
-  }, [effectiveBotId]);
-
-  useEffect(() => {
-    const raf = requestAnimationFrame(() => {
-      const el = messagesScrollRef.current;
-      if (el && (pinnedToBottomRef.current || chatSending)) {
-        el.scrollTop = el.scrollHeight;
-      }
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [messages.length, effectiveBotId, scrollSignature, chatSending]);
-
-  useEffect(() => {
-    const container = messagesScrollRef.current;
-    if (!container || typeof ResizeObserver === 'undefined') return;
-    prevClientHeightRef.current = container.clientHeight;
-    const ro = new ResizeObserver(() => {
-      prevClientHeightRef.current = container.clientHeight;
-      if (pinnedToBottomRef.current) {
-        container.scrollTop = container.scrollHeight;
-      }
-    });
-    ro.observe(container);
-    return () => ro.disconnect();
-  }, []);
-
-  const handleMessagesScroll = () => {
-    const el = messagesScrollRef.current;
-    if (!el) return;
-    if (Math.abs(el.clientHeight - prevClientHeightRef.current) > 2) {
-      prevClientHeightRef.current = el.clientHeight;
-      return;
-    }
-    pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
-  };
+    jumpToBottom();
+  }, [effectiveBotId, jumpToBottom]);
 
   const addAttachment = () => {
     const cleaned = attachInput.trim().replace(/^["']|["']$/g, '');
@@ -594,8 +566,7 @@ export const ChatView: React.FC = () => {
               onClick={() => {
                 const text =
                   chatDraft.trim() ||
-                  [...messages].reverse().find((m) => m.sender === 'bot' && m.text)?.text ||
-                  [...messages].reverse().find((m) => m.sender === 'user')?.text ||
+                  [...messages].reverse().find((m) => m.sender === 'user' && m.text)?.text ||
                   '';
                 if (!text) return;
                 try {

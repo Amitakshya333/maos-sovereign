@@ -427,6 +427,24 @@ async fn code_api_streams_edit_and_run_with_approval_and_replay() {
 
     let events = parse_sse_frames(&raw_sse);
     let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+    let user_message_idx = names
+        .iter()
+        .position(|name| *name == "code.user.message")
+        .expect("turn stream should include the user prompt");
+    let turn_started_idx = names
+        .iter()
+        .position(|name| *name == "code.turn.started")
+        .unwrap();
+    assert!(user_message_idx < turn_started_idx);
+    assert_eq!(events[user_message_idx].data["role"], json!("user"));
+    assert_eq!(
+        events[user_message_idx].data["text"],
+        json!("Fix add(a, b)")
+    );
+    assert_eq!(
+        events[user_message_idx].data["turn_id"],
+        events[turn_started_idx].data["turn_id"]
+    );
     assert!(names.contains(&"code.turn.started"));
     assert!(names.contains(&"code.tool.call"));
     assert!(names.contains(&"code.tool.result"));
@@ -442,10 +460,10 @@ async fn code_api_streams_edit_and_run_with_approval_and_replay() {
         assert_eq!(ev.data["session_id"], json!(session_id));
     }
 
-    // Replay with ?after=2 returns only events with seq > 2.
+    // A cold replay from the beginning includes the user prompt before turn events.
     let mut replay_resp = client
         .get(format!(
-            "{}/api/code/sessions/{session_id}/events?after=2",
+            "{}/api/code/sessions/{session_id}/events?after_seq=0",
             srv.base_url
         ))
         .header(AUTHORIZATION, format!("Bearer {}", srv.token))
@@ -469,7 +487,9 @@ async fn code_api_streams_edit_and_run_with_approval_and_replay() {
     }
     let replayed = parse_sse_frames(&buf);
     assert!(!replayed.is_empty());
-    assert!(replayed.iter().all(|e| e.data["seq"].as_u64().unwrap() > 2));
+    assert_eq!(replayed[0].event, "code.user.message");
+    assert_eq!(replayed[0].data["text"], json!("Fix add(a, b)"));
+    assert!(replayed.iter().any(|e| e.event == "code.turn.started"));
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ import {
   displayNameForFilePath,
   extractPathsFromText,
 } from './coworkerHelpers';
+import { usePinnedScroll } from '../hooks/usePinnedScroll';
 import { DelegationTree } from './DelegationTree';
 import { MarkdownText, selfCheckMarkdownText } from '../components/MarkdownText';
 import { PlanCard, selfCheckPlanSlots } from './PlanCard';
@@ -72,7 +73,20 @@ export function RingOverlay() {
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
+  const {
+    containerRef: transcriptScrollRef,
+    endRef,
+    onScroll: onTranscriptScroll,
+  } = usePinnedScroll<HTMLDivElement>({
+    revealDeps: [
+      state.feed.length,
+      state.thinking.length,
+      state.agent_thoughts.length,
+      state.done,
+      state.pending_approval,
+      state.plan?.revision,
+    ],
+  });
   const prevPendingRef = useRef<string | null>(null);
   const prevDoneRef = useRef(false);
 
@@ -198,10 +212,7 @@ export function RingOverlay() {
     return () => clearInterval(t);
   }, [active]);
 
-  useEffect(() => {
-    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    endRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
-  }, [state.feed.length, state.thinking.length, state.agent_thoughts.length, state.done, state.pending_approval, state.plan?.revision]);
+
 
   const doHide = useCallback(async () => {
     const ok = await ringNative.hide();
@@ -410,7 +421,13 @@ export function RingOverlay() {
       )}
 
       <div className={drawerOpen ? 'ring-overlay-body ring-overlay-body-split' : 'ring-overlay-body'}>
-        <div className="ring-transcript" aria-live="polite" aria-relevant="additions text">
+        <div
+          ref={transcriptScrollRef}
+          onScroll={onTranscriptScroll}
+          className="ring-transcript"
+          aria-live="polite"
+          aria-relevant="additions text"
+        >
           {visual === 'disabled' && <div>Ring is switched off in settings.</div>}
           {loadError && (
             <div role="status" className="cw-calm-note">

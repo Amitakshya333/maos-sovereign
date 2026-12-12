@@ -1,6 +1,7 @@
 // DESIGN.md D5/D7 Routines View + Week Calendar + CONTRACTS.md 5.3 & A7 policies.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDownIcon, ChevronRightIcon, PlusIcon, TrashIcon } from '../components/icons';
+import { MarkdownText } from '../components/MarkdownText';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime, type CoworkerProfile } from './coworkerHelpers';
 import {
@@ -618,16 +619,35 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                         <div className="cw-d7-body">No runs recorded yet.</div>
                       ) : (
                         <div className="cw-mem-list">
-                          {runs.map((runRow) => (
-                            <div key={runRow.id} className="cw-mem-row">
-                              <div className="cw-mem-row-body">
-                                <div className="cw-mem-val">{runRow.summary || runRow.status}</div>
-                                <div className="cw-mem-quote">
-                                  {runRow.status} · {runRow.gate_outcome} · {formatRelativeTime(runRow.triggered_at)}
+                          {runs.map((runRow) => {
+                            const summaryText = (runRow.summary || '').trim();
+                            const errorText = (runRow.error || '').trim();
+                            return (
+                              <div key={runRow.id} className="cw-mem-row">
+                                <div className="cw-mem-row-body">
+                                  {summaryText ? (
+                                    <div className="cw-mem-val">
+                                      <MarkdownText text={summaryText} />
+                                    </div>
+                                  ) : errorText ? (
+                                    <div className="cw-mem-val cw-inline-alert" role="status">
+                                      {errorText}
+                                    </div>
+                                  ) : (
+                                    <div className="cw-mem-val">No summary recorded.</div>
+                                  )}
+                                  {summaryText && errorText && (
+                                    <div className="cw-inline-alert" role="status">
+                                      {errorText}
+                                    </div>
+                                  )}
+                                  <div className="cw-mem-quote">
+                                    {runRow.status} · {runRow.gate_outcome} · {formatRelativeTime(runRow.triggered_at)}
+                                  </div>
                                 </div>
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

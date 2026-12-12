@@ -455,6 +455,16 @@ async fn post_code_message(
     let turn_id = format!("ct_{}", Uuid::new_v4().simple());
     let (raw_tx, mut raw_rx) = mpsc::channel::<CodeEvent>(128);
     let (wire_tx, wire_rx) = mpsc::unbounded_channel::<WireCodeEvent>();
+    let user_message_event = append_wire_event_data(
+        &session,
+        "code.user.message",
+        json!({
+            "turn_id": turn_id.clone(),
+            "role": "user",
+            "text": body.prompt,
+        }),
+    );
+    let _ = wire_tx.send(user_message_event);
 
     let session_for_loop = Arc::clone(&session);
     let deny_roots = state.tool_deps.deny_roots.clone();
@@ -540,14 +550,22 @@ async fn post_code_message(
 
 fn append_wire_event(session: &CodeSessionEntry, ev: CodeEvent) -> WireCodeEvent {
     let event_name = ev.event_name().to_owned();
-    let mut data_map = match serde_json::to_value(&ev) {
+    let data_map = match serde_json::to_value(&ev) {
         Ok(Value::Object(mut top)) => match top.remove("data") {
             Some(Value::Object(inner)) => inner,
             _ => Map::new(),
         },
         _ => Map::new(),
     };
+    append_wire_event_data(session, &event_name, Value::Object(data_map))
+}
 
+fn append_wire_event_data(
+    session: &CodeSessionEntry,
+    event_name: &str,
+    data: Value,
+) -> WireCodeEvent {
+    let mut data_map = data.as_object().cloned().unwrap_or_default();
     let wire = {
         let mut guard = session.events.lock().unwrap_or_else(|e| e.into_inner());
         let seq = (guard.len() as u64) + 1;
@@ -555,7 +573,7 @@ fn append_wire_event(session: &CodeSessionEntry, ev: CodeEvent) -> WireCodeEvent
         data_map.insert("session_id".to_owned(), json!(session.session_id));
         let wire = WireCodeEvent {
             seq,
-            event: event_name,
+            event: event_name.to_owned(),
             data: Value::Object(data_map),
         };
         guard.push(wire.clone());
@@ -567,6 +585,7 @@ fn append_wire_event(session: &CodeSessionEntry, ev: CodeEvent) -> WireCodeEvent
 
 #[derive(Debug, Deserialize)]
 struct CodeEventsQuery {
+    #[serde(alias = "after_seq")]
     after: Option<u64>,
 }
 

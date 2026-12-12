@@ -17,8 +17,8 @@ use crate::ring::extract::DocExtractor;
 use crate::ring::fsops::{self, undo_journal, UndoResult};
 use crate::ring::llmcalls::{
     call_child_report_with_budget, call_plan, call_prose_with_layout, fill_args_with_budget,
-    fill_args_with_run_handles, fill_slots, plan_child_with_budget, ExtraFillHandles, PlanEntry,
-    ProsePromptLayout,
+    fill_args_with_run_handles, fill_slots, plan_child_with_budget, task_is_tool_echo,
+    ExtraFillHandles, PlanEntry, ProsePromptLayout,
 };
 use crate::ring::mail::{
     extract_bare_email_from_header, neutralize_evidence_markers, verify_and_read_attachment_bytes,
@@ -59,7 +59,7 @@ use crate::ring::types::{
     MemoryV2WriteResult, Plan, PlanId, PlanInstanceMeta, PlanPins, PlanSlotInfo, PlanSource,
     PlanStep, PlannedStepMeta, RingBotPersona, RingError, RingEvent, RingResult, RoutineRow,
     RoutineRunLocation, RunId, RunMode, RunRow, RunState, RunStatus, StepStatus, Taint, TaintLevel,
-    TaintSource, ThreadCheckpoint, ThreadDocRow, Tier, UpsertThreadDocInput,
+    TaintSource, ThreadCheckpoint, ThreadDocRow, Tier, UpsertThreadDocInput, VPath,
     CAPTURE_IDLE_MIN_TURNS, CAPTURE_IDLE_SECS, CHECKPOINT_TOTAL_CAP_CHARS,
     DEFAULT_MEMORY_CAP_CHARS,
 };
@@ -3246,10 +3246,17 @@ impl RingRuntime {
             // If all entries were `cannot_do` or all instances failed slot resolution -> finish Partial with 0 tool calls.
             let any_pending = plan.steps.iter().any(|s| s.status == StepStatus::Pending);
             if !any_pending {
-                let msg = if !state.remaining.is_empty() {
-                    state.remaining.join("; ")
-                } else {
+                let msg = if state.remaining.is_empty() && plan.steps.is_empty() {
                     "Nothing to execute.".to_owned()
+                } else {
+                    // Fix2/P2: plain-English summary; raw `cannot_do` titles
+                    // stay in `remaining`/step details, not the chat reply.
+                    let done = plan
+                        .steps
+                        .iter()
+                        .filter(|s| s.status == StepStatus::Done)
+                        .count();
+                    Self::partial_run_summary(done, plan.steps.len(), &state.remaining)
                 };
                 return self
                     .finish_done(
@@ -5446,7 +5453,14 @@ impl RingRuntime {
             )
             .await?
         } else if !state.remaining.is_empty() {
-            state.remaining.join("; ")
+            // Fix2/P2: plain-English summary; raw titles and backend errors
+            // stay in `step_result.error` and `remaining`, not the chat reply.
+            let done = plan
+                .steps
+                .iter()
+                .filter(|s| s.status == StepStatus::Done)
+                .count();
+            Self::partial_run_summary(done, plan.steps.len(), &state.remaining)
         } else {
             "Finished partially.".to_owned()
         };
@@ -7622,6 +7636,37 @@ impl RingRuntime {
         Ok(())
     }
 
+/// Fix2/P2: plain-English top-level summary for partial runs.
+///
+/// Machine diagnostics (`cannot_do` titles, backend error strings such as
+/// `root 'artifact' is not available`) stay in `step_result.error` and the
+/// `remaining` list; the user-facing chat summary names only coarse outcome
+/// counts so raw tool jargon never leaks into the reply.
+pub fn partial_run_summary(
+    completed_steps: usize,
+    total_steps: usize,
+    pending_details: &[String],
+) -> String {
+    if pending_details.len() == 1 {
+        let msg = pending_details[0].trim();
+        let has_raw_diag = msg.contains("root '")
+            || msg.contains("artifact:/")
+            || msg.contains("ask_agent")
+            || msg.contains("os error")
+            || msg.contains("extract_unsupported")
+            || msg.contains("invalid_input")
+            || msg.contains("model_output_invalid")
+            || msg.contains("cannot_do");
+        if !msg.is_empty() && !has_raw_diag {
+            return msg.to_owned();
+        }
+    }
+    if total_steps == 0 || completed_steps >= total_steps {
+        return "Finished partially.".to_owned();
+    }
+    format!("Finished partially: {completed_steps} of {total_steps} steps completed. See step details for what did not finish.")
+}
+
     #[allow(clippy::too_many_arguments)]
     async fn finish_done(
         &self,
@@ -7824,6 +7869,13 @@ impl RingRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RingError::invalid_input("ask_agent requires non-empty 'task'"))?;
+        // Fix2/P2: reject planner/filler echoes of the tool name; a child run
+        // with `Task: ask_agent` can only produce confusing follow-on errors.
+        if task_is_tool_echo(task, "ask_agent") {
+            return Err(RingError::invalid_input(
+                "ask_agent requires a task describing the delegated work, not the tool name",
+            ));
+        }
         let inputs: Vec<String> = args
             .get("inputs")
             .and_then(|v| v.as_array())
@@ -7988,6 +8040,58 @@ impl RingRuntime {
                             )));
                         }
                         child_schema_ctx.handles.insert(inp.clone(), rec.clone());
+                    } else if let Some(art_id) = inp.strip_prefix("artifact:/") {
+                        // Fix2/P2: produced artifacts hand off via the registry,
+                        // never via Roots (which reserves `artifact` and would
+                        // reject it). Unknown or out-of-run ids fail loudly.
+                        let art_id = art_id.trim();
+                        if art_id.is_empty() {
+                            return Err(RingError::invalid_input(format!(
+                                "invalid child input '{inp}'"
+                            )));
+                        }
+                        if !parent_state
+                            .run_artifacts
+                            .iter()
+                            .any(|a| a == art_id || a == inp)
+                        {
+                            return Err(RingError::invalid_input(format!(
+                                "child input '{inp}' is not a known run artifact"
+                            )));
+                        }
+                        let registry = self.artifacts.as_deref().ok_or_else(|| {
+                            RingError::invalid_input(format!(
+                                "artifact registry unavailable for child input '{inp}'"
+                            ))
+                        })?;
+                        let loaded = registry
+                            .get_bytes(art_id)
+                            .map_err(RingError::from)?
+                            .ok_or_else(|| {
+                                RingError::invalid_input(format!(
+                                    "unknown child input artifact '{inp}'"
+                                ))
+                            })?;
+                        let name = Path::new(&loaded.metadata.path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(art_id)
+                            .to_owned();
+                        let h = format!("f{}", child_schema_ctx.next_handle);
+                        child_schema_ctx.next_handle += 1;
+                        child_schema_ctx.handles.insert(
+                            h.clone(),
+                            FileRecord {
+                                h,
+                                path: VPath::from_parts("artifact", art_id)?,
+                                name: name.clone(),
+                                ext: crate::ring::extract::file_ext_lower(&name),
+                                size: loaded.bytes.len() as u64,
+                                modified: String::new(),
+                                is_dir: false,
+                            },
+                        );
                     } else if let Ok(vp) = self.roots.parse(inp) {
                         if !parent_pins.source_root.is_empty()
                             && !parent_pins
@@ -8015,6 +8119,12 @@ impl RingRuntime {
                                 },
                             );
                         }
+                    } else {
+                        // Fix2/P2: fail loudly instead of silently omitting the
+                        // input and echoing a pseudo-path into prompt text.
+                        return Err(RingError::invalid_input(format!(
+                            "child input '{inp}' is not a known file handle, virtual path, or run artifact"
+                        )));
                     }
                 }
             }
@@ -8213,6 +8323,13 @@ impl RingRuntime {
                         }
 
                         let run_llm = self.llm_for_run(run_id);
+                        // Fix2/P2: seed the child fill with the parent's produced
+                        // artifacts so `attachments` / `copy_files` enums (and
+                        // their validation) know the handed-off ids.
+                        let child_extra = ExtraFillHandles {
+                            artifacts: parent_state.run_artifacts.clone(),
+                            ..Default::default()
+                        };
                         let mut filled_args = match fill_args_with_budget(
                             run_llm.as_ref(),
                             &synth_step,
@@ -8221,6 +8338,7 @@ impl RingRuntime {
                             &child_ctx_summary,
                             &mut parent_state.model_calls,
                             &mut parent_state.model_used,
+                            Some(&child_extra),
                             Some((&child_budget, REPORT_BUDGET_RESERVE)),
                         )
                         .await
@@ -8318,7 +8436,7 @@ impl RingRuntime {
                                     &child_schema_ctx,
                                     task,
                                     &child_ctx_summary,
-                                    &ExtraFillHandles::default(),
+                                    &child_extra,
                                     &child_facts,
                                     &child_evidence,
                                     &mut filled_args,

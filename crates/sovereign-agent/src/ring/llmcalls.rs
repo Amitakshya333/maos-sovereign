@@ -24,7 +24,8 @@ const PROSE_MAX_TOKENS: u32 = 1500;
 const RETRY_MAX_TOKENS_CAP: u32 = 2048;
 const MAX_HANDLES_PER_CALL: usize = 120;
 
-const SYSTEM_PLAN: &str = "Break the task into at most 4 steps using only tools in the `use` enum. Use `cannot_do` for any part none of the entries can perform and explain why in `intent`. Return JSON matching the schema.";
+const SYSTEM_PLAN: &str = "Break the task into at most 6 steps using only tools in the `use` enum. Use `cannot_do` for any part none of the entries can perform and explain why in `intent`. Return JSON matching the schema.";
+const SYSTEM_PLAN_CHILD: &str = "Break the task into at most 4 steps using only tools in the `use` enum. Use `cannot_do` for any part none of the entries can perform and explain why in `intent`. Return JSON matching the schema.";
 const SYSTEM_SLOTS_PINNED: &str = "Extract only the requested pinned slot values directly from the user's prompt. Use null when the user did not specify a value. Return JSON matching the schema.";
 const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from the user's prompt and run context. Use null when unspecified. Return JSON matching the schema.";
 const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
@@ -152,6 +153,18 @@ pub struct ExtraFillHandles {
     pub tables: Vec<String>,
     pub user_attachments: Vec<String>,
     pub require_only_schema_required: bool,
+}
+
+/// Fix2/P2: planner/filler echo guard. A `task`/`intent` that merely repeats
+/// the tool name (case-insensitive, e.g. `task: "ask_agent"`) carries no
+/// delegable content and must be rejected so the caller can replan with the
+/// real goal instead of spawning a nonsense child run.
+pub fn task_is_tool_echo(task: &str, tool: &str) -> bool {
+    let trimmed = task.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.eq_ignore_ascii_case(tool.trim())
 }
 
 fn append_memory_to_user(user_msg: &mut String, memory_section: Option<&str>) {
@@ -494,6 +507,7 @@ pub async fn fill_args_with_tokens(
         model_calls,
         model_used,
         None,
+        None,
     )
     .await
 }
@@ -507,6 +521,7 @@ pub async fn fill_args_with_budget(
     context_summary: &str,
     model_calls: &mut usize,
     model_used: &mut String,
+    extra: Option<&ExtraFillHandles>,
     budget: Option<(&ChildBudget, u32)>,
 ) -> RingResult<(Value, u32)> {
     if step.fill.is_empty() {
@@ -518,7 +533,7 @@ pub async fn fill_args_with_budget(
         schema_ctx,
         prompt,
         context_summary,
-        None,
+        extra,
         model_calls,
         model_used,
         budget,
@@ -1062,6 +1077,19 @@ fn validate_args_response(
                     let s = f
                         .as_str()
                         .ok_or_else(|| RingError::invalid_input("file handle must be string"))?;
+                    if step.tool == "extract_fields" {
+                        if let Some(art_id) = s.strip_prefix("artifact:/") {
+                            let known_artifact = extra.is_some_and(|ext| {
+                                ext.artifacts.iter().any(|item| item == art_id || item == s)
+                            });
+                            if !known_artifact {
+                                return Err(RingError::invalid_input(format!(
+                                    "invalid artifact handle '{s}'"
+                                )));
+                            }
+                            continue;
+                        }
+                    }
                     check_handle(s)?;
                 }
             }
@@ -1130,6 +1158,11 @@ fn validate_args_response(
                 if task.trim().is_empty() || task.chars().count() > 400 {
                     return Err(RingError::invalid_input(
                         "ask_agent task must be 1..=400 chars",
+                    ));
+                }
+                if task_is_tool_echo(task, "ask_agent") {
+                    return Err(RingError::invalid_input(
+                        "ask_agent task must describe the delegated work, not repeat the tool name",
                     ));
                 }
             }
@@ -1357,7 +1390,7 @@ pub async fn plan_child_with_budget(
         llm,
         ConstrainedSpec {
             schema_name: "plan",
-            system_prompt: SYSTEM_PLAN,
+            system_prompt: SYSTEM_PLAN_CHILD,
             user_prompt: &user_msg,
             schema,
             initial_max_tokens: PLAN_MAX_TOKENS,
@@ -1409,6 +1442,11 @@ fn validate_plan_entries(
             return Err(RingError::invalid_input(
                 "plan step intent exceeds 160 chars",
             ));
+        }
+        if task_is_tool_echo(&intent, use_tool) {
+            return Err(RingError::invalid_input(format!(
+                "plan step intent must describe the work, not repeat the tool name '{use_tool}'"
+            )));
         }
         out.push(PlanEntry {
             use_tool: use_tool.to_owned(),

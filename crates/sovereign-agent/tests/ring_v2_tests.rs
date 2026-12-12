@@ -13,7 +13,7 @@ use sovereign_agent::ring::router::{
     planner_use_catalogue, MetaControlAction,
 };
 use sovereign_agent::ring::{
-    find_tool, load_recipes_dir, preview, preview_with_extract, AutoApprove, ChildBudget,
+    find_tool, load_recipes_dir, preview, preview_with_extra, preview_with_extract, AutoApprove, ChildBudget,
     DocToolCtx, Effect, InsertTelemetryInput, LocalFileHost, PlainTextExtractor, PlanPins,
     PreviewOutcome, Recipe, RingBotPersona, RingEvent, RingRoots, RingRuntime, RingRuntimeConfig,
     RingStore, RunMode, RunStatus, SchemaCtx, StartRun, Taint, TaintLevel, TaintSource, Tier,
@@ -1216,4 +1216,410 @@ async fn w3_l07_startup_propagates_audit_errors() {
         .await
         .expect_err("L-07: startup audit failure must propagate");
     assert_eq!(startup_err.code, "audit_unavailable");
+}
+
+// --- Fix2/P2 (seat p2): artifact bridge, delegation handoff, echo guard,
+// --- planner alignment, plain partial summaries. TDD RED first. ---
+
+use sha2::{Digest, Sha256};
+use sovereign_agent::ring::llmcalls::task_is_tool_echo as fix2_task_is_tool_echo;
+use sovereign_agent::ring::RingRuntime as Fix2RingRuntime;
+use sovereign_agent::ring::{
+    MailPolicyConfig as Fix2MailPolicyConfig, MailToolCtx as Fix2MailToolCtx,
+};
+use sovereign_agent::ArtifactRegistry as Fix2ArtifactRegistry;
+use sovereign_types::{Artifact as Fix2Artifact, ArtifactKind as Fix2ArtifactKind};
+
+fn fix2_register_text_artifact(
+    data_dir: &std::path::Path,
+    file_name: &str,
+    content: &str,
+    assigned_id: &str,
+) -> (Arc<Fix2ArtifactRegistry>, Fix2Artifact) {
+    let registry = Arc::new(Fix2ArtifactRegistry::open(data_dir).unwrap());
+    let target = registry.artifacts_dir().join(file_name);
+    fs::write(&target, content.as_bytes()).unwrap();
+    let digest = hex::encode(Sha256::digest(content.as_bytes()));
+    let artifact = registry
+        .register_for_owner(
+            Fix2Artifact {
+                id: String::new(),
+                kind: Fix2ArtifactKind::Text,
+                path: target.to_string_lossy().into_owned(),
+                sha256: digest,
+                owner_user_id: None,
+            },
+            Some(assigned_id.to_owned()),
+            Some("local:test"),
+        )
+        .unwrap();
+    (registry, artifact)
+}
+
+fn fix2_docw_personas() -> Vec<RingBotPersona> {
+    vec![
+        RingBotPersona {
+            id: "lead".to_owned(),
+            name: "Ring Lead".to_owned(),
+            description: "Lead".to_owned(),
+            system_prompt: "You are Ring Lead.".into(),
+            ring_tools: Vec::new(),
+            ..Default::default()
+        },
+        RingBotPersona {
+            id: "doc-writer".to_owned(),
+            name: "Doc Writer".to_owned(),
+            description: "Writes docs".to_owned(),
+            system_prompt: "You are Doc Writer.".into(),
+            ring_tools: vec!["read_document".to_owned(), "search_files".to_owned()],
+            ..Default::default()
+        },
+    ]
+}
+
+#[tokio::test]
+async fn fix2_p2_artifact_read_document_resolves_registry_bytes() {
+    let env = HarnessEnv::new("fix2_artifact_read");
+    let body = "Q4 turbine output averaged 18 MW.";
+    let (registry, artifact) =
+        fix2_register_text_artifact(&env.data_dir, "fix2_brief.txt", body, "art_txt_fix2read");
+
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots().available_names();
+    let host = env.host();
+    let store = env.store();
+    let pins = PlanPins::default();
+    let mut tctx = ToolRunCtx {
+        host: host.as_ref(),
+        roots: &env.roots(),
+        store: store.as_ref(),
+        pins: &pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_fix2_read",
+        step_id: "s1",
+        user_id: "local:test",
+        has_content_taint: false,
+        bot_id: None,
+        thread_id: None,
+    };
+    let mail_cfg = Fix2MailPolicyConfig::default();
+    let facts = BTreeMap::new();
+    let run_artifacts = vec![artifact.id.clone()];
+    let mail_ctx = Fix2MailToolCtx {
+        mail_config: &mail_cfg,
+        mail_transport: None,
+        mail_reader: None,
+        artifacts: Some(registry.as_ref()),
+        run_artifacts: &run_artifacts,
+        user_attachments: &[],
+        evidence: "",
+        facts: &facts,
+    };
+    let doc_ctx = DocToolCtx {
+        extractor: Some(&PlainTextExtractor),
+        tool_deps: None,
+        allow_vision: false,
+        caller: None,
+    };
+
+    // Produced artifact must read through the registry, never via Roots.
+    let spec = format!("artifact:/{}", artifact.id);
+    let PreviewOutcome::Result { value, .. } = preview_with_extra(
+        "read_document",
+        json!({ "file": spec }),
+        &mut tctx,
+        Some(&mail_ctx),
+        Some(&doc_ctx),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected read_document result for run artifact");
+    };
+    assert_eq!(value["ok"], json!(true));
+    assert!(
+        value["text"].as_str().unwrap().contains("18 MW"),
+        "registry bytes missing: {value:?}"
+    );
+
+    // Unknown artifact id must be invalid_input, never root_unavailable.
+    let unknown_err = preview_with_extra(
+        "read_document",
+        json!({ "file": "artifact:/art_txt_missing" }),
+        &mut tctx,
+        Some(&mail_ctx),
+        Some(&doc_ctx),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unknown_err.code, "invalid_input", "unexpected: {unknown_err:?}");
+    assert!(
+        !unknown_err.message.contains("not available"),
+        "must not leak root_unavailable: {unknown_err:?}"
+    );
+
+    // Artifact outside this run's membership must be rejected, not resolved.
+    let empty_run: Vec<String> = Vec::new();
+    let strict_ctx = Fix2MailToolCtx {
+        mail_config: &mail_cfg,
+        mail_transport: None,
+        mail_reader: None,
+        artifacts: Some(registry.as_ref()),
+        run_artifacts: &empty_run,
+        user_attachments: &[],
+        evidence: "",
+        facts: &facts,
+    };
+    let strict_err = preview_with_extra(
+        "read_document",
+        json!({ "file": spec }),
+        &mut tctx,
+        Some(&strict_ctx),
+        Some(&doc_ctx),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(strict_err.code, "invalid_input", "unexpected: {strict_err:?}");
+}
+
+#[tokio::test]
+async fn fix2_p2_artifact_extract_table_resolves_registry_bytes() {
+    let env = HarnessEnv::new("fix2_artifact_table");
+    let csv = "pump,rms\nP-12,2.4\nP-13,3.1\n";
+    let (registry, artifact) =
+        fix2_register_text_artifact(&env.data_dir, "fix2_pumps.csv", csv, "art_txt_fix2table");
+
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots().available_names();
+    let host = env.host();
+    let store = env.store();
+    let pins = PlanPins::default();
+    let mut tctx = ToolRunCtx {
+        host: host.as_ref(),
+        roots: &env.roots(),
+        store: store.as_ref(),
+        pins: &pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_fix2_table",
+        step_id: "s1",
+        user_id: "local:test",
+        has_content_taint: false,
+        bot_id: None,
+        thread_id: None,
+    };
+    let mail_cfg = Fix2MailPolicyConfig::default();
+    let facts = BTreeMap::new();
+    let run_artifacts = vec![artifact.id.clone()];
+    let mail_ctx = Fix2MailToolCtx {
+        mail_config: &mail_cfg,
+        mail_transport: None,
+        mail_reader: None,
+        artifacts: Some(registry.as_ref()),
+        run_artifacts: &run_artifacts,
+        user_attachments: &[],
+        evidence: "",
+        facts: &facts,
+    };
+    let doc_ctx = DocToolCtx {
+        extractor: Some(&PlainTextExtractor),
+        tool_deps: None,
+        allow_vision: false,
+        caller: None,
+    };
+
+    let spec = format!("artifact:/{}", artifact.id);
+    let PreviewOutcome::Result { value, .. } = preview_with_extract(
+        "extract_table",
+        json!({ "file": spec }),
+        &mut tctx,
+        Some(&mail_ctx),
+        Some(&doc_ctx),
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected extract_table result for run artifact");
+    };
+    assert_eq!(value["headers"], json!(["pump", "rms"]));
+    assert_eq!(value["row_count"], json!(2));
+}
+
+fn fix2_seed_run(store: &Arc<sovereign_agent::ring::RingStore>, run_id: &str) {
+    use sovereign_agent::ring::{RunMode as Fix2RunMode, RunStatus as Fix2RunStatus};
+    let now = sovereign_agent::ring::now_utc_rfc3339();
+    store
+        .insert_run(&sovereign_agent::ring::RunRow {
+            run_id: run_id.to_owned(),
+            user_id: "local:test".to_owned(),
+            client: "cli".to_owned(),
+            prompt: "Fix2 artifact handoff".to_owned(),
+            mode: Fix2RunMode::Run,
+            auto_approve: AutoApprove::None,
+            status: Fix2RunStatus::Running,
+            route_kind: None,
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: None,
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+            thread_id: None,
+            turn_index: 0,
+            thinking_summary: None,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fix2_p2_delegation_handoff_reads_parent_artifact() {
+    let env = HarnessEnv::new("fix2_delegation_artifact");
+    let body = "Weekly operations brief: pump P-12 rms 2.4.";
+    let (registry, artifact) =
+        fix2_register_text_artifact(&env.data_dir, "fix2_ops.txt", body, "art_txt_fix2hando");
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        json!({ "steps": [{ "use": "read_document", "intent": "Read handed-off operations brief" }] })
+            .to_string(),
+        json!({ "file": "f1" }).to_string(),
+        json!({ "summary": "Brief reviewed.", "findings": [], "remaining": [] }).to_string(),
+    ]));
+    let rt = Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            Vec::new(),
+            Arc::clone(&llm) as Arc<dyn AgentLlm>,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAuditSink::default()),
+            RingRuntimeConfig::default(),
+        )
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_artifacts(Arc::clone(&registry))
+        .with_personas(fix2_docw_personas()),
+    );
+
+    let start = req("Review the weekly operations brief", None, AutoApprove::None);
+    let mut parent_state = sovereign_agent::ring::RunState::default();
+    parent_state.run_artifacts = vec![artifact.id.clone()];
+    let mut parent_schema_ctx = SchemaCtx::new();
+    let spec = format!("artifact:/{}", artifact.id);
+    let store = env.store();
+    fix2_seed_run(&store, "rr_fix2_parent");
+    let outcome = rt
+        .execute_ask_agent_tool(
+            "rr_fix2_parent",
+            &start,
+            "s1",
+            &json!({
+                "bot_id": "doc-writer",
+                "task": "Summarize the handed-off operations brief",
+                "inputs": [spec],
+            }),
+            &["lead".to_owned()],
+            1,
+            &mut parent_state,
+            &PlanPins::default(),
+            &mut parent_schema_ctx,
+            &sovereign_agent::CancelSignal::new(),
+        )
+        .await
+        .expect("delegation carrying a parent artifact must complete");
+    let PreviewOutcome::Result { value, .. } = outcome else {
+        panic!("expected delegation report result");
+    };
+    assert_eq!(value["summary"], json!("Brief reviewed."));
+    assert_eq!(llm.requests().len(), 3, "plan+fill+report expected");
+}
+
+#[tokio::test]
+async fn fix2_p2_unknown_child_input_hard_fails() {
+    let env = HarnessEnv::new("fix2_unknown_input");
+    let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+    let rt = make_runtime(&env, Vec::new(), llm, fix2_docw_personas());
+    let start = req("Review the weekly operations brief", None, AutoApprove::None);
+    let mut parent_state = sovereign_agent::ring::RunState::default();
+    let mut parent_schema_ctx = SchemaCtx::new();
+    fix2_seed_run(&env.store(), "rr_fix2_unknown");
+
+    for bad in ["bogus:/nope.txt", "artifact:/art_txt_missing"] {
+        let err = rt
+            .execute_ask_agent_tool(
+                "rr_fix2_unknown",
+                &start,
+                "s1",
+                &json!({
+                    "bot_id": "doc-writer",
+                    "task": "Summarize the handed-off operations brief",
+                    "inputs": [bad],
+                }),
+                &["lead".to_owned()],
+                1,
+                &mut parent_state,
+                &PlanPins::default(),
+                &mut parent_schema_ctx,
+                &sovereign_agent::CancelSignal::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input", "input {bad}: {err:?}");
+        assert!(err.message.contains(bad), "input {bad}: {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn fix2_p2_ask_agent_task_echo_rejected() {
+    // Pure echo guard: no runtime needed.
+    assert!(fix2_task_is_tool_echo("ask_agent", "ask_agent"));
+    assert!(fix2_task_is_tool_echo("  ASK_AGENT  ", "ask_agent"));
+    assert!(fix2_task_is_tool_echo("", "ask_agent"));
+    assert!(!fix2_task_is_tool_echo(
+        "Summarize the handed-off operations brief",
+        "ask_agent"
+    ));
+
+    // Runtime seam: echo task must fail before any child model call.
+    let env = HarnessEnv::new("fix2_task_echo");
+    let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+    let rt = make_runtime(&env, Vec::new(), llm, fix2_docw_personas());
+    let start = req("Review the weekly operations brief", None, AutoApprove::None);
+    let mut parent_state = sovereign_agent::ring::RunState::default();
+    let mut parent_schema_ctx = SchemaCtx::new();
+    let err = rt
+        .execute_ask_agent_tool(
+            "rr_fix2_echo",
+            &start,
+            "s1",
+            &json!({ "bot_id": "doc-writer", "task": "ask_agent" }),
+            &["lead".to_owned()],
+            1,
+            &mut parent_state,
+            &PlanPins::default(),
+            &mut parent_schema_ctx,
+            &sovereign_agent::CancelSignal::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_input", "unexpected: {err:?}");
+}
+
+#[test]
+fn fix2_p2_partial_summary_is_plain_english() {
+    let raw = vec![
+        "Review and Finalize".to_owned(),
+        "Coordinate with Coworker".to_owned(),
+        "root 'artifact' is not available".to_owned(),
+    ];
+    let summary = Fix2RingRuntime::partial_run_summary(2, 3, &raw);
+    assert!(summary.contains("Partial") || summary.contains("partial"));
+    assert!(summary.contains('2') && summary.contains('3'));
+    for leaked in raw {
+        assert!(
+            !summary.contains(&leaked),
+            "machine detail leaked into summary: {summary}"
+        );
+    }
 }
