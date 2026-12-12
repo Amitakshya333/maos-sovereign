@@ -2,7 +2,7 @@
 // Scope-filtered file tree, Markdown w/ clickable [[wikilinks]], Backlinks pane (scoped),
 // Tags & labels pane, interactive d3-force graph view, Daily notes calendar, KB search,
 // and "Ask a coworker about this note". Zero hardcoded hex colors, zero industry words.
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   forceCenter,
   forceCollide,
@@ -77,6 +77,9 @@ function VaultForceGraph({
   activePath: string | null;
   onSelectNode: (path: string) => void;
 }) {
+  const [view, setView] = useState<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
+  const panRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
+
   const layout = useMemo(() => {
     if (nodes.length === 0) return { simNodes: [] as ForceNode[], simEdges: [] as ForceEdge[] };
     const simNodes: ForceNode[] = nodes.map((n, i) => {
@@ -126,7 +129,54 @@ function VaultForceGraph({
 
   return (
     <div className="cw-vault-graph-wrap" data-testid="vault-graph">
-      <svg viewBox="0 0 720 420" className="cw-vault-svg" role="img" aria-label="Company vault note graph">
+      <div className="cw-vault-graph-tools">
+        <button
+          type="button"
+          className="cw-mini-btn"
+          data-testid="vault-graph-zoom-in"
+          aria-label="Zoom graph in"
+          onClick={() => setView((v) => ({ ...v, k: Math.min(3, v.k * 1.25) }))}
+        >
+          Zoom in
+        </button>
+        <button
+          type="button"
+          className="cw-mini-btn"
+          data-testid="vault-graph-zoom-out"
+          aria-label="Zoom graph out"
+          onClick={() => setView((v) => ({ ...v, k: Math.max(0.5, v.k / 1.25) }))}
+        >
+          Zoom out
+        </button>
+        <button
+          type="button"
+          className="cw-mini-btn"
+          data-testid="vault-graph-reset"
+          aria-label="Reset graph view"
+          onClick={() => setView({ x: 0, y: 0, k: 1 })}
+        >
+          Reset view
+        </button>
+      </div>
+      <svg
+        viewBox="0 0 720 420"
+        className="cw-vault-svg"
+        role="img"
+        aria-label="Company vault note graph"
+        onPointerDown={(e) => {
+          panRef.current = { startX: e.clientX, startY: e.clientY, baseX: view.x, baseY: view.y };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          const pan = panRef.current;
+          if (!pan) return;
+          setView((v) => ({ ...v, x: pan.baseX + (e.clientX - pan.startX), y: pan.baseY + (e.clientY - pan.startY) }));
+        }}
+        onPointerUp={() => {
+          panRef.current = null;
+        }}
+      >
+        <g transform={`translate(${view.x}, ${view.y}) scale(${view.k})`}>
         {layout.simEdges.map((edge, idx) => {
           const s = edge.source as ForceNode;
           const t = edge.target as ForceNode;
@@ -189,6 +239,7 @@ function VaultForceGraph({
             </g>
           );
         })}
+        </g>
       </svg>
     </div>
   );
@@ -211,15 +262,23 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
   const [calendarMonth, setCalendarMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
   const [calendarDays, setCalendarDays] = useState<VaultCalendarDay[]>([]);
   const [searchQ, setSearchQ] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [backlinksError, setBacklinksError] = useState<string | null>(null);
   const [searchHits, setSearchHits] = useState<VaultSearchHit[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const openNote = useCallback(async (notePath: string) => {
     setErrorMsg(null);
+    setBacklinksError(null);
     try {
       const [noteRes, blRes] = await Promise.all([
         getVaultNote(notePath),
-        getVaultBacklinks(notePath).catch(() => []),
+        getVaultBacklinks(notePath).catch((err: unknown) => {
+          setBacklinksError(err instanceof Error ? err.message : 'Backlinks unavailable.');
+          return [] as VaultBacklinkRow[];
+        }),
       ]);
       setActiveNote(noteRes);
       setBacklinks(blRes);
@@ -258,11 +317,42 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
     void loadVaultWorkspace(scopeFilter, calendarMonth);
   }, [scopeFilter, calendarMonth, loadVaultWorkspace]);
 
+  const runSearch = useCallback(
+    async (q: string) => {
+      setSearching(true);
+      setSearchError(null);
+      try {
+        const hits = await searchVault(q, scopeFilter || undefined, 25);
+        setSearchHits(hits);
+        setSearched(true);
+      } catch (err) {
+        setSearchError(err instanceof Error ? err.message : 'Vault search failed.');
+        setSearchHits([]);
+        setSearched(true);
+      } finally {
+        setSearching(false);
+      }
+    },
+    [scopeFilter],
+  );
+
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    const hits = await searchVault(searchQ.trim(), scopeFilter || undefined, 25).catch(() => []);
-    setSearchHits(hits);
+    const q = searchQ.trim();
+    if (q) void runSearch(q);
   };
+
+  useEffect(() => {
+    if (sideTab !== 'search') return;
+    const q = searchQ.trim();
+    if (!q) {
+      setSearchHits([]);
+      setSearched(false);
+      return;
+    }
+    const timer = window.setTimeout(() => void runSearch(q), 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQ, sideTab, runSearch]);
 
   const availableScopes = useMemo(
     () => [...new Set(treeScopes.map((s) => s.scope))],
@@ -465,6 +555,22 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
                   Search
                 </button>
               </form>
+              {searchError && (
+                <div className="cw-inline-alert" role="alert" data-testid="vault-search-error">
+                  {searchError}
+                </div>
+              )}
+              {searching && <div className="cw-mem-quote" role="status">Searching…</div>}
+              {!searching && searched && !searchError && searchHits.length === 0 && (
+                <div className="cw-mem-quote" data-testid="vault-search-empty">
+                  No notes matching “{searchQ.trim()}”.
+                </div>
+              )}
+              {!searching && searched && searchHits.length > 0 && (
+                <div className="cw-mem-quote tabular" data-testid="vault-search-count">
+                  {searchHits.length} result{searchHits.length === 1 ? '' : 's'}
+                </div>
+              )}
               <div className="cw-mem-list">
                 {searchHits.map((h) => (
                   <button
@@ -541,6 +647,13 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
           <div className="cw-vault-body" data-testid="vault-note-content">
             <div className="cw-vault-frontmatter">
               <span className="cw-inbox-badge">Scope: {activeNote.scope}</span>
+              <span
+                className="cw-inbox-badge"
+                data-testid="vault-provenance"
+                title={`${activeNote.path} · sha256:${activeNote.sha256}`}
+              >
+                Local file · sha256:{activeNote.sha256.slice(0, 8)}
+              </span>
               {typeof activeNote.frontmatter.clearance === 'string' && (
                 <span className="cw-inbox-badge">{activeNote.frontmatter.clearance}</span>
               )}
@@ -567,6 +680,11 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
       <aside className="cw-vault-inspector" aria-label="Note links and backlinks">
         <section className="cw-ctx-card" data-testid="vault-backlinks-pane">
           <div className="cw-ctx-title">Backlinks · {backlinks.length}</div>
+          {backlinksError && (
+            <div className="cw-inline-alert" role="alert" data-testid="vault-backlinks-error">
+              {backlinksError}
+            </div>
+          )}
           {backlinks.length === 0 ? (
             <p className="cw-d7-body">No visible notes link to this page yet.</p>
           ) : (

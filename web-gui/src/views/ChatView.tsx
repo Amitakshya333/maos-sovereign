@@ -31,6 +31,50 @@ const STARTER_PROMPTS: Record<string, readonly string[]> = {
   ],
 };
 
+const PLAIN_TOOL_LABELS: Record<string, string> = {
+  write_file: 'Write a file',
+  run_sandbox: 'Run a command',
+  code_run: 'Run code',
+  code_edit: 'Edit code',
+  read_document: 'Read a document',
+  make_docx: 'Create a document',
+  make_pptx: 'Create a presentation',
+  make_xlsx: 'Create a spreadsheet',
+};
+
+function plainToolLabel(tool: string): string {
+  const known = PLAIN_TOOL_LABELS[tool];
+  if (known) return known;
+  const spaced = tool.replace(/_/g, ' ').trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : tool;
+}
+
+function argRows(args: Record<string, unknown>): Array<{ label: string; value: string }> {
+  const rows: Array<{ label: string; value: string }> = [];
+  const push = (label: string, value: unknown) => {
+    if (typeof value === 'string' && value.trim()) rows.push({ label, value });
+    else if (typeof value === 'number' || typeof value === 'boolean') {
+      rows.push({ label, value: String(value) });
+    } else if (Array.isArray(value) && value.length > 0) {
+      rows.push({ label, value: value.map((v) => String(v)).join(' ') });
+    } else if (value && typeof value === 'object') {
+      for (const [sub, subVal] of Object.entries(value as Record<string, unknown>)) {
+        push(`${label}.${sub}`, subVal);
+      }
+    }
+  };
+  for (const [key, value] of Object.entries(args ?? {})) push(key, value);
+  return rows;
+}
+
+function formatArgValue(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (Array.isArray(v)) return v.map((x) => String(x)).join(' ');
+  if (v && typeof v === 'object') return `${Object.keys(v).length} fields`;
+  return '';
+}
+
 export const ChatView: React.FC = () => {
   const {
     bots,
@@ -377,8 +421,9 @@ export const ChatView: React.FC = () => {
                   const isExpanded = Boolean(expandedTools[tc.id]);
                   const argPairs = Object.entries(tc.arguments ?? {});
                   const argSummary = argPairs
-                    .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+                    .map(([k, v]) => `${k}: ${formatArgValue(v)}`)
                     .join(' · ');
+                  const detailRows = argRows(tc.arguments ?? {});
                   return (
                     <div key={tc.id} className="inline-card tool-call-card surface-inset">
                       <button
@@ -390,7 +435,7 @@ export const ChatView: React.FC = () => {
                         aria-expanded={isExpanded}
                       >
                         <span className="tool-call-summary">
-                          <span className="tool-call-badge">{tc.name}</span>
+                          <span className="tool-call-badge" title={tc.name}>{plainToolLabel(tc.name)}</span>
                           {argSummary && <span className="tool-call-arg font-mono">{argSummary}</span>}
                         </span>
                         <span
@@ -400,9 +445,16 @@ export const ChatView: React.FC = () => {
                           <ChevronRightIcon size={13} />
                         </span>
                       </button>
-                      {isExpanded && (
-                        <pre className="code-block">{JSON.stringify(tc.arguments, null, 2)}</pre>
-                      )}
+                      {isExpanded &&
+                        (detailRows.length > 0 ? (
+                          <pre className="code-block">
+                            {detailRows.map((r) => `${r.label}: ${r.value}`).join('\n')}
+                          </pre>
+                        ) : (
+                          <div className="text-muted" style={{ fontSize: 12 }}>
+                            No arguments.
+                          </div>
+                        ))}
                     </div>
                   );
                 })}
@@ -410,10 +462,14 @@ export const ChatView: React.FC = () => {
                 {msg.approvals.map((apr) => (
                   <div key={apr.id} className="inline-card approval" data-testid={`approval-card-${apr.id}`}>
                     <div className="hit-head">
-                      <span>Approval Required · {apr.tool}</span>
+                      <span title={apr.tool}>Approval Required · {plainToolLabel(apr.tool)}</span>
                       <span className="status-tag status-pending">risk: {apr.risk}</span>
                     </div>
-                    <pre className="code-block">{JSON.stringify(apr.args, null, 2)}</pre>
+                    <pre className="code-block">
+                      {argRows(apr.args ?? {})
+                        .map((r) => `${r.label}: ${r.value}`)
+                        .join('\n')}
+                    </pre>
                     {apr.decision ? (
                       <div className="btn-row">
                         <span
@@ -517,6 +573,34 @@ export const ChatView: React.FC = () => {
               ))}
             </div>
           )}
+
+          <div className="chat-handoff-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '0 4px 6px' }}>
+            <span className="text-muted" style={{ fontSize: 12 }}>
+              Ephemeral — history stays in this tab
+            </span>
+            <button
+              type="button"
+              className="btn-secondary"
+              data-testid="chat-send-coworkers-btn"
+              disabled={!chatDraft.trim() && messages.length === 0}
+              onClick={() => {
+                const text =
+                  chatDraft.trim() ||
+                  [...messages].reverse().find((m) => m.sender === 'bot' && m.text)?.text ||
+                  [...messages].reverse().find((m) => m.sender === 'user')?.text ||
+                  '';
+                if (!text) return;
+                try {
+                  window.localStorage.setItem('maos:cw:draft-prompt', text);
+                } catch {
+                  // storage unavailable: still switch views
+                }
+                window.location.hash = '#/ring';
+              }}
+            >
+              Send to Coworkers
+            </button>
+          </div>
 
           <form className="composer-main-row" onSubmit={(e) => void handleSend(e)}>
             <textarea

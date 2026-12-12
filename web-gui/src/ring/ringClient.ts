@@ -434,6 +434,74 @@ export async function listInbox(
   }
 }
 
+export interface LibraryFileItem {
+  vpath: string;
+  name: string;
+  kind: string;
+  role: 'read' | 'produced';
+  created_at?: string;
+  doc_handle?: string;
+  bot_id?: string;
+}
+
+// GET /api/ring/files -> [] when the endpoint is absent (404). Tolerates
+// { files: [...] } or a bare array, entries as { vpath|path, ... } objects.
+export async function listLibraryFiles(): Promise<LibraryFileItem[]> {
+  let data: unknown;
+  try {
+    data = await apiJson<unknown>('/api/ring/files');
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) return [];
+    throw err;
+  }
+  const raw = Array.isArray(data) ? data : (data as { files?: unknown } | null)?.files;
+  if (!Array.isArray(raw)) return [];
+  const out: LibraryFileItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, unknown>;
+    const vpath = typeof e.vpath === 'string' ? e.vpath : typeof e.path === 'string' ? e.path : '';
+    if (!vpath) continue;
+    out.push({
+      vpath,
+      name: typeof e.name === 'string' && e.name ? e.name : vpath.split(/[\\/]/).pop() || vpath,
+      kind: typeof e.kind === 'string' && e.kind ? e.kind : 'file',
+      role: e.role === 'produced' ? 'produced' : 'read',
+      created_at: typeof e.created_at === 'string' ? e.created_at : undefined,
+      doc_handle: typeof e.doc_handle === 'string' ? e.doc_handle : undefined,
+      bot_id: typeof e.bot_id === 'string' ? e.bot_id : undefined,
+    });
+  }
+  return out;
+}
+
+const INBOX_BRIEF_STORAGE_KEY = 'maos:inbox:brief';
+
+// PUT /api/inbox/brief. Daemons predating the endpoint answer 404: fall back
+// to localStorage so edits still persist on this device.
+export async function saveInboxBrief(
+  brief: BriefResponse,
+): Promise<{ persisted: 'server' | 'local' }> {
+  try {
+    await apiJson('/api/inbox/brief', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date: brief.date, sections: brief.sections }),
+    });
+    return { persisted: 'server' };
+  } catch (err) {
+    if (err instanceof RingApiError && err.status === 404) {
+      try {
+        window.localStorage.setItem(INBOX_BRIEF_STORAGE_KEY, JSON.stringify(brief));
+      } catch {
+        // storage unavailable: caller still keeps the in-memory brief
+      }
+      return { persisted: 'local' };
+    }
+    throw err;
+  }
+}
+
 export async function getInboxBrief(date?: string): Promise<BriefResponse | null> {
   const qs = date ? `?date=${encodeURIComponent(date)}` : '';
   try {

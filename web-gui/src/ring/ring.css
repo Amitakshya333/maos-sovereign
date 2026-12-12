@@ -5247,3 +5247,61 @@
 .cw-link-inline svg {
   vertical-align: -2px;
 }
+
+/* W3: two-click delete confirms, routine toolbar/week actions, vault graph tools, inbox search/brief note */
+.cw-delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-label);
+  color: var(--pill-red-ink);
+}
+
+.cw-mini-btn-danger {
+  color: var(--pill-red-ink);
+  border-color: var(--hairline-strong);
+}
+
+.cw-mini-btn-danger:hover:not(:disabled) {
+  background: var(--pill-red-bg);
+}
+
+.cw-week-event-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+.cw-week-event-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  border-top: 1px solid var(--hairline);
+  padding-top: var(--space-6);
+}
+
+.cw-vault-graph-tools {
+  display: flex;
+  gap: var(--space-6);
+  padding: var(--space-8) 0;
+}
+
+.cw-inbox-search-row {
+  max-width: 420px;
+}
+
+.cw-brief-persist-note {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  padding: var(--space-4) 0;
+}

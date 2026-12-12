@@ -19,6 +19,40 @@ function truncateHash(hash: string, chars = 14): string {
   return hash.length > chars ? `${hash.slice(0, chars)}…` : hash;
 }
 
+function classifyAuditGroup(kind: string): string {
+  if (kind.startsWith('ring_')) return 'Coworkers';
+  if (kind.startsWith('vault_') || kind.startsWith('discovery_')) return 'Vault';
+  if (kind.startsWith('code_')) return 'Code';
+  if (kind.startsWith('memory_')) return 'Memory';
+  if (kind.startsWith('routine_')) return 'Routines';
+  if (kind.startsWith('kb_')) return 'KB';
+  if (kind.startsWith('agent_tool')) return 'Tools';
+  if (kind.startsWith('agent_approval')) return 'Approvals';
+  if (kind.startsWith('agent_run')) return 'Runs';
+  return 'System';
+}
+
+function summarizeAuditEvent(ev: AuditEvent): string {
+  const kind = String(ev.event?.kind ?? 'event');
+  const group = classifyAuditGroup(kind);
+  const str = (k: string) => (typeof ev.event?.[k] === 'string' ? String(ev.event[k]) : '');
+  const tool = str('tool');
+  const decision = str('decision') || str('outcome');
+  const path = str('path');
+  const detail = [tool, decision, path].filter(Boolean).join(' · ');
+  return detail ? `${group} · ${kind} · ${detail}` : `${group} · ${kind}`;
+}
+
+function auditDetailRows(ev: AuditEvent): Array<{ label: string; value: string }> {
+  const rows: Array<{ label: string; value: string }> = [];
+  for (const [k, v] of Object.entries(ev.event ?? {})) {
+    if (typeof v === 'string' && v.trim()) rows.push({ label: k, value: v });
+    else if (typeof v === 'number' || typeof v === 'boolean') rows.push({ label: k, value: String(v) });
+    else if (Array.isArray(v) && v.length > 0) rows.push({ label: k, value: v.map((x) => String(x)).join(' ') });
+  }
+  return rows;
+}
+
 export const AuditView: React.FC = () => {
   const {
     auditEvents,
@@ -110,21 +144,17 @@ export const AuditView: React.FC = () => {
   const matrixBuckets = useMemo<MatrixBucket[]>(() => {
     const counts = new Map<string, number>();
     for (const ev of auditEvents) {
-      const k = String(ev.event?.kind ?? 'other');
-      const group = k.startsWith('kb_')
-        ? 'KB'
-        : k.startsWith('agent_tool')
-          ? 'Tools'
-          : k.startsWith('agent_approval')
-            ? 'Approvals'
-            : k.startsWith('agent_run')
-              ? 'Runs'
-              : 'System';
+      const group = classifyAuditGroup(String(ev.event?.kind ?? 'other'));
       counts.set(group, (counts.get(group) ?? 0) + 1);
     }
     return [
       { label: 'System', count: counts.get('System') ?? 0, tone: 'neutral' },
       { label: 'KB', count: counts.get('KB') ?? 0, tone: 'neutral' },
+      { label: 'Coworkers', count: counts.get('Coworkers') ?? 0, tone: 'emerald' },
+      { label: 'Vault', count: counts.get('Vault') ?? 0, tone: 'emerald' },
+      { label: 'Code', count: counts.get('Code') ?? 0, tone: 'amber' },
+      { label: 'Memory', count: counts.get('Memory') ?? 0, tone: 'neutral' },
+      { label: 'Routines', count: counts.get('Routines') ?? 0, tone: 'neutral' },
       { label: 'Runs', count: counts.get('Runs') ?? 0, tone: 'emerald' },
       { label: 'Tools', count: counts.get('Tools') ?? 0, tone: 'emerald' },
       { label: 'Approvals', count: counts.get('Approvals') ?? 0, tone: 'amber' },
@@ -135,6 +165,11 @@ export const AuditView: React.FC = () => {
     const toneMap: Record<string, AllocationSegment['tone']> = {
       System: 'neutral',
       KB: 'cyan',
+      Coworkers: 'emerald',
+      Vault: 'cyan',
+      Code: 'amber',
+      Memory: 'neutral',
+      Routines: 'neutral',
       Runs: 'emerald',
       Tools: 'emerald',
       Approvals: 'amber',
@@ -317,6 +352,14 @@ export const AuditView: React.FC = () => {
             <p className="state-message">
               No ledger entries match the current filter.
             </p>
+            <button
+              type="button"
+              className="btn-secondary"
+              data-testid="audit-reset-filters"
+              onClick={() => setKindFilter('ALL')}
+            >
+              Reset filters
+            </button>
           </div>
         ) : (
           <div className="table-responsive" data-testid="audit-records-table">
@@ -349,8 +392,8 @@ export const AuditView: React.FC = () => {
                       <td className="font-mono text-dim" style={{ whiteSpace: 'nowrap' }} title={ev.hash}>
                         {truncateHash(ev.hash, 14)}
                       </td>
-                      <td className="font-mono text-muted" style={{ maxWidth: 420, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {JSON.stringify(ev.event)}
+                      <td className="text-muted" style={{ maxWidth: 420, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={kind}>
+                        {summarizeAuditEvent(ev)}
                       </td>
                     </tr>
                   );
@@ -378,7 +421,12 @@ export const AuditView: React.FC = () => {
             <div className="bot-desc font-mono" style={{ marginBottom: 8 }}>
               ts: {selectedEvent.ts} · prev_hash: {selectedEvent.prev_hash} · hash: {selectedEvent.hash}
             </div>
-            <pre className="code-block">{JSON.stringify(selectedEvent.event, null, 2)}</pre>
+            <p className="state-message" style={{ marginBottom: 8 }}>{summarizeAuditEvent(selectedEvent)}</p>
+            <pre className="code-block">
+              {auditDetailRows(selectedEvent)
+                .map((r) => `${r.label}: ${r.value}`)
+                .join('\n')}
+            </pre>
           </div>
         )}
       </section>

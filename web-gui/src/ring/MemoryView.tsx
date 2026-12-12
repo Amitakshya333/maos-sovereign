@@ -84,6 +84,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
 
   // Inline edit & overflow menu
   const [editingId, setEditingId] = useState<string | number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | number | null>(null);
   const [editValue, setEditValue] = useState('');
   const [moreOpen, setMoreOpen] = useState(false);
   const [clearConfirm, setClearConfirm] = useState(false);
@@ -248,6 +249,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
         isAboutMe ? 'about_me' : 'coworker',
         isAboutMe ? undefined : activeCoworker.id,
       );
+      setConfirmDeleteId(null);
       showUndoToast('Removed memory', res.journal_id);
       await loadMemory(scope);
     } catch (err) {
@@ -291,6 +293,35 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     : alwaysItems.length + relevantItems.length;
 
   const isEmpty = itemCount === 0;
+
+  const renderDeleteControl = (id: string | number, label: string) =>
+    confirmDeleteId === id ? (
+      <span className="cw-delete-confirm" data-testid={`mem-del-confirm-${id}`}>
+        <span>Delete?</span>
+        <button
+          type="button"
+          className="cw-mini-btn cw-mini-btn-danger"
+          onClick={() => void handleDelete(id)}
+          data-testid={`mem-del-yes-${id}`}
+        >
+          Confirm
+        </button>
+        <button type="button" className="cw-mini-btn" onClick={() => setConfirmDeleteId(null)}>
+          Cancel
+        </button>
+      </span>
+    ) : (
+      <button
+        type="button"
+        className="cw-mini-btn"
+        aria-label={label}
+        title={label}
+        onClick={() => setConfirmDeleteId(id)}
+        data-testid={`mem-del-${id}`}
+      >
+        <TrashIcon size={13} />
+      </button>
+    );
 
   const renderCoworkerRow = (item: MemoryV2Item) => {
     const isEditing = editingId === item.id;
@@ -350,16 +381,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               >
                 Edit
               </button>
-              <button
-                type="button"
-                className="cw-mini-btn"
-                aria-label="Remove memory"
-                title="Remove memory"
-                onClick={() => void handleDelete(item.id)}
-                data-testid={`mem-del-${item.id}`}
-              >
-                <TrashIcon size={13} />
-              </button>
+              {renderDeleteControl(item.id, 'Remove memory')}
             </div>
           </>
         )}
@@ -413,15 +435,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               >
                 Edit
               </button>
-              <button
-                type="button"
-                className="cw-mini-btn"
-                aria-label="Remove preference"
-                title="Remove preference"
-                onClick={() => void handleDelete(item.id)}
-              >
-                <TrashIcon size={13} />
-              </button>
+              {renderDeleteControl(item.id, 'Remove preference')}
             </div>
           </>
         )}

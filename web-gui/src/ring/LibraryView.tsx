@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { downloadArtifact, fetchArtifacts } from '../api/client';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime } from './coworkerHelpers';
-import { fetchArtifactTextPreview, getDiscoveryStatus, getRingConfig, getThreadFiles, listThreads } from './ringClient';
+import { fetchArtifactTextPreview, getDiscoveryStatus, getRingConfig, getThreadFiles, listLibraryFiles, listThreads } from './ringClient';
 import type { DomainModel, RingAgentInfo } from './ringTypes';
 
 interface LibraryFileRow {
@@ -30,6 +30,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
   const [layout, setLayout] = useState<'grid' | 'list'>('list');
   const [query, setQuery] = useState('');
   const [selectedFile, setSelectedFile] = useState<LibraryFileRow | null>(null);
+  const [sortMode, setSortMode] = useState<'newest' | 'name'>('newest');
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -48,25 +50,42 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
       setAgents(cfgRes?.agents ?? []);
       setDomain(domRes?.domain ?? null);
 
-      const perThread = await Promise.all(
-        threads.slice(0, 8).map(async (t) => ({
-          botId: t.bot_id || 'lead',
-          items: await getThreadFiles(t.thread_id).catch(() => []),
-        })),
-      );
       const seen = new Map<string, LibraryFileRow>();
-      for (const group of perThread) {
-        for (const f of group.items) {
+      const libraryFiles = await listLibraryFiles().catch(() => []);
+      if (libraryFiles.length > 0) {
+        for (const f of libraryFiles) {
           if (!seen.has(f.vpath)) {
             seen.set(f.vpath, {
               id: f.doc_handle || f.vpath,
               name: f.name,
               kind: f.kind,
               vpath: f.vpath,
-              botId: group.botId,
-              createdAt: f.created_at || new Date().toISOString(),
+              botId: f.bot_id || '',
+              createdAt: f.created_at ?? '',
               role: f.role,
             });
+          }
+        }
+      } else {
+        const perThread = await Promise.all(
+          threads.map(async (t) => ({
+            botId: t.bot_id || 'lead',
+            items: await getThreadFiles(t.thread_id).catch(() => []),
+          })),
+        );
+        for (const group of perThread) {
+          for (const f of group.items) {
+            if (!seen.has(f.vpath)) {
+              seen.set(f.vpath, {
+                id: f.doc_handle || f.vpath,
+                name: f.name,
+                kind: f.kind,
+                vpath: f.vpath,
+                botId: group.botId,
+                createdAt: f.created_at ?? '',
+                role: f.role,
+              });
+            }
           }
         }
       }
@@ -81,7 +100,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
           kind: a.kind || 'file',
           vpath: a.path,
           botId: matched?.botId ?? '',
-          createdAt: matched?.createdAt ?? new Date().toISOString(),
+          createdAt: matched?.createdAt ?? (a as typeof a & { created_at?: string }).created_at ?? '',
           role: 'produced',
           artifactId: a.id,
         });
@@ -100,8 +119,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return files.filter((f) => {
-      if (filter === 'unfiled' && f.vpath?.includes('/')) return false;
+    const rows = files.filter((f) => {
+      if (filter === 'unfiled' && /[\\/]/.test(f.vpath ?? '')) return false;
       if (filter === 'recent') {
         const ageMs = Date.now() - Date.parse(f.createdAt || '');
         if (Number.isFinite(ageMs) && ageMs > 7 * 86400_000) return false;
@@ -114,10 +133,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
       }
       return true;
     });
-  }, [files, filter, query]);
+    return [...rows].sort((a, b) =>
+      sortMode === 'name'
+        ? a.name.localeCompare(b.name)
+        : Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''),
+    );
+  }, [files, filter, query, sortMode]);
 
   const openPreview = async (row: LibraryFileRow) => {
     setSelectedFile(row);
+    setPreviewError(null);
     const ext = row.name.split('.').pop()?.toLowerCase() ?? '';
     const isTextPreviewable =
       row.kind === 'text' || ['txt', 'md', 'csv', 'json', 'log', 'html', 'xml', 'yaml', 'yml'].includes(ext);
@@ -127,8 +152,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
         const res = await fetchArtifactTextPreview(row.artifactId);
         setPreviewText(res.truncated ? `${res.text}\n… (preview truncated)` : res.text);
         return;
-      } catch {
-        // fallback below
+      } catch (err) {
+        setPreviewError(err instanceof Error ? err.message : 'Preview could not be loaded.');
+        setPreviewText('');
+        return;
       }
     }
     setPreviewText(`${row.name}\nKind: ${row.kind}\nLocation: ${row.vpath ?? 'Workspace'}\nRole: ${row.role}`);
@@ -198,6 +225,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
                 onChange={(e) => setQuery(e.target.value)}
                 aria-label="Filter library files"
               />
+              <div className="cw-segmented" role="group" aria-label="Library sort" data-testid="library-sort">
+                <button
+                  type="button"
+                  className={`cw-seg-btn ${sortMode === 'newest' ? 'active' : ''}`}
+                  onClick={() => setSortMode('newest')}
+                >
+                  Newest
+                </button>
+                <button
+                  type="button"
+                  className={`cw-seg-btn ${sortMode === 'name' ? 'active' : ''}`}
+                  onClick={() => setSortMode('name')}
+                >
+                  Name
+                </button>
+              </div>
               <div className="cw-segmented" role="group" aria-label="Library layout">
                 <button
                   type="button"
@@ -242,8 +285,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
                   <div className="cw-mem-row-body">
                     <div className="cw-mem-val">{row.name}</div>
                     <div className="cw-mem-quote">
-                      {row.kind.toUpperCase()} · {row.role === 'produced' ? 'Created' : 'Attached'} ·{' '}
-                      {formatRelativeTime(row.createdAt)}
+                      {row.kind.toUpperCase()} · {row.role === 'produced' ? 'Created' : 'Attached'}
+                      {row.createdAt ? ` · ${formatRelativeTime(row.createdAt)}` : ''}
                     </div>
                   </div>
                   <div className="cw-mem-row-actions">
@@ -277,6 +320,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
                   Close
                 </button>
               </div>
+              {previewError && (
+                <div role="alert" className="cw-error-banner" data-testid="library-preview-error">
+                  <span>{previewError}</span>{' '}
+                  <button
+                    type="button"
+                    className="cw-mini-btn"
+                    onClick={() => void openPreview(selectedFile)}
+                    data-testid="library-preview-retry"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               <pre className="ring-preview-pre">{previewText}</pre>
             </section>
           )}

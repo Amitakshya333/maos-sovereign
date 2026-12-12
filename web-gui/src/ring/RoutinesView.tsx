@@ -97,6 +97,10 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   // Expanded routine (A7 policies + run history)
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [runsById, setRunsById] = useState<Record<string, RoutineRunRow[]>>({});
+  const [runsErrorById, setRunsErrorById] = useState<Record<string, string>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [routineQuery, setRoutineQuery] = useState('');
+  const [routineCoworker, setRoutineCoworker] = useState<string>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -109,6 +113,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const [missedPolicy, setMissedPolicy] = useState<'skip' | 'run_once'>('skip');
   const [overlapPolicy, setOverlapPolicy] = useState<'skip' | 'wait'>('skip');
   const [runLocation, setRunLocation] = useState<'thread' | 'main'>('thread');
+  const [taskMode, setTaskMode] = useState<'freeform' | 'file_organize' | 'digest'>('freeform');
 
   const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
   const coworkerById = useMemo(() => {
@@ -116,6 +121,15 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
     for (const c of roster) m.set(c.id, c);
     return m;
   }, [roster]);
+
+  const visibleRoutines = useMemo(() => {
+    const q = routineQuery.trim().toLowerCase();
+    return routines.filter((r) => {
+      if (routineCoworker !== 'all' && r.bot_id !== routineCoworker) return false;
+      if (q && !`${r.title_sentence} ${r.schedule}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [routines, routineQuery, routineCoworker]);
 
   const loadAll = useCallback(async () => {
     setErrorMsg(null);
@@ -139,19 +153,31 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
     void loadAll();
   }, [loadAll]);
 
+  const loadRuns = useCallback(async (id: string) => {
+    try {
+      const runs = await listRoutineRuns(id, 15);
+      setRunsById((prev) => ({ ...prev, [id]: runs }));
+      setRunsErrorById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } catch (err) {
+      setRunsErrorById((prev) => ({
+        ...prev,
+        [id]: err instanceof Error ? err.message : 'Could not load run history.',
+      }));
+    }
+  }, []);
+
   const toggleExpand = async (id: string) => {
     if (expandedId === id) {
       setExpandedId(null);
       return;
     }
     setExpandedId(id);
-    if (!runsById[id]) {
-      try {
-        const runs = await listRoutineRuns(id, 15);
-        setRunsById((prev) => ({ ...prev, [id]: runs }));
-      } catch {
-        setRunsById((prev) => ({ ...prev, [id]: [] }));
-      }
+    if (!runsById[id] && !runsErrorById[id]) {
+      await loadRuns(id);
     }
   };
 
@@ -167,7 +193,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
         title_sentence: title,
         trigger_kind: 'schedule',
         schedule: scheduleDraft.trim() || 'weekdays 09:00',
-        recipe_id: 'file_organize',
+        recipe_id: taskMode,
         mode: modeDraft,
         missed_policy: missedPolicy,
         overlap_policy: overlapPolicy,
@@ -221,6 +247,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
     setErrorMsg(null);
     try {
       await deleteRoutine(id);
+      setConfirmDeleteId(null);
       setRoutines((prev) => prev.filter((r) => r.id !== id));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not delete routine.');
@@ -245,6 +272,27 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
             </p>
           </div>
           <div className="cw-mem-head-actions">
+            <input
+              type="search"
+              placeholder="Search routines…"
+              value={routineQuery}
+              onChange={(e) => setRoutineQuery(e.target.value)}
+              aria-label="Search routines"
+              data-testid="routine-search-input"
+            />
+            <select
+              value={routineCoworker}
+              onChange={(e) => setRoutineCoworker(e.target.value)}
+              aria-label="Filter routines by coworker"
+              data-testid="routine-coworker-filter"
+            >
+              <option value="all">All coworkers</option>
+              {roster.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
             <div className="cw-segmented" role="tablist" aria-label="Routines display mode">
               <button
                 type="button"
@@ -327,6 +375,19 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                 </select>
               </label>
               <label className="cw-form-field">
+                <span className="cw-form-label">Task mode</span>
+                <select
+                  value={taskMode}
+                  onChange={(e) => setTaskMode(e.target.value as 'freeform' | 'file_organize' | 'digest')}
+                  aria-label="Task mode"
+                  data-testid="routine-task-mode-select"
+                >
+                  <option value="freeform">Freeform prompt</option>
+                  <option value="file_organize">File organizer</option>
+                  <option value="digest">Digest</option>
+                </select>
+              </label>
+              <label className="cw-form-field">
                 <span className="cw-form-label">If missed while offline</span>
                 <select value={missedPolicy} onChange={(e) => setMissedPolicy(e.target.value as 'skip' | 'run_once')} aria-label="Missed policy">
                   <option value="skip">Skip missed slot</option>
@@ -385,10 +446,27 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
           </div>
         )}
 
+        {!loading && routines.length > 0 && visibleRoutines.length === 0 && (
+          <div className="cw-d7-card" data-testid="routines-no-match">
+            <h2 className="cw-d7-title">No routines match your filters.</h2>
+            <p className="cw-d7-body">Try a different search or coworker.</p>
+            <button
+              type="button"
+              className="cw-btn"
+              onClick={() => {
+                setRoutineQuery('');
+                setRoutineCoworker('all');
+              }}
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
         {/* List View */}
-        {!loading && routines.length > 0 && viewMode === 'list' && (
+        {!loading && visibleRoutines.length > 0 && viewMode === 'list' && (
           <section className="cw-inbox-card-stack" data-testid="routines-list">
-            {routines.map((r) => {
+            {visibleRoutines.map((r) => {
               const cw = coworkerById.get(r.bot_id) ?? roster[0];
               const badge = statusBadgeInfo(r);
               const isExpanded = expandedId === r.id;
@@ -450,16 +528,39 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                       {isExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
                       <span>Policies & run history</span>
                     </button>
-                    <button
-                      type="button"
-                      className="cw-mini-btn"
-                      aria-label={`Delete ${r.title_sentence}`}
-                      title="Delete routine"
-                      disabled={busyId === r.id}
-                      onClick={() => void handleDelete(r.id)}
-                    >
-                      <TrashIcon size={13} />
-                    </button>
+                    {confirmDeleteId === r.id ? (
+                      <span className="cw-delete-confirm" data-testid={`routine-del-confirm-${r.id}`}>
+                        <span>Delete?</span>
+                        <button
+                          type="button"
+                          className="cw-mini-btn cw-mini-btn-danger"
+                          disabled={busyId === r.id}
+                          onClick={() => void handleDelete(r.id)}
+                          data-testid={`routine-del-yes-${r.id}`}
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          className="cw-mini-btn"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="cw-mini-btn"
+                        aria-label={`Delete ${r.title_sentence}`}
+                        title="Delete routine"
+                        disabled={busyId === r.id}
+                        onClick={() => setConfirmDeleteId(r.id)}
+                        data-testid={`routine-del-${r.id}`}
+                      >
+                        <TrashIcon size={13} />
+                      </button>
+                    )}
                   </div>
 
                   {isExpanded && (
@@ -501,7 +602,19 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                       </div>
 
                       <div className="cw-section-label">RECENT RUNS · {runs.length}</div>
-                      {runs.length === 0 ? (
+                      {runsErrorById[r.id] ? (
+                        <div className="cw-inline-alert" role="alert" data-testid={`routine-runs-error-${r.id}`}>
+                          <span>Run history unavailable: {runsErrorById[r.id]}</span>
+                          <button
+                            type="button"
+                            className="cw-mini-btn"
+                            onClick={() => void loadRuns(r.id)}
+                            data-testid={`routine-runs-retry-${r.id}`}
+                          >
+                            Retry
+                          </button>
+                        </div>
+                      ) : runs.length === 0 ? (
                         <div className="cw-d7-body">No runs recorded yet.</div>
                       ) : (
                         <div className="cw-mem-list">
@@ -526,10 +639,10 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
         )}
 
         {/* Week Calendar View (D5 + V2 dates, today highlight, future scheduled) */}
-        {!loading && routines.length > 0 && viewMode === 'calendar' && (
+        {!loading && visibleRoutines.length > 0 && viewMode === 'calendar' && (
           <section className="cw-week-cal" data-testid="routines-week-calendar">
             {getCurrentWeekSlots().map((day) => {
-              const dayRoutines = routines.filter((r) => routineOccursOnDay(r.schedule, day.key));
+              const dayRoutines = visibleRoutines.filter((r) => routineOccursOnDay(r.schedule, day.key));
               return (
                 <div
                   key={day.key}
@@ -563,28 +676,54 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                         const cw = coworkerById.get(r.bot_id) ?? roster[0];
                         const badge = calendarSlotBadge(r, day);
                         return (
-                          <button
+                          <div
                             key={`${day.key}-${r.id}`}
-                            type="button"
                             className={`cw-week-event ${r.enabled ? '' : 'paused'}`}
-                            onClick={() => {
-                              setViewMode('list');
-                              setExpandedId(r.id);
-                            }}
                           >
-                            <div className="cw-week-event-top">
-                              <CoworkerAvatar
-                                name={cw.name}
-                                initials={cw.avatar}
-                                color={cw.avatarColor}
-                                glyph={cw.avatarGlyph}
-                                size={20}
-                              />
-                              <span className={`cw-status-badge ${badge.cls}`}>{badge.label}</span>
+                            <button
+                              type="button"
+                              className="cw-week-event-main"
+                              onClick={() => {
+                                setViewMode('list');
+                                setExpandedId(r.id);
+                              }}
+                            >
+                              <div className="cw-week-event-top">
+                                <CoworkerAvatar
+                                  name={cw.name}
+                                  initials={cw.avatar}
+                                  color={cw.avatarColor}
+                                  glyph={cw.avatarGlyph}
+                                  size={20}
+                                />
+                                <span className={`cw-status-badge ${badge.cls}`}>{badge.label}</span>
+                              </div>
+                              <div className="cw-week-event-title">{r.title_sentence}</div>
+                              <div className="cw-week-event-time">{r.schedule}</div>
+                            </button>
+                            <div className="cw-week-event-actions">
+                              <button
+                                type="button"
+                                className="cw-mini-btn"
+                                disabled={busyId === r.id}
+                                onClick={() => void handleRunNow(r.id)}
+                                data-testid={`routine-week-run-${r.id}`}
+                              >
+                                Run now
+                              </button>
+                              <label className="cw-switch-label">
+                                <input
+                                  type="checkbox"
+                                  checked={r.enabled}
+                                  disabled={busyId === r.id}
+                                  aria-label={`Toggle ${r.title_sentence}`}
+                                  onChange={(e) => void handlePatch(r.id, { enabled: e.target.checked })}
+                                  data-testid={`routine-week-toggle-${r.id}`}
+                                />
+                                <span>{r.enabled ? 'On' : 'Off'}</span>
+                              </label>
                             </div>
-                            <div className="cw-week-event-title">{r.title_sentence}</div>
-                            <div className="cw-week-event-time">{r.schedule}</div>
-                          </button>
+                          </div>
                         );
                       })
                     )}

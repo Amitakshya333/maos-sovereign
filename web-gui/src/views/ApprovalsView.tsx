@@ -12,6 +12,43 @@ interface ApprovalHistoryRow {
   ts: string;
 }
 
+const PLAIN_TOOL_LABELS: Record<string, string> = {
+  write_file: 'Write a file',
+  run_sandbox: 'Run a command',
+  code_run: 'Run code',
+  code_edit: 'Edit code',
+  read_document: 'Read a document',
+  make_docx: 'Create a document',
+  make_pptx: 'Create a presentation',
+  make_xlsx: 'Create a spreadsheet',
+};
+
+function plainToolLabel(tool: string): string {
+  const known = PLAIN_TOOL_LABELS[tool];
+  if (known) return known;
+  const spaced = tool.replace(/_/g, ' ').trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : tool;
+}
+
+function approvalArgRows(args: Record<string, unknown>): Array<{ label: string; value: string }> {
+  const rows: Array<{ label: string; value: string }> = [];
+  const push = (label: string, value: unknown) => {
+    if (typeof value === 'string' && value.trim()) rows.push({ label, value });
+    else if (typeof value === 'number' || typeof value === 'boolean') {
+      rows.push({ label, value: String(value) });
+    } else if (Array.isArray(value) && value.length > 0) {
+      rows.push({ label, value: value.map((v) => String(v)).join(' ') });
+    } else if (value && typeof value === 'object') {
+      for (const [sub, subVal] of Object.entries(value as Record<string, unknown>)) {
+        push(`${label}.${sub}`, subVal);
+      }
+    }
+  };
+  for (const [key, value] of Object.entries(args ?? {})) push(key, value);
+  return rows;
+}
+
+
 function buildApprovalHistory(
   events: AuditEvent[],
   pendingItems: ApprovalItem[],
@@ -32,7 +69,19 @@ function buildApprovalHistory(
     const id = typeof ev.approval_id === 'string' ? ev.approval_id : '';
     if (!id) continue;
 
-    if (kind === 'agent_approval_requested') {
+    const isRequested =
+      kind === 'agent_approval_requested' ||
+      kind === 'ring_approval_requested' ||
+      kind === 'code_tool_call';
+    const isResolved =
+      kind === 'agent_approval_resolved' ||
+      kind === 'ring_approval_resolved' ||
+      kind === 'agent_approval_timeout' ||
+      kind === 'ring_approval_timeout' ||
+      kind === 'code_tool' ||
+      kind === 'code_approval_resolved';
+    if (!isRequested && !isResolved) continue;
+    if (isRequested) {
       const runId = String(ev.run_id ?? '');
       const status = pendingIds.has(id)
         ? 'pending'
@@ -47,12 +96,12 @@ function buildApprovalHistory(
         decision: status,
         ts: entry.ts,
       });
-    } else if (kind === 'agent_approval_resolved' || kind === 'agent_approval_timeout') {
+    } else if (isResolved) {
       const existing = byId.get(id);
       const decision =
-        kind === 'agent_approval_timeout'
+        kind.endsWith('timeout')
           ? 'timed_out'
-          : String(ev.decision ?? 'resolved');
+          : String(ev.decision ?? ev.outcome ?? 'resolved');
       byId.set(id, {
         approvalId: id,
         runId: String(ev.run_id ?? existing?.runId ?? ''),
@@ -82,6 +131,7 @@ export const ApprovalsView: React.FC = () => {
   const [localError, setLocalError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [confirmingAllowId, setConfirmingAllowId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -105,6 +155,7 @@ export const ApprovalsView: React.FC = () => {
   );
 
   const handleDecision = async (id: string, allow: boolean) => {
+    setConfirmingAllowId(null);
     setSubmittingId(id);
     setActionError(null);
     try {
@@ -185,13 +236,45 @@ export const ApprovalsView: React.FC = () => {
                   </span>
                   <span className="status-tag status-pending">risk: {apr.risk}</span>
                 </div>
-                <pre className="code-block">{JSON.stringify(apr.args, null, 2)}</pre>
+                <pre className="code-block">
+                  {approvalArgRows(apr.args ?? {})
+                    .map((r) => `${r.label}: ${r.value}`)
+                    .join('\n')}
+                </pre>
+                {confirmingAllowId === apr.id && (
+                  <div className="inline-card approval" role="alert" data-testid={`queue-allow-confirm-${apr.id}`}>
+                    <strong>High-risk action.</strong> Confirm allow for {plainToolLabel(apr.tool)}?
+                    <div className="btn-row">
+                      <button
+                        type="button"
+                        className="btn-allow"
+                        disabled={submittingId === apr.id}
+                        onClick={() => void handleDecision(apr.id, true)}
+                      >
+                        Confirm allow
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-deny"
+                        onClick={() => setConfirmingAllowId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="btn-row">
                   <button
                     type="button"
                     className="btn-allow"
                     disabled={submittingId === apr.id}
-                    onClick={() => void handleDecision(apr.id, true)}
+                    onClick={() => {
+                      if (apr.risk.toLowerCase().includes('high')) {
+                        setConfirmingAllowId(apr.id);
+                      } else {
+                        void handleDecision(apr.id, true);
+                      }
+                    }}
                   >
                     Allow
                   </button>
