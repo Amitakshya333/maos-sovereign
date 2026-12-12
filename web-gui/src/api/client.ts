@@ -34,6 +34,10 @@ export function setSessionToken(token: string): void {
   sessionStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
 }
 
+export function clearSessionToken(): void {
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+}
+
 export function getSessionToken(): string {
   return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
 }
@@ -201,9 +205,18 @@ export async function streamChat(
   attachments: string[],
   handlers: StreamHandlers,
   signal?: AbortSignal,
-  modelOptions?: { model_id?: string | null; enable_thinking?: boolean },
+  modelOptions?: {
+    model_id?: string | null;
+    enable_thinking?: boolean;
+    session_id?: string;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  },
 ): Promise<void> {
   const payloadBody: Record<string, unknown> = { bot, message, attachments };
+  if (modelOptions?.session_id) payloadBody.session_id = modelOptions.session_id;
+  if (modelOptions?.history && modelOptions.history.length > 0) {
+    payloadBody.history = modelOptions.history;
+  }
   if (modelOptions?.model_id) {
     payloadBody.model_id = modelOptions.model_id;
   }

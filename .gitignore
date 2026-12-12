@@ -30,3 +30,16 @@ data/
 logs/
 *.log
 *.tsbuildinfo
+
+# Code spike runtime caches & UI verification outputs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+eval/code-spike/out-*/
+eval/code-spike/codex-home-*/sessions/
+eval/code-spike/codex-home-*/.sandbox/
+eval/code-spike/codex-home-*/.sandbox_migration
+eval/code-spike/codex-home-*/installation_id
+eval/code-spike/codex-home-*/thread-writer-locks/
+eval/code-spike/codex-home-*/tmp/
+scripts/ui-verify-out/

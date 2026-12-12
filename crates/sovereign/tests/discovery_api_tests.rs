@@ -579,6 +579,24 @@ async fn confirm_is_admin_only_and_validates_references() {
         "entities": [{"name": "unit", "plural": "units", "id_column": "unit_id", "sources": [source_id]}],
         "metrics": [{"name": "t", "unit": "C", "entity": "unit", "source_column": "temp_c", "good_direction": "band"}],
     });
+    let user_profile = client
+        .post(format!("{base}/api/discovery/profile"))
+        .header(AUTHORIZATION, &user)
+        .json(&serde_json::json!({"source_id": source_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_profile.status(), 403);
+
+    let user_draft = client
+        .post(format!("{base}/api/discovery/draft"))
+        .header(AUTHORIZATION, &user)
+        .json(&serde_json::json!({"source_ids": [source_id]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_draft.status(), 403);
+
     let denied = client
         .post(format!("{base}/api/discovery/confirm"))
         .header(AUTHORIZATION, &user)
@@ -589,6 +607,20 @@ async fn confirm_is_admin_only_and_validates_references() {
     assert_eq!(denied.status(), 403);
     let body: serde_json::Value = denied.json().await.unwrap();
     assert_eq!(body["error"], "forbidden: admin required");
+
+    let user_status: serde_json::Value = client
+        .get(format!("{base}/api/discovery/status"))
+        .header(AUTHORIZATION, &user)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        user_status["domain"].is_null(),
+        "non-admin must not receive full admin domain schema"
+    );
 
     let bad = serde_json::json!({
         "version": 1, "confirmed": false,

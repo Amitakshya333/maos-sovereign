@@ -107,11 +107,11 @@ export const Header: React.FC<HeaderProps> = ({
     <header className="app-header cw-topbar" role="banner">
       <div className="header-brand">
         <div className="brand-lockup">
-          <BrandMark size={20} />
+          <BrandMark size={18} />
           <div className="brand-copy">
             <span className="brand-name">MAOS Sovereign</span>
             <span className="brand-crumb" aria-label="Active workspace breadcrumb">
-              <span aria-hidden="true">/</span>
+              <span className="brand-crumb-sep" aria-hidden="true">/</span>
               <strong>{currentNav?.label ?? 'Coworkers'}</strong>
             </span>
           </div>
@@ -140,7 +140,7 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="header-popover-wrap" ref={sovRef}>
           <button
             type="button"
-            className="sovereignty-badge"
+            className="sovereignty-badge tabular"
             aria-expanded={sovOpen}
             aria-haspopup="dialog"
             data-testid="sovereignty-badge"
@@ -167,12 +167,12 @@ export const Header: React.FC<HeaderProps> = ({
                 >
                   <span className={`status-dot ${apiTone}`} />
                   <span className="sov-check-name">Local Daemon</span>
-                  <span className="sov-check-val">{apiLabel}</span>
+                  <span className="sov-check-val tabular">{apiLabel}</span>
                 </button>
                 <div className="sov-check-row">
                   <span className={`status-dot ${tokenTone}`} />
                   <span className="sov-check-name">Authentication</span>
-                  <span className="sov-check-val">{tokenLabel}</span>
+                  <span className="sov-check-val tabular">{tokenLabel}</span>
                 </div>
                 <button
                   type="button"
@@ -184,7 +184,7 @@ export const Header: React.FC<HeaderProps> = ({
                 >
                   <span className={`status-dot ${modelTone}`} />
                   <span className="sov-check-name">Local Runtime</span>
-                  <span className="sov-check-val">{modelLabel}</span>
+                  <span className="sov-check-val tabular">{modelLabel}</span>
                 </button>
                 <button
                   type="button"
@@ -196,7 +196,7 @@ export const Header: React.FC<HeaderProps> = ({
                 >
                   <span className={`status-dot ${netTone}`} />
                   <span className="sov-check-name">Network Egress</span>
-                  <span className="sov-check-val">{netLabel}</span>
+                  <span className="sov-check-val tabular">{netLabel}</span>
                 </button>
                 <button
                   type="button"
@@ -208,7 +208,7 @@ export const Header: React.FC<HeaderProps> = ({
                 >
                   <span className={`status-dot ${auditTone}`} />
                   <span className="sov-check-name">HMAC Audit Chain</span>
-                  <span className="sov-check-val">{auditLabel}</span>
+                  <span className="sov-check-val tabular">{auditLabel}</span>
                 </button>
               </div>
             </div>

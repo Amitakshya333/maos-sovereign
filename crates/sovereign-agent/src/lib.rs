@@ -4,6 +4,8 @@
 
 pub mod approval;
 pub mod artifacts;
+pub mod code_loop;
+pub mod code_tools;
 pub mod loop_runner;
 pub mod paths;
 pub mod persona;
@@ -12,6 +14,15 @@ pub mod tools;
 
 pub use approval::{ApprovalHub, ApprovalOutcome, CancelSignal, DEFAULT_APPROVAL_TIMEOUT};
 pub use artifacts::{content_type_for_kind, ArtifactRegistry, LoadedArtifact};
+pub use code_loop::{
+    run_code_turn, CodeSessionState, CodeTurnCtx, CodeTurnOutcome, DEFAULT_CODE_CONTEXT_WINDOW,
+    DEFAULT_CODE_MAX_TOKENS, MAX_CODE_STEPS,
+};
+pub use code_tools::{
+    code_tool_definitions, effective_deny_roots, execute_code_tool, glob_matches,
+    summarize_code_tool_args, CodeEvent, CodeToolExecCtx, CodeToolResult, SessionReads,
+    MAX_CODE_TOOL_OUTPUT_BYTES,
+};
 pub use loop_runner::{
     estimate_conversation_tokens, estimate_message_tokens, estimate_tool_definitions_tokens,
     fit_messages_to_budget, run_agent_loop, AgentAuditSink, AgentEvent, AgentLlm, AgentRunConfig,
@@ -20,8 +31,8 @@ pub use loop_runner::{
 };
 pub use paths::{
     canonical_root, canonicalize_best_effort, paths_overlap, relative_display_path,
-    resolve_confined_existing_path, resolve_confined_read, resolve_confined_read_with_deny,
-    resolve_confined_write, resolve_confined_write_with_deny,
+    resolve_confined_dir_with_deny, resolve_confined_existing_path, resolve_confined_read,
+    resolve_confined_read_with_deny, resolve_confined_write, resolve_confined_write_with_deny,
 };
 pub use persona::{restart_or_certification_refusal, select_task_role, AgentPersona};
 pub use tools::{

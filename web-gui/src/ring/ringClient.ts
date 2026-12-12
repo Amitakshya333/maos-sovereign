@@ -248,11 +248,39 @@ export async function fetchArtifactTextPreview(
     const detail = (await res.text().catch(() => '')) || res.statusText;
     throw new RingApiError(res.status, `http_${res.status}`, detail);
   }
-  const full = await res.text();
-  if (full.length <= maxChars) {
-    return { text: full, truncated: false };
+  const maxBytes = maxChars * 4;
+  if (!res.body) {
+    const full = await res.text();
+    if (full.length <= maxChars) return { text: full, truncated: false };
+    return { text: full.slice(0, maxChars), truncated: true };
   }
-  return { text: full.slice(0, maxChars), truncated: true };
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let readBytes = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        readBytes += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+        if (text.length >= maxChars || readBytes >= maxBytes) {
+          truncated = true;
+          void reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+    text += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+  if (text.length > maxChars) {
+    return { text: text.slice(0, maxChars), truncated: true };
+  }
+  return { text, truncated };
 }
 
 export async function listUndo(): Promise<JournalSummary[]> {
@@ -375,7 +403,10 @@ export async function clearMemoryV2(
       body: JSON.stringify({ target, ...(bot_id ? { bot_id } : {}) }),
     });
   } catch (err) {
-    if (err instanceof RingApiError && (err.status === 404 || err.status === 405) && ids && ids.length > 0) {
+    if (err instanceof RingApiError && (err.status === 404 || err.status === 405)) {
+      if (!ids || ids.length === 0) {
+        return { cleared: 0, journal_id: '' };
+      }
       let cleared = 0;
       let lastJournalId = '';
       for (const id of ids) {

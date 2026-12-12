@@ -98,6 +98,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [runsById, setRunsById] = useState<Record<string, RoutineRunRow[]>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
 
   // Create form (from button or clicking calendar slot)
   const [createOpen, setCreateOpen] = useState(false);
@@ -157,7 +158,8 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = titleDraft.trim();
-    if (!title) return;
+    if (!title || creating) return;
+    setCreating(true);
     setErrorMsg(null);
     try {
       const created = await createRoutine({
@@ -176,6 +178,8 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
       setCreateOpen(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not create routine.');
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -348,8 +352,8 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
               <button type="button" className="cw-btn" onClick={() => setCreateOpen(false)}>
                 Cancel
               </button>
-              <button type="submit" className="cw-btn cw-btn-primary" disabled={!titleDraft.trim()} data-testid="routine-save-btn">
-                Save routine
+              <button type="submit" className="cw-btn cw-btn-primary" disabled={!titleDraft.trim() || creating} data-testid="routine-save-btn">
+                {creating ? 'Saving…' : 'Save routine'}
               </button>
             </div>
           </form>

@@ -1323,6 +1323,7 @@ async fn gui_readonly_endpoints_approvals_artifacts_models_and_kb_status() {
                 kind: ArtifactKind::Text,
                 path: art_path.to_string_lossy().into_owned(),
                 sha256: "abc123".into(),
+                owner_user_id: None,
             },
             Some("art_text_demo01".into()),
         )
@@ -1863,6 +1864,128 @@ async fn cw11_agent_routes_allow_non_admin_with_caller_acl() {
         .await
         .unwrap();
     assert_eq!(decide_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 6. H2: /api/audit and /api/audit/verify require workstation admin.
+    for path in ["/api/audit", "/api/audit/verify"] {
+        let non_admin = client
+            .get(format!("{base}{path}"))
+            .header(AUTHORIZATION, format!("Bearer {user_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_admin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let admin_ok = client
+            .get(format!("{base}{path}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_ok.status(), reqwest::StatusCode::OK);
+    }
+
+    // 7. H1: Artifacts enforce owner_user_id (non-admin sees own only; outsider gets 404).
+    let tok_alice = "tok_alice_art_h1";
+    let tok_bob = "tok_bob_art_h1";
+    state
+        .users
+        .add_user(
+            &NewUser::new(
+                "usr_alice_h1",
+                "Alice",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_alice,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    state
+        .users
+        .add_user(
+            &NewUser::new(
+                "usr_bob_h1",
+                "Bob",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_bob,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (_alloc_alice, alice_path) = state
+        .artifacts
+        .allocate_output_path("alice_report", "txt")
+        .unwrap();
+    fs::write(&alice_path, b"alice confidential body").unwrap();
+    let alice_art = state
+        .artifacts
+        .register_for_owner(
+            Artifact {
+                id: "art_text_alice1".into(),
+                kind: ArtifactKind::Text,
+                path: alice_path.to_string_lossy().into_owned(),
+                sha256: "alice123".into(),
+                owner_user_id: None,
+            },
+            Some("art_text_alice1".into()),
+            Some("usr_alice_h1"),
+        )
+        .unwrap();
+
+    let bob_list: serde_json::Value = client
+        .get(format!("{base}/api/artifacts"))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_list["artifacts"].as_array().unwrap().len(), 0);
+    let bob_get = client
+        .get(format!("{base}/api/artifacts/{}", alice_art.id))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_get.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let alice_list: serde_json::Value = client
+        .get(format!("{base}/api/artifacts"))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_list["artifacts"].as_array().unwrap().len(), 1);
+    let alice_get = client
+        .get(format!("{base}/api/artifacts/{}", alice_art.id))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_get.status(), reqwest::StatusCode::OK);
+
+    // 8. M1: POST /api/models/load requires admin role.
+    let user_load = client
+        .post(format!("{base}/api/models/load"))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .json(&serde_json::json!({ "model_id": "reasoning" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_load.status(), reqwest::StatusCode::FORBIDDEN);
+    let admin_load = client
+        .post(format!("{base}/api/models/load"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "model_id": "reasoning" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_load.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
     drop(state);
     handle.abort();

@@ -1,7 +1,8 @@
-// DESIGN.md D2 & D6: Model chip on header / composer shows clean "Auto ▾"
+// DESIGN.md D2 & D6: Model chip on header / composer shows clean "Auto"
 // (or short name when user pins one). Raw model IDs live strictly inside the popover.
 import React, { useEffect, useRef, useState } from 'react';
 import type { ConfiguredModelInfo } from '../types';
+import { CheckIcon, ChevronDownIcon } from './icons';
 
 export interface ComposerModelControlsProps {
   models: ConfiguredModelInfo[];
@@ -87,7 +88,9 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
         <span className="cw-model-chip-dot" aria-hidden="true" />
         <span>{pillLabel}</span>
         {enableThinking && <span className="cw-model-think-tag">· Think</span>}
-        <span className="cw-model-caret" aria-hidden="true">▾</span>
+        <span className="cw-model-caret" aria-hidden="true">
+                <ChevronDownIcon size={13} />
+              </span>
       </button>
 
       {open && (
@@ -107,7 +110,11 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
               <span className="cw-model-opt-name">Auto</span>
               <span className="cw-model-opt-sub">Pick best local model for each step</span>
             </div>
-            {selectedModelId === null && <span className="cw-model-check">✓</span>}
+            {selectedModelId === null && (
+              <span className="cw-model-check">
+                <CheckIcon size={14} />
+              </span>
+            )}
           </button>
 
           <div className="cw-model-pop-sep" />
@@ -143,7 +150,11 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
                     {isResident ? ' · loaded' : ''}
                   </span>
                 </div>
-                {isSelected && <span className="cw-model-check">✓</span>}
+                {isSelected && (
+                  <span className="cw-model-check">
+                    <CheckIcon size={14} />
+                  </span>
+                )}
               </button>
             );
           })}

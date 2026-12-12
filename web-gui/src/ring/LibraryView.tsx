@@ -2,7 +2,6 @@
 // Left filter sidebar (All files · Recent · Not in a folder · per coworker) + Grid/List + Preview.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { downloadArtifact, fetchArtifacts } from '../api/client';
-import type { ArtifactItem } from '../types';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime } from './coworkerHelpers';
 import { fetchArtifactTextPreview, getDiscoveryStatus, getRingConfig, getThreadFiles, listThreads } from './ringClient';
@@ -32,41 +31,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
   const [query, setQuery] = useState('');
   const [selectedFile, setSelectedFile] = useState<LibraryFileRow | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
 
   const loadFiles = useCallback(async () => {
+    setErrorMsg(null);
     try {
       const [cfgRes, domRes, arts, threads] = await Promise.all([
         getRingConfig().catch(() => null),
         getDiscoveryStatus().catch(() => null),
-        fetchArtifacts().catch(() => [] as ArtifactItem[]),
-        listThreads(30).catch(() => []),
+        fetchArtifacts(),
+        listThreads(30),
       ]);
       setAgents(cfgRes?.agents ?? []);
       setDomain(domRes?.domain ?? null);
 
-      const seen = new Map<string, LibraryFileRow>();
-      for (const a of arts) {
-        const name = a.path.split(/[\\/]/).pop() || a.id;
-        seen.set(a.path || a.id, {
-          id: a.id,
-          name,
-          kind: a.kind || 'file',
-          vpath: a.path,
-          botId: 'analyst',
-          createdAt: new Date().toISOString(),
-          role: 'produced',
-          artifactId: a.id,
-        });
-      }
       const perThread = await Promise.all(
         threads.slice(0, 8).map(async (t) => ({
           botId: t.bot_id || 'lead',
           items: await getThreadFiles(t.thread_id).catch(() => []),
         })),
       );
+      const seen = new Map<string, LibraryFileRow>();
       for (const group of perThread) {
         for (const f of group.items) {
           if (!seen.has(f.vpath)) {
@@ -82,7 +70,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
           }
         }
       }
+      for (const a of arts) {
+        const name = a.path.split(/[\\/]/).pop() || a.id;
+        const matched = [...seen.values()].find(
+          (row) => row.vpath === a.path || row.name === name,
+        );
+        seen.set(a.path || a.id, {
+          id: a.id,
+          name,
+          kind: a.kind || 'file',
+          vpath: a.path,
+          botId: matched?.botId ?? '',
+          createdAt: matched?.createdAt ?? new Date().toISOString(),
+          role: 'produced',
+          artifactId: a.id,
+        });
+      }
       setFiles([...seen.values()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load library files.');
     } finally {
       setLoading(false);
     }
@@ -112,17 +118,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
 
   const openPreview = async (row: LibraryFileRow) => {
     setSelectedFile(row);
-    setPreviewText('Loading preview…');
-    if (row.artifactId) {
+    const ext = row.name.split('.').pop()?.toLowerCase() ?? '';
+    const isTextPreviewable =
+      row.kind === 'text' || ['txt', 'md', 'csv', 'json', 'log', 'html', 'xml', 'yaml', 'yml'].includes(ext);
+    if (row.artifactId && isTextPreviewable) {
+      setPreviewText('Loading preview…');
       try {
         const res = await fetchArtifactTextPreview(row.artifactId);
-        setPreviewText(res.text);
+        setPreviewText(res.truncated ? `${res.text}\n… (preview truncated)` : res.text);
         return;
       } catch {
         // fallback below
       }
     }
-    setPreviewText(`${row.name}\nLocation: ${row.vpath ?? 'Workspace'}\nRole: ${row.role}`);
+    setPreviewText(`${row.name}\nKind: ${row.kind}\nLocation: ${row.vpath ?? 'Workspace'}\nRole: ${row.role}`);
   };
 
   return (
@@ -208,7 +217,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
             </div>
           </header>
 
-          {!loading && filtered.length === 0 && (
+          {errorMsg && (
+            <div role="alert" className="cw-error-banner">
+              {errorMsg}
+            </div>
+          )}
+
+          {!loading && !errorMsg && filtered.length === 0 && (
             <div className="cw-d7-card" data-testid="library-placeholder">
               <h2 className="cw-d7-title">No files yet.</h2>
               <p className="cw-d7-body">
@@ -239,7 +254,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
                       <button
                         type="button"
                         className="cw-mini-btn"
-                        onClick={() => void downloadArtifact(row.artifactId!, row.name)}
+                        onClick={() =>
+                          void downloadArtifact(row.artifactId!, row.name).catch((err: unknown) =>
+                            setErrorMsg(err instanceof Error ? err.message : 'Download failed.'),
+                          )
+                        }
                       >
                         Save copy
                       </button>

@@ -7,6 +7,10 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+pub const DEFAULT_CODE_CONTEXT_WINDOW: u32 = 16_384;
+pub const MIN_CODE_CONTEXT_WINDOW: u32 = 4_096;
+pub const MAX_CODE_CONTEXT_WINDOW: u32 = 32_768;
+
 /// Runtime and model registry configuration parsed from `sovereign.toml`.
 #[derive(Debug, Clone)]
 pub struct LlmRuntimeConfig {
@@ -14,6 +18,7 @@ pub struct LlmRuntimeConfig {
     pub llama_server_bin: Option<PathBuf>,
     pub llama_server_sha256: Option<String>,
     pub context_size: u32,
+    pub code_context_window: u32,
     pub parallel_slots: u32,
     pub gpu_layers: i32,
     pub vlm_image_min_tokens: u32,
@@ -121,6 +126,13 @@ struct RawTomlConfig {
     runtime: RawRuntimeSection,
     #[serde(default)]
     models: RawModelsSection,
+    #[serde(default)]
+    code: Option<RawCodeSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCodeSection {
+    context_window: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -251,11 +263,18 @@ impl LlmRuntimeConfig {
             .filter(|s| !s.is_empty())
             .map(|s| resolve_path(base_dir, s));
 
+        let code_context_window = parsed
+            .code
+            .and_then(|c| c.context_window)
+            .unwrap_or(DEFAULT_CODE_CONTEXT_WINDOW)
+            .clamp(MIN_CODE_CONTEXT_WINDOW, MAX_CODE_CONTEXT_WINDOW);
+
         Ok(Self {
             data_dir,
             llama_server_bin,
             llama_server_sha256: clean_opt(parsed.runtime.llama_server_sha256),
             context_size: parsed.runtime.context_size.unwrap_or(8192),
+            code_context_window,
             parallel_slots: parsed.runtime.parallel_slots.unwrap_or(1).max(1),
             gpu_layers: parsed.runtime.gpu_layers.unwrap_or(99),
             vlm_image_min_tokens: parsed.runtime.vlm_image_min_tokens.unwrap_or(1024),

@@ -1,0 +1,34 @@
+model = "qwen2.5-coder-7b"
+model_provider = "maos"
+model_context_window = 32768
+approval_policy = "never"
+sandbox_mode = "workspace-write"
+check_for_update_on_startup = false
+web_search = "disabled"
+
+[model_providers.maos]
+name = "MAOS local"
+base_url = "http://127.0.0.1:8099/v1"
+wire_api = "responses"
+
+[windows]
+sandbox = "unelevated"
+[analytics]
+enabled = false
+[feedback]
+enabled = false
+[otel]
+exporter = "none"
+metrics_exporter = "none"
+[history]
+persistence = "none"
+[skills.bundled]
+enabled = false
+[features]
+plugins = false
+apps = false
+remote_plugin = false
+tool_suggest = false
+memories = false
+multi_agent = false
+image_generation = false

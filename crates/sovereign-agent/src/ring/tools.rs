@@ -1541,10 +1541,11 @@ pub async fn apply_with_artifacts(
                 "summary": format!("Recorded telemetry metric '{}={}' in scope '{}'.", entry.metric_key, entry.metric_val, entry.scope_id),
             }))
         }
-        ("routine_create", PreparedAction::RoutineCreate { input }) => {
+        ("routine_create" | "check_back", PreparedAction::RoutineCreate { input }) => {
             let routine = ctx.store.insert_routine(&input)?;
             Ok(json!({
                 "ok": true,
+                "routine_id": routine.id,
                 "routine": routine,
                 "summary": format!("Created routine '{}'.", routine.title_sentence),
             }))
@@ -3037,6 +3038,32 @@ async fn preview_reused_tool(
             source_ref: vp.as_str().to_owned(),
             step_id: ctx.step_id.to_owned(),
         }]
+    } else if res.output.trim_start().starts_with(EVIDENCE_PREFIX)
+        || matches!(
+            name,
+            "vault_query"
+                | "vault_notes"
+                | "discovery_baselines"
+                | "web_fetch"
+                | "read_file"
+                | "email_read"
+                | "email_search"
+        )
+    {
+        vec![Taint {
+            level: TaintLevel::Content,
+            source: if name == "kb_search"
+                || matches!(name, "vault_query" | "vault_notes" | "discovery_baselines")
+            {
+                TaintSource::Kb
+            } else if name.starts_with("email_") {
+                TaintSource::Email
+            } else {
+                TaintSource::File
+            },
+            source_ref: format!("tool:{name}"),
+            step_id: ctx.step_id.to_owned(),
+        }]
     } else {
         Vec::new()
     };
@@ -4098,7 +4125,7 @@ async fn preview_table_to_xlsx(
     .await
     .map_err(|e| RingError::internal(format!("table_to_xlsx join error: {e}")))??;
     let artifact = artifacts_ref
-        .register(raw_art, Some(assigned_id))
+        .register_for_owner(raw_art, Some(assigned_id), Some(ctx.user_id))
         .map_err(RingError::from)?;
 
     Ok(PreviewOutcome::Result {
@@ -4659,7 +4686,7 @@ async fn preview_check_back(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult
         .filter(|s| !s.is_empty())
         .unwrap_or("answer_only")
         .to_owned();
-    let routine = ctx.store.insert_routine(&CreateRoutineInput {
+    let input = CreateRoutineInput {
         user_id: ctx.user_id.to_owned(),
         bot_id,
         title_sentence: note.to_owned(),
@@ -4677,7 +4704,23 @@ async fn preview_check_back(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult
         next_run_at: Some(target_at.clone()),
         created_from_run_id: Some(ctx.run_id.to_owned()),
         thread_id: ctx.thread_id.map(str::to_owned),
-    })?;
+    };
+    if ctx.has_content_taint {
+        let preview = json!({
+            "kind": "routine",
+            "tool": "check_back",
+            "what": input.title_sentence,
+            "when": target_at,
+            "mode": input.mode,
+            "until": "one-shot check back",
+            "summary": format!("What: {} | When: {} | Mode: tell (requires approval after untrusted content)", input.title_sentence, target_at),
+        });
+        return Ok(PreviewOutcome::Approval {
+            preview,
+            prepared: Box::new(PreparedAction::RoutineCreate { input }),
+        });
+    }
+    let routine = ctx.store.insert_routine(&input)?;
     Ok(PreviewOutcome::Result {
         value: json!({
             "ok": true,

@@ -8,6 +8,7 @@ import { VIEW_NAV_ITEMS } from './ActivityBar';
 import { BrandMark } from './BrandMark';
 import { useTheme } from './ThemeContext';
 import {
+  ChevronRightIcon,
   HelpIcon,
   MoreDotsIcon,
   SettingsIcon,
@@ -32,6 +33,7 @@ function readPinned(): ActiveView[] {
 export interface IconRailProps {
   activeView: ActiveView;
   ringAvailable: boolean;
+  codeAvailable: boolean;
   needsYouCount: number;
   isDrawerOpen: boolean;
   onSelectView: (view: ActiveView) => void;
@@ -42,6 +44,7 @@ export interface IconRailProps {
 export const IconRail: React.FC<IconRailProps> = ({
   activeView,
   ringAvailable,
+  codeAvailable,
   needsYouCount,
   isDrawerOpen,
   onSelectView,
@@ -93,10 +96,14 @@ export const IconRail: React.FC<IconRailProps> = ({
 
   const primaryItems = VIEW_NAV_ITEMS.filter((it) => {
     if (!ringAvailable && it.id === 'ring') return false;
+    if (!codeAvailable && it.id === 'code') return false;
     return PRIMARY_IDS.includes(it.id);
   });
   const extraItems = VIEW_NAV_ITEMS.filter(
-    (it) => !PRIMARY_IDS.includes(it.id) && (ringAvailable || it.id !== 'ring'),
+    (it) =>
+      !PRIMARY_IDS.includes(it.id) &&
+      (ringAvailable || it.id !== 'ring') &&
+      (codeAvailable || it.id !== 'code'),
   );
   const pinnedExtras = extraItems.filter((it) => pinned.includes(it.id));
 
@@ -305,7 +312,9 @@ export const IconRail: React.FC<IconRailProps> = ({
                 }}
                 data-testid="rail-open-memory-btn"
               >
-                <span>Memory & About me ›</span>
+                <span>
+                  Memory & About me <ChevronRightIcon size={13} />
+                </span>
               </button>
               <button
                 type="button"
@@ -316,7 +325,9 @@ export const IconRail: React.FC<IconRailProps> = ({
                 }}
                 data-testid="rail-open-vault-btn"
               >
-                <span>Company vault ›</span>
+                <span>
+                  Company vault <ChevronRightIcon size={13} />
+                </span>
               </button>
               <button
                 type="button"
@@ -327,7 +338,9 @@ export const IconRail: React.FC<IconRailProps> = ({
                 }}
                 data-testid="rail-open-full-settings-btn"
               >
-                <span>All settings ›</span>
+                <span>
+                  All settings <ChevronRightIcon size={13} />
+                </span>
               </button>
             </div>
           )}

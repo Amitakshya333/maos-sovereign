@@ -124,11 +124,11 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
     try {
       const profs = await runDiscoveryProfile();
       setProfiles(profs);
-      setStep(2);
       const draftRes = await runDiscoveryDraft(profs.map((p) => p.source_id));
       setDraft(draftRes.draft);
       seedDraftEdits(draftRes.draft);
       setConfirmed(false);
+      setStep(2);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Discovery profiling failed.');
     } finally {

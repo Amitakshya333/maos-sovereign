@@ -13,6 +13,49 @@ use std::sync::Arc;
 /// fallback because no Vision LLM client was available.
 pub const WARNING_VISION_UNAVAILABLE: &str = "vision_unavailable";
 const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_IMAGE_SIDE_PX: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_KB_PDF_PAGES: u32 = 200;
+
+/// Preflight image byte length and header dimensions before full pixel decode.
+pub(crate) fn check_image_safety(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        SovereignError::Io(format!("failed to inspect image {}: {e}", path.display()))
+    })?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(SovereignError::InvalidInput(format!(
+            "image {} exceeds {} byte limit",
+            path.display(),
+            MAX_IMAGE_FILE_BYTES
+        )));
+    }
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| {
+            SovereignError::InvalidInput(format!("failed to open image {}: {e}", path.display()))
+        })?
+        .with_guessed_format()
+        .map_err(|e| {
+            SovereignError::InvalidInput(format!(
+                "failed to detect image format for {}: {e}",
+                path.display()
+            ))
+        })?;
+    let (width, height) = reader.into_dimensions().map_err(|e| {
+        SovereignError::InvalidInput(format!(
+            "failed to read image dimensions for {}: {e}",
+            path.display()
+        ))
+    })?;
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if width > MAX_IMAGE_SIDE_PX || height > MAX_IMAGE_SIDE_PX || pixels > MAX_IMAGE_PIXELS {
+        return Err(SovereignError::InvalidInput(format!(
+            "image {} dimensions ({width}x{height}) exceed safety limit",
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 /// Outcome for a single attempted file inside [`IngestReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,7 +556,12 @@ impl IngestPipeline {
             .ok_or_else(|| SovereignError::Unavailable("PDF extractor is not configured".into()))?;
 
         let render_dir = TempWorkDir::new("sovereign_pdf_pages")?;
-        let pages = pdf.extract_pages(path, self.sparse_pdf_threshold, render_dir.path())?;
+        let pages = pdf.extract_pages_capped(
+            path,
+            self.sparse_pdf_threshold,
+            Some(MAX_KB_PDF_PAGES),
+            render_dir.path(),
+        )?;
         let source_path = format_logical_source(logical_source);
         let base_title = file_title(path);
 

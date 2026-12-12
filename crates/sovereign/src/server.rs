@@ -61,9 +61,83 @@ pub struct AppState {
     pub vram_cache: Arc<VramCache>,
     pub ring: Option<Arc<RingRuntime>>,
     pub vault: Option<Arc<VaultDb>>, // None when [vault].enabled is false or raw_db cannot open
+    pub discovery_draft_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached daily briefs by `user_id|date` (built deterministically, no
     /// LLM; cleared on every digest run).
     pub brief_cache: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pub code_sessions: Arc<crate::code_api::CodeSessionStore>,
+    pub chat_sessions: Arc<ChatSessionStore>,
+}
+
+struct ChatSessionEntry {
+    owner_user_id: String,
+    bot_id: String,
+    messages: Vec<sovereign_types::ChatMessage>,
+}
+
+#[derive(Default)]
+pub struct ChatSessionStore {
+    sessions: Mutex<HashMap<String, ChatSessionEntry>>,
+}
+
+impl ChatSessionStore {
+    fn load_for_caller(
+        &self,
+        session_id: &str,
+        owner_user_id: &str,
+        is_admin: bool,
+        bot_id: &str,
+    ) -> Result<Vec<sovereign_types::ChatMessage>, ()> {
+        let guard = self.sessions.lock().map_err(|_| ())?;
+        if let Some(entry) = guard.get(session_id) {
+            if entry.owner_user_id != owner_user_id && !is_admin {
+                return Err(());
+            }
+            if entry.bot_id == bot_id {
+                return Ok(entry.messages.clone());
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn append_turn(
+        &self,
+        session_id: &str,
+        owner_user_id: &str,
+        bot_id: &str,
+        seed_history: &[sovereign_types::ChatMessage],
+        user_text: &str,
+        assistant_text: &str,
+    ) {
+        if assistant_text.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.sessions.lock() {
+            let entry = guard
+                .entry(session_id.to_owned())
+                .or_insert_with(|| ChatSessionEntry {
+                    owner_user_id: owner_user_id.to_owned(),
+                    bot_id: bot_id.to_owned(),
+                    messages: seed_history.to_vec(),
+                });
+            if entry.bot_id != bot_id {
+                entry.bot_id = bot_id.to_owned();
+                entry.messages = seed_history.to_vec();
+            }
+            entry.messages.push(sovereign_types::ChatMessage::new(
+                sovereign_types::ChatRole::User,
+                user_text,
+            ));
+            entry.messages.push(sovereign_types::ChatMessage::new(
+                sovereign_types::ChatRole::Assistant,
+                assistant_text,
+            ));
+            if entry.messages.len() > 24 {
+                let excess = entry.messages.len() - 24;
+                entry.messages.drain(..excess);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -286,7 +360,10 @@ pub fn build_app_state(
         vram_cache: Arc::new(VramCache::default()),
         ring: services.ring,
         vault,
+        discovery_draft_lock: Arc::new(tokio::sync::Mutex::new(())),
         brief_cache: Arc::new(Mutex::new(HashMap::new())),
+        code_sessions: Arc::new(crate::code_api::CodeSessionStore::default()),
+        chat_sessions: Arc::new(ChatSessionStore::default()),
     }
 }
 
@@ -311,6 +388,8 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/ring", crate::ring_api::router(state.clone()))
         .merge(crate::ring_api::coworker_router(state.clone()))
         .merge(crate::vault_api::router())
+        .merge(crate::code_api::router())
+        .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mut router = Router::new()
@@ -502,7 +581,8 @@ pub async fn run_daemon(
     })?;
 
     let token = generate_session_token();
-    let _token_guard = TokenFileGuard::write_new(config.token_path(), &token)?;
+    let token_path = config.token_path();
+    let _token_guard = TokenFileGuard::write_new(token_path.clone(), &token)?;
 
     let _ = services.audit.append(serde_json::json!({
         "kind": "daemon_started",
@@ -540,9 +620,15 @@ pub async fn run_daemon(
             &display_host,
             actual_addr.port(),
             &token,
-            std::io::stdout().is_terminal(),
+            !lan_mode && std::io::stdout().is_terminal(),
         )
     );
+    if lan_mode {
+        println!(
+            "LAN mode enabled: read the bearer token from {}",
+            token_path.display()
+        );
+    }
     let _ = std::io::stdout().flush();
 
     let shutdown_gpu = state.gpu.clone();
@@ -875,8 +961,15 @@ struct LoadModelBody {
 
 async fn post_models_load(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Json(body): Json<LoadModelBody>,
 ) -> Response {
+    if !caller.is_admin() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden: admin required to load models",
+        );
+    }
     let model_id = body.model_id.trim().to_owned();
     if model_id.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "model_id must not be empty");
@@ -1133,7 +1226,14 @@ pub(crate) async fn append_ingest_audit(
         .map_err(|e| e.to_string())
 }
 
-async fn get_audit(State(state): State<AppState>, Query(query): Query<AuditQuery>) -> Response {
+async fn get_audit(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    if !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: admin required");
+    }
     let since = query.since.unwrap_or(0);
     let audit = state.audit.clone();
     match tokio::task::spawn_blocking(move || audit.events_since(since)).await {
@@ -1146,7 +1246,13 @@ async fn get_audit(State(state): State<AppState>, Query(query): Query<AuditQuery
     }
 }
 
-async fn get_audit_verify(State(state): State<AppState>) -> Response {
+async fn get_audit_verify(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
+    if !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: admin required");
+    }
     let audit = state.audit.clone();
     match tokio::task::spawn_blocking(move || audit.verify()).await {
         Ok(res) => Json(res).into_response(),
@@ -1165,6 +1271,12 @@ async fn get_netmon(State(state): State<AppState>) -> Response {
 }
 
 #[derive(Debug, Deserialize)]
+struct ChatHistoryEntry {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ChatRequestBody {
     #[serde(default)]
     bot: Option<String>,
@@ -1175,6 +1287,10 @@ struct ChatRequestBody {
     model_id: Option<String>,
     #[serde(default)]
     enable_thinking: bool,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    history: Vec<ChatHistoryEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1208,7 +1324,7 @@ fn single_error_sse(code: &str, message: &str) -> Response {
 /// echo caller/LLM terms (queries, file content) that may contain restricted probe
 /// tokens, so values are masked while the `{id, name, arguments}` shape stays intact.
 /// Same-caller approval review still receives full args via `approval_required`.
-fn mask_tool_arguments(value: &serde_json::Value) -> serde_json::Value {
+pub fn mask_tool_arguments(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.iter().map(mask_tool_arguments).collect())
@@ -1309,7 +1425,7 @@ async fn post_chat(
         );
     };
 
-    let mut run_cfg = AgentRunConfig::new(persona, message);
+    let mut run_cfg = AgentRunConfig::new(persona, message.clone());
     run_cfg.attachments = body.attachments;
     run_cfg.approval_timeout = state.approval_timeout;
     run_cfg.context_size = state.config.runtime_context_size as usize;
@@ -1326,19 +1442,115 @@ async fn post_chat(
     run_cfg.enable_thinking = body.enable_thinking;
     run_cfg.caller = Some(agent_caller);
 
+    let client_history: Vec<sovereign_types::ChatMessage> = body
+        .history
+        .into_iter()
+        .filter_map(|h| {
+            let trimmed = h.content.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let role = match h.role.trim().to_ascii_lowercase().as_str() {
+                "user" => sovereign_types::ChatRole::User,
+                "assistant" => sovereign_types::ChatRole::Assistant,
+                _ => return None,
+            };
+            Some(sovereign_types::ChatMessage::new(role, trimmed))
+        })
+        .rev()
+        .take(16)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let session_id_opt = body
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref sid) = session_id_opt {
+        match state
+            .chat_sessions
+            .load_for_caller(sid, &caller.user_id, caller.is_admin(), bot_id)
+        {
+            Ok(stored) => {
+                run_cfg.history = if stored.is_empty() {
+                    client_history.clone()
+                } else {
+                    stored
+                };
+            }
+            Err(()) => {
+                return api_error(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: chat session belongs to another user",
+                );
+            }
+        }
+    } else {
+        run_cfg.history = client_history.clone();
+    }
+
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancelSignal::new();
     let cancel_guard = CancelOnDrop(cancel.clone());
 
-    tokio::spawn(run_agent_loop(
-        run_cfg,
-        llm,
-        Arc::clone(&state.tool_deps),
-        Arc::clone(&state.approvals),
-        state.audit.clone(),
-        event_tx,
-        cancel,
-    ));
+    if let Some(sid) = session_id_opt {
+        let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel();
+        let chat_sessions = Arc::clone(&state.chat_sessions);
+        let owner_uid = caller.user_id.clone();
+        let bot_owned = bot_id.to_owned();
+        let user_msg = message;
+        let seed = run_cfg.history.clone();
+        tokio::spawn(run_agent_loop(
+            run_cfg,
+            llm,
+            Arc::clone(&state.tool_deps),
+            Arc::clone(&state.approvals),
+            state.audit.clone(),
+            inner_tx,
+            cancel,
+        ));
+        tokio::spawn(async move {
+            let mut streamed_text = String::new();
+            while let Some(ev) = inner_rx.recv().await {
+                match &ev {
+                    AgentEvent::Token { delta } => streamed_text.push_str(delta),
+                    AgentEvent::Done { summary, .. } => {
+                        let assistant_final = if summary.trim().is_empty() {
+                            streamed_text.trim()
+                        } else {
+                            summary.trim()
+                        };
+                        chat_sessions.append_turn(
+                            &sid,
+                            &owner_uid,
+                            &bot_owned,
+                            &seed,
+                            &user_msg,
+                            assistant_final,
+                        );
+                    }
+                    _ => {}
+                }
+                if event_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+    } else {
+        tokio::spawn(run_agent_loop(
+            run_cfg,
+            llm,
+            Arc::clone(&state.tool_deps),
+            Arc::clone(&state.approvals),
+            state.audit.clone(),
+            event_tx,
+            cancel,
+        ));
+    }
 
     let sse_stream = futures_util::StreamExt::boxed(stream::unfold(
         (event_rx, Some(cancel_guard)),
@@ -1428,10 +1640,15 @@ async fn post_approval(
     }
 }
 
-async fn get_artifacts(State(state): State<AppState>) -> Response {
+async fn get_artifacts(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let artifacts = Arc::clone(&state.artifacts);
+    let user_id = caller.user_id.clone();
+    let is_admin = caller.is_admin();
     match tokio::task::spawn_blocking(move || {
-        let mut list = artifacts.list();
+        let mut list = artifacts.list_for_caller(&user_id, is_admin);
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     })
@@ -1445,10 +1662,20 @@ async fn get_artifacts(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn get_artifact(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_artifact(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     let artifacts = Arc::clone(&state.artifacts);
     let id_clone = id.clone();
-    match tokio::task::spawn_blocking(move || artifacts.get_bytes(&id_clone)).await {
+    let user_id = caller.user_id.clone();
+    let is_admin = caller.is_admin();
+    match tokio::task::spawn_blocking(move || {
+        artifacts.get_bytes_for_caller(&id_clone, &user_id, is_admin)
+    })
+    .await
+    {
         Ok(Ok(Some(loaded))) => {
             let raw_name = Path::new(&loaded.metadata.path)
                 .file_name()
@@ -1486,6 +1713,10 @@ async fn get_artifact(State(state): State<AppState>, AxumPath(id): AxumPath<Stri
     }
 }
 
+async fn api_not_found() -> Response {
+    api_error(StatusCode::NOT_FOUND, "not_found: api endpoint not found")
+}
+
 async fn missing_gui_fallback() -> Response {
     (
         StatusCode::NOT_FOUND,
@@ -1499,7 +1730,7 @@ pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response 
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
-fn parse_approval_edits(
+pub(crate) fn parse_approval_edits(
     edits: Option<serde_json::Value>,
 ) -> std::result::Result<Option<EmailEdits>, String> {
     edits

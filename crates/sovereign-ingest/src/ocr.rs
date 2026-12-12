@@ -114,6 +114,7 @@ impl OcrEngine for OarOcrEngine {
                 image_path.display()
             )));
         }
+        crate::pipeline::check_image_safety(image_path)?;
 
         let img = load_image(image_path).map_err(|e| {
             SovereignError::InvalidInput(format!(

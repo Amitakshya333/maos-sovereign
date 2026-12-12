@@ -252,6 +252,7 @@ fn llama_args_support_paths_with_spaces_and_vlm_flags() {
         llama_server_bin: Some(tmp.path().join("llama dir").join("llama-server.exe")),
         llama_server_sha256: None,
         context_size: 8192,
+        code_context_window: 16384,
         parallel_slots: 1,
         gpu_layers: 99,
         vlm_image_min_tokens: 1024,
@@ -272,6 +273,32 @@ fn llama_args_support_paths_with_spaces_and_vlm_flags() {
     assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
     assert!(args.windows(2).any(|w| w == ["--image-min-tokens", "1024"]));
     assert!(args.iter().any(|a| a.contains("models dir")));
+
+    let code_entry = cfg.registry.code.as_ref().unwrap();
+    let code_args = sup.build_llama_args(code_entry, 18081);
+    assert!(code_args.windows(2).any(|w| w == ["-c", "16384"]));
+}
+
+#[test]
+fn code_context_window_defaults_and_clamps_without_altering_global_context_size() {
+    let tmp = TempDirGuard::new("code_ctx");
+    let base = tmp.path();
+
+    let omitted = LlmRuntimeConfig::from_toml_str("[runtime]\n", base, None).unwrap();
+    assert_eq!(omitted.context_size, 8192);
+    assert_eq!(omitted.code_context_window, 16384);
+
+    let low = LlmRuntimeConfig::from_toml_str("[code]\ncontext_window = 1024\n", base, None).unwrap();
+    assert_eq!(low.context_size, 8192);
+    assert_eq!(low.code_context_window, 4096);
+
+    let high = LlmRuntimeConfig::from_toml_str("[code]\ncontext_window = 65536\n", base, None).unwrap();
+    assert_eq!(high.context_size, 8192);
+    assert_eq!(high.code_context_window, 32768);
+
+    let custom = LlmRuntimeConfig::from_toml_str("[code]\ncontext_window = 12288\n", base, None).unwrap();
+    assert_eq!(custom.context_size, 8192);
+    assert_eq!(custom.code_context_window, 12288);
 }
 
 #[test]
@@ -1264,6 +1291,7 @@ async fn supervisor_early_process_exit_returns_unavailable() {
         llama_server_bin: Some(bin),
         llama_server_sha256: None,
         context_size: 2048,
+        code_context_window: 16384,
         parallel_slots: 1,
         gpu_layers: 0,
         vlm_image_min_tokens: 1024,

@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod bots;
+pub mod code_api;
 pub mod config;
 pub mod ring_api;
 pub mod ring_cli;

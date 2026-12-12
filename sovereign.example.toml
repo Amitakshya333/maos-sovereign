@@ -123,3 +123,8 @@ retention_days = 90
 label_packs = ["pii"]
 external_export_scopes = []
 export_root = "vault/exports"
+
+# [code]
+# enabled = false
+# context_window = 16384
+# repo_root = "./workspace"

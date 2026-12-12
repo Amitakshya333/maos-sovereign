@@ -6,7 +6,7 @@ use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::{generate_session_token, AppServices};
 use sovereign_agent::ring::{
     load_recipes_dir, CallerResolver, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader,
-    MailTransport, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
+    MailTransport, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RoleTemplateGlossary,
 };
 use sovereign_agent::{
     AgentAuditSink, AgentCaller, AgentLlm, ApprovalHub, ArtifactRegistry, CompanyVaultBackend,
@@ -806,32 +806,57 @@ pub fn build_app_services_with_ring_extractor(
                 Arc::new(build_ingest_pipeline(cfg).with_deny_roots(ingest_deny_roots.clone()));
             Arc::new(RingExtract::new(no_vision_pipeline, vision)) as Arc<dyn DocExtractor>
         });
-        Some(Arc::new(
-            RingRuntime::new(
-                store,
-                host,
-                roots,
-                quarantine_dir,
-                recipes,
-                ring_llm,
-                Arc::clone(&approvals),
-                Arc::clone(&audit) as Arc<dyn AgentAuditSink>,
-                RingRuntimeConfig {
-                    approval_timeout_secs: cfg.ring.approval_timeout_secs,
-                    undo_retention_days: cfg.ring.undo_retention_days,
-                    max_plan_steps: cfg.ring.max_plan_steps,
-                    max_delegation_depth: cfg.ring.max_delegation_depth,
-                    delegation_max_tokens: cfg.ring.delegation_max_tokens,
-                    ..RingRuntimeConfig::default()
-                },
-            )
-            .with_artifacts(Arc::clone(&artifacts))
-            .with_tool_deps(Arc::clone(&tool_deps))
-            .with_caller_resolver(Arc::new(DaemonCallerResolver::new(Arc::clone(&users))))
-            .with_extractor(extractor)
-            .with_personas(ring_bots)
-            .with_mail(mail_policy_cfg, mail_transport, mail_reader),
-        ))
+        let domain_glossary = cfg
+            .vault
+            .enabled
+            .then(|| sovereign_kb::vault::load_domain(&cfg.vault.domain_file).ok().flatten())
+            .flatten()
+            .map(|domain| {
+                let first_entity = domain.entities.first();
+                RoleTemplateGlossary {
+                    org_kind: domain
+                        .org_kind_guess
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| domain.glossary.get("org_kind").cloned()),
+                    entity_singular: first_entity
+                        .map(|e| e.name.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| domain.glossary.get("entity_singular").cloned()),
+                    entity_plural: first_entity
+                        .map(|e| e.plural.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| domain.glossary.get("entity_plural").cloned()),
+                    location_singular: domain.glossary.get("location_singular").cloned(),
+                }
+            });
+        let mut runtime = RingRuntime::new(
+            store,
+            host,
+            roots,
+            quarantine_dir,
+            recipes,
+            ring_llm,
+            Arc::clone(&approvals),
+            Arc::clone(&audit) as Arc<dyn AgentAuditSink>,
+            RingRuntimeConfig {
+                approval_timeout_secs: cfg.ring.approval_timeout_secs,
+                undo_retention_days: cfg.ring.undo_retention_days,
+                max_plan_steps: cfg.ring.max_plan_steps,
+                max_delegation_depth: cfg.ring.max_delegation_depth,
+                delegation_max_tokens: cfg.ring.delegation_max_tokens,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_artifacts(Arc::clone(&artifacts))
+        .with_tool_deps(Arc::clone(&tool_deps))
+        .with_caller_resolver(Arc::new(DaemonCallerResolver::new(Arc::clone(&users))))
+        .with_extractor(extractor)
+        .with_personas(ring_bots)
+        .with_mail(mail_policy_cfg, mail_transport, mail_reader);
+        if let Some(glossary) = domain_glossary {
+            runtime = runtime.with_domain_glossary(glossary);
+        }
+        Some(Arc::new(runtime))
     } else {
         None
     };
@@ -1223,25 +1248,22 @@ pub fn run_vault_maintenance_once<A: AuditSink>(
         .filter(|s| s.kind == "drop_folder" && s.enabled)
         .collect();
     let mut active: BTreeSet<String> = BTreeSet::new();
-    if let Some(&first) = drop_sources.first() {
-        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        if let Some(dir) = &cfg.drop_folder {
-            dirs.insert(dir.clone());
+    let mut polled_drop_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for src in &drop_sources {
+        let dir = PathBuf::from(&src.location);
+        if !dir.is_dir() {
+            continue;
         }
-        for src in &drop_sources {
-            dirs.insert(PathBuf::from(&src.location));
+        let dedup_key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !polled_drop_dirs.insert(dedup_key) {
+            continue;
         }
-        for dir in &dirs {
-            if !dir.is_dir() {
-                continue;
-            }
-            let rep = poll_drop_dir_as(db, &caller, audit, first, dir)?;
-            report.drop_dirs_polled += 1;
-            report.drop_ingested += rep.ingested;
-            report.drop_moved += rep.moved;
-            if rep.ingested > 0 {
-                active.insert(first.source_id.clone());
-            }
+        let rep = poll_drop_dir_as(db, &caller, audit, src, &dir)?;
+        report.drop_dirs_polled += 1;
+        report.drop_ingested += rep.ingested;
+        report.drop_moved += rep.moved;
+        if rep.ingested > 0 {
+            active.insert(src.source_id.clone());
         }
     }
     for src in sources

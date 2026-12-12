@@ -8,6 +8,7 @@ import type {
   FileOpsPreview,
   Taint,
 } from './ringTypes';
+import { AlertCircleIcon, CheckIcon, CloseIcon, PaperclipIcon } from '../components/icons';
 import { addContact } from './ringClient';
 
 function baseName(vpath: string): string {
@@ -71,7 +72,7 @@ function FileOpsDiff({
     <div className="ring-diff">
       {groups.mkdirs.length > 0 && (
         <div className="ring-diff-newdirs">
-          <div className="ring-diff-group-title">─ new folders ─</div>
+          <div className="ring-diff-group-title">New folders</div>
           {groups.mkdirs.map((op) => (
             <span key={op.idx} className="ring-diff-mkdir">
               + {baseName(op.to)}/
@@ -82,7 +83,7 @@ function FileOpsDiff({
       {groups.byDir.map(([dir, ops]) => (
         <div key={dir} className="ring-diff-group">
           <div className="ring-diff-group-title">
-            ─ {dir} ({ops.length}) ─
+            {dir} ({ops.length})
           </div>
           {ops.map((op) => {
             const fromName = op.from ? baseName(op.from) : '';
@@ -98,7 +99,12 @@ function FileOpsDiff({
                   aria-label={label}
                 />
                 <span>{fromName || op.op}</span>
-                {renamed && <span> → {toName} ⚠</span>}
+                {renamed && (
+                  <span className="ring-inline-note">
+                    {toName}
+                    <AlertCircleIcon size={13} />
+                  </span>
+                )}
               </label>
             );
           })}
@@ -153,21 +159,25 @@ function EmailPreviewView({
       />
       {preview.attachments.map((a) => (
         <div key={a.sha256} className="ring-muted">
-          📎 {a.name} · {(a.size / 1024).toFixed(1)} KB · sha256 {a.sha256.slice(0, 8)}…
+          <PaperclipIcon size={13} className="ring-ic" />
+          {a.name} · {(a.size / 1024).toFixed(1)} KB · sha256 {a.sha256.slice(0, 8)}…
         </div>
       ))}
       {preview.policy.ok && preview.verifier.ok && (
-        <div className="ring-ok-line">✓ recipients allowed ✓ numbers verified</div>
+        <div className="ring-ok-line">
+          <CheckIcon size={13} className="ring-ic" /> recipients allowed
+          <CheckIcon size={13} className="ring-ic ring-ic-gap" /> numbers verified
+        </div>
       )}
       {!preview.policy.ok &&
         preview.policy.violations.map((v, i) => (
           <div key={i} role="alert" className="ring-violation">
-            ✗ {v}
+            <CloseIcon size={13} className="ring-ic" /> {v}
           </div>
         ))}
       {preview.verifier.unsupported.map((u, i) => (
         <div key={i} role="alert" className="ring-violation">
-          ✗ unsupported number “{u.text}”: {u.reason}
+          <CloseIcon size={13} className="ring-ic" /> unsupported number “{u.text}”: {u.reason}
         </div>
       ))}
       <div className="ring-muted">Sends after {preview.send_delay_secs} s. You can cancel in that time.</div>
@@ -490,7 +500,7 @@ export function ApprovalCard({
   };
 
   const handleAllow = () => {
-    if (busy) return;
+    if (busy || sendBlocked || notActive) return;
     if (email) {
       const edits: { subject?: string; body?: string } = {};
       if (subject !== email.subject) edits.subject = subject;
@@ -529,7 +539,7 @@ export function ApprovalCard({
       }}
     >
       <div id={titleId} className="ring-card-title">
-        {isEmail ? 'SEND EMAIL ─ leaves this computer' : `APPROVE · ${approval.tool.replace(/_/g, ' ')}`}
+        {isEmail ? 'SEND EMAIL — leaves this computer' : `APPROVE · ${approval.tool.replace(/_/g, ' ')}`}
       </div>
       <div className="ring-approval-summary">{approval.summary}</div>
 

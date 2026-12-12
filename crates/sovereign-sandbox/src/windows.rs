@@ -1,7 +1,8 @@
 use crate::{build_win32_cmdline, read_pipe_bounded};
 use sovereign_types::{Result, SandboxLimits, SandboxOutput, SovereignError};
 use std::fs::File;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -783,6 +784,96 @@ pub(crate) fn run_blocking(
         stderr,
         timed_out,
         isolation_tier: "windows_appcontainer".into(),
+    })
+}
+
+pub(crate) fn run_repo_command_blocking(
+    argv: &[String],
+    cwd: &Path,
+    env_pairs: &[(String, String)],
+    limits: &SandboxLimits,
+) -> Result<SandboxOutput> {
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        SovereignError::Io(format!("failed spawning repo command '{}': {e}", argv[0]))
+    })?;
+
+    let proc_handle = child.as_raw_handle() as HANDLE;
+    let job = match create_and_assign_job(proc_handle, limits) {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| SovereignError::Internal("repo command stdout pipe missing".into()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| SovereignError::Internal("repo command stderr pipe missing".into()))?;
+    let max_out = limits.max_output_bytes;
+    let stdout_thread = std::thread::spawn(move || read_pipe_bounded(stdout_pipe, max_out));
+    let stderr_thread = std::thread::spawn(move || read_pipe_bounded(stderr_pipe, max_out));
+
+    let wait_ms = u32::try_from(limits.timeout_ms).unwrap_or(u32::MAX - 1);
+    let wait_rc = unsafe { WaitForSingleObject(proc_handle, wait_ms) };
+    let timed_out = if wait_rc == WAIT_TIMEOUT {
+        unsafe {
+            TerminateJobObject(job.as_raw(), 1);
+            WaitForSingleObject(proc_handle, 5_000);
+        }
+        true
+    } else if wait_rc == WAIT_OBJECT_0 {
+        false
+    } else {
+        let err = unsafe { GetLastError() };
+        unsafe { TerminateJobObject(job.as_raw(), 1) };
+        let _ = child.wait();
+        return Err(SovereignError::Internal(format!(
+            "WaitForSingleObject failed (rc={wait_rc}, GetLastError={err})"
+        )));
+    };
+
+    let exit_status = child.wait().map_err(|e| {
+        SovereignError::Io(format!("failed waiting for repo command '{}': {e}", argv[0]))
+    })?;
+    let exit_code = if timed_out {
+        -1
+    } else {
+        exit_status.code().unwrap_or(-1)
+    };
+
+    drop(job);
+
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| SovereignError::Internal("stdout reader thread panicked".into()))?
+        .map_err(|e| SovereignError::Io(format!("stdout pipe read failed: {e}")))?;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| SovereignError::Internal("stderr reader thread panicked".into()))?
+        .map_err(|e| SovereignError::Io(format!("stderr pipe read failed: {e}")))?;
+
+    Ok(SandboxOutput {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        isolation_tier: "windows_job_object".into(),
     })
 }
 

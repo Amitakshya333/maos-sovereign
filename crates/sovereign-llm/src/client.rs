@@ -2,7 +2,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sovereign_types::{ChatMessage, ChatRole, Result, SovereignError, ToolCall};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -397,6 +397,10 @@ impl OpenAiCompatClient {
         let mut byte_stream = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut assembler = OpenAiSseAssembler::default();
+        let mut token_filter = tx
+            .as_ref()
+            .filter(|_| !opts.tools.is_empty())
+            .map(|sender| StreamTokenFilter::new(sender, &opts.tools));
         let mut saw_done = false;
 
         while let Some(next_chunk) = byte_stream.next().await {
@@ -407,7 +411,7 @@ impl OpenAiCompatClient {
                     .trim_end_matches('\r')
                     .to_owned();
                 line_buf.drain(..=pos);
-                if process_sse_line(&raw_line, &mut assembler, tx.as_ref())? {
+                if process_sse_line(&raw_line, &mut assembler, tx.as_ref(), token_filter.as_mut())? {
                     saw_done = true;
                     break;
                 }
@@ -421,8 +425,13 @@ impl OpenAiCompatClient {
             let tail_decoded = String::from_utf8_lossy(&line_buf);
             let tail = tail_decoded.trim();
             if !tail.is_empty() {
-                let _ = process_sse_line(tail, &mut assembler, tx.as_ref())?;
+                let _ =
+                    process_sse_line(tail, &mut assembler, tx.as_ref(), token_filter.as_mut())?;
             }
+        }
+
+        if let Some(filter) = token_filter {
+            filter.finish();
         }
 
         if !assembler.saw_chunk() {
@@ -444,6 +453,7 @@ fn process_sse_line(
     line: &str,
     assembler: &mut OpenAiSseAssembler,
     tx: Option<&mpsc::UnboundedSender<StreamChunk>>,
+    token_filter: Option<&mut StreamTokenFilter<'_>>,
 ) -> Result<bool> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -462,10 +472,356 @@ fn process_sse_line(
             let _ = sender.send(StreamChunk::Thinking(thinking));
         }
         if let Some(delta) = delta_opt {
-            let _ = sender.send(StreamChunk::Token(delta));
+            if let Some(filter) = token_filter {
+                filter.push(&delta);
+            } else {
+                let _ = sender.send(StreamChunk::Token(delta));
+            }
         }
     }
     Ok(false)
+}
+
+/// Stateful streaming filter that holds back inline fallback tool JSON (`<tool_call>`,
+/// ```` ```json ```` tool fences, and bare `{"name":...}` blocks) before emitting
+/// `StreamChunk::Token` deltas, so raw tool JSON never leaks into chat/code UIs.
+struct StreamTokenFilter<'a> {
+    sender: &'a mpsc::UnboundedSender<StreamChunk>,
+    allowed: HashSet<&'a str>,
+    buf: String,
+    in_other_fence: bool,
+}
+
+impl<'a> StreamTokenFilter<'a> {
+    fn new(sender: &'a mpsc::UnboundedSender<StreamChunk>, tools: &'a [ToolDefinition]) -> Self {
+        Self {
+            sender,
+            allowed: tools.iter().map(|t| t.function.name.as_str()).collect(),
+            buf: String::new(),
+            in_other_fence: false,
+        }
+    }
+
+    fn emit(&self, text: &str) {
+        if !text.is_empty() {
+            let _ = self.sender.send(StreamChunk::Token(text.to_owned()));
+        }
+    }
+
+    fn push(&mut self, delta: &str) {
+        self.buf.push_str(delta);
+        self.drain(false);
+    }
+
+    fn finish(mut self) {
+        self.drain(true);
+    }
+
+    fn drain(&mut self, eof: bool) {
+        loop {
+            if self.buf.is_empty() {
+                break;
+            }
+
+            if self.in_other_fence {
+                if let Some(nl_or_close) = self.buf.find("```") {
+                    let after_ticks = nl_or_close + 3;
+                    let end = if let Some(nl) = self.buf[after_ticks..].find('\n') {
+                        after_ticks + nl + 1
+                    } else if eof {
+                        self.buf.len()
+                    } else {
+                        self.emit(&self.buf[..nl_or_close]);
+                        self.buf.drain(..nl_or_close);
+                        break;
+                    };
+                    self.emit(&self.buf[..end]);
+                    self.buf.drain(..end);
+                    self.in_other_fence = false;
+                    continue;
+                }
+                if eof || self.buf.len() > 2 {
+                    let keep = if eof { 0 } else { 2 };
+                    let flush_end = floor_char_boundary(&self.buf, self.buf.len() - keep);
+                    if flush_end > 0 {
+                        self.emit(&self.buf[..flush_end]);
+                        self.buf.drain(..flush_end);
+                    }
+                }
+                break;
+            }
+
+            // Find earliest candidate tool trigger: `<tool_call`, ```` ``` ````, or `{` at start/ws.
+            let next_tag = self.buf.find('<');
+            let next_tick = self.buf.find('`');
+            let next_brace = find_candidate_brace(&self.buf);
+            let earliest = [next_tag, next_tick, next_brace]
+                .into_iter()
+                .flatten()
+                .min();
+
+            let Some(pos) = earliest else {
+                self.emit(&self.buf);
+                self.buf.clear();
+                break;
+            };
+
+            if pos > 0 {
+                self.emit(&self.buf[..pos]);
+                self.buf.drain(..pos);
+            }
+
+            if self.buf.starts_with('<') {
+                const TAG: &str = "<tool_call";
+                if self.buf.starts_with(TAG) {
+                    if let Some(close) = self.buf.find("</tool_call>") {
+                        let mut end = close + "</tool_call>".len();
+                        while end < self.buf.len()
+                            && matches!(self.buf.as_bytes()[end], b' ' | b'\r' | b'\n')
+                        {
+                            end += 1;
+                        }
+                        self.buf.drain(..end);
+                        continue;
+                    }
+                    if eof {
+                        self.buf.clear();
+                    }
+                    break;
+                }
+                if !eof && TAG.starts_with(self.buf.as_str()) {
+                    break;
+                }
+                let advance = self.buf.chars().next().map_or(1, char::len_utf8);
+                self.emit(&self.buf[..advance]);
+                self.buf.drain(..advance);
+                continue;
+            }
+
+            if self.buf.starts_with('`') {
+                if self.buf.starts_with("```") {
+                    let Some(nl_rel) = self.buf[3..].find('\n') else {
+                        if eof {
+                            if looks_like_truncated_tool_fence(&self.buf, &self.allowed) {
+                                self.buf.clear();
+                            } else {
+                                self.emit(&self.buf);
+                                self.buf.clear();
+                            }
+                        }
+                        break;
+                    };
+                    let lang = self.buf[3..3 + nl_rel].trim().to_ascii_lowercase();
+                    if !lang.is_empty() && lang != "json" {
+                        let header_end = 3 + nl_rel + 1;
+                        self.emit(&self.buf[..header_end]);
+                        self.buf.drain(..header_end);
+                        self.in_other_fence = true;
+                        continue;
+                    }
+                    let body_start = 3 + nl_rel + 1;
+                    if let Some(rel_close) = self.buf[body_start..].find("```") {
+                        let body = &self.buf[body_start..body_start + rel_close];
+                        let mut end = body_start + rel_close + 3;
+                        while end < self.buf.len()
+                            && matches!(self.buf.as_bytes()[end], b' ' | b'\r' | b'\n')
+                        {
+                            end += 1;
+                        }
+                        if contains_tool_json(body, &self.allowed) {
+                            let stripped = strip_tool_json_from_body(body, &self.allowed);
+                            let kept = stripped.trim();
+                            if !kept.is_empty() && !kept.chars().all(|c| matches!(c, '}' | ',' | '[' | ']' | ' ' | '\t' | '\r' | '\n')) {
+                                self.emit(kept);
+                            }
+                        } else if !lang.is_empty() || !body.trim().is_empty() {
+                            self.emit(&self.buf[..end]);
+                        }
+                        self.buf.drain(..end);
+                        continue;
+                    }
+                    if eof {
+                        let body = &self.buf[body_start..];
+                        if contains_tool_json(body, &self.allowed)
+                            || looks_like_truncated_tool_fence(&self.buf, &self.allowed)
+                        {
+                            self.buf.clear();
+                        } else {
+                            self.emit(&self.buf);
+                            self.buf.clear();
+                        }
+                    }
+                    break;
+                }
+                if !eof && "```".starts_with(self.buf.as_str()) {
+                    break;
+                }
+                let advance = self.buf.chars().next().map_or(1, char::len_utf8);
+                self.emit(&self.buf[..advance]);
+                self.buf.drain(..advance);
+                continue;
+            }
+
+            if self.buf.starts_with('{') {
+                // Quick reject when after optional whitespace there isn't a JSON string key.
+                let after_ws = self.buf[1..].trim_start();
+                if !after_ws.is_empty() && !after_ws.starts_with('"') && !after_ws.starts_with('{') {
+                    self.emit("{");
+                    self.buf.drain(..1);
+                    continue;
+                }
+                if let Some(obj_end) = find_complete_brace_object(&self.buf) {
+                    let obj_str = &self.buf[..obj_end];
+                    if is_tool_json_object(obj_str, &self.allowed) {
+                        let mut end = obj_end;
+                        while end < self.buf.len()
+                            && matches!(self.buf.as_bytes()[end], b'}' | b' ' | b'\r' | b'\n')
+                        {
+                            end += 1;
+                        }
+                        self.buf.drain(..end);
+                    } else {
+                        self.emit(obj_str);
+                        self.buf.drain(..obj_end);
+                    }
+                    continue;
+                }
+                if eof {
+                    if looks_like_truncated_tool_object(&self.buf, &self.allowed) {
+                        self.buf.clear();
+                    } else {
+                        self.emit(&self.buf);
+                        self.buf.clear();
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn find_candidate_brace(s: &str) -> Option<usize> {
+    for (idx, ch) in s.char_indices() {
+        if ch == '{' {
+            let prev_ok = idx == 0
+                || s[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace());
+            if prev_ok {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn find_complete_brace_object(input: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' if depth > 0 => in_string = true,
+            '{' => depth += 1,
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_tool_obj(slice: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let parsed = serde_json::from_str::<serde_json::Value>(slice)
+        .ok()
+        .or_else(|| {
+            let inner = slice.strip_prefix('{')?.strip_suffix('}')?.trim();
+            if inner.starts_with('{') && inner.ends_with('}') {
+                serde_json::from_str::<serde_json::Value>(inner).ok()
+            } else {
+                None
+            }
+        });
+    match parsed {
+        Some(serde_json::Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+fn is_tool_json_object(slice: &str, allowed: &HashSet<&str>) -> bool {
+    let Some(obj) = parse_tool_obj(slice) else {
+        return false;
+    };
+    if obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .is_some_and(|name| allowed.contains(name))
+    {
+        return true;
+    }
+    infer_bare_deliverable_tool(&obj, allowed).is_some()
+}
+
+fn contains_tool_json(body: &str, allowed: &HashSet<&str>) -> bool {
+    top_level_brace_spans(body)
+        .into_iter()
+        .any(|(s, e)| is_tool_json_object(&body[s..e], allowed))
+}
+
+fn strip_tool_json_from_body(body: &str, allowed: &HashSet<&str>) -> String {
+    let spans: Vec<(usize, usize)> = top_level_brace_spans(body)
+        .into_iter()
+        .filter(|&(s, e)| is_tool_json_object(&body[s..e], allowed))
+        .collect();
+    if spans.is_empty() {
+        return body.to_owned();
+    }
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (s, e) in spans {
+        if cursor < s {
+            out.push_str(&body[cursor..s]);
+        }
+        cursor = e;
+    }
+    if cursor < body.len() {
+        out.push_str(&body[cursor..]);
+    }
+    out
+}
+
+fn looks_like_truncated_tool_object(s: &str, allowed: &HashSet<&str>) -> bool {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    allowed
+        .iter()
+        .any(|name| compact.contains(&format!("\"name\":\"{name}\"")))
+}
+
+fn looks_like_truncated_tool_fence(s: &str, allowed: &HashSet<&str>) -> bool {
+    s.trim_start().starts_with("```json") && looks_like_truncated_tool_object(s, allowed)
 }
 
 pub fn parse_non_stream_completion(
@@ -651,7 +1007,7 @@ pub fn extract_fallback_tool_calls(
     resp: &mut CompletionResponse,
     allowed_tools: &[ToolDefinition],
 ) {
-    if allowed_tools.is_empty() || !resp.tool_calls.is_empty() || resp.content.trim().is_empty() {
+    if allowed_tools.is_empty() || resp.content.trim().is_empty() {
         return;
     }
 
@@ -682,6 +1038,7 @@ pub fn extract_fallback_tool_calls(
         }
     }
 
+    let had_native_calls = !resp.tool_calls.is_empty();
     let mut extracted = Vec::new();
     let mut matched_spans: Vec<(usize, usize)> = Vec::new();
 
@@ -720,7 +1077,7 @@ pub fn extract_fallback_tool_calls(
 
     // Pass 2: Fallback ONLY inside a ```json ... ``` fence for 7B GGUF outputs that emit a bare
     // Office deliverable argument object (`make_docx`/`make_pptx`/`make_xlsx`).
-    if extracted.is_empty() {
+    if extracted.is_empty() && resp.tool_calls.is_empty() {
         let fenced_ranges = json_fence_ranges(src);
         for (start, end, obj) in &parsed_spans {
             if !fenced_ranges
@@ -744,7 +1101,8 @@ pub fn extract_fallback_tool_calls(
         }
     }
 
-    if !extracted.is_empty() {
+    let mut had_dangling_tool = false;
+    if !extracted.is_empty() || src.contains("<tool_call>") || src.contains("```json") {
         let mut keep_spans: Vec<std::ops::Range<usize>> = Vec::new();
         let mut cursor = 0usize;
         for (start, end) in matched_spans {
@@ -760,22 +1118,71 @@ pub fn extract_fallback_tool_calls(
         for span in keep_spans {
             rebuilt.push_str(&src[span]);
         }
-        let cleaned = rebuilt
-            .replace("<tool_call>", "")
-            .replace("</tool_call>", "")
-            .replace("```json", "")
-            .replace("```", "");
-        let trimmed = cleaned.trim();
-        resp.content = if trimmed
+        if let Some(open_tag) = rebuilt.find("<tool_call>") {
+            if rebuilt[open_tag..].contains("</tool_call>").not() {
+                rebuilt.truncate(open_tag);
+                had_dangling_tool = true;
+            }
+        }
+        if let Some(open_fence) = rebuilt.rfind("```json") {
+            let tail = &rebuilt[open_fence..];
+            if !tail[7..].contains("```") && looks_like_truncated_tool_object(tail, &allowed) {
+                rebuilt.truncate(open_fence);
+                had_dangling_tool = true;
+            }
+        }
+        if !extracted.is_empty() || had_dangling_tool {
+            let cleaned = strip_empty_json_fences(
+                &rebuilt
+                    .replace("<tool_call>", "")
+                    .replace("</tool_call>", ""),
+            );
+            let trimmed = cleaned.trim();
+            resp.content = if trimmed
+                .chars()
+                .all(|c| matches!(c, '[' | ']' | ',' | '}' | ' ' | '\t' | '\r' | '\n'))
+            {
+                String::new()
+            } else {
+                trimmed.to_owned()
+            };
+        }
+        if !had_native_calls && !extracted.is_empty() {
+            resp.tool_calls.extend(extracted);
+        }
+    }
+}
+
+trait BoolNot {
+    fn not(self) -> bool;
+}
+impl BoolNot for bool {
+    fn not(self) -> bool {
+        !self
+    }
+}
+
+fn strip_empty_json_fences(input: &str) -> String {
+    let mut out = input.to_owned();
+    while let Some(start) = out.find("```json") {
+        let Some(nl_rel) = out[start..].find('\n') else {
+            break;
+        };
+        let body_start = start + nl_rel + 1;
+        let Some(close_rel) = out[body_start..].find("```") else {
+            break;
+        };
+        let body = &out[body_start..body_start + close_rel];
+        if body
             .chars()
             .all(|c| matches!(c, '[' | ']' | ',' | ' ' | '\t' | '\r' | '\n'))
         {
-            String::new()
+            out.replace_range(start..body_start + close_rel + 3, "");
         } else {
-            trimmed.to_owned()
-        };
-        resp.tool_calls = extracted;
+            break;
+        }
     }
+    out
 }
 
 fn json_fence_ranges(input: &str) -> Vec<(usize, usize)> {
@@ -985,5 +1392,42 @@ mod usage_tests {
                 completion_tokens: 9
             })
         );
+    }
+
+    #[test]
+    fn stream_token_filter_suppresses_tool_json_and_preserves_normal_code() {
+        let tools = vec![
+            ToolDefinition::function("code_search", "search", serde_json::json!({})),
+            ToolDefinition::function("code_read", "read", serde_json::json!({})),
+        ];
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut filter = StreamTokenFilter::new(&tx, &tools);
+
+        let chunks = [
+            "Inspecting now.\n```j",
+            "son\n{\"name\":\"code_search\",\"arguments\":{\"query\":\"main\"}}\n}\n```\n",
+            "{\"name\":\"code_read\",\"arguments\":{\"path\":\"a.rs\"}}}\n",
+            "```rust\nfn main() { println!(\"ok\"); }\n```\n",
+            "<tool_cal",
+            "l>{\"name\":\"code_read\",\"arguments\":{\"path\":\"src/main.rs\"}}</tool_call>\nDone.",
+        ];
+        for c in chunks {
+            filter.push(c);
+        }
+        filter.finish();
+        drop(tx);
+
+        let mut combined = String::new();
+        while let Ok(StreamChunk::Token(tok)) = rx.try_recv() {
+            combined.push_str(&tok);
+        }
+        assert!(!combined.contains("code_search"), "got: {combined}");
+        assert!(!combined.contains("<tool_call>"), "got: {combined}");
+        assert!(!combined.contains("code_read"), "got: {combined}");
+        assert!(!combined.trim_start().starts_with('}'), "stray brace leaked: {combined}");
+        assert!(!combined.contains("```rust") || !combined.contains("}\n```rust"), "stray brace before rust block: {combined}");
+        assert!(combined.contains("Inspecting now."), "got: {combined}");
+        assert!(combined.contains("fn main() { println!(\"ok\"); }"), "got: {combined}");
+        assert!(combined.contains("Done."), "got: {combined}");
     }
 }

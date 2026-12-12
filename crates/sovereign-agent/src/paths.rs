@@ -88,6 +88,48 @@ pub fn resolve_confined_read_with_deny(
     Ok(canon_target)
 }
 
+/// Resolve and verify an existing directory path strictly within `root` and outside every `deny_roots`.
+pub fn resolve_confined_dir_with_deny(
+    root: &Path,
+    deny_roots: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf> {
+    let canon_root = canonical_root(root, false)?;
+    let candidate = build_checked_candidate(&canon_root, raw)?;
+
+    reject_symlinks_along_path(&canon_root, &candidate)?;
+    let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+        SovereignError::InvalidInput(format!("cannot access workspace directory '{raw}': {e}"))
+    })?;
+
+    if !canon_target.starts_with(&canon_root) {
+        return Err(SovereignError::PolicyDenied(format!(
+            "path '{raw}' escapes allowed root '{}'",
+            canon_root.display()
+        )));
+    }
+    ensure_outside_deny_roots(&canon_target, deny_roots, raw)?;
+
+    let meta = fs::symlink_metadata(&canon_target).map_err(|e| {
+        SovereignError::InvalidInput(format!(
+            "cannot stat directory '{}': {e}",
+            canon_target.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(SovereignError::PolicyDenied(format!(
+            "refusing symlink target '{}'",
+            canon_target.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(SovereignError::InvalidInput(format!(
+            "path '{raw}' is not a directory"
+        )));
+    }
+    Ok(canon_target)
+}
+
 /// Resolve and prepare a writable file path strictly within `root` (with no deny roots).
 pub fn resolve_confined_write(root: &Path, raw: &str) -> Result<PathBuf> {
     resolve_confined_write_with_deny(root, &[], raw)

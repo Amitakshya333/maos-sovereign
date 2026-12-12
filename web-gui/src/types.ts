@@ -1,5 +1,6 @@
 export type ActiveView =
   | 'ring'
+  | 'code'
   | 'routines'
   | 'inbox'
   | 'library'

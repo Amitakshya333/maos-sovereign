@@ -693,7 +693,11 @@ impl SqliteKbStore {
             None => ("private:local:admin".to_owned(), "[]".to_owned(), 1),
         };
         let doc_sha = compute_doc_sha256(doc);
-        let doc_id = doc_sha.clone();
+        let doc_id = if access.is_some() {
+            compute_scoped_doc_id(&doc_sha, &acl_scope, &acl_labels_json, acl_level)
+        } else {
+            doc_sha.clone()
+        };
         let chunks = chunk_text(&doc.text, doc.page, doc.requires_review, &self.chunk_config);
 
         // Precompute optional embeddings outside the SQLite lock.
@@ -928,7 +932,7 @@ fn search_fts_cascaded(
     }
 
     // Tier 4: Zero-hit fallback — relaxed synonym/stem OR + 1-hop graph neighbors.
-    let neighbor_tags = collect_query_neighbor_tags(conn, query)?;
+    let neighbor_tags = collect_query_neighbor_tags(conn, query, None)?;
     if let Some(expanded_or) = build_expanded_fts5_or_query(query, &neighbor_tags) {
         let hits = search_fts_inner(conn, &expanded_or, scope_id, since, candidate_limit)?;
         push_unique(hits, &mut combined, &mut seen_chunks);
@@ -937,22 +941,38 @@ fn search_fts_cascaded(
     Ok(combined)
 }
 
-fn collect_query_neighbor_tags(conn: &Connection, query: &str) -> Result<Vec<String>> {
+fn collect_query_neighbor_tags(
+    conn: &Connection,
+    query: &str,
+    filter: Option<&CallerFilter>,
+) -> Result<Vec<String>> {
     let tags = extract_tags(query);
     if tags.is_empty() {
         return Ok(Vec::new());
     }
     let mut neighbors = BTreeSet::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT src_tag, dst_tag
-             FROM edges
-             WHERE UPPER(src_tag) = UPPER(?1) OR UPPER(dst_tag) = UPPER(?1)",
-        )
-        .map_err(sqlite_err)?;
+    let sql = match filter {
+        Some(f) => format!(
+            "SELECT DISTINCT e.src_tag, e.dst_tag
+             FROM edges e
+             JOIN docs c ON c.doc_id = e.source_doc_id
+             WHERE (UPPER(e.src_tag) = UPPER(?) OR UPPER(e.dst_tag) = UPPER(?))
+               AND ({})",
+            f.clause
+        ),
+        None => "SELECT src_tag, dst_tag
+                 FROM edges
+                 WHERE UPPER(src_tag) = UPPER(?) OR UPPER(dst_tag) = UPPER(?)"
+            .to_owned(),
+    };
+    let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
 
     for tag in tags {
-        let mut rows = stmt.query(params![&tag.tag]).map_err(sqlite_err)?;
+        let mut params: Vec<Value> = vec![Value::Text(tag.tag.clone()), Value::Text(tag.tag.clone())];
+        if let Some(f) = filter {
+            params.extend(f.params.iter().cloned());
+        }
+        let mut rows = stmt.query(params_from_iter(params)).map_err(sqlite_err)?;
         while let Some(row) = rows.next().map_err(sqlite_err)? {
             let src: String = row.get(0).map_err(sqlite_err)?;
             let dst: String = row.get(1).map_err(sqlite_err)?;
@@ -1154,7 +1174,7 @@ fn search_fts_cascaded_as(
         return Ok(combined);
     }
 
-    let neighbor_tags = collect_query_neighbor_tags(conn, query)?;
+    let neighbor_tags = collect_query_neighbor_tags(conn, query, Some(filter))?;
     if let Some(expanded_or) = build_expanded_fts5_or_query(query, &neighbor_tags) {
         let hits =
             search_fts_inner_as(conn, &expanded_or, scope_id, since, candidate_limit, filter)?;
@@ -1311,6 +1331,23 @@ fn compute_doc_sha256(doc: &KbDocInput) -> String {
     hasher.update([u8::from(doc.requires_review)]);
     hasher.update([0u8]);
     hasher.update(doc.text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn compute_scoped_doc_id(
+    doc_sha: &str,
+    scope: &str,
+    labels_json: &str,
+    clearance_level: i64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(doc_sha.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(scope.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(labels_json.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(clearance_level.to_le_bytes());
     hex::encode(hasher.finalize())
 }
 

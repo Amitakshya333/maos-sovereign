@@ -19,7 +19,7 @@ pub fn validate_replanned_step(
     let has_content_taint = taint.iter().any(|t| t.level == TaintLevel::Content);
     if has_content_taint
         && (matches!(effect, Effect::LocalWrite | Effect::Send)
-            || matches!(tool, "run_cancel" | "run_resume"))
+            || matches!(tool, "run_cancel" | "run_resume" | "check_back"))
     {
         return Err(RingError::policy_denied(format!(
             "refused model-added '{tool}' step after content taint"
@@ -169,7 +169,13 @@ pub fn tier_for(effect: Effect, tool: &str, taint: &[Taint], planned_before_tain
                 }
             }
             "memory_save" | "routine_create" | "run_cancel" | "run_resume" => Tier::Confirm,
-            "check_back" => Tier::None,
+            "check_back" => {
+                if has_content_taint {
+                    Tier::Confirm
+                } else {
+                    Tier::None
+                }
+            }
             "telemetry_record" => {
                 if has_content_taint {
                     Tier::Confirm

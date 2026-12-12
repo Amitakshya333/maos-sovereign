@@ -9,24 +9,24 @@ import { useModelSelector } from '../ring/useModelSelector';
 
 const STARTER_PROMPTS: Record<string, readonly string[]> = {
   lead: [
-    'Summarize Pump P-12 vibration thresholds and highlight current plant anomalies.',
-    'Review indexed inspection findings and list items requiring operator attention.',
+    'Summarize my recent documents and highlight open action items.',
+    'Draft a plan for this week based on my current priorities.',
   ],
   analyst: [
-    'Compare Pump P-12 vibration thresholds against recent bearing inspection readings.',
-    'Report exact bearing overheating temperature limits from plant SOPs.',
+    'Summarize the data I attached and surface the key trends.',
+    'Compare the figures in these documents and flag discrepancies.',
   ],
   engineer: [
-    'Summarize mechanical observations from the Pump P-12 maintenance report.',
-    'Check HX-201 heat exchanger maintenance findings and diagnostic steps.',
+    'Summarize this code or design note and list risks.',
+    'Compare two approaches and note the trade-offs.',
   ],
   'doc-writer': [
-    'Draft a concise engineering inspection memo for Pump P-12 vibration thresholds.',
-    'Build an XLSX threshold table comparing Pump P-12 Warning (4.5 mm/s) and Critical (7.1 mm/s) limits.',
+    'Draft a concise summary of recent findings for the team.',
+    'Write a polite follow-up email about next steps.',
   ],
   inspector: [
-    'Highlight findings flagged for visual review in the Pump P-12 inspection scan.',
-    'Review HX-201 inspection logs and list any low-confidence OCR readings.',
+    'Check my recent documents for inconsistencies and missing details.',
+    'Review the attached file and list anything that needs attention.',
   ],
 };
 
@@ -45,6 +45,7 @@ export const ChatView: React.FC = () => {
     chatAttachments,
     setChatAttachments,
     sendChatMessage,
+    resetChatThread,
     stopChatRun,
     decideApproval,
     markAuthRequired,
@@ -206,6 +207,20 @@ export const ChatView: React.FC = () => {
           </div>
 
           <div className="row" style={{ flexShrink: 0 }}>
+            {messages.length > 0 && (
+              <button
+                type="button"
+                className="pill pill-interactive"
+                onClick={() => {
+                  resetChatThread(effectiveBotId);
+                  setChatDraft('');
+                }}
+                title="Clear this conversation and start fresh"
+                data-testid="chat-new-btn"
+              >
+                New Chat
+              </button>
+            )}
             {activeBot && activeBot.tools.length > 0 && (
               <button
                 type="button"
@@ -272,7 +287,7 @@ export const ChatView: React.FC = () => {
                   {activeBot ? activeBot.name : 'Sovereign Mission Chat'}
                 </h2>
                 <p className="chat-welcome-sub">
-                  Grounded diagnostics, local SOP retrieval, and approval-gated deliverables.
+                  Ask questions, draft documents, and coordinate tasks with approval-gated tools.
                 </p>
 
                 <div className="starter-grid">
@@ -287,14 +302,14 @@ export const ChatView: React.FC = () => {
                         <span className="starter-chip-idx font-mono">0{idx + 1}</span>
                         <span className="starter-chip-text">{promptText}</span>
                       </span>
-                      <span className="starter-chip-cue" aria-hidden="true">↗</span>
+                      <span className="starter-chip-cue" aria-hidden="true"><ChevronRightIcon size={13} /></span>
                     </button>
                   ))}
                 </div>
               </div>
             </div>
           ) : (
-            messages.map((msg) => (
+            messages.map((msg, msgIdx) => (
               <div key={msg.id} className={`msg ${msg.sender}`}>
                 <div className="msg-meta">
                   <span>{msg.sender === 'user' ? 'Operator' : activeBot?.name ?? msg.botId}</span>
@@ -328,6 +343,34 @@ export const ChatView: React.FC = () => {
                     ''
                   )}
                 </div>
+
+                {msg.error && (
+                  <div className="inline-card approval chat-error-card" role="alert">
+                    <div className="hit-head">
+                      <span className="hit-title">
+                        <AlertCircleIcon size={14} /> {msg.error.message}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => {
+                          const prevUser = [...messages.slice(0, msgIdx)]
+                            .reverse()
+                            .find((m) => m.sender === 'user');
+                          if (!prevUser) return;
+                          const retryPrompt = prevUser.text.replace(/\n\n\[Attachments:.*\]$/s, '');
+                          void sendChatMessage(
+                            effectiveBotId,
+                            retryPrompt,
+                            prevUser.attachments ?? [],
+                          );
+                        }}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {msg.toolCalls.map((tc) => {
                   const isExpanded = Boolean(expandedTools[tc.id]);
@@ -475,13 +518,23 @@ export const ChatView: React.FC = () => {
           )}
 
           <form className="composer-main-row" onSubmit={(e) => void handleSend(e)}>
-            <input
-              type="text"
+            <textarea
               className="composer-input"
               placeholder={`Message ${activeBot?.name ?? effectiveBotId}…`}
               value={chatDraft}
-              onChange={(e) => setChatDraft(e.target.value)}
-              disabled={chatSending}
+              onChange={(e) => {
+                setChatDraft(e.target.value);
+                const el = e.currentTarget;
+                el.style.height = 'auto';
+                el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
+              rows={1}
               data-testid="chat-prompt-input"
             />
             <button

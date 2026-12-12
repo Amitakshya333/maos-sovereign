@@ -775,10 +775,10 @@ pub async fn execute_tool_call_with_caller(
         "kb_search" => exec_kb_search(deps, call, args, evidence, caller).await?,
         "read_file" => exec_read_file(deps, call, args).await?,
         "write_file" => exec_write_file(deps, call, args).await?,
-        "run_sandbox" => exec_run_sandbox(deps, call, args).await?,
-        "make_xlsx" => exec_make_xlsx(deps, call, args).await?,
-        "make_docx" => exec_make_docx(deps, call, args, evidence).await?,
-        "make_pptx" => exec_make_pptx(deps, call, args, evidence).await?,
+        "run_sandbox" => exec_run_sandbox(deps, call, args, caller).await?,
+        "make_xlsx" => exec_make_xlsx(deps, call, args, caller).await?,
+        "make_docx" => exec_make_docx(deps, call, args, evidence, caller).await?,
+        "make_pptx" => exec_make_pptx(deps, call, args, evidence, caller).await?,
         "verify_calculation" => exec_verify_calculation(deps, call, args).await?,
         "company_search" | "series_query" | "facts_at" | "entity_history" | "brief_ask"
         | "compare_periods" => exec_company_tool(deps, call, args, caller).await?,
@@ -1281,6 +1281,7 @@ async fn exec_run_sandbox(
     deps: &ToolDependencies,
     call: &ToolCall,
     args: serde_json::Value,
+    caller: Option<&AgentCaller>,
 ) -> Result<ToolResult> {
     let cmd = args
         .get("cmd")
@@ -1389,6 +1390,7 @@ async fn exec_run_sandbox(
 
     let artifacts_reg = Arc::clone(&deps.artifacts);
     let scratch_for_out = scratch_dir.clone();
+    let owner_user_id = caller.map(|c| c.user_id.clone());
     let collected_artifacts = tokio::task::spawn_blocking(move || -> Result<Vec<Artifact>> {
         let mut collected = Vec::with_capacity(outputs.len());
         for raw_out in &outputs {
@@ -1399,6 +1401,20 @@ async fn exec_run_sandbox(
                 .and_then(|s| s.to_str())
                 .unwrap_or("sandbox_output");
             let (assigned_id, dest_path) = artifacts_reg.allocate_output_path(stem, ext)?;
+            const MAX_SANDBOX_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
+            let meta = fs::metadata(&src).map_err(|e| {
+                SovereignError::Io(format!(
+                    "failed inspecting sandbox output '{}': {e}",
+                    src.display()
+                ))
+            })?;
+            if meta.len() > MAX_SANDBOX_ARTIFACT_BYTES {
+                return Err(SovereignError::InvalidInput(format!(
+                    "sandbox output '{}' exceeds {} byte artifact limit",
+                    src.display(),
+                    MAX_SANDBOX_ARTIFACT_BYTES
+                )));
+            }
             let bytes = fs::read(&src).map_err(|e| {
                 SovereignError::Io(format!(
                     "failed reading sandbox output '{}': {e}",
@@ -1414,14 +1430,16 @@ async fn exec_run_sandbox(
                     dest_path.display()
                 ))
             })?;
-            let registered = artifacts_reg.register(
+            let registered = artifacts_reg.register_for_owner(
                 Artifact {
                     id: assigned_id.clone(),
                     kind,
                     path: dest_path.to_string_lossy().into_owned(),
                     sha256,
+                    owner_user_id: None,
                 },
                 Some(assigned_id),
+                owner_user_id.as_deref(),
             )?;
             collected.push(registered);
         }
@@ -1459,7 +1477,7 @@ async fn exec_run_sandbox(
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
         ok,
-        output: body,
+        output: crate::ring::mail::wrap_evidence(&body),
         artifacts: collected_artifacts,
     })
 }
@@ -1468,6 +1486,7 @@ async fn exec_make_xlsx(
     deps: &ToolDependencies,
     call: &ToolCall,
     args: serde_json::Value,
+    caller: Option<&AgentCaller>,
 ) -> Result<ToolResult> {
     let hint = args
         .get("filename")
@@ -1481,10 +1500,11 @@ async fn exec_make_xlsx(
 
     let office = Arc::clone(&deps.office);
     let artifacts = Arc::clone(&deps.artifacts);
+    let owner_user_id = caller.map(|c| c.user_id.clone());
     let artifact = tokio::task::spawn_blocking(move || -> Result<Artifact> {
         let (assigned_id, out_path) = artifacts.allocate_output_path(&hint, "xlsx")?;
         let raw_art = office.write_xlsx(&spec, &out_path)?;
-        artifacts.register(raw_art, Some(assigned_id))
+        artifacts.register_for_owner(raw_art, Some(assigned_id), owner_user_id.as_deref())
     })
     .await
     .map_err(|e| SovereignError::Internal(format!("make_xlsx join error: {e}")))??;
@@ -1654,6 +1674,7 @@ async fn exec_make_docx(
     call: &ToolCall,
     mut args: serde_json::Value,
     evidence: Option<&RunEvidence>,
+    caller: Option<&AgentCaller>,
 ) -> Result<ToolResult> {
     fill_title_fallback(&mut args, "title", &["filename", "deck_title"], ".docx");
     if let Some(obj) = args.as_object_mut() {
@@ -1683,6 +1704,7 @@ async fn exec_make_docx(
     let deny_roots = deps.deny_roots.clone();
     let office = Arc::clone(&deps.office);
     let artifacts = Arc::clone(&deps.artifacts);
+    let owner_user_id = caller.map(|c| c.user_id.clone());
     let artifact = tokio::task::spawn_blocking(move || -> Result<Artifact> {
         for section in &mut spec.sections {
             let mut safe_imgs = Vec::with_capacity(section.image_paths.len());
@@ -1694,7 +1716,7 @@ async fn exec_make_docx(
         }
         let (assigned_id, out_path) = artifacts.allocate_output_path(&hint, "docx")?;
         let raw_art = office.write_docx(&spec, &out_path)?;
-        artifacts.register(raw_art, Some(assigned_id))
+        artifacts.register_for_owner(raw_art, Some(assigned_id), owner_user_id.as_deref())
     })
     .await
     .map_err(|e| SovereignError::Internal(format!("make_docx join error: {e}")))??;
@@ -1719,6 +1741,7 @@ async fn exec_make_pptx(
     call: &ToolCall,
     mut args: serde_json::Value,
     evidence: Option<&RunEvidence>,
+    caller: Option<&AgentCaller>,
 ) -> Result<ToolResult> {
     fill_title_fallback(&mut args, "deck_title", &["title", "filename"], ".pptx");
     if let Some(obj) = args.as_object_mut() {
@@ -1748,6 +1771,7 @@ async fn exec_make_pptx(
     let deny_roots = deps.deny_roots.clone();
     let office = Arc::clone(&deps.office);
     let artifacts = Arc::clone(&deps.artifacts);
+    let owner_user_id = caller.map(|c| c.user_id.clone());
     let artifact = tokio::task::spawn_blocking(move || -> Result<Artifact> {
         for slide in &mut spec.slides {
             if let Some(ref raw_img) = slide.image_path {
@@ -1757,7 +1781,7 @@ async fn exec_make_pptx(
         }
         let (assigned_id, out_path) = artifacts.allocate_output_path(&hint, "pptx")?;
         let raw_art = office.write_pptx(&spec, &out_path)?;
-        artifacts.register(raw_art, Some(assigned_id))
+        artifacts.register_for_owner(raw_art, Some(assigned_id), owner_user_id.as_deref())
     })
     .await
     .map_err(|e| SovereignError::Internal(format!("make_pptx join error: {e}")))??;

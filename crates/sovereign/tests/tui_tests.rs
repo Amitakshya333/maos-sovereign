@@ -258,6 +258,7 @@ fn renderer_fits_all_tabs_across_narrow_standard_and_wide_viewports() {
         kind: ArtifactKind::Xlsx,
         path: "artifacts/p12.xlsx".to_owned(),
         sha256: "0123456789abcdef0123456789abcdef".to_owned(),
+        owner_user_id: None,
     });
     state.push_transcript(TranscriptEntry::User {
         bot_id: "doc-writer".to_owned(),

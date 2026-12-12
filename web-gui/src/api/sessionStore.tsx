@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   bootstrapSessionToken,
+  clearSessionToken,
   fetchApprovals,
   fetchArtifacts,
   fetchAudit,
@@ -34,6 +35,72 @@ function extractErrMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+export type StoredChatMessage = ChatThreadMessage & {
+  error?: { code?: string; message: string };
+  attachments?: string[];
+};
+
+const CHAT_THREADS_STORAGE_KEY = 'maos:chat:threads';
+const CHAT_SESSION_PREFIX = 'maos:chat:session:';
+const CHAT_HISTORY_MAX_MESSAGES = 12;
+const CHAT_HISTORY_MAX_CHARS = 6000;
+
+function chatSessionStorageKey(botId: string): string {
+  return `${CHAT_SESSION_PREFIX}${botId}`;
+}
+
+function getOrCreateChatSessionId(botId: string): string {
+  try {
+    const existing = window.localStorage.getItem(chatSessionStorageKey(botId));
+    if (existing) return existing;
+    const created =
+      typeof window.crypto?.randomUUID === 'function'
+        ? window.crypto.randomUUID()
+        : `chat_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(chatSessionStorageKey(botId), created);
+    return created;
+  } catch {
+    return `chat_${botId}`;
+  }
+}
+
+function loadStoredThreads(): Record<string, StoredChatMessage[]> {
+  try {
+    const raw = window.localStorage.getItem(CHAT_THREADS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, StoredChatMessage[]>;
+    const out: Record<string, StoredChatMessage[]> = {};
+    for (const [botId, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      out[botId] = list
+        .filter((m) => m && typeof m.id === 'string' && typeof m.text === 'string')
+        .slice(-60)
+        .map((m) => ({ ...m, streaming: false }));
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function buildChatHistory(
+  thread: StoredChatMessage[] | undefined,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  const completed = (thread ?? []).filter(
+    (m) => !m.error && m.sender !== 'error' && !m.streaming && m.text.trim(),
+  );
+  const picked: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let total = 0;
+  for (let i = completed.length - 1; i >= 0 && picked.length < CHAT_HISTORY_MAX_MESSAGES; i--) {
+    const m = completed[i];
+    const content = m.text;
+    if (total + content.length > CHAT_HISTORY_MAX_CHARS && picked.length > 0) break;
+    total += content.length;
+    picked.unshift({ role: m.sender === 'user' ? 'user' : 'assistant', content });
+  }
+  return picked;
+}
+
 interface SessionContextValue {
   token: string;
   authNeeded: boolean;
@@ -65,8 +132,9 @@ interface SessionContextValue {
   auditError: string | null;
   telemetryLoaded: boolean;
 
-  threads: Record<string, ChatThreadMessage[]>;
-  setThreads: React.Dispatch<React.SetStateAction<Record<string, ChatThreadMessage[]>>>;
+  threads: Record<string, StoredChatMessage[]>;
+  setThreads: React.Dispatch<React.SetStateAction<Record<string, StoredChatMessage[]>>>;
+  resetChatThread: (botId: string) => void;
   chatSending: boolean;
   chatDraft: string;
   setChatDraft: React.Dispatch<React.SetStateAction<string>>;
@@ -76,7 +144,12 @@ interface SessionContextValue {
     botId: string,
     prompt: string,
     attachments: string[],
-    modelOptions?: { model_id?: string | null; enable_thinking?: boolean },
+    modelOptions?: {
+      model_id?: string | null;
+      enable_thinking?: boolean;
+      session_id?: string;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    },
   ) => Promise<void>;
   stopChatRun: () => void;
   decideApproval: (aprId: string, allow: boolean) => Promise<void>;
@@ -127,7 +200,34 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [auditError, setAuditError] = useState<string | null>(null);
   const [telemetryLoaded, setTelemetryLoaded] = useState<boolean>(false);
 
-  const [threads, setThreads] = useState<Record<string, ChatThreadMessage[]>>({});
+  const [threads, setThreads] = useState<Record<string, StoredChatMessage[]>>(loadStoredThreads);
+  const threadsRef = useRef(threads);
+  threadsRef.current = threads;
+
+  useEffect(() => {
+    try {
+      const bounded: Record<string, StoredChatMessage[]> = {};
+      for (const [botId, list] of Object.entries(threads)) {
+        bounded[botId] = list.slice(-60).map((m) => ({ ...m, streaming: false }));
+      }
+      window.localStorage.setItem(CHAT_THREADS_STORAGE_KEY, JSON.stringify(bounded));
+    } catch {
+      // Quota or private-mode failures must never break chat.
+    }
+  }, [threads]);
+
+  const resetChatThread = useCallback((botId: string) => {
+    setThreads((prev) => {
+      const next = { ...prev };
+      delete next[botId];
+      return next;
+    });
+    try {
+      window.localStorage.removeItem(chatSessionStorageKey(botId));
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
   const [chatSending, setChatSending] = useState<boolean>(false);
   const [chatDraft, setChatDraft] = useState<string>('');
   const [chatAttachments, setChatAttachments] = useState<string[]>([]);
@@ -151,6 +251,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const handlePossible401 = useCallback((msg: string) => {
     if (msg.includes('HTTP 401')) {
+      clearSessionToken();
+      setToken('');
       setAuthNeeded(true);
       setAuthError('Session token rejected by daemon (HTTP 401). Copy the active token from <data_dir>/daemon.token.');
     }
@@ -471,7 +573,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       botId: string,
       rawPrompt: string,
       attached: string[],
-      modelOptions?: { model_id?: string | null; enable_thinking?: boolean },
+      modelOptions?: {
+        model_id?: string | null;
+        enable_thinking?: boolean;
+        session_id?: string;
+        history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      },
     ) => {
       const prompt = rawPrompt.trim();
       if (!prompt || chatSending) return;
@@ -480,18 +587,21 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const runId = `run_${now}`;
       const userMsgId = `u_${now}`;
       const botMsgId = `b_${now}`;
+      const chatSessionId = getOrCreateChatSessionId(botId);
+      const chatHistory = buildChatHistory(threadsRef.current[botId]);
 
-      const userMsg: ChatThreadMessage = {
+      const userMsg: StoredChatMessage = {
         id: userMsgId,
         sender: 'user',
         botId,
+        attachments: [...attached],
         text: attached.length > 0 ? `${prompt}\n\n[Attachments: ${attached.join(', ')}]` : prompt,
         toolCalls: [],
         approvals: [],
         artifacts: [],
       };
 
-      const botMsg: ChatThreadMessage = {
+      const botMsg: StoredChatMessage = {
         id: botMsgId,
         sender: 'bot',
         botId,
@@ -694,7 +804,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             },
           },
           controller.signal,
-          modelOptions,
+          {
+            ...modelOptions,
+            session_id: modelOptions?.session_id ?? chatSessionId,
+            history: modelOptions?.history ?? chatHistory,
+          },
         );
       } catch (err) {
         const aborted = err instanceof DOMException && err.name === 'AbortError';
@@ -703,10 +817,19 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         finalizePendingApprovals(aborted ? 'denied' : 'expired');
         updateBotMessage(botId, botMsgId, (m) => ({
           ...m,
-          sender: aborted ? 'bot' : 'error',
           streaming: false,
-          text: m.text ? `${m.text}\n\n[${msg}]` : msg,
-          meta: aborted ? 'cancelled' : 'error',
+          ...(aborted
+            ? { meta: 'cancelled' as const }
+            : {
+                error: {
+                  code:
+                    err instanceof Error && 'code' in err
+                      ? String((err as { code?: unknown }).code ?? '') || undefined
+                      : undefined,
+                  message: msg,
+                },
+                meta: 'error' as const,
+              }),
         }));
         upsertRun(runId, (r) =>
           r
@@ -785,6 +908,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         telemetryLoaded,
         threads,
         setThreads,
+        resetChatThread,
         chatSending,
         chatDraft,
         setChatDraft,

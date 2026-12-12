@@ -318,6 +318,11 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
     }
     case 'token': {
       const p = as<TokenPayload>(evt.data);
+      if ((p as TokenPayload & { reset?: boolean }).reset === true) {
+        next.live_text = '';
+        next.live_draft = false;
+        next.live_verified = false;
+      }
       if (next.live_step !== p.step_id) {
         next.live_step = p.step_id;
         next.live_text = '';
@@ -439,6 +444,10 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
         next.live_draft = false;
         next.live_verified = true;
       } else {
+        // Verifier retry streams a fresh draft; drop the rejected attempt text.
+        next.live_text = '';
+        next.live_draft = false;
+        next.live_verified = false;
         next.feed = [
           ...next.feed,
           {
@@ -530,6 +539,14 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       if (next.terminal !== 'done') {
         next.error = as<ErrorPayload>(evt.data);
         next.terminal = 'error';
+        if (next.pending_approval && !next.pending_approval.is_routine) {
+          next.approval_inactive = true;
+        }
+        next.cards = next.cards.map((c) =>
+          c.status === 'pending' && !c.is_routine && (!c.expires_at || c.expires_at === '')
+            ? { ...c, status: 'inactive' }
+            : c,
+        );
       }
       return next;
     }

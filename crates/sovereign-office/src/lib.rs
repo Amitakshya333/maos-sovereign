@@ -110,5 +110,6 @@ fn build_artifact(kind: ArtifactKind, out: &Path, bytes: &[u8]) -> Artifact {
         kind,
         path: out.to_string_lossy().into_owned(),
         sha256,
+        owner_user_id: None,
     }
 }

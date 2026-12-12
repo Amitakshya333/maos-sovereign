@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
 use sovereign::ring_cli::{run_ring_cli, RingArgs};
-use sovereign::server::{format_ingest_summary, run_daemon};
+use sovereign::server::{format_ingest_summary, mask_tool_arguments, run_daemon};
 use sovereign::services::{
     build_app_services, build_gpu_coordinator, build_ingest_pipeline,
     build_ingest_pipeline_with_vision, open_kb_store, vision_client_from_llm,
@@ -402,7 +402,7 @@ async fn cmd_chat(
                     println!();
                     streamed_text = false;
                 }
-                eprintln!("[tool] {} {}", tc.name, tc.arguments);
+                eprintln!("[tool] {} {}", tc.name, mask_tool_arguments(&tc.arguments));
             }
             AgentEvent::ToolResult {
                 name, ok, output, ..

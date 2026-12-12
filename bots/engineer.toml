@@ -31,6 +31,7 @@ ring_tools = [
   "facts_at",
   "entity_history",
   "compare_periods",
+  "verify_calculation",
 ]
 system_prompt = """
 You are Specialist, an on-device domain technical specialist for {org_kind}.

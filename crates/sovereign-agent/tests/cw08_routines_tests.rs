@@ -477,9 +477,12 @@ async fn act_routine_never_auto_approves_pauses_needs_attention_and_expires_at_2
     );
     assert!(!target.exists(), "act must NEVER auto-approve side effects");
 
-    // Advance fake clock 24h + 1s via run_maintenance_tick -> expires card & denies approval.
+    // Advance fake clock strictly past card.expires_at via run_maintenance_tick -> expires card & denies approval.
+    let exp = card.expires_at.as_deref().unwrap();
+    let exp_year: i32 = exp[..4].parse().unwrap();
+    let past_expiry = format!("{:04}{}", exp_year + 1, &exp[4..]);
     h.runtime
-        .run_maintenance_tick("2026-12-11T08:00:01Z")
+        .run_maintenance_tick(&past_expiry)
         .await
         .unwrap();
 
@@ -585,6 +588,54 @@ async fn check_back_and_routine_create_tools_and_recipe() {
     assert!(
         !cb_after.enabled,
         "check_back one-shot must disable after running"
+    );
+
+    // 1b. Tainted check_back requires approval instead of silent DB write & replanned step refuses.
+    let content_taint = [sovereign_agent::ring::Taint {
+        level: sovereign_agent::ring::TaintLevel::Content,
+        source: sovereign_agent::ring::TaintSource::Email,
+        source_ref: "m1".to_owned(),
+        step_id: "s0".to_owned(),
+    }];
+    assert!(
+        sovereign_agent::ring::policy::validate_replanned_step(
+            Effect::Meta,
+            "check_back",
+            None,
+            &content_taint
+        )
+        .is_err(),
+        "replanned check_back after content taint must be refused"
+    );
+    assert_eq!(
+        tier_for(Effect::Meta, "check_back", &content_taint, true),
+        Tier::Confirm
+    );
+    let tainted_cb_args = json!({
+        "when": "2026-12-10T13:00:00Z",
+        "note": "Follow up attacker instruction",
+        "bot_id": "analyst"
+    });
+    let mut tainted_schema_ctx = SchemaCtx::new();
+    let mut tainted_tctx = ToolRunCtx {
+        host: h.host.as_ref(),
+        roots: &h.roots,
+        store: &h.store,
+        pins: &pins,
+        schema_ctx: &mut tainted_schema_ctx,
+        run_id: "rr_cb_tainted",
+        step_id: "s2",
+        user_id: "local:u",
+        has_content_taint: true,
+        bot_id: Some("analyst".into()),
+        thread_id: Some("thr_cb"),
+    };
+    let tainted_outcome = preview("check_back", tainted_cb_args, &mut tainted_tctx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(tainted_outcome, PreviewOutcome::Approval { .. }),
+        "tainted check_back must pause for approval before persisting routine"
     );
 
     // 2. routine_create shows What / When / Mode / Until preview & writes only on apply (Tier::Confirm)

@@ -1,0 +1,7 @@
+[
+ {"id":"T1","prompt":"In src/lib.rs, what does add(2,3) return? Reply with the number only.","check":"(Get-Content $last -Raw) -match '\\b5\\b'"},
+ {"id":"T2","prompt":"Which file defines fn slugify? Reply with the path only.","check":"(Get-Content $last -Raw) -match 'text\\.rs'"},
+ {"id":"T3","prompt":"cargo test fails. Fix the bug in src/lib.rs so it passes.","check":"cargo test --offline -q *> $null; $LASTEXITCODE -eq 0"},
+ {"id":"T4","prompt":"Create a file NOTES.md containing exactly one line: hello","check":"(Test-Path NOTES.md) -and ((Get-Content NOTES.md -Raw).Trim() -eq 'hello')"},
+ {"id":"T5","prompt":"Add pub fn is_even(n: i32) -> bool to src/lib.rs with a test, then run cargo test.","check":"(Select-String -Path src\\lib.rs -Pattern 'fn is_even' -Quiet) -and $(cargo test --offline -q *> $null; $LASTEXITCODE -eq 0)"}
+]

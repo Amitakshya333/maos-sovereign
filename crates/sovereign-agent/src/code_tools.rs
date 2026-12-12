@@ -1,0 +1,1643 @@
+use crate::approval::{ApprovalHub, ApprovalOutcome, CancelSignal};
+use crate::loop_runner::AgentAuditSink;
+use crate::paths::{
+    canonicalize_best_effort, relative_display_path, resolve_confined_dir_with_deny,
+    resolve_confined_read_with_deny, resolve_confined_write_with_deny,
+};
+use crate::ring::mail::wrap_evidence;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sovereign_llm::ToolDefinition;
+use sovereign_safety::canonical_json;
+use sovereign_sandbox::{run_repo_command, validate_repo_argv};
+use sovereign_types::{ApprovalRequest, SovereignError, ToolCall};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+pub const MAX_CODE_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_CODE_LIST_ENTRIES: usize = 200;
+const MAX_CODE_SEARCH_MATCHES: usize = 50;
+const MAX_CODE_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_CODE_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CODE_READ_LINES: usize = 400;
+const DEFAULT_CODE_READ_LINES: usize = 200;
+const MAX_DIFF_PREVIEW_CHARS: usize = 2000;
+
+/// Monotonically-numbered Code turn events streamed to the HTTP SSE layer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", content = "data")]
+pub enum CodeEvent {
+    #[serde(rename = "code.turn.started")]
+    TurnStarted { turn_id: String },
+    #[serde(rename = "code.message.delta")]
+    MessageDelta { turn_id: String, text: String },
+    #[serde(rename = "code.tool.call")]
+    ToolCall {
+        turn_id: String,
+        call_id: String,
+        tool: String,
+        args_summary: Value,
+    },
+    #[serde(rename = "code.tool.result")]
+    ToolResult {
+        turn_id: String,
+        call_id: String,
+        ok: bool,
+        summary: String,
+        bytes: usize,
+    },
+    #[serde(rename = "code.approval.required")]
+    ApprovalRequired {
+        turn_id: String,
+        call_id: String,
+        approval_id: String,
+        tool: String,
+        risk: String,
+        preview: Value,
+    },
+    #[serde(rename = "code.approval.resolved")]
+    ApprovalResolved {
+        approval_id: String,
+        outcome: String,
+    },
+    #[serde(rename = "code.edit.applied")]
+    EditApplied {
+        path: String,
+        start_line: usize,
+        end_line: usize,
+        new_sha256: String,
+    },
+    #[serde(rename = "code.turn.completed")]
+    TurnCompleted {
+        turn_id: String,
+        tool_calls: usize,
+        status: String,
+    },
+    #[serde(rename = "code.error")]
+    Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        code: String,
+        message: String,
+    },
+}
+
+impl CodeEvent {
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::TurnStarted { .. } => "code.turn.started",
+            Self::MessageDelta { .. } => "code.message.delta",
+            Self::ToolCall { .. } => "code.tool.call",
+            Self::ToolResult { .. } => "code.tool.result",
+            Self::ApprovalRequired { .. } => "code.approval.required",
+            Self::ApprovalResolved { .. } => "code.approval.resolved",
+            Self::EditApplied { .. } => "code.edit.applied",
+            Self::TurnCompleted { .. } => "code.turn.completed",
+            Self::Error { .. } => "code.error",
+        }
+    }
+}
+
+pub type SessionReads = HashMap<PathBuf, [u8; 32]>;
+
+pub struct CodeToolResult {
+    pub ok: bool,
+    pub output: String,
+    pub summary: String,
+    pub bytes: usize,
+    pub cancelled: bool,
+}
+
+pub struct CodeToolExecCtx<'a> {
+    pub repo_root: &'a Path,
+    pub deny_roots: &'a [PathBuf],
+    pub approvals: &'a Arc<ApprovalHub>,
+    pub audit: &'a dyn AgentAuditSink,
+    pub cancel: &'a CancelSignal,
+    pub tx: &'a mpsc::Sender<CodeEvent>,
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub owner_user_id: Option<&'a str>,
+    pub approval_timeout: Duration,
+    pub session_reads: &'a mut SessionReads,
+}
+
+/// Exact compact 5-tool OpenAI schema set for `ModelRole::Code`.
+pub fn code_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition::function(
+            "code_list",
+            "List files under a repo-relative directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 3 }
+                },
+                "required": ["path"]
+            }),
+        ),
+        ToolDefinition::function(
+            "code_search",
+            "Find lines containing a literal string in repo files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "glob": { "type": "string" }
+                },
+                "required": ["query"]
+            }),
+        ),
+        ToolDefinition::function(
+            "code_read",
+            "Read lines of one repo file. Returns numbered lines.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"]
+            }),
+        ),
+        ToolDefinition::function(
+            "code_edit",
+            "Edit a file you have read: pass whole_file=true (for files <= 200 lines) with full file contents in new_text, OR pass start_line and end_line (end_line = start_line - 1 to insert). Set create=true to make a new file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 0 },
+                    "new_text": { "type": "string" },
+                    "create": { "type": "boolean" },
+                    "whole_file": { "type": "boolean" }
+                },
+                "required": ["path", "new_text"]
+            }),
+        ),
+        ToolDefinition::function(
+            "code_run",
+            "Run one allowed command (cargo check/test/build/clippy, git status/diff/log) in the repo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "argv": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 8
+                    }
+                },
+                "required": ["argv"]
+            }),
+        ),
+    ]
+}
+
+/// Build an args summary containing ONLY paths/globs/argv (never file contents or query text).
+pub fn summarize_code_tool_args(tool_name: &str, args: &Value) -> Value {
+    match tool_name {
+        "code_list" => json!({
+            "path": args.get("path").and_then(Value::as_str).unwrap_or("."),
+            "depth": args.get("depth").and_then(Value::as_u64),
+        }),
+        "code_search" => json!({
+            "glob": args.get("glob").and_then(Value::as_str),
+        }),
+        "code_read" => json!({
+            "path": args.get("path").and_then(Value::as_str).unwrap_or(""),
+            "start_line": args.get("start_line").and_then(Value::as_u64),
+            "end_line": args.get("end_line").and_then(Value::as_u64),
+        }),
+        "code_edit" => json!({
+            "path": args.get("path").and_then(Value::as_str).unwrap_or(""),
+            "start_line": args.get("start_line").and_then(Value::as_u64),
+            "end_line": args.get("end_line").and_then(Value::as_u64),
+            "create": args.get("create").and_then(Value::as_bool).unwrap_or(false),
+            "whole_file": args.get("whole_file").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "code_run" => json!({
+            "argv": args.get("argv").cloned().unwrap_or_else(|| json!([])),
+        }),
+        _ => json!({}),
+    }
+}
+
+pub fn effective_deny_roots(repo_root: &Path, deny_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = deny_roots.to_vec();
+    let git_dir = repo_root.join(".git");
+    if !roots.contains(&git_dir) {
+        roots.push(git_dir);
+    }
+    let canon_git = canonicalize_best_effort(repo_root).join(".git");
+    if !roots.contains(&canon_git) {
+        roots.push(canon_git);
+    }
+    roots
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(sha256_bytes(bytes))
+}
+
+fn tool_err_json(error: &str, hint: &str) -> CodeToolResult {
+    let payload = json!({
+        "error": error,
+        "hint": hint,
+    })
+    .to_string();
+    let bytes = payload.len();
+    CodeToolResult {
+        ok: false,
+        output: payload,
+        summary: format!("{error}: {hint}"),
+        bytes,
+        cancelled: false,
+    }
+}
+
+fn map_path_err(err: SovereignError) -> CodeToolResult {
+    match err {
+        SovereignError::PolicyDenied(msg) => tool_err_json("policy_denied", &msg),
+        SovereignError::InvalidInput(msg) => tool_err_json("invalid_path", &msg),
+        other => tool_err_json("io_error", &other.to_string()),
+    }
+}
+
+pub async fn execute_code_tool(ctx: &mut CodeToolExecCtx<'_>, call: &ToolCall) -> CodeToolResult {
+    let deny = effective_deny_roots(ctx.repo_root, ctx.deny_roots);
+    match call.name.as_str() {
+        "code_list" => exec_code_list(ctx.repo_root, &deny, &call.arguments),
+        "code_search" => exec_code_search(ctx.repo_root, &deny, &call.arguments),
+        "code_read" => exec_code_read(ctx.repo_root, &deny, &call.arguments, ctx.session_reads),
+        "code_edit" => exec_code_edit(ctx, &deny, call).await,
+        "code_run" => exec_code_run(ctx, &deny, call).await,
+        unknown => tool_err_json(
+            "unknown_tool",
+            &format!("tool '{unknown}' is not available in code mode"),
+        ),
+    }
+}
+
+fn is_path_under_any(path: &Path, roots: &[PathBuf]) -> bool {
+    let cand = comparable_for_walk(&canonicalize_best_effort(path));
+    roots.iter().any(|r| {
+        let deny = comparable_for_walk(&canonicalize_best_effort(r));
+        cand.starts_with(&deny)
+    })
+}
+
+fn comparable_for_walk(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if cfg!(windows) {
+        PathBuf::from(stripped.to_ascii_lowercase().replace('/', "\\"))
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+fn should_skip_walk_dir(name: &str) -> bool {
+    matches!(name, ".git" | "target" | "node_modules")
+}
+
+fn exec_code_list(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolResult {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
+    let depth = args
+        .get("depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(2)
+        .clamp(1, 3) as usize;
+
+    let target_dir = match resolve_confined_dir_with_deny(repo_root, deny, raw_path) {
+        Ok(p) => p,
+        Err(e) => return map_path_err(e),
+    };
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    collect_dir_entries(
+        repo_root,
+        &target_dir,
+        deny,
+        1,
+        depth,
+        &mut entries,
+        &mut truncated,
+    );
+    entries.sort();
+
+    let mut body = entries.join("\n");
+    if truncated {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("... [truncated]");
+    }
+    let payload = json!({
+        "ok": true,
+        "path": raw_path,
+        "count": entries.len(),
+        "entries": entries,
+        "truncated": truncated,
+    })
+    .to_string();
+    let bounded = clip_utf8_bytes(&payload, MAX_CODE_TOOL_OUTPUT_BYTES);
+    let bytes = bounded.len();
+    CodeToolResult {
+        ok: true,
+        output: bounded,
+        summary: format!("listed {} entries under {raw_path}", entries.len()),
+        bytes,
+        cancelled: false,
+    }
+}
+
+fn collect_dir_entries(
+    repo_root: &Path,
+    dir: &Path,
+    deny: &[PathBuf],
+    cur_depth: usize,
+    max_depth: usize,
+    out: &mut Vec<String>,
+    truncated: &mut bool,
+) {
+    if out.len() >= MAX_CODE_LIST_ENTRIES {
+        *truncated = true;
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<_> = read_dir.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+
+    for entry in children {
+        if out.len() >= MAX_CODE_LIST_ENTRIES {
+            *truncated = true;
+            return;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_path_under_any(&path, deny) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if meta.is_dir() && should_skip_walk_dir(&name_str) {
+            continue;
+        }
+        let mut disp = relative_display_path(repo_root, &path);
+        if meta.is_dir() {
+            disp.push('/');
+        }
+        out.push(disp);
+        if meta.is_dir() && cur_depth < max_depth {
+            collect_dir_entries(
+                repo_root,
+                &path,
+                deny,
+                cur_depth + 1,
+                max_depth,
+                out,
+                truncated,
+            );
+        }
+    }
+}
+
+fn exec_code_search(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolResult {
+    let Some(query) = args.get("query").and_then(Value::as_str) else {
+        return tool_err_json("invalid_args", "query string is required");
+    };
+    if query.is_empty() {
+        return tool_err_json("invalid_args", "query must not be empty");
+    }
+    let glob = args
+        .get("glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let root_dir = match resolve_confined_dir_with_deny(repo_root, deny, ".") {
+        Ok(p) => p,
+        Err(e) => return map_path_err(e),
+    };
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    search_dir_recursive(
+        &root_dir,
+        &root_dir,
+        deny,
+        query,
+        glob,
+        &mut matches,
+        &mut truncated,
+    );
+
+    let count = matches.len();
+    let raw_text = if matches.is_empty() {
+        "no matches".to_owned()
+    } else {
+        let mut s = matches.join("\n");
+        if truncated {
+            s.push_str("\n... [matches truncated]");
+        }
+        s
+    };
+    let wrapped = wrap_evidence(&clip_utf8_bytes(&raw_text, MAX_CODE_TOOL_OUTPUT_BYTES - 256));
+    let payload = json!({
+        "ok": true,
+        "count": count,
+        "truncated": truncated,
+        "matches": wrapped,
+    })
+    .to_string();
+    let bytes = payload.len();
+    CodeToolResult {
+        ok: true,
+        output: payload,
+        summary: format!("{count} match(es)"),
+        bytes,
+        cancelled: false,
+    }
+}
+
+fn search_dir_recursive(
+    repo_root: &Path,
+    dir: &Path,
+    deny: &[PathBuf],
+    query: &str,
+    glob: Option<&str>,
+    matches: &mut Vec<String>,
+    truncated: &mut bool,
+) {
+    if matches.len() >= MAX_CODE_SEARCH_MATCHES {
+        *truncated = true;
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<_> = read_dir.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+
+    for entry in children {
+        if matches.len() >= MAX_CODE_SEARCH_MATCHES {
+            *truncated = true;
+            return;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_path_under_any(&path, deny) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if meta.is_dir() {
+            if !should_skip_walk_dir(&name) {
+                search_dir_recursive(repo_root, &path, deny, query, glob, matches, truncated);
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > MAX_CODE_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let rel = relative_display_path(repo_root, &path);
+        if let Some(pat) = glob {
+            if !glob_matches(pat, &rel) {
+                continue;
+            }
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(query) {
+                let clipped_line = clip_utf8_bytes(line, 240);
+                matches.push(format!("{rel}:{}: {clipped_line}", idx + 1));
+                if matches.len() >= MAX_CODE_SEARCH_MATCHES {
+                    *truncated = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Simple glob matcher supporting `*`, `?`, and `**` against `/` relative paths.
+pub fn glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat = pattern.replace('\\', "/");
+    let target = rel_path.replace('\\', "/");
+    if !pat.contains('/') {
+        let file_name = target.rsplit('/').next().unwrap_or(&target);
+        return wildcard_match(pat.as_bytes(), file_name.as_bytes());
+    }
+    wildcard_match_path(pat.as_bytes(), target.as_bytes())
+}
+
+fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+fn wildcard_match_path(pat: &[u8], text: &[u8]) -> bool {
+    // Support `**/` and `*` across path segments cleanly.
+    let pat_str = std::str::from_utf8(pat).unwrap_or("");
+    let txt_str = std::str::from_utf8(text).unwrap_or("");
+    let p_segs: Vec<&str> = pat_str.split('/').collect();
+    let t_segs: Vec<&str> = txt_str.split('/').collect();
+    match_segments(&p_segs, &t_segs)
+}
+
+fn match_segments(pat: &[&str], txt: &[&str]) -> bool {
+    if pat.is_empty() {
+        return txt.is_empty();
+    }
+    if pat[0] == "**" {
+        if match_segments(&pat[1..], txt) {
+            return true;
+        }
+        return !txt.is_empty() && match_segments(pat, &txt[1..]);
+    }
+    if txt.is_empty() {
+        return false;
+    }
+    wildcard_match(pat[0].as_bytes(), txt[0].as_bytes()) && match_segments(&pat[1..], &txt[1..])
+}
+
+fn exec_code_read(
+    repo_root: &Path,
+    deny: &[PathBuf],
+    args: &Value,
+    session_reads: &mut SessionReads,
+) -> CodeToolResult {
+    let Some(raw_path) = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err_json("invalid_args", "path string is required");
+    };
+
+    let canon = match resolve_confined_read_with_deny(repo_root, deny, raw_path) {
+        Ok(p) => p,
+        Err(e) => return map_path_err(e),
+    };
+
+    let Ok(meta) = fs::metadata(&canon) else {
+        return tool_err_json("io_error", "failed reading file metadata");
+    };
+    if meta.len() > MAX_CODE_READ_FILE_BYTES {
+        return tool_err_json(
+            "file_too_large",
+            &format!("file exceeds {} bytes", MAX_CODE_READ_FILE_BYTES),
+        );
+    }
+
+    let bytes = match fs::read(&canon) {
+        Ok(b) => b,
+        Err(e) => return tool_err_json("io_error", &format!("failed reading '{raw_path}': {e}")),
+    };
+    let hash = sha256_bytes(&bytes);
+    session_reads.insert(canon.clone(), hash);
+
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let requested_end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or_else(|| start_line.saturating_add(DEFAULT_CODE_READ_LINES - 1));
+    let end_line = requested_end
+        .min(start_line.saturating_add(MAX_CODE_READ_LINES - 1))
+        .min(total_lines);
+
+    let mut numbered = String::new();
+    if total_lines > 0 && start_line <= total_lines && end_line >= start_line {
+        for (offset, line) in lines[(start_line - 1)..end_line].iter().enumerate() {
+            numbered.push_str(&format!("{}: {}\n", start_line + offset, line));
+        }
+    }
+
+    let clipped = clip_utf8_bytes(&numbered, MAX_CODE_TOOL_OUTPUT_BYTES - 256);
+    let wrapped = wrap_evidence(&clipped);
+    let rel = relative_display_path(repo_root, &canon);
+    let payload = json!({
+        "ok": true,
+        "path": rel,
+        "total_lines": total_lines,
+        "start_line": start_line,
+        "end_line": end_line,
+        "sha256": hex::encode(hash),
+        "content": wrapped,
+    })
+    .to_string();
+    let out_bytes = payload.len();
+    CodeToolResult {
+        ok: true,
+        output: payload,
+        summary: format!("read {rel} lines {start_line}..{end_line} of {total_lines}"),
+        bytes: out_bytes,
+        cancelled: false,
+    }
+}
+
+async fn exec_code_edit(
+    ctx: &mut CodeToolExecCtx<'_>,
+    deny: &[PathBuf],
+    call: &ToolCall,
+) -> CodeToolResult {
+    let Some(raw_path) = call
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err_json("invalid_args", "path string is required");
+    };
+    let Some(new_text) = call.arguments.get("new_text").and_then(Value::as_str) else {
+        return tool_err_json("invalid_args", "new_text string is required");
+    };
+    let create = call
+        .arguments
+        .get("create")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let whole_file = call
+        .arguments
+        .get("whole_file")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if create && whole_file {
+        return tool_err_json(
+            "invalid_args",
+            "cannot combine create=true with whole_file=true",
+        );
+    }
+
+    let (target_path, rel_path, old_bytes, old_sha256, updated_text, start_line, end_line) =
+        if create {
+            let target = match resolve_confined_write_with_deny(ctx.repo_root, deny, raw_path) {
+                Ok(p) => p,
+                Err(e) => return map_path_err(e),
+            };
+            if target.exists() {
+                return tool_err_json(
+                    "already_exists",
+                    "file already exists; call code_read then code_edit without create=true",
+                );
+            }
+            let rel = relative_display_path(ctx.repo_root, &target);
+            (
+                target,
+                rel,
+                Vec::new(),
+                None,
+                new_text.to_owned(),
+                1usize,
+                0usize,
+            )
+        } else {
+            let canon = match resolve_confined_read_with_deny(ctx.repo_root, deny, raw_path) {
+                Ok(p) => p,
+                Err(e) => return map_path_err(e),
+            };
+            let Some(recorded_hash) = ctx.session_reads.get(&canon).copied() else {
+                return tool_err_json("stale_read", "call code_read on this path first");
+            };
+            let current_bytes = match fs::read(&canon) {
+                Ok(b) => b,
+                Err(e) => {
+                    return tool_err_json("io_error", &format!("failed reading '{raw_path}': {e}"))
+                }
+            };
+            let current_hash = sha256_bytes(&current_bytes);
+            if current_hash != recorded_hash {
+                return tool_err_json(
+                    "stale_read",
+                    "file changed since last code_read; call code_read on this path first",
+                );
+            }
+
+            let current_text = match std::str::from_utf8(&current_bytes) {
+                Ok(t) => t,
+                Err(_) => {
+                    return tool_err_json("binary_file", "cannot line-edit non-UTF-8 file");
+                }
+            };
+
+            let (start_line, end_line) = if whole_file {
+                let line_count = current_text.lines().count();
+                if line_count > 200 {
+                    return tool_err_json(
+                        "invalid_args",
+                        "whole_file=true is limited to files <= 200 lines; pass start_line and end_line",
+                    );
+                }
+                (1usize, line_count)
+            } else {
+                let Some(start_u64) = call.arguments.get("start_line").and_then(Value::as_u64)
+                else {
+                    return tool_err_json(
+                        "invalid_args",
+                        "either pass whole_file=true (for files <= 200 lines) or provide both start_line and end_line",
+                    );
+                };
+                if start_u64 == 0 {
+                    return tool_err_json("invalid_args", "start_line must be >= 1");
+                }
+                let Some(end_u64) = call.arguments.get("end_line").and_then(Value::as_u64) else {
+                    return tool_err_json(
+                        "invalid_args",
+                        "end_line is required (use end_line = start_line - 1 to insert, or pass whole_file=true for files <= 200 lines)",
+                    );
+                };
+                (start_u64 as usize, end_u64 as usize)
+            };
+
+            let updated = match apply_line_edit(current_text, start_line, end_line, new_text) {
+                Ok(u) => u,
+                Err(res) => return res,
+            };
+            let rel = relative_display_path(ctx.repo_root, &canon);
+            (
+                canon,
+                rel,
+                current_bytes,
+                Some(hex::encode(current_hash)),
+                updated,
+                start_line,
+                end_line,
+            )
+        };
+
+    let new_sha256_bytes = sha256_bytes(updated_text.as_bytes());
+    let new_sha256 = hex::encode(new_sha256_bytes);
+    let old_text_str = String::from_utf8_lossy(&old_bytes);
+    let diff_preview = build_diff_preview(
+        &rel_path,
+        &old_text_str,
+        &updated_text,
+        start_line,
+        end_line,
+        create,
+    );
+
+    let approval_id = format!("cap_{}", Uuid::new_v4().simple());
+    if let Err(err) = ctx.audit.record_event(json!({
+        "kind": "code_tool",
+        "phase": "intent",
+        "tool": "code_edit",
+        "run_id": ctx.turn_id,
+        "session_id": ctx.session_id,
+        "path": rel_path,
+        "old_sha256": old_sha256,
+        "new_sha256": new_sha256,
+        "approval_id": approval_id,
+        "outcome": "pending",
+    })) {
+        return tool_err_json("audit_failed", &format!("audit write failed: {err}"));
+    }
+
+    let preview_args = json!({
+        "path": rel_path,
+        "start_line": start_line,
+        "end_line": end_line,
+        "create": create,
+        "diff_preview": diff_preview,
+    });
+    let rx = match ctx.approvals.register_request_for_user(
+        ApprovalRequest {
+            id: approval_id.clone(),
+            tool: "code.edit".to_owned(),
+            args: preview_args.clone(),
+            risk: "medium".to_owned(),
+        },
+        ctx.owner_user_id.map(str::to_owned),
+    ) {
+        Ok(rx) => rx,
+        Err(err) => {
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_edit",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "path": rel_path,
+                "approval_id": approval_id,
+                "outcome": "error",
+            }));
+            return tool_err_json("approval_failed", &err.to_string());
+        }
+    };
+
+    let _ = ctx
+        .tx
+        .send(CodeEvent::ApprovalRequired {
+            turn_id: ctx.turn_id.to_owned(),
+            call_id: call.id.clone(),
+            approval_id: approval_id.clone(),
+            tool: "code.edit".to_owned(),
+            risk: "medium".to_owned(),
+            preview: preview_args,
+        })
+        .await;
+
+    let outcome = ctx
+        .approvals
+        .wait_for_decision(&approval_id, rx, ctx.approval_timeout, ctx.cancel)
+        .await;
+
+    let outcome_label = match outcome {
+        ApprovalOutcome::Allowed => "allowed",
+        ApprovalOutcome::Denied => "denied",
+        ApprovalOutcome::TimedOut => "timed_out",
+        ApprovalOutcome::Cancelled => "cancelled",
+    };
+    let _ = ctx
+        .tx
+        .send(CodeEvent::ApprovalResolved {
+            approval_id: approval_id.clone(),
+            outcome: outcome_label.to_owned(),
+        })
+        .await;
+
+    if outcome != ApprovalOutcome::Allowed {
+        let _ = ctx.audit.record_event(json!({
+            "kind": "code_tool",
+            "phase": "result",
+            "tool": "code_edit",
+            "run_id": ctx.turn_id,
+            "session_id": ctx.session_id,
+            "path": rel_path,
+            "approval_id": approval_id,
+            "outcome": "denied",
+        }));
+        return CodeToolResult {
+            ok: false,
+            output: json!({ "error": "denied" }).to_string(),
+            summary: format!("edit {outcome_label}: {rel_path}"),
+            bytes: 18,
+            cancelled: outcome == ApprovalOutcome::Cancelled,
+        };
+    }
+
+    if create {
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = ctx.audit.record_event(json!({
+                    "kind": "code_tool",
+                    "phase": "result",
+                    "tool": "code_edit",
+                    "run_id": ctx.turn_id,
+                    "session_id": ctx.session_id,
+                    "path": rel_path,
+                    "approval_id": approval_id,
+                    "outcome": "error",
+                }));
+                return tool_err_json(
+                    "already_exists",
+                    "file was created concurrently while awaiting approval",
+                );
+            }
+            Err(e) => {
+                let _ = ctx.audit.record_event(json!({
+                    "kind": "code_tool",
+                    "phase": "result",
+                    "tool": "code_edit",
+                    "run_id": ctx.turn_id,
+                    "session_id": ctx.session_id,
+                    "path": rel_path,
+                    "approval_id": approval_id,
+                    "outcome": "error",
+                }));
+                return tool_err_json("io_error", &format!("failed creating '{rel_path}': {e}"));
+            }
+        };
+        if let Err(e) = file.write_all(updated_text.as_bytes()) {
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_edit",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "path": rel_path,
+                "approval_id": approval_id,
+                "outcome": "error",
+            }));
+            return tool_err_json("io_error", &format!("failed writing '{rel_path}': {e}"));
+        }
+    } else {
+        // Re-check hash right before writing so concurrent modifications cannot sneak past approval.
+        let latest = match fs::read(&target_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = ctx.audit.record_event(json!({
+                    "kind": "code_tool",
+                    "phase": "result",
+                    "tool": "code_edit",
+                    "run_id": ctx.turn_id,
+                    "session_id": ctx.session_id,
+                    "path": rel_path,
+                    "approval_id": approval_id,
+                    "outcome": "error",
+                }));
+                return tool_err_json("io_error", &format!("failed re-reading file: {e}"));
+            }
+        };
+        if sha256_bytes(&latest) != sha256_bytes(&old_bytes) {
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_edit",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "path": rel_path,
+                "approval_id": approval_id,
+                "outcome": "error",
+            }));
+            return tool_err_json(
+                "stale_read",
+                "file changed while awaiting approval; call code_read on this path first",
+            );
+        }
+        if let Err(e) = fs::write(&target_path, updated_text.as_bytes()) {
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_edit",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "path": rel_path,
+                "approval_id": approval_id,
+                "outcome": "error",
+            }));
+            return tool_err_json("io_error", &format!("failed writing '{rel_path}': {e}"));
+        }
+    }
+
+    let canon_after = fs::canonicalize(&target_path).unwrap_or(target_path);
+    ctx.session_reads.insert(canon_after, new_sha256_bytes);
+
+    let _ = ctx.audit.record_event(json!({
+        "kind": "code_tool",
+        "phase": "result",
+        "tool": "code_edit",
+        "run_id": ctx.turn_id,
+        "session_id": ctx.session_id,
+        "path": rel_path,
+        "old_sha256": old_sha256,
+        "new_sha256": new_sha256,
+        "approval_id": approval_id,
+        "outcome": "ok",
+    }));
+
+    let _ = ctx
+        .tx
+        .send(CodeEvent::EditApplied {
+            path: rel_path.clone(),
+            start_line,
+            end_line,
+            new_sha256: new_sha256.clone(),
+        })
+        .await;
+
+    let payload = json!({
+        "ok": true,
+        "path": rel_path,
+        "start_line": start_line,
+        "end_line": end_line,
+        "new_sha256": new_sha256,
+    })
+    .to_string();
+    let bytes = payload.len();
+    CodeToolResult {
+        ok: true,
+        output: payload,
+        summary: format!("edited {rel_path}"),
+        bytes,
+        cancelled: false,
+    }
+}
+
+async fn exec_code_run(
+    ctx: &mut CodeToolExecCtx<'_>,
+    deny: &[PathBuf],
+    call: &ToolCall,
+) -> CodeToolResult {
+    let Some(argv_vals) = call.arguments.get("argv").and_then(Value::as_array) else {
+        return tool_err_json("invalid_args", "argv array of strings is required");
+    };
+    let mut argv = Vec::with_capacity(argv_vals.len());
+    for item in argv_vals {
+        let Some(s) = item.as_str() else {
+            return tool_err_json("invalid_args", "every argv item must be a string");
+        };
+        argv.push(s.to_owned());
+    }
+
+    // Gate G1: reject outside allowlist BEFORE requesting approval.
+    if let Err(err) = validate_repo_argv(&argv) {
+        return tool_err_json("policy_denied", &err.to_string());
+    }
+
+    let canon_cwd = match resolve_confined_dir_with_deny(ctx.repo_root, deny, ".") {
+        Ok(p) => p,
+        Err(e) => return map_path_err(e),
+    };
+
+    let argv_canon = canonical_json(&json!(argv));
+    let argv_sha256 = sha256_hex(argv_canon.as_bytes());
+    let approval_id = format!("cap_{}", Uuid::new_v4().simple());
+
+    // Fail-closed intent audit before approval/spawn.
+    if let Err(err) = ctx.audit.record_event(json!({
+        "kind": "code_tool",
+        "phase": "intent",
+        "tool": "code_run",
+        "run_id": ctx.turn_id,
+        "session_id": ctx.session_id,
+        "argv_sha256": argv_sha256,
+        "cwd": canon_cwd.display().to_string(),
+        "approval_id": approval_id,
+        "outcome": "pending",
+    })) {
+        return tool_err_json("audit_failed", &format!("audit write failed: {err}"));
+    }
+
+    let preview_args = json!({
+        "argv": argv,
+        "cwd": canon_cwd.display().to_string(),
+        "approval_id": approval_id,
+        "notice": "Build scripts and test binaries run with local user privileges, scoped by this approval.",
+    });
+
+    let rx = match ctx.approvals.register_request_for_user(
+        ApprovalRequest {
+            id: approval_id.clone(),
+            tool: "code.run".to_owned(),
+            args: preview_args.clone(),
+            risk: "high".to_owned(),
+        },
+        ctx.owner_user_id.map(str::to_owned),
+    ) {
+        Ok(rx) => rx,
+        Err(err) => {
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_run",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "argv_sha256": argv_sha256,
+                "approval_id": approval_id,
+                "outcome": "error",
+            }));
+            return tool_err_json("approval_failed", &err.to_string());
+        }
+    };
+
+    let _ = ctx
+        .tx
+        .send(CodeEvent::ApprovalRequired {
+            turn_id: ctx.turn_id.to_owned(),
+            call_id: call.id.clone(),
+            approval_id: approval_id.clone(),
+            tool: "code.run".to_owned(),
+            risk: "high".to_owned(),
+            preview: preview_args,
+        })
+        .await;
+
+    let outcome = ctx
+        .approvals
+        .wait_for_decision(&approval_id, rx, ctx.approval_timeout, ctx.cancel)
+        .await;
+    let outcome_label = match outcome {
+        ApprovalOutcome::Allowed => "allowed",
+        ApprovalOutcome::Denied => "denied",
+        ApprovalOutcome::TimedOut => "timed_out",
+        ApprovalOutcome::Cancelled => "cancelled",
+    };
+    let _ = ctx
+        .tx
+        .send(CodeEvent::ApprovalResolved {
+            approval_id: approval_id.clone(),
+            outcome: outcome_label.to_owned(),
+        })
+        .await;
+
+    if outcome != ApprovalOutcome::Allowed {
+        let _ = ctx.audit.record_event(json!({
+            "kind": "code_tool",
+            "phase": "result",
+            "tool": "code_run",
+            "run_id": ctx.turn_id,
+            "session_id": ctx.session_id,
+            "argv_sha256": argv_sha256,
+            "approval_id": approval_id,
+            "outcome": "denied",
+        }));
+        return CodeToolResult {
+            ok: false,
+            output: json!({ "error": "denied" }).to_string(),
+            summary: format!("command {outcome_label}: {}", argv.join(" ")),
+            bytes: 18,
+            cancelled: outcome == ApprovalOutcome::Cancelled,
+        };
+    }
+
+    match run_repo_command(&argv, &canon_cwd).await {
+        Ok(out) => {
+            let stdout_bytes = out.stdout.len();
+            let stderr_bytes = out.stderr.len();
+            let ok = !out.timed_out && out.exit_code == 0;
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_run",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "argv_sha256": argv_sha256,
+                "approval_id": approval_id,
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "stdout_bytes": stdout_bytes,
+                "stderr_bytes": stderr_bytes,
+                "outcome": if ok { "ok" } else { "error" },
+            }));
+            let combined_stdout = wrap_evidence(&clip_utf8_bytes(&out.stdout, 12 * 1024));
+            let combined_stderr = wrap_evidence(&clip_utf8_bytes(&out.stderr, 12 * 1024));
+            let payload = json!({
+                "ok": ok,
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "stdout": combined_stdout,
+                "stderr": combined_stderr,
+            })
+            .to_string();
+            let bytes = payload.len();
+            CodeToolResult {
+                ok,
+                output: payload,
+                summary: format!(
+                    "{} -> exit {}{}",
+                    argv.join(" "),
+                    out.exit_code,
+                    if out.timed_out { " (timed out)" } else { "" }
+                ),
+                bytes,
+                cancelled: false,
+            }
+        }
+        Err(err) => {
+            let _ = ctx.audit.record_event(json!({
+                "kind": "code_tool",
+                "phase": "result",
+                "tool": "code_run",
+                "run_id": ctx.turn_id,
+                "session_id": ctx.session_id,
+                "argv_sha256": argv_sha256,
+                "approval_id": approval_id,
+                "outcome": "error",
+            }));
+            tool_err_json("spawn_error", &err.to_string())
+        }
+    }
+}
+
+fn apply_line_edit(
+    current: &str,
+    start_line: usize,
+    end_line: usize,
+    new_text: &str,
+) -> std::result::Result<String, CodeToolResult> {
+    if end_line + 1 < start_line {
+        return Err(tool_err_json(
+            "invalid_range",
+            "end_line must be >= start_line - 1",
+        ));
+    }
+    let uses_crlf = current.contains("\r\n");
+    let eol = if uses_crlf { "\r\n" } else { "\n" };
+    let had_trailing_newline = current.ends_with('\n');
+
+    let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+    let line_count = lines.len();
+
+    let is_insert = end_line + 1 == start_line;
+    if is_insert {
+        if start_line > line_count + 1 {
+            return Err(tool_err_json(
+                "invalid_range",
+                &format!("file has {line_count} lines; insert start_line must be <= {}", line_count + 1),
+            ));
+        }
+        let insert_idx = start_line - 1;
+        let replacement: Vec<String> = split_replacement_lines(new_text);
+        lines.splice(insert_idx..insert_idx, replacement);
+    } else {
+        if start_line > line_count || end_line > line_count {
+            return Err(tool_err_json(
+                "invalid_range",
+                &format!("file has {line_count} lines; adjust start_line..end_line"),
+            ));
+        }
+        let replacement: Vec<String> = split_replacement_lines(new_text);
+        lines.splice((start_line - 1)..end_line, replacement);
+    }
+
+    let mut out = lines.join(eol);
+    if !lines.is_empty() && (had_trailing_newline || new_text.ends_with('\n')) {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
+fn split_replacement_lines(new_text: &str) -> Vec<String> {
+    if new_text.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = new_text.strip_suffix("\r\n").or_else(|| new_text.strip_suffix('\n')).unwrap_or(new_text);
+    trimmed
+        .split('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s).to_owned())
+        .collect()
+}
+
+fn build_diff_preview(
+    rel_path: &str,
+    old_text: &str,
+    new_text: &str,
+    start_line: usize,
+    end_line: usize,
+    create: bool,
+) -> String {
+    let mut preview = if create {
+        format!("+++ {rel_path} (new file)\n")
+    } else {
+        format!("--- {rel_path}\n+++ {rel_path} (lines {start_line}..{end_line})\n")
+    };
+    if !create {
+        let old_lines: Vec<&str> = old_text.lines().collect();
+        if start_line >= 1 && end_line >= start_line && end_line <= old_lines.len() {
+            for line in &old_lines[(start_line - 1)..end_line] {
+                preview.push_str("- ");
+                preview.push_str(line);
+                preview.push('\n');
+            }
+        }
+    }
+    for line in new_text.lines() {
+        preview.push_str("+ ");
+        preview.push_str(line);
+        preview.push('\n');
+    }
+    clip_utf8_bytes(&preview, MAX_DIFF_PREVIEW_CHARS)
+}
+
+fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_owned();
+    out.push_str("...[truncated]");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct TestAudit(Mutex<Vec<Value>>);
+
+    impl TestAudit {
+        fn new() -> Self {
+            Self(Mutex::new(Vec::new()))
+        }
+    }
+
+    impl AgentAuditSink for TestAudit {
+        fn record_event(&self, payload: Value) -> sovereign_types::Result<u64> {
+            let mut guard = self.0.lock().unwrap();
+            guard.push(payload);
+            Ok(guard.len() as u64)
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "sovereign_code_tools_{label}_{}",
+                Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn code_edit_requires_end_line_unless_whole_file_or_create() {
+        let tmp = TempDirGuard::new("missing_end_line");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let approvals = Arc::new(ApprovalHub::new());
+        let audit = TestAudit::new();
+        let cancel = CancelSignal::new();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut session_reads = SessionReads::new();
+        let mut ctx = CodeToolExecCtx {
+            repo_root: &repo,
+            deny_roots: &[],
+            approvals: &approvals,
+            audit: &audit,
+            cancel: &cancel,
+            tx: &tx,
+            session_id: "s1",
+            turn_id: "t1",
+            owner_user_id: None,
+            approval_timeout: Duration::from_secs(5),
+            session_reads: &mut session_reads,
+        };
+
+        let read_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "r1".into(),
+                name: "code_read".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+            },
+        )
+        .await;
+        assert!(read_res.ok);
+
+        let err_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "e1".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "src/lib.rs",
+                    "start_line": 1,
+                    "new_text": "pub fn v() -> i32 { 2 }"
+                }),
+            },
+        )
+        .await;
+        assert!(!err_res.ok);
+        assert!(err_res.output.contains("invalid_args"));
+        assert!(err_res.output.contains("end_line is required"));
+        assert_eq!(approvals.pending_count(), 0);
+
+        let combo_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "e2".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "src/new.rs",
+                    "new_text": "pub fn n() {}\n",
+                    "create": true,
+                    "whole_file": true
+                }),
+            },
+        )
+        .await;
+        assert!(!combo_res.ok);
+        assert!(combo_res.output.contains("invalid_args"));
+        assert!(combo_res.output.contains("cannot combine create=true with whole_file=true"));
+    }
+
+    #[tokio::test]
+    async fn code_edit_whole_file_enforces_line_limit_stale_read_and_applies_full_diff() {
+        let tmp = TempDirGuard::new("whole_file");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let small = repo.join("src/lib.rs");
+        fs::write(&small, "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n").unwrap();
+
+        let big_body = (1..=201)
+            .map(|i| format!("pub fn f{i}() -> i32 {{ {i} }}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(repo.join("src/big.rs"), big_body).unwrap();
+
+        let approvals = Arc::new(ApprovalHub::new());
+        let audit = TestAudit::new();
+        let cancel = CancelSignal::new();
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut session_reads = SessionReads::new();
+
+        // Stale-read guard must still apply to whole_file=true before read.
+        let mut ctx = CodeToolExecCtx {
+            repo_root: &repo,
+            deny_roots: &[],
+            approvals: &approvals,
+            audit: &audit,
+            cancel: &cancel,
+            tx: &tx,
+            session_id: "s2",
+            turn_id: "t2",
+            owner_user_id: None,
+            approval_timeout: Duration::from_secs(5),
+            session_reads: &mut session_reads,
+        };
+        let unread_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "wf_unread".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "src/lib.rs",
+                    "whole_file": true,
+                    "new_text": "pub fn a() -> i32 { 10 }\n"
+                }),
+            },
+        )
+        .await;
+        assert!(!unread_res.ok);
+        assert!(unread_res.output.contains("stale_read"));
+
+        // >200 lines must be rejected cleanly.
+        assert!(
+            execute_code_tool(
+                &mut ctx,
+                &ToolCall {
+                    id: "r_big".into(),
+                    name: "code_read".into(),
+                    arguments: json!({ "path": "src/big.rs" }),
+                },
+            )
+            .await
+            .ok
+        );
+        let big_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "wf_big".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "src/big.rs",
+                    "whole_file": true,
+                    "new_text": "fn x() {}\n"
+                }),
+            },
+        )
+        .await;
+        assert!(!big_res.ok);
+        assert!(big_res.output.contains("whole_file=true is limited to files <= 200 lines"));
+
+        // Read small file, approve whole_file=true edit, verify preview + edited contents.
+        assert!(
+            execute_code_tool(
+                &mut ctx,
+                &ToolCall {
+                    id: "r_small".into(),
+                    name: "code_read".into(),
+                    arguments: json!({ "path": "src/lib.rs" }),
+                },
+            )
+            .await
+            .ok
+        );
+
+        let approvals_bg = Arc::clone(&approvals);
+        let (preview_tx, preview_rx) = tokio::sync::oneshot::channel();
+        let watcher = tokio::spawn(async move {
+            let mut captured = None;
+            while let Some(ev) = rx.recv().await {
+                if let CodeEvent::ApprovalRequired {
+                    approval_id,
+                    preview,
+                    ..
+                } = ev
+                {
+                    captured = Some(preview);
+                    approvals_bg.resolve(&approval_id, true).unwrap();
+                    break;
+                }
+            }
+            let _ = preview_tx.send(captured);
+        });
+
+        let ok_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "wf_ok".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "src/lib.rs",
+                    "whole_file": true,
+                    "new_text": "pub fn a() -> i32 { 10 }\npub fn b() -> i32 { 20 }\n"
+                }),
+            },
+        )
+        .await;
+        assert!(ok_res.ok, "expected whole_file edit ok, got: {}", ok_res.output);
+        let _ = watcher.await;
+        let preview = preview_rx.await.unwrap().expect("approval preview captured");
+        assert_eq!(preview["start_line"], 1);
+        assert_eq!(preview["end_line"], 2);
+        let diff = preview["diff_preview"].as_str().unwrap_or("");
+        assert!(diff.contains("- pub fn a() -> i32 { 1 }"));
+        assert!(diff.contains("+ pub fn a() -> i32 { 10 }"));
+        assert_eq!(
+            fs::read_to_string(&small).unwrap(),
+            "pub fn a() -> i32 { 10 }\npub fn b() -> i32 { 20 }\n"
+        );
+
+        // summarize_code_tool_args includes whole_file without new_text.
+        let summary = summarize_code_tool_args(
+            "code_edit",
+            &json!({ "path": "src/lib.rs", "whole_file": true, "new_text": "SECRET" }),
+        );
+        assert_eq!(summary["whole_file"], true);
+        assert!(summary.get("new_text").is_none());
+    }
+}

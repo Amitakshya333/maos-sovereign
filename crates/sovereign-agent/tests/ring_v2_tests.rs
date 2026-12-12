@@ -900,3 +900,32 @@ async fn model_override_and_enable_thinking_streams_thinking_events() {
     let done = events.iter().find(|e| e.event == "done").expect("done");
     assert_eq!(done.data["status"], json!("completed"));
 }
+
+#[tokio::test]
+async fn ask_agent_planned_before_taint_still_requires_safe_approval_once_tainted() {
+    let taint = vec![sovereign_agent::ring::Taint {
+        level: sovereign_agent::ring::TaintLevel::Content,
+        source: sovereign_agent::ring::TaintSource::Email,
+        source_ref: "msg1".to_owned(),
+        step_id: "s1".to_owned(),
+    }];
+    assert_eq!(
+        sovereign_agent::ring::tier_for_recipe_step(
+            sovereign_agent::ring::Effect::Meta,
+            "ask_agent",
+            None,
+            &taint,
+            false
+        ),
+        sovereign_agent::ring::Tier::Safe
+    );
+    assert!(
+        sovereign_agent::ring::policy::validate_replanned_step(
+            sovereign_agent::ring::Effect::Meta,
+            "check_back",
+            None,
+            &taint
+        )
+        .is_err()
+    );
+}

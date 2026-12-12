@@ -132,7 +132,21 @@ export function useRingRun() {
           cursor = await streamRunEvents(run_id, cursor, onEvent, ctrl.signal);
           const cur = streamsRef.current.get(key);
           if (ctrl.signal.aborted || !cur || cur.subToken !== mySub) return;
-          if (count === 0 && emptyMsg && activeKeyRef.current === key) setOpError(emptyMsg);
+          if (count === 0 && emptyMsg && activeKeyRef.current === key) {
+            setOpError(emptyMsg);
+            return;
+          }
+          const cached = cacheRef.current.get(key);
+          if (cached && cached.terminal === null && !cached.interrupted && !emptyMsg) {
+            const snap = await getRun(run_id).catch(() => null);
+            if (snap && snap.run.status === 'interrupted') {
+              setState((prev) => ({ ...prev, interrupted: true }));
+            } else if (!snap || !TERMINAL_RING_STATUSES.includes(snap.run.status)) {
+              if (activeKeyRef.current === key) {
+                setOpError('Event stream ended before completion.');
+              }
+            }
+          }
           return;
         } catch (err) {
           const cur = streamsRef.current.get(key);

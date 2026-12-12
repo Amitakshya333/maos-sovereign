@@ -344,13 +344,49 @@ fn calamine_cell_to_cell(data: &calamine::Data) -> Cell {
     }
 }
 
+fn preflight_xlsx_zip_bomb(bytes: &[u8]) -> Result<()> {
+    const MAX_XLSX_ENTRIES: usize = 2048;
+    const MIN_XLSX_UNCOMPRESSED_FLOOR: u64 = 32 * 1024 * 1024;
+    const MAX_XLSX_UNCOMPRESSED_CEIL: u64 = 128 * 1024 * 1024;
+    let cursor = Cursor::new(bytes);
+    let mut zip = zip::ZipArchive::new(cursor)
+        .map_err(|e| SovereignError::InvalidInput(format!("not a readable xlsx: {e}")))?;
+    if zip.len() > MAX_XLSX_ENTRIES {
+        return Err(SovereignError::InvalidInput(format!(
+            "xlsx archive has {} entries (max {MAX_XLSX_ENTRIES})",
+            zip.len()
+        )));
+    }
+    let limit = (bytes.len() as u64)
+        .saturating_mul(50)
+        .clamp(MIN_XLSX_UNCOMPRESSED_FLOOR, MAX_XLSX_UNCOMPRESSED_CEIL);
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i).map_err(|e| {
+            SovereignError::InvalidInput(format!("invalid xlsx zip entry: {e}"))
+        })?;
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > limit {
+            return Err(SovereignError::InvalidInput(format!(
+                "xlsx uncompressed payload exceeds {limit}-byte decompression limit"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn extract_xlsx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec<Table>)> {
+    preflight_xlsx_zip_bomb(bytes)?;
     let cursor = Cursor::new(bytes);
     let mut workbook: calamine::Xlsx<_> = calamine::open_workbook_from_rs(cursor)
         .map_err(|e| SovereignError::InvalidInput(format!("not a readable xlsx: {e}")))?;
     let mut pages = Vec::new();
     let mut tables = Vec::new();
     for (sheet_idx, sheet_name) in workbook.sheet_names().into_iter().enumerate() {
+        if budget.rows_left == 0 {
+            budget.truncated = true;
+            break;
+        }
         let range = workbook
             .worksheet_range(&sheet_name)
             .map_err(|e| SovereignError::InvalidInput(format!("unreadable sheet: {e}")))?;
@@ -365,15 +401,20 @@ fn extract_xlsx(bytes: &[u8], budget: &mut Budget) -> Result<(Vec<PageText>, Vec
                 .collect(),
             None => Vec::new(),
         };
-        let mut table_rows: Vec<Vec<Cell>> = rows_iter
-            .map(|cells| cells.iter().map(calamine_cell_to_cell).collect())
-            .collect();
-        for row in &table_rows {
-            for cell in row {
+        let row_cap = budget.rows_left as usize;
+        let mut table_rows: Vec<Vec<Cell>> = Vec::new();
+        for cells in rows_iter {
+            if table_rows.len() >= row_cap {
+                budget.truncated = true;
+                break;
+            }
+            let row: Vec<Cell> = cells.iter().map(calamine_cell_to_cell).collect();
+            for cell in &row {
                 if let Cell::Text(s) = cell {
                     let _ = budget.take_text(s);
                 }
             }
+            table_rows.push(row);
         }
         let allowed = budget.take_rows(table_rows.len());
         table_rows.truncate(allowed);
@@ -718,7 +759,7 @@ impl IngestPipeline {
         let dir = TempWorkDir::new("ring_extract_pdf")?;
         let path = spill_to_temp_file(bytes, file_name, &dir)?;
         let render_dir = dir.path().join("render");
-        let pdf_pages = pdf.extract_pages(&path, 20, &render_dir)?;
+        let pdf_pages = pdf.extract_pages_capped(&path, 20, Some(limits.max_pages), &render_dir)?;
         let mut pages = Vec::new();
         for (i, page) in pdf_pages.iter().enumerate() {
             if i as u32 >= limits.max_pages {
@@ -759,6 +800,7 @@ impl IngestPipeline {
         })?;
         let dir = TempWorkDir::new("ring_extract_img")?;
         let path = spill_to_temp_file(bytes, file_name, &dir)?;
+        crate::pipeline::check_image_safety(&path)?;
         Ok(ocr.extract_text(&path)?.full_text)
     }
 }

@@ -157,3 +157,61 @@ async fn scheduler_shutdown_stops_polling() {
     assert!(!drop.join("done").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn drop_scheduler_preserves_each_sources_scope_and_clearance() {
+    let root = fresh_dir("multi_drop_acl");
+    let drop_a = root.join("drop_a");
+    let drop_b = root.join("drop_b");
+    let share = root.join("share");
+    std::fs::create_dir_all(&drop_a).unwrap();
+    std::fs::create_dir_all(&drop_b).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(drop_a.join("a.csv"), test_csv()).unwrap();
+    std::fs::write(drop_b.join("b.csv"), test_csv()).unwrap();
+
+    let cfg = vault_config(&root, drop_a.clone(), share, 30);
+    let db = VaultDb::open(&cfg.raw_db).unwrap();
+    let audit = Arc::new(AuditStore::open(&root.join("audit-data")).unwrap());
+    let sink = DaemonAuditSink(Arc::clone(&audit));
+    let admin = Caller::workstation_admin();
+
+    db.insert_source(
+        &admin,
+        &NewSource {
+            source_id: "src_drop_a".to_owned(),
+            kind: "drop_folder".to_owned(),
+            location: drop_a.to_string_lossy().into_owned(),
+            scope: "plant_a".to_owned(),
+            labels: Vec::new(),
+            clearance: "internal".to_owned(),
+            retention_days: 90,
+        },
+    )
+    .unwrap();
+    db.insert_source(
+        &admin,
+        &NewSource {
+            source_id: "src_drop_b".to_owned(),
+            kind: "drop_folder".to_owned(),
+            location: drop_b.to_string_lossy().into_owned(),
+            scope: "plant_b".to_owned(),
+            labels: Vec::new(),
+            clearance: "restricted".to_owned(),
+            retention_days: 90,
+        },
+    )
+    .unwrap();
+
+    let report = run_vault_maintenance_once(&db, &cfg, Some(&sink), false).unwrap();
+    assert_eq!(report.drop_dirs_polled, 2);
+    assert_eq!(report.drop_ingested, 2);
+
+    let plant_a_caller = Caller::new("usr_a", vec!["plant_a".to_owned()], vec!["internal".to_owned()]);
+    let plant_b_restricted = Caller::new("usr_b", vec!["plant_b".to_owned()], vec!["restricted".to_owned()]);
+    assert_eq!(db.count_series(&plant_a_caller, "src_drop_a").unwrap(), 2);
+    assert_eq!(db.count_series(&plant_a_caller, "src_drop_b").unwrap(), 0);
+    assert_eq!(db.count_series(&plant_b_restricted, "src_drop_b").unwrap(), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

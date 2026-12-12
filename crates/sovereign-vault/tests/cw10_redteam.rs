@@ -179,3 +179,57 @@ fn redteam_zero_canary_bytes_all_fixtures() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn insert_note_rejects_overwrite_or_downgrade_of_restricted_note() {
+    let root = fresh_dir("note_overwrite");
+    let (db, _audit) = open_db_audit(&root);
+    let mfg_admin = admin();
+    let mfg_member = sovereign_vault::Caller::new(
+        "usr_mfg_low",
+        vec!["manufacturing".to_owned()],
+        vec!["internal".to_owned()],
+    );
+    db.insert_note(
+        &mfg_admin,
+        &sovereign_vault::NewNote {
+            path: "shared/report.md".into(),
+            title: "Restricted Report".into(),
+            note_kind: "topic".into(),
+            date: None,
+            sha256: "aaa".into(),
+            tags: vec![],
+            anomaly_count: 1,
+        },
+        &sovereign_vault::DocAccess::new("manufacturing", vec![], "restricted").unwrap(),
+    )
+    .expect("admin inserts restricted note");
+
+    let err = db
+        .insert_note(
+            &mfg_member,
+            &sovereign_vault::NewNote {
+                path: "shared/report.md".into(),
+                title: "Downgraded Title".into(),
+                note_kind: "topic".into(),
+                date: None,
+                sha256: "bbb".into(),
+                tags: vec![],
+                anomaly_count: 0,
+            },
+            &sovereign_vault::DocAccess::new("manufacturing", vec![], "internal").unwrap(),
+        )
+        .expect_err("lower-clearance caller must not overwrite restricted note");
+    assert!(matches!(err, sovereign_types::SovereignError::PolicyDenied(_)));
+
+    assert!(db
+        .get_note_as(&mfg_member, "shared/report.md")
+        .unwrap()
+        .is_none());
+    let still_restricted = db
+        .get_note_as(&mfg_admin, "shared/report.md")
+        .unwrap()
+        .expect("admin note must still exist");
+    assert_eq!(still_restricted.title, "Restricted Report");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -63,8 +63,9 @@ export const StatusBar: React.FC = () => {
           <strong>Host</strong>
           <span>{targetHost}</span>
         </span>
-        <span className="status-hint">Alt+1..9 Views</span>
-        <span className="status-hint">Ctrl+J Drawer</span>
+        <span className="status-divider" aria-hidden="true" />
+        <span className="status-hint tabular">Alt+1..9 Views</span>
+        <span className="status-hint tabular">Ctrl+J Drawer</span>
       </div>
     </footer>
   );

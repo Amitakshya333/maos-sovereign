@@ -118,6 +118,14 @@ pub struct SovereignConfig {
     pub runtime_context_size: u32,
     pub ring: RingConfig,
     pub vault: VaultConfig,
+    pub code: CodeConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CodeConfig {
+    pub enabled: bool,
+    pub repo_root: Option<PathBuf>,
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +184,15 @@ struct RawConfig {
     ring: RawRing,
     #[serde(default)]
     vault: RawVault,
+    #[serde(default)]
+    code: RawCode,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCode {
+    enabled: Option<bool>,
+    repo_root: Option<String>,
+    context_window: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -617,7 +634,15 @@ impl SovereignConfig {
             .iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .map(IpCidr::parse)
+            .map(|raw_cidr| {
+                let parsed = IpCidr::parse(raw_cidr)?;
+                if parsed.prefix == 0 {
+                    return Err(SovereignError::InvalidInput(format!(
+                        "refusing wildcard CIDR '{raw_cidr}' in [server].lan_allowed_cidrs"
+                    )));
+                }
+                Ok(parsed)
+            })
             .collect::<Result<Vec<_>>>()?;
         let bots_dir = resolve_resource_dir(
             &base_dir,
@@ -662,6 +687,11 @@ impl SovereignConfig {
 
         let ring = parse_and_validate_ring(&raw.ring, &base_dir, exe_dir, &data_dir)?;
         let vault = parse_vault_config(&raw.vault, &data_dir)?;
+        let code = CodeConfig {
+            enabled: raw.code.enabled.unwrap_or(false),
+            repo_root: resolve_optional(&base_dir, raw.code.repo_root.as_deref()),
+            context_window: raw.code.context_window,
+        };
         let mut protected_paths = vec![
             data_dir.clone(),
             web_gui_dist.clone(),
@@ -733,6 +763,7 @@ impl SovereignConfig {
             runtime_context_size: raw.runtime.context_size.unwrap_or(8192),
             ring,
             vault,
+            code,
         })
     }
 
@@ -1589,6 +1620,74 @@ mod tests {
             let err = SovereignConfig::load_with_env(Some(&cfg_bad), None, None, None).unwrap_err();
             assert!(matches!(err, SovereignError::InvalidInput(_)));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lan_allowed_cidrs_rejects_wildcard_zero_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_lan_cidr_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        for cidr in ["0.0.0.0/0", "::/0"] {
+            let cfg = dir.join("lan_bad.toml");
+            std::fs::write(
+                &cfg,
+                format!(
+                    "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nlan_allowed_cidrs = [\"{cidr}\"]\n"
+                ),
+            )
+            .unwrap();
+            let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+            assert!(
+                err.to_string().contains("wildcard CIDR"),
+                "expected wildcard rejection for {cidr}, got: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_config_defaults_and_parses_without_breaking_existing_configs() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_code_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let ws = dir.join("workspace");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let cfg_omitted = dir.join("omitted.toml");
+        std::fs::write(
+            &cfg_omitted,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded_omitted =
+            SovereignConfig::load_with_env(Some(&cfg_omitted), None, None, None).unwrap();
+        assert!(!loaded_omitted.code.enabled);
+        assert!(loaded_omitted.code.repo_root.is_none());
+        assert!(loaded_omitted.code.context_window.is_none());
+
+        let cfg_present = dir.join("code.toml");
+        std::fs::write(
+            &cfg_present,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n[code]\nenabled = true\nrepo_root = \"./workspace/repo\"\ncontext_window = 16384\n",
+        )
+        .unwrap();
+        let loaded_present =
+            SovereignConfig::load_with_env(Some(&cfg_present), None, None, None).unwrap();
+        assert!(loaded_present.code.enabled);
+        assert_eq!(
+            loaded_present.code.repo_root.as_deref(),
+            Some(ws.join("repo").as_path())
+        );
+        assert_eq!(loaded_present.code.context_window, Some(16384));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

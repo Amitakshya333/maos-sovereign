@@ -186,6 +186,7 @@ pub struct AgentRunConfig {
     pub model_id: Option<String>,
     pub enable_thinking: bool,
     pub caller: Option<AgentCaller>,
+    pub history: Vec<ChatMessage>,
 }
 
 impl AgentRunConfig {
@@ -202,6 +203,7 @@ impl AgentRunConfig {
             model_id: None,
             enable_thinking: false,
             caller: None,
+            history: Vec::new(),
         }
     }
 }
@@ -235,17 +237,50 @@ pub fn estimate_conversation_tokens(messages: &[ChatMessage]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-/// Enforce `budget_tokens` across `messages`, preserving `System` and initial `User` messages,
-/// compacting/dropping the oldest tool outputs first with visible truncation markers, and
-/// keeping `(Assistant, Tool...)` turn pairing valid for Jinja tool templates.
+/// Enforce `budget_tokens` across `messages`, preserving `System` (`messages[0]`) and the
+/// latest `User` prompt (plus its trailing turns when fitting), compacting/dropping the oldest
+/// turns first with visible truncation markers, and keeping `(Assistant, Tool...)` turn pairing
+/// valid for Jinja tool templates.
 pub fn fit_messages_to_budget(messages: &[ChatMessage], budget_tokens: usize) -> Vec<ChatMessage> {
     let mut kept = messages.to_vec();
     if estimate_conversation_tokens(&kept) <= budget_tokens {
         return kept;
     }
 
-    // Phase 1: Compact oldest Tool outputs in earlier turns before dropping turn groups.
-    let mut groups = turn_groups(&kept);
+    // Anchor at the latest `User` message (for single-turn runs `anchor == 1`; for multi-turn
+    // sessions `anchor` is the active turn's prompt so older turns drain before recent context).
+    let mut anchor_idx = kept
+        .iter()
+        .rposition(|m| m.role == ChatRole::User)
+        .unwrap_or(1)
+        .max(1)
+        .min(kept.len());
+
+    // Phase 0 (multi-turn sessions): Drop oldest pre-anchor `(User, Assistant, ...)` turns first
+    // while keeping `messages[0]` (System) and the active `anchor_idx` turn intact.
+    let mut added_omitted_note = false;
+    while estimate_conversation_tokens(&kept) > budget_tokens && anchor_idx > 1 {
+        let mut drop_end = 2usize.min(anchor_idx);
+        while drop_end < anchor_idx && kept[drop_end].role != ChatRole::User {
+            drop_end += 1;
+        }
+        kept.drain(1..drop_end);
+        anchor_idx = anchor_idx.saturating_sub(drop_end - 1);
+        if !added_omitted_note
+            && anchor_idx < kept.len()
+            && kept[anchor_idx].role == ChatRole::User
+            && !kept[anchor_idx].content.contains(OMITTED_TURN_NOTE)
+        {
+            kept[anchor_idx].content.push_str(OMITTED_TURN_NOTE);
+            added_omitted_note = true;
+        }
+    }
+    if estimate_conversation_tokens(&kept) <= budget_tokens {
+        return kept;
+    }
+
+    // Phase 1: Compact oldest Tool outputs after `anchor_idx` before dropping turn groups.
+    let mut groups = turn_groups_after(&kept, anchor_idx);
     if groups.len() > 1 {
         for &(start, end) in &groups[..groups.len() - 1] {
             for idx in start..end {
@@ -261,17 +296,19 @@ pub fn fit_messages_to_budget(messages: &[ChatMessage], budget_tokens: usize) ->
         }
     }
 
-    // Phase 2: Drop oldest completed `(Assistant, Tool...)` turn groups first.
-    let mut added_omitted_note = false;
+    // Phase 2: Drop oldest completed `(Assistant, Tool...)` turn groups after `anchor_idx`.
     while estimate_conversation_tokens(&kept) > budget_tokens {
-        groups = turn_groups(&kept);
+        groups = turn_groups_after(&kept, anchor_idx);
         if groups.len() <= 1 {
             break;
         }
         let (start, end) = groups[0];
         kept.drain(start..end);
-        if !added_omitted_note && kept.len() > 1 && !kept[1].content.contains(OMITTED_TURN_NOTE) {
-            kept[1].content.push_str(OMITTED_TURN_NOTE);
+        if !added_omitted_note
+            && anchor_idx < kept.len()
+            && !kept[anchor_idx].content.contains(OMITTED_TURN_NOTE)
+        {
+            kept[anchor_idx].content.push_str(OMITTED_TURN_NOTE);
             added_omitted_note = true;
         }
     }
@@ -280,7 +317,7 @@ pub fn fit_messages_to_budget(messages: &[ChatMessage], budget_tokens: usize) ->
     while estimate_conversation_tokens(&kept) > budget_tokens {
         let mut longest_idx = None;
         let mut longest_len = 96usize;
-        for (idx, msg) in kept.iter().enumerate().skip(2) {
+        for (idx, msg) in kept.iter().enumerate().skip(anchor_idx + 1) {
             if msg.role == ChatRole::Tool && msg.content.len() > longest_len {
                 longest_len = msg.content.len();
                 longest_idx = Some(idx);
@@ -300,17 +337,17 @@ pub fn fit_messages_to_budget(messages: &[ChatMessage], budget_tokens: usize) ->
     }
 
     if estimate_conversation_tokens(&kept) > budget_tokens
-        && kept.len() > 1
-        && kept[1].content.len() > 128
+        && anchor_idx < kept.len()
+        && kept[anchor_idx].content.len() > 128
     {
         let excess_tokens = estimate_conversation_tokens(&kept).saturating_sub(budget_tokens);
-        let next_cap = kept[1]
+        let next_cap = kept[anchor_idx]
             .content
             .len()
             .saturating_sub((excess_tokens * 3).max(64))
             .max(128);
-        kept[1].content = clip_utf8_marker(
-            &kept[1].content,
+        kept[anchor_idx].content = clip_utf8_marker(
+            &kept[anchor_idx].content,
             next_cap,
             "\n... [prompt clipped to fit context budget]",
         );
@@ -319,9 +356,9 @@ pub fn fit_messages_to_budget(messages: &[ChatMessage], budget_tokens: usize) ->
     kept
 }
 
-fn turn_groups(messages: &[ChatMessage]) -> Vec<(usize, usize)> {
+fn turn_groups_after(messages: &[ChatMessage], anchor_idx: usize) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
-    let mut idx = 2usize;
+    let mut idx = anchor_idx + 1;
     while idx < messages.len() {
         let start = idx;
         idx += 1;
@@ -483,22 +520,32 @@ pub async fn run_agent_loop(
         )
     });
 
-    let mut messages = vec![
-        ChatMessage {
-            role: ChatRole::System,
-            content: build_system_prompt(&config.persona, has_doc_tools),
-            tool_call_id: None,
-            tool_calls: Vec::new(),
-            images: Vec::new(),
-        },
-        ChatMessage {
-            role: ChatRole::User,
-            content: user_text,
-            tool_call_id: None,
-            tool_calls: Vec::new(),
-            images: image_urls,
-        },
-    ];
+    let mut messages = vec![ChatMessage {
+        role: ChatRole::System,
+        content: build_system_prompt(&config.persona, has_doc_tools),
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        images: Vec::new(),
+    }];
+    for prev in &config.history {
+        if matches!(prev.role, ChatRole::User | ChatRole::Assistant) && !prev.content.trim().is_empty()
+        {
+            messages.push(ChatMessage {
+                role: prev.role,
+                content: prev.content.clone(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            });
+        }
+    }
+    messages.push(ChatMessage {
+        role: ChatRole::User,
+        content: user_text,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        images: image_urls,
+    });
 
     let schema_tokens = estimate_tool_definitions_tokens(&tool_defs);
     let max_resp_tokens = config.max_response_tokens.max(128);
@@ -515,6 +562,7 @@ pub async fn run_agent_loop(
     let mut kb_nudge_used = false;
     let mut deliverable_nudges: u8 = 0;
     let mut malformed_tool_retry_used = false;
+    let mut empty_response_retry_used = false;
 
     for step in 1..=max_steps {
         if cancel.is_cancelled() {
@@ -525,6 +573,7 @@ pub async fn run_agent_loop(
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
         let (think_tx, mut think_rx) = mpsc::unbounded_channel::<String>();
         let stream_out = event_tx.clone();
+        let allow_thinking = config.enable_thinking;
         let forwarder = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -538,23 +587,27 @@ pub async fn run_agent_loop(
                     },
                     maybe_think = think_rx.recv() => {
                         if let Some(delta) = maybe_think {
-                            if stream_out.send(AgentEvent::Thinking { delta }).is_err() {
+                            if allow_thinking
+                                && stream_out.send(AgentEvent::Thinking { delta }).is_err()
+                            {
                                 break;
                             }
                         }
                     }
                 }
             }
-            while let Ok(delta) = think_rx.try_recv() {
-                if stream_out.send(AgentEvent::Thinking { delta }).is_err() {
-                    break;
+            if allow_thinking {
+                while let Ok(delta) = think_rx.try_recv() {
+                    if stream_out.send(AgentEvent::Thinking { delta }).is_err() {
+                        break;
+                    }
                 }
             }
         });
 
         let opts = CompletionOptions {
             max_tokens: Some(max_resp_tokens),
-            temperature: Some(0.0),
+            temperature: Some(0.2),
             tools: tool_defs.clone(),
             enable_thinking: Some(config.enable_thinking),
             ..CompletionOptions::default()
@@ -625,6 +678,17 @@ pub async fn run_agent_loop(
         if resp.tool_calls.is_empty() {
             let summary = resp.content.trim().to_owned();
             if summary.is_empty() {
+                if !empty_response_retry_used && step < max_steps {
+                    empty_response_retry_used = true;
+                    messages.push(ChatMessage {
+                        role: ChatRole::User,
+                        content: "Please provide a direct response or invoke the needed tool to answer the previous request.".to_owned(),
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                        images: Vec::new(),
+                    });
+                    continue;
+                }
                 let message = "model returned an empty response with no tool calls".to_owned();
                 let _ = record_audit(
                     &audit,
@@ -665,7 +729,7 @@ pub async fn run_agent_loop(
                 });
                 messages.push(ChatMessage {
                     role: ChatRole::User,
-                    content: "Discard any ungrounded answer. You MUST invoke the `kb_search` tool right now with JSON arguments (e.g. ```json\n{\"name\":\"kb_search\",\"arguments\":{\"query\":\"<search query>\",\"limit\":8}}\n```) before answering.".to_owned(),
+                    content: "Discard any ungrounded answer. Invoke the `kb_search` tool directly now via tool call before answering.".to_owned(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),

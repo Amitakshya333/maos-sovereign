@@ -100,11 +100,19 @@ impl ArtifactRegistry {
     }
 
     /// Register an artifact file located inside `<data_dir>/artifacts` and persist `index.json`.
-    pub fn register(
+    pub fn register(&self, artifact: Artifact, assigned_id: Option<String>) -> Result<Artifact> {
+        self.register_for_owner(artifact, assigned_id, None)
+    }
+
+    pub fn register_for_owner(
         &self,
         mut artifact: Artifact,
         assigned_id: Option<String>,
+        owner_user_id: Option<&str>,
     ) -> Result<Artifact> {
+        if let Some(owner) = owner_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            artifact.owner_user_id = Some(owner.to_owned());
+        }
         let target = PathBuf::from(&artifact.path);
         let canon_target = fs::canonicalize(&target).map_err(|e| {
             SovereignError::Io(format!(
@@ -159,6 +167,26 @@ impl ArtifactRegistry {
 
     /// Look up artifact metadata + bytes strictly by ID (never accepts raw client paths).
     pub fn get_bytes(&self, id: &str) -> Result<Option<LoadedArtifact>> {
+        self.get_bytes_inner(id, None, true)
+    }
+
+    /// Look up artifact bytes visible to `user_id` (or all artifacts for `is_admin`).
+    /// Unowned legacy artifacts (`owner_user_id: None`) remain admin-only.
+    pub fn get_bytes_for_caller(
+        &self,
+        id: &str,
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<Option<LoadedArtifact>> {
+        self.get_bytes_inner(id, Some(user_id), is_admin)
+    }
+
+    fn get_bytes_inner(
+        &self,
+        id: &str,
+        caller_user_id: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Option<LoadedArtifact>> {
         let clean_id = id.trim();
         if clean_id.is_empty()
             || clean_id.contains('/')
@@ -178,6 +206,13 @@ impl ArtifactRegistry {
         let Some(metadata) = record else {
             return Ok(None);
         };
+        if !is_admin {
+            let allowed = caller_user_id
+                .is_some_and(|uid| metadata.owner_user_id.as_deref() == Some(uid));
+            if !allowed {
+                return Ok(None);
+            }
+        }
 
         let rel = metadata
             .path
@@ -204,6 +239,18 @@ impl ArtifactRegistry {
         self.inner
             .lock()
             .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn list_for_caller(&self, user_id: &str, is_admin: bool) -> Vec<Artifact> {
+        self.inner
+            .lock()
+            .map(|g| {
+                g.values()
+                    .filter(|a| is_admin || a.owner_user_id.as_deref() == Some(user_id))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -289,6 +336,7 @@ mod tests {
                 kind: ArtifactKind::Text,
                 path: out_path.to_string_lossy().into_owned(),
                 sha256: "abc123".to_owned(),
+                owner_user_id: None,
             },
             Some(art_id.clone()),
         )
@@ -322,6 +370,7 @@ mod tests {
                 kind: ArtifactKind::Text,
                 path: path1.to_string_lossy().into_owned(),
                 sha256: "111".to_owned(),
+                owner_user_id: None,
             },
             Some(id1.clone()),
         )
@@ -339,6 +388,7 @@ mod tests {
                     kind: ArtifactKind::Text,
                     path: path2.to_string_lossy().into_owned(),
                     sha256: "222".to_owned(),
+                    owner_user_id: None,
                 },
                 Some(id2.clone()),
             )

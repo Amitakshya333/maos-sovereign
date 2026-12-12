@@ -1,4 +1,4 @@
-use crate::server::AppState;
+use crate::server::{parse_approval_edits, AppState};
 use crate::services::{agent_caller_from_caller, workstation_user_id};
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
@@ -15,10 +15,10 @@ use serde_json::{json, Value};
 use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, now_utc_rfc3339,
-    upsert_memory, AutoApprove, CreateMemoryV2Input, CreateRoutineInput, InsertTelemetryInput,
-    JournalKind, PatchRoutineInput, Plan, RingError, RingEvent, RingRuntime, RoutineMissedPolicy,
-    RoutineOverlapPolicy, RoutineRunLocation, RunMode, RunRow, RunStatus, StartRun,
-    ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
+    upsert_memory, AutoApprove, CreateMemoryV2Input, CreateRoutineInput, DecisionExtras,
+    InsertTelemetryInput, JournalKind, PatchRoutineInput, Plan, RingError, RingEvent, RingInboxRow,
+    RingRuntime, RoutineMissedPolicy, RoutineOverlapPolicy, RoutineRunLocation, RunMode, RunRow,
+    RunStatus, StartRun, ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
 };
 use sovereign_kb::vault::Caller;
 use std::convert::Infallible;
@@ -74,6 +74,8 @@ pub fn coworker_router(state: AppState) -> Router<AppState> {
         )
         .route("/threads/{thread_id}/files", get(get_thread_files))
         .route("/threads/{thread_id}/close", post(post_thread_close))
+        .route("/inbox", get(get_inbox))
+        .route("/inbox/{item_id}/resolve", post(post_inbox_resolve))
         .layer(middleware::from_fn_with_state(state, require_ring_enabled))
 }
 
@@ -1655,6 +1657,232 @@ async fn delete_contact_route(
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
         Err(e) => ring_err_response(e),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxQuery {
+    #[serde(default)]
+    tab: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxResolveBody {
+    action: String,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    edits: Option<Value>,
+}
+
+fn inbox_row_to_json(row: &RingInboxRow) -> Value {
+    let ref_val = serde_json::from_str::<Value>(&row.ref_json).unwrap_or_else(|_| json!({}));
+    json!({
+        "item_id": row.item_id,
+        "tab": row.tab,
+        "source": row.source,
+        "thread_id": row.thread_id,
+        "run_id": row.run_id,
+        "routine_id": row.routine_id,
+        "card_id": row.card_id,
+        "title": row.title,
+        "summary": row.summary,
+        "ref_json": ref_val,
+        "read_at": row.read_at,
+        "resolved_at": row.resolved_at,
+        "created_at": row.created_at,
+    })
+}
+
+async fn get_inbox(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<InboxQuery>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let tab = query
+        .tab
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(t) = tab {
+        if !matches!(t, "needs_you" | "fyi" | "done") {
+            return ring_err_response(RingError::invalid_input(format!("invalid inbox tab '{t}'")));
+        }
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let user_id = caller.user_id.clone();
+    let items = match ring.store.list_inbox(&user_id, tab, limit) {
+        Ok(rows) => rows.iter().map(inbox_row_to_json).collect::<Vec<_>>(),
+        Err(e) => return ring_err_response(e),
+    };
+    let (needs_you, fyi, done) = match ring.store.count_inbox_tabs(&user_id) {
+        Ok(c) => c,
+        Err(e) => return ring_err_response(e),
+    };
+    Json(json!({
+        "items": items,
+        "counts": {
+            "needs_you": needs_you,
+            "fyi": fyi,
+            "done": done,
+        },
+    }))
+    .into_response()
+}
+
+async fn post_inbox_resolve(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(item_id): AxumPath<String>,
+    body: Result<Json<InboxResolveBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match body {
+        Ok(v) => v,
+        Err(e) => {
+            return ring_err_response(RingError::invalid_input(format!("invalid json body: {e}")));
+        }
+    };
+    let action = body.action.trim();
+    if !matches!(
+        action,
+        "approve_once" | "approve_always" | "deny" | "answer" | "dismiss"
+    ) {
+        return ring_err_response(RingError::invalid_input(format!(
+            "invalid inbox action '{action}'"
+        )));
+    }
+    let item = match ring.store.get_inbox_item(&item_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return ring_err_response(RingError::not_found(
+                "not_found",
+                format!("inbox item '{item_id}' not found"),
+            ));
+        }
+        Err(e) => return ring_err_response(e),
+    };
+    if item.user_id != caller.user_id && !caller.is_admin() {
+        return ring_err_response(RingError::policy_denied(
+            "inbox item belongs to another user",
+        ));
+    }
+
+    let mut ref_obj = serde_json::from_str::<Value>(&item.ref_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let card = match item.card_id.as_deref() {
+        Some(cid) => match ring.store.get_card(cid) {
+            Ok(c) => c,
+            Err(e) => return ring_err_response(e),
+        },
+        None => None,
+    };
+    let card_payload = card
+        .as_ref()
+        .and_then(|c| serde_json::from_str::<Value>(&c.payload_json).ok());
+    let is_strict = ref_obj
+        .get("tier")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| t == "strict")
+        || ref_obj
+            .get("preview")
+            .and_then(|p| p.get("kind"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|k| k == "email")
+        || card_payload.as_ref().is_some_and(|p| {
+            p.get("tier").and_then(|v| v.as_str()) == Some("strict")
+                || p.pointer("/preview/kind").and_then(|v| v.as_str()) == Some("email")
+                || p.get("tool").and_then(|v| v.as_str()) == Some("email_send")
+        });
+    if action == "approve_always" && is_strict {
+        return ring_err_response(RingError::policy_denied(
+            "always_allow is not allowed on strict actions",
+        ));
+    }
+
+    let mut card_status = if action == "deny" {
+        "denied".to_owned()
+    } else {
+        "resolved".to_owned()
+    };
+
+    if let Some(ref c) = card {
+        if c.status == "expired" || c.status == "inactive" {
+            card_status = c.status.clone();
+        } else if c.status == "pending" {
+            let approval_id = c
+                .approval_id
+                .as_deref()
+                .or_else(|| ref_obj.get("approval_id").and_then(|v| v.as_str()));
+            if let Some(aid) = approval_id {
+                if let Some(edits_val) = body.edits.clone() {
+                    let parsed = match parse_approval_edits(Some(edits_val)) {
+                        Ok(edits) => edits,
+                        Err(e) => return ring_err_response(RingError::invalid_input(e)),
+                    };
+                    ring.set_decision_extras(
+                        aid,
+                        DecisionExtras {
+                            edits: parsed,
+                            exclude_ops: Vec::new(),
+                        },
+                    );
+                }
+                let allow = matches!(action, "approve_once" | "approve_always");
+                let _ = state.approvals.resolve(aid, allow);
+            }
+            let resolution_json = json!({
+                "action": action,
+                "answer": body.answer,
+                "edits": body.edits,
+            })
+            .to_string();
+            let _ = ring
+                .store
+                .update_card_status(&c.card_id, &card_status, Some(&resolution_json));
+        } else {
+            card_status = c.status.clone();
+        }
+    }
+
+    ref_obj.insert("card_status".into(), Value::String(card_status.clone()));
+    ref_obj.insert("resolution".into(), Value::String(action.to_owned()));
+    if let Some(ref ans) = body.answer {
+        ref_obj.insert("answer".into(), Value::String(ans.clone()));
+    }
+    if let Some(ref ed) = body.edits {
+        ref_obj.insert("edits".into(), ed.clone());
+    }
+    let updated_ref = Value::Object(ref_obj).to_string();
+    let updated = match ring
+        .store
+        .resolve_inbox_item(&item.item_id, "done", &updated_ref)
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return ring_err_response(RingError::not_found(
+                "not_found",
+                format!("inbox item '{}' not found", item.item_id),
+            ));
+        }
+        Err(e) => return ring_err_response(e),
+    };
+    Json(json!({
+        "item": inbox_row_to_json(&updated),
+        "card_status": card_status,
+    }))
+    .into_response()
 }
 
 fn run_stage_from_row_and_events(row: &RunRow, events: &[RingEvent]) -> Value {

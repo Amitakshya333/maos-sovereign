@@ -31,6 +31,21 @@ pub trait PdfExtractor: Send + Sync {
         sparse_threshold: usize,
         render_dir: &Path,
     ) -> Result<Vec<PdfPageContent>>;
+
+    /// Extract up to `max_pages` pages without rasterizing pages past the cap.
+    fn extract_pages_capped(
+        &self,
+        pdf_path: &Path,
+        sparse_threshold: usize,
+        max_pages: Option<u32>,
+        render_dir: &Path,
+    ) -> Result<Vec<PdfPageContent>> {
+        let mut pages = self.extract_pages(pdf_path, sparse_threshold, render_dir)?;
+        if let Some(cap) = max_pages {
+            pages.truncate(cap as usize);
+        }
+        Ok(pages)
+    }
 }
 
 /// PDF extractor backed by dynamically loaded `pdfium.dll` / `libpdfium.so`.
@@ -95,11 +110,12 @@ impl PdfiumExtractor {
     }
 }
 
-impl PdfExtractor for PdfiumExtractor {
-    fn extract_pages(
+impl PdfiumExtractor {
+    fn extract_pages_inner(
         &self,
         pdf_path: &Path,
         sparse_threshold: usize,
+        max_pages: Option<u32>,
         render_dir: &Path,
     ) -> Result<Vec<PdfPageContent>> {
         if !pdf_path.is_file() {
@@ -114,10 +130,12 @@ impl PdfExtractor for PdfiumExtractor {
             SovereignError::Io(format!("failed to load PDF {}: {e:?}", pdf_path.display()))
         })?;
 
+        let total_pages = doc.pages().len() as usize;
+        let cap = max_pages.map(|c| c as usize).unwrap_or(total_pages).min(total_pages);
         let render_config = PdfRenderConfig::new().set_target_width(self.render_target_width);
-        let mut pages_out = Vec::with_capacity(doc.pages().len() as usize);
+        let mut pages_out = Vec::with_capacity(cap);
 
-        for (idx, page) in doc.pages().iter().enumerate() {
+        for (idx, page) in doc.pages().iter().take(cap).enumerate() {
             let page_number = u32::try_from(idx + 1)
                 .map_err(|_| SovereignError::Internal("PDF page index overflow".into()))?;
 
@@ -166,5 +184,26 @@ impl PdfExtractor for PdfiumExtractor {
         }
 
         Ok(pages_out)
+    }
+}
+
+impl PdfExtractor for PdfiumExtractor {
+    fn extract_pages(
+        &self,
+        pdf_path: &Path,
+        sparse_threshold: usize,
+        render_dir: &Path,
+    ) -> Result<Vec<PdfPageContent>> {
+        self.extract_pages_inner(pdf_path, sparse_threshold, None, render_dir)
+    }
+
+    fn extract_pages_capped(
+        &self,
+        pdf_path: &Path,
+        sparse_threshold: usize,
+        max_pages: Option<u32>,
+        render_dir: &Path,
+    ) -> Result<Vec<PdfPageContent>> {
+        self.extract_pages_inner(pdf_path, sparse_threshold, max_pages, render_dir)
     }
 }

@@ -2306,6 +2306,7 @@ impl TuiState {
                         kind: mapped_kind,
                         path,
                         sha256,
+                        owner_user_id: None,
                     });
                 }
             }

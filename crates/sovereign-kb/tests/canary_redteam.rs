@@ -186,3 +186,83 @@ fn vector_search_is_caller_filtered_before_scoring() {
         .expect("search");
     assert_eq!(visible.len(), 3);
 }
+
+#[test]
+fn duplicate_content_in_different_scopes_does_not_overwrite() {
+    let kb = SqliteKbStore::open_in_memory().expect("open kb");
+    let shared_doc = KbDocInput {
+        title: "Shared Memo".into(),
+        source_path: "fixtures/memo.md".into(),
+        text: "Quarterly calibration schedule unchanged.".into(),
+        page: None,
+        requires_review: false,
+    };
+    let adm = Caller::workstation_admin();
+    let mfg_id = kb
+        .ingest_text_as(
+            &adm,
+            &shared_doc,
+            &DocAccess::new("manufacturing", vec![], "internal").unwrap(),
+        )
+        .expect("mfg ingest");
+    let ops_id = kb
+        .ingest_text_as(
+            &adm,
+            &shared_doc,
+            &DocAccess::new("ops", vec![], "internal").unwrap(),
+        )
+        .expect("ops ingest");
+    assert_ne!(mfg_id, ops_id);
+    assert_eq!(
+        kb.search_as(&scope_member(), "calibration", 10)
+            .expect("mfg search")
+            .len(),
+        1
+    );
+    assert_eq!(
+        kb.search_as(&outsider(), "calibration", 10)
+            .expect("ops search")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn tier4_neighbor_tag_fallback_is_caller_filtered() {
+    let kb = SqliteKbStore::open_in_memory().expect("open kb");
+    let adm = Caller::workstation_admin();
+    // Secret ops restricted note mentions TAG-SEC1 alongside neighbor SOP-99999.
+    kb.ingest_text_as(
+        &adm,
+        &KbDocInput {
+            title: "Restricted Links".into(),
+            source_path: "fixtures/secret.md".into(),
+            text: "Asset TAG-SEC1 links to SOP-99999 during outage.".into(),
+            page: None,
+            requires_review: false,
+        },
+        &DocAccess::new("ops", vec![], "restricted").unwrap(),
+    )
+    .expect("secret ingest");
+    // Unprivileged ops document contains SOP-99999 (unfiltered neighbor expansion would surface it).
+    kb.ingest_text_as(
+        &adm,
+        &KbDocInput {
+            title: "Public Ops Log".into(),
+            source_path: "fixtures/public_ops.md".into(),
+            text: "Standard procedure SOP-99999 verified normal.".into(),
+            page: None,
+            requires_review: false,
+        },
+        &DocAccess::new("ops", vec![], "internal").unwrap(),
+    )
+    .expect("public ingest");
+
+    let hits = kb
+        .search_as(&outsider(), "TAG-SEC1", 10)
+        .expect("search");
+    assert!(
+        hits.is_empty(),
+        "tier-4 neighbor expansion must not leak restricted graph neighbor SOP-99999: {hits:?}"
+    );
+}

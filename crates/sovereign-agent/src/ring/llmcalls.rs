@@ -19,8 +19,8 @@ const PLAN_MAX_TOKENS: u32 = 400;
 const SLOTS_MAX_TOKENS: u32 = 300;
 const ARGS_MAX_TOKENS: u32 = 700;
 const ARGS_LONG_MAX_TOKENS: u32 = 1200;
-const REPORT_MAX_TOKENS: u32 = 500;
-const PROSE_MAX_TOKENS: u32 = 500;
+const REPORT_MAX_TOKENS: u32 = 900;
+const PROSE_MAX_TOKENS: u32 = 1500;
 const RETRY_MAX_TOKENS_CAP: u32 = 2048;
 const MAX_HANDLES_PER_CALL: usize = 120;
 
@@ -30,7 +30,7 @@ const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from 
 const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
 const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, real virtual root prefixes listed below (for example downloads:/notes.txt), and context. Never write placeholder text or angle brackets. Return JSON matching the schema.";
 const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
-const SYSTEM_PROSE: &str = "Write a concise, grounded response using only the facts and tool results provided. Never invent file names, numbers, or actions that did not occur. Never output internal flags or phrases such as 'requires_review' or 'It requires review'.";
+const SYSTEM_PROSE: &str = "Answer directly and thoroughly in your specialist role using only the conversation, facts, and tool results provided. When no tool or fact outputs are present (general advisory or direct Q&A), give a complete, clear answer and stay honest about unavailable live data. When tool or fact outputs ARE present, ground every figure strictly in them. Never invent file names, numbers, or actions that did not occur. Never output internal flags or phrases such as 'requires_review' or 'It requires review'.";
 const SYSTEM_EXTRACT: &str = "Extract each requested field verbatim from the document text. For each field return JSON {\"value\": ..., \"quote\": ...} where 'quote' is an exact verbatim substring copied from the text with exact punctuation (or null if absent) and 'value' is ONLY the plain scalar datum from that quote (e.g. {\"value\": 495.5, \"quote\": \"Amount: 495.50\"} or {\"value\": \"Acme Corp\", \"quote\": \"Vendor: Acme Corp\"}). Return both null if absent. Never invent, compute, or write expressions.";
 
 struct ConstrainedSpec<'a> {
@@ -1459,7 +1459,7 @@ pub async fn call_child_report_with_budget(
         "required": ["summary", "findings", "remaining"],
         "additionalProperties": false,
         "properties": {
-            "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 1500 },
             "findings": {
                 "type": "array",
                 "maxItems": 8,
@@ -1516,9 +1516,9 @@ fn validate_child_report(val: &Value) -> RingResult<AgentReport> {
         .get("summary")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RingError::invalid_input("report missing 'summary'"))?;
-    if summary.trim().is_empty() || summary.chars().count() > 600 {
+    if summary.trim().is_empty() || summary.chars().count() > 1500 {
         return Err(RingError::invalid_input(
-            "report summary must be 1..=600 chars",
+            "report summary must be 1..=1500 chars",
         ));
     }
     let findings_arr = obj
@@ -1902,4 +1902,39 @@ fn clip_extract_text_4000(text: &str) -> String {
     let head: String = chars[..3000].iter().collect();
     let tail: String = chars[chars.len() - 1000..].iter().collect();
     format!("{head}\n...\n{tail}")
+}
+
+#[cfg(test)]
+mod prose_report_tests {
+    use super::*;
+
+    fn report_value(summary_len: usize) -> Value {
+        json!({
+            "summary": "x".repeat(summary_len),
+            "findings": [{ "claim": "c", "source": "s" }],
+            "remaining": []
+        })
+    }
+
+    #[test]
+    fn child_report_accepts_up_to_1500_char_summary() {
+        assert!(validate_child_report(&report_value(600)).is_ok());
+        assert!(validate_child_report(&report_value(1500)).is_ok());
+    }
+
+    #[test]
+    fn child_report_rejects_overlong_and_empty_summary() {
+        assert!(validate_child_report(&report_value(1501)).is_err());
+        let mut empty = report_value(10);
+        empty["summary"] = Value::String("   ".to_owned());
+        assert!(validate_child_report(&empty).is_err());
+    }
+
+    #[test]
+    fn prose_budget_allows_thorough_direct_answers() {
+        const {
+            assert!(PROSE_MAX_TOKENS >= 1500);
+            assert!(REPORT_MAX_TOKENS >= 900);
+        }
+    }
 }

@@ -1082,3 +1082,53 @@ async fn ingest_rejects_oversized_text_file_over_10_mib() {
         "byte limit should trigger before UTF-8 validation: {msg}"
     );
 }
+
+#[test]
+fn extract_rejects_xlsx_zip_bomb_and_huge_image_dimensions() {
+    use sovereign_ingest::extract::ExtractLimits;
+    use std::io::Write;
+
+    // 1. Construct a tiny .xlsx zip containing a 40 MiB all-zero entry (> 32 MiB preflight limit).
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..40 {
+            zw.write_all(&chunk).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let pipeline = IngestPipeline::new();
+    let err = pipeline
+        .extract_document(&zip_buf.into_inner(), "bomb.xlsx", &ExtractLimits::default())
+        .expect_err("zip bomb xlsx must be rejected before workbook allocation");
+    assert!(
+        err.to_string().contains("decompression limit"),
+        "unexpected zip bomb error: {err}"
+    );
+
+    // 2. Construct a valid PNG header claiming 30000 x 30000 pixels (without allocating pixel buffer).
+    let mut png = Vec::from([
+        137, 80, 78, 71, 13, 10, 26, 10, // PNG signature
+        0, 0, 0, 13, // IHDR length
+        b'I', b'H', b'D', b'R', // IHDR
+    ]);
+    png.extend_from_slice(&30_000u32.to_be_bytes());
+    png.extend_from_slice(&30_000u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth/color/comp/filter/interlace
+    png.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC; dimension header read runs first
+
+    let ocr = Arc::new(FakeOcrEngine::with_default("ignored"));
+    let img_pipeline = IngestPipeline::new().with_ocr(ocr);
+    let img_err = img_pipeline
+        .extract_document(&png, "huge.png", &ExtractLimits::default())
+        .expect_err("oversized image dimensions must fail preflight");
+    let img_msg = img_err.to_string();
+    assert!(
+        img_msg.contains("safety limit") || img_msg.contains("dimensions"),
+        "unexpected image cap error: {img_msg}"
+    );
+}

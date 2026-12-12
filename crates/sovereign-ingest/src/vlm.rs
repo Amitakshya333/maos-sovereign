@@ -152,6 +152,7 @@ pub async fn tile_and_describe_drawing(
     vision: &dyn VisionClient,
     prompt: Option<&str>,
 ) -> Result<VlmTileFacts> {
+    crate::pipeline::check_image_safety(image_path)?;
     let img = image::open(image_path).map_err(|e| {
         SovereignError::Io(format!(
             "failed to open drawing image {}: {e}",

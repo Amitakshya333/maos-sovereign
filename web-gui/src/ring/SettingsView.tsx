@@ -4,11 +4,11 @@
 import React, { useEffect, useState } from 'react';
 import { fetchAudit, fetchModels, loadModel, verifyAudit } from '../api/client';
 import type { AuditEvent, ConfiguredModelInfo } from '../types';
+import { CheckIcon } from '../components/icons';
 import { useTheme } from '../components/ThemeContext';
 import { useDisplayPrefs } from './displayPrefs';
 import {
   confirmDiscoveryDomain,
-  exportVaultScope,
   getDiscoveryStatus,
   listVaultSources,
   runVaultDigest,
@@ -110,8 +110,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [discovery, setDiscovery] = useState<DiscoveryStatusResponse | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [auditVerified, setAuditVerified] = useState<boolean | null>(null);
+  const [verifyingAudit, setVerifyingAudit] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
-  const [exportDest, setExportDest] = useState('vault/exports/operations');
 
   useEffect(() => {
     void Promise.all([
@@ -368,28 +368,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
               {renderSettingRow(
                 'External Markdown export',
-                'Export a cleared scope folder inside vault/exports.',
-                <div className="cw-mem-row-actions">
-                  <input
-                    type="text"
-                    value={exportDest}
-                    onChange={(e) => setExportDest(e.target.value)}
-                    aria-label="Export folder"
-                  />
-                  <button
-                    type="button"
-                    className="cw-btn"
-                    onClick={() =>
-                      void exportVaultScope('operations', exportDest)
-                        .then((r) => setStatusNote(`Exported ${r.exported_files} notes.`))
-                        .catch((err: unknown) =>
-                          setStatusNote(err instanceof Error ? err.message : 'Export blocked.'),
-                        )
-                    }
-                  >
-                    Export
-                  </button>
-                </div>,
+                'Confined scope export to Markdown files is disabled on this daemon.',
+                <span className="cw-inbox-badge">Disabled on daemon</span>,
               )}
             </div>
           )}
@@ -432,18 +412,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   className="cw-btn"
-                  onClick={() =>
-                    void verifyAudit().then((r) => {
-                      setAuditVerified(r.ok);
-                      setStatusNote(
-                        r.ok
-                          ? `Audit chain intact (${r.checked_events} entries checked).`
-                          : 'Audit mismatch detected.',
-                      );
-                    })
-                  }
+                  disabled={verifyingAudit}
+                  onClick={() => {
+                    if (verifyingAudit) return;
+                    setVerifyingAudit(true);
+                    void verifyAudit()
+                      .then((r) => {
+                        setAuditVerified(r.ok);
+                        setStatusNote(
+                          r.ok
+                            ? `Audit chain intact (${r.checked_events} entries checked).`
+                            : 'Audit mismatch detected.',
+                        );
+                      })
+                      .catch((err: unknown) => {
+                        setStatusNote(err instanceof Error ? err.message : 'Audit verification failed.');
+                      })
+                      .finally(() => setVerifyingAudit(false));
+                  }}
                 >
-                  {auditVerified ? 'Verified ✓' : 'Verify chain'}
+                  {verifyingAudit ? (
+                    'Verifying…'
+                  ) : auditVerified ? (
+                    <>
+                      Verified <CheckIcon size={13} className="ring-ic" />
+                    </>
+                  ) : (
+                    'Verify chain'
+                  )}
                 </button>,
               )}
             </div>

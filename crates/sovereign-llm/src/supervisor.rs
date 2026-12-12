@@ -82,6 +82,11 @@ impl LlamaServerSupervisor {
 
     /// Build exact §3 CLI flags for `llama-server`.
     pub fn build_llama_args(&self, model: &ModelEntry, port: u16) -> Vec<String> {
+        let context_window = if model.role == ModelRole::Code {
+            self.config.code_context_window
+        } else {
+            self.config.context_size
+        };
         let mut args = vec![
             "--host".to_owned(),
             "127.0.0.1".to_owned(),
@@ -95,7 +100,7 @@ impl LlamaServerSupervisor {
             "-ngl".to_owned(),
             self.config.gpu_layers.to_string(),
             "-c".to_owned(),
-            self.config.context_size.to_string(),
+            context_window.to_string(),
             "-m".to_owned(),
             model.model_path.to_string_lossy().into_owned(),
             "--alias".to_owned(),

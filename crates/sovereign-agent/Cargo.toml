@@ -21,10 +21,10 @@ zip = "2.2"
 sovereign-types.workspace = true
 sovereign-llm = { path = "../sovereign-llm" }
 sovereign-safety = { path = "../sovereign-safety" }
+sovereign-sandbox = { path = "../sovereign-sandbox" }
 dirs = "7.0.0"
 
 [dev-dependencies]
 sha2.workspace = true
 sovereign-kb = { path = "../sovereign-kb" }
 sovereign-office = { path = "../sovereign-office" }
-sovereign-sandbox = { path = "../sovereign-sandbox" }

@@ -32,8 +32,14 @@ pub fn router() -> Router<AppState> {
         .route("/vault/sources", get(list_sources).post(create_source))
         .route("/vault/sources/{id}", axum::routing::delete(delete_source))
         .route("/discovery/status", get(discovery_status))
-        .route("/discovery/profile", post(discovery_profile))
-        .route("/discovery/draft", post(discovery_draft))
+        .route(
+            "/discovery/profile",
+            post(discovery_profile).layer(middleware::from_fn(require_vault_admin)),
+        )
+        .route(
+            "/discovery/draft",
+            post(discovery_draft).layer(middleware::from_fn(require_vault_admin)),
+        )
         .route(
             "/discovery/confirm",
             post(discovery_confirm).layer(middleware::from_fn(require_vault_admin)),
@@ -281,6 +287,7 @@ async fn discovery_status(
         );
     };
     let domain_file = state.config.vault.domain_file.clone();
+    let is_admin = caller.is_admin();
     let res = tokio::task::spawn_blocking(move || {
         let domain = match load_domain(&domain_file) {
             Ok(domain) => domain,
@@ -297,11 +304,12 @@ async fn discovery_status(
         Ok(Ok((domain, sources_profiled))) => {
             let has_domain = state.config.vault.domain_file.is_file();
             let confirmed = domain.as_ref().is_some_and(|d| d.confirmed);
+            let visible_domain = if is_admin { domain } else { None };
             Json(serde_json::json!({
                 "has_domain": has_domain,
                 "confirmed": confirmed,
                 "sources_profiled": sources_profiled,
-                "domain": domain,
+                "domain": visible_domain,
             }))
             .into_response()
         }
@@ -424,6 +432,12 @@ async fn discovery_draft(
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable: vault disabled",
+        );
+    };
+    let Ok(_draft_guard) = state.discovery_draft_lock.try_lock() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "conflict: discovery draft generation already in progress",
         );
     };
     let gpu = match state.gpu.clone() {

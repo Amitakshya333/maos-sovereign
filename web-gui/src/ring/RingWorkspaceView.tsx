@@ -12,7 +12,9 @@ import { downloadArtifact, fetchNetmon } from '../api/client';
 import { ComposerModelControls } from '../components/ComposerModelControls';
 import {
   AtSignIcon,
+  CheckIcon,
   ChevronDownIcon,
+  CloseIcon,
   ChevronRightIcon,
   FilterIcon,
   PanelRightIcon,
@@ -1228,9 +1230,9 @@ export function RingWorkspaceView() {
   const replyMd = state.reply?.text_md ?? state.done?.summary ?? '';
   const hasCurrentTurn = state.run_id !== null || state.prompt !== '';
   const elapsedMs = runStartMs ? Math.max(0, nowMs - runStartMs) : 0;
-  const showDelayedLoading = active && !replyMd && !state.live_text && elapsedMs >= 400 && elapsedMs < 750;
-  const showActivityRow = active && (elapsedMs >= 750 || Boolean(state.live_text));
-  const showElapsedTimer = active && elapsedMs >= 5000;
+  const showDelayedLoading = active && !replyMd && !state.live_text && elapsedMs < 400;
+  const showActivityRow = active;
+  const showElapsedTimer = active && elapsedMs >= 1000;
 
   const citationItems = useMemo(() => {
     const out: Array<{ name: string; id?: string; vpath?: string }> = [];
@@ -1426,7 +1428,7 @@ export function RingWorkspaceView() {
                 title="Show coworkers"
                 onClick={() => setContactsCollapsed(false)}
               >
-                ›
+                <ChevronRightIcon size={16} />
               </button>
             )}
             <div className="cw-header-coworker-chip">
@@ -1470,7 +1472,7 @@ export function RingWorkspaceView() {
                         hideThread(t.thread_id);
                       }}
                     >
-                      ×
+                      <CloseIcon size={13} />
                     </button>
                   </div>
                 );
@@ -1783,6 +1785,12 @@ export function RingWorkspaceView() {
                       ))}
                   </div>
 
+                  {state.live_draft && !state.live_verified && (
+                    <div>
+                      <span className="cw-pill-muted">Draft — checking figures…</span>
+                    </div>
+                  )}
+
                   {/* Primary Assistant Bubble (flat, no border in dark mode, 300ms stream fade) */}
                   {(replyMd || (active && state.live_text)) && (
                     <div className="cw-bubble-bot cw-stream-fade">
@@ -1899,7 +1907,9 @@ export function RingWorkspaceView() {
                         onClick={() => setStepsExpanded((v) => !v)}
                         data-testid="steps-pill"
                       >
-                        <span aria-hidden="true">{stepsExpanded ? '▾' : '▸'}</span>
+                        <span aria-hidden="true" className={`cw-steps-chev${stepsExpanded ? ' open' : ''}`}>
+                          <ChevronDownIcon size={14} />
+                        </span>
                         <span>
                           Steps · {plainSteps.length} step{plainSteps.length === 1 ? '' : 's'}
                           {state.memory_changes.length > 0
@@ -1920,7 +1930,7 @@ export function RingWorkspaceView() {
                             {plainSteps.map((s) => (
                               <li key={s.step_id} className="cw-worked-step">
                                 <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>
-                                  {s.ok ? '✓' : '✕'}
+                                  {s.ok ? <CheckIcon size={13} /> : <CloseIcon size={13} />}
                                 </span>
                                 <span>{s.label}</span>
                                 {!s.ok && (
@@ -2042,7 +2052,7 @@ export function RingWorkspaceView() {
               title="Dismiss"
               onClick={() => setToast(null)}
             >
-              ×
+              <CloseIcon size={14} />
             </button>
           </div>
         )}
@@ -2087,7 +2097,7 @@ export function RingWorkspaceView() {
                     title="Remove attachment"
                     onClick={() => setAttachments((prev) => prev.filter((x) => x !== p))}
                   >
-                    ×
+                    <CloseIcon size={12} />
                   </button>
                 </span>
               ))}
@@ -2591,7 +2601,7 @@ export function RingWorkspaceView() {
                   </div>
                 </section>
 
-                {/* Knows card (Instructions › · Memories n saved › · Skills ›) */}
+                {/* Knows card (Instructions > · Memories n saved > · Skills >) */}
                 <section className="cw-ctx-card">
                   <div className="cw-ctx-title">Knows</div>
                   <div className="cw-settings-link-list">
@@ -2726,21 +2736,28 @@ export function RingWorkspaceView() {
                           type="button"
                           className="cw-btn cw-btn-danger"
                           onClick={() => {
-                            void clearMemoryV2('coworker', activeCoworker.id, coworkerMemIds).then((res) => {
-                              setCoworkerMemIds([]);
-                              setClearMemConfirm(false);
-                              setSettingsNotice(
-                                `Cleared ${res.cleared} memories from ${activeCoworker.name}.`,
-                              );
-                              if (res.journal_id) {
-                                setToast({
-                                  id: res.journal_id,
-                                  text: `Cleared ${res.cleared} memories from ${activeCoworker.name}`,
-                                  journalId: res.journal_id,
-                                  threadId: selectedThreadId,
-                                });
-                              }
-                            });
+                            void clearMemoryV2('coworker', activeCoworker.id, coworkerMemIds)
+                              .then((res) => {
+                                setCoworkerMemIds([]);
+                                setClearMemConfirm(false);
+                                setSettingsNotice(
+                                  `Cleared ${res.cleared} memories from ${activeCoworker.name}.`,
+                                );
+                                if (res.journal_id) {
+                                  setToast({
+                                    id: res.journal_id,
+                                    text: `Cleared ${res.cleared} memories from ${activeCoworker.name}`,
+                                    journalId: res.journal_id,
+                                    threadId: selectedThreadId,
+                                  });
+                                }
+                              })
+                              .catch((err: unknown) => {
+                                setClearMemConfirm(false);
+                                setSettingsNotice(
+                                  err instanceof Error ? err.message : 'Could not clear memory.',
+                                );
+                              });
                           }}
                         >
                           Clear {coworkerMemIds.length} memories from {activeCoworker.name}

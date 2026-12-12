@@ -1,7 +1,7 @@
 // DESIGN.md D5 Inbox ("Threads" board) + CONTRACTS.md 5.5 & A8 cards.
 // Zero industry words; non-blocking handoff composer; strict email cards never show "Always".
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, SendArrowIcon } from '../components/icons';
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, PaperclipIcon, RefreshIcon, SendArrowIcon } from '../components/icons';
 import { useSession } from '../api/sessionStore';
 import { getApprovalButtonModel, resolveCardLifecycleStatus } from './ApprovalCard';
 import { CoworkerAvatar } from './CoworkerAvatar';
@@ -128,7 +128,10 @@ function InboxApprovalCard({
           <div className="cw-inbox-email-meta">
             <span>To: {email.to.join(', ')}</span>
             {email.attachments.length > 0 && (
-              <span> · {email.attachments[0].name}</span>
+              <span className="cw-inbox-attach">
+                {' '}
+                · <PaperclipIcon size={12} /> {email.attachments[0].name}
+              </span>
             )}
           </div>
           {editingEmail ? (
@@ -397,7 +400,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
     return (
       <div key={item.item_id} className="cw-inbox-row" data-testid={`inbox-row-${item.item_id}`}>
         <span className={`cw-inbox-glyph cw-glyph-${kind}`} aria-hidden="true">
-          {kind === 'done' ? <CheckIcon size={14} /> : kind === 'waiting' ? <ClockIcon size={14} /> : '◔'}
+          {kind === 'done' ? <CheckIcon size={14} /> : kind === 'waiting' ? <ClockIcon size={14} /> : <RefreshIcon size={14} />}
         </span>
         <CoworkerAvatar
           name={cw.name}
@@ -512,7 +515,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
         )}
 
         {/* Daily brief (instant local summary, llm_used: false — editable in place + Ask about this) */}
-        {brief && brief.sections.length > 0 && (
+        {brief && (
           <section className="cw-brief-card" data-testid="inbox-brief">
             <div className="cw-brief-head-row">
               <button
@@ -595,18 +598,24 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
               </div>
             )}
             {briefOpen && !briefEditing && (
-              <div className="cw-brief-grid">
-                {brief.sections.map((sec) => (
-                  <div key={sec.title} className="cw-brief-sec">
-                    <div className="cw-section-label">{sec.title}</div>
-                    <ul className="cw-brief-list">
-                      {sec.bullets.map((b, i) => (
-                        <li key={i}>{b.text}</li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </div>
+              brief.sections.length > 0 ? (
+                <div className="cw-brief-grid">
+                  {brief.sections.map((sec) => (
+                    <div key={sec.title} className="cw-brief-sec">
+                      <div className="cw-section-label">{sec.title}</div>
+                      <ul className="cw-brief-list">
+                        {sec.bullets.map((b, i) => (
+                          <li key={i}>{b.text}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="cw-inbox-hero-sub">
+                  No brief highlights recorded for {brief.date} yet.
+                </p>
+              )
             )}
           </section>
         )}

@@ -1,5 +1,5 @@
 // DESIGN.md D4: Coworker "ring token" avatar — rounded square, soft radial gradient
-// across 16 palette swatches, inner hairline ring (pulses when working),
+// across 16 palette swatches, clean 1px inner border (pulses when working),
 // 5 crisp role glyphs or 2-letter monogram fallback, and list badges.
 import React from 'react';
 import type { AvatarGlyph } from './ringTypes';
@@ -56,9 +56,9 @@ export function normalizeSwatch(color?: string): AvatarSwatch {
 }
 
 function GlyphSvg({ glyph, size }: { glyph: AvatarGlyph; size: number }) {
-  const stroke = size >= 44 ? 1.9 : 2.1;
+  const stroke = 1.5;
   if (glyph === 'analyst') {
-    // ▲ calm geometric delta / chart glyph
+    // delta / chart glyph
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <polygon points="12 5 20 19 4 19" />
@@ -66,7 +66,7 @@ function GlyphSvg({ glyph, size }: { glyph: AvatarGlyph; size: number }) {
     );
   }
   if (glyph === 'monitor') {
-    // ◉ radar ring target glyph
+    // mode / target glyph
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} aria-hidden="true">
         <circle cx="12" cy="12" r="8" />
@@ -75,7 +75,7 @@ function GlyphSvg({ glyph, size }: { glyph: AvatarGlyph; size: number }) {
     );
   }
   if (glyph === 'writer') {
-    // ✎ nib / pen glyph
+    // pen glyph
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M12 19l7-7 3 3-7 7-3-3z" />
@@ -84,7 +84,7 @@ function GlyphSvg({ glyph, size }: { glyph: AvatarGlyph; size: number }) {
     );
   }
   if (glyph === 'librarian') {
-    // ❏ layered stack glyph
+    // stack glyph
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <rect x="7" y="4" width="13" height="13" rx="2.5" />
@@ -92,7 +92,7 @@ function GlyphSvg({ glyph, size }: { glyph: AvatarGlyph; size: number }) {
       </svg>
     );
   }
-  // specialist ✦ 4-point spark glyph
+  // specialist glyph
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z" />

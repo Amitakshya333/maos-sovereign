@@ -9,6 +9,8 @@ import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
 import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
+import { getCodeConfig } from './code/codeClient';
+import { CodeView } from './code/CodeView';
 import { CompanyVaultView } from './ring/CompanyVaultView';
 import { CreateCoworkerView } from './ring/CreateCoworkerView';
 import { InboxView } from './ring/InboxView';
@@ -50,7 +52,15 @@ export function App() {
   // after the daemon confirms Ring is enabled.
   const [ringOn, setRingOn] = useState<boolean>(false);
   const [ringChecked, setRingChecked] = useState<boolean>(false);
-  const navItems = useMemo(() => (ringOn ? VIEW_NAV_ITEMS : VIEW_NAV_ITEMS.filter((v) => v.id !== 'ring')), [ringOn]);
+  const [codeOn, setCodeOn] = useState<boolean>(false);
+  const [codeChecked, setCodeChecked] = useState<boolean>(false);
+  const navItems = useMemo(
+    () =>
+      VIEW_NAV_ITEMS.filter(
+        (v) => (v.id !== 'ring' || ringOn) && (v.id !== 'code' || codeOn),
+      ),
+    [ringOn, codeOn],
+  );
   const navIds = useMemo<readonly ActiveView[]>(() => navItems.map((v) => v.id), [navItems]);
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
@@ -91,17 +101,27 @@ export function App() {
   useEffect(() => {
     if (authNeeded) return;
     let cancelled = false;
-    getRingConfig()
-      .then((cfg) => {
-        if (cancelled) return;
-        setRingOn(cfg !== null);
-        setRingChecked(true);
-      })
-      .catch(() => {
-        if (!cancelled) setRingChecked(true);
-      });
+    let retryTimer: number | null = null;
+    const probeRing = (attempt: number) => {
+      getRingConfig()
+        .then((cfg) => {
+          if (cancelled) return;
+          setRingOn(cfg !== null);
+          setRingChecked(true);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (attempt < 2) {
+            retryTimer = window.setTimeout(() => probeRing(attempt + 1), 1500);
+          } else {
+            setRingChecked(true);
+          }
+        });
+    };
+    probeRing(0);
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
   }, [authNeeded]);
 
@@ -112,6 +132,42 @@ export function App() {
       selectView('chat');
     }
   }, [ringChecked, ringOn, activeView, selectView]);
+
+  // Same probe pattern as Ring: Code stays hidden until the daemon confirms
+  // /api/code/config reports enabled.
+  useEffect(() => {
+    if (authNeeded) return;
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    const probeCode = (attempt: number) => {
+      getCodeConfig()
+        .then((cfg) => {
+          if (cancelled) return;
+          setCodeOn(cfg?.enabled === true);
+          setCodeChecked(true);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (attempt < 2) {
+            retryTimer = window.setTimeout(() => probeCode(attempt + 1), 1500);
+          } else {
+            setCodeChecked(true);
+          }
+        });
+    };
+    probeCode(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [authNeeded]);
+
+  // A disabled Code workspace must not strand the user on #/code.
+  useEffect(() => {
+    if (codeChecked && !codeOn && activeView === 'code') {
+      selectView('chat');
+    }
+  }, [codeChecked, codeOn, activeView, selectView]);
 
   useEffect(() => {
     const onHash = () => setActiveView(readViewFromHash(navIds));
@@ -174,7 +230,7 @@ export function App() {
   };
 
   return (
-    <div className="app-root cw-app-root" data-rail={isMobile ? 'compact' : 'rail'} data-ring={ringOn ? 'on' : 'off'}>
+    <div className="app-root cw-app-root" data-rail={isMobile ? 'compact' : 'rail'} data-ring={ringOn ? 'on' : 'off'} data-code={codeOn ? 'on' : 'off'}>
       <div className="app-shell">
         <Header
           activeView={activeView}
@@ -208,6 +264,7 @@ export function App() {
           <IconRail
             activeView={activeView}
             ringAvailable={ringOn}
+            codeAvailable={codeOn}
             needsYouCount={pendingApprovals.length}
             isDrawerOpen={drawerOpen}
             onSelectView={selectView}
@@ -218,6 +275,7 @@ export function App() {
           <div className="app-center">
             <main className="app-workspace" role="main">
               {activeView === 'ring' && <RingWorkspaceView />}
+              {activeView === 'code' && <CodeView />}
               {activeView === 'routines' && <RoutinesView onGoCoworkers={() => selectView('ring')} />}
               {activeView === 'inbox' && (
                 <InboxView

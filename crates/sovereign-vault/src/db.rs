@@ -896,12 +896,48 @@ impl VaultDb {
             labels,
             clearance_level: access.clearance_level,
         };
-        let authed = authorize_write(caller, &self.packs, &requested)?;
+        let mut authed = authorize_write(caller, &self.packs, &requested)?;
+        let note_path = note.path.trim();
         let conn = self.lock_conn()?;
+        if let Some((existing_scope, existing_labels_raw, existing_clearance)) = conn
+            .query_row(
+                "SELECT scope, labels_json, clearance_level FROM vault_notes WHERE path = ?1",
+                params![note_path],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        {
+            let existing_labels = parse_labels(existing_labels_raw)?;
+            let existing_access = DocAccess {
+                scope: existing_scope,
+                labels: existing_labels.clone(),
+                clearance_level: existing_clearance,
+            };
+            authorize_write(caller, &self.packs, &existing_access)?;
+            let mut merged_labels = authed.labels.clone();
+            for label in existing_labels {
+                if !merged_labels.contains(&label) {
+                    merged_labels.push(label);
+                }
+            }
+            let merged_requested = DocAccess {
+                scope: existing_access.scope,
+                labels: merged_labels,
+                clearance_level: existing_clearance.max(authed.clearance_level),
+            };
+            authed = authorize_write(caller, &self.packs, &merged_requested)?;
+        }
         conn.execute(
             "INSERT OR REPLACE INTO vault_notes (path, scope, labels_json, clearance_level, title, note_kind, date, sha256, tags_json, anomaly_count, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
-                note.path.trim(),
+                note_path,
                 authed.scope,
                 labels_json(&authed.labels)?,
                 authed.clearance_level,

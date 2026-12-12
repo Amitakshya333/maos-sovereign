@@ -12,7 +12,7 @@ import {
   type SimulationLinkDatum,
   type SimulationNodeDatum,
 } from 'd3-force';
-import { SearchIcon } from '../components/icons';
+import { ChevronRightIcon, SearchIcon } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
 import {
   getVaultBacklinks,
@@ -515,8 +515,9 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
               className="cw-btn cw-btn-primary"
               onClick={() => onAskAboutNote(activeNote.path, activeNoteTitle)}
               data-testid="vault-ask-coworker"
+              title="Ask a coworker about this note"
             >
-              Ask a coworker about this note
+              <span className="cw-vault-ask-label">Ask a coworker about this note</span>
             </button>
           )}
         </div>
@@ -613,7 +614,8 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
                     className="cw-link-inline"
                     onClick={() => void openNote(lk)}
                   >
-                    → {lk}
+                    <ChevronRightIcon size={13} className="ring-ic" />
+                    {lk}
                   </button>
                 ))}
               </div>

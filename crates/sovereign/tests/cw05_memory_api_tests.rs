@@ -725,3 +725,153 @@ async fn cw05_reopen_close_thread_route_captures_and_enforces_caller() {
         json!("csv_delim")
     );
 }
+
+#[tokio::test]
+async fn inbox_api_routes_list_resolve_enforce_strict_and_unknown_api_404s() {
+    let srv = spawn_cw05_server_with_llm("inbox_api", None).await;
+    let client = reqwest::Client::new();
+
+    let tok_alice = "tok_alice_inbox_api";
+    let tok_bob = "tok_bob_inbox_api";
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_alice",
+                "Alice",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_alice,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    srv.users
+        .add_user(
+            &NewUser::new(
+                "usr_bob",
+                "Bob",
+                vec!["ops".to_owned()],
+                vec!["internal".to_owned()],
+                tok_bob,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let strict_card = srv
+        .store
+        .insert_card(
+            None,
+            None,
+            "usr_alice",
+            "approval",
+            Some("appr_email_inbox"),
+            None,
+            &json!({
+                "tier": "strict",
+                "tool": "email_send",
+                "preview": { "kind": "email", "to": "ops@plant.local", "subject": "Status" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let item_id = srv
+        .store
+        .insert_inbox_item(
+            None,
+            "usr_alice",
+            "needs_you",
+            "run",
+            None,
+            None,
+            None,
+            Some(&strict_card.card_id),
+            "Send outbound email",
+            "Approve draft",
+            &json!({
+                "card_id": strict_card.card_id,
+                "tier": "strict",
+                "preview": { "kind": "email" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // 1. Unknown /api route must return 404 JSON, never index.html 200.
+    let unknown = client
+        .get(format!("{}/api/does_not_exist_probe", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let unknown_json: Value = unknown.json().await.unwrap();
+    assert!(unknown_json["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not_found"));
+
+    // 2. Bob sees 0 of Alice's inbox items and gets 403 when trying to resolve hers.
+    let bob_list: Value = client
+        .get(format!("{}/api/inbox?limit=50", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_list["items"].as_array().unwrap().len(), 0);
+    let bob_resolve = client
+        .post(format!("{}/api/inbox/{item_id}/resolve", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
+        .json(&json!({ "action": "dismiss" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resolve.status(), StatusCode::FORBIDDEN);
+
+    // 3. Alice lists her item (ref_json serialized as JSON object) and approve_always is 403 on strict email.
+    let alice_list: Value = client
+        .get(format!("{}/api/inbox?tab=needs_you", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_list["counts"]["needs_you"], json!(1));
+    assert_eq!(alice_list["items"][0]["item_id"], json!(item_id));
+    assert!(alice_list["items"][0]["ref_json"].is_object());
+
+    let always_denied = client
+        .post(format!("{}/api/inbox/{item_id}/resolve", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "action": "approve_always" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(always_denied.status(), StatusCode::FORBIDDEN);
+
+    // 4. Alice resolves with approve_once -> moves to done and updates card status.
+    let ok_resolve = client
+        .post(format!("{}/api/inbox/{item_id}/resolve", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {tok_alice}"))
+        .json(&json!({ "action": "approve_once" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resolve.status(), StatusCode::OK);
+    let res_json: Value = ok_resolve.json().await.unwrap();
+    assert_eq!(res_json["card_status"], json!("resolved"));
+    assert_eq!(res_json["item"]["tab"], json!("done"));
+    assert_eq!(
+        srv.store
+            .get_card(&strict_card.card_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "resolved"
+    );
+}

@@ -705,17 +705,20 @@ impl RingStore {
     }
 
     pub fn list_memory_items(&self, user_id: &str) -> RingResult<Vec<MemoryItem>> {
+        let now = now_utc_rfc3339();
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, bot_id, kind, key, value, inclusion, expires_at, source_run_id, updated_at
                  FROM ring_memory
                  WHERE user_id = ?1
+                   AND tainted = 0
+                   AND (expires_at IS NULL OR expires_at > ?2)
                  ORDER BY updated_at DESC, id DESC",
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![user_id], row_to_memory_item)
+            .query_map(params![user_id, now], row_to_memory_item)
             .map_err(sql_err)?;
         let mut out = Vec::new();
         for r in rows {
@@ -1595,6 +1598,71 @@ impl RingStore {
             out.push(r.map_err(sql_err)?);
         }
         Ok(out)
+    }
+
+    pub fn count_inbox_tabs(&self, user_id: &str) -> RingResult<(usize, usize, usize)> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT tab, COUNT(*) FROM ring_inbox WHERE user_id = ?1 GROUP BY tab")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(sql_err)?;
+        let (mut needs_you, mut fyi, mut done) = (0usize, 0usize, 0usize);
+        for row in rows {
+            let (tab, cnt) = row.map_err(sql_err)?;
+            let n = cnt.max(0) as usize;
+            match tab.as_str() {
+                "needs_you" => needs_you = n,
+                "fyi" => fyi = n,
+                "done" => done = n,
+                _ => {}
+            }
+        }
+        Ok((needs_you, fyi, done))
+    }
+
+    pub fn get_inbox_item(&self, item_id: &str) -> RingResult<Option<RingInboxRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT item_id, user_id, tab, source, thread_id, run_id, routine_id, card_id, title, summary, ref_json, read_at, resolved_at, created_at
+             FROM ring_inbox WHERE item_id = ?1",
+            params![item_id],
+            row_to_inbox_item,
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn resolve_inbox_item(
+        &self,
+        item_id: &str,
+        tab: &str,
+        ref_json: &str,
+    ) -> RingResult<Option<RingInboxRow>> {
+        let now = now_utc_rfc3339();
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "UPDATE ring_inbox
+                 SET tab = ?1, ref_json = ?2, read_at = COALESCE(read_at, ?3), resolved_at = ?3
+                 WHERE item_id = ?4",
+                params![tab, ref_json, &now, item_id],
+            )
+            .map_err(sql_err)?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT item_id, user_id, tab, source, thread_id, run_id, routine_id, card_id, title, summary, ref_json, read_at, resolved_at, created_at
+             FROM ring_inbox WHERE item_id = ?1",
+            params![item_id],
+            row_to_inbox_item,
+        )
+        .optional()
+        .map_err(sql_err)
     }
 
     pub fn insert_routine(&self, inp: &CreateRoutineInput) -> RingResult<RoutineRow> {
@@ -3363,18 +3431,20 @@ impl RingStore {
         limit: usize,
     ) -> RingResult<Vec<(String, String, String, bool)>> {
         let norm_bot = normalize_opt_bot_id(bot_id);
+        let now = now_utc_rfc3339();
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT kind, key, value, tainted FROM ring_memory
                  WHERE user_id = ?1
                    AND (bot_id IS NULL OR (?2 IS NOT NULL AND bot_id = ?2))
+                   AND (expires_at IS NULL OR expires_at > ?3)
                  ORDER BY CASE WHEN bot_id = ?2 THEN 0 ELSE 1 END, updated_at DESC, id DESC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![user_id, norm_bot, limit as i64], |row| {
+            .query_map(params![user_id, norm_bot, now, limit as i64], |row| {
                 let tainted_i: i64 = row.get(3)?;
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, tainted_i != 0))
             })

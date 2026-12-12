@@ -1,0 +1,767 @@
+// Code workspace (Stage C-2): repo header, prompt composer, streaming agent
+// output, structured tool timeline, edit log, and inline approval actions
+// via POST /api/approvals/{id}. Backend contract lives in codeClient.ts.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircleIcon,
+  CheckIcon,
+  ClockIcon,
+  CloseIcon,
+  SendArrowIcon,
+  StopSquareIcon,
+  TerminalIcon,
+} from '../components/icons';
+import { MarkdownText } from '../components/MarkdownText';
+import {
+  cancelCodeSession,
+  createCodeSession,
+  decideCodeApproval,
+  getCodeConfig,
+  streamCodeEvents,
+  streamCodeMessage,
+  type CodeConfig,
+  type CodeStreamEvent,
+} from './codeClient';
+import './code.css';
+
+interface ChatMsg {
+  id: number;
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+interface ToolEntry {
+  callId: string;
+  tool: string;
+  argsSummary?: string;
+  ok?: boolean;
+  summary?: string;
+  bytes?: number;
+  turnId?: string;
+}
+
+interface EditEntry {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  sha?: string;
+  turnId?: string;
+}
+
+interface TurnStatus {
+  status: string;
+  toolCalls: number;
+}
+
+interface PendingApproval {
+  approvalId: string;
+  tool: string;
+  risk: string;
+  preview: unknown;
+  turnId?: string;
+  callId?: string;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function stripVerbatimPrefix(p: string): string {
+  return p.replace(/^\\\\\?\\(?:UNC\\)?/i, (m) => (m.toUpperCase().includes('UNC') ? '\\\\' : ''));
+}
+
+function formatElapsed(totalSeconds: number): string {
+  const m = Math.floor(totalSeconds / 60);
+  const s = totalSeconds % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function dedupeConsecutiveLines(text: string): string {
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    const prev = out[out.length - 1];
+    if (line.trim() && prev !== undefined && prev.trim() === line.trim()) continue;
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function formatArgsSummary(value: string | Record<string, unknown> | undefined): string | undefined {
+  if (typeof value === 'string') return value.trim() ? value : undefined;
+  if (!value || typeof value !== 'object') return undefined;
+  const parts: string[] = [];
+  const push = (v: unknown) => {
+    if (typeof v === 'string' && v) parts.push(v);
+    else if (typeof v === 'number' || typeof v === 'boolean') parts.push(String(v));
+    else if (Array.isArray(v) && v.length > 0) parts.push(v.map((x) => String(x)).join(' '));
+  };
+  push(value.path);
+  if (typeof value.start_line === 'number' && typeof value.end_line === 'number') {
+    parts.push(`${value.start_line}-${value.end_line}`);
+  }
+  push(value.query);
+  push(value.glob);
+  push(value.argv);
+  push(value.command ?? value.cmd);
+  if (parts.length === 0) {
+    for (const [k, v] of Object.entries(value)) {
+      if (typeof v === 'string' && v) parts.push(`${k}: ${v}`);
+      else if (typeof v === 'number' || typeof v === 'boolean') parts.push(`${k}: ${v}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
+function previewSegments(preview: unknown): string[] {
+  if (typeof preview === 'string') return preview ? [preview] : [];
+  if (!preview || typeof preview !== 'object') return [];
+  const obj = preview as Record<string, unknown>;
+  const lines: string[] = [];
+  const push = (label: string, value: unknown) => {
+    if (typeof value === 'string' && value.trim()) lines.push(`${label}: ${value}`);
+    else if (Array.isArray(value) && value.length > 0) {
+      lines.push(`${label}: ${value.map((v) => String(v)).join(' ')}`);
+    }
+  };
+  push('path', obj.path);
+  push('command', obj.command ?? obj.cmd);
+  push('argv', obj.argv);
+  push('diff', obj.diff);
+  push('before', obj.before);
+  push('after', obj.after);
+  push('summary', obj.summary);
+  push('reason', obj.reason);
+  if (lines.length === 0) lines.push(JSON.stringify(obj, null, 2));
+  return lines;
+}
+
+let msgSeq = 0;
+function nextMsgId(): number {
+  msgSeq += 1;
+  return msgSeq;
+}
+
+export function CodeView() {
+  const [config, setConfig] = useState<CodeConfig | null>(null);
+  const [configChecked, setConfigChecked] = useState(false);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [repoRoot, setRepoRoot] = useState('');
+  const [msgs, setMsgs] = useState<ChatMsg[]>([]);
+  const [tools, setTools] = useState<ToolEntry[]>([]);
+  const [edits, setEdits] = useState<EditEntry[]>([]);
+  const [approval, setApproval] = useState<PendingApproval | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+  const [phase, setPhase] = useState('Thinking…');
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [turnStatus, setTurnStatus] = useState<TurnStatus | null>(null);
+  const [currentTurnId, setCurrentTurnId] = useState<string | null>(null);
+
+  const sessionRef = useRef<string | null>(null);
+  const busyRef = useRef(false);
+  const decidingRef = useRef(false);
+  const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const assistantIdRef = useRef<number | null>(null);
+  const turnDoneRef = useRef(false);
+  const turnCounterRef = useRef(0);
+  const currentTurnIdRef = useRef<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const allowBtnRef = useRef<HTMLButtonElement>(null);
+  const denyBtnRef = useRef<HTMLButtonElement>(null);
+
+  const setBusyBoth = useCallback((v: boolean) => {
+    busyRef.current = v;
+    setBusy(v);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getCodeConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setConfig(cfg);
+        if (cfg?.repo_root) setRepoRoot(cfg.repo_root);
+        setConfigChecked(true);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setConfigError(err instanceof Error ? err.message : 'Could not load code configuration.');
+        setConfigChecked(true);
+      });
+    return () => {
+      cancelled = true;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [msgs, tools, edits, busy, approval]);
+
+  useEffect(() => {
+    if (!busy) return;
+    setElapsedSec(0);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
+  // Focus Allow when an approval arrives, unless the user is typing.
+  useEffect(() => {
+    if (!approval) return;
+    const activeEl = document.activeElement;
+    const isTyping =
+      activeEl instanceof HTMLTextAreaElement ||
+      (activeEl instanceof HTMLInputElement && activeEl.type !== 'button' && activeEl.type !== 'submit');
+    if (isTyping) return;
+    const t = window.setTimeout(() => allowBtnRef.current?.focus(), 0);
+    return () => window.clearTimeout(t);
+  }, [approval]);
+
+  const handleEvent = useCallback((evt: CodeStreamEvent) => {
+    const d = evt.data;
+    switch (evt.name) {
+      case 'code.turn.started': {
+        const id = nextMsgId();
+        assistantIdRef.current = id;
+        turnCounterRef.current += 1;
+        const tid = typeof d.turn_id === 'string' && d.turn_id ? d.turn_id : `turn-${turnCounterRef.current}`;
+        currentTurnIdRef.current = tid;
+        setCurrentTurnId(tid);
+        turnDoneRef.current = false;
+        setMsgs((prev) => [...prev, { id, role: 'assistant', text: '' }]);
+        setBusyBoth(true);
+        setError(null);
+        setStatusNote(null);
+        setTurnStatus(null);
+        setPhase('Thinking…');
+        break;
+      }
+      case 'code.message.delta':
+      case 'code.message.replace': {
+        const text = typeof d.text === 'string' ? d.text : '';
+        if (!text) break;
+        const replace = evt.name === 'code.message.replace';
+        setMsgs((prev) => {
+          const targetId = assistantIdRef.current;
+          let idx = targetId != null ? prev.findIndex((m) => m.id === targetId && m.role === 'assistant') : -1;
+          if (idx < 0) {
+            for (let i = prev.length - 1; i >= 0; i--) {
+              if (prev[i].role === 'assistant') {
+                idx = i;
+                break;
+              }
+            }
+          }
+          if (idx < 0) {
+            const id = nextMsgId();
+            assistantIdRef.current = id;
+            return [...prev, { id, role: 'assistant', text }];
+          }
+          const next = [...prev];
+          next[idx] = { ...next[idx], text: replace ? text : next[idx].text + text };
+          return next;
+        });
+        setPhase('Thinking…');
+        break;
+      }
+      case 'code.tool.call': {
+        const callId = typeof d.call_id === 'string' ? d.call_id : `tool-${tools.length}`;
+        const toolName = typeof d.tool === 'string' ? d.tool : 'tool';
+        setPhase(`Running ${toolName}…`);
+        setTools((prev) => [
+          ...prev,
+          {
+            callId,
+            tool: toolName,
+            argsSummary: formatArgsSummary(d.args_summary),
+            turnId: currentTurnIdRef.current ?? undefined,
+          },
+        ]);
+        // Clean step break before the next prose segment streams in.
+        setMsgs((prev) => {
+          const targetId = assistantIdRef.current;
+          const idx = targetId != null ? prev.findIndex((m) => m.id === targetId && m.role === 'assistant') : -1;
+          if (idx < 0) return prev;
+          const cur = prev[idx].text;
+          if (!cur || cur.endsWith('\n\n')) return prev;
+          const next = [...prev];
+          next[idx] = { ...next[idx], text: cur + '\n\n' };
+          return next;
+        });
+        break;
+      }
+      case 'code.tool.result': {
+        setPhase('Thinking…');
+        setTools((prev) =>
+          prev.map((t) =>
+            t.callId === d.call_id
+              ? {
+                  ...t,
+                  tool: typeof d.tool === 'string' ? d.tool : t.tool,
+                  ok: typeof d.ok === 'boolean' ? d.ok : t.ok,
+                  summary: typeof d.summary === 'string' ? d.summary : t.summary,
+                  bytes: typeof d.bytes === 'number' ? d.bytes : t.bytes,
+                }
+              : t,
+          ),
+        );
+        break;
+      }
+      case 'code.approval.required': {
+        setApproval({
+          approvalId: typeof d.approval_id === 'string' ? d.approval_id : '',
+          tool: typeof d.tool === 'string' ? d.tool : 'tool',
+          risk: typeof d.risk === 'string' ? d.risk : '',
+          preview: d.preview,
+          turnId: typeof d.turn_id === 'string' ? d.turn_id : undefined,
+          callId: typeof d.call_id === 'string' ? d.call_id : undefined,
+        });
+        break;
+      }
+      case 'code.approval.resolved': {
+        setApproval((prev) =>
+          prev && typeof d.approval_id === 'string' && prev.approvalId !== d.approval_id ? prev : null,
+        );
+        if (typeof d.outcome === 'string') setStatusNote(`Approval ${d.outcome}.`);
+        break;
+      }
+      case 'code.edit.applied': {
+        setEdits((prev) => [
+          ...prev,
+          {
+            path: typeof d.path === 'string' ? d.path : '(unknown path)',
+            startLine: typeof d.start_line === 'number' ? d.start_line : undefined,
+            endLine: typeof d.end_line === 'number' ? d.end_line : undefined,
+            sha: typeof d.new_sha256 === 'string' ? d.new_sha256 : undefined,
+            turnId: currentTurnIdRef.current ?? undefined,
+          },
+        ]);
+        break;
+      }
+      case 'code.turn.completed': {
+        turnDoneRef.current = true;
+        assistantIdRef.current = null;
+        setBusyBoth(false);
+        const calls = typeof d.tool_calls === 'number' ? d.tool_calls : 0;
+        const status = typeof d.status === 'string' ? d.status : 'completed';
+        setTurnStatus({ status, toolCalls: calls });
+        setStatusNote(null);
+        break;
+      }
+      case 'code.error': {
+        turnDoneRef.current = true;
+        assistantIdRef.current = null;
+        setBusyBoth(false);
+        setError(
+          typeof d.message === 'string' && d.message.trim()
+            ? d.message
+            : typeof d.code === 'string' && d.code.trim()
+              ? d.code
+              : 'Code turn failed.',
+        );
+        break;
+      }
+      default:
+        break;
+    }
+  }, [setBusyBoth, tools.length]);
+
+  const ensureSession = useCallback(async (): Promise<string> => {
+    if (sessionRef.current) return sessionRef.current;
+    const created = await createCodeSession();
+    sessionRef.current = created.session_id;
+    setSessionId(created.session_id);
+    if (created.repo_root) setRepoRoot(created.repo_root);
+    return created.session_id;
+  }, []);
+
+  const sendPrompt = useCallback(
+    async (rawPrompt: string) => {
+      const prompt = rawPrompt.trim();
+      if (!prompt || busyRef.current) return;
+      setError(null);
+      setStatusNote(null);
+      setTurnStatus(null);
+      setPhase('Thinking…');
+      turnDoneRef.current = false;
+      setMsgs((prev) => [...prev, { id: nextMsgId(), role: 'user', text: prompt }]);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setBusyBoth(true);
+      try {
+        const sid = await ensureSession();
+        let lastSeq = await streamCodeMessage(sid, prompt, handleEvent, controller.signal);
+        seqRef.current = lastSeq;
+        // Stream ended without a terminal event: replay anything missed, but
+        // bound the wait — the replay stream itself never terminates.
+        if (busyRef.current && !turnDoneRef.current && !controller.signal.aborted) {
+          const replay = streamCodeEvents(sid, lastSeq, handleEvent, controller.signal);
+          const grace = new Promise<number>((resolve) =>
+            window.setTimeout(() => resolve(seqRef.current), 4000),
+          );
+          const winner = await Promise.race([
+            replay
+              .then((v) => ({ kind: 'replay' as const, value: v }))
+              .catch(() => ({ kind: 'timeout' as const, value: seqRef.current })),
+            grace.then((v) => ({ kind: 'timeout' as const, value: v })),
+          ]);
+          if (winner.kind === 'timeout') {
+            controller.abort();
+          } else {
+            lastSeq = winner.value;
+            seqRef.current = lastSeq;
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          if (!turnDoneRef.current) setStatusNote('Turn cancelled.');
+        } else {
+          setError(err instanceof Error ? err.message : 'Code turn failed.');
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setBusyBoth(false);
+      }
+    },
+    [ensureSession, handleEvent, setBusyBoth],
+  );
+
+  const send = useCallback(async () => {
+    const prompt = draft.trim();
+    if (!prompt || busyRef.current) return;
+    setDraft('');
+    await sendPrompt(prompt);
+  }, [draft, sendPrompt]);
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+    const sid = sessionRef.current;
+    if (sid) {
+      void cancelCodeSession(sid).catch(() => undefined);
+    }
+    setBusyBoth(false);
+    setStatusNote('Turn cancelled.');
+  }, [setBusyBoth]);
+
+  const decide = useCallback(
+    (allow: boolean) => {
+      if (!approval || decidingRef.current) return;
+      decidingRef.current = true;
+      setDeciding(true);
+      decideCodeApproval(approval.approvalId, allow)
+        .then(() => {
+          setApproval(null);
+          setStatusNote(allow ? 'Approval allowed.' : 'Approval denied.');
+        })
+        .catch((err: unknown) => {
+          setError(err instanceof Error ? err.message : 'Could not record approval decision.');
+        })
+        .finally(() => {
+          decidingRef.current = false;
+          setDeciding(false);
+        });
+    },
+    [approval],
+  );
+
+  const disabled = configChecked && config?.enabled !== true;
+  const riskClass = approval?.risk.toLowerCase().includes('high')
+    ? ' code-risk-high'
+    : approval?.risk.toLowerCase().includes('med')
+      ? ' code-risk-med'
+      : '';
+  const previewLines = approval ? previewSegments(approval.preview) : [];
+  const editLines = edits.map((e) => {
+    const displayPath = stripVerbatimPrefix(e.path);
+    const range =
+      e.startLine != null && e.endLine != null
+        ? `${displayPath}:${e.startLine}-${e.endLine}`
+        : displayPath;
+    return e.sha ? `${range}  sha256:${e.sha.slice(0, 12)}` : range;
+  });
+  const currentTools = currentTurnId
+    ? tools.filter((t) => !t.turnId || t.turnId === currentTurnId)
+    : tools;
+  const currentEdits = currentTurnId
+    ? edits.filter((e) => !e.turnId || e.turnId === currentTurnId)
+    : edits;
+  const currentEditLines = editLines.filter((_, i) => {
+    const e = edits[i];
+    return !currentTurnId || !e.turnId || e.turnId === currentTurnId;
+  });
+  const prevTurnSummaries: string[] = [];
+  if (currentTurnId) {
+    const seen: string[] = [];
+    for (const t of tools) {
+      if (t.turnId && t.turnId !== currentTurnId && !seen.includes(t.turnId)) seen.push(t.turnId);
+    }
+    for (const e of edits) {
+      if (e.turnId && e.turnId !== currentTurnId && !seen.includes(e.turnId)) seen.push(e.turnId);
+    }
+    for (const tid of seen) {
+      const tc = tools.filter((t) => t.turnId === tid).length;
+      const ec = edits.filter((e) => e.turnId === tid).length;
+      prevTurnSummaries.push(`Previous turn · ${tc} tool call${tc === 1 ? '' : 's'} · ${ec} edit${ec === 1 ? '' : 's'}`);
+    }
+  }
+  const displayRepoRoot = stripVerbatimPrefix(repoRoot);
+
+  return (
+    <div className="code-view" data-testid="code-view">
+      <div className="code-header">
+        <span className="code-title">Code</span>
+        <span className="code-repo-root" data-testid="code-repo-root" title={displayRepoRoot}>
+          {displayRepoRoot || (configChecked ? 'No workspace configured' : 'Loading workspace…')}
+        </span>
+        <span className="code-header-meta">
+          {config?.context_window ? (
+            <span className="code-meta-badge">Context {config.context_window.toLocaleString()}</span>
+          ) : null}
+          <span className={`code-meta-badge${busy ? ' is-accent' : ''}`}>
+            {busy ? 'Working' : sessionId ? 'Session ready' : 'No session'}
+          </span>
+        </span>
+      </div>
+
+      {disabled ? (
+        <div className="code-disabled-note" data-testid="code-disabled-note">
+          {configError ?? 'The code workspace is not enabled on this computer.'}
+        </div>
+      ) : (
+        <>
+          <div className="code-scroll" ref={scrollRef}>
+            <div className="code-feed">
+              {msgs.length === 0 && tools.length === 0 && !busy && (
+                <div className="code-empty">
+                  <TerminalIcon size={32} />
+                  <div className="code-empty-title">Describe a coding task to begin.</div>
+                  <div>Changes and commands pause for approval before they run.</div>
+                </div>
+              )}
+              {msgs.map((m) =>
+                m.role === 'user' ? (
+                  <div key={m.id} className="code-msg-user">
+                    {m.text}
+                  </div>
+                ) : (
+                  <div key={m.id} className="code-msg-assistant">
+                    <MarkdownText text={dedupeConsecutiveLines(m.text)} />
+                  </div>
+                ),
+              )}
+              {busy && (
+                <div className="code-activity" role="status" data-testid="code-activity">
+                  <ClockIcon size={13} className="code-tool-pending" />
+                  <span>{phase}</span>
+                  <span className="tabular">{formatElapsed(elapsedSec)}</span>
+                </div>
+              )}
+              {prevTurnSummaries.length > 0 && (
+                <div className="code-prev-turns" data-testid="code-prev-turns">
+                  {prevTurnSummaries.map((s, i) => (
+                    <div key={`${s}-${i}`}>{s}</div>
+                  ))}
+                </div>
+              )}
+              {currentTools.length > 0 && (
+                <div>
+                  <div className="code-section-label">Tool timeline</div>
+                  <div className="code-tool-timeline" data-testid="code-tool-timeline" role="log" aria-label="Tool timeline">
+                    {currentTools.map((t) => (
+                      <div key={t.callId} className="code-tool-row">
+                        {t.ok === true ? (
+                          <CheckIcon size={14} className="code-tool-ok" />
+                        ) : t.ok === false ? (
+                          <CloseIcon size={14} className="code-tool-fail" />
+                        ) : (
+                          <ClockIcon size={14} className="code-tool-pending" />
+                        )}
+                        <span className="code-tool-name">{t.tool}</span>
+                        {t.argsSummary ? <span className="code-tool-args">{t.argsSummary}</span> : null}
+                        {t.summary ? <span className="code-tool-summary">{t.summary}</span> : null}
+                        {typeof t.bytes === 'number' ? (
+                          <span className="code-tool-bytes">{formatBytes(t.bytes)}</span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {currentEdits.length > 0 && (
+                <div>
+                  <div className="code-section-label">Edits applied</div>
+                  <pre className="code-edit-log" data-testid="code-edit-log">
+                    {currentEditLines.join('\n')}
+                  </pre>
+                </div>
+              )}
+              {error && (
+                <div className="code-error-line" role="alert" data-testid="code-error">
+                  <AlertCircleIcon size={15} />
+                  <span>{error}</span>
+                </div>
+              )}
+              {approval && (
+                <div
+                  className="code-approval"
+                  role="region"
+                  aria-label="Approval required"
+                  data-testid="code-approval-card"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      denyBtnRef.current?.focus();
+                      return;
+                    }
+                    if (e.altKey && (e.key === 'a' || e.key === 'A')) {
+                      e.preventDefault();
+                      decide(true);
+                      return;
+                    }
+                    if (e.altKey && (e.key === 'd' || e.key === 'D')) {
+                      e.preventDefault();
+                      decide(false);
+                      return;
+                    }
+                    if (e.key === 'Enter') {
+                      const target = e.target as HTMLElement;
+                      if (target.tagName !== 'TEXTAREA' && target.tagName !== 'INPUT') {
+                        e.preventDefault();
+                        decide(true);
+                      }
+                    }
+                  }}
+                >
+                  <div className="code-approval-head">
+                    <span className="code-approval-title">Approval required</span>
+                    <span className="code-approval-tool">{approval.tool}</span>
+                    {approval.risk ? (
+                      <span className={`code-risk-badge${riskClass}`}>{approval.risk}</span>
+                    ) : null}
+                  </div>
+                  {previewLines.length > 0 && (
+                    <pre className="code-approval-preview" data-testid="code-approval-preview">
+                      {previewLines.join('\n')}
+                    </pre>
+                  )}
+                  <div className="code-approval-actions">
+                    <span className="code-approval-hint">Enter / Alt+A to allow · Alt+D to deny</span>
+                    <button
+                      ref={denyBtnRef}
+                      type="button"
+                      className="code-btn code-btn-danger"
+                      disabled={deciding}
+                      onClick={() => decide(false)}
+                      data-testid="code-approval-deny"
+                    >
+                      Deny
+                    </button>
+                    <button
+                      ref={allowBtnRef}
+                      type="button"
+                      className="code-btn code-btn-primary"
+                      disabled={deciding}
+                      onClick={() => decide(true)}
+                      data-testid="code-approval-allow"
+                    >
+                      Allow
+                    </button>
+                  </div>
+                </div>
+              )}
+              {turnStatus && !busy && (
+                <div
+                  className={`code-turn-note${
+                    turnStatus.status === 'step_limit'
+                      ? ' code-turn-note-step-limit'
+                      : turnStatus.status === 'error'
+                        ? ' code-turn-note-error'
+                        : ''
+                  }`}
+                  role="status"
+                  data-testid="code-turn-status"
+                >
+                  <span>
+                    Turn {turnStatus.status} · {turnStatus.toolCalls} tool call
+                    {turnStatus.toolCalls === 1 ? '' : 's'}
+                  </span>
+                  {turnStatus.status === 'step_limit' && (
+                    <button
+                      type="button"
+                      className="code-btn"
+                      onClick={() =>
+                        void sendPrompt(
+                          'Continue from where you left off. Finish the task and verify the result.',
+                        )
+                      }
+                      data-testid="code-continue-btn"
+                    >
+                      Continue
+                    </button>
+                  )}
+                </div>
+              )}
+              {statusNote && !busy && (
+                <div className="code-status-line" role="status" data-testid="code-status">
+                  {statusNote}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="code-composer-wrap">
+            <div className="code-composer">
+              <textarea
+                className="code-composer-textarea"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                placeholder="Describe the change to make…"
+                aria-label="Code prompt"
+                data-testid="code-composer-input"
+                rows={2}
+              />
+              {busy ? (
+                <button
+                  type="button"
+                  className="code-btn"
+                  onClick={cancel}
+                  data-testid="code-cancel-btn"
+                >
+                  <StopSquareIcon size={14} />
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="code-btn code-btn-primary"
+                  disabled={!draft.trim() || disabled}
+                  onClick={() => void send()}
+                  data-testid="code-send-btn"
+                >
+                  <SendArrowIcon size={15} />
+                  Send
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

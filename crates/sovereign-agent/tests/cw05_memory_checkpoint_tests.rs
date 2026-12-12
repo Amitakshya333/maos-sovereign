@@ -1934,3 +1934,39 @@ notify = false
         prompt_text(3)
     );
 }
+
+#[test]
+fn legacy_list_memory_filters_tainted_and_expired_rows() {
+    let env = Cw05Env::new("legacy_mem_filter");
+    let store = env.store();
+    store
+        .upsert_memory_with_taint("local:admin", "fact", "clean", "visible", None, false)
+        .unwrap();
+    store
+        .upsert_memory_with_taint("local:admin", "fact", "evil", "tainted_val", None, true)
+        .unwrap();
+    store
+        .create_memory_v2_for_user(
+            "local:admin",
+            &CreateMemoryV2Input {
+                target: "coworker",
+                bot_id: None,
+                kind: "fact",
+                key: "stale",
+                value: "old_val",
+                inclusion: Some("relevant"),
+                expires_at: Some("2020-01-01T00:00:00Z"),
+                source_run_id: None,
+                tainted: false,
+                cap_chars: DEFAULT_MEMORY_CAP_CHARS,
+            },
+        )
+        .unwrap();
+    let items = store.list_memory_items("local:admin").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key, "clean");
+    let bot_rows = store
+        .list_memory_rows_with_taint_for_bot("local:admin", None, 20)
+        .unwrap();
+    assert!(!bot_rows.iter().any(|(_, k, _, _)| k == "stale"));
+}

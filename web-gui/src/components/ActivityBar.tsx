@@ -31,6 +31,7 @@ export interface ViewNavItem {
 
 export const VIEW_NAV_ITEMS: readonly ViewNavItem[] = [
   { id: 'ring', label: 'Coworkers', shortLabel: 'Coworkers', group: 'Operations', shortcut: 'Alt+1', icon: <RingMark state="idle" size={18} /> },
+  { id: 'code', label: 'Code', shortLabel: 'Code', group: 'Operations', shortcut: '', icon: <TerminalIcon size={18} /> },
   { id: 'routines', label: 'Routines', shortLabel: 'Routines', group: 'Operations', shortcut: 'Alt+2', icon: <RoutinesIcon size={18} /> },
   { id: 'inbox', label: 'Inbox', shortLabel: 'Inbox', group: 'Operations', shortcut: 'Alt+3', icon: <InboxIcon size={18} /> },
   { id: 'audit', label: 'Activity', shortLabel: 'Activity', group: 'Governance', shortcut: 'Alt+4', icon: <AuditIcon size={18} /> },
@@ -53,6 +54,7 @@ interface ActivityBarProps {
   onSelectView: (view: ActiveView) => void;
   pendingApprovalCount: number;
   ringAvailable: boolean;
+  codeAvailable?: boolean;
   isDrawerOpen: boolean;
   onToggleDrawer: () => void;
 }
@@ -62,6 +64,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
   onSelectView,
   pendingApprovalCount,
   ringAvailable,
+  codeAvailable = false,
   isDrawerOpen,
   onToggleDrawer,
 }) => {
@@ -144,7 +147,7 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
           aria-label="Scroll earlier workspaces"
           title="Previous workspaces"
         >
-          <span style={{ display: 'inline-flex', transform: 'rotate(180deg)' }}>
+          <span className="dock-scroll-icon-flip">
             <ChevronRightIcon size={13} />
           </span>
         </button>
@@ -158,7 +161,10 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
         onScroll={updateScrollState}
       >
         <div className="activity-group">
-          {VIEW_NAV_ITEMS.filter((item) => item.id !== 'ring' || ringAvailable).map((item) => {
+          {VIEW_NAV_ITEMS.filter(
+            (item) =>
+              (item.id !== 'ring' || ringAvailable) && (item.id !== 'code' || codeAvailable),
+          ).map((item) => {
             const isActive = activeView === item.id;
             return (
               <button
@@ -166,12 +172,12 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
                 type="button"
                 className={`activity-btn ${isActive ? 'active' : ''}`}
                 onClick={() => onSelectView(item.id)}
-                title={`${item.label} (${item.shortcut})`}
+                title={item.shortcut ? `${item.label} (${item.shortcut})` : item.label}
                 aria-label={item.label}
                 aria-current={isActive ? 'page' : undefined}
                 data-testid={`activity-btn-${item.id}`}
               >
-                {item.icon}
+                <span className="activity-btn-icon">{item.icon}</span>
                 <span className="activity-mobile-label">{item.shortLabel}</span>
                 {item.id === 'approvals' && pendingApprovalCount > 0 && (
                   <span className="activity-badge tabular" title={`${pendingApprovalCount} pending approval(s)`}>
@@ -194,7 +200,9 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({
               aria-expanded={isDrawerOpen}
               data-testid="toggle-drawer-btn"
             >
-              <TerminalIcon size={17} />
+              <span className="activity-btn-icon">
+                <TerminalIcon size={17} />
+              </span>
               <span className="activity-mobile-label">Logs</span>
             </button>
           </div>

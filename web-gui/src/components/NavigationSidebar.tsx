@@ -89,7 +89,7 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
                     type="button"
                     className={`sidebar-item ${isActive ? 'active' : ''}`}
                     onClick={() => onSelectView(item.id)}
-                    title={`${item.label} (${item.shortcut})`}
+                    title={item.shortcut ? `${item.label} (${item.shortcut})` : item.label}
                     aria-current={isActive ? 'page' : undefined}
                     data-testid={ownsPrimaryTestIds ? `activity-btn-${item.id}` : `sidebar-nav-${item.id}`}
                   >
@@ -99,9 +99,9 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
                     </span>
                     {item.id === 'approvals' && pendingApprovals.length > 0 ? (
                       <span className="pill amber tabular">{pendingApprovals.length}</span>
-                    ) : (
+                    ) : item.shortcut ? (
                       <span className="sidebar-shortcut tabular">{item.shortcut}</span>
-                    )}
+                    ) : null}
                   </button>
                 );
               })}
@@ -148,11 +148,11 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
             aria-expanded={isDrawerOpen}
             data-testid={ownsPrimaryTestIds ? 'toggle-drawer-btn' : undefined}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <span className="sidebar-drawer-label">
               <TerminalIcon size={14} />
               <span>Telemetry Drawer</span>
             </span>
-            <span className="kbd-hint">Ctrl+J</span>
+            <span className="kbd-hint tabular">Ctrl+J</span>
           </button>
         )}
       </div>

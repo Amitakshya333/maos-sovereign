@@ -9,6 +9,7 @@ use crate::ring::delegate::{
     MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
 };
 use crate::tools::AgentCaller;
+use crate::tools::execute_tool_call_with_caller;
 
 type DelegationFuture<'a> =
     Pin<Box<dyn Future<Output = RingResult<(AgentReport, String)>> + Send + 'a>>;
@@ -22,7 +23,7 @@ use crate::ring::llmcalls::{
 use crate::ring::mail::{
     extract_bare_email_from_header, neutralize_evidence_markers, verify_and_read_attachment_bytes,
     wrap_evidence, MailPolicyConfig, MailReader, MailTransport, OutgoingMail,
-    ALLOWED_ATTACHMENT_EXTENSIONS,
+    ALLOWED_ATTACHMENT_EXTENSIONS, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 use crate::ring::memory::{
     build_memory_section_for_prompt, deterministic_checkpoint_fallback,
@@ -35,6 +36,7 @@ use crate::ring::policy::{
     collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
     validate_replanned_step, vpath_matches_pin,
 };
+use crate::ring::persona::RoleTemplateGlossary;
 use crate::ring::recipe::{
     render_args_map, render_string, Recipe, RecipeFinish, RecipeMatch, RecipeStepDef, SlotDef,
     TemplateCtx,
@@ -71,7 +73,7 @@ use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_safety::{canonical_json, redact_value};
-use sovereign_types::{ApprovalRequest, ChatMessage, ModelRole, SovereignError};
+use sovereign_types::{ApprovalRequest, ChatMessage, ModelRole, SovereignError, ToolCall};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -245,6 +247,10 @@ pub struct RingRuntime {
     pub tool_deps: Option<Arc<ToolDependencies>>,
     pub caller_resolver: Option<Arc<dyn CallerResolver>>,
     pub personas: Vec<RingBotPersona>,
+    /// Optional domain glossary used to specialize role templates
+    /// (`{org_kind}`, `{entity_singular}`, `{entity_plural}`); `None` keeps the
+    /// neutral fallback words.
+    pub domain_glossary: Option<RoleTemplateGlossary>,
     broadcasters: Mutex<HashMap<String, broadcast::Sender<RingEvent>>>,
     cancel_signals: Mutex<HashMap<String, CancelSignal>>,
     decision_extras: Mutex<HashMap<String, DecisionExtras>>,
@@ -298,6 +304,7 @@ impl RingRuntime {
             tool_deps: None,
             caller_resolver: None,
             personas: Vec::new(),
+            domain_glossary: None,
             broadcasters: Mutex::new(HashMap::new()),
             cancel_signals: Mutex::new(HashMap::new()),
             decision_extras: Mutex::new(HashMap::new()),
@@ -354,6 +361,11 @@ impl RingRuntime {
 
     pub fn with_personas(mut self, personas: Vec<RingBotPersona>) -> Self {
         self.personas = personas;
+        self
+    }
+
+    pub fn with_domain_glossary(mut self, glossary: RoleTemplateGlossary) -> Self {
+        self.domain_glossary = Some(glossary);
         self
     }
 
@@ -1148,6 +1160,73 @@ impl RingRuntime {
         self.caller_resolver
             .as_ref()
             .and_then(|r| r.resolve_caller(&req.user_id))
+    }
+
+    /// Best-effort caller-scoped KB lookup for direct chat (top-3 hits).
+    /// Returns `(evidence_add, context_add)`; empty when tool deps are absent,
+    /// no caller resolves, the lookup fails, or nothing matches — callers then
+    /// proceed with a clean evidence set so numeral verification stays silent.
+    async fn chat_kb_snippets(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        prompt: &str,
+    ) -> (String, String) {
+        let Some(deps) = self.tool_deps.as_deref() else {
+            return (String::new(), String::new());
+        };
+        let caller = self.resolve_caller_for_run(run_id, req);
+        let query: String = prompt.chars().take(300).collect();
+        if query.trim().is_empty() {
+            return (String::new(), String::new());
+        }
+        let call = ToolCall {
+            id: format!("chat_kb_{run_id}"),
+            name: "kb_search".to_owned(),
+            arguments: json!({ "query": query, "limit": 3 }),
+        };
+        let res =
+            match execute_tool_call_with_caller(deps, &call, None, caller.as_ref()).await {
+                Ok(r) => r,
+                Err(_) => return (String::new(), String::new()),
+            };
+        if !res.ok {
+            return (String::new(), String::new());
+        }
+        let trimmed = res.output.trim();
+        let no_prefix = trimmed
+            .strip_prefix(EVIDENCE_PREFIX)
+            .unwrap_or(trimmed)
+            .trim();
+        let body = no_prefix
+            .strip_suffix(EVIDENCE_SUFFIX)
+            .unwrap_or(no_prefix)
+            .trim();
+        if body.is_empty() {
+            return (String::new(), String::new());
+        }
+        // Context gets short readable hit lines; evidence keeps the full body
+        // so numerals remain verifiable.
+        let mut hit_lines = Vec::new();
+        if let Ok(val) = serde_json::from_str::<Value>(body) {
+            if let Some(hits) = val.get("hits").and_then(|h| h.as_array()) {
+                for hit in hits.iter().take(3) {
+                    let path = hit
+                        .get("source_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let text = hit.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let clipped: String = text.chars().take(400).collect();
+                    hit_lines.push(format!("{path}: {clipped}"));
+                }
+            }
+        }
+        if hit_lines.is_empty() {
+            return (String::new(), String::new());
+        }
+        let context_add = format!("KB hits:\n{}", hit_lines.join("\n"));
+        let evidence_add: String = body.chars().take(4000).collect();
+        (evidence_add, context_add)
     }
 
     fn llm_for_run(&self, run_id: &str) -> Arc<dyn AgentLlm> {
@@ -2261,27 +2340,51 @@ impl RingRuntime {
                         "family": "chat",
                     }),
                 )?;
-                let active_bot = self.infer_active_bot_id(&req.prompt, &[]);
+                let active_bot = Self::resolve_chat_bot_id(
+                    &self.personas,
+                    req.bot_id.as_deref(),
+                    &req.prompt,
+                );
                 let persona_opt = self.personas.iter().find(|p| p.id == active_bot);
                 let (mem_ctx, _) =
                     self.load_prompt_memory(&req.user_id, Some(&active_bot), &req.prompt)?;
                 let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
                 let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
                 let base_ev = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
-                let evidence = if thread_ctx.raw_doc_evidence.is_empty() {
+                let base_ev = if thread_ctx.raw_doc_evidence.is_empty() {
                     base_ev
                 } else {
                     format!("{base_ev}\n{}", thread_ctx.raw_doc_evidence)
                 };
+                let (kb_evidence, kb_context) =
+                    self.chat_kb_snippets(run_id, req, &req.prompt).await;
+                let evidence = if kb_evidence.is_empty() {
+                    base_ev
+                } else {
+                    format!("{base_ev}\n{kb_evidence}")
+                };
+                let context_text = if kb_context.is_empty() {
+                    tctx_str.to_owned()
+                } else if tctx_str.is_empty() {
+                    kb_context
+                } else {
+                    format!("{tctx_str}\n{kb_context}")
+                };
+                let verify_numerals = Self::should_verify_numerals(
+                    !state.facts.is_empty(),
+                    !state.step_outputs.is_empty(),
+                    !thread_ctx.raw_doc_evidence.is_empty() || !kb_evidence.is_empty(),
+                );
                 let summary = self
                     .call_verified_prose(
                         run_id,
                         "chat",
                         &req.prompt,
-                        tctx_str,
+                        &context_text,
                         &evidence,
                         mem_opt,
                         persona_opt,
+                        verify_numerals,
                         &mut state,
                     )
                     .await?;
@@ -2649,6 +2752,62 @@ impl RingRuntime {
                                     .map(|b| (b.clone(), req.prompt.clone()))
                             })
                         {
+                            if !Self::prompt_calls_for_specialist_tools(&req.prompt) {
+                                // Pure conceptual/analytical/advisory question naming a
+                                // specialist: answer directly as that specialist instead of
+                                // routing through ask_agent micro-planning.
+                                let direct_persona =
+                                    self.personas.iter().find(|p| p.id == bot_id);
+                                let (direct_mem, _) = self.load_prompt_memory(
+                                    &req.user_id,
+                                    Some(&bot_id),
+                                    &req.prompt,
+                                )?;
+                                let direct_mem_opt = (!direct_mem.trim().is_empty())
+                                    .then_some(direct_mem.as_str());
+                                let (kb_evidence, kb_context) =
+                                    self.chat_kb_snippets(run_id, req, &req.prompt).await;
+                                let base_ev = build_run_evidence(
+                                    &req.prompt,
+                                    &state.facts,
+                                    &state.step_outputs,
+                                );
+                                let evidence = if kb_evidence.is_empty() {
+                                    base_ev
+                                } else {
+                                    format!("{base_ev}\n{kb_evidence}")
+                                };
+                                let verify_numerals = Self::should_verify_numerals(
+                                    !state.facts.is_empty(),
+                                    !state.step_outputs.is_empty(),
+                                    !kb_evidence.is_empty(),
+                                );
+                                let summary = self
+                                    .call_verified_prose(
+                                        run_id,
+                                        "chat",
+                                        &req.prompt,
+                                        &kb_context,
+                                        &evidence,
+                                        direct_mem_opt,
+                                        direct_persona,
+                                        verify_numerals,
+                                        &mut state,
+                                    )
+                                    .await?;
+                                return self
+                                    .finish_done(
+                                        run_id,
+                                        req,
+                                        DoneStatus::Completed,
+                                        &summary,
+                                        Vec::new(),
+                                        &state,
+                                        None,
+                                        started_at,
+                                    )
+                                    .await;
+                            }
                             let mut args_map = BTreeMap::new();
                             args_map.insert("bot_id".to_owned(), json!(bot_id));
                             args_map.insert("task".to_owned(), json!(task));
@@ -2742,21 +2901,54 @@ impl RingRuntime {
                                     "family": "chat",
                                 }),
                             )?;
-                            let (mem_ctx, _) =
-                                self.load_prompt_memory(&req.user_id, Some("lead"), &req.prompt)?;
+                            let active_bot = Self::resolve_chat_bot_id(
+                                &self.personas,
+                                req.bot_id.as_deref(),
+                                &req.prompt,
+                            );
+                            let persona_opt =
+                                self.personas.iter().find(|p| p.id == active_bot);
+                            let (mem_ctx, _) = self.load_prompt_memory(
+                                &req.user_id,
+                                Some(&active_bot),
+                                &req.prompt,
+                            )?;
                             let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
                             let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
-                            let evidence =
-                                build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                            let base_ev = build_run_evidence(
+                                &req.prompt,
+                                &state.facts,
+                                &state.step_outputs,
+                            );
+                            let (kb_evidence, kb_context) =
+                                self.chat_kb_snippets(run_id, req, &req.prompt).await;
+                            let evidence = if kb_evidence.is_empty() {
+                                base_ev
+                            } else {
+                                format!("{base_ev}\n{kb_evidence}")
+                            };
+                            let context_text = if kb_context.is_empty() {
+                                tctx_str.to_owned()
+                            } else if tctx_str.is_empty() {
+                                kb_context
+                            } else {
+                                format!("{tctx_str}\n{kb_context}")
+                            };
+                            let verify_numerals = Self::should_verify_numerals(
+                                !state.facts.is_empty(),
+                                !state.step_outputs.is_empty(),
+                                !kb_evidence.is_empty(),
+                            );
                             let summary = self
                                 .call_verified_prose(
                                     run_id,
                                     "chat",
                                     &req.prompt,
-                                    tctx_str,
+                                    &context_text,
                                     &evidence,
                                     mem_opt,
-                                    None,
+                                    persona_opt,
+                                    verify_numerals,
                                     &mut state,
                                 )
                                 .await?;
@@ -3574,7 +3766,47 @@ impl RingRuntime {
 
             let step_timer = Instant::now();
 
-            // Pre-execution Safe tier approval for model-added Read/Artifact/Meta steps after content taint (S3).
+            // Recompute step policy at execution time against live run taint (S3):
+            // - Model-added steps must be re-validated if taint appeared after planning/replanning.
+            // - `ask_agent` takes free-form delegated tasks filled after prior tainted steps, so it
+            //   always requires Safe approval once Content taint is present.
+            if !step_meta.planned_before_taint {
+                if let Err(err) = validate_replanned_step(
+                    plan.steps[step_idx].effect,
+                    &tool_name,
+                    step_recipe_id.as_deref(),
+                    &state.taint,
+                ) {
+                    let cur_idx = plan
+                        .steps
+                        .iter()
+                        .position(|s| s.id == step_id)
+                        .unwrap_or(step_idx);
+                    plan.steps[cur_idx].status = StepStatus::Denied;
+                    state.remaining.push(format!("{step_title}: {}", err.message));
+                    self.record_step_denied(
+                        run_id,
+                        req,
+                        &step_id,
+                        &tool_name,
+                        err.code,
+                        &err.message,
+                        step_timer.elapsed().as_millis() as u64,
+                    )?;
+                    self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                    self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
+                    continue;
+                }
+            }
+            plan.steps[step_idx].tier = tier_for_recipe_step(
+                plan.steps[step_idx].effect,
+                &tool_name,
+                step_recipe_id.as_deref(),
+                &state.taint,
+                step_meta.planned_before_taint,
+            );
+
+            // Pre-execution Safe tier approval for model-added Read/Artifact/Meta steps (S3).
             if plan.steps[step_idx].tier == Tier::Safe
                 && !matches!(
                     plan.steps[step_idx].effect,
@@ -6812,6 +7044,11 @@ impl RingRuntime {
             let ctx_text =
                 serde_json::to_string_pretty(&wrapped_outputs).unwrap_or_else(|_| "{}".to_owned());
             let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+            let verify_numerals = Self::should_verify_numerals(
+                !state.facts.is_empty(),
+                !state.step_outputs.is_empty(),
+                true,
+            );
             return self
                 .call_verified_prose(
                     run_id,
@@ -6821,6 +7058,7 @@ impl RingRuntime {
                     &evidence,
                     mem_opt,
                     persona_opt,
+                    verify_numerals,
                     state,
                 )
                 .await;
@@ -9678,6 +9916,91 @@ impl RingRuntime {
         coworker_cap_for_personas(&self.personas, bot_id)
     }
 
+/// Resolve which specialist persona should answer a direct chat turn.
+/// Honors an explicitly selected valid `req_bot_id` first; falls back to
+/// explicit-delegation text matches, then `"lead"`.
+fn resolve_chat_bot_id(
+    personas: &[RingBotPersona],
+    req_bot_id: Option<&str>,
+    prompt: &str,
+) -> String {
+    if let Some(selected) = req_bot_id
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "lead")
+    {
+        if personas.iter().any(|p| p.id == selected) {
+            return selected.to_owned();
+        }
+    }
+    if let Some((bid, _)) = match_explicit_delegation(prompt, personas) {
+        return bid;
+    }
+    "lead".to_owned()
+}
+
+fn contains_bounded_word(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(idx, _)| {
+        let before_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        let end = idx + needle.len();
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
+/// True when the prompt genuinely calls for file/doc/vault/company/calculation
+/// tooling (delegate via `ask_agent`); pure conceptual/analytical/advisory
+/// questions return false so the specialist answers directly instead of
+/// hitting constrained micro-planner `cannot_do` fallbacks.
+fn prompt_calls_for_specialist_tools(prompt: &str) -> bool {
+    const EXT_SIGNALS: &[&str] = &[
+        ".csv", ".xlsx", ".docx", ".pptx", ".pdf", ".md", ".txt", ".log",
+    ];
+    const PHRASE_SIGNALS: &[&str] = &[
+        "list files",
+        "list all files",
+        "list directory",
+        "list folder",
+        "run diagnostics",
+        "run the diagnostics",
+        "run check",
+    ];
+    const WORD_SIGNALS: &[&str] = &[
+        "file", "files", "document", "documents", "spreadsheet", "workbook", "table", "chart",
+        "graph", "calculate", "calculation", "compute", "verify", "check", "search", "find",
+        "diagnostics", "diagnostic", "extract", "email", "mail", "send", "folder", "directory",
+        "upload", "attach", "download", "compare", "summarize", "summary", "draft", "memo",
+        "report", "invoice", "receipt", "vault", "workspace",
+    ];
+    let lower = prompt.to_ascii_lowercase();
+    if EXT_SIGNALS.iter().any(|e| lower.contains(e))
+        || PHRASE_SIGNALS.iter().any(|p| lower.contains(p))
+    {
+        return true;
+    }
+    WORD_SIGNALS
+        .iter()
+        .any(|sig| Self::contains_bounded_word(&lower, sig))
+}
+
+/// Numeral verification only runs when external evidence exists; with no
+/// facts, step outputs, thread docs, or KB hits the prose is ungrounded Q&A
+/// and must NOT be rewritten into the canned fallback.
+fn should_verify_numerals(
+    has_facts: bool,
+    has_step_outputs: bool,
+    has_extra_evidence: bool,
+) -> bool {
+    has_facts || has_step_outputs || has_extra_evidence
+}
+
     fn infer_active_bot_id(&self, prompt: &str, candidates: &[String]) -> String {
         if let Some((bid, _)) = match_explicit_delegation(prompt, &self.personas) {
             return bid;
@@ -9760,6 +10083,7 @@ impl RingRuntime {
         evidence: &str,
         memory_section: Option<&str>,
         persona_opt: Option<&RingBotPersona>,
+        verify_numerals: bool,
         state: &mut RunState,
     ) -> RingResult<String> {
         let facts = state.facts.clone();
@@ -9777,7 +10101,7 @@ impl RingRuntime {
             let run_llm = self.llm_for_run(run_id);
             let layout = ProsePromptLayout {
                 persona: active_persona,
-                glossary: None,
+                glossary: self.domain_glossary.as_ref(),
                 memory_section,
                 now_local: Some(&now_local),
             };
@@ -9854,6 +10178,16 @@ impl RingRuntime {
 
             match substitute_facts(&raw, &facts) {
                 Ok(substituted) => {
+                    if !verify_numerals {
+                        // No external evidence: ungrounded Q&A must NOT be rewritten
+                        // into the canned fallback. Accept verbatim, report clean.
+                        final_text = substituted;
+                        final_report = VerifierReport {
+                            ok: true,
+                            unsupported: Vec::new(),
+                        };
+                        break;
+                    }
                     let report = check_numerals(&substituted, evidence);
                     if report.ok {
                         final_text = substituted;
@@ -9867,6 +10201,18 @@ impl RingRuntime {
                             "Your draft cited unverified numeral(s): {}. Use only {{{{fact_name}}}} placeholders or figures explicitly in tool results.",
                             bad_list.join(", ")
                         ));
+                        // Signal the retry immediately so clients can reset the
+                        // draft stream instead of mashing both drafts together.
+                        let _ = self.emit_persisted(
+                            run_id,
+                            "verifier",
+                            json!({
+                                "run_id": run_id,
+                                "step_id": step_id,
+                                "ok": false,
+                                "unsupported": report.unsupported,
+                            }),
+                        );
                     } else {
                         final_text =
                             replace_unsupported_sentences(&substituted, &report.unsupported);
@@ -10706,5 +11052,107 @@ mod v2_unit_tests {
             .unwrap();
         assert!(pin_mem.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn chat_test_bot(id: &str, with_tools: bool) -> RingBotPersona {
+        RingBotPersona {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            ring_tools: if with_tools {
+                vec!["kb_search".to_owned()]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_chat_bot_honors_selected_specialist_over_lead_default() {
+        let personas = vec![
+            chat_test_bot("lead", false),
+            chat_test_bot("engineer", true),
+            chat_test_bot("analyst", true),
+        ];
+        // Explicitly selected specialist wins even for generic prompts.
+        assert_eq!(
+            RingRuntime::resolve_chat_bot_id(&personas, Some("engineer"), "what is Rust?"),
+            "engineer"
+        );
+        // Unknown selection falls back to explicit text match, then lead.
+        assert_eq!(
+            RingRuntime::resolve_chat_bot_id(&personas, Some("nope"), "ask analyst about x"),
+            "analyst"
+        );
+        assert_eq!(
+            RingRuntime::resolve_chat_bot_id(&personas, None, "hello"),
+            "lead"
+        );
+        // Explicit lead selection still honors text matches.
+        assert_eq!(
+            RingRuntime::resolve_chat_bot_id(
+                &personas,
+                Some("lead"),
+                "ask engineer to check this"
+            ),
+            "engineer"
+        );
+    }
+
+    #[test]
+    fn tool_intent_detector_routes_conceptual_questions_to_direct_prose() {
+        for prompt in [
+            "check this spreadsheet for errors",
+            "verify invoice INV-1 totals",
+            "find the quarterly report",
+            "run the diagnostics",
+            "search my files for the contract",
+        ] {
+            assert!(
+                RingRuntime::prompt_calls_for_specialist_tools(prompt),
+                "expected tool intent: {prompt}"
+            );
+        }
+        for prompt in [
+            "what do you think about our strategy?",
+            "explain how caching works",
+            "should we expand to new markets?",
+            "is this a good idea?",
+            "List 3 key causes of tail latency spikes in production services and 1 mitigation each.",
+        ] {
+            assert!(
+                !RingRuntime::prompt_calls_for_specialist_tools(prompt),
+                "expected conceptual: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_gate_skips_fallback_without_external_evidence() {
+        assert!(!RingRuntime::should_verify_numerals(false, false, false));
+        assert!(RingRuntime::should_verify_numerals(true, false, false));
+        assert!(RingRuntime::should_verify_numerals(false, true, false));
+        assert!(RingRuntime::should_verify_numerals(false, false, true));
+    }
+
+    #[test]
+    fn engineer_and_specialist_templates_allow_verify_calculation() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "../../bots/engineer.toml",
+            "../../bots/templates/specialist.toml",
+        ] {
+            let text = std::fs::read_to_string(manifest.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let val: toml::Value = toml::from_str(&text).unwrap();
+            let tools = val
+                .get("ring_tools")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("{rel} missing ring_tools array"));
+            assert!(
+                tools.iter().any(|t| t.as_str() == Some("verify_calculation")),
+                "{rel} ring_tools must include verify_calculation"
+            );
+        }
     }
 }

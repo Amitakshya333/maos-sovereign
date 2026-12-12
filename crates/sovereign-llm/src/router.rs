@@ -47,7 +47,7 @@ pub fn route_task(
         &[
             "python",
             "script",
-            "code",
+            "source code",
             "rust",
             "function",
             "refactor",
@@ -58,7 +58,22 @@ pub fn route_task(
             "run_sandbox",
             "diagnostic script",
         ],
-    ) {
+    ) || (contains_word_phrase(&lower, "code")
+        && ![
+            "safety code",
+            "building code",
+            "fire code",
+            "zip code",
+            "postal code",
+            "area code",
+            "error code",
+            "status code",
+            "color code",
+            "dress code",
+        ]
+        .iter()
+        .any(|non_prog| lower.contains(non_prog)))
+    {
         return TaskKind::Code;
     }
 
@@ -94,6 +109,16 @@ fn has_explicit_text_tool_request(lower: &str) -> bool {
             "make_docx",
             "make_pptx",
             "make_xlsx",
+            "company_search",
+            "series_query",
+            "facts_at",
+            "entity_history",
+            "brief_ask",
+            "compare_periods",
+            "summarize",
+            "summarise",
+            "report",
+            "threshold",
         ],
     )
 }
@@ -155,5 +180,63 @@ fn is_image_attachment(raw_path: &str) -> bool {
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
+    needles
+        .iter()
+        .any(|needle| contains_word_phrase(haystack, needle))
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod router_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn route_task_uses_word_boundaries_and_avoids_spurious_swaps() {
+        assert_eq!(
+            route_task("check the description in the transcript", &[], None),
+            TaskKind::Reasoning
+        );
+        assert_eq!(
+            route_task("review safety code requirements", &[], Some(ModelRole::Reasoning)),
+            TaskKind::Reasoning
+        );
+        assert_eq!(
+            route_task(
+                "summarize thresholds with company_search",
+                &[],
+                Some(ModelRole::Vision)
+            ),
+            TaskKind::Reasoning
+        );
+        assert_eq!(
+            route_task("write a python script for parsing", &[], None),
+            TaskKind::Code
+        );
+        assert_eq!(
+            route_task("inspect photo", &["scan.png".to_owned()], None),
+            TaskKind::Vision
+        );
+    }
 }

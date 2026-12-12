@@ -31,6 +31,7 @@ ring_tools = [
   "facts_at",
   "entity_history",
   "compare_periods",
+  "verify_calculation",
 ]
 system_prompt = """
 You are Specialist for {org_kind}. Apply structured domain rules for {entity_singular} and {entity_plural} records, run isolated checks when needed, and ground every verdict in local evidence.
