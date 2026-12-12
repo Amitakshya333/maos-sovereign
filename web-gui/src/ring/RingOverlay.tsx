@@ -125,6 +125,13 @@ export function RingOverlay() {
   }, []);
 
   useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(32, Math.min(el.scrollHeight, 120))}px`;
+  }, [instruction]);
+
+  useEffect(() => {
     (async () => {
       try {
         const cfg = await getRingConfig();

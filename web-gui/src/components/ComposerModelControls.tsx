@@ -1,6 +1,6 @@
 // DESIGN.md D2 & D6: Model chip on header / composer shows clean "Auto"
 // (or short name when user pins one). Raw model IDs live strictly inside the popover.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ConfiguredModelInfo } from '../types';
 import { CheckIcon, ChevronDownIcon } from './icons';
 
@@ -29,6 +29,12 @@ function shortModelLabel(id: string): string {
   return id;
 }
 
+interface PopoverPlacement {
+  vertical: 'up' | 'down';
+  horizontal: 'left' | 'right';
+  maxHeight: number;
+}
+
 export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
   models,
   modelResident,
@@ -42,7 +48,41 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
   modelError = null,
 }) => {
   const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<PopoverPlacement>({
+    vertical: 'up',
+    horizontal: 'right',
+    maxHeight: 340,
+  });
   const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const updatePlacement = () => {
+      const el = wrapRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const spaceAbove = Math.max(0, rect.top - 12);
+      const spaceBelow = Math.max(0, vh - rect.bottom - 12);
+      // Prefer opening downwards when near topbar or when there's clearly more room below.
+      const vertical: 'up' | 'down' =
+        spaceAbove < 300 && spaceBelow > spaceAbove ? 'down' : 'up';
+      const availableV = vertical === 'down' ? spaceBelow : spaceAbove;
+      const maxHeight = Math.max(160, Math.min(360, Math.floor(availableV)));
+      const popWidth = 280;
+      const fitsLeft = rect.left + popWidth <= vw - 12;
+      const fitsRight = rect.right >= popWidth + 12;
+      // Align to the left edge of the chip if aligning right would clip off the left side,
+      // or if the chip sits in the left half of the viewport.
+      const horizontal: 'left' | 'right' =
+        !fitsRight || (fitsLeft && rect.left < vw / 2) ? 'left' : 'right';
+      setPlacement({ vertical, horizontal, maxHeight });
+    };
+    updatePlacement();
+    window.addEventListener('resize', updatePlacement);
+    return () => window.removeEventListener('resize', updatePlacement);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -92,12 +132,17 @@ export const ComposerModelControls: React.FC<ComposerModelControlsProps> = ({
         <span>{pillLabel}</span>
         {enableThinking && <span className="cw-model-think-tag">· Think</span>}
         <span className="cw-model-caret" aria-hidden="true">
-                <ChevronDownIcon size={13} />
-              </span>
+          <ChevronDownIcon size={13} />
+        </span>
       </button>
 
       {open && (
-        <div className="cw-model-popover" role="menu" aria-label="Models">
+        <div
+          className={`cw-model-popover pos-${placement.vertical} align-${placement.horizontal}`}
+          style={{ maxHeight: `${placement.maxHeight}px` }}
+          role="menu"
+          aria-label="Models"
+        >
           <div className="cw-model-pop-head">Model selection</div>
           <button
             type="button"

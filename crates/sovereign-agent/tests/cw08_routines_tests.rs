@@ -889,3 +889,76 @@ async fn tell_suppresses_normal_delivers_alert_refuses_writes_and_weekdays_skips
     assert!(!h.workspace.join("blocked_by_tell").exists());
     assert_eq!(h.approvals.pending_count(), 0);
 }
+
+#[tokio::test]
+async fn freeform_routine_routes_prompt_without_recipe_not_found() {
+    let llm = Arc::new(QueueLlm::new(vec![
+        r#"{"root":{"root":"downloads","rel":""}}"#.into(),
+        r#"{"name_contains":null,"file_type":"pdf"}"#.into(),
+        "Checked Downloads — 0 PDFs found.".into(),
+        "All priorities on track.".into(),
+    ]));
+    let h = Harness::new("freeform_route", llm);
+
+    // 1. Freeform routine whose prompt routes to a matching recipe (file_find).
+    let mut inp = base_routine_input("weekdays 08:30", "2026-12-10T08:30:00Z");
+    inp.recipe_id = "freeform".into();
+    inp.slots_json = "{}".into();
+    inp.title_sentence = "Find PDFs in Downloads".into();
+    let rtn = h.store.insert_routine(&inp).unwrap();
+
+    let run = h
+        .runtime
+        .trigger_routine_now("local:u", &rtn.id, "2026-12-10T08:30:00Z")
+        .await
+        .unwrap();
+    assert_ne!(
+        run.status, "failed",
+        "freeform routine must not fail: summary={:?} error={:?}",
+        run.summary, run.error
+    );
+
+    // 2. Freeform routine whose prompt routes to Chat.
+    let mut inp_chat = base_routine_input("weekdays 09:00", "2026-12-10T09:00:00Z");
+    inp_chat.recipe_id = "freeform".into();
+    inp_chat.slots_json = "{}".into();
+    inp_chat.title_sentence = "Check priorities and deadlines".into();
+    let rtn_chat = h.store.insert_routine(&inp_chat).unwrap();
+
+    let run_chat = h
+        .runtime
+        .trigger_routine_now("local:u", &rtn_chat.id, "2026-12-10T09:00:00Z")
+        .await
+        .unwrap();
+    assert_ne!(
+        run_chat.status, "failed",
+        "freeform chat routine must not fail: summary={:?} error={:?}",
+        run_chat.summary, run_chat.error
+    );
+
+    // 3. Freeform routine whose prompt starts with "Every weekday morning, ..." must NOT
+    // re-trigger routine_create (it is already executing as a routine).
+    let llm_weekday = Arc::new(QueueLlm::new(vec![
+        r#"{"since":null,"limit":10,"roots":"downloads"}"#.into(),
+        "Checked Downloads — 0 new files.".into(),
+    ]));
+    let h_wk = Harness::new("freeform_weekday", llm_weekday);
+    let mut inp_wk = base_routine_input("weekdays 08:30", "2026-12-10T08:30:00Z");
+    inp_wk.recipe_id = "freeform".into();
+    inp_wk.slots_json = "{}".into();
+    inp_wk.title_sentence =
+        "Every weekday morning, list any new files added to my Downloads folder".into();
+    let rtn_wk = h_wk.store.insert_routine(&inp_wk).unwrap();
+
+    let run_wk = h_wk
+        .runtime
+        .trigger_routine_now("local:u", &rtn_wk.id, "2026-12-10T08:30:00Z")
+        .await
+        .unwrap();
+    assert_eq!(h_wk.approvals.pending_count(), 0, "routine execution must not propose routine_create");
+    assert_ne!(
+        run_wk.status, "failed",
+        "weekday freeform routine must not fail: summary={:?} error={:?}",
+        run_wk.summary, run_wk.error
+    );
+}

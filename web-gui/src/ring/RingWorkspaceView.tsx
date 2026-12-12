@@ -9,6 +9,7 @@
 // - Right panel (Overview | Files | Threads | Settings with D4 16-swatch + 5 glyph customizer)
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { downloadArtifact, fetchNetmon } from '../api/client';
+import { useOptionalSession } from '../api/sessionStore';
 import { ComposerModelControls } from '../components/ComposerModelControls';
 import {
   AtSignIcon,
@@ -284,6 +285,8 @@ type RightTab = 'overview' | 'files' | 'threads' | 'settings';
 type ContactsTab = 'all' | 'unread';
 
 export function RingWorkspaceView() {
+  const session = useOptionalSession();
+  const authNeeded = session?.authNeeded ?? false;
   const run = useRingRun();
   const { state } = run;
   const modelSel = useModelSelector();
@@ -539,6 +542,9 @@ export function RingWorkspaceView() {
   }, []);
 
   useEffect(() => {
+    if (authNeeded) return;
+    setLoadError(null);
+    setDisabled(false);
     (async () => {
       try {
         const cfg = await getRingConfig();
@@ -570,22 +576,42 @@ export function RingWorkspaceView() {
         const initialId = runHashId() ?? r[0]?.run_id ?? null;
         const handoffBot = window.localStorage.getItem('maos:cw:active-bot');
         const handoffThread = window.localStorage.getItem('maos:cw:active-thread');
+        const handoffNew = window.localStorage.getItem('maos:cw:new-thread');
         const draftPrompt = window.localStorage.getItem('maos:cw:draft-prompt');
         if (handoffBot) window.localStorage.removeItem('maos:cw:active-bot');
         if (handoffThread) window.localStorage.removeItem('maos:cw:active-thread');
+        if (handoffNew) window.localStorage.removeItem('maos:cw:new-thread');
         if (draftPrompt) {
           window.localStorage.removeItem('maos:cw:draft-prompt');
           setInstruction(draftPrompt);
         }
 
-        if (handoffThread) {
+        if (handoffNew) {
+          setSelectedThreadId(null);
+          setThreadTurns([]);
+          setThreadFiles([]);
+          setSelectedRunId(null);
+          run.reset(true);
+        } else if (handoffThread) {
           const threadRuns = r.filter((x) => (x.thread_id || x.run_id) === handoffThread);
           const targetRun = threadRuns[0] ?? r.find((x) => x.bot_id === handoffBot);
           setSelectedThreadId(handoffThread);
           if (handoffBot) setActiveCoworkerId(handoffBot);
           if (targetRun) {
             setSelectedRunId(targetRun.run_id);
-            await run.attach(targetRun.run_id);
+            await run.attach(targetRun.run_id, handoffThread);
+          } else {
+            try {
+              const detail = await getThreadDetail(handoffThread);
+              setThreadTurns(detail.runs);
+              const tid = detail.thread.active_run_id ?? detail.runs[detail.runs.length - 1]?.run_id ?? null;
+              if (tid) {
+                setSelectedRunId(tid);
+                await run.attach(tid, handoffThread);
+              }
+            } catch {
+              // fallback
+            }
           }
         } else if (handoffBot) {
           setActiveCoworkerId(handoffBot);
@@ -608,7 +634,7 @@ export function RingWorkspaceView() {
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authNeeded]);
 
   // Keep live coworker memory count synced for Settings -> Knows (D5)
   useEffect(() => {
@@ -888,17 +914,66 @@ export function RingWorkspaceView() {
     }
   };
 
-  const newThread = (coworkerId = activeCoworkerId) => {
-    setToast(null);
-    setActiveCoworkerId(coworkerId);
-    setSelectedThreadId(null);
-    setThreadTurns([]);
-    setThreadFiles([]);
-    setSelectedRunId(null);
-    run.reset(true);
-    window.history.replaceState(null, '', '#/ring');
-    inputRef.current?.focus();
-  };
+  const newThread = useCallback(
+    (coworkerId = activeCoworkerId) => {
+      setToast(null);
+      setActiveCoworkerId(coworkerId);
+      setSelectedThreadId(null);
+      setThreadTurns([]);
+      setThreadFiles([]);
+      setSelectedRunId(null);
+      run.reset(true);
+      window.history.replaceState(null, '', '#/ring');
+      inputRef.current?.focus();
+    },
+    [activeCoworkerId, run],
+  );
+
+  useEffect(() => {
+    const onSelectThreadEv = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ threadId?: string; botId?: string }>).detail;
+      const tid = detail?.threadId;
+      if (!tid) return;
+      try {
+        window.localStorage.removeItem('maos:cw:active-thread');
+        window.localStorage.removeItem('maos:cw:active-bot');
+      } catch {
+        // storage optional
+      }
+      const match = threads.find((t) => t.thread_id === tid);
+      if (match) {
+        void selectThread(match, detail?.botId ?? match.bot_id ?? undefined);
+      } else {
+        setSelectedThreadId(tid);
+        if (detail?.botId) setActiveCoworkerId(detail.botId);
+        void getThreadDetail(tid)
+          .then((d) => {
+            setThreadTurns(d.runs);
+            const rid = d.thread.active_run_id ?? d.runs[d.runs.length - 1]?.run_id ?? null;
+            if (rid) {
+              setSelectedRunId(rid);
+              void run.attach(rid, tid);
+            }
+          })
+          .catch(() => undefined);
+      }
+    };
+    const onNewThreadEv = () => {
+      try {
+        window.localStorage.removeItem('maos:cw:new-thread');
+      } catch {
+        // storage optional
+      }
+      newThread();
+    };
+    window.addEventListener('maos:select-thread', onSelectThreadEv);
+    window.addEventListener('maos:new-thread', onNewThreadEv);
+    return () => {
+      window.removeEventListener('maos:select-thread', onSelectThreadEv);
+      window.removeEventListener('maos:new-thread', onNewThreadEv);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [newThread, threads]);
 
   const selectRun = async (run_id: string, openInspector = false) => {
     setSelectedRunId(run_id);
@@ -988,6 +1063,13 @@ export function RingWorkspaceView() {
       setMentionOpen(false);
     }
   };
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(32, Math.min(el.scrollHeight, 160))}px`;
+  }, [instruction]);
 
   const insertMention = (coworker: CoworkerProfile) => {
     const token = `@${coworker.name} `;

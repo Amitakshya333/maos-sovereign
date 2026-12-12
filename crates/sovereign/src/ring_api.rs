@@ -22,6 +22,7 @@ use sovereign_agent::ring::{
 };
 use sovereign_kb::vault::Caller;
 use std::convert::Infallible;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -272,10 +273,19 @@ async fn post_runs(
             body.client
         )));
     }
+    let mut normalized_attachments = Vec::with_capacity(body.attachments.len());
     for att in &body.attachments {
-        let vp = match ring.roots.parse(att) {
-            Ok(v) => v,
-            Err(e) => return ring_err_response(e),
+        let trimmed = att.trim();
+        let vp = if Path::new(trimmed).is_absolute() {
+            match ring.roots.to_vpath(Path::new(trimmed)) {
+                Ok(v) => v,
+                Err(e) => return ring_err_response(e),
+            }
+        } else {
+            match ring.roots.parse(trimmed) {
+                Ok(v) => v,
+                Err(e) => return ring_err_response(e),
+            }
         };
         match ring.host.stat(&vp).await {
             Ok(Some(m)) if !m.is_dir => {}
@@ -286,6 +296,7 @@ async fn post_runs(
             }
             Err(e) => return ring_err_response(e),
         }
+        normalized_attachments.push(vp.as_str().to_owned());
     }
 
     let user_id = caller.user_id.clone();
@@ -297,7 +308,7 @@ async fn post_runs(
         .map(str::to_owned);
     match ring.start_run(StartRun {
         prompt: body.prompt,
-        attachments: body.attachments,
+        attachments: normalized_attachments,
         mode: body.mode,
         auto_approve: body.auto_approve,
         user_id,

@@ -53,6 +53,11 @@ interface ForceEdge extends SimulationLinkDatum<ForceNode> {
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
+function stripYamlFrontmatter(md: string): string {
+  const m = /^---\r?\n[\s\S]*?\r?\n---\r?\n*/.exec(md);
+  return m ? md.slice(m[0].length) : md;
+}
+
 function formatGraphNodeLabel(node: VaultGraphNode): string {
   const id = node.id || node.path || '';
   const rawLabel = node.label || node.title || id.split('/').pop()?.replace(/\.md$/, '') || id;
@@ -661,7 +666,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
             </div>
             <div className="cw-vault-md">
               <MarkdownText
-                text={activeNote.content_md}
+                text={stripYamlFrontmatter(activeNote.content_md)}
                 onWikiLink={(targetPath) => void openNote(targetPath)}
               />
             </div>

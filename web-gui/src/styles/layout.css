@@ -2276,8 +2276,12 @@ button.sov-check-row:hover {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  overflow: hidden;
+  overflow: visible;
   transition: border-color var(--dur-state) var(--ease-out), box-shadow var(--dur-state) var(--ease-out);
+}
+
+.composer-shell:hover {
+  border-color: var(--border-bright);
 }
 
 .composer-shell:focus-within {
@@ -2294,7 +2298,7 @@ button.sov-check-row:hover {
 
 .composer-main-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
   padding: 8px 10px 8px 14px;
 }
@@ -2303,10 +2307,15 @@ button.sov-check-row:hover {
 .composer-input:focus {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 28px;
+  max-height: 160px;
+  overflow-y: auto;
+  resize: none;
   border: none !important;
   background: transparent !important;
   padding: 4px 0 !important;
   font-size: 13.5px;
+  line-height: 1.45;
   color: var(--text);
 }
 
@@ -2398,7 +2407,7 @@ button.sov-check-row:hover {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
 }
 
 .composer-model-controls.compact {
@@ -2772,6 +2781,10 @@ button.sov-check-row:hover {
   .app-body {
     flex-direction: column;
     gap: 8px;
+  }
+  .cw-app-root .app-body {
+    flex-direction: row;
+    gap: 0;
   }
   /* Mobile & Tablet: Bottom Dock uses clean matte surface with hairline rule */
   .app-activity-bar.side-liquid-glass {
@@ -3229,6 +3242,7 @@ button.sov-check-row:hover {
 /* Auto Model Chip & Popover (D2) */
 .composer-model-controls {
   position: relative;
+  flex: 0 0 auto;
 }
 
 .cw-model-chip {
@@ -3243,11 +3257,20 @@ button.sov-check-row:hover {
   color: var(--text-2);
   font-size: var(--text-xs);
   font-weight: var(--weight-label);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out);
 }
 
-.cw-model-chip:hover {
+.cw-model-chip:hover:not(:disabled) {
   background: var(--surface-raised);
+  border-color: var(--border-bright);
   color: var(--text);
+}
+
+.cw-model-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .cw-model-chip.pinned {
@@ -3278,15 +3301,37 @@ button.sov-check-row:hover {
   bottom: calc(100% + var(--space-6));
   right: 0;
   width: 280px;
+  max-width: calc(100vw - 24px);
+  overflow-y: auto;
   padding: var(--space-8);
   border-radius: var(--radius-card);
   background: var(--surface-raised);
   border: 1px solid var(--hairline-strong);
   box-shadow: var(--shadow-float);
-  z-index: 350;
+  z-index: 600;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+.cw-model-popover.pos-down {
+  top: calc(100% + var(--space-6));
+  bottom: auto;
+}
+
+.cw-model-popover.pos-up {
+  bottom: calc(100% + var(--space-6));
+  top: auto;
+}
+
+.cw-model-popover.align-left {
+  left: 0;
+  right: auto;
+}
+
+.cw-model-popover.align-right {
+  right: 0;
+  left: auto;
 }
 
 .cw-model-pop-head {
@@ -3312,11 +3357,18 @@ button.sov-check-row:hover {
   border-radius: var(--radius-btn);
   text-align: left;
   color: var(--text);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
-.cw-model-opt:hover,
+.cw-model-opt:hover:not(:disabled),
 .cw-model-opt.active {
   background: var(--surface-hover);
+}
+
+.cw-model-opt:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .cw-model-opt-main {
@@ -3334,9 +3386,8 @@ button.sov-check-row:hover {
 .cw-model-opt-sub {
   font-size: var(--text-xs);
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  line-height: 1.35;
 }
 
 .cw-model-check {
@@ -3347,6 +3398,10 @@ button.sov-check-row:hover {
 }
 
 @media (max-width: 760px) {
+  .cw-app-root .app-body {
+    flex-direction: column;
+    gap: 0;
+  }
   .cw-icon-rail {
     order: 3;
     width: 100%;

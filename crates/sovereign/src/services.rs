@@ -229,11 +229,21 @@ fn entity_matches(row_entity: &str, filter: &str) -> bool {
 pub struct DaemonCompanyVault {
     kb: Arc<SqliteKbStore>,
     vault: Option<Arc<VaultDb>>,
+    notes_dir: Option<PathBuf>,
 }
 
 impl DaemonCompanyVault {
     pub fn new(kb: Arc<SqliteKbStore>, vault: Option<Arc<VaultDb>>) -> Self {
-        Self { kb, vault }
+        Self {
+            kb,
+            vault,
+            notes_dir: None,
+        }
+    }
+
+    pub fn with_notes_dir(mut self, notes_dir: PathBuf) -> Self {
+        self.notes_dir = Some(notes_dir);
+        self
     }
 
     fn vault(&self) -> Result<Arc<VaultDb>> {
@@ -495,6 +505,40 @@ impl CompanyVaultBackend for DaemonCompanyVault {
         }))
     }
 
+    fn read_note(&self, caller: &AgentCaller, path: &str) -> Result<Option<String>> {
+        let vault = self.vault()?;
+        let Some(ref notes_dir) = self.notes_dir else {
+            return Ok(None);
+        };
+        let clean = path.trim().replace('\\', "/");
+        let clean = clean.trim_start_matches('/');
+        if clean.is_empty() || clean.contains("..") {
+            return Ok(None);
+        }
+        let vc = vault_caller_from_agent(caller);
+        let Some(row) = vault.get_note_as(&vc, clean)? else {
+            return Ok(None);
+        };
+        let canon_root = std::fs::canonicalize(notes_dir).map_err(|e| {
+            SovereignError::Io(format!("vault notes_dir unavailable: {e}"))
+        })?;
+        let candidate = canon_root.join(&row.path);
+        let canon_file = match std::fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+        if !canon_file.starts_with(&canon_root) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "vault note '{}' escapes notes_dir",
+                row.path
+            )));
+        }
+        let body = std::fs::read_to_string(&canon_file).map_err(|e| {
+            SovereignError::Io(format!("failed reading vault note '{}': {e}", row.path))
+        })?;
+        Ok(Some(body))
+    }
+
     fn compare_periods(
         &self,
         caller: &AgentCaller,
@@ -750,8 +794,10 @@ pub fn build_app_services_with_ring_extractor(
         sandbox: Arc::new(SovereignSandbox::new()),
         artifacts: Arc::clone(&artifacts),
         company_vault: Some(
-            Arc::new(DaemonCompanyVault::new(kb.clone(), company_vault_db))
-                as Arc<dyn CompanyVaultBackend>,
+            Arc::new(
+                DaemonCompanyVault::new(kb.clone(), company_vault_db)
+                    .with_notes_dir(cfg.vault.notes_dir.clone()),
+            ) as Arc<dyn CompanyVaultBackend>,
         ),
     });
     let approvals = Arc::new(ApprovalHub::new());

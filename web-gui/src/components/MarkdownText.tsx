@@ -364,17 +364,54 @@ export function MarkdownText({
       continue;
     }
 
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
-        i += 1;
+    // Ordered list (supports sub-bullets nested inside items and preserves explicit start numbers)
+    const olHead = /^(\d+)\.\s+/.exec(trimmed);
+    if (olHead) {
+      const startNum = Number(olHead[1]) || 1;
+      const items: Array<{ text: string; subItems: string[] }> = [];
+      while (i < lines.length) {
+        const curTrim = lines[i].trim();
+        if (/^\d+\.\s+/.test(curTrim)) {
+          items.push({
+            text: curTrim.replace(/^\d+\.\s+/, ''),
+            subItems: [],
+          });
+          i += 1;
+          continue;
+        }
+        // Nested unordered bullet immediately following an ordered list item
+        if (/^[-*+]\s+/.test(curTrim) && items.length > 0) {
+          items[items.length - 1].subItems.push(curTrim.replace(/^[-*+]\s+/, ''));
+          i += 1;
+          continue;
+        }
+        // Blank line followed by another ordered item or indented sub-bullet continues this list
+        if (curTrim === '' && i + 1 < lines.length) {
+          const nextTrim = lines[i + 1].trim();
+          if (/^\d+\.\s+/.test(nextTrim) || (/^\s+[-*+]\s+/.test(lines[i + 1]) && items.length > 0)) {
+            i += 1;
+            continue;
+          }
+        }
+        break;
       }
       blocks.push(
-        <ol key={`blk-${b++}`} className="md-list md-ol">
+        <ol
+          key={`blk-${b++}`}
+          className="md-list md-ol"
+          start={startNum !== 1 ? startNum : undefined}
+        >
           {items.map((it, li) => (
-            <li key={li}>{renderInline(it, `ol-${b}-${li}`, onWikiLink)}</li>
+            <li key={li}>
+              {renderInline(it.text, `ol-${b}-${li}`, onWikiLink)}
+              {it.subItems.length > 0 && (
+                <ul className="md-list md-ul">
+                  {it.subItems.map((sub, si) => (
+                    <li key={si}>{renderInline(sub, `ol-${b}-${li}-sub-${si}`, onWikiLink)}</li>
+                  ))}
+                </ul>
+              )}
+            </li>
           ))}
         </ol>,
       );

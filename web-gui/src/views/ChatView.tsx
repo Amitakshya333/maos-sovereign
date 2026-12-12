@@ -103,8 +103,16 @@ export const ChatView: React.FC = () => {
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const pinnedToBottomRef = useRef<boolean>(true);
   const prevClientHeightRef = useRef<number>(0);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(28, Math.min(el.scrollHeight, 160))}px`;
+  }, [chatDraft]);
 
   const modelSel = useModelSelector(modelsData);
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
@@ -604,15 +612,11 @@ export const ChatView: React.FC = () => {
 
           <form className="composer-main-row" onSubmit={(e) => void handleSend(e)}>
             <textarea
+              ref={composerRef}
               className="composer-input"
               placeholder={`Message ${activeBot?.name ?? effectiveBotId}…`}
               value={chatDraft}
-              onChange={(e) => {
-                setChatDraft(e.target.value);
-                const el = e.currentTarget;
-                el.style.height = 'auto';
-                el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-              }}
+              onChange={(e) => setChatDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();

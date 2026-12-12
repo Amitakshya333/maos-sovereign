@@ -2304,10 +2304,27 @@ impl RingRuntime {
             let mut extra_pins = PlanPins::default();
             let available_roots = self.roots.available_names();
 
+            let is_routine_run = run_meta.as_ref().is_some_and(|r| r.client == "routine");
+            let routing_recipes: Vec<Recipe> = if is_routine_run {
+                self.recipes
+                    .iter()
+                    .filter(|r| r.id != "routine_create")
+                    .cloned()
+                    .collect()
+            } else {
+                self.recipes.clone()
+            };
+
             let routine_seeded_recipe = run_meta
                 .as_ref()
                 .filter(|r| r.client == "routine")
-                .and_then(|r| r.recipe_id.clone());
+                .and_then(|r| r.recipe_id.clone())
+                .filter(|rid| {
+                    let t = rid.trim();
+                    !t.is_empty()
+                        && t != "freeform"
+                        && (t != "digest" || self.recipes.iter().any(|r| r.id == "digest"))
+                });
 
             let at_mentions = if routine_seeded_recipe.is_none() {
                 parse_at_mentions(&req.prompt, &self.personas)
@@ -2320,10 +2337,10 @@ impl RingRuntime {
             } else if !at_mentions.is_empty() {
                 Route::Chat
             } else {
-                match route(&req.prompt, &self.recipes) {
+                match route(&req.prompt, &routing_recipes) {
                     r @ Route::Refusal(_) => r,
                     other => {
-                        if should_use_direct_delegation(&req.prompt, &self.personas, &self.recipes)
+                        if should_use_direct_delegation(&req.prompt, &self.personas, &routing_recipes)
                         {
                             Route::Chat
                         } else {
@@ -2569,8 +2586,8 @@ impl RingRuntime {
                             }),
                         )?;
 
-                        let has_delegation_bots =
-                            !eligible_delegation_bots(&self.personas).is_empty();
+                        let has_delegation_bots = !eligible_delegation_bots(&self.personas).is_empty()
+                            && prompt_requests_delegation(&req.prompt, &self.personas);
                         let lower_p = req.prompt.to_ascii_lowercase();
                         let needs_files_ext = candidates.iter().any(|c| {
                             self.recipes
@@ -2594,12 +2611,11 @@ impl RingRuntime {
                         let catalogue = planner_use_catalogue(
                             &req.prompt,
                             &candidates,
-                            &self.recipes,
+                            &routing_recipes,
                             &extra_fams,
                             has_delegation_bots,
                         );
-                        let recipe_descs: Vec<(String, String)> = self
-                            .recipes
+                        let recipe_descs: Vec<(String, String)> = routing_recipes
                             .iter()
                             .filter(|r| r.valid && catalogue.iter().any(|c| c == &r.id))
                             .map(|r| (r.id.clone(), r.description.clone()))
@@ -2716,6 +2732,24 @@ impl RingRuntime {
                             } else {
                                 format!("{base_ev}\n{kb_evidence}")
                             };
+                            let capability_ctx = if kb_context.trim().is_empty() {
+                                direct_persona
+                                    .map(|p| {
+                                        let desc = p.description.trim();
+                                        let tools = if p.ring_tools.is_empty() {
+                                            "conversation".to_owned()
+                                        } else {
+                                            p.ring_tools.join(", ")
+                                        };
+                                        format!(
+                                            "Persona capabilities for {}: {desc} (tools: {tools}; supported document types: PDF, Word .docx, Excel .xlsx, CSV, Markdown, plain text, logs, and images).",
+                                            p.name
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                kb_context
+                            };
                             let verify_numerals = Self::should_verify_numerals(
                                 !state.facts.is_empty(),
                                 !state.step_outputs.is_empty(),
@@ -2726,7 +2760,7 @@ impl RingRuntime {
                                     run_id,
                                     "chat",
                                     &req.prompt,
-                                    &kb_context,
+                                    &capability_ctx,
                                     &evidence,
                                     direct_mem_opt,
                                     direct_persona,
@@ -10093,11 +10127,36 @@ fn prompt_calls_for_specialist_tools(prompt: &str) -> bool {
         "upload", "attach", "download", "compare", "summarize", "summary", "draft", "memo",
         "report", "invoice", "receipt", "vault", "workspace",
     ];
+    const CAPABILITY_PHRASES: &[&str] = &[
+        "what kinds of",
+        "what types of",
+        "what files can",
+        "what tasks can",
+        "what can you",
+        "what can it",
+        "explain what",
+        "describe what",
+        "how can you",
+        "tell me what",
+    ];
+    const ROOT_WORDS: &[&str] = &["downloads", "documents", "desktop"];
     let lower = prompt.to_ascii_lowercase();
+    let has_path = lower.contains(":/")
+        || lower.contains(":\\")
+        || lower.contains("./")
+        || lower.contains("../");
+    let has_root_target = ROOT_WORDS
+        .iter()
+        .any(|r| Self::contains_bounded_word(&lower, r));
     if EXT_SIGNALS.iter().any(|e| lower.contains(e))
         || PHRASE_SIGNALS.iter().any(|p| lower.contains(p))
+        || has_path
+        || has_root_target
     {
         return true;
+    }
+    if CAPABILITY_PHRASES.iter().any(|c| lower.contains(c)) {
+        return false;
     }
     WORD_SIGNALS
         .iter()
@@ -10711,6 +10770,53 @@ fn build_plan_slots(
         }
     }
     out
+}
+
+fn prompt_requests_delegation(prompt: &str, personas: &[RingBotPersona]) -> bool {
+    if !parse_at_mentions(prompt, personas).is_empty()
+        || match_explicit_delegation(prompt, personas).is_some()
+    {
+        return true;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("coworker")
+        || lower.contains("delegate")
+        || lower.contains("hand off")
+        || lower.contains("assign to")
+    {
+        return true;
+    }
+    for bot_id in eligible_delegation_bots(personas) {
+        let spaced = bot_id.replace('-', " ").to_ascii_lowercase();
+        let pname = personas
+            .iter()
+            .find(|p| p.id == bot_id)
+            .map(|p| p.name.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let matches_alias = [bot_id.to_ascii_lowercase(), spaced, pname]
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .any(|alias| {
+                lower.match_indices(&alias).any(|(idx, _)| {
+                    let before_ok = idx == 0
+                        || !lower[..idx]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric());
+                    let end = idx + alias.len();
+                    let after_ok = end == lower.len()
+                        || !lower[end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphanumeric());
+                    before_ok && after_ok
+                })
+            });
+        if matches_alias {
+            return true;
+        }
+    }
+    false
 }
 
 fn should_use_direct_delegation(

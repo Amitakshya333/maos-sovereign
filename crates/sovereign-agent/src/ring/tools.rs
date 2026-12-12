@@ -2747,7 +2747,66 @@ async fn preview_read_document(
         .extractor
         .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
 
-    let (_, vp) = resolve_file_or_unique_name(&parsed.file, ctx)?;
+    let cap = parsed
+        .max_chars
+        .unwrap_or(READ_DOCUMENT_DEFAULT_CHARS)
+        .clamp(500, 6000);
+
+    let try_vault_note = || -> Option<RingResult<PreviewOutcome>> {
+        let raw_str = parsed.file.as_str()?.trim();
+        let note_rel = raw_str
+            .split_once(":/")
+            .map(|(_, rest)| rest)
+            .unwrap_or(raw_str)
+            .trim_start_matches('/');
+        if note_rel.is_empty() {
+            return None;
+        }
+        let vault = dctx.tool_deps.and_then(|td| td.company_vault.as_ref())?;
+        let caller = dctx.caller?;
+        match vault.read_note(caller, note_rel) {
+            Ok(Some(content)) => {
+                let total_chars = content.chars().count();
+                let clipped: String = if total_chars > cap {
+                    content.chars().take(cap).collect()
+                } else {
+                    content
+                };
+                let truncated = total_chars > cap;
+                let wrapped = wrap_evidence(&clipped);
+                let taint_added = vec![Taint {
+                    level: TaintLevel::Content,
+                    source: TaintSource::Kb,
+                    source_ref: format!("vault:{note_rel}"),
+                    step_id: ctx.step_id.to_owned(),
+                }];
+                Some(Ok(PreviewOutcome::Result {
+                    value: json!({
+                        "ok": true,
+                        "file": note_rel,
+                        "kind": "markdown",
+                        "pages": 1,
+                        "text": wrapped,
+                        "truncated": truncated,
+                        "requires_review": false,
+                    }),
+                    taint_added,
+                }))
+            }
+            Ok(None) => None,
+            Err(e) => Some(Err(RingError::from(e))),
+        }
+    };
+
+    let (_, vp) = match resolve_file_or_unique_name(&parsed.file, ctx) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(res) = try_vault_note() {
+                return res;
+            }
+            return Err(err);
+        }
+    };
     if !ctx.pins.source_root.is_empty()
         && !ctx
             .pins
@@ -2760,7 +2819,15 @@ async fn preview_read_document(
         )));
     }
     let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
-    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+    let bytes = match ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            if let Some(res) = try_vault_note() {
+                return res;
+            }
+            return Err(err);
+        }
+    };
     let extracted = extractor
         .extract_for_agent(bytes, &name, dctx.allow_vision)
         .await?;
@@ -2778,10 +2845,6 @@ async fn preview_read_document(
         None => extracted.pages.join("\n\n"),
     };
 
-    let cap = parsed
-        .max_chars
-        .unwrap_or(READ_DOCUMENT_DEFAULT_CHARS)
-        .clamp(500, 6000);
     let total_chars = selected_raw.chars().count();
     let clipped: String = if total_chars > cap {
         selected_raw.chars().take(cap).collect()

@@ -237,6 +237,10 @@ pub trait CompanyVaultBackend: Send + Sync {
         caller: &AgentCaller,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value>;
+
+    fn read_note(&self, _caller: &AgentCaller, _path: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct ToolDependencies {

@@ -67,7 +67,15 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
           id: 'action-new-thread',
           label: 'New thread',
           hint: 'Coworkers',
-          run: () => onSelectView('ring'),
+          run: () => {
+            try {
+              window.localStorage.setItem('maos:cw:new-thread', '1');
+            } catch {
+              // storage optional
+            }
+            window.dispatchEvent(new CustomEvent('maos:new-thread'));
+            onSelectView('ring');
+          },
         },
         {
           id: 'action-toggle-theme',
@@ -99,7 +107,22 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
       id: `thread-${t.thread_id}`,
       label: t.title?.trim() ? t.title : 'Untitled thread',
       hint: 'Coworkers',
-      run: () => onSelectView('ring'),
+      run: () => {
+        try {
+          window.localStorage.setItem('maos:cw:active-thread', t.thread_id);
+          if (t.bot_id) {
+            window.localStorage.setItem('maos:cw:active-bot', t.bot_id);
+          }
+        } catch {
+          // storage optional
+        }
+        window.dispatchEvent(
+          new CustomEvent('maos:select-thread', {
+            detail: { threadId: t.thread_id, botId: t.bot_id ?? undefined },
+          }),
+        );
+        onSelectView('ring');
+      },
     }));
     return [...viewItems, ...threadItems];
   }, [mode, navItems, threads, onSelectView, onToggleTheme]);

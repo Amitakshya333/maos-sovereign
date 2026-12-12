@@ -8,6 +8,7 @@ priority = 60
 any = [
   '\bwhat\s+changed\b',
   '\brecent\s+files?\b',
+  '\bnew\s+files?\s+(?:added|in|since)\b',
   '\bmodified\s+(today|yesterday|this\s+week|last\s+week|this\s+month)\b',
   '\bfiles?\s+changed\b',
   '\bsince\s+(today|yesterday|this\s+week|last\s+week|this\s+month)\b',

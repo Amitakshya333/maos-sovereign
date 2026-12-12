@@ -11,6 +11,7 @@ import {
   StopSquareIcon,
   TerminalIcon,
 } from '../components/icons';
+import { useOptionalSession } from '../api/sessionStore';
 import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
 import { useModelSelector } from '../ring/useModelSelector';
@@ -197,6 +198,7 @@ export function CodeView() {
   const busyRef = useRef(false);
   const decidingRef = useRef(false);
   const seqRef = useRef(0);
+  const seenSeqRef = useRef<Set<number>>(new Set());
   const abortRef = useRef<AbortController | null>(null);
   const assistantIdRef = useRef<number | null>(null);
   const turnDoneRef = useRef(false);
@@ -214,6 +216,8 @@ export function CodeView() {
     setBusy(v);
   }, []);
 
+  const session = useOptionalSession();
+  const authNeeded = session?.authNeeded ?? false;
   const modelSel = useModelSelector();
   const modelOptsRef = useRef<{ model_id: string | null; enable_thinking: boolean }>({
     model_id: null,
@@ -225,7 +229,9 @@ export function CodeView() {
   };
 
   useEffect(() => {
+    if (authNeeded) return;
     let cancelled = false;
+    setConfigError(null);
     getCodeConfig()
       .then((cfg) => {
         if (cancelled) return;
@@ -242,7 +248,7 @@ export function CodeView() {
       cancelled = true;
       abortRef.current?.abort();
     };
-  }, []);
+  }, [authNeeded]);
 
 
   useEffect(() => {
@@ -272,7 +278,18 @@ export function CodeView() {
     return () => window.clearTimeout(t);
   }, [approval]);
 
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(44, Math.min(el.scrollHeight, 160))}px`;
+  }, [draft]);
+
   const handleEvent = useCallback((evt: CodeStreamEvent) => {
+    if (evt.seq !== null) {
+      if (seenSeqRef.current.has(evt.seq)) return;
+      seenSeqRef.current.add(evt.seq);
+    }
     const d = evt.data;
     switch (evt.name) {
       case 'code.turn.started': {
@@ -325,15 +342,19 @@ export function CodeView() {
         const callId = typeof d.call_id === 'string' ? d.call_id : `tool-${tools.length}`;
         const toolName = typeof d.tool === 'string' ? d.tool : 'tool';
         setPhase(`Running ${toolName}…`);
-        setTools((prev) => [
-          ...prev,
-          {
-            callId,
-            tool: toolName,
-            argsSummary: formatArgsSummary(d.args_summary),
-            turnId: currentTurnIdRef.current ?? undefined,
-          },
-        ]);
+        setTools((prev) =>
+          prev.some((t) => t.callId === callId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  callId,
+                  tool: toolName,
+                  argsSummary: formatArgsSummary(d.args_summary),
+                  turnId: currentTurnIdRef.current ?? undefined,
+                },
+              ],
+        );
         // Clean step break before the next prose segment streams in.
         setMsgs((prev) => {
           const targetId = assistantIdRef.current;
@@ -383,16 +404,25 @@ export function CodeView() {
         break;
       }
       case 'code.edit.applied': {
-        setEdits((prev) => [
-          ...prev,
-          {
-            path: typeof d.path === 'string' ? d.path : '(unknown path)',
-            startLine: typeof d.start_line === 'number' ? d.start_line : undefined,
-            endLine: typeof d.end_line === 'number' ? d.end_line : undefined,
-            sha: typeof d.new_sha256 === 'string' ? d.new_sha256 : undefined,
-            turnId: currentTurnIdRef.current ?? undefined,
-          },
-        ]);
+        const nextEntry: EditEntry = {
+          path: typeof d.path === 'string' ? d.path : '(unknown path)',
+          startLine: typeof d.start_line === 'number' ? d.start_line : undefined,
+          endLine: typeof d.end_line === 'number' ? d.end_line : undefined,
+          sha: typeof d.new_sha256 === 'string' ? d.new_sha256 : undefined,
+          turnId: currentTurnIdRef.current ?? undefined,
+        };
+        setEdits((prev) =>
+          prev.some(
+            (e) =>
+              e.path === nextEntry.path &&
+              e.startLine === nextEntry.startLine &&
+              e.endLine === nextEntry.endLine &&
+              e.sha === nextEntry.sha &&
+              e.turnId === nextEntry.turnId,
+          )
+            ? prev
+            : [...prev, nextEntry],
+        );
         break;
       }
       case 'code.turn.completed': {
@@ -427,6 +457,9 @@ export function CodeView() {
   handleEventRef.current = handleEvent;
 
   const adoptSession = useCallback((id: string, root?: string) => {
+    if (sessionRef.current !== id) {
+      seenSeqRef.current.clear();
+    }
     sessionRef.current = id;
     setSessionId(id);
     try {
@@ -448,6 +481,7 @@ export function CodeView() {
     assistantIdRef.current = null;
     turnDoneRef.current = false;
     seqRef.current = 0;
+    seenSeqRef.current.clear();
     currentTurnIdRef.current = null;
     setMsgs([]);
     setTools([]);
@@ -463,6 +497,7 @@ export function CodeView() {
 
   const replaySession = useCallback(
     (id: string) => {
+      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       void streamCodeEvents(id, 0, handleEventRef.current, controller.signal)
@@ -471,8 +506,10 @@ export function CodeView() {
         })
         .catch(() => undefined)
         .finally(() => {
-          if (abortRef.current === controller) abortRef.current = null;
-          setBusyBoth(false);
+          if (abortRef.current === controller) {
+            abortRef.current = null;
+            setBusyBoth(false);
+          }
         });
     },
     [setBusyBoth],
@@ -511,17 +548,32 @@ export function CodeView() {
   useEffect(() => {
     if (config?.enabled !== true) return;
     let cancelled = false;
-    void listCodeSessions()
-      .then((lst) => {
-        if (!cancelled && lst.length > 0) setSessions(lst);
-      })
-      .catch(() => undefined);
     const savedId = window.localStorage.getItem(SESSION_STORAGE_KEY);
     if (savedId && !restoredRef.current.has(savedId) && !sessionRef.current) {
       restoredRef.current.add(savedId);
       adoptSession(savedId);
       replaySession(savedId);
     }
+    void listCodeSessions()
+      .then((lst) => {
+        if (cancelled) return;
+        setSessions(lst);
+        if (
+          savedId &&
+          sessionRef.current === savedId &&
+          !busyRef.current &&
+          !lst.some((s) => s.session_id === savedId)
+        ) {
+          sessionRef.current = null;
+          setSessionId(null);
+          try {
+            window.localStorage.removeItem(SESSION_STORAGE_KEY);
+          } catch {
+            // storage unavailable
+          }
+        }
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -537,6 +589,7 @@ export function CodeView() {
       setPhase('Thinking…');
       turnDoneRef.current = false;
       setMsgs((prev) => [...prev, { id: nextMsgId(), role: 'user', text: prompt }]);
+      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       setBusyBoth(true);

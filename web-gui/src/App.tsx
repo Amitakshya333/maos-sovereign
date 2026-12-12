@@ -327,7 +327,7 @@ export function App() {
                     window.localStorage.setItem('maos:cw:active-bot', 'librarian');
                     window.localStorage.setItem(
                       'maos:cw:draft-prompt',
-                      `Summarize and answer questions on "${title}" (${notePath})`,
+                      `Summarize the Company Vault note "${title}" (${notePath}) and highlight its key findings.`,
                     );
                     selectView('ring');
                   }}

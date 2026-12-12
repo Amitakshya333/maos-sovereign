@@ -1410,3 +1410,37 @@ async fn ring_v2_threads_steer_telemetry_profile_routes() {
         .unwrap();
     assert_eq!(missing_thread.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn ring_runs_normalizes_absolute_host_path_attachments_under_configured_roots() {
+    let llm = MockChatLlm::new(vec![CompletionResponse {
+        content: "Checked the attached file.".into(),
+        tool_calls: Vec::new(),
+        model: "mock-7b".into(),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }]);
+    let srv = spawn_daemon("abs_attach", true, Some(llm)).await;
+    let abs_file = srv.tmp.path().join("workspace").join("sample_note.txt");
+    std::fs::write(&abs_file, b"hello attachment").unwrap();
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/api/ring/runs", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "prompt": "Summarize the attached file",
+            "attachments": [abs_file.to_string_lossy().to_string()],
+            "client": "gui"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "absolute host attachment inside workspace root must be accepted: {body}"
+    );
+}

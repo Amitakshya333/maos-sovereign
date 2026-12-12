@@ -181,6 +181,15 @@ pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
         return Route::Planner(candidate_ids);
     }
 
+    if hits.len() == 1 && hits[0].id == "what_changed" {
+        if let Ok(sum_re) = Regex::new(r"(?i)\b(summarize|summarise|summary|bullets?|3-bullet|review)\b")
+        {
+            if sum_re.is_match(prompt) {
+                return Route::Planner(vec!["what_changed".to_owned()]);
+            }
+        }
+    }
+
     Route::Recipe(hits[0].id.clone())
 }
 

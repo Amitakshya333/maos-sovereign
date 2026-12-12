@@ -982,6 +982,40 @@ async fn w1_l01_conceptual_mention_does_not_delegate_or_invent_files() {
 }
 
 #[tokio::test]
+async fn w1_l01_capability_question_mention_does_not_delegate_or_invent_files() {
+    let env = HarnessEnv::new("w1_l01_capability_mention");
+    let personas = vec![
+        w1_persona("analyst", "Analyst"),
+        w1_persona("writer", "Writer"),
+    ];
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        "Analyst can inspect PDF, Word, Excel, CSV, Markdown, plain text, and image files and perform verified calculations or summaries.".to_string(),
+    ]));
+    let rt = make_runtime(&env, load_shipped_recipes(), llm, personas);
+    let rid = rt
+        .start_run(req(
+            "@Ring hey give a task to @Analyst to explain what kinds of files and tasks it can inspect in this workspace",
+            None,
+            AutoApprove::None,
+        ))
+        .unwrap();
+    let events = collect_events(&rt, &rid).await;
+    let blob = serde_json::to_string(&events).unwrap();
+    assert!(
+        !events.iter().any(|e| e.event == "delegation"
+            || (e.event == "tool_call"
+                && e.data.get("name").and_then(|v| v.as_str()) == Some("ask_agent"))),
+        "capability @mention must not delegate: {blob}"
+    );
+    assert!(
+        !blob.contains("extract_unsupported"),
+        "raw extraction error leaked: {blob}"
+    );
+    let done = events.iter().find(|e| e.event == "done").expect("done");
+    assert_eq!(done.data["status"], json!("completed"));
+}
+
+#[tokio::test]
 async fn w1_l01_mention_delegates_to_mentioned_bot_keeping_selected_primary() {
     let env = HarnessEnv::new("w1_l01_primary");
     let personas = vec![

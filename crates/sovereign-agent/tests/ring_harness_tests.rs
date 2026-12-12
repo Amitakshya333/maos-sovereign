@@ -1967,3 +1967,214 @@ async fn plan_event_populates_recipe_slots_with_types_pins_and_values() {
     assert!(root_slot.required);
     assert_eq!(root_slot.value, json!("downloads:/"));
 }
+
+#[test]
+fn what_changed_with_summary_or_review_routes_to_planner() {
+    let recipes = load_shipped_recipes();
+    match route(
+        "Review any recent files in Documents and give me a 3-bullet status summary",
+        &recipes,
+    ) {
+        Route::Planner(cands) => {
+            assert!(cands.iter().any(|c| c == "what_changed"));
+        }
+        other => panic!("expected Planner for recent files + summary, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn read_document_falls_back_to_company_vault_note() {
+    use sovereign_agent::ring::extract::PlainTextExtractor;
+    use sovereign_agent::ring::{
+        preview_with_extra, DocToolCtx, PlanPins, PreviewOutcome, SchemaCtx, ToolRunCtx,
+    };
+    use sovereign_agent::tools::{AgentCaller, CompanyVaultBackend, ToolDependencies};
+    use sovereign_types::{KbDocInput, KbStore, OfficeWriter, Sandbox, SandboxLimits, SandboxOutput};
+
+    struct FakeNoteVault;
+    impl CompanyVaultBackend for FakeNoteVault {
+        fn kb_search_as(
+            &self,
+            _caller: &AgentCaller,
+            _query: &str,
+            _scope: Option<&str>,
+            _since: Option<&str>,
+            _limit: usize,
+        ) -> sovereign_types::Result<Vec<sovereign_types::KbHit>> {
+            Ok(Vec::new())
+        }
+        fn company_search(
+            &self,
+            _caller: &AgentCaller,
+            _query: &str,
+            _scope: Option<&str>,
+            _limit: usize,
+        ) -> sovereign_types::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn series_query(
+            &self,
+            _caller: &AgentCaller,
+            _args: &Value,
+        ) -> sovereign_types::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn facts_at(
+            &self,
+            _caller: &AgentCaller,
+            _subject: &str,
+            _date: Option<&str>,
+            _predicate: Option<&str>,
+            _scope: Option<&str>,
+        ) -> sovereign_types::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn entity_history(
+            &self,
+            _caller: &AgentCaller,
+            _entity: &str,
+            _scope: Option<&str>,
+            _from_ts: Option<&str>,
+            _to_ts: Option<&str>,
+            _limit: usize,
+        ) -> sovereign_types::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn brief_ask(
+            &self,
+            _caller: &AgentCaller,
+            _date: Option<&str>,
+            _scope: Option<&str>,
+        ) -> sovereign_types::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn compare_periods(
+            &self,
+            _caller: &AgentCaller,
+            _args: &Value,
+        ) -> sovereign_types::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn read_note(
+            &self,
+            _caller: &AgentCaller,
+            path: &str,
+        ) -> sovereign_types::Result<Option<String>> {
+            if path == "operations/daily/2026-11-15.md" {
+                Ok(Some("# Daily digest\n\n- Anomalies: 17".to_owned()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct DummyKb;
+    impl KbStore for DummyKb {
+        fn ingest_text(&self, _doc: &KbDocInput) -> sovereign_types::Result<String> {
+            Ok("doc_1".to_owned())
+        }
+        fn search(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> sovereign_types::Result<Vec<sovereign_types::KbHit>> {
+            Ok(Vec::new())
+        }
+    }
+    struct DummyOffice;
+    impl OfficeWriter for DummyOffice {
+        fn write_xlsx(
+            &self,
+            _spec: &sovereign_types::XlsxSpec,
+            _out_path: &Path,
+        ) -> sovereign_types::Result<sovereign_types::Artifact> {
+            unreachable!()
+        }
+        fn write_docx(
+            &self,
+            _spec: &sovereign_types::DocxSpec,
+            _out_path: &Path,
+        ) -> sovereign_types::Result<sovereign_types::Artifact> {
+            unreachable!()
+        }
+        fn write_pptx(
+            &self,
+            _spec: &sovereign_types::PptxSpec,
+            _out_path: &Path,
+        ) -> sovereign_types::Result<sovereign_types::Artifact> {
+            unreachable!()
+        }
+    }
+    struct DummySandbox;
+    #[async_trait]
+    impl Sandbox for DummySandbox {
+        async fn run(
+            &self,
+            _cmd: &str,
+            _args: &[String],
+            _workdir: &Path,
+            _limits: &SandboxLimits,
+        ) -> sovereign_types::Result<SandboxOutput> {
+            unreachable!()
+        }
+    }
+
+    let env = HarnessEnv::new();
+    let roots = env.roots();
+    let host = env.host();
+    let store = env.store();
+    let tool_deps = ToolDependencies {
+        workspace_root: env.workspace.clone(),
+        sandbox_root: env.root.join("sb"),
+        deny_roots: vec![env.data_dir.clone()],
+        kb: Arc::new(DummyKb),
+        office: Arc::new(DummyOffice),
+        sandbox: Arc::new(DummySandbox),
+        artifacts: Arc::new(sovereign_agent::artifacts::ArtifactRegistry::open(&env.data_dir).unwrap()),
+        company_vault: Some(Arc::new(FakeNoteVault)),
+    };
+    let caller = AgentCaller::workstation_admin("u1");
+    let doc_ctx = DocToolCtx {
+        extractor: Some(&PlainTextExtractor),
+        tool_deps: Some(&tool_deps),
+        allow_vision: false,
+        caller: Some(&caller),
+    };
+    let mut sctx = SchemaCtx::new();
+    let mut ctx = ToolRunCtx {
+        host: host.as_ref(),
+        roots: &roots,
+        store: &store,
+        pins: &PlanPins::default(),
+        schema_ctx: &mut sctx,
+        run_id: "rr_vault_read",
+        step_id: "s1",
+        user_id: "u1",
+        has_content_taint: false,
+        bot_id: None,
+        thread_id: None,
+    };
+    for candidate in [
+        "operations/daily/2026-11-15.md",
+        "documents:/operations/daily/2026-11-15.md",
+        "vault:/operations/daily/2026-11-15.md",
+    ] {
+        let out = preview_with_extra(
+            "read_document",
+            json!({ "file": candidate }),
+            &mut ctx,
+            None,
+            Some(&doc_ctx),
+        )
+        .await
+        .unwrap();
+        match out {
+            PreviewOutcome::Result { value, taint_added } => {
+                assert_eq!(value["ok"], json!(true));
+                assert!(value["text"].as_str().unwrap().contains("Anomalies: 17"));
+                assert_eq!(taint_added[0].source_ref, "vault:operations/daily/2026-11-15.md");
+            }
+            other => panic!("expected vault note result for {candidate}, got {other:?}"),
+        }
+    }
+}

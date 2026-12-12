@@ -21,10 +21,11 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-16);
+  gap: var(--space-12);
   padding: var(--space-12) var(--space-16);
   border-bottom: 1px solid var(--hairline-strong);
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .code-title {
@@ -38,6 +39,8 @@
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   color: var(--text-muted);
+  flex: 1 1 140px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -46,8 +49,11 @@
 .code-header-meta {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: var(--space-8);
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .code-meta-badge {
@@ -294,7 +300,9 @@
   background: var(--surface-raised);
   color: var(--text);
   font-size: var(--text-sm);
-  max-width: 260px;
+  max-width: 200px;
+  min-width: 110px;
+  cursor: pointer;
 }
 
 .code-composer-toolbar {
@@ -423,6 +431,11 @@
   border: 1px solid var(--hairline-strong);
   border-radius: var(--radius-btn);
   background: var(--surface);
+  transition: border-color 140ms ease;
+}
+
+.code-composer:hover {
+  border-color: var(--border-bright);
 }
 
 .code-composer:focus-within {
@@ -434,6 +447,9 @@
 .code-composer-textarea {
   flex: 1;
   min-width: 0;
+  min-height: 44px;
+  max-height: 160px;
+  overflow-y: auto;
   border: none;
   background: transparent;
   color: var(--text);
@@ -462,15 +478,17 @@
   align-items: center;
   gap: var(--space-6);
   flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .code-btn:hover:not(:disabled) {
   background: var(--surface-hover);
+  border-color: var(--border-bright);
 }
 
 .code-btn:disabled {
   opacity: 0.5;
-  cursor: default;
+  cursor: not-allowed;
 }
 
 .code-btn-primary {
