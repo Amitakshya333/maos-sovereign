@@ -9037,6 +9037,25 @@ impl RingRuntime {
                 )?;
                 return Err(RingError::new("delegation_depth", msg));
             }
+            if parent_agent_path.iter().any(|ancestor| ancestor == bot_id) {
+                let msg = format!(
+                    "bot '{bot_id}' cannot delegate to itself or an ancestor in [{}]",
+                    parent_agent_path.join(" -> ")
+                );
+                self.record_audit(
+                    run_id,
+                    &req.user_id,
+                    &req.client,
+                    "ring_policy_denied",
+                    json!({
+                        "step_id": parent_step_id,
+                        "tool": "ask_agent",
+                        "rule": "delegation_cycle",
+                        "detail": &msg,
+                    }),
+                )?;
+                return Err(RingError::policy_denied(msg));
+            }
             if parent_state.delegations_count >= MAX_DELEGATIONS_PER_RUN {
                 let msg =
                     format!("maximum of {MAX_DELEGATIONS_PER_RUN} ask_agent calls per run reached");
@@ -9340,11 +9359,8 @@ impl RingRuntime {
                                 entry.use_tool
                             )));
                         };
-                        let allowed_child_tool = matches!(
-                            spec.effect,
-                            Effect::Read | Effect::Artifact
-                        ) || (entry.use_tool == "ask_agent"
-                            && depth < self.config.max_delegation_depth);
+                        let allowed_child_tool =
+                            matches!(spec.effect, Effect::Read | Effect::Artifact);
                         if !allowed_child_tool {
                             return Err(RingError::policy_denied(format!(
                                 "tool '{}' with effect '{:?}' is forbidden in child runs",

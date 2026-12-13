@@ -9,11 +9,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
-    apply_with_artifacts, load_recipes_dir, now_utc_rfc3339, parse_at_mentions, preview_with_extra,
-    AutoApprove, LocalFileHost, MailPolicyConfig, MailToolCtx, PlainTextExtractor, PlanPins,
-    PreviewOutcome, RingBotPersona, RingEvent, RingExecutorMode, RingRoots, RingRuntime,
-    RingRuntimeConfig, RingStore, RunMode, RunRow, RunState, RunStatus, SchemaCtx, StartRun,
-    ToolRunCtx,
+    apply_with_artifacts, child_tool_catalogue, load_recipes_dir, now_utc_rfc3339,
+    parse_at_mentions, preview_with_extra, AutoApprove, LocalFileHost, MailPolicyConfig,
+    MailToolCtx, PlainTextExtractor, PlanPins, PreviewOutcome, RingBotPersona, RingEvent,
+    RingExecutorMode, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunRow,
+    RunState, RunStatus, SchemaCtx, StartRun, ToolRunCtx,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CancelSignal};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -42,6 +42,7 @@ enum LoopTurn {
 struct LoopCall {
     tools_offered: Vec<String>,
     has_json_schema: bool,
+    json_schema: Option<Value>,
     transcript: String,
 }
 
@@ -116,6 +117,7 @@ impl AgentLlm for LoopScriptedLlm {
         self.calls.lock().unwrap().push(LoopCall {
             tools_offered: offered,
             has_json_schema: opts.json_schema.is_some(),
+            json_schema: opts.json_schema.as_ref().map(|j| j.schema.clone()),
             transcript,
         });
         match self
@@ -1385,5 +1387,115 @@ async fn p10_recipe_empty_recovery_falls_back_to_loop() {
         terminal_text(&events).contains("present_file.txt"),
         "expected loop fallback listing, got: {}",
         terminal_text(&events)
+    );
+}
+
+#[tokio::test]
+async fn helper_coworker_cannot_delegate_or_self_delegate() {
+    let env = LoopEnv::new("no_self_delegation");
+    let personas = loop_personas();
+    let analyst = personas
+        .iter()
+        .find(|p| p.id == "analyst")
+        .expect("analyst persona");
+
+    // 1. Helper coworker catalogue must never expose `ask_agent` (prevents P12 self-delegation).
+    let d1_cat = child_tool_catalogue(analyst, 1, 2);
+    assert!(
+        !d1_cat.contains(&"ask_agent".to_owned()),
+        "depth-1 helper coworker catalogue must omit ask_agent: {d1_cat:?}"
+    );
+
+    // 2. Direct execute_ask_agent_tool cycle check refuses `analyst -> analyst` with 0 LLM calls.
+    fs::write(env.documents.join("note.txt"), b"Line nominal.").unwrap();
+    let audit = Arc::new(MemAuditSink::default());
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        // Direct delegation goes straight to depth-1 child: micro-plan -> read_document fill_args -> child report.
+        // Parent `render_completed_summary` runs deterministically in Loop mode (0 extra calls).
+        LoopTurn::Prose(
+            json!({ "steps": [{ "use": "read_document", "intent": "Read documents:/note.txt" }] })
+                .to_string(),
+        ),
+        LoopTurn::Prose(json!({ "file": "documents:/note.txt" }).to_string()),
+        LoopTurn::Prose(
+            json!({ "summary": "Line nominal.", "findings": [], "remaining": [] }).to_string(),
+        ),
+    ]));
+    let rt = Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            Vec::new(),
+            llm.clone(),
+            Arc::new(ApprovalHub::new()),
+            audit.clone(),
+            RingRuntimeConfig {
+                executor: RingExecutorMode::Loop,
+                approval_timeout_secs: 15,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_personas(personas),
+    );
+
+    let mut state = RunState::default();
+    let mut sctx = SchemaCtx::new();
+    let err = rt
+        .execute_ask_agent_tool(
+            "rr_cycle",
+            &loop_req("cycle check"),
+            "s1",
+            &json!({ "bot_id": "analyst", "task": "self delegate" }),
+            &["analyst".to_owned()],
+            2,
+            &mut state,
+            &PlanPins::default(),
+            &mut sctx,
+            &CancelSignal::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "policy_denied", "unexpected error: {err:?}");
+    assert_eq!(
+        llm.call_count(),
+        0,
+        "self-delegation cycle must abort with zero model calls"
+    );
+    assert!(
+        audit.has_kind("ring_policy_denied"),
+        "expected ring_policy_denied audit event on self-delegation cycle"
+    );
+
+    // 3. End-to-end Loop delegation: child micro-plan JSON schema enum must exclude `ask_agent`.
+    let rid = rt
+        .start_run(loop_req(
+            "Ask analyst to read documents:/note.txt and verify it.",
+        ))
+        .expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    let child_plan_call = llm
+        .calls()
+        .into_iter()
+        .find(|c| {
+            c.json_schema
+                .as_ref()
+                .and_then(|s| s.pointer("/properties/steps/items/properties/use/enum"))
+                .is_some()
+        })
+        .expect("expected child micro-plan schema call");
+    let enum_vals: Vec<String> = child_plan_call.json_schema.unwrap()
+        ["properties"]["steps"]["items"]["properties"]["use"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !enum_vals.contains(&"ask_agent".to_owned()),
+        "child micro-plan schema enum must not offer ask_agent: {enum_vals:?}"
     );
 }

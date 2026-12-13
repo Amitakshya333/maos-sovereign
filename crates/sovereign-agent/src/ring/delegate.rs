@@ -25,9 +25,9 @@ pub fn eligible_delegation_bots(personas: &[RingBotPersona]) -> Vec<String> {
         .collect()
 }
 
-/// Filter a bot's `ring_tools` to read-only and artifact tools (never `local_write`, `send`, or `meta`).
-/// Adds `ask_agent` only when `depth < max_depth`.
-pub fn child_tool_catalogue(bot: &RingBotPersona, depth: usize, max_depth: usize) -> Vec<String> {
+/// Filter a bot's `ring_tools` to read-only and artifact tools (never `local_write`, `send`, `meta`, or `ask_agent`).
+/// Helper coworkers execute within their assigned tools rather than delegating further or self-delegating.
+pub fn child_tool_catalogue(bot: &RingBotPersona, _depth: usize, _max_depth: usize) -> Vec<String> {
     let mut out = Vec::new();
     for tool in &bot.ring_tools {
         if let Some(spec) = find_tool(tool) {
@@ -37,9 +37,6 @@ pub fn child_tool_catalogue(bot: &RingBotPersona, depth: usize, max_depth: usize
                 out.push(tool.clone());
             }
         }
-    }
-    if depth < max_depth && !out.iter().any(|t| t == "ask_agent") {
-        out.push("ask_agent".to_owned());
     }
     out
 }
