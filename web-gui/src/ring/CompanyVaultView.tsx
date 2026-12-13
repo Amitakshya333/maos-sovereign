@@ -72,7 +72,7 @@ function stripYamlFrontmatter(md: string): string {
   return m ? md.slice(m[0].length) : md;
 }
 
-function formatGraphNodeLabel(node: VaultGraphNode): string {
+function formatGraphNodeLabel(node: VaultGraphNode, maxChars = 22): string {
   const id = node.id || node.path || '';
   const rawLabel = node.label || node.title || id.split('/').pop()?.replace(/\.md$/, '') || id;
   if (node.kind === 'daily') {
@@ -82,7 +82,7 @@ function formatGraphNodeLabel(node: VaultGraphNode): string {
       return `Daily · ${monthName} ${m[3]}`;
     }
   }
-  return rawLabel.length > 22 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
+  return rawLabel.length > maxChars ? `${rawLabel.slice(0, maxChars - 2)}…` : rawLabel;
 }
 
 const GRAPH_VB_W = 760;
@@ -143,15 +143,15 @@ function VaultForceGraph({
           .id((d) => d.id)
           .distance(185),
       )
-      .force('charge', forceManyBody<ForceNode>().strength(-680))
+      .force('charge', forceManyBody<ForceNode>().strength(-740))
       .force('center', forceCenter<ForceNode>(cx, cy))
-      .force('collide', forceCollide<ForceNode>(74))
+      .force('collide', forceCollide<ForceNode>(88))
       .stop();
 
     sim.tick(240);
     for (const n of simNodes) {
-      n.x = Math.max(88, Math.min(GRAPH_VB_W - 88, n.x ?? cx));
-      n.y = Math.max(56, Math.min(GRAPH_VB_H - 56, n.y ?? cy));
+      n.x = Math.max(108, Math.min(GRAPH_VB_W - 108, n.x ?? cx));
+      n.y = Math.max(66, Math.min(GRAPH_VB_H - 66, n.y ?? cy));
     }
     return { simNodes, simEdges };
   }, [nodes, edges]);
@@ -208,11 +208,8 @@ function VaultForceGraph({
   }, [layout.simNodes.length]);
 
   const isCompactSvg = svgWidth > 0 && svgWidth < 520;
-  const nodeScale = isCompactSvg ? Math.min(1.6, Math.max(1.4, 520 / svgWidth)) : 1;
-  // Keep rendered label font >= 10px even at 390px viewport (svgWidth ~ 334px => scale ~ 0.44).
-  const textScale = isCompactSvg
-    ? Math.max(nodeScale, 10.5 / (11 * (svgWidth / GRAPH_VB_W)))
-    : 1;
+  const nodeScale = isCompactSvg ? Math.min(1.5, Math.max(1.3, 520 / svgWidth)) : 1;
+  const textScale = isCompactSvg ? Math.min(1.55, Math.max(1.35, 1.45)) : 1;
   const compactFontSize = isCompactSvg ? Math.round(11 * textScale * 10) / 10 : undefined;
 
   const zoomBy = (factor: number) => {
@@ -340,7 +337,7 @@ function VaultForceGraph({
           const y = pos.y;
           const isSelected = node.id === activePath;
           const r = (10 + Math.min(7, node.degree * 2)) * nodeScale;
-          const shortLabel = formatGraphNodeLabel(node);
+          const shortLabel = formatGraphNodeLabel(node, isCompactSvg ? 14 : 22);
           const pillW = Math.max(64 * textScale, shortLabel.length * (6.8 * textScale) + 16 * textScale);
           const pillH = Math.round(20 * textScale);
           const pillAscent = Math.round(14 * textScale);
