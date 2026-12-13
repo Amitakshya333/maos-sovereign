@@ -7,20 +7,24 @@
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
-    AutoApprove, LocalFileHost, PlainTextExtractor, RingBotPersona, RingEvent, RingExecutorMode,
-    RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, StartRun,
+    apply_with_artifacts, now_utc_rfc3339, parse_at_mentions, preview_with_extra, AutoApprove,
+    LocalFileHost, MailPolicyConfig, MailToolCtx, PlainTextExtractor, PlanPins, PreviewOutcome,
+    RingBotPersona, RingEvent, RingExecutorMode, RingRoots, RingRuntime, RingRuntimeConfig,
+    RingStore, RunMode, RunRow, RunState, RunStatus, SchemaCtx, StartRun, ToolRunCtx,
 };
-use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
+use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CancelSignal};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
 use sovereign_types::{
-    ChatMessage, ChatRole, ModelRole, Result as SovResult, SovereignError, ToolCall,
+    Artifact, ArtifactKind, ChatMessage, ChatRole, ModelRole, Result as SovResult, SovereignError,
+    ToolCall,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -435,13 +439,13 @@ async fn l2_validator_error_self_correction_completes() {
     let llm = Arc::new(LoopScriptedLlm::new(vec![
         LoopTurn::Tools(vec![tool_call(
             "tc1",
-            "list_dir",
-            json!({"path": "documents:/notes.md"}),
+            "search_files",
+            json!({"root": "documents:/notes.md"}),
         )]),
         LoopTurn::Tools(vec![tool_call(
             "tc2",
-            "list_dir",
-            json!({"path": "documents:/"}),
+            "search_files",
+            json!({"root": "documents:/"}),
         )]),
         LoopTurn::Prose("Documents contains notes.md.".to_owned()),
     ]));
@@ -460,7 +464,7 @@ async fn l2_validator_error_self_correction_completes() {
     let results = tool_results(&events);
     let first_bad = results.iter().any(|d| {
         d.get("ok") == Some(&json!(false))
-            && d.to_string().contains("did you mean 'documents:/'")
+            && d.to_string().contains("is not a directory")
     });
     assert!(first_bad, "validator error must reach the model, events={events:?}");
     assert!(
@@ -733,5 +737,396 @@ async fn l10_no_prose_reverify_when_all_calls_succeed() {
     assert!(
         llm.calls().iter().all(|c| !c.has_json_schema),
         "no constrained-JSON planning calls"
+    );
+}
+
+// =========================================================================
+// Phase 2 RED tests (B2, B3, B4)
+// =========================================================================
+
+fn b23_personas() -> Vec<RingBotPersona> {
+    vec![
+        RingBotPersona {
+            id: "lead".to_owned(),
+            name: "Ring".to_owned(),
+            description: "Lead coordinator".to_owned(),
+            system_prompt: "You are Ring.".to_owned(),
+            ring_tools: Vec::new(),
+            ..Default::default()
+        },
+        RingBotPersona {
+            id: "analyst".to_owned(),
+            name: "Analyst".to_owned(),
+            description: "Inspects files and answers workspace questions".to_owned(),
+            system_prompt: "You are Analyst.".to_owned(),
+            ring_tools: vec![
+                "list_dir".to_owned(),
+                "search_files".to_owned(),
+                "read_document".to_owned(),
+                "move_files".to_owned(),
+            ],
+            ..Default::default()
+        },
+        RingBotPersona {
+            id: "doc-writer".to_owned(),
+            name: "Doc Writer".to_owned(),
+            description: "Reads and writes documents".to_owned(),
+            system_prompt: "You are Doc Writer.".to_owned(),
+            ring_tools: vec![
+                "read_document".to_owned(),
+                "copy_files".to_owned(),
+                "search_files".to_owned(),
+            ],
+            ..Default::default()
+        },
+    ]
+}
+
+fn make_b_loop_runtime(
+    env: &LoopEnv,
+    llm: Arc<dyn AgentLlm>,
+    personas: Vec<RingBotPersona>,
+    artifacts: Option<Arc<ArtifactRegistry>>,
+) -> Arc<RingRuntime> {
+    let mut rt = RingRuntime::new(
+        env.store(),
+        env.host(),
+        Arc::new(env.roots()),
+        env.quarantine.clone(),
+        Vec::new(),
+        llm,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+        RingRuntimeConfig {
+            executor: RingExecutorMode::Loop,
+            approval_timeout_secs: 15,
+            ..RingRuntimeConfig::default()
+        },
+    )
+    .with_extractor(Arc::new(PlainTextExtractor))
+    .with_personas(personas);
+    if let Some(reg) = artifacts {
+        rt = rt.with_artifacts(reg);
+    }
+    Arc::new(rt)
+}
+
+fn b3_register_text_artifact(
+    data_dir: &Path,
+    file_name: &str,
+    content: &str,
+    assigned_id: &str,
+) -> (Arc<ArtifactRegistry>, Artifact) {
+    let registry = Arc::new(ArtifactRegistry::open(data_dir).unwrap());
+    let target = registry.artifacts_dir().join(file_name);
+    fs::write(&target, content.as_bytes()).unwrap();
+    let digest = hex::encode(Sha256::digest(content.as_bytes()));
+    let artifact = registry
+        .register_for_owner(
+            Artifact {
+                id: String::new(),
+                kind: ArtifactKind::Text,
+                path: target.to_string_lossy().into_owned(),
+                sha256: digest,
+                owner_user_id: None,
+            },
+            Some(assigned_id.to_owned()),
+            Some("local:test"),
+        )
+        .unwrap();
+    (registry, artifact)
+}
+
+fn b3_seed_run(store: &Arc<RingStore>, run_id: &str) {
+    let now = now_utc_rfc3339();
+    store
+        .insert_run(&RunRow {
+            run_id: run_id.to_owned(),
+            user_id: "local:test".to_owned(),
+            client: "cli".to_owned(),
+            prompt: "Delegate reading parent artifact".to_owned(),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::None,
+            status: RunStatus::Running,
+            route_kind: None,
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: None,
+            summary: None,
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+            thread_id: None,
+            turn_index: 0,
+            thinking_summary: None,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn b2_at_mention_strips_lead_connective_and_skips_file_read() {
+    let personas = b23_personas();
+    let prompt = "@Ring hey give a task to @Analyst to explain what kinds of files and tasks it can inspect in this workspace";
+    let parsed = parse_at_mentions(prompt, &personas);
+    assert_eq!(
+        parsed,
+        vec![(
+            "analyst".to_owned(),
+            "explain what kinds of files and tasks it can inspect in this workspace".to_owned()
+        )]
+    );
+
+    let env = LoopEnv::new("b2");
+    let llm = Arc::new(LoopScriptedLlm::new(vec![LoopTurn::Prose(
+        "I can inspect documents, tables, PDFs, and text files in your workspace.".to_owned(),
+    )]));
+    let rt = make_b_loop_runtime(&env, llm.clone(), personas, None);
+    let rid = rt.start_run(loop_req(prompt)).expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    assert!(
+        step_results(&events).is_empty(),
+        "conceptual @mention must not execute file reads, events={events:?}"
+    );
+    let calls = llm.calls();
+    assert!(!calls.is_empty(), "expected at least 1 LLM call");
+    assert!(
+        !calls[0].transcript.contains("to to")
+            && !calls[0].transcript.contains("@Ring hey give a task to"),
+        "prompt connective must be cleaned before LLM call, transcript={}",
+        calls[0].transcript
+    );
+}
+
+#[tokio::test]
+async fn b3_child_run_reads_parent_artifact() {
+    let env = LoopEnv::new("b3");
+    let body = "PARENT-ARTIFACT-TOKEN-77";
+    let (registry, artifact) =
+        b3_register_text_artifact(&env.data_dir, "parent_brief.txt", body, "art_txt_b3test");
+    let art_vpath = format!("artifact:/{}", artifact.id);
+
+    // Subcase (a): parent registers artifact on RunState and delegates with inputs: [] ->
+    // child inherits parent artifact handle / run_artifacts and succeeds via read_document.
+    let child_llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Prose(
+            json!({
+                "steps": [{
+                    "use": "read_document",
+                    "intent": "Read the parent artifact handed off to this task"
+                }]
+            })
+            .to_string(),
+        ),
+        LoopTurn::Prose(json!({ "file": "f1" }).to_string()),
+        LoopTurn::Prose(
+            json!({
+                "summary": "Read parent artifact token PARENT-ARTIFACT-TOKEN-77.",
+                "findings": [{ "claim": "PARENT-ARTIFACT-TOKEN-77", "source": "f1" }],
+                "remaining": []
+            })
+            .to_string(),
+        ),
+    ]));
+    let rt = make_b_loop_runtime(&env, child_llm, b23_personas(), Some(Arc::clone(&registry)));
+    let store = env.store();
+    b3_seed_run(&store, "rr_b3_parent");
+
+    let start = loop_req("Delegate reading parent artifact");
+    let mut parent_state = RunState {
+        run_artifacts: vec![artifact.id.clone()],
+        ..Default::default()
+    };
+    let mut parent_schema_ctx = SchemaCtx::new();
+    let outcome = rt
+        .execute_ask_agent_tool(
+            "rr_b3_parent",
+            &start,
+            "s1",
+            &json!({
+                "bot_id": "doc-writer",
+                "task": "Read the parent artifact and summarize it",
+                "inputs": []
+            }),
+            &["lead".to_owned()],
+            1,
+            &mut parent_state,
+            &PlanPins::default(),
+            &mut parent_schema_ctx,
+            &CancelSignal::new(),
+        )
+        .await
+        .expect("child delegation with empty inputs must inherit parent artifact and succeed");
+    let PreviewOutcome::Result { value, .. } = outcome else {
+        panic!("expected delegation report result");
+    };
+    assert!(
+        value["summary"].as_str().unwrap_or_default().contains("PARENT-ARTIFACT-TOKEN-77"),
+        "child report must succeed from parent artifact, value={value:?}"
+    );
+
+    // Subcase (b): direct copy_files / resolve_file_ref with artifact:/<id> into documents:/
+    let mut sctx = SchemaCtx::new();
+    sctx.available_roots = env.roots().available_names();
+    let host = env.host();
+    let pins = PlanPins::default();
+    let mut tctx = ToolRunCtx {
+        host: host.as_ref(),
+        roots: &env.roots(),
+        store: store.as_ref(),
+        pins: &pins,
+        schema_ctx: &mut sctx,
+        run_id: "rr_b3_parent",
+        step_id: "s2",
+        user_id: "local:test",
+        has_content_taint: false,
+        bot_id: Some("doc-writer".to_owned()),
+        thread_id: None,
+    };
+    let mail_cfg = MailPolicyConfig::default();
+    let facts = BTreeMap::new();
+    let run_artifacts = vec![artifact.id.clone()];
+    let mail_ctx = MailToolCtx {
+        mail_config: &mail_cfg,
+        mail_transport: None,
+        mail_reader: None,
+        artifacts: Some(registry.as_ref()),
+        run_artifacts: &run_artifacts,
+        user_attachments: &[],
+        evidence: "",
+        facts: &facts,
+    };
+    let PreviewOutcome::Approval { prepared, .. } = preview_with_extra(
+        "copy_files",
+        json!({
+            "dest": "documents:/",
+            "groups": [{ "folder": "", "files": [art_vpath] }]
+        }),
+        &mut tctx,
+        Some(&mail_ctx),
+        None,
+    )
+    .await
+    .expect("copy_files must accept artifact:/<id> in resolve_file_ref") else {
+        panic!("copy_files should prepare an approval batch");
+    };
+    let applied = apply_with_artifacts(
+        "copy_files",
+        *prepared,
+        &[],
+        &mut tctx,
+        Some(registry.as_ref()),
+    )
+    .await
+    .expect("apply copy_files on artifact:/<id> must succeed");
+    assert_eq!(applied["ok"], json!(true), "applied={applied:?}");
+    let copied = env.documents.join("parent_brief.txt");
+    assert!(copied.is_file(), "copied artifact must exist at {copied:?}");
+    assert_eq!(fs::read_to_string(&copied).unwrap(), body);
+}
+
+#[tokio::test]
+async fn b4_list_dir_on_file_lists_parent_and_sort_modified_limit() {
+    // Subcase A: list_dir given a file path lists its parent folder and says so.
+    let env_a = LoopEnv::new("b4a");
+    fs::write(env_a.documents.join("alpha.txt"), b"alpha").unwrap();
+    fs::write(env_a.documents.join("beta.txt"), b"beta").unwrap();
+    let llm_a = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call(
+            "tc1",
+            "list_dir",
+            json!({"path": "documents:/alpha.txt"}),
+        )]),
+        LoopTurn::Prose("Listed documents directory.".to_owned()),
+    ]));
+    let rt_a = make_loop_runtime(
+        &env_a,
+        llm_a,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+    );
+    let rid_a = rt_a
+        .start_run(loop_req("List files near documents:/alpha.txt"))
+        .expect("start_run");
+    let events_a = collect_until_done(&rt_a, &rid_a).await;
+    assert_eq!(done_status(&events_a), "completed", "events={events_a:?}");
+    let tr_a = tool_results(&events_a)
+        .into_iter()
+        .find(|d| d.get("name").and_then(|v| v.as_str()) == Some("list_dir"))
+        .expect("expected list_dir tool_result");
+    assert_eq!(tr_a.get("ok"), Some(&json!(true)), "tr_a={tr_a:?}");
+    let out_a = tr_a.get("output").expect("tool_result output");
+    let names_a: Vec<&str> = out_a["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .filter_map(|e| e.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert!(
+        names_a.contains(&"alpha.txt") && names_a.contains(&"beta.txt"),
+        "parent folder entries expected, out_a={out_a:?}"
+    );
+    let out_a_lower = out_a.to_string().to_ascii_lowercase();
+    assert!(
+        out_a_lower.contains("parent"),
+        "result must note listing parent directory for a file path, out_a={out_a:?}"
+    );
+
+    // Subcase B: 7 files with staggered mtimes -> sort="modified", limit=5 returns 5 newest first.
+    let env_b = LoopEnv::new("b4b");
+    let base = SystemTime::now();
+    let names = [
+        ("f1_oldest.txt", 70u64),
+        ("f2.txt", 60),
+        ("f3.txt", 50),
+        ("f4.txt", 40),
+        ("f5.txt", 30),
+        ("f6_second.txt", 20),
+        ("f7_newest.txt", 10),
+    ];
+    for (name, age_secs) in names {
+        let p = env_b.downloads.join(name);
+        fs::write(&p, name.as_bytes()).unwrap();
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(base - Duration::from_secs(age_secs)).unwrap();
+    }
+    let llm_b = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call(
+            "tc1",
+            "list_dir",
+            json!({"path": "downloads:/", "sort": "modified", "limit": 5}),
+        )]),
+        LoopTurn::Prose("Listed the 5 most recently modified downloads.".to_owned()),
+    ]));
+    let rt_b = make_loop_runtime(
+        &env_b,
+        llm_b,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+    );
+    let rid_b = rt_b
+        .start_run(loop_req("List my 5 most recent files in Downloads"))
+        .expect("start_run");
+    let events_b = collect_until_done(&rt_b, &rid_b).await;
+    assert_eq!(done_status(&events_b), "completed", "events={events_b:?}");
+    let tr_b = tool_results(&events_b)
+        .into_iter()
+        .find(|d| d.get("name").and_then(|v| v.as_str()) == Some("list_dir"))
+        .expect("expected list_dir tool_result");
+    assert_eq!(tr_b.get("ok"), Some(&json!(true)), "tr_b={tr_b:?}");
+    let out_b = tr_b.get("output").expect("tool_result output");
+    let got_names: Vec<&str> = out_b["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .filter_map(|e| e.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        got_names,
+        vec!["f7_newest.txt", "f6_second.txt", "f5.txt", "f4.txt", "f3.txt"],
+        "must return top 5 newest files newest-first, out_b={out_b:?}"
     );
 }

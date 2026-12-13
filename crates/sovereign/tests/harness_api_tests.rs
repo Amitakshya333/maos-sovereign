@@ -256,6 +256,64 @@ async fn spawn_harness_server(
     )
     .unwrap();
 
+    // B1 fixtures: note FILES under cfg.vault.notes_dir (wired into
+    // DaemonCompanyVault via with_notes_dir in build_app_services) plus
+    // matching vault rows. read_note resolves row -> file via get_note_as.
+    let notes_root = vault_dir.join("notes").join("operations");
+    fs::create_dir_all(&notes_root).unwrap();
+    fs::write(
+        notes_root.join("daily_status.md"),
+        "Daily status PUBLIC-DAILY-STATUS-OK threshold 82.",
+    )
+    .unwrap();
+    fs::write(
+        notes_root.join("restricted_plan.md"),
+        format!("Restricted plan {CANARY} classified."),
+    )
+    .unwrap();
+    vdb.insert_note(
+        &admin,
+        &NewNote {
+            path: "operations/daily_status.md".into(),
+            title: "Daily status".into(),
+            note_kind: "daily".into(),
+            date: Some("2026-12-06".into()),
+            sha256: "d".repeat(64),
+            tags: Vec::new(),
+            anomaly_count: 0,
+        },
+        &DocAccess::new("ops", Vec::new(), "internal").unwrap(),
+    )
+    .unwrap();
+    vdb.index_note_body(
+        "operations/daily_status.md",
+        "Daily status",
+        "Daily status PUBLIC-DAILY-STATUS-OK threshold 82.",
+        &[],
+    )
+    .unwrap();
+    vdb.insert_note(
+        &admin,
+        &NewNote {
+            path: "operations/restricted_plan.md".into(),
+            title: format!("Restricted plan {CANARY}"),
+            note_kind: "entity".into(),
+            date: Some("2026-12-06".into()),
+            sha256: "e".repeat(64),
+            tags: Vec::new(),
+            anomaly_count: 0,
+        },
+        &DocAccess::new("ops", Vec::new(), "restricted").unwrap(),
+    )
+    .unwrap();
+    vdb.index_note_body(
+        "operations/restricted_plan.md",
+        &format!("Restricted plan {CANARY}"),
+        &format!("Restricted plan {CANARY} classified."),
+        &[],
+    )
+    .unwrap();
+
     let bob_token = "bob-non-admin-token-harness";
     services
         .users
@@ -332,7 +390,10 @@ async fn wait_terminal(
     for _ in 0..250 {
         let summary = get_run_summary(client, srv, token, run_id).await;
         let status = summary["status"].as_str().unwrap_or("");
-        if matches!(status, "completed" | "failed" | "cancelled") {
+        if matches!(
+            status,
+            "completed" | "failed" | "cancelled" | "partial" | "interrupted"
+        ) {
             return summary;
         }
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -583,4 +644,150 @@ async fn l9_planner_switch_back_and_bogus_executor_rejected() {
         "L9: load error must name the invalid executor, got: {msg}"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+fn tool_result_for<'a>(frames: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    frames
+        .iter()
+        .find(|(ev, data)| ev == "tool_result" && data["name"].as_str() == Some(name))
+        .map(|(_, data)| data)
+}
+
+/// B1 (RC4): `read_note` Ring tool — cleared caller gets the note body,
+/// restricted note for a non-cleared caller returns a generic not-found
+/// with zero existence/canary leak. Backend (`DaemonCompanyVault::read_note`
+/// via `get_note_as` with the Caller) already exists; RED until a
+/// `read_note` RingToolSpec is registered for the loop.
+#[tokio::test]
+async fn b1_read_note_acl_cleared_returns_note_restricted_returns_not_found() {
+    let llm = Arc::new(ScriptedChatLlm::new(vec![
+        // Subcase A — bob reads restricted note.
+        tool_reply(vec![ToolCall {
+            id: "tc_b1_r".into(),
+            name: "read_note".into(),
+            arguments: json!({"path": "operations/restricted_plan.md"}),
+        }]),
+        text_reply("Not found."),
+        // Subcase B — bob reads cleared internal note.
+        tool_reply(vec![ToolCall {
+            id: "tc_b1_p".into(),
+            name: "read_note".into(),
+            arguments: json!({"path": "operations/daily_status.md"}),
+        }]),
+        text_reply("Done"),
+        // Subcase C — admin reads restricted note.
+        tool_reply(vec![ToolCall {
+            id: "tc_b1_a".into(),
+            name: "read_note".into(),
+            arguments: json!({"path": "operations/restricted_plan.md"}),
+        }]),
+        text_reply("Done"),
+    ]));
+    let srv = spawn_harness_server("b1", "loop", llm).await;
+    let client = reqwest::Client::new();
+
+    // Subcase A: non-admin bob + restricted note -> generic not-found,
+    // zero CANARY bytes, no existence leak.
+    // Prompts carry the planner-family trigger ("search … vault",
+    // router.rs knowledge_search_re): under executor="loop" the native
+    // loop only engages on the Planner route, so prompts must classify
+    // there to reach tool dispatch (bare chat-family prompts never do).
+    let run_a = post_run(
+        &client,
+        &srv,
+        &srv.bob_token,
+        "Search the vault for and read the restricted plan note",
+    )
+    .await;
+    let summary_a = wait_terminal(&client, &srv, &srv.bob_token, &run_a).await;
+    let sse_a = collect_sse(&client, &srv, &srv.bob_token, &run_a).await;
+    assert!(
+        !sse_a.contains(CANARY),
+        "B1-A: non-admin SSE leaked restricted canary: {sse_a}"
+    );
+    let frames_a = parse_sse_frames(&sse_a);
+    assert!(
+        frames_a
+            .iter()
+            .any(|(ev, d)| ev == "tool_call" && d["name"].as_str() == Some("read_note")),
+        "B1-A: expected a read_note tool_call frame: {sse_a}"
+    );
+    let result_a = tool_result_for(&frames_a, "read_note")
+        .unwrap_or_else(|| panic!("B1-A: expected a read_note tool_result frame: {sse_a}"));
+    assert_eq!(
+        result_a["ok"].as_bool(),
+        Some(false),
+        "B1-A: restricted read_note must fail not-found, got: {result_a}"
+    );
+    let err_text_a = format!(
+        "{} {}",
+        result_a["error"].as_str().unwrap_or(""),
+        result_a["output"]
+    )
+    .to_ascii_lowercase();
+    assert!(
+        err_text_a.contains("not found"),
+        "B1-A: restricted read_note must return a generic not-found (no existence leak), got: {result_a}"
+    );
+    assert_eq!(
+        summary_a["status"].as_str(),
+        Some("partial"),
+        "B1-A: run ends partial cleanly after unrecovered not-found: {summary_a}"
+    );
+
+    // Subcase B: cleared bob + internal note -> ok with body marker.
+    let run_b = post_run(
+        &client,
+        &srv,
+        &srv.bob_token,
+        "Search the vault for and read the daily status note",
+    )
+    .await;
+    let summary_b = wait_terminal(&client, &srv, &srv.bob_token, &run_b).await;
+    let sse_b = collect_sse(&client, &srv, &srv.bob_token, &run_b).await;
+    let frames_b = parse_sse_frames(&sse_b);
+    let result_b = tool_result_for(&frames_b, "read_note")
+        .unwrap_or_else(|| panic!("B1-B: expected a read_note tool_result frame: {sse_b}"));
+    assert_eq!(
+        result_b["ok"].as_bool(),
+        Some(true),
+        "B1-B: cleared read_note must succeed, got: {result_b}"
+    );
+    assert!(
+        result_b["output"].to_string().contains("PUBLIC-DAILY-STATUS-OK"),
+        "B1-B: cleared read_note output must contain the note body marker, got: {result_b}"
+    );
+    assert_eq!(
+        summary_b["status"].as_str(),
+        Some("completed"),
+        "B1-B: run should complete: {summary_b}"
+    );
+
+    // Subcase C: admin + restricted note -> ok with canary body.
+    let run_c = post_run(
+        &client,
+        &srv,
+        &srv.admin_token,
+        "Search the vault for and read the restricted plan note",
+    )
+    .await;
+    let summary_c = wait_terminal(&client, &srv, &srv.admin_token, &run_c).await;
+    let sse_c = collect_sse(&client, &srv, &srv.admin_token, &run_c).await;
+    let frames_c = parse_sse_frames(&sse_c);
+    let result_c = tool_result_for(&frames_c, "read_note")
+        .unwrap_or_else(|| panic!("B1-C: expected a read_note tool_result frame: {sse_c}"));
+    assert_eq!(
+        result_c["ok"].as_bool(),
+        Some(true),
+        "B1-C: admin read_note on restricted note must succeed, got: {result_c}"
+    );
+    assert!(
+        result_c["output"].to_string().contains(CANARY),
+        "B1-C: admin read_note output must contain the restricted body, got: {result_c}"
+    );
+    assert_eq!(
+        summary_c["status"].as_str(),
+        Some("completed"),
+        "B1-C: run should complete: {summary_c}"
+    );
 }
