@@ -113,6 +113,15 @@ function stripMarkdownSyntax(text: string): string {
     .trim();
 }
 
+// C-15: never surface a raw "Failed to fetch" — say it plainly, pair with Retry.
+function friendlyFetchMessage(err: unknown, fallback: string): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return 'The app could not be reached. Check your connection, then try again.';
+  }
+  return msg || fallback;
+}
+
 const CALM_LINES = [
   'Working on it…',
   'Checking the numbers…',
@@ -243,14 +252,17 @@ function InlineCardView({
   });
   const inactive = lifecycle !== 'pending';
   const rawActions = Array.isArray(card.payload?.actions) ? (card.payload.actions as CardActionBtn[]) : null;
-  const actions: CardActionBtn[] =
-    rawActions ??
-    (card.kind === 'approval'
-      ? [
-          { id: 'deny', label: 'Deny', style: 'deny' },
-          { id: 'allow', label: 'Allow', style: 'primary' },
-        ]
-      : [{ id: 'dismiss', label: 'OK' }]);
+  // C-06: an inactive (stale/cancelled) approval card offers only a local
+  // Dismiss — its Allow/Deny actions must never stay clickable.
+  const actions: CardActionBtn[] = inactive
+    ? [{ id: 'dismiss', label: 'Dismiss' }]
+    : (rawActions ??
+      (card.kind === 'approval'
+        ? [
+            { id: 'deny', label: 'Deny', style: 'deny' },
+            { id: 'allow', label: 'Allow', style: 'primary' },
+          ]
+        : [{ id: 'dismiss', label: 'OK' }]));
 
   return (
     <div className="cw-inline-card" role="region" aria-label={card.title} data-card-status={lifecycle}>
@@ -267,7 +279,7 @@ function InlineCardView({
         <div className="cw-inline-card-actions">
           {actions.map((act) => {
             if (isStrict && /always/i.test(act.id + act.label)) return null;
-            const disabled = inactive && act.style !== 'deny';
+            const disabled = inactive && act.id !== 'dismiss';
             return (
               <button
                 key={act.id}
@@ -331,7 +343,9 @@ export function RingWorkspaceView() {
 
   // Resizable + collapsible Contacts column (D2)
   const [contactsWidth, setContactsWidth] = useState<number>(336);
-  const [contactsCollapsed, setContactsCollapsed] = useState<boolean>(false);
+  const [contactsCollapsed, setContactsCollapsed] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth <= 900,
+  );
   const [contactsTab, setContactsTab] = useState<ContactsTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterWorkingOnly, setFilterWorkingOnly] = useState(false);
@@ -345,7 +359,9 @@ export function RingWorkspaceView() {
   const [unreadIds, setUnreadIds] = useState<Set<string>>(() => readJsonSet(UNREAD_KEY));
 
   // Right panel + Inspector + Create Coworker placeholder
-  const [rightOpen, setRightOpen] = useState<boolean>(true);
+  const [rightOpen, setRightOpen] = useState<boolean>(
+    () => typeof window === 'undefined' || window.innerWidth > 1060,
+  );
   const [rightTab, setRightTab] = useState<RightTab>('overview');
   const [filesSearch, setFilesSearch] = useState('');
   const [filesSort, setFilesSort] = useState<'recent' | 'name'>('recent');
@@ -390,6 +406,9 @@ export function RingWorkspaceView() {
   } | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [dismissedCards, setDismissedCards] = useState<Set<string>>(new Set());
+  // C-06: set the moment Stop is clicked so stale approval UI clears at once,
+  // without waiting for the cancel round-trip / stream "done" event.
+  const [stopRequestedRunId, setStopRequestedRunId] = useState<string | null>(null);
   const [quickContact, setQuickContact] = useState({ name: '', email: '' });
   const [quickContactMsg, setQuickContactMsg] = useState<string | null>(null);
 
@@ -414,6 +433,18 @@ export function RingWorkspaceView() {
   const resizingRef = useRef<boolean>(false);
 
   const active = state.run_id !== null && state.terminal === null && !state.interrupted;
+
+  // C-06: the reducer keeps `pending_approval` set after terminal events (it
+  // only flags `approval_inactive`), so every surface must read this effective
+  // value: one live approval, cleared immediately on Stop / terminal state.
+  const stopRequested = stopRequestedRunId !== null && stopRequestedRunId === state.run_id;
+  const runTerminal = Boolean(state.done) || state.terminal !== null;
+  const approvalStale = stopRequested || runTerminal || state.approval_inactive;
+  const effectivePendingApproval = approvalStale ? null : state.pending_approval;
+  // An approval-kind card is the duplicate of the active ApprovalCard while
+  // that approval is live; render/count each pending approval exactly once.
+  const isApprovalCardDuplicate = (c: CardPayload) =>
+    c.kind === 'approval' && c.status === 'pending' && Boolean(effectivePendingApproval);
 
   // Merge custom coworkers + avatar look overrides onto built roster cleanly
   const roster = useMemo(() => {
@@ -490,8 +521,18 @@ export function RingWorkspaceView() {
   // Publish live stage to StatusBar AND FloatingIsland snapshot
   useEffect(() => {
     const needsYouCount =
-      (state.pending_approval ? 1 : 0) +
-      state.cards.filter((c) => c.kind === 'approval' && c.status === 'pending').length;
+      (effectivePendingApproval ? 1 : 0) +
+      state.cards.filter(
+        (c) =>
+          c.kind === 'approval' &&
+          c.status === 'pending' &&
+          !isApprovalCardDuplicate(c) &&
+          resolveCardLifecycleStatus({
+            status: c.status,
+            isRoutine: Boolean(c.is_routine),
+            expiresAt: c.expires_at,
+          }) === 'pending',
+      ).length;
     const activeWorker = active
       ? {
           id: activeCoworker.id,
@@ -499,7 +540,7 @@ export function RingWorkspaceView() {
           initials: activeCoworker.avatar,
           color: activeCoworker.avatarColor,
           glyph: activeCoworker.avatarGlyph,
-          stepLabel: state.pending_approval ? 'Needs you' : 'Working',
+          stepLabel: effectivePendingApproval ? 'Needs you' : 'Working',
         }
       : null;
 
@@ -511,7 +552,7 @@ export function RingWorkspaceView() {
 
     if (!state.run_id) {
       publishRingStage(null);
-    } else if (state.pending_approval) {
+    } else if (effectivePendingApproval) {
       publishRingStage({ label: 'Approval', status: 'WAITING' });
     } else if (active) {
       publishRingStage({ label: activeCoworker.name, status: 'RUNNING' });
@@ -526,7 +567,7 @@ export function RingWorkspaceView() {
     return () => {
       publishRingStage(null);
     };
-  }, [active, activeCoworker, state.cards, state.done, state.pending_approval, state.run_id, state.terminal]);
+  }, [active, activeCoworker, effectivePendingApproval, state.cards, state.done, state.run_id, state.terminal, stopRequestedRunId]);
 
   const refreshLists = useCallback(async () => {
     const [r, t] = await Promise.all([listRuns(50), listThreads(50)]);
@@ -550,11 +591,10 @@ export function RingWorkspaceView() {
     }
   }, []);
 
-  useEffect(() => {
-    if (authNeeded) return;
+  // C-15: one loader, reused by the initial mount and the Retry button.
+  const loadWorkspace = async () => {
     setLoadError(null);
     setDisabled(false);
-    (async () => {
       try {
         const cfg = await getRingConfig();
         if (!cfg) {
@@ -639,9 +679,13 @@ export function RingWorkspaceView() {
         }
       } catch (err) {
         if (isRingDisabled(err)) setDisabled(true);
-        else setLoadError(err instanceof Error ? err.message : 'Failed to load workspace.');
+        else setLoadError(friendlyFetchMessage(err, 'Failed to load workspace.'));
       }
-    })();
+  };
+
+  useEffect(() => {
+    if (authNeeded) return;
+    void loadWorkspace();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authNeeded]);
 
@@ -840,11 +884,11 @@ export function RingWorkspaceView() {
       if (cwId) {
         setActiveCoworkerId(cwId);
       }
-      if (state.pending_approval) {
+      if (effectivePendingApproval) {
         document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     });
-  }, [state.pending_approval]);
+  }, [effectivePendingApproval]);
 
   // Resizable contacts column pointer drag
   useEffect(() => {
@@ -878,6 +922,7 @@ export function RingWorkspaceView() {
     setToast(null);
     const cid = explicitCoworkerId ?? inferCoworkerIdForThread(thread, roster);
     setActiveCoworkerId(cid);
+    if (window.innerWidth <= 900) setContactsCollapsed(true);
     setSelectedThreadId(thread.thread_id);
     if (unreadIds.has(thread.thread_id)) {
       setUnreadIds((prev) => {
@@ -909,6 +954,7 @@ export function RingWorkspaceView() {
   const selectCoworker = (cid: string) => {
     setToast(null);
     setActiveCoworkerId(cid);
+    if (window.innerWidth <= 900) setContactsCollapsed(true);
     const list = threadsForCoworker(cid);
     if (list.length > 0) {
       void selectThread(list[0], cid);
@@ -1059,6 +1105,25 @@ export function RingWorkspaceView() {
     setInstruction('');
     setAttachments([]);
     await startPromptImmediately(trimmed, extraAttachments);
+  };
+
+  // C-06: Stop clears stale approval UI immediately (see effectivePendingApproval).
+  const handleStopRun = () => {
+    if (state.run_id) setStopRequestedRunId(state.run_id);
+    void run.cancel();
+  };
+
+  // C-06: Retry must actually re-submit. When a run is still active/busy,
+  // populate the composer instead of silently queueing or dropping the prompt.
+  const retryPrompt = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (active || run.busy) {
+      setInstruction(trimmed);
+      inputRef.current?.focus();
+      return;
+    }
+    void startPromptImmediately(trimmed, []);
   };
 
   const handleComposerChange = (val: string) => {
@@ -1254,7 +1319,7 @@ export function RingWorkspaceView() {
           list.some((t) => run.threadIndicators[t.thread_id]?.active || Boolean(t.active_run_id));
         const hasUnread = list.some((t) => unreadIds.has(t.thread_id));
         const hasNeedsYou =
-          (Boolean(state.pending_approval) && activeCoworker.id === cw.id) ||
+          (Boolean(effectivePendingApproval) && activeCoworker.id === cw.id) ||
           list.some((t) => run.threadIndicators[t.thread_id]?.waiting_approval || t.waiting_approval);
         const previewText = latest
           ? latest.compacted_summary || cleanThreadTitle(latest.title)
@@ -1287,9 +1352,9 @@ export function RingWorkspaceView() {
     contactsTab,
     filterWorkingOnly,
     roster,
+    effectivePendingApproval,
     run.threadIndicators,
     searchQuery,
-    state.pending_approval,
     threadsForCoworker,
     unreadIds,
   ]);
@@ -1452,12 +1517,30 @@ export function RingWorkspaceView() {
                 Unread
               </button>
             </div>
+            <button
+              type="button"
+              className="cw-icon-sq-btn cw-contacts-close-mobile"
+              aria-label="Back to conversation"
+              title="Back to conversation"
+              onClick={() => setContactsCollapsed(true)}
+              data-testid="contacts-close-mobile-btn"
+            >
+              <ChevronRightIcon size={16} />
+            </button>
           </div>
 
           <div className="cw-contacts-list" role="listbox" aria-label="Coworker chats">
             {loadError && (
               <div role="alert" className="ring-error">
-                {loadError}
+                <span>{loadError}</span>
+                <button
+                  type="button"
+                  className="cw-mini-btn"
+                  onClick={() => void loadWorkspace()}
+                  data-testid="ring-load-retry-btn"
+                >
+                  Retry
+                </button>
               </div>
             )}
             {coworkerRows.length === 0 && (
@@ -1744,7 +1827,7 @@ export function RingWorkspaceView() {
                       <button
                         type="button"
                         className="cw-action-btn"
-                        onClick={() => void sendPrompt(t.prompt)}
+                        onClick={() => retryPrompt(t.prompt)}
                       >
                         Retry
                       </button>
@@ -1853,36 +1936,36 @@ export function RingWorkspaceView() {
 
                   {/* Assertive aria-live region for Approval cards (D8) */}
                   <div aria-live="assertive">
-                    {state.pending_approval && (
+                    {effectivePendingApproval && (
                       <ApprovalCard
-                        approval={state.pending_approval}
+                        approval={effectivePendingApproval}
                         busy={run.busy}
-                        inactive={state.approval_inactive || Boolean(state.done || state.terminal)}
-                        isRoutine={Boolean(state.pending_approval.is_routine)}
+                        inactive={false}
+                        isRoutine={Boolean(effectivePendingApproval.is_routine)}
                         onAllow={(edits, exclude_ops) =>
-                          void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                          void run.decide(effectivePendingApproval.id, true, edits, exclude_ops)
                         }
                         onAllowAlways={
-                          state.pending_approval.preview?.kind === 'email' ||
-                          state.pending_approval.tier === 'strict'
+                          effectivePendingApproval.preview?.kind === 'email' ||
+                          effectivePendingApproval.tier === 'strict'
                             ? undefined
                             : (edits, exclude_ops) =>
-                                void run.decide(state.pending_approval!.id, true, edits, exclude_ops)
+                                void run.decide(effectivePendingApproval.id, true, edits, exclude_ops)
                         }
-                        onDeny={() => void run.decide(state.pending_approval!.id, false)}
+                        onDeny={() => void run.decide(effectivePendingApproval.id, false)}
                       />
                     )}
 
                     {state.cards
-                      .filter((c) => !dismissedCards.has(c.card_id))
+                      .filter((c) => !dismissedCards.has(c.card_id) && !isApprovalCardDuplicate(c))
                       .map((card) => (
                         <InlineCardView
                           key={card.card_id}
                           card={card}
                           onAction={(cid, actId) => {
                             setDismissedCards((prev) => new Set(prev).add(cid));
-                            if (/deny|cancel|dismiss/i.test(actId) && state.pending_approval) {
-                              void run.decide(state.pending_approval.id, false);
+                            if (/deny|cancel|dismiss/i.test(actId) && effectivePendingApproval) {
+                              void run.decide(effectivePendingApproval.id, false);
                             }
                           }}
                         />
@@ -1926,7 +2009,7 @@ export function RingWorkspaceView() {
                         <button
                           type="button"
                           className="cw-btn cw-btn-primary"
-                          onClick={() => void sendPrompt(state.prompt)}
+                          onClick={() => retryPrompt(state.prompt)}
                         >
                           Try again
                         </button>
@@ -2093,7 +2176,7 @@ export function RingWorkspaceView() {
                       <button
                         type="button"
                         className="cw-action-btn"
-                        onClick={() => void sendPrompt(state.prompt)}
+                        onClick={() => retryPrompt(state.prompt)}
                       >
                         Retry
                       </button>
@@ -2305,7 +2388,7 @@ export function RingWorkspaceView() {
             onSubmit={(e) => {
               e.preventDefault();
               if (active && !instruction.trim() && attachments.length === 0) {
-                void run.cancel();
+                handleStopRun();
                 return;
               }
               void sendPrompt(instruction);
@@ -2429,7 +2512,16 @@ export function RingWorkspaceView() {
               <ContextPanel
                 coworker={activeCoworker}
                 agentNames={agentNames}
-                state={{ ...state, thread_files: effectiveFiles }}
+                state={{
+                  ...state,
+                  thread_files: effectiveFiles,
+                  pending_approval: effectivePendingApproval,
+                  cards: state.cards.filter(
+                    (c) =>
+                      !isApprovalCardDuplicate(c) &&
+                      !(approvalStale && c.kind === 'approval' && c.status === 'pending' && !c.is_routine),
+                  ),
+                }}
                 journals={journals}
                 undoOutcomes={run.undoOutcomes}
                 routines={routines}

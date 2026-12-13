@@ -149,7 +149,9 @@ export const Header: React.FC<HeaderProps> = ({
           onClick={() => window.dispatchEvent(new CustomEvent('maos:open-switcher'))}
         >
           <SearchIcon size={13} />
-          <span>Ctrl+K · Switch or Search</span>
+          <span>
+            Ctrl+K<span className="quick-switcher-chip-extra"> · Switch or Search</span>
+          </span>
         </button>
       </div>
 
@@ -165,6 +167,8 @@ export const Header: React.FC<HeaderProps> = ({
             className="sovereignty-badge tabular"
             aria-expanded={sovOpen}
             aria-haspopup="dialog"
+            aria-label={badgeText}
+            title={badgeText}
             data-testid="sovereignty-badge"
             onClick={() => {
               setSovOpen((v) => !v);
@@ -172,7 +176,16 @@ export const Header: React.FC<HeaderProps> = ({
             }}
           >
             <span className={`status-dot ${badgeTone}`} />
-            <span>{badgeText}</span>
+            <span className="sov-badge-text">
+              {hasViolation ? (
+                badgeText
+              ) : (
+                <>
+                  on-device<span className="sov-badge-mid"> · 0 external</span> ·{' '}
+                  {status?.audit_ok === false ? 'audit alert' : 'audited'}
+                </>
+              )}
+            </span>
           </button>
 
           {sovOpen && (

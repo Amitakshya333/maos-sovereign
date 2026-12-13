@@ -145,8 +145,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
 
   return (
-    <div className="cw-split-page" data-testid="settings-view">
-      <aside className="cw-split-nav" aria-label="Settings sections">
+    <div className="cw-split-page cw-settings-page" data-testid="settings-view">
+      <aside className="cw-split-nav cw-settings-nav" aria-label="Settings sections">
         {NAV_GROUPS.map((grp) => (
           <div key={grp.title} className="cw-settings-nav-group">
             <div className="cw-section-label">{grp.title.toUpperCase()}</div>
@@ -168,7 +168,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ))}
       </aside>
 
-      <div className="cw-page-scroll cw-split-main">
+      <div className="cw-page-scroll cw-split-main cw-settings-main">
         <div className="cw-page-inner">
           <header className="cw-mem-head">
             <div>
@@ -396,9 +396,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>,
               )}
               {renderSettingRow(
-                'External Markdown export',
-                'Confined scope export to Markdown files is disabled on this daemon.',
-                <span className="cw-inbox-badge">Disabled on daemon</span>,
+                'Vault archive export',
+                'Confined scope export to Markdown archives is unavailable on this daemon (export archive coming soon).',
+                <button
+                  type="button"
+                  className="cw-btn"
+                  disabled
+                  aria-disabled="true"
+                  title="Export archive coming soon"
+                  data-testid="settings-vault-export-disabled"
+                >
+                  Unavailable
+                </button>,
               )}
             </div>
           )}

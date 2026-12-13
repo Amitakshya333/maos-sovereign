@@ -84,6 +84,11 @@ function formatGraphNodeLabel(node: VaultGraphNode): string {
   return rawLabel.length > 22 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
 }
 
+const GRAPH_VB_W = 760;
+const GRAPH_VB_H = 460;
+const GRAPH_PAD_X = 24;
+const GRAPH_PAD_Y = 24;
+
 function VaultForceGraph({
   nodes,
   edges,
@@ -96,10 +101,23 @@ function VaultForceGraph({
   onSelectNode: (path: string) => void;
 }) {
   const [view, setView] = useState<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
+  const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const panRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
+  const dragRef = useRef<{
+    nodeId: string;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef<string | null>(null);
 
   const layout = useMemo(() => {
     if (nodes.length === 0) return { simNodes: [] as ForceNode[], simEdges: [] as ForceEdge[] };
+    const cx = GRAPH_VB_W / 2;
+    const cy = GRAPH_VB_H / 2;
     const simNodes: ForceNode[] = nodes.map((n, i) => {
       const id = n.id || n.path || '';
       const label = n.label || n.title || id.split('/').pop()?.replace(/\.md$/, '') || id;
@@ -107,8 +125,8 @@ function VaultForceGraph({
         ...n,
         id,
         label,
-        x: 360 + Math.cos(i * 1.4) * 180,
-        y: 210 + Math.sin(i * 1.4) * 140,
+        x: cx + Math.cos(i * 1.4) * 180,
+        y: cy + Math.sin(i * 1.4) * 140,
       };
     });
     const nodeIds = new Set(simNodes.map((n) => n.id));
@@ -124,17 +142,66 @@ function VaultForceGraph({
           .distance(185),
       )
       .force('charge', forceManyBody<ForceNode>().strength(-680))
-      .force('center', forceCenter<ForceNode>(360, 210))
+      .force('center', forceCenter<ForceNode>(cx, cy))
       .force('collide', forceCollide<ForceNode>(74))
       .stop();
 
     sim.tick(240);
     for (const n of simNodes) {
-      n.x = Math.max(125, Math.min(595, n.x ?? 360));
-      n.y = Math.max(52, Math.min(368, n.y ?? 210));
+      n.x = Math.max(88, Math.min(GRAPH_VB_W - 88, n.x ?? cx));
+      n.y = Math.max(56, Math.min(GRAPH_VB_H - 56, n.y ?? cy));
     }
     return { simNodes, simEdges };
   }, [nodes, edges]);
+
+  useEffect(() => {
+    setNodePositions({});
+  }, [layout]);
+
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setView((v) => {
+        const nextK = Math.max(0.4, Math.min(3.5, Number((v.k * factor).toFixed(3))));
+        if (nextK === v.k) return v;
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const scaleFit = Math.min(rect.width / GRAPH_VB_W, rect.height / GRAPH_VB_H) || 1;
+          const offsetX = (rect.width - GRAPH_VB_W * scaleFit) / 2;
+          const offsetY = (rect.height - GRAPH_VB_H * scaleFit) / 2;
+          const svgX = (e.clientX - rect.left - offsetX) / scaleFit;
+          const svgY = (e.clientY - rect.top - offsetY) / scaleFit;
+          const ratio = nextK / v.k;
+          return {
+            k: nextK,
+            x: svgX - (svgX - v.x) * ratio,
+            y: svgY - (svgY - v.y) * ratio,
+          };
+        }
+        return { ...v, k: nextK };
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [layout.simNodes.length]);
+
+  const zoomBy = (factor: number) => {
+    const cx = GRAPH_VB_W / 2;
+    const cy = GRAPH_VB_H / 2;
+    setView((v) => {
+      const nextK = Math.max(0.4, Math.min(3.5, Number((v.k * factor).toFixed(3))));
+      if (nextK === v.k) return v;
+      const ratio = nextK / v.k;
+      return {
+        k: nextK,
+        x: cx - (cx - v.x) * ratio,
+        y: cy - (cy - v.y) * ratio,
+      };
+    });
+  };
 
   if (layout.simNodes.length === 0) {
     return (
@@ -153,31 +220,40 @@ function VaultForceGraph({
           className="cw-mini-btn"
           data-testid="vault-graph-zoom-in"
           aria-label="Zoom graph in"
-          onClick={() => setView((v) => ({ ...v, k: Math.min(3, v.k * 1.25) }))}
+          title="Zoom in"
+          onClick={() => zoomBy(1.25)}
         >
-          Zoom in
+          +
         </button>
         <button
           type="button"
           className="cw-mini-btn"
           data-testid="vault-graph-zoom-out"
           aria-label="Zoom graph out"
-          onClick={() => setView((v) => ({ ...v, k: Math.max(0.5, v.k / 1.25) }))}
+          title="Zoom out"
+          onClick={() => zoomBy(1 / 1.25)}
         >
-          Zoom out
+          -
         </button>
         <button
           type="button"
           className="cw-mini-btn"
           data-testid="vault-graph-reset"
           aria-label="Reset graph view"
-          onClick={() => setView({ x: 0, y: 0, k: 1 })}
+          onClick={() => {
+            setView({ x: 0, y: 0, k: 1 });
+            setNodePositions({});
+          }}
         >
-          Reset view
+          Reset
         </button>
+        <span className="cw-mem-quote tabular" style={{ alignSelf: 'center', marginLeft: 'auto', paddingRight: 'var(--space-8)' }}>
+          {Math.round(view.k * 100)}%
+        </span>
       </div>
       <svg
-        viewBox="0 0 720 420"
+        ref={svgRef}
+        viewBox={`0 0 ${GRAPH_VB_W} ${GRAPH_VB_H}`}
         className="cw-vault-svg"
         role="img"
         aria-label="Company vault note graph"
@@ -188,9 +264,24 @@ function VaultForceGraph({
         onPointerMove={(e) => {
           const pan = panRef.current;
           if (!pan) return;
-          setView((v) => ({ ...v, x: pan.baseX + (e.clientX - pan.startX), y: pan.baseY + (e.clientY - pan.startY) }));
+          const rect = svgRef.current?.getBoundingClientRect();
+          const scaleFit =
+            rect && rect.width > 0 && rect.height > 0
+              ? Math.min(rect.width / GRAPH_VB_W, rect.height / GRAPH_VB_H) || 1
+              : 1;
+          setView((v) => ({
+            ...v,
+            x: pan.baseX + (e.clientX - pan.startX) / scaleFit,
+            y: pan.baseY + (e.clientY - pan.startY) / scaleFit,
+          }));
         }}
-        onPointerUp={() => {
+        onPointerUp={(e) => {
+          panRef.current = null;
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        }}
+        onPointerCancel={() => {
           panRef.current = null;
         }}
       >
@@ -198,38 +289,62 @@ function VaultForceGraph({
         {layout.simEdges.map((edge, idx) => {
           const s = edge.source as ForceNode;
           const t = edge.target as ForceNode;
-          if (typeof s.x !== 'number' || typeof s.y !== 'number' || typeof t.x !== 'number' || typeof t.y !== 'number') {
+          const sPos = nodePositions[s.id] ?? { x: s.x, y: s.y };
+          const tPos = nodePositions[t.id] ?? { x: t.x, y: t.y };
+          if (typeof sPos.x !== 'number' || typeof sPos.y !== 'number' || typeof tPos.x !== 'number' || typeof tPos.y !== 'number') {
             return null;
           }
           const isConnected = activePath && (s.id === activePath || t.id === activePath);
           return (
             <line
               key={idx}
-              x1={s.x}
-              y1={s.y}
-              x2={t.x}
-              y2={t.y}
+              x1={sPos.x}
+              y1={sPos.y}
+              x2={tPos.x}
+              y2={tPos.y}
               className={isConnected ? 'cw-graph-edge active' : 'cw-graph-edge'}
             />
           );
         })}
 
         {layout.simNodes.map((node) => {
-          const x = node.x ?? 360;
-          const y = node.y ?? 210;
+          const pos = nodePositions[node.id] ?? { x: node.x ?? GRAPH_VB_W / 2, y: node.y ?? GRAPH_VB_H / 2 };
+          const x = pos.x;
+          const y = pos.y;
           const isSelected = node.id === activePath;
           const r = 10 + Math.min(7, node.degree * 2);
           const shortLabel = formatGraphNodeLabel(node);
-          const dx = x - 360;
-          const dy = y - 210;
-          const sidePlacement = Math.abs(dx) >= 24;
-          const lx = sidePlacement ? (dx >= 0 ? r + 8 : -(r + 8)) : 0;
-          const ly = sidePlacement ? 4 : dy >= 0 ? r + 18 : -(r + 12);
-          const anchor = sidePlacement ? (dx >= 0 ? 'start' : 'end') : 'middle';
-          const pillW = Math.max(64, shortLabel.length * 6.8 + 14);
+          const pillW = Math.max(64, shortLabel.length * 6.8 + 16);
           const pillH = 20;
-          const rectX =
+          const dx = x - GRAPH_VB_W / 2;
+          const dy = y - GRAPH_VB_H / 2;
+          const rightFits = x + r + 8 + pillW <= GRAPH_VB_W - GRAPH_PAD_X;
+          const leftFits = x - (r + 8) - pillW >= GRAPH_PAD_X;
+          let placement: 'left' | 'right' | 'center';
+          if (Math.abs(dx) < 24) {
+            placement = 'center';
+          } else if (dx >= 0) {
+            placement = rightFits ? 'right' : leftFits ? 'left' : 'center';
+          } else {
+            placement = leftFits ? 'left' : rightFits ? 'right' : 'center';
+          }
+          const lx = placement === 'right' ? r + 8 : placement === 'left' ? -(r + 8) : 0;
+          let ly = placement === 'center' ? (dy >= 0 ? r + 18 : -(r + 12)) : 4;
+          if (placement === 'center' && y + ly + 6 > GRAPH_VB_H - GRAPH_PAD_Y) ly = -(r + 12);
+          if (placement === 'center' && y + ly - 14 < GRAPH_PAD_Y) ly = r + 18;
+          const anchor = placement === 'right' ? 'start' : placement === 'left' ? 'end' : 'middle';
+          let rectX =
             anchor === 'start' ? lx - 6 : anchor === 'end' ? lx - pillW + 6 : -pillW / 2;
+          if (x + rectX < GRAPH_PAD_X) rectX = GRAPH_PAD_X - x;
+          if (x + rectX + pillW > GRAPH_VB_W - GRAPH_PAD_X) {
+            rectX = GRAPH_VB_W - GRAPH_PAD_X - pillW - x;
+          }
+          const textX =
+            anchor === 'start'
+              ? rectX + 6
+              : anchor === 'end'
+                ? rectX + pillW - 6
+                : rectX + pillW / 2;
           const rectY = ly - 14;
 
           return (
@@ -240,7 +355,64 @@ function VaultForceGraph({
               role="button"
               tabIndex={0}
               aria-label={`Open ${node.label} (${node.scope})`}
-              onClick={() => onSelectNode(node.id)}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                dragRef.current = {
+                  nodeId: node.id,
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: x,
+                  origY: y,
+                  moved: false,
+                };
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                const drag = dragRef.current;
+                if (!drag || drag.nodeId !== node.id) return;
+                const dxClient = e.clientX - drag.startX;
+                const dyClient = e.clientY - drag.startY;
+                if (!drag.moved && Math.hypot(dxClient, dyClient) > 4) {
+                  drag.moved = true;
+                }
+                if (!drag.moved) return;
+                const rect = svgRef.current?.getBoundingClientRect();
+                const scaleFit =
+                  rect && rect.width > 0 && rect.height > 0
+                    ? Math.min(rect.width / GRAPH_VB_W, rect.height / GRAPH_VB_H) || 1
+                    : 1;
+                const factor = 1 / (scaleFit * view.k);
+                const nextX = Math.max(
+                  GRAPH_PAD_X + 16,
+                  Math.min(GRAPH_VB_W - GRAPH_PAD_X - 16, drag.origX + dxClient * factor),
+                );
+                const nextY = Math.max(
+                  GRAPH_PAD_Y + 16,
+                  Math.min(GRAPH_VB_H - GRAPH_PAD_Y - 16, drag.origY + dyClient * factor),
+                );
+                setNodePositions((prev) => ({ ...prev, [node.id]: { x: nextX, y: nextY } }));
+              }}
+              onPointerUp={(e) => {
+                const drag = dragRef.current;
+                if (drag && drag.nodeId === node.id) {
+                  if (drag.moved) suppressClickRef.current = node.id;
+                  dragRef.current = null;
+                }
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
+              onPointerCancel={() => {
+                dragRef.current = null;
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (suppressClickRef.current === node.id) {
+                  suppressClickRef.current = null;
+                  return;
+                }
+                onSelectNode(node.id);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
@@ -249,9 +421,18 @@ function VaultForceGraph({
               }}
             >
               <title>{`${node.label} (${node.scope})`}</title>
+              {isSelected && (
+                <circle
+                  r={r + 5}
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth={1.5}
+                  opacity={0.45}
+                />
+              )}
               <circle r={r} className={`cw-graph-circle cw-scope-${node.kind}`} />
               <rect x={rectX} y={rectY} width={pillW} height={pillH} rx={6} className="cw-graph-halo" />
-              <text x={lx} y={ly} textAnchor={anchor} className="cw-graph-label">
+              <text x={textX} y={ly} textAnchor={anchor} className="cw-graph-label">
                 {shortLabel}
               </text>
             </g>

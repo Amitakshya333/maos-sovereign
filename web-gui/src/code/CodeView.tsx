@@ -1,10 +1,11 @@
 // Code workspace (Stage C-2): repo header, prompt composer, streaming agent
 // output, structured tool timeline, edit log, and inline approval actions
 // via POST /api/approvals/{id}. Backend contract lives in codeClient.ts.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircleIcon,
   CheckIcon,
+  ChevronDownIcon,
   ClockIcon,
   CloseIcon,
   SendArrowIcon,
@@ -12,9 +13,9 @@ import {
   TerminalIcon,
 } from '../components/icons';
 import { useOptionalSession } from '../api/sessionStore';
-import { ComposerModelControls } from '../components/ComposerModelControls';
 import { MarkdownText } from '../components/MarkdownText';
 import { useModelSelector } from '../ring/useModelSelector';
+import type { ConfiguredModelInfo } from '../types';
 import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
 import {
   cancelCodeSession,
@@ -98,6 +99,27 @@ function dedupeConsecutiveLines(text: string): string {
     out.push(line);
   }
   return out.join('\n');
+}
+
+function shortCodeModelLabel(id: string): string {
+  const low = id.toLowerCase();
+  if (low.includes('gemma')) {
+    const size = low.match(/e\d+b|\d+b/)?.[0];
+    return size ? `Gemma 4 ${size.toUpperCase()}` : 'Gemma 4';
+  }
+  if (low.includes('qwen2.5-coder')) {
+    const size = low.match(/(\d+b)/)?.[1];
+    return size ? `Qwen Coder ${size.toUpperCase()}` : 'Qwen Coder';
+  }
+  if (low.includes('qwen2.5-vl')) {
+    const size = low.match(/(\d+b)/)?.[1];
+    return size ? `Qwen VL ${size.toUpperCase()}` : 'Qwen VL';
+  }
+  if (low.includes('qwen2.5')) {
+    const size = low.match(/(\d+b)/)?.[1];
+    return size ? `Qwen 2.5 ${size.toUpperCase()}` : 'Qwen 2.5';
+  }
+  return id;
 }
 
 function formatArgsSummary(value: string | Record<string, unknown> | undefined): string | undefined {
@@ -199,8 +221,15 @@ export function CodeView() {
   const [fileOpen, setFileOpen] = useState(false);
   const [fileIndex, setFileIndex] = useState(0);
   const [fileQuery, setFileQuery] = useState<string | null>(null);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [modelPopoverPos, setModelPopoverPos] = useState<{
+    vertical: 'up' | 'down';
+    horizontal: 'left' | 'right';
+    maxHeight: number;
+  }>({ vertical: 'up', horizontal: 'left', maxHeight: 340 });
 
   const sessionRef = useRef<string | null>(null);
+  const modelWrapRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
   const decidingRef = useRef(false);
   const seqRef = useRef(0);
@@ -229,14 +258,86 @@ export function CodeView() {
   const session = useOptionalSession();
   const authNeeded = session?.authNeeded ?? false;
   const modelSel = useModelSelector();
+  const codeModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ConfiguredModelInfo[] = [];
+    const roleRank = (r: string) => (r === 'code' ? 0 : r === 'reasoning' ? 1 : 2);
+    const sorted = [...modelSel.models].sort((a, b) => roleRank(a.role) - roleRank(b.role));
+    for (const m of sorted) {
+      // Exclude vision models lacking mmproj (e.g. text-only fallback or unconfigured qwen2.5-vl-7b)
+      if (m.role === 'vision' && !m.has_mmproj) continue;
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      out.push(m);
+    }
+    return out;
+  }, [modelSel.models]);
+
+  const activeCodeModel = useMemo(
+    () =>
+      (modelSel.selectedModelId
+        ? codeModels.find((m) => m.id === modelSel.selectedModelId)
+        : codeModels.find((m) => m.id === modelSel.modelResident || m.resident)) ?? null,
+    [codeModels, modelSel.selectedModelId, modelSel.modelResident],
+  );
+  const thinkingSupported = Boolean(activeCodeModel?.supports_thinking);
+  const effectiveThinking = thinkingSupported && modelSel.enableThinking;
+
   const modelOptsRef = useRef<{ model_id: string | null; enable_thinking: boolean }>({
     model_id: null,
     enable_thinking: false,
   });
   modelOptsRef.current = {
     model_id: modelSel.selectedModelId,
-    enable_thinking: modelSel.enableThinking,
+    enable_thinking: effectiveThinking,
   };
+
+  useLayoutEffect(() => {
+    if (!modelOpen) return;
+    const updatePlacement = () => {
+      const el = modelWrapRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const spaceAbove = Math.max(0, rect.top - 12);
+      const spaceBelow = Math.max(0, vh - rect.bottom - 12);
+      const vertical: 'up' | 'down' = spaceAbove < 300 && spaceBelow > spaceAbove ? 'down' : 'up';
+      const availableV = vertical === 'down' ? spaceBelow : spaceAbove;
+      const maxHeight = Math.max(160, Math.min(360, Math.floor(availableV)));
+      const popWidth = 280;
+      const fitsLeft = rect.left + popWidth <= vw - 12;
+      const fitsRight = rect.right >= popWidth + 12;
+      const horizontal: 'left' | 'right' =
+        !fitsRight || (fitsLeft && rect.left < vw / 2) ? 'left' : 'right';
+      setModelPopoverPos({ vertical, horizontal, maxHeight });
+    };
+    updatePlacement();
+    window.addEventListener('resize', updatePlacement);
+    return () => window.removeEventListener('resize', updatePlacement);
+  }, [modelOpen]);
+
+  useEffect(() => {
+    if (!modelOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
+        setModelOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModelOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [modelOpen]);
+
+  useEffect(() => {
+    if (busy) setModelOpen(false);
+  }, [busy]);
 
   useEffect(() => {
     if (authNeeded) return;
@@ -630,6 +731,7 @@ export function CodeView() {
     async (rawPrompt: string) => {
       const prompt = rawPrompt.trim();
       if (!prompt || busyRef.current) return;
+      setModelOpen(false);
       setError(null);
       setStatusNote(null);
       setTurnStatus(null);
@@ -764,6 +866,7 @@ export function CodeView() {
     if (!prompt || busyRef.current) return;
     setDraft('');
     setFileOpen(false);
+    setModelOpen(false);
     await sendPrompt(prompt);
   }, [draft, sendPrompt]);
 
@@ -1179,19 +1282,154 @@ export function CodeView() {
                 </button>
               )}
             </div>
-            {modelSel.models.length > 0 && (
+            {codeModels.length > 0 && (
               <div className="code-composer-toolbar">
-                <ComposerModelControls
-                  models={modelSel.models}
-                  modelResident={modelSel.modelResident}
-                  selectedModelId={modelSel.selectedModelId}
-                  loadingModelId={modelSel.loadingModelId}
-                  enableThinking={modelSel.enableThinking}
-                  onSelectModel={(id) => void modelSel.selectModel(id)}
-                  onToggleThinking={() => void modelSel.toggleThinking()}
-                  disabled={busy}
-                  modelError={modelSel.modelError}
-                />
+                <div ref={modelWrapRef} className="composer-model-controls">
+                  <button
+                    type="button"
+                    className={`cw-model-chip ${modelSel.selectedModelId !== null ? 'pinned' : ''}`}
+                    disabled={busy || modelSel.loadingModelId !== null}
+                    aria-expanded={modelOpen}
+                    aria-haspopup="menu"
+                    aria-label="Choose model"
+                    title="Choose model or switch Auto mode"
+                    onClick={() => setModelOpen((v) => !v)}
+                    data-testid="model-chip-btn"
+                  >
+                    <span className="cw-model-chip-dot" aria-hidden="true" />
+                    <span>
+                      {modelSel.loadingModelId !== null
+                        ? 'Loading…'
+                        : modelSel.selectedModelId
+                          ? shortCodeModelLabel(modelSel.selectedModelId)
+                          : 'Auto'}
+                    </span>
+                    {effectiveThinking && <span className="cw-model-think-tag">· Think</span>}
+                    <span className="cw-model-caret" aria-hidden="true">
+                      <ChevronDownIcon size={13} />
+                    </span>
+                  </button>
+
+                  {modelOpen && (
+                    <div
+                      className={`cw-model-popover pos-${modelPopoverPos.vertical} align-${modelPopoverPos.horizontal}`}
+                      style={{ maxHeight: `${modelPopoverPos.maxHeight}px` }}
+                      role="menu"
+                      aria-label="Models"
+                    >
+                      <div className="cw-model-pop-head">Model selection</div>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={modelSel.selectedModelId === null}
+                        className={`cw-model-opt ${modelSel.selectedModelId === null ? 'active' : ''}`}
+                        onClick={() => {
+                          void modelSel.selectModel(null);
+                          setModelOpen(false);
+                        }}
+                      >
+                        <div className="cw-model-opt-main">
+                          <span className="cw-model-opt-name">Auto</span>
+                          <span className="cw-model-opt-sub">
+                            Uses resident text model unless swapped
+                          </span>
+                        </div>
+                        {modelSel.selectedModelId === null && (
+                          <span className="cw-model-check">
+                            <CheckIcon size={14} />
+                          </span>
+                        )}
+                      </button>
+
+                      <div className="cw-model-pop-sep" />
+
+                      {codeModels.map((m) => {
+                        const isSelected = modelSel.selectedModelId === m.id;
+                        const isResident = modelSel.modelResident === m.id || m.resident;
+                        const isLoading = modelSel.loadingModelId === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            disabled={busy || modelSel.loadingModelId !== null || m.available === false}
+                            className={`cw-model-opt ${isSelected ? 'active' : ''}`}
+                            data-testid={`model-switch-${m.id}`}
+                            onClick={() => {
+                              void modelSel.selectModel(m.id);
+                              setModelOpen(false);
+                            }}
+                          >
+                            <span
+                              className={`composer-model-dot ${
+                                isLoading ? 'loading' : isResident ? 'resident' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <div className="cw-model-opt-main">
+                              <span className="cw-model-opt-name">{shortCodeModelLabel(m.id)}</span>
+                              <span className="cw-model-opt-sub font-mono">
+                                {m.id} · {m.role}
+                                {isResident ? ' · loaded' : ''}
+                                {m.available === false ? ' · missing' : ''}
+                              </span>
+                            </div>
+                            {isSelected && (
+                              <span className="cw-model-check">
+                                <CheckIcon size={14} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+
+                      <div className="cw-model-pop-sep" />
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={effectiveThinking}
+                        aria-disabled={!thinkingSupported}
+                        className={`cw-model-opt ${effectiveThinking ? 'active' : ''}`}
+                        data-testid="thinking-toggle-btn"
+                        disabled={!thinkingSupported || busy || modelSel.loadingModelId !== null}
+                        title={
+                          !thinkingSupported
+                            ? 'Unsupported by the loaded model'
+                            : 'Toggle deeper reasoning'
+                        }
+                        onClick={() => {
+                          if (!thinkingSupported) return;
+                          void modelSel.toggleThinking();
+                          setModelOpen(false);
+                        }}
+                      >
+                        <div className="cw-model-opt-main">
+                          <span className="cw-model-opt-name">Deeper reasoning</span>
+                          <span className="cw-model-opt-sub">
+                            {!thinkingSupported
+                              ? `Unavailable — ${activeCodeModel ? shortCodeModelLabel(activeCodeModel.id) : 'loaded model'} does not support reasoning`
+                              : effectiveThinking
+                                ? 'Enabled (shown inside Steps)'
+                                : 'Enable step-by-step reasoning'}
+                          </span>
+                        </div>
+                        <span className={`cw-switch ${effectiveThinking ? 'on' : ''}`}>
+                          {!thinkingSupported ? 'Unavailable' : effectiveThinking ? 'On' : 'Off'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {modelSel.modelError && (
+                    <span className="composer-model-err" role="status">
+                      {modelSel.modelError}
+                    </span>
+                  )}
+                </div>
+                <span className="code-model-shared-note" data-testid="code-shared-model-note">
+                  Code runs on the resident text model unless explicitly swapped (shared on 8 GB GPUs).
+                </span>
               </div>
             )}
           </div>

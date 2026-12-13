@@ -60,7 +60,7 @@ export const ModelsView: React.FC = () => {
   return (
     <div className="view-container" role="tabpanel" aria-label="Models and VRAM View" data-testid="models-view">
       <div className="view-header">
-        <div>
+        <div style={{ minWidth: 0, flex: '1 1 220px' }}>
           <h1 className="view-title">Models &amp; VRAM Runtime</h1>
           <p className="view-desc">
             Configured local GGUF slots, active <code className="inline-code">llama-server</code> residency, priority GPU queue depth, and live nvidia-smi readings.
@@ -128,7 +128,7 @@ export const ModelsView: React.FC = () => {
         </div>
       </div>
 
-      <div className="surface-card" data-testid="models-sharing-note">
+      <div className="mc-card surface-card" data-testid="models-sharing-note">
         <span className="metric-sub">
           Shared model: Code mode and Specialist automatically share the active text model on 8 GB
           GPUs (or when VRAM cannot hold two models) to avoid swap reloads unless you manually load
@@ -182,7 +182,7 @@ export const ModelsView: React.FC = () => {
           </div>
         ) : (
           <div className="table-responsive">
-            <table className="data-table">
+            <table className="data-table models-data-table">
               <thead>
                 <tr>
                   <th>Model ID</th>
@@ -196,18 +196,18 @@ export const ModelsView: React.FC = () => {
               <tbody>
                 {modelsData.models.map((m) => (
                   <tr key={`${m.role}-${m.id}`}>
-                    <td className="font-mono">{m.id}</td>
-                    <td>
+                    <td className="font-mono" data-label="Model ID">{m.id}</td>
+                    <td data-label="Role">
                       <span className="badge">{m.role}</span>
                     </td>
-                    <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
-                    <td className="num tabular">{formatBytes(m.size_bytes)}</td>
-                    <td>
+                    <td data-label="Multimodal">{m.has_mmproj ? 'Yes' : 'No'}</td>
+                    <td className="num tabular" data-label="Size">{formatBytes(m.size_bytes)}</td>
+                    <td data-label="Status">
                       <span className={`status-tag ${m.resident ? 'status-done' : ''}`}>
                         {m.available === false ? 'MISSING ON DISK' : m.resident ? 'RESIDENT' : 'UNLOADED'}
                       </span>
                     </td>
-                    <td>
+                    <td data-label="Action">
                       {m.resident ? (
                         <span className="status-tag status-done">Loaded</span>
                       ) : m.available === false ? (

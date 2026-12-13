@@ -216,6 +216,17 @@ function InboxApprovalCard({
       )}
 
       <div className="cw-inbox-card-actions">
+        {notActive && cardKind !== 'question' && (
+          <button
+            type="button"
+            className="ring-btn"
+            disabled={busy}
+            onClick={() => onResolve(item.item_id, 'dismiss')}
+            data-testid={`inbox-dismiss-${item.item_id}`}
+          >
+            Dismiss
+          </button>
+        )}
         {cardKind === 'question' ? (
           <form
             className="cw-inbox-answer-form"
@@ -494,6 +505,17 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
         >
           Open
         </button>
+        {(kind === 'waiting' || kind === 'done') && (
+          <button
+            type="button"
+            className="cw-mini-btn"
+            disabled={resolvingId === item.item_id}
+            onClick={() => void handleResolve(item.item_id, 'dismiss')}
+            data-testid={`inbox-dismiss-${item.item_id}`}
+          >
+            Dismiss
+          </button>
+        )}
       </div>
     );
   };
