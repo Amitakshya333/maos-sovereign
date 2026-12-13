@@ -488,7 +488,7 @@ async fn cw05_reopen_8_coworker_router_enforces_caller_isolation_and_auth() {
         .send()
         .await
         .unwrap();
-    assert_eq!(bob_files.status(), StatusCode::FORBIDDEN);
+    assert_eq!(bob_files.status(), StatusCode::NOT_FOUND);
 
     let alice_files = client
         .get(format!("{}/api/threads/{alice_tid}/files", srv.base))
@@ -680,14 +680,14 @@ async fn cw05_reopen_close_thread_route_captures_and_enforces_caller() {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Different user (Bob) -> 403 policy_denied
+    // 2. Different user (Bob) -> 404 not_found (do not leak existence across callers)
     let bob_close = client
         .post(format!("{}/api/threads/{alice_tid}/close", srv.base))
         .header(AUTHORIZATION, format!("Bearer {tok_bob}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(bob_close.status(), StatusCode::FORBIDDEN);
+    assert_eq!(bob_close.status(), StatusCode::NOT_FOUND);
 
     // 3. Missing thread -> 404
     let missing_close = client
