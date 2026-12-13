@@ -83,6 +83,7 @@ mmproj_sha256 = "987dd0733033fb5dd9b124d1ca926ae865572e432384eee7618b2eec3e735e1
 [ring]
 enabled = false
 # mode = "workstation"
+# executor = "loop"  # "loop" | "planner"
 # hotkey = "Ctrl+Shift+Space"
 # recipes_dir = "./recipes"
 # max_plan_steps = 8

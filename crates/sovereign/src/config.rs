@@ -132,6 +132,7 @@ pub struct CodeConfig {
 pub struct RingConfig {
     pub enabled: bool,
     pub mode: String,
+    pub executor: String,
     pub hotkey: String,
     pub recipes_dir: PathBuf,
     pub max_plan_steps: usize,
@@ -199,6 +200,7 @@ struct RawCode {
 struct RawRing {
     enabled: Option<bool>,
     mode: Option<String>,
+    executor: Option<String>,
     hotkey: Option<String>,
     recipes_dir: Option<String>,
     max_plan_steps: Option<usize>,
@@ -1049,6 +1051,19 @@ fn parse_and_validate_ring(
         )));
     }
 
+    let executor = raw
+        .executor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "loop".to_owned());
+    if executor != "loop" && executor != "planner" {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid ring.executor '{executor}'; expected \"loop\" or \"planner\""
+        )));
+    }
+
     let hotkey = non_empty_or(raw.hotkey.clone(), "Ctrl+Shift+Space");
     let recipes_dir = resolve_resource_dir(
         base_dir,
@@ -1115,6 +1130,7 @@ fn parse_and_validate_ring(
     Ok(RingConfig {
         enabled,
         mode,
+        executor,
         hotkey,
         recipes_dir,
         max_plan_steps,

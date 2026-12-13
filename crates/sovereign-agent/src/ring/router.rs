@@ -182,7 +182,8 @@ pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
     }
 
     if hits.len() == 1 && hits[0].id == "what_changed" {
-        if let Ok(sum_re) = Regex::new(r"(?i)\b(summarize|summarise|summary|bullets?|3-bullet|review)\b")
+        if let Ok(sum_re) =
+            Regex::new(r"(?i)\b(summarize|summarise|summary|bullets?|3-bullet|review)\b")
         {
             if sum_re.is_match(prompt) {
                 return Route::Planner(vec!["what_changed".to_owned()]);
@@ -246,30 +247,12 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
     }
 }
 
-/// Build the constrained `use` enum (up to 8 entries) for C8.1 `plan` / replan calls.
-///
-/// Always ends with `"cannot_do"`, includes candidate recipes, prioritized family loose tools,
-/// and `"ask_agent"` when requested and slots permit.
-pub fn planner_use_catalogue(
+fn collect_candidate_families<'a>(
     prompt: &str,
     candidate_recipes: &[String],
-    recipes: &[Recipe],
-    extra_families: &[&str],
-    include_ask_agent: bool,
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push_unique = |list: &mut Vec<String>, item: &str| {
-        if !item.is_empty() && !list.iter().any(|existing| existing == item) {
-            list.push(item.to_owned());
-        }
-    };
-
-    for cid in candidate_recipes {
-        if recipes.iter().any(|r| r.valid && &r.id == cid) {
-            push_unique(&mut out, cid);
-        }
-    }
-
+    recipes: &'a [Recipe],
+    extra_families: &[&'a str],
+) -> Vec<&'a str> {
     let mut families: Vec<&str> = Vec::new();
     for cid in candidate_recipes {
         if let Some(r) = recipes.iter().find(|r| r.valid && &r.id == cid) {
@@ -293,10 +276,13 @@ pub fn planner_use_catalogue(
     if families.is_empty() {
         families.push("files");
     }
+    families
+}
 
+fn prioritized_family_tools(prompt: &str, families: &[&str]) -> Vec<&'static str> {
     let mut prioritized_tools: Vec<&str> = Vec::new();
     let lower = prompt.to_ascii_lowercase();
-    let cue_tools: [(&str, &[&str]); 18] = [
+    let cue_tools: [(&str, &[&str]); 20] = [
         (
             "runs_list",
             &["list runs", "active runs", "running tasks", "show runs"],
@@ -384,6 +370,20 @@ pub fn planner_use_catalogue(
             "make_dir",
             &["folder", "directory", "mkdir", "sub-folder", "subfolder"],
         ),
+        (
+            "kb_search",
+            &["knowledge base", "kb_search", "formula", "vault", "sop"],
+        ),
+        (
+            "company_search",
+            &[
+                "company",
+                "company vault",
+                "knowledge base",
+                "formula",
+                "vault",
+            ],
+        ),
         ("copy_files", &["copy", "duplicate", "backup"]),
         ("move_files", &["move", "organize", "sort", "put", "place"]),
         ("rename_files", &["rename"]),
@@ -422,13 +422,87 @@ pub fn planner_use_catalogue(
             prioritized_tools.push(tool);
         }
     }
-    for fam in &families {
+    for fam in families {
         for tool in family_tools(fam) {
             if !prioritized_tools.contains(tool) {
                 prioritized_tools.push(*tool);
             }
         }
     }
+    prioritized_tools
+}
+
+const LOOP_MAX_TOOLS: usize = 12;
+
+/// Build the native-loop tool catalogue (up to 12 concrete tools, no recipe IDs or sentinel).
+pub fn loop_tool_catalogue(
+    prompt: &str,
+    candidate_recipes: &[String],
+    recipes: &[Recipe],
+    extra_families: &[&str],
+    include_ask_agent: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, item: &str| {
+        if !item.is_empty() && !list.iter().any(|existing| existing == item) {
+            list.push(item.to_owned());
+        }
+    };
+    let families = collect_candidate_families(prompt, candidate_recipes, recipes, extra_families);
+    let prioritized = prioritized_family_tools(prompt, &families);
+    let cap = if include_ask_agent {
+        LOOP_MAX_TOOLS.saturating_sub(1)
+    } else {
+        LOOP_MAX_TOOLS
+    };
+    for tool in prioritized {
+        if out.len() >= cap {
+            break;
+        }
+        push_unique(&mut out, tool);
+    }
+    for cid in candidate_recipes {
+        if let Some(r) = recipes.iter().find(|r| r.valid && &r.id == cid) {
+            for step in &r.steps {
+                if out.len() >= cap {
+                    break;
+                }
+                push_unique(&mut out, &step.tool);
+            }
+        }
+    }
+    if include_ask_agent && out.len() < LOOP_MAX_TOOLS {
+        push_unique(&mut out, "ask_agent");
+    }
+    out
+}
+
+/// Build the constrained `use` enum (up to 8 entries) for C8.1 `plan` / replan calls.
+///
+/// Always ends with `"cannot_do"`, includes candidate recipes, prioritized family loose tools,
+/// and `"ask_agent"` when requested and slots permit.
+pub fn planner_use_catalogue(
+    prompt: &str,
+    candidate_recipes: &[String],
+    recipes: &[Recipe],
+    extra_families: &[&str],
+    include_ask_agent: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, item: &str| {
+        if !item.is_empty() && !list.iter().any(|existing| existing == item) {
+            list.push(item.to_owned());
+        }
+    };
+
+    for cid in candidate_recipes {
+        if recipes.iter().any(|r| r.valid && &r.id == cid) {
+            push_unique(&mut out, cid);
+        }
+    }
+
+    let families = collect_candidate_families(prompt, candidate_recipes, recipes, extra_families);
+    let prioritized_tools = prioritized_family_tools(prompt, &families);
 
     let has_email_send_recipe = out
         .iter()
@@ -502,6 +576,17 @@ pub fn loose_tool_families_for_prompt(prompt: &str) -> Option<Vec<&'static str>>
     )
     .ok();
     if doc_report_re.is_some_and(|re| re.is_match(prompt)) {
+        fams.push("report");
+    }
+
+    let knowledge_search_re = Regex::new(
+        r"(?i)\b(?:search|query|look\s+up|find)\b.*\b(?:knowledge(?:\s+base)?|kb|formula|vault|company)\b",
+    )
+    .ok();
+    if (prompt.to_ascii_lowercase().contains("kb_search")
+        || knowledge_search_re.is_some_and(|re| re.is_match(prompt)))
+        && !fams.contains(&"report")
+    {
         fams.push("report");
     }
 

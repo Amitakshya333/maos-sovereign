@@ -1,6 +1,8 @@
 use crate::approval::{ApprovalHub, ApprovalOutcome, CancelSignal};
 use crate::artifacts::ArtifactRegistry;
-use crate::loop_runner::{AgentAuditSink, AgentLlm};
+use crate::loop_runner::{
+    estimate_tool_definitions_tokens, fit_messages_to_budget, AgentAuditSink, AgentLlm,
+};
 use crate::ring::delegate::{
     budget_exceeded_report, child_tool_catalogue, eligible_delegation_bots,
     extract_facts_from_child_tool_result, match_explicit_delegation, parse_at_mentions,
@@ -8,8 +10,8 @@ use crate::ring::delegate::{
     DEFAULT_DELEGATION_MAX_TOKENS, DEFAULT_MAX_DELEGATION_DEPTH, MAX_COWORKER_REPLIES,
     MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
 };
-use crate::tools::AgentCaller;
 use crate::tools::execute_tool_call_with_caller;
+use crate::tools::AgentCaller;
 
 type DelegationFuture<'a> =
     Pin<Box<dyn Future<Output = RingResult<(AgentReport, String)>> + Send + 'a>>;
@@ -32,11 +34,11 @@ use crate::ring::memory::{
     retrieve_top_memory_rows_for_bot, retrieve_top_profile_rows, run_memory_capture,
     should_run_memory_capture, ContactResolution,
 };
+use crate::ring::persona::RoleTemplateGlossary;
 use crate::ring::policy::{
     collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
     validate_replanned_step, vpath_matches_pin,
 };
-use crate::ring::persona::RoleTemplateGlossary;
 use crate::ring::recipe::{
     render_args_map, render_string, Recipe, RecipeFinish, RecipeMatch, RecipeStepDef, SlotDef,
     TemplateCtx,
@@ -44,7 +46,8 @@ use crate::ring::recipe::{
 use crate::ring::roots::RingRoots;
 use crate::ring::router::{
     detect_meta_control_intent, extract_prompt_source_roots, folder_mentions,
-    loose_tool_families_for_prompt, planner_use_catalogue, route, MetaControlAction, Route,
+    loop_tool_catalogue, loose_tool_families_for_prompt, planner_use_catalogue, route,
+    MetaControlAction, Route,
 };
 use crate::ring::store::RingStore;
 use crate::ring::tools::{
@@ -72,8 +75,11 @@ use crate::tools::ToolDependencies;
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sovereign_llm::{CompletionOptions, ToolDefinition};
 use sovereign_safety::{canonical_json, redact_value};
-use sovereign_types::{ApprovalRequest, ChatMessage, ModelRole, SovereignError, ToolCall};
+use sovereign_types::{
+    ApprovalRequest, ChatMessage, ChatRole, ModelRole, SovereignError, ToolCall,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -81,6 +87,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RingExecutorMode {
+    #[default]
+    Planner,
+    Loop,
+}
 
 #[derive(Debug, Clone)]
 pub struct RingRuntimeConfig {
@@ -91,6 +104,7 @@ pub struct RingRuntimeConfig {
     pub delegation_max_tokens: u32,
     pub delegation_timeout_secs: u64,
     pub default_model_name: String,
+    pub executor: RingExecutorMode,
 }
 
 impl Default for RingRuntimeConfig {
@@ -103,8 +117,112 @@ impl Default for RingRuntimeConfig {
             delegation_max_tokens: DEFAULT_DELEGATION_MAX_TOKENS,
             delegation_timeout_secs: CHILD_WALL_CLOCK_SECS,
             default_model_name: "qwen2.5-7b-instruct".to_owned(),
+            executor: RingExecutorMode::Planner,
         }
     }
+}
+
+const MAX_LOOP_TOOL_TURNS: usize = 8;
+
+struct NativeLoopState {
+    tools: Vec<ToolDefinition>,
+    messages: Vec<ChatMessage>,
+    tool_turns: usize,
+    malformed_retry_used: bool,
+    previous_call: Option<(String, String)>,
+    pending_call_id: Option<String>,
+    last_failure: Option<String>,
+}
+
+enum NativeLoopTurn {
+    Tool(ToolCall),
+    Prose(String),
+    Stop(String),
+}
+
+fn sanitize_native_loop_schema(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(items)) = map.get("enum") {
+                if items.is_empty() {
+                    map.remove("enum");
+                    map.entry("type".to_owned())
+                        .or_insert_with(|| Value::String("string".to_owned()));
+                }
+            }
+            for child in map.values_mut() {
+                sanitize_native_loop_schema(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                sanitize_native_loop_schema(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn native_loop_tool_definitions(
+    catalogue: &[String],
+    candidates: &[String],
+    recipes: &[Recipe],
+) -> Vec<ToolDefinition> {
+    let mut names = Vec::new();
+    for entry in catalogue {
+        if find_tool(entry).is_some() && !names.contains(entry) {
+            names.push(entry.clone());
+        }
+    }
+    for candidate in candidates {
+        if let Some(recipe) = recipes
+            .iter()
+            .find(|recipe| recipe.valid && &recipe.id == candidate)
+        {
+            for step in &recipe.steps {
+                if find_tool(&step.tool).is_some() && !names.contains(&step.tool) {
+                    names.push(step.tool.clone());
+                }
+            }
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let spec = find_tool(&name)?;
+            let mut schema = (spec.schema)(&SchemaCtx::new());
+            sanitize_native_loop_schema(&mut schema);
+            Some(ToolDefinition::function(
+                spec.name,
+                crate::ring::llmcalls::tool_description(spec.name),
+                schema,
+            ))
+        })
+        .collect()
+}
+
+fn mask_tool_argument_leaves(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), mask_tool_argument_leaves(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(mask_tool_argument_leaves).collect()),
+        _ => json!("[REDACTED]"),
+    }
+}
+
+fn native_loop_error_feedback(tool_name: &str, args: &Value, message: &str) -> String {
+    if tool_name == "list_dir" && message.contains("not a directory") {
+        if let Some(parent) = args.get("path").and_then(Value::as_str).and_then(|path| {
+            path.rsplit_once('/')
+                .map(|(parent, _)| format!("{parent}/"))
+        }) {
+            return format!("{message}; did you mean '{parent}'?");
+        }
+    }
+    message.to_owned()
 }
 
 /// Resolves the [`AgentCaller`] (groups + clearances) for persisted/background runs (CW-11).
@@ -1196,11 +1314,10 @@ impl RingRuntime {
             name: "kb_search".to_owned(),
             arguments: json!({ "query": query, "limit": 3 }),
         };
-        let res =
-            match execute_tool_call_with_caller(deps, &call, None, caller.as_ref()).await {
-                Ok(r) => r,
-                Err(_) => return (String::new(), String::new()),
-            };
+        let res = match execute_tool_call_with_caller(deps, &call, None, caller.as_ref()).await {
+            Ok(r) => r,
+            Err(_) => return (String::new(), String::new()),
+        };
         if !res.ok {
             return (String::new(), String::new());
         }
@@ -2220,6 +2337,182 @@ impl RingRuntime {
         self.cleanup_run_channels(&run_id);
     }
 
+    async fn native_loop_turn(
+        &self,
+        run_id: &str,
+        native: &mut NativeLoopState,
+        state: &mut RunState,
+    ) -> RingResult<NativeLoopTurn> {
+        loop {
+            let budget = 6144usize.saturating_sub(estimate_tool_definitions_tokens(&native.tools));
+            let messages = fit_messages_to_budget(&native.messages, budget);
+            let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+            let llm = self.llm_for_run(run_id);
+            state.model_calls = state.model_calls.saturating_add(1);
+            let response = llm
+                .stream_completion(
+                    ModelRole::Reasoning,
+                    messages,
+                    CompletionOptions {
+                        max_tokens: Some(1024),
+                        temperature: Some(0.0),
+                        tools: native.tools.clone(),
+                        ..CompletionOptions::default()
+                    },
+                    delta_tx,
+                )
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    let message = error.to_string();
+                    if message
+                        .to_ascii_lowercase()
+                        .contains("invalid json arguments")
+                    {
+                        if !native.malformed_retry_used {
+                            native.malformed_retry_used = true;
+                            native.messages.push(ChatMessage::new(
+                                ChatRole::User,
+                                format!("The tool-call JSON was malformed: {message}. Return one valid tool call with valid JSON arguments, or answer in prose."),
+                            ));
+                            continue;
+                        }
+                        return Ok(NativeLoopTurn::Stop(message));
+                    }
+                    return Err(RingError::invalid_input(message));
+                }
+            };
+            if !response.model.is_empty() {
+                state.model_used = response.model;
+            }
+            if let Some(usage) = response.usage {
+                state.prompt_tokens = state
+                    .prompt_tokens
+                    .saturating_add(usage.prompt_tokens as u64);
+                state.completion_tokens = state
+                    .completion_tokens
+                    .saturating_add(usage.completion_tokens as u64);
+            }
+            if response.tool_calls.is_empty() {
+                return Ok(NativeLoopTurn::Prose(response.content));
+            }
+            if response.tool_calls.len() > 1 {
+                self.emit_thinking(
+                    run_id,
+                    "plan",
+                    "plan",
+                    "Executing first tool call only (one tool per turn); discarding unverified follow-up calls.",
+                );
+            }
+            let mut call = response
+                .tool_calls
+                .into_iter()
+                .next()
+                .expect("at least one tool call");
+            if !native
+                .tools
+                .iter()
+                .any(|tool| tool.function.name == call.name)
+            {
+                return Ok(NativeLoopTurn::Stop(format!(
+                    "The requested tool '{}' was not in the allowed catalogue.",
+                    call.name
+                )));
+            }
+            if call.id.trim().is_empty() {
+                call.id = generate_prefixed_id("tc_", 12);
+            }
+            let mut assistant = ChatMessage::new(ChatRole::Assistant, response.content);
+            assistant.tool_calls.push(call.clone());
+            native.messages.push(assistant);
+            return Ok(NativeLoopTurn::Tool(call));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_native_tool_result(
+        &self,
+        run_id: &str,
+        native: &mut NativeLoopState,
+        step_id: &str,
+        tool_name: &str,
+        ok: bool,
+        output: Value,
+        error: Option<&str>,
+    ) -> RingResult<()> {
+        let id = native
+            .pending_call_id
+            .take()
+            .ok_or_else(|| RingError::internal("native loop tool result lost its call id"))?;
+        let output = redact_value(&output).sanitized;
+        let mut event = json!({
+            "run_id": run_id,
+            "step_id": step_id,
+            "id": id,
+            "name": tool_name,
+            "ok": ok,
+            "output": output,
+        });
+        let result_message = if ok {
+            json!({ "ok": true, "output": output })
+        } else {
+            let message = error.unwrap_or("tool call failed");
+            if let Some(object) = event.as_object_mut() {
+                object.insert("error".into(), json!(message));
+            }
+            json!({ "ok": false, "error": message })
+        };
+        self.emit_persisted(run_id, "tool_result", event)?;
+        native.messages.push(ChatMessage {
+            role: ChatRole::Tool,
+            content: result_message.to_string(),
+            tool_call_id: Some(id),
+            tool_calls: Vec::new(),
+            images: Vec::new(),
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_native_loop_prose(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        text: &str,
+        native: &NativeLoopState,
+        state: &RunState,
+        plan: Option<&Plan>,
+        started_at: Instant,
+    ) -> RingResult<()> {
+        let mut summary = if text.trim().is_empty() {
+            "Done.".to_owned()
+        } else {
+            text.to_owned()
+        };
+        let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+        if Self::should_verify_numerals(
+            !state.facts.is_empty(),
+            !state.step_outputs.is_empty(),
+            false,
+        ) {
+            let report = check_numerals(&summary, &evidence);
+            if !report.ok {
+                summary = replace_unsupported_sentences(&summary, &report.unsupported);
+            }
+        }
+        let (status, remaining) = if let Some(failure) = native.last_failure.as_ref() {
+            let remaining = vec![failure.clone()];
+            (DoneStatus::Partial, remaining)
+        } else {
+            (DoneStatus::Completed, Vec::new())
+        };
+        self.finish_done(
+            run_id, req, status, &summary, remaining, state, plan, started_at,
+        )
+        .await
+    }
+
     async fn execute_run_inner(
         self: &Arc<Self>,
         run_id: &str,
@@ -2231,6 +2524,8 @@ impl RingRuntime {
         let mut state: RunState;
         let mut plan: Plan;
         let mut adhoc_recipes: BTreeMap<String, Recipe> = BTreeMap::new();
+        let mut native_loop: Option<NativeLoopState> = None;
+        let mut native_first_call: Option<ToolCall> = None;
 
         let run_meta = self.store.get_run(run_id)?;
         let thread_id = run_meta
@@ -2340,8 +2635,11 @@ impl RingRuntime {
                 match route(&req.prompt, &routing_recipes) {
                     r @ Route::Refusal(_) => r,
                     other => {
-                        if should_use_direct_delegation(&req.prompt, &self.personas, &routing_recipes)
-                        {
+                        if should_use_direct_delegation(
+                            &req.prompt,
+                            &self.personas,
+                            &routing_recipes,
+                        ) {
                             Route::Chat
                         } else {
                             other
@@ -2387,11 +2685,8 @@ impl RingRuntime {
                         "family": "chat",
                     }),
                 )?;
-                let active_bot = Self::resolve_chat_bot_id(
-                    &self.personas,
-                    req.bot_id.as_deref(),
-                    &req.prompt,
-                );
+                let active_bot =
+                    Self::resolve_chat_bot_id(&self.personas, req.bot_id.as_deref(), &req.prompt);
                 let persona_opt = self.personas.iter().find(|p| p.id == active_bot);
                 let (mem_ctx, _) =
                     self.load_prompt_memory(&req.user_id, Some(&active_bot), &req.prompt)?;
@@ -2566,6 +2861,10 @@ impl RingRuntime {
                             .first()
                             .and_then(|cid| self.recipes.iter().find(|r| &r.id == cid))
                             .map(|r| r.family.as_str())
+                            .or_else(|| {
+                                loose_tool_families_for_prompt(&req.prompt)
+                                    .and_then(|families| families.first().copied())
+                            })
                             .unwrap_or("files");
                         self.store.update_run_route(run_id, "planner", None)?;
                         self.record_audit(
@@ -2586,7 +2885,8 @@ impl RingRuntime {
                             }),
                         )?;
 
-                        let has_delegation_bots = !eligible_delegation_bots(&self.personas).is_empty()
+                        let has_delegation_bots = !eligible_delegation_bots(&self.personas)
+                            .is_empty()
                             && prompt_requests_delegation(&req.prompt, &self.personas);
                         let lower_p = req.prompt.to_ascii_lowercase();
                         let needs_files_ext = candidates.iter().any(|c| {
@@ -2621,16 +2921,7 @@ impl RingRuntime {
                             .map(|r| (r.id.clone(), r.description.clone()))
                             .collect();
 
-                        self.emit_thinking(
-                            run_id,
-                            "plan",
-                            "plan",
-                            &format!(
-                            "Selecting structured steps from constrained catalogue ({} options).",
-                            catalogue.len()
-                        ),
-                        );
-                        plan_entries = {
+                        if self.config.executor == RingExecutorMode::Loop {
                             let active_bot = self.infer_active_bot_id(&req.prompt, &candidates);
                             let (mut mem_section, _) = self.load_prompt_memory(
                                 &req.user_id,
@@ -2640,19 +2931,137 @@ impl RingRuntime {
                             if let Some(ref tnote) = thread_ctx_note {
                                 mem_section.push_str(tnote);
                             }
-                            let run_llm = self.llm_for_run(run_id);
-                            call_plan(
-                                run_llm.as_ref(),
+                            let loop_catalogue = loop_tool_catalogue(
                                 &req.prompt,
-                                &recipe_descs,
-                                &catalogue,
-                                None,
-                                Some(&mem_section),
-                                &mut state.model_calls,
-                                &mut state.model_used,
-                            )
-                            .await?
-                        };
+                                &candidates,
+                                &routing_recipes,
+                                &extra_fams,
+                                has_delegation_bots,
+                            );
+                            let tools = native_loop_tool_definitions(
+                                &loop_catalogue,
+                                &candidates,
+                                &routing_recipes,
+                            );
+                            let persona_prompt = self
+                                .personas
+                                .iter()
+                                .find(|persona| persona.id == active_bot)
+                                .map(|persona| persona.system_prompt.as_str())
+                                .unwrap_or("You are Ring, a local assistant.");
+                            let mut system = persona_prompt.to_owned();
+                            system.push_str("\nUse the supplied Ring tools only when you still need data or an action (at most one tool call per turn; never repeat an identical call whose output you already have). Once tool results answer the user's request, stop calling tools and reply directly in plain prose using only observed results. The executor enforces validation and approval.");
+                            let mut user_context = String::new();
+                            if !mem_section.trim().is_empty() {
+                                user_context.push_str("Memory and thread context:\n");
+                                user_context.push_str(mem_section.trim());
+                                user_context.push_str("\n\n");
+                            }
+                            let handles: Vec<String> = state
+                                .handles
+                                .values()
+                                .map(|record| {
+                                    format!("{}: {} ({})", record.h, record.name, record.path)
+                                })
+                                .collect();
+                            if !handles.is_empty() {
+                                user_context.push_str("Available file handles:\n");
+                                user_context.push_str(&handles.join("\n"));
+                                user_context.push_str("\n\n");
+                            }
+                            user_context.push_str("User request:\n");
+                            user_context.push_str(&req.prompt);
+                            let mut native = NativeLoopState {
+                                tools,
+                                messages: vec![
+                                    ChatMessage::new(ChatRole::System, system),
+                                    ChatMessage::new(ChatRole::User, user_context),
+                                ],
+                                tool_turns: 0,
+                                malformed_retry_used: false,
+                                previous_call: None,
+                                pending_call_id: None,
+                                last_failure: None,
+                            };
+                            self.emit_thinking(
+                                run_id,
+                                "plan",
+                                "plan",
+                                "Starting native tool loop.",
+                            );
+                            match self
+                                .native_loop_turn(run_id, &mut native, &mut state)
+                                .await?
+                            {
+                                NativeLoopTurn::Tool(call) => {
+                                    native.tool_turns = 1;
+                                    native.previous_call =
+                                        Some((call.name.clone(), canonical_json(&call.arguments)));
+                                    native.pending_call_id = Some(call.id.clone());
+                                    plan_entries.push(PlanEntry {
+                                        use_tool: call.name.clone(),
+                                        intent: format!("Use {} for the user's request", call.name),
+                                    });
+                                    native_first_call = Some(call);
+                                    native_loop = Some(native);
+                                }
+                                NativeLoopTurn::Prose(text) => {
+                                    return self
+                                        .finish_native_loop_prose(
+                                            run_id, req, &text, &native, &state, None, started_at,
+                                        )
+                                        .await;
+                                }
+                                NativeLoopTurn::Stop(message) => {
+                                    state.remaining.push(message.clone());
+                                    return self
+                                        .finish_done(
+                                            run_id,
+                                            req,
+                                            DoneStatus::Partial,
+                                            &message,
+                                            state.remaining.clone(),
+                                            &state,
+                                            None,
+                                            started_at,
+                                        )
+                                        .await;
+                                }
+                            }
+                        } else {
+                            self.emit_thinking(
+                                run_id,
+                                "plan",
+                                "plan",
+                                &format!(
+                                    "Selecting structured steps from constrained catalogue ({} options).",
+                                    catalogue.len()
+                                ),
+                            );
+                            plan_entries = {
+                                let active_bot = self.infer_active_bot_id(&req.prompt, &candidates);
+                                let (mut mem_section, _) = self.load_prompt_memory(
+                                    &req.user_id,
+                                    Some(&active_bot),
+                                    &req.prompt,
+                                )?;
+                                if let Some(ref tnote) = thread_ctx_note {
+                                    mem_section.push_str(tnote);
+                                }
+                                let run_llm = self.llm_for_run(run_id);
+                                call_plan(
+                                    run_llm.as_ref(),
+                                    &req.prompt,
+                                    &recipe_descs,
+                                    &catalogue,
+                                    None,
+                                    Some(&mem_section),
+                                    &mut state.model_calls,
+                                    &mut state.model_used,
+                                )
+                                .await?
+                            };
+                        }
 
                         let tentative = self.expand_plan_entries_with_recipes(
                             &plan_entries,
@@ -2693,7 +3102,8 @@ impl RingRuntime {
                                 .await?
                             };
                         }
-                        if crate::ring::router::has_external_destination(&req.prompt)
+                        if self.config.executor != RingExecutorMode::Loop
+                            && crate::ring::router::has_external_destination(&req.prompt)
                             && !plan_entries.iter().any(|e| e.use_tool == "cannot_do")
                         {
                             plan_entries.push(PlanEntry {
@@ -2711,22 +3121,18 @@ impl RingRuntime {
                             // specialist instead of delegating (zero-handle delegation
                             // fabricates file args like read_document("main.rs")).
                             let direct_bot = at_mentions[0].0.clone();
-                            let direct_persona =
-                                self.personas.iter().find(|p| p.id == direct_bot);
+                            let direct_persona = self.personas.iter().find(|p| p.id == direct_bot);
                             let (direct_mem, _) = self.load_prompt_memory(
                                 &req.user_id,
                                 Some(&direct_bot),
                                 &req.prompt,
                             )?;
-                            let direct_mem_opt = (!direct_mem.trim().is_empty())
-                                .then_some(direct_mem.as_str());
+                            let direct_mem_opt =
+                                (!direct_mem.trim().is_empty()).then_some(direct_mem.as_str());
                             let (kb_evidence, kb_context) =
                                 self.chat_kb_snippets(run_id, req, &req.prompt).await;
-                            let base_ev = build_run_evidence(
-                                &req.prompt,
-                                &state.facts,
-                                &state.step_outputs,
-                            );
+                            let base_ev =
+                                build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
                             let evidence = if kb_evidence.is_empty() {
                                 base_ev
                             } else {
@@ -2883,15 +3289,14 @@ impl RingRuntime {
                                 // Pure conceptual/analytical/advisory question naming a
                                 // specialist: answer directly as that specialist instead of
                                 // routing through ask_agent micro-planning.
-                                let direct_persona =
-                                    self.personas.iter().find(|p| p.id == bot_id);
+                                let direct_persona = self.personas.iter().find(|p| p.id == bot_id);
                                 let (direct_mem, _) = self.load_prompt_memory(
                                     &req.user_id,
                                     Some(&bot_id),
                                     &req.prompt,
                                 )?;
-                                let direct_mem_opt = (!direct_mem.trim().is_empty())
-                                    .then_some(direct_mem.as_str());
+                                let direct_mem_opt =
+                                    (!direct_mem.trim().is_empty()).then_some(direct_mem.as_str());
                                 let (kb_evidence, kb_context) =
                                     self.chat_kb_snippets(run_id, req, &req.prompt).await;
                                 let base_ev = build_run_evidence(
@@ -3038,8 +3443,7 @@ impl RingRuntime {
                                 req.bot_id.as_deref(),
                                 &req.prompt,
                             );
-                            let persona_opt =
-                                self.personas.iter().find(|p| p.id == active_bot);
+                            let persona_opt = self.personas.iter().find(|p| p.id == active_bot);
                             let (mem_ctx, _) = self.load_prompt_memory(
                                 &req.user_id,
                                 Some(&active_bot),
@@ -3047,11 +3451,8 @@ impl RingRuntime {
                             )?;
                             let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
                             let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
-                            let base_ev = build_run_evidence(
-                                &req.prompt,
-                                &state.facts,
-                                &state.step_outputs,
-                            );
+                            let base_ev =
+                                build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
                             let (kb_evidence, kb_context) =
                                 self.chat_kb_snippets(run_id, req, &req.prompt).await;
                             let evidence = if kb_evidence.is_empty() {
@@ -3167,6 +3568,15 @@ impl RingRuntime {
             state.instances = expanded.instances;
             state.step_meta = expanded.step_meta;
             let mut steps = expanded.steps;
+            if let Some(call) = native_first_call.take() {
+                let step = steps
+                    .first_mut()
+                    .filter(|step| step.tool == call.name)
+                    .ok_or_else(|| RingError::internal("native loop plan lost its first tool"))?;
+                step.args = call.arguments;
+                step.fill.clear();
+                step.title = format!("{} tool call", step.tool);
+            }
             for src_pin in expanded.extra_pins.source_root {
                 if !extra_pins.source_root.iter().any(|p| p == &src_pin) {
                     extra_pins.source_root.push(src_pin);
@@ -3233,7 +3643,13 @@ impl RingRuntime {
                     "steps": audit_steps,
                 }),
             )?;
-            let mut plan_ev_payload = json!({ "run_id": run_id, "plan": plan });
+            let mut plan_for_event = plan.clone();
+            if native_loop.is_some() {
+                for step in &mut plan_for_event.steps {
+                    step.args = mask_tool_argument_leaves(&step.args);
+                }
+            }
+            let mut plan_ev_payload = json!({ "run_id": run_id, "plan": plan_for_event });
             if !expanded.cannot_do_lines.is_empty() {
                 if let Some(obj) = plan_ev_payload.as_object_mut() {
                     obj.insert("cannot_do".into(), json!(expanded.cannot_do_lines));
@@ -3364,6 +3780,126 @@ impl RingRuntime {
             let Some((step_id, inst_prefix, needs_phase2)) =
                 self.claim_next_pending_or_start_instance(run_id, &mut plan, &mut state)?
             else {
+                if let Some(native) = native_loop.as_mut() {
+                    match self.native_loop_turn(run_id, native, &mut state).await? {
+                        NativeLoopTurn::Prose(text) => {
+                            return self
+                                .finish_native_loop_prose(
+                                    run_id,
+                                    req,
+                                    &text,
+                                    native,
+                                    &state,
+                                    Some(&plan),
+                                    started_at,
+                                )
+                                .await;
+                        }
+                        NativeLoopTurn::Stop(message) => {
+                            state.remaining.push(message.clone());
+                            return self
+                                .finish_done(
+                                    run_id,
+                                    req,
+                                    DoneStatus::Partial,
+                                    &message,
+                                    state.remaining.clone(),
+                                    &state,
+                                    Some(&plan),
+                                    started_at,
+                                )
+                                .await;
+                        }
+                        NativeLoopTurn::Tool(call) => {
+                            let call_key = (call.name.clone(), canonical_json(&call.arguments));
+                            if native.tool_turns >= MAX_LOOP_TOOL_TURNS {
+                                let message = format!(
+                                    "Tool step limit reached ({MAX_LOOP_TOOL_TURNS}); the next call was refused."
+                                );
+                                state.remaining.push(message.clone());
+                                return self
+                                    .finish_done(
+                                        run_id,
+                                        req,
+                                        DoneStatus::Partial,
+                                        &message,
+                                        state.remaining.clone(),
+                                        &state,
+                                        Some(&plan),
+                                        started_at,
+                                    )
+                                    .await;
+                            }
+                            if native.previous_call.as_ref() == Some(&call_key) {
+                                let message = format!(
+                                    "Repeated identical tool call '{}' was refused.",
+                                    call.name
+                                );
+                                state.remaining.push(message.clone());
+                                return self
+                                    .finish_done(
+                                        run_id,
+                                        req,
+                                        DoneStatus::Partial,
+                                        &message,
+                                        state.remaining.clone(),
+                                        &state,
+                                        Some(&plan),
+                                        started_at,
+                                    )
+                                    .await;
+                            }
+                            let available_roots = self.roots.available_names();
+                            let planned_before_taint = !state
+                                .taint
+                                .iter()
+                                .any(|taint| taint.level == TaintLevel::Content);
+                            let mut expanded = self.expand_plan_entries_with_recipes(
+                                &[PlanEntry {
+                                    use_tool: call.name.clone(),
+                                    intent: format!("Use {} for the user's request", call.name),
+                                }],
+                                &adhoc_recipes,
+                                &available_roots,
+                                &req.prompt,
+                                &state.taint,
+                                state.instances.len(),
+                                planned_before_taint,
+                                false,
+                                &mut Vec::new(),
+                            )?;
+                            let mut step = expanded.steps.pop().ok_or_else(|| {
+                                RingError::internal("native loop tool did not expand")
+                            })?;
+                            step.args = call.arguments;
+                            step.fill.clear();
+                            step.title = format!("{} tool call", step.tool);
+                            for root in expanded.extra_pins.source_root {
+                                if !plan.pins.source_root.contains(&root) {
+                                    plan.pins.source_root.push(root.clone());
+                                }
+                                if !state.extra_pins.source_root.contains(&root) {
+                                    state.extra_pins.source_root.push(root);
+                                }
+                            }
+                            state.instances.extend(expanded.instances);
+                            state.step_meta.extend(expanded.step_meta);
+                            plan.steps.push(step);
+                            native.tool_turns += 1;
+                            native.previous_call = Some(call_key);
+                            native.pending_call_id = Some(call.id);
+                            self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                            self.emit_checkpoint(
+                                run_id,
+                                RunStatus::Running,
+                                &plan,
+                                &state,
+                                "loop",
+                            )?;
+                            continue;
+                        }
+                    }
+                }
                 break;
             };
 
@@ -3435,7 +3971,8 @@ impl RingRuntime {
             // Compose handles/artifacts into `email_draft` during multi-step/composed runs.
             let has_candidate_attachments =
                 schema_ctx.handles.values().any(|r| !r.is_dir) || !state.run_artifacts.is_empty();
-            if (plan.source == PlanSource::Planner || state.instances.len() > 1)
+            if native_loop.is_none()
+                && (plan.source == PlanSource::Planner || state.instances.len() > 1)
                 && recipe_step.tool == "email_draft"
                 && has_candidate_attachments
                 && !plan.steps[step_idx]
@@ -3921,8 +4458,69 @@ impl RingRuntime {
                         .iter()
                         .position(|s| s.id == step_id)
                         .unwrap_or(step_idx);
+                    if let Some(native) = native_loop.as_mut() {
+                        plan.steps[cur_idx].status = StepStatus::Failed;
+                        if err.code == "pin_violation" || err.code == "policy_denied" {
+                            self.record_audit(
+                                run_id,
+                                &req.user_id,
+                                &req.client,
+                                "ring_policy_denied",
+                                json!({
+                                    "step_id": step_id,
+                                    "tool": tool_name,
+                                    "rule": err.code,
+                                    "detail": err.message,
+                                }),
+                            )?;
+                        }
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_step_result",
+                            json!({
+                                "step_id": step_id,
+                                "tool": tool_name,
+                                "status": "failed",
+                                "artifact_ids": [],
+                                "taint_added": [],
+                                "error": { "code": err.code, "message": err.message },
+                            }),
+                        )?;
+                        self.emit_persisted(
+                            run_id,
+                            "step_result",
+                            json!({
+                                "run_id": run_id,
+                                "step_id": step_id,
+                                "status": "failed",
+                                "summary": err.message,
+                                "output_preview": Value::Null,
+                                "artifacts": [],
+                                "taint_added": [],
+                                "duration_ms": step_timer.elapsed().as_millis() as u64,
+                                "error": { "code": err.code, "message": err.message },
+                            }),
+                        )?;
+                        native.last_failure = Some(err.message.clone());
+                        self.emit_native_tool_result(
+                            run_id,
+                            native,
+                            &step_id,
+                            &tool_name,
+                            false,
+                            Value::Null,
+                            Some(&err.message),
+                        )?;
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                        self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
+                        continue;
+                    }
                     plan.steps[cur_idx].status = StepStatus::Denied;
-                    state.remaining.push(format!("{step_title}: {}", err.message));
+                    state
+                        .remaining
+                        .push(format!("{step_title}: {}", err.message));
                     self.record_step_denied(
                         run_id,
                         req,
@@ -3999,6 +4597,39 @@ impl RingRuntime {
                             err_msg,
                             step_timer.elapsed().as_millis() as u64,
                         )?;
+                        if let Some(native) = native_loop.as_mut() {
+                            native.last_failure = Some(err_msg.to_owned());
+                            self.emit_native_tool_result(
+                                run_id,
+                                native,
+                                &step_id,
+                                &tool_name,
+                                false,
+                                Value::Null,
+                                Some(err_msg),
+                            )?;
+                            self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                            self.emit_checkpoint(
+                                run_id,
+                                RunStatus::Running,
+                                &plan,
+                                &state,
+                                &step_id,
+                            )?;
+                            let message = "Approval was denied; no further tool calls were run.";
+                            return self
+                                .finish_done(
+                                    run_id,
+                                    req,
+                                    DoneStatus::Partial,
+                                    message,
+                                    state.remaining.clone(),
+                                    &state,
+                                    Some(&plan),
+                                    started_at,
+                                )
+                                .await;
+                        }
                         self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
@@ -4025,7 +4656,17 @@ impl RingRuntime {
 
             self.emit_thinking(run_id, &step_id, "step", &step_title);
 
-            let call_id = format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let call_id = native_loop
+                .as_ref()
+                .and_then(|native| native.pending_call_id.clone())
+                .unwrap_or_else(|| {
+                    format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+                });
+            let event_args = if native_loop.is_some() {
+                mask_tool_argument_leaves(&rendered_args)
+            } else {
+                redact_and_cap_value(&rendered_args, 512)
+            };
             self.emit_persisted(
                 run_id,
                 "tool_call",
@@ -4033,7 +4674,7 @@ impl RingRuntime {
                     "run_id": run_id,
                     "id": call_id,
                     "name": tool_name,
-                    "arguments": redact_and_cap_value(&rendered_args, 512),
+                    "arguments": event_args,
                     "step_id": step_id,
                 }),
             )?;
@@ -4224,6 +4865,67 @@ impl RingRuntime {
                             message: e.message.clone(),
                         }),
                     )?;
+                    if let Some(native) = native_loop.as_mut() {
+                        let feedback =
+                            native_loop_error_feedback(&tool_name, &rendered_args, &e.message);
+                        if e.code == "pin_violation" || e.code == "policy_denied" {
+                            self.record_audit(
+                                run_id,
+                                &req.user_id,
+                                &req.client,
+                                "ring_policy_denied",
+                                json!({
+                                    "step_id": step_id,
+                                    "tool": tool_name,
+                                    "rule": e.code,
+                                    "detail": e.message,
+                                }),
+                            )?;
+                        }
+                        plan.steps[step_idx].status = StepStatus::Failed;
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_step_result",
+                            json!({
+                                "step_id": step_id,
+                                "tool": tool_name,
+                                "status": "failed",
+                                "artifact_ids": [],
+                                "taint_added": [],
+                                "error": { "code": e.code, "message": e.message },
+                            }),
+                        )?;
+                        self.emit_persisted(
+                            run_id,
+                            "step_result",
+                            json!({
+                                "run_id": run_id,
+                                "step_id": step_id,
+                                "status": "failed",
+                                "summary": e.message,
+                                "output_preview": Value::Null,
+                                "artifacts": [],
+                                "taint_added": [],
+                                "duration_ms": step_timer.elapsed().as_millis() as u64,
+                                "error": { "code": e.code, "message": e.message },
+                            }),
+                        )?;
+                        native.last_failure = Some(feedback.clone());
+                        self.emit_native_tool_result(
+                            run_id,
+                            native,
+                            &step_id,
+                            &tool_name,
+                            false,
+                            Value::Null,
+                            Some(&feedback),
+                        )?;
+                        self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                        self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
+                        continue;
+                    }
                     if e.code == "pin_violation" {
                         self.record_audit(
                             run_id,
@@ -4297,6 +4999,18 @@ impl RingRuntime {
                             obj.insert("warnings".into(), json!(&attachment_warnings));
                         }
                     }
+                    // An empty KB search returned no indexed content to taint later reads.
+                    let taint_added = if tool_name == "kb_search"
+                        && value.get("count").and_then(Value::as_u64) == Some(0)
+                        && value
+                            .get("hits")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                    {
+                        Vec::new()
+                    } else {
+                        taint_added
+                    };
                     state.handles = schema_ctx.handles.clone();
                     state.next_handle = schema_ctx.next_handle;
                     state.messages = schema_ctx.messages.clone();
@@ -4458,6 +5172,12 @@ impl RingRuntime {
                     } else {
                         format!("{step_title} (warning: {})", attachment_warnings.join("; "))
                     };
+                    let mut event_taint = taint_added.clone();
+                    if native_loop.is_some() {
+                        for taint in &mut event_taint {
+                            taint.source_ref = "[REDACTED]".to_owned();
+                        }
+                    }
                     self.emit_persisted(
                         run_id,
                         "step_result",
@@ -4468,11 +5188,23 @@ impl RingRuntime {
                             "summary": step_result_summary,
                             "output_preview": value,
                             "artifacts": step_artifact_ids,
-                            "taint_added": taint_added,
+                            "taint_added": event_taint,
                             "duration_ms": step_timer.elapsed().as_millis() as u64,
                             "error": Value::Null,
                         }),
                     )?;
+                    if let Some(native) = native_loop.as_mut() {
+                        native.last_failure = None;
+                        self.emit_native_tool_result(
+                            run_id,
+                            native,
+                            &step_id,
+                            &tool_name,
+                            true,
+                            value.clone(),
+                            None,
+                        )?;
+                    }
                     if let Some(ref dlg_id) = frame_delegation {
                         let report = AgentReport {
                             ok: true,
@@ -4579,6 +5311,18 @@ impl RingRuntime {
                                 "error": Value::Null,
                             }),
                         )?;
+                        if let Some(native) = native_loop.as_mut() {
+                            native.last_failure = Some("dry run preview only".to_owned());
+                            self.emit_native_tool_result(
+                                run_id,
+                                native,
+                                &step_id,
+                                &tool_name,
+                                false,
+                                json!({ "preview": preview_val }),
+                                Some("dry run preview only"),
+                            )?;
+                        }
                         self.close_frame_delegation(
                             run_id,
                             req,
@@ -4678,6 +5422,40 @@ impl RingRuntime {
                                     message: err_msg.to_owned(),
                                 }),
                             )?;
+                            if let Some(native) = native_loop.as_mut() {
+                                native.last_failure = Some(err_msg.to_owned());
+                                self.emit_native_tool_result(
+                                    run_id,
+                                    native,
+                                    &step_id,
+                                    &tool_name,
+                                    false,
+                                    Value::Null,
+                                    Some(err_msg),
+                                )?;
+                                self.sync_to_live_plan(run_id, &mut plan, &mut state);
+                                self.emit_checkpoint(
+                                    run_id,
+                                    RunStatus::Running,
+                                    &plan,
+                                    &state,
+                                    &step_id,
+                                )?;
+                                let message =
+                                    "Approval was denied; no further tool calls were run.";
+                                return self
+                                    .finish_done(
+                                        run_id,
+                                        req,
+                                        DoneStatus::Partial,
+                                        message,
+                                        state.remaining.clone(),
+                                        &state,
+                                        Some(&plan),
+                                        started_at,
+                                    )
+                                    .await;
+                            }
                             self.sync_to_live_plan(run_id, &mut plan, &mut state);
                             self.emit_checkpoint(
                                 run_id,
@@ -4755,6 +5533,18 @@ impl RingRuntime {
                                 "error": Value::Null,
                             }),
                         )?;
+                        if let Some(native) = native_loop.as_mut() {
+                            native.last_failure = None;
+                            self.emit_native_tool_result(
+                                run_id,
+                                native,
+                                &step_id,
+                                &tool_name,
+                                true,
+                                applied_val.clone(),
+                                None,
+                            )?;
+                        }
                         self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
@@ -7636,36 +8426,36 @@ impl RingRuntime {
         Ok(())
     }
 
-/// Fix2/P2: plain-English top-level summary for partial runs.
-///
-/// Machine diagnostics (`cannot_do` titles, backend error strings such as
-/// `root 'artifact' is not available`) stay in `step_result.error` and the
-/// `remaining` list; the user-facing chat summary names only coarse outcome
-/// counts so raw tool jargon never leaks into the reply.
-pub fn partial_run_summary(
-    completed_steps: usize,
-    total_steps: usize,
-    pending_details: &[String],
-) -> String {
-    if pending_details.len() == 1 {
-        let msg = pending_details[0].trim();
-        let has_raw_diag = msg.contains("root '")
-            || msg.contains("artifact:/")
-            || msg.contains("ask_agent")
-            || msg.contains("os error")
-            || msg.contains("extract_unsupported")
-            || msg.contains("invalid_input")
-            || msg.contains("model_output_invalid")
-            || msg.contains("cannot_do");
-        if !msg.is_empty() && !has_raw_diag {
-            return msg.to_owned();
+    /// Fix2/P2: plain-English top-level summary for partial runs.
+    ///
+    /// Machine diagnostics (`cannot_do` titles, backend error strings such as
+    /// `root 'artifact' is not available`) stay in `step_result.error` and the
+    /// `remaining` list; the user-facing chat summary names only coarse outcome
+    /// counts so raw tool jargon never leaks into the reply.
+    pub fn partial_run_summary(
+        completed_steps: usize,
+        total_steps: usize,
+        pending_details: &[String],
+    ) -> String {
+        if pending_details.len() == 1 {
+            let msg = pending_details[0].trim();
+            let has_raw_diag = msg.contains("root '")
+                || msg.contains("artifact:/")
+                || msg.contains("ask_agent")
+                || msg.contains("os error")
+                || msg.contains("extract_unsupported")
+                || msg.contains("invalid_input")
+                || msg.contains("model_output_invalid")
+                || msg.contains("cannot_do");
+            if !msg.is_empty() && !has_raw_diag {
+                return msg.to_owned();
+            }
         }
+        if total_steps == 0 || completed_steps >= total_steps {
+            return "Finished partially.".to_owned();
+        }
+        format!("Finished partially: {completed_steps} of {total_steps} steps completed. See step details for what did not finish.")
     }
-    if total_steps == 0 || completed_steps >= total_steps {
-        return "Finished partially.".to_owned();
-    }
-    format!("Finished partially: {completed_steps} of {total_steps} steps completed. See step details for what did not finish.")
-}
 
     #[allow(clippy::too_many_arguments)]
     async fn finish_done(
@@ -7764,6 +8554,18 @@ pub fn partial_run_summary(
             }),
         )?;
 
+        let plan_json = plan_opt
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| RingError::internal(format!("failed serializing final plan: {e}")))?;
+        let state_json = serde_json::to_string(state)
+            .map_err(|e| RingError::internal(format!("failed serializing final state: {e}")))?;
+        self.store.update_run_plan_and_state(
+            run_id,
+            run_status,
+            plan_json.as_deref(),
+            &state_json,
+        )?;
         self.store.update_run_status(
             run_id,
             run_status,
@@ -10182,115 +10984,147 @@ impl RingRuntime {
         coworker_cap_for_personas(&self.personas, bot_id)
     }
 
-/// Resolve which specialist persona should answer a direct chat turn.
-/// Honors an explicitly selected valid `req_bot_id` first; falls back to
-/// explicit-delegation text matches, then `"lead"`.
-fn resolve_chat_bot_id(
-    personas: &[RingBotPersona],
-    req_bot_id: Option<&str>,
-    prompt: &str,
-) -> String {
-    if let Some(selected) = req_bot_id
-        .map(str::trim)
-        .filter(|b| !b.is_empty() && *b != "lead")
-    {
-        if personas.iter().any(|p| p.id == selected) {
-            return selected.to_owned();
+    /// Resolve which specialist persona should answer a direct chat turn.
+    /// Honors an explicitly selected valid `req_bot_id` first; falls back to
+    /// explicit-delegation text matches, then `"lead"`.
+    fn resolve_chat_bot_id(
+        personas: &[RingBotPersona],
+        req_bot_id: Option<&str>,
+        prompt: &str,
+    ) -> String {
+        if let Some(selected) = req_bot_id
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && *b != "lead")
+        {
+            if personas.iter().any(|p| p.id == selected) {
+                return selected.to_owned();
+            }
         }
+        if let Some((bid, _)) = match_explicit_delegation(prompt, personas) {
+            return bid;
+        }
+        "lead".to_owned()
     }
-    if let Some((bid, _)) = match_explicit_delegation(prompt, personas) {
-        return bid;
-    }
-    "lead".to_owned()
-}
 
-fn contains_bounded_word(haystack: &str, needle: &str) -> bool {
-    haystack.match_indices(needle).any(|(idx, _)| {
-        let before_ok = idx == 0
-            || !haystack[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric());
-        let end = idx + needle.len();
-        let after_ok = end == haystack.len()
-            || !haystack[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric());
-        before_ok && after_ok
-    })
-}
-
-/// True when the prompt genuinely calls for file/doc/vault/company/calculation
-/// tooling (delegate via `ask_agent`); pure conceptual/analytical/advisory
-/// questions return false so the specialist answers directly instead of
-/// hitting constrained micro-planner `cannot_do` fallbacks.
-fn prompt_calls_for_specialist_tools(prompt: &str) -> bool {
-    const EXT_SIGNALS: &[&str] = &[
-        ".csv", ".xlsx", ".docx", ".pptx", ".pdf", ".md", ".txt", ".log",
-    ];
-    const PHRASE_SIGNALS: &[&str] = &[
-        "list files",
-        "list all files",
-        "list directory",
-        "list folder",
-        "run diagnostics",
-        "run the diagnostics",
-        "run check",
-    ];
-    const WORD_SIGNALS: &[&str] = &[
-        "file", "files", "document", "documents", "spreadsheet", "workbook", "table", "chart",
-        "graph", "calculate", "calculation", "compute", "verify", "check", "search", "find",
-        "diagnostics", "diagnostic", "extract", "email", "mail", "send", "folder", "directory",
-        "upload", "attach", "download", "compare", "summarize", "summary", "draft", "memo",
-        "report", "invoice", "receipt", "vault", "workspace",
-    ];
-    const CAPABILITY_PHRASES: &[&str] = &[
-        "what kinds of",
-        "what types of",
-        "what files can",
-        "what tasks can",
-        "what can you",
-        "what can it",
-        "explain what",
-        "describe what",
-        "how can you",
-        "tell me what",
-    ];
-    const ROOT_WORDS: &[&str] = &["downloads", "documents", "desktop"];
-    let lower = prompt.to_ascii_lowercase();
-    let has_path = lower.contains(":/")
-        || lower.contains(":\\")
-        || lower.contains("./")
-        || lower.contains("../");
-    let has_root_target = ROOT_WORDS
-        .iter()
-        .any(|r| Self::contains_bounded_word(&lower, r));
-    if EXT_SIGNALS.iter().any(|e| lower.contains(e))
-        || PHRASE_SIGNALS.iter().any(|p| lower.contains(p))
-        || has_path
-        || has_root_target
-    {
-        return true;
+    fn contains_bounded_word(haystack: &str, needle: &str) -> bool {
+        haystack.match_indices(needle).any(|(idx, _)| {
+            let before_ok = idx == 0
+                || !haystack[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric());
+            let end = idx + needle.len();
+            let after_ok = end == haystack.len()
+                || !haystack[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric());
+            before_ok && after_ok
+        })
     }
-    if CAPABILITY_PHRASES.iter().any(|c| lower.contains(c)) {
-        return false;
-    }
-    WORD_SIGNALS
-        .iter()
-        .any(|sig| Self::contains_bounded_word(&lower, sig))
-}
 
-/// Numeral verification only runs when external evidence exists; with no
-/// facts, step outputs, thread docs, or KB hits the prose is ungrounded Q&A
-/// and must NOT be rewritten into the canned fallback.
-fn should_verify_numerals(
-    has_facts: bool,
-    has_step_outputs: bool,
-    has_extra_evidence: bool,
-) -> bool {
-    has_facts || has_step_outputs || has_extra_evidence
-}
+    /// True when the prompt genuinely calls for file/doc/vault/company/calculation
+    /// tooling (delegate via `ask_agent`); pure conceptual/analytical/advisory
+    /// questions return false so the specialist answers directly instead of
+    /// hitting constrained micro-planner `cannot_do` fallbacks.
+    fn prompt_calls_for_specialist_tools(prompt: &str) -> bool {
+        const EXT_SIGNALS: &[&str] = &[
+            ".csv", ".xlsx", ".docx", ".pptx", ".pdf", ".md", ".txt", ".log",
+        ];
+        const PHRASE_SIGNALS: &[&str] = &[
+            "list files",
+            "list all files",
+            "list directory",
+            "list folder",
+            "run diagnostics",
+            "run the diagnostics",
+            "run check",
+        ];
+        const WORD_SIGNALS: &[&str] = &[
+            "file",
+            "files",
+            "document",
+            "documents",
+            "spreadsheet",
+            "workbook",
+            "table",
+            "chart",
+            "graph",
+            "calculate",
+            "calculation",
+            "compute",
+            "verify",
+            "check",
+            "search",
+            "find",
+            "diagnostics",
+            "diagnostic",
+            "extract",
+            "email",
+            "mail",
+            "send",
+            "folder",
+            "directory",
+            "upload",
+            "attach",
+            "download",
+            "compare",
+            "summarize",
+            "summary",
+            "draft",
+            "memo",
+            "report",
+            "invoice",
+            "receipt",
+            "vault",
+            "workspace",
+        ];
+        const CAPABILITY_PHRASES: &[&str] = &[
+            "what kinds of",
+            "what types of",
+            "what files can",
+            "what tasks can",
+            "what can you",
+            "what can it",
+            "explain what",
+            "describe what",
+            "how can you",
+            "tell me what",
+        ];
+        const ROOT_WORDS: &[&str] = &["downloads", "documents", "desktop"];
+        let lower = prompt.to_ascii_lowercase();
+        let has_path = lower.contains(":/")
+            || lower.contains(":\\")
+            || lower.contains("./")
+            || lower.contains("../");
+        let has_root_target = ROOT_WORDS
+            .iter()
+            .any(|r| Self::contains_bounded_word(&lower, r));
+        if EXT_SIGNALS.iter().any(|e| lower.contains(e))
+            || PHRASE_SIGNALS.iter().any(|p| lower.contains(p))
+            || has_path
+            || has_root_target
+        {
+            return true;
+        }
+        if CAPABILITY_PHRASES.iter().any(|c| lower.contains(c)) {
+            return false;
+        }
+        WORD_SIGNALS
+            .iter()
+            .any(|sig| Self::contains_bounded_word(&lower, sig))
+    }
+
+    /// Numeral verification only runs when external evidence exists; with no
+    /// facts, step outputs, thread docs, or KB hits the prose is ungrounded Q&A
+    /// and must NOT be rewritten into the canned fallback.
+    fn should_verify_numerals(
+        has_facts: bool,
+        has_step_outputs: bool,
+        has_extra_evidence: bool,
+    ) -> bool {
+        has_facts || has_step_outputs || has_extra_evidence
+    }
 
     fn infer_active_bot_id(&self, prompt: &str, candidates: &[String]) -> String {
         if let Some((bid, _)) = match_explicit_delegation(prompt, &self.personas) {
@@ -11289,7 +12123,9 @@ mod v2_unit_tests {
         assert!(is_greeting_or_identity_reset("who are you?"));
         assert!(is_greeting_or_identity_reset("what are you"));
         assert!(!is_greeting_or_identity_reset("continue"));
-        assert!(!is_greeting_or_identity_reset("Explain tail latency spikes"));
+        assert!(!is_greeting_or_identity_reset(
+            "Explain tail latency spikes"
+        ));
         assert!(!is_greeting_or_identity_reset("hi, read quarterly.pdf"));
     }
 
@@ -11550,11 +12386,7 @@ mod v2_unit_tests {
         );
         // Explicit lead selection still honors text matches.
         assert_eq!(
-            RingRuntime::resolve_chat_bot_id(
-                &personas,
-                Some("lead"),
-                "ask engineer to check this"
-            ),
+            RingRuntime::resolve_chat_bot_id(&personas, Some("lead"), "ask engineer to check this"),
             "engineer"
         );
     }
@@ -11610,7 +12442,9 @@ mod v2_unit_tests {
                 .and_then(|v| v.as_array())
                 .unwrap_or_else(|| panic!("{rel} missing ring_tools array"));
             assert!(
-                tools.iter().any(|t| t.as_str() == Some("verify_calculation")),
+                tools
+                    .iter()
+                    .any(|t| t.as_str() == Some("verify_calculation")),
                 "{rel} ring_tools must include verify_calculation"
             );
         }

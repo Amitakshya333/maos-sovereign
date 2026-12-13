@@ -1248,6 +1248,53 @@ fn build_plan_schema(catalogue: &[String], max_items: usize) -> (Value, Vec<Valu
     (schema, enum_vals)
 }
 
+pub fn tool_description(name: &str) -> &'static str {
+    match name {
+        "ask_agent" => "delegate a bounded sub-task to a specialist bot",
+        "archive_files" => "archive selected files under an available root",
+        "check_back" => "schedule a reminder to check back later",
+        "compare_periods" => "compare scoped operational periods",
+        "company_search" => "search the company knowledge vault",
+        "contacts_lookup" => "look up a person's saved contact details",
+        "copy_files" => "copy selected files between available roots",
+        "daemon_status" => "inspect Ring daemon status and configured storage roots",
+        "email_draft" => "prepare a verified email draft for approval",
+        "email_read" => "read a selected email message",
+        "email_search" => "search the mailbox",
+        "email_send" => "send an approved email draft",
+        "entity_history" => "inspect the history of a company entity",
+        "extract_fields" => "extract shared fields across documents and compute totals",
+        "extract_table" => "extract a table from a document or spreadsheet",
+        "facts_at" => "look up scoped company facts at a point in time",
+        "find_duplicates" => "find duplicate files under available roots",
+        "kb_search" => "search the local indexed knowledge base",
+        "list_dir" => "list entries inside a folder",
+        "make_dir" => "create a folder under an available root",
+        "make_docx" => "create a Word document artifact",
+        "make_pptx" => "create a PowerPoint artifact",
+        "make_xlsx" => "create an Excel spreadsheet artifact",
+        "memory_save" => "save an approved memory for future runs",
+        "move_files" => "move selected files between available roots",
+        "notify_user" => "create an in-app notification for the user",
+        "read_document" => "read text from a supported local document",
+        "rename_files" => "rename selected files",
+        "run_cancel" => "cancel an active Ring run owned by the user",
+        "run_resume" => "resume an interrupted Ring run owned by the user",
+        "runs_list" => "list active and recent Ring runs for this user",
+        "routine_create" => "create a scheduled Ring routine",
+        "search_files" => "find files under available folder roots",
+        "series_query" => "query a scoped company metric series",
+        "table_to_xlsx" => "export an extracted table handle as an Excel artifact",
+        "telemetry_query" => "query scoped operational telemetry and plant metrics",
+        "telemetry_record" => "record a structured operational telemetry event",
+        "trash_files" => "move selected files to the recoverable trash area",
+        "undo_last" => "undo a recent file operation journal",
+        "verify_calculation" => "verify a supplied calculation against scoped source data",
+        "brief_ask" => "ask a scoped question about company information",
+        _ => "use this Ring tool for the requested task",
+    }
+}
+
 fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, String)]) -> String {
     let mut out = String::new();
     for entry in enum_vals {
@@ -1258,27 +1305,10 @@ fn format_plan_catalogue(enum_vals: &[Value], recipe_descriptions: &[(String, St
             out.push_str(&format!("- {name} (recipe): {desc}\n"));
             continue;
         }
-        let line = match name {
-            "cannot_do" => "- cannot_do: use ONLY for any part no other entry can perform; state what cannot be done in `intent`\n".to_owned(),
-            "ask_agent" => "- ask_agent: delegate a sub-task to a specialist bot (analyst, engineer, doc-writer, inspector)\n".to_owned(),
-            "runs_list" => "- runs_list (tool): list active and recent Ring runs/threads for this user\n".to_owned(),
-            "daemon_status" => "- daemon_status (tool): inspect Ring daemon status and configured storage roots\n".to_owned(),
-            "run_cancel" => "- run_cancel (tool): cancel/stop an active or interrupted Ring run owned by the user\n".to_owned(),
-            "run_resume" => "- run_resume (tool): resume an interrupted Ring run owned by the user\n".to_owned(),
-            "telemetry_query" => "- telemetry_query (tool): query scoped operational telemetry and plant metrics\n".to_owned(),
-            "telemetry_record" => "- telemetry_record (tool): record a structured scoped telemetry event or metric\n".to_owned(),
-            "search_files" => "- search_files (tool): find files under folder roots (downloads:/, documents:/, desktop:/, workspace:/)\n".to_owned(),
-            "list_dir" => "- list_dir (tool): list entries inside a folder\n".to_owned(),
-            "read_document" => "- read_document (tool): read text from a PDF, DOCX, XLSX/Excel, CSV, image, or text file\n".to_owned(),
-            "extract_fields" => "- extract_fields (tool): extract ONE shared field per attribute (e.g. invoice_total) across MULTIPLE documents at once in 1 step and deterministically sum/min/max into t1.sum.<field> (prefer over repeated read_document calls; no extra sum step needed)\n".to_owned(),
-            "extract_table" => "- extract_table (tool): extract multi-row tables/columns from CSV, XLSX, PDF, or DOCX and deterministically compute column sum/min/max (use this for CSV max/min/sum)\n".to_owned(),
-            "table_to_xlsx" => "- table_to_xlsx (tool): export an extracted table handle to an .xlsx artifact\n".to_owned(),
-            "kb_search" => "- kb_search (tool): search local indexed knowledge base / SOP documents\n".to_owned(),
-            "verify_calculation" => "- verify_calculation (tool): verify caller-provided RMS summary & SOP threshold verdict against CSV (NOT for finding min/max)\n".to_owned(),
-            "make_xlsx" => "- make_xlsx (tool): create an .xlsx spreadsheet artifact\n".to_owned(),
-            "make_docx" => "- make_docx (tool): create a .docx Word artifact\n".to_owned(),
-            "make_pptx" => "- make_pptx (tool): create a .pptx presentation artifact\n".to_owned(),
-            _ => format!("- {name} (tool)\n"),
+        let line = if name == "cannot_do" {
+            "- cannot_do: use ONLY for any part no other entry can perform; state what cannot be done in `intent`\n".to_owned()
+        } else {
+            format!("- {name} (tool): {}\n", tool_description(name))
         };
         out.push_str(&line);
     }
@@ -1443,7 +1473,7 @@ fn validate_plan_entries(
                 "plan step intent exceeds 160 chars",
             ));
         }
-        if task_is_tool_echo(&intent, use_tool) {
+        if task_is_tool_echo(intent, use_tool) {
             return Err(RingError::invalid_input(format!(
                 "plan step intent must describe the work, not repeat the tool name '{use_tool}'"
             )));

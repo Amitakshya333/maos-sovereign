@@ -6,7 +6,8 @@ use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::{generate_session_token, AppServices};
 use sovereign_agent::ring::{
     load_recipes_dir, CallerResolver, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader,
-    MailTransport, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RoleTemplateGlossary,
+    MailTransport, RingExecutorMode, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
+    RoleTemplateGlossary,
 };
 use sovereign_agent::{
     AgentAuditSink, AgentCaller, AgentLlm, ApprovalHub, ArtifactRegistry, CompanyVaultBackend,
@@ -916,6 +917,11 @@ pub fn build_app_services_with_ring_extractor(
                 max_plan_steps: cfg.ring.max_plan_steps,
                 max_delegation_depth: cfg.ring.max_delegation_depth,
                 delegation_max_tokens: cfg.ring.delegation_max_tokens,
+                executor: if cfg.ring.executor == "loop" {
+                    RingExecutorMode::Loop
+                } else {
+                    RingExecutorMode::Planner
+                },
                 ..RingRuntimeConfig::default()
             },
         )

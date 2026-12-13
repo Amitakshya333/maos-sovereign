@@ -24,7 +24,7 @@ pub use delegate::{
     CHILD_WALL_CLOCK_SECS, DEFAULT_DELEGATION_MAX_TOKENS, DEFAULT_MAX_DELEGATION_DEPTH,
     MAX_COWORKER_REPLIES, MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
 };
-pub use executor::{CallerResolver, RingRuntime, RingRuntimeConfig, StartRun};
+pub use executor::{CallerResolver, RingExecutorMode, RingRuntime, RingRuntimeConfig, StartRun};
 pub use extract::{
     extract_plain_text_bytes, file_ext_lower, is_plain_text_ext, parse_csv_tables, DocExtractor,
     ExtractFuture, ExtractedText, PlainTextExtractor, PLAIN_TEXT_EXTENSIONS,
