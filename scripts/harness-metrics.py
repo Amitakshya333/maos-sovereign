@@ -81,49 +81,69 @@ def main():
         return 1
     with db:
         rows = db.execute(
-            "select coalesce(route_kind, '<null>'), status, created_at, "
-            "finished_at, updated_at, state_json from ring_runs"
+            "select coalesce(r.route_kind, '<null>'), r.status, r.created_at, "
+            "r.finished_at, r.updated_at, r.state_json, coalesce(r.goal, ''), "
+            "coalesce(t.title, '') "
+            "from ring_runs r left join ring_threads t on t.id = r.thread_id"
         ).fetchall()
 
-    by_route = {}
-    model_calls = []
-    wall_secs = []
-    for route, status, created, finished, updated, state_json in rows:
+    def is_probe(goal, title):
+        marker = f"{goal}\n{title}".lower()
+        return "[qa-probe]" in marker or "[probe]" in marker
+
+    by_route_all = {}
+    by_route_genuine = {}
+    probe_counts = {"completed": 0, "partial": 0, "failed": 0, "other": 0}
+    model_calls_genuine = []
+    wall_secs_genuine = []
+    for route, status, created, finished, updated, state_json, goal, title in rows:
         if since is not None:
             created_dt = parse_ts(created)
             if created_dt is not None and created_dt < since:
                 continue
-        bucket = by_route.setdefault(route, {"completed": 0, "partial": 0, "failed": 0})
-        if status in bucket:
-            bucket[status] += 1
-        else:
+        probe = is_probe(goal, title)
+        targets = [by_route_all] if probe else [by_route_all, by_route_genuine]
+        for container in targets:
+            bucket = container.setdefault(route, {"completed": 0, "partial": 0, "failed": 0})
             bucket[status] = bucket.get(status, 0) + 1
+        if probe:
+            if status in probe_counts:
+                probe_counts[status] += 1
+            else:
+                probe_counts["other"] += 1
+            continue
         try:
             state = json.loads(state_json or "{}")
         except (json.JSONDecodeError, TypeError):
             state = {}
         calls = state.get("model_calls")
         if isinstance(calls, (int, float)):
-            model_calls.append(calls)
+            model_calls_genuine.append(calls)
         end = parse_ts(finished) or parse_ts(updated)
         start = parse_ts(created)
         if start is not None and end is not None and end >= start:
-            wall_secs.append((end - start).total_seconds())
+            wall_secs_genuine.append((end - start).total_seconds())
 
-    if not by_route:
-        print("  no runs in scope")
-    for route in sorted(by_route):
-        b = by_route[route]
-        total = b.get("completed", 0) + b.get("partial", 0) + b.get("failed", 0)
-        other = sum(v for k, v in b.items() if k not in ("completed", "partial", "failed"))
-        total += other
-        print(
-            "  route=%s completed=%d partial=%d failed=%d total=%d partial%%=%.1f" % (
-                route, b.get("completed", 0), b.get("partial", 0),
-                b.get("failed", 0), total, pct(b.get("partial", 0), total))
-        )
-    summarize("model_calls per run", model_calls)
-    summarize("run wall time (s)", wall_secs)
+    def print_route_table(heading, container):
+        print(f"== {heading} ==")
+        if not container:
+            print("  no runs in scope")
+            return
+        for route in sorted(container):
+            b = container[route]
+            total = sum(b.values())
+            print(
+                "  route=%s completed=%d partial=%d failed=%d total=%d partial%%=%.1f" % (
+                    route, b.get("completed", 0), b.get("partial", 0),
+                    b.get("failed", 0), total, pct(b.get("partial", 0), total))
+            )
+
+    print_route_table("route outcomes (all)", by_route_all)
+    print_route_table("genuine route outcomes (excluding [QA-PROBE])", by_route_genuine)
+    probe_total = sum(probe_counts.values())
+    print(f"== tagged probes ([QA-PROBE]) == total={probe_total} completed={probe_counts['completed']} partial={probe_counts['partial']} failed={probe_counts['failed']} other={probe_counts['other']}")
+    summarize("genuine model_calls per run", model_calls_genuine)
+    summarize("genuine run wall time (s)", wall_secs_genuine)
 
     print("== llama-server.log ==")
     try:
