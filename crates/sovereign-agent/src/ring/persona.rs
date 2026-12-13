@@ -2,6 +2,9 @@ use crate::ring::types::RingBotPersona;
 use regex::Regex;
 use std::sync::OnceLock;
 
+pub const RING_SHARED_SYSTEM_PREFIX: &str =
+    "You are a Ring coworker. Follow the identity, role, and rules below.\n";
+
 /// Canonical 16-name coworker avatar palette (DESIGN.md D4, ruling A10 / R3).
 pub const D4_AVATAR_PALETTE: [&str; 16] = [
     "teal", "cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose", "red",
@@ -138,6 +141,41 @@ pub fn build_cache_stable_system_prompt(
     let filled_role = fill_role_template(role_raw, gl);
     let rules_body = base_rules.trim();
     format!(
-        "<identity>\nName: {display_name}\nPersona: {persona_voice}\n</identity>\n<role>\n{filled_role}\n</role>\n<rules>\n{rules_body}\nMemory is not evidence: verify with a tool; newer evidence wins.\n</rules>"
+        "{RING_SHARED_SYSTEM_PREFIX}<identity>\nName: {display_name}\nPersona: {persona_voice}\n</identity>\n<role>\n{filled_role}\n</role>\n<rules>\n{rules_body}\nMemory is not evidence: verify with a tool; newer evidence wins.\n</rules>"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_cache_stable_system_prompt, RingBotPersona, RING_SHARED_SYSTEM_PREFIX};
+
+    #[test]
+    fn shared_system_prefix_is_byte_identical_across_rules() {
+        let persona = RingBotPersona {
+            name: "Analyst".to_owned(),
+            persona: "Careful and concise.".to_owned(),
+            system_prompt: "Analyze each {entity_singular} carefully.".to_owned(),
+            ..RingBotPersona::default()
+        };
+        let prompts = [
+            build_cache_stable_system_prompt(&persona, "Use local evidence.", None),
+            build_cache_stable_system_prompt(&persona, "Summarize verified findings.", None),
+        ];
+        let first_prefix = &prompts[0].as_bytes()[..RING_SHARED_SYSTEM_PREFIX.len()];
+
+        for prompt in &prompts {
+            assert!(prompt.starts_with(RING_SHARED_SYSTEM_PREFIX));
+            assert_eq!(
+                &prompt.as_bytes()[..RING_SHARED_SYSTEM_PREFIX.len()],
+                first_prefix
+            );
+            let body = &prompt[RING_SHARED_SYSTEM_PREFIX.len()..];
+            assert!(body.starts_with("<identity>\n"));
+            assert!(body.contains("<role>\nAnalyze each item carefully.\n</role>"));
+            assert!(body.contains("<rules>\n"));
+            assert!(
+                body.contains("Memory is not evidence: verify with a tool; newer evidence wins.")
+            );
+        }
+    }
 }

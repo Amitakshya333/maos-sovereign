@@ -128,6 +128,14 @@ export const ModelsView: React.FC = () => {
         </div>
       </div>
 
+      <div className="surface-card" data-testid="models-sharing-note">
+        <span className="metric-sub">
+          Shared model: Code mode and Specialist automatically share the active text model on 8 GB
+          GPUs (or when VRAM cannot hold two models) to avoid swap reloads unless you manually load
+          another model below.
+        </span>
+      </div>
+
       <section className="mc-card surface-card">
         <div className="mc-card-header">
           <h2 className="mc-card-title">Live VRAM Allocation</h2>

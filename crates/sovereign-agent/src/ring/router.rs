@@ -4,6 +4,7 @@ use chrono::{Duration, Utc};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 const PLANNER_MAX_ENUM: usize = 8;
 
@@ -191,7 +192,38 @@ pub fn route(prompt: &str, recipes: &[Recipe]) -> Route {
         }
     }
 
+    if hits.len() == 1
+        && takes_single_vpath_dir_root(hits[0])
+        && prompt_references_multiple_virtual_roots(prompt)
+    {
+        return Route::Planner(vec![hits[0].id.clone()]);
+    }
+
     Route::Recipe(hits[0].id.clone())
+}
+
+fn takes_single_vpath_dir_root(recipe: &Recipe) -> bool {
+    let mut path_slots = recipe
+        .slots
+        .values()
+        .filter(|slot| matches!(slot.slot_type.as_str(), "vpath_dir" | "vpath_file"));
+    matches!(path_slots.next(), Some(slot) if slot.slot_type == "vpath_dir")
+        && path_slots.next().is_none()
+}
+
+fn prompt_references_multiple_virtual_roots(prompt: &str) -> bool {
+    static ROOT_RE: OnceLock<Regex> = OnceLock::new();
+    ROOT_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)\b(downloads|documents|desktop|workspace):/")
+                .expect("valid virtual-root regex")
+        })
+        .captures_iter(prompt)
+        .filter_map(|capture| capture.get(1))
+        .map(|root| root.as_str().to_ascii_lowercase())
+        .collect::<BTreeSet<_>>()
+        .len()
+        >= 2
 }
 
 /// Raw tools belonging to each recipe family (CONTRACTS C6.3 / WORKPACKAGES RING-12).
@@ -234,7 +266,13 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "telemetry_record",
             "make_pptx",
         ],
-        "agents" => &["ask_agent", "read_document", "read_note", "search_files", "kb_search"],
+        "agents" => &[
+            "ask_agent",
+            "read_document",
+            "read_note",
+            "search_files",
+            "kb_search",
+        ],
         "meta" => &[
             "runs_list",
             "daemon_status",
@@ -1174,4 +1212,53 @@ fn has_compound_remember_clauses(prompt: &str) -> bool {
         stmt_verb_re.is_match(&prompt[..m.start()]) && stmt_verb_re.is_match(&prompt[m.end()..])
     });
     matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{route, Route};
+    use crate::ring::recipe::{parse_recipe_str, Recipe};
+
+    fn file_find_recipe() -> Vec<Recipe> {
+        vec![parse_recipe_str(
+            "file_find.toml",
+            include_str!("../../../../recipes/file_find.toml"),
+        )
+        .expect("shipped file_find recipe is valid")]
+    }
+
+    #[test]
+    fn single_root_file_find_stays_a_recipe() {
+        assert_eq!(
+            route("Find invoice files in downloads:/", &file_find_recipe()),
+            Route::Recipe("file_find".to_owned())
+        );
+    }
+
+    #[test]
+    fn distinct_explicit_virtual_roots_plan_for_single_root_recipe() {
+        let recipes = file_find_recipe();
+        for prompt in [
+            "Find files in downloads:/ and documents:/",
+            "Find files in desktop:/ and workspace:/",
+            "Find files in downloads:/ and workspace:/",
+        ] {
+            assert_eq!(
+                route(prompt, &recipes),
+                Route::Planner(vec!["file_find".to_owned()]),
+                "prompt: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_same_root_does_not_force_planner() {
+        assert_eq!(
+            route(
+                "Find files in downloads:/Invoices and downloads:/Reports",
+                &file_find_recipe()
+            ),
+            Route::Recipe("file_find".to_owned())
+        );
+    }
 }

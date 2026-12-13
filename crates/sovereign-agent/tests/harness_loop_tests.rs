@@ -9,10 +9,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
-    apply_with_artifacts, now_utc_rfc3339, parse_at_mentions, preview_with_extra, AutoApprove,
-    LocalFileHost, MailPolicyConfig, MailToolCtx, PlainTextExtractor, PlanPins, PreviewOutcome,
-    RingBotPersona, RingEvent, RingExecutorMode, RingRoots, RingRuntime, RingRuntimeConfig,
-    RingStore, RunMode, RunRow, RunState, RunStatus, SchemaCtx, StartRun, ToolRunCtx,
+    apply_with_artifacts, load_recipes_dir, now_utc_rfc3339, parse_at_mentions, preview_with_extra,
+    AutoApprove, LocalFileHost, MailPolicyConfig, MailToolCtx, PlainTextExtractor, PlanPins,
+    PreviewOutcome, RingBotPersona, RingEvent, RingExecutorMode, RingRoots, RingRuntime,
+    RingRuntimeConfig, RingStore, RunMode, RunRow, RunState, RunStatus, SchemaCtx, StartRun,
+    ToolRunCtx,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CancelSignal};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -1128,5 +1129,261 @@ async fn b4_list_dir_on_file_lists_parent_and_sort_modified_limit() {
         got_names,
         vec!["f7_newest.txt", "f6_second.txt", "f5.txt", "f4.txt", "f3.txt"],
         "must return top 5 newest files newest-first, out_b={out_b:?}"
+    );
+}
+
+#[tokio::test]
+async fn s2_completed_summary_uses_zero_llm_calls() {
+    let env = LoopEnv::new("s2");
+    fs::write(
+        env.documents.join("ops_note.md"),
+        b"Turbine T-4 bearing temp 74 C nominal.",
+    )
+    .unwrap();
+    let recipes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    let recipes = load_recipes_dir(&recipes_dir).expect("load shipped recipes");
+
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        // doc_summary pinned slot fill (`source`), other slot fill (`name_filter`), and `read_document` (`file`).
+        LoopTurn::Prose(json!({ "source": { "root": "documents", "rel": "" } }).to_string()),
+        LoopTurn::Prose(json!({ "name_filter": "ops_note.md" }).to_string()),
+        LoopTurn::Prose(json!({ "file": "f1" }).to_string()),
+        // Sentinel: if `render_completed_summary` still calls `call_verified_prose`, this 4th turn gets consumed!
+        LoopTurn::Prose("LLM_PROSE_SHOULD_NOT_BE_CALLED".to_owned()),
+    ]));
+    let rt = Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            recipes,
+            llm.clone(),
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAuditSink::default()),
+            RingRuntimeConfig {
+                executor: RingExecutorMode::Loop,
+                approval_timeout_secs: 15,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_personas(loop_personas()),
+    );
+
+    let rid = rt
+        .start_run(loop_req("Summarize documents:/ops_note.md"))
+        .expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    assert_eq!(
+        llm.call_count(),
+        3,
+        "S2: completed summary must use 0 extra prose LLM calls (only 3 step-fill calls), calls={:?}",
+        llm.calls()
+    );
+    let summary = terminal_text(&events);
+    assert!(
+        !summary.contains("LLM_PROSE_SHOULD_NOT_BE_CALLED"),
+        "summary came from unexpected LLM call: {summary}"
+    );
+    assert!(
+        summary.contains("ops_note.md") || summary.contains("Turbine T-4"),
+        "deterministic summary should reflect completed output: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn s3_memory_capture_and_checkpoint_not_awaited_on_run_critical_path() {
+    use tokio::sync::Notify;
+
+    struct BarrierPostRunLlm {
+        post_run_entered: Arc<Notify>,
+        release_post_run: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl AgentLlm for BarrierPostRunLlm {
+        async fn stream_completion(
+            &self,
+            _role: ModelRole,
+            _messages: Vec<ChatMessage>,
+            opts: CompletionOptions,
+            delta_tx: mpsc::UnboundedSender<String>,
+        ) -> SovResult<CompletionResponse> {
+            let schema_name = opts
+                .json_schema
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .unwrap_or("");
+            if schema_name == "memory_capture" || schema_name == "thread_checkpoint" {
+                self.post_run_entered.notify_waiters();
+                self.release_post_run.notified().await;
+                let content = if schema_name == "memory_capture" {
+                    json!({ "ops": [] }).to_string()
+                } else {
+                    json!({
+                        "goal": "Async checkpoint goal",
+                        "decisions": "None",
+                        "open_asks": "None",
+                        "done": "Turn 4",
+                        "identifiers": "None",
+                        "unverified": "None"
+                    })
+                    .to_string()
+                };
+                return Ok(CompletionResponse {
+                    content,
+                    tool_calls: Vec::new(),
+                    model: "loop-7b".to_owned(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: None,
+                });
+            }
+            let text = "Main answer delivered immediately.".to_owned();
+            let _ = delta_tx.send(text.clone());
+            Ok(CompletionResponse {
+                content: text,
+                tool_calls: Vec::new(),
+                model: "loop-7b".to_owned(),
+                finish_reason: Some("stop".to_owned()),
+                usage: None,
+            })
+        }
+    }
+
+    let env = LoopEnv::new("s3");
+    let store = env.store();
+    let (tid, _) = store
+        .create_or_resolve_thread("local:test", None, "S3 critical path")
+        .unwrap();
+    // Seed 3 prior completed turns so Turn 4 triggers BOTH checkpoint (`turns >= 3`) AND memory capture (`completed >= 3`).
+    for idx in 1..=3 {
+        let rid = format!("rr_seed_{idx}");
+        let now = now_utc_rfc3339();
+        let row = RunRow {
+            run_id: rid.clone(),
+            user_id: "local:test".to_owned(),
+            client: "cli".to_owned(),
+            prompt: format!("Seed turn {idx}"),
+            mode: RunMode::Run,
+            auto_approve: AutoApprove::None,
+            status: RunStatus::Running,
+            route_kind: Some("chat".to_owned()),
+            recipe_id: None,
+            parent_run_id: None,
+            depth: 0,
+            plan_json: None,
+            state_json: Some(serde_json::to_string(&RunState::default()).unwrap()),
+            summary: Some(format!("Seed reply {idx}")),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            finished_at: Some(now.clone()),
+            thread_id: Some(tid.clone()),
+            turn_index: idx - 1,
+            thinking_summary: None,
+        };
+        store.insert_run_in_thread_atomic(&row).unwrap();
+        store
+            .update_run_status(&rid, RunStatus::Completed, Some(&format!("Seed reply {idx}")), Some(&now))
+            .unwrap();
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let llm = Arc::new(BarrierPostRunLlm {
+        post_run_entered: Arc::clone(&entered),
+        release_post_run: Arc::clone(&release),
+    });
+    let rt = make_loop_runtime(
+        &env,
+        llm,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+    );
+
+    let mut req = loop_req("What did we decide on cooling checks?");
+    req.thread_id = Some(tid);
+    let rid = rt.start_run(req).expect("start_run");
+
+    // Must complete BEFORE `release_post_run` is signalled (proving capture/checkpoint are NOT on the critical path).
+    let events = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut rx = rt.subscribe(&rid, 0).unwrap();
+        let mut out = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let terminal = ev.event == "done" || ev.event == "error";
+            out.push(ev);
+            if terminal {
+                break;
+            }
+        }
+        out
+    })
+    .await
+    .expect("S3: run waited for memory capture/checkpoint before emitting `done`");
+
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    release.notify_waiters();
+}
+
+#[tokio::test]
+async fn p10_recipe_empty_recovery_falls_back_to_loop() {
+    let env = LoopEnv::new("p10");
+    fs::write(env.documents.join("present_file.txt"), b"ok").unwrap();
+    let recipes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    let recipes = load_recipes_dir(&recipes_dir).expect("load shipped recipes");
+
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        // 1-2: doc_summary recipe searches documents:/ for nonexistent_report.md -> 0 matches -> step 2 fails
+        LoopTurn::Prose(json!({ "source": { "root": "documents", "rel": "" } }).to_string()),
+        LoopTurn::Prose(json!({ "name_filter": "nonexistent_report" }).to_string()),
+        // 3-4: Fallback into native loop lists documents:/ and answers completed!
+        LoopTurn::Tools(vec![tool_call(
+            "tc_fb",
+            "list_dir",
+            json!({"path": "documents:/"}),
+        )]),
+        LoopTurn::Prose(
+            "documents:/nonexistent_report.md was missing; documents:/ contains present_file.txt."
+                .to_owned(),
+        ),
+    ]));
+    let rt = Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            recipes,
+            llm.clone(),
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAuditSink::default()),
+            RingRuntimeConfig {
+                executor: RingExecutorMode::Loop,
+                approval_timeout_secs: 15,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_personas(loop_personas()),
+    );
+
+    let rid = rt
+        .start_run(loop_req(
+            "Read documents:/nonexistent_report.md; if it is missing, list documents:/ instead and tell me what files are there.",
+        ))
+        .expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    assert!(
+        terminal_text(&events).contains("present_file.txt"),
+        "expected loop fallback listing, got: {}",
+        terminal_text(&events)
     );
 }

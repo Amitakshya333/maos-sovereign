@@ -298,6 +298,8 @@ async fn cl01_multi_turn_thread_hydration_and_compaction() {
     assert_eq!(done2.data["usage"]["prompt_tokens"], json!(45));
     assert_eq!(done2.data["usage"]["completion_tokens"], json!(18));
 
+    rt.flush_post_run_tasks().await;
+
     let detail = env
         .store()
         .get_thread_detail("local:test", &tid)

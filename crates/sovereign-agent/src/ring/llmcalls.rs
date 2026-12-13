@@ -2,7 +2,9 @@ use crate::loop_runner::AgentLlm;
 use crate::ring::delegate::{
     estimate_completion_tokens, estimate_messages_tokens, ChildBudget, CHILD_MAX_STEPS,
 };
-use crate::ring::persona::{build_cache_stable_system_prompt, RoleTemplateGlossary};
+use crate::ring::persona::{
+    build_cache_stable_system_prompt, RoleTemplateGlossary, RING_SHARED_SYSTEM_PREFIX,
+};
 use crate::ring::recipe::{Recipe, RecipeStepDef, SlotDef};
 use crate::ring::tools::{find_tool, validate_folder_vpath, SchemaCtx};
 use crate::ring::types::{
@@ -68,8 +70,13 @@ async fn call_constrained_json_with_tokens<T, F>(
 where
     F: Fn(&Value) -> RingResult<T>,
 {
+    let sys_prompt = if spec.system_prompt.starts_with(RING_SHARED_SYSTEM_PREFIX) {
+        spec.system_prompt.to_owned()
+    } else {
+        format!("{RING_SHARED_SYSTEM_PREFIX}{}", spec.system_prompt)
+    };
     let mut messages = vec![
-        ChatMessage::new(ChatRole::System, spec.system_prompt),
+        ChatMessage::new(ChatRole::System, sys_prompt),
         ChatMessage::new(ChatRole::User, spec.user_prompt),
     ];
     let mut max_tokens = spec.initial_max_tokens;

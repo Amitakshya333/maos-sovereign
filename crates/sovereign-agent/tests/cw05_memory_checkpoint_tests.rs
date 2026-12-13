@@ -1553,6 +1553,7 @@ async fn cw05_reopen_7_production_checkpoint_wires_generate_thread_checkpoint() 
         })
         .unwrap();
     wait_for_run_status(&store, &rid, RunStatus::Completed).await;
+    rt.flush_post_run_tasks().await;
 
     let detail = store.get_thread_detail("local:u1", &tid).unwrap().unwrap();
     assert!(
@@ -1644,6 +1645,7 @@ async fn cw05_reopen_7_production_checkpoint_wires_generate_thread_checkpoint() 
         })
         .unwrap();
     wait_for_run_status(&store, &rid_fb, RunStatus::Completed).await;
+    rt.flush_post_run_tasks().await;
     let fb_detail = store
         .get_thread_detail("local:u1", &tid_fb)
         .unwrap()

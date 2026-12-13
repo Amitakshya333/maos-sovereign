@@ -34,7 +34,7 @@ use crate::ring::memory::{
     retrieve_top_memory_rows_for_bot, retrieve_top_profile_rows, run_memory_capture,
     should_run_memory_capture, ContactResolution,
 };
-use crate::ring::persona::RoleTemplateGlossary;
+use crate::ring::persona::{build_cache_stable_system_prompt, RoleTemplateGlossary};
 use crate::ring::policy::{
     collect_pins_from_slot_maps, ensure_pins_within_baseline, tier_for_recipe_step,
     validate_replanned_step, vpath_matches_pin,
@@ -382,12 +382,18 @@ pub struct RingRuntime {
     run_llms: Mutex<HashMap<String, Arc<dyn AgentLlm>>>,
     callers_by_run: Mutex<HashMap<String, AgentCaller>>,
     maintenance_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    post_run_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for RingRuntime {
     fn drop(&mut self) {
         if let Ok(mut g) = self.maintenance_task.lock() {
             if let Some(handle) = g.take() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut g) = self.post_run_tasks.lock() {
+            for handle in g.drain(..) {
                 handle.abort();
             }
         }
@@ -436,6 +442,20 @@ impl RingRuntime {
             run_llms: Mutex::new(HashMap::new()),
             callers_by_run: Mutex::new(HashMap::new()),
             maintenance_task: Mutex::new(None),
+            post_run_tasks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Await and drain all background post-run checkpoint/memory tasks (useful for tests after `done`).
+    pub async fn flush_post_run_tasks(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let Ok(mut guard) = self.post_run_tasks.lock() else {
+                return;
+            };
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            let _ = h.await;
         }
     }
 
@@ -2946,46 +2966,14 @@ impl RingRuntime {
                                 &candidates,
                                 &routing_recipes,
                             );
-                            let persona_prompt = self
-                                .personas
-                                .iter()
-                                .find(|persona| persona.id == active_bot)
-                                .map(|persona| persona.system_prompt.as_str())
-                                .unwrap_or("You are Ring, a local assistant.");
-                            let mut system = persona_prompt.to_owned();
-                            system.push_str("\nUse the supplied Ring tools only when you still need data or an action (at most one tool call per turn; never repeat an identical call whose output you already have). Once tool results answer the user's request, stop calling tools and reply directly in plain prose using only observed results. The executor enforces validation and approval.");
-                            let mut user_context = String::new();
-                            if !mem_section.trim().is_empty() {
-                                user_context.push_str("Memory and thread context:\n");
-                                user_context.push_str(mem_section.trim());
-                                user_context.push_str("\n\n");
-                            }
-                            let handles: Vec<String> = state
-                                .handles
-                                .values()
-                                .map(|record| {
-                                    format!("{}: {} ({})", record.h, record.name, record.path)
-                                })
-                                .collect();
-                            if !handles.is_empty() {
-                                user_context.push_str("Available file handles:\n");
-                                user_context.push_str(&handles.join("\n"));
-                                user_context.push_str("\n\n");
-                            }
-                            user_context.push_str("User request:\n");
-                            user_context.push_str(&req.prompt);
-                            let mut native = NativeLoopState {
+                            let mut native = self.build_native_loop_state(
+                                &active_bot,
+                                &mem_section,
+                                &state.handles,
+                                &req.prompt,
                                 tools,
-                                messages: vec![
-                                    ChatMessage::new(ChatRole::System, system),
-                                    ChatMessage::new(ChatRole::User, user_context),
-                                ],
-                                tool_turns: 0,
-                                malformed_retry_used: false,
-                                previous_call: None,
-                                pending_call_id: None,
-                                last_failure: None,
-                            };
+                                None,
+                            );
                             self.emit_thinking(
                                 run_id,
                                 "plan",
@@ -4282,6 +4270,65 @@ impl RingRuntime {
                 continue;
             }
 
+            // Fast-fail steps requiring a file handle from prior search results when zero files matched.
+            if !recipe_step.fill.is_empty()
+                && recipe_step
+                    .fill
+                    .iter()
+                    .any(|k| k == "file" || k == "files")
+                && recipe_step
+                    .context
+                    .iter()
+                    .any(|c| c.ends_with(".files") || c == "files")
+                && schema_ctx.handles.is_empty()
+                && state.user_attachments.is_empty()
+                && state.run_artifacts.is_empty()
+            {
+                let err = RingError::not_found("no_matching_files", "no matching files found");
+                self.close_frame_delegation(
+                    run_id,
+                    req,
+                    &step_id,
+                    &step_agent,
+                    &step_title,
+                    &frame_delegation,
+                    false,
+                    &[],
+                    Some(AgentReportError {
+                        code: err.code.to_owned(),
+                        message: err.message.clone(),
+                    }),
+                )?;
+                if self
+                    .handle_step_failure_or_replan(
+                        run_id,
+                        req,
+                        &mut plan,
+                        &mut state,
+                        step_idx,
+                        &recipe_step,
+                        &step_meta,
+                        &err,
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                if self.try_promote_recipe_failure_to_loop(
+                    run_id,
+                    req,
+                    &plan,
+                    &mut state,
+                    &schema_ctx,
+                    &tool_name,
+                    &err.message,
+                    &mut native_loop,
+                )? {
+                    continue;
+                }
+                break;
+            }
+
             if !recipe_step.fill.is_empty() {
                 let mut ctx_summary = build_fill_context_summary(
                     &recipe_step,
@@ -4389,6 +4436,18 @@ impl RingRuntime {
                             )
                             .await?
                         {
+                            continue;
+                        }
+                        if self.try_promote_recipe_failure_to_loop(
+                            run_id,
+                            req,
+                            &plan,
+                            &mut state,
+                            &schema_ctx,
+                            &tool_name,
+                            &e.message,
+                            &mut native_loop,
+                        )? {
                             continue;
                         }
                         break;
@@ -4998,6 +5057,21 @@ impl RingRuntime {
                         )
                         .await?
                     {
+                        if !matches!(
+                            e.code,
+                            "policy_denied" | "pin_violation" | "approval_denied" | "cancelled"
+                        ) && self.try_promote_recipe_failure_to_loop(
+                            run_id,
+                            req,
+                            &plan,
+                            &mut state,
+                            &schema_ctx,
+                            &tool_name,
+                            &e.message,
+                            &mut native_loop,
+                        )? {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -7984,6 +8058,16 @@ impl RingRuntime {
             }
         }
 
+        if !needs_prose && !rendered_finishes.is_empty() {
+            return Ok(rendered_finishes.join(" "));
+        }
+        if self.config.executor == RingExecutorMode::Loop {
+            return Ok(format_deterministic_completed_summary(
+                &rendered_finishes,
+                plan,
+                state,
+            ));
+        }
         if needs_prose {
             let primary_bot_id = plan
                 .steps
@@ -8022,21 +8106,136 @@ impl RingRuntime {
                 )
                 .await;
         }
+        Ok(format_deterministic_completed_summary(
+            &rendered_finishes,
+            plan,
+            state,
+        ))
+    }
 
-        if !rendered_finishes.is_empty() {
-            return Ok(rendered_finishes.join(" "));
+    fn build_native_loop_state(
+        &self,
+        active_bot: &str,
+        mem_section: &str,
+        handles_map: &BTreeMap<String, FileRecord>,
+        prompt: &str,
+        tools: Vec<sovereign_llm::ToolDefinition>,
+        fallback_note: Option<&str>,
+    ) -> NativeLoopState {
+        const NATIVE_LOOP_RULES: &str = "Use the supplied Ring tools only when you still need data or an action (at most one tool call per turn; never repeat an identical call whose output you already have). Once tool results answer the user's request, stop calling tools and reply directly in plain prose using only observed results. The executor enforces validation and approval.";
+        let fallback_persona = RingBotPersona {
+            id: active_bot.to_owned(),
+            name: if active_bot == "lead" {
+                "Ring Lead".to_owned()
+            } else {
+                active_bot.to_owned()
+            },
+            description: "On-device coordinator.".to_owned(),
+            system_prompt: "You are Ring, a local assistant.".to_owned(),
+            persona: "Calm, direct coordinator.".to_owned(),
+            role_template: "lead".to_owned(),
+            avatar_color: "teal".to_owned(),
+            avatar_glyph: "monogram".to_owned(),
+            greeting: String::new(),
+            memory_cap_chars: 2400,
+            ring_tools: Vec::new(),
+        };
+        let persona = self
+            .personas
+            .iter()
+            .find(|p| p.id == active_bot)
+            .unwrap_or(&fallback_persona);
+        let system = build_cache_stable_system_prompt(
+            persona,
+            NATIVE_LOOP_RULES,
+            self.domain_glossary.as_ref(),
+        );
+        let mut user_context = String::new();
+        if !mem_section.trim().is_empty() {
+            user_context.push_str("Memory and thread context:\n");
+            user_context.push_str(mem_section.trim());
+            user_context.push_str("\n\n");
         }
-        let titles: Vec<String> = plan
+        let handles: Vec<String> = handles_map
+            .values()
+            .map(|record| format!("{}: {} ({})", record.h, record.name, record.path))
+            .collect();
+        if !handles.is_empty() {
+            user_context.push_str("Available file handles:\n");
+            user_context.push_str(&handles.join("\n"));
+            user_context.push_str("\n\n");
+        }
+        if let Some(note) = fallback_note {
+            user_context.push_str(note.trim());
+            user_context.push_str("\n\n");
+        }
+        user_context.push_str("User request:\n");
+        user_context.push_str(prompt);
+        NativeLoopState {
+            tools,
+            messages: vec![
+                ChatMessage::new(ChatRole::System, system),
+                ChatMessage::new(ChatRole::User, user_context),
+            ],
+            tool_turns: 0,
+            malformed_retry_used: false,
+            previous_call: None,
+            pending_call_id: None,
+            last_failure: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_promote_recipe_failure_to_loop(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        plan: &Plan,
+        state: &mut RunState,
+        schema_ctx: &SchemaCtx,
+        failed_tool: &str,
+        failed_err: &str,
+        native_loop: &mut Option<NativeLoopState>,
+    ) -> RingResult<bool> {
+        if self.config.executor != RingExecutorMode::Loop || native_loop.is_some() {
+            return Ok(false);
+        }
+        let any_side_effect_done = plan
             .steps
             .iter()
-            .filter(|s| s.status == StepStatus::Done)
-            .map(|s| s.title.clone())
-            .collect();
-        if titles.is_empty() {
-            Ok("Completed.".to_owned())
-        } else {
-            Ok(format!("Completed: {}.", titles.join("; ")))
+            .any(|s| s.status == StepStatus::Done && matches!(s.effect, Effect::LocalWrite | Effect::Send));
+        if any_side_effect_done {
+            return Ok(false);
         }
+        let active_bot = self.infer_active_bot_id(&req.prompt, &[]);
+        let (mem_section, _) =
+            self.load_prompt_memory(&req.user_id, Some(&active_bot), &req.prompt)?;
+        let extra_fams = ["files", "extract", "company"];
+        let has_bots = !eligible_delegation_bots(&self.personas).is_empty();
+        let catalogue = loop_tool_catalogue(&req.prompt, &[], &self.recipes, &extra_fams, has_bots);
+        let tools = native_loop_tool_definitions(&catalogue, &[], &self.recipes);
+        let fallback_note = format!(
+            "Prior fixed recipe could not finish step '{failed_tool}': {failed_err}. Use available tools directly to answer or complete the user's request cleanly, including any fallback described by the user."
+        );
+        state.remaining.clear();
+        let mut loop_state = self.build_native_loop_state(
+            &active_bot,
+            &mem_section,
+            &schema_ctx.handles,
+            &req.prompt,
+            tools,
+            Some(&fallback_note),
+        );
+        loop_state.last_failure = Some(failed_err.to_owned());
+        *native_loop = Some(loop_state);
+        let _ = self.store.update_run_route(run_id, "planner", None);
+        self.emit_thinking(
+            run_id,
+            "plan",
+            "fallback",
+            "Recipe step could not complete cleanly; continuing in direct tool loop.",
+        );
+        Ok(true)
     }
 
     async fn handle_cancelled(
@@ -8525,34 +8724,6 @@ impl RingRuntime {
             })
             .unwrap_or_else(|| "lead".to_owned());
 
-        if let Some(ref tid) = thread_id {
-            let _ = self
-                .compact_and_flush_thread(
-                    tid,
-                    &req.user_id,
-                    run_id,
-                    &req.prompt,
-                    summary,
-                    done_status == DoneStatus::Completed,
-                    state,
-                )
-                .await;
-            if done_status == DoneStatus::Completed {
-                let cap_chars = self.coworker_cap_for_bot(Some(&primary_bot_id));
-                let _ = self
-                    .maybe_capture_thread_memory_with_pending(
-                        &req.user_id,
-                        tid,
-                        Some(&primary_bot_id),
-                        0,
-                        false,
-                        cap_chars,
-                        Some((run_id, &req.prompt, summary, state)),
-                    )
-                    .await;
-            }
-        }
-
         let audit_seq = self.record_audit(
             run_id,
             &req.user_id,
@@ -8600,7 +8771,7 @@ impl RingRuntime {
             json!({
                 "run_id": run_id,
                 "thread_id": &thread_id,
-                "bot_id": primary_bot_id,
+                "bot_id": &primary_bot_id,
                 "text_md": summary,
                 "citations": citations,
             }),
@@ -8654,7 +8825,7 @@ impl RingRuntime {
                 "undo": state.undo_journals,
                 "duration_ms": duration_ms,
                 "model_calls": state.model_calls,
-                "thread_id": thread_id,
+                "thread_id": &thread_id,
                 "turn_index": turn_index,
                 "usage": {
                     "prompt_tokens": state.prompt_tokens,
@@ -8662,6 +8833,54 @@ impl RingRuntime {
                 },
             }),
         )?;
+
+        // S3: Run post-run checkpoint and memory capture strictly OFF the critical path after `done`.
+        if let Some(tid) = thread_id {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let store = Arc::clone(&self.store);
+                let llm = Arc::clone(&self.llm);
+                let user_id = req.user_id.clone();
+                let run_id_own = run_id.to_owned();
+                let prompt_own = req.prompt.clone();
+                let summary_own = summary.to_owned();
+                let completed = done_status == DoneStatus::Completed;
+                let state_own = state.clone();
+                let cap_chars = self.coworker_cap_for_bot(Some(&primary_bot_id));
+                let handle = tokio::spawn(async move {
+                    let _ = compact_and_flush_thread_parts(
+                        &store,
+                        llm.as_ref(),
+                        &tid,
+                        &user_id,
+                        &run_id_own,
+                        &prompt_own,
+                        &summary_own,
+                        completed,
+                        &state_own,
+                    )
+                    .await;
+                    if completed {
+                        let _ = maybe_capture_thread_memory_parts(
+                            &store,
+                            llm.as_ref(),
+                            None,
+                            &user_id,
+                            &tid,
+                            Some(&primary_bot_id),
+                            0,
+                            false,
+                            cap_chars,
+                            Some((&run_id_own, &prompt_own, &summary_own, &state_own)),
+                        )
+                        .await;
+                    }
+                });
+                if let Ok(mut guard) = self.post_run_tasks.lock() {
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(handle);
+                }
+            }
+        }
 
         Ok(())
     }
@@ -8908,10 +9127,33 @@ impl RingRuntime {
                             .or_else(|| inp.strip_prefix("artifacts/"))
                             .unwrap_or(inp.as_str())
                             .trim_start_matches('/');
-                        parent_schema_ctx.handles.values().find(|rec| {
-                            rec.path.root() == "artifact"
-                                && (rec.path.as_str() == inp.as_str() || rec.name == norm)
-                        })
+                        let norm_lower = norm.to_ascii_lowercase();
+                        let norm_stem = norm_lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(&norm_lower);
+                        let norm_ext = norm_lower.rsplit_once('.').map(|(_, e)| e);
+                        let artifact_handles: Vec<&FileRecord> = parent_schema_ctx
+                            .handles
+                            .values()
+                            .filter(|rec| rec.path.root() == "artifact")
+                            .collect();
+                        artifact_handles
+                            .iter()
+                            .copied()
+                            .find(|rec| {
+                                rec.path.as_str() == inp.as_str()
+                                    || rec.name == norm
+                                    || rec.name.eq_ignore_ascii_case(norm)
+                                    || (!norm_stem.is_empty()
+                                        && rec.name.to_ascii_lowercase().starts_with(norm_stem))
+                            })
+                            .or_else(|| {
+                                if artifact_handles.len() == 1 {
+                                    let only = artifact_handles[0];
+                                    if norm_ext.is_none() || Some(only.ext.as_str()) == norm_ext {
+                                        return Some(only);
+                                    }
+                                }
+                                None
+                            })
                     }) {
                         let rec = rec.clone();
                         if !parent_pins.source_root.is_empty()
@@ -10752,105 +10994,19 @@ impl RingRuntime {
         cap_chars: usize,
         pending_completed: Option<(&str, &str, &str, &RunState)>,
     ) -> RingResult<Vec<MemoryV2WriteResult>> {
-        let Some(detail) = self.store.get_thread_detail(user_id, thread_id)? else {
-            return Ok(Vec::new());
-        };
-        let pending_run_id = pending_completed.map(|(rid, _, _, _)| rid);
-        let mut user_msgs: Vec<String> = Vec::new();
-        let mut assistant_msgs: Vec<String> = Vec::new();
-        let mut completed_count = 0usize;
-        let mut last_emit_run_id: Option<String> = None;
-        let mut has_run_content_taint = false;
-
-        for r in &detail.runs {
-            if pending_run_id == Some(r.run_id.as_str()) {
-                continue;
-            }
-            if r.status == RunStatus::Completed {
-                completed_count += 1;
-                user_msgs.push(r.prompt.clone());
-                if let Some(ref s) = r.summary {
-                    assistant_msgs.push(s.clone());
-                }
-                last_emit_run_id = Some(r.run_id.clone());
-                if r.state_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<RunState>(raw).ok())
-                    .is_some_and(|st| st.taint.iter().any(|t| t.level == TaintLevel::Content))
-                {
-                    has_run_content_taint = true;
-                }
-            }
-        }
-        if let Some((rid, prompt, summary, st)) = pending_completed {
-            completed_count += 1;
-            user_msgs.push(prompt.to_owned());
-            if !summary.is_empty() {
-                assistant_msgs.push(summary.to_owned());
-            }
-            last_emit_run_id = Some(rid.to_owned());
-            if st.taint.iter().any(|t| t.level == TaintLevel::Content) {
-                has_run_content_taint = true;
-            }
-        }
-
-        let (last_capture_turn, _) = self
-            .store
-            .get_thread_capture_state(user_id, thread_id)?
-            .unwrap_or((0, None));
-        let docs = self
-            .store
-            .list_thread_docs(user_id, thread_id)
-            .unwrap_or_default();
-        let tainted = docs.iter().any(|d| d.tainted) || has_run_content_taint;
-
-        if !should_run_memory_capture(&CaptureTriggerContext {
-            total_completed_turns: completed_count,
-            last_capture_turn,
-            idle_secs,
-            closing,
-            tainted,
-        }) {
-            return Ok(Vec::new());
-        }
-
-        let written = run_memory_capture(
+        maybe_capture_thread_memory_parts(
             &self.store,
             self.llm.as_ref(),
+            Some(self),
             user_id,
-            bot_id,
             thread_id,
-            &user_msgs,
-            &assistant_msgs,
-            tainted,
+            bot_id,
+            idle_secs,
+            closing,
             cap_chars,
+            pending_completed,
         )
-        .await?;
-        let _ = self
-            .store
-            .record_thread_capture(thread_id, completed_count, &now_utc_rfc3339());
-        if let Some(ref emit_rid) = last_emit_run_id {
-            for item in &written {
-                let line = item
-                    .item
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let _ = self.emit_persisted(
-                    emit_rid,
-                    "memory_changed",
-                    json!({
-                        "run_id": emit_rid,
-                        "user_id": user_id,
-                        "bot_id": bot_id,
-                        "op": "add",
-                        "line": line,
-                        "journal_id": &item.journal_id,
-                    }),
-                );
-            }
-        }
-        Ok(written)
+        .await
     }
 
     pub async fn close_thread(
@@ -10983,63 +11139,6 @@ impl RingRuntime {
             docs: fresh_docs,
             raw_doc_evidence,
         })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn compact_and_flush_thread(
-        &self,
-        thread_id: &str,
-        user_id: &str,
-        run_id: &str,
-        prompt: &str,
-        summary: &str,
-        completed: bool,
-        state: &RunState,
-    ) -> RingResult<()> {
-        let Some(detail) = self.store.get_thread_detail(user_id, thread_id)? else {
-            return Ok(());
-        };
-        let mut turns: Vec<(String, String)> = detail
-            .runs
-            .iter()
-            .filter(|r| r.run_id != run_id && r.status == RunStatus::Completed)
-            .map(|r| (r.prompt.clone(), r.summary.clone().unwrap_or_default()))
-            .collect();
-        turns.push((prompt.to_owned(), summary.to_owned()));
-        let unverified: Vec<String> = state.remaining.iter().take(4).cloned().collect();
-        let cp = if turns.len() >= 3 {
-            generate_thread_checkpoint(
-                self.llm.as_ref(),
-                &turns,
-                &detail.thread.compacted_summary,
-                &unverified,
-            )
-            .await
-        } else {
-            deterministic_checkpoint_fallback(&turns, &detail.thread.compacted_summary, &unverified)
-        };
-        self.store
-            .update_thread_compaction(thread_id, &cp.to_markdown())?;
-
-        let has_content_taint = state
-            .taint
-            .iter()
-            .any(|t| matches!(t.level, TaintLevel::Content));
-        if completed && !has_content_taint {
-            for (k, v) in state.facts.iter().take(4) {
-                let _ = record_untainted_profile_signal(
-                    &self.store,
-                    user_id,
-                    "preference",
-                    k,
-                    v,
-                    run_id,
-                    0.7,
-                    false,
-                );
-            }
-        }
-        Ok(())
     }
 
     fn coworker_cap_for_bot(&self, bot_id: Option<&str>) -> usize {
@@ -11456,6 +11555,276 @@ impl RingRuntime {
         );
         Ok(final_text)
     }
+}
+
+fn format_deterministic_completed_summary(
+    rendered_finishes: &[String],
+    plan: &Plan,
+    state: &RunState,
+) -> String {
+    let mut parts: Vec<String> = rendered_finishes
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for step in &plan.steps {
+        if step.status != StepStatus::Done {
+            continue;
+        }
+        let Some(out) = state.step_outputs.get(&step.id) else {
+            continue;
+        };
+        if let Some(raw_text) = out
+            .get("text")
+            .or_else(|| out.get("content"))
+            .and_then(Value::as_str)
+        {
+            let cleaned: String = raw_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("---"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(500)
+                .collect();
+            if !cleaned.is_empty() {
+                let source = out
+                    .get("file")
+                    .or_else(|| out.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&step.title);
+                parts.push(format!("{source}: {cleaned}"));
+                continue;
+            }
+        }
+        if let Some(s) = out.get("summary").and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !parts.iter().any(|p| p.contains(trimmed)) {
+                parts.push(trimmed.to_owned());
+            }
+        }
+        if let Some(entries) = out.get("entries").and_then(Value::as_array) {
+            let names: Vec<&str> = entries
+                .iter()
+                .take(8)
+                .filter_map(|e| e.get("path").or_else(|| e.get("name")).and_then(Value::as_str))
+                .collect();
+            if !names.is_empty() {
+                parts.push(format!("Files ({}): {}", entries.len(), names.join(", ")));
+            }
+        } else if let Some(files) = out.get("files").and_then(Value::as_array) {
+            let names: Vec<&str> = files
+                .iter()
+                .take(8)
+                .filter_map(|e| e.get("path").or_else(|| e.get("name")).and_then(Value::as_str))
+                .collect();
+            if !names.is_empty() {
+                parts.push(format!("Matched ({}): {}", files.len(), names.join(", ")));
+            }
+        }
+    }
+
+    if !state.facts.is_empty() {
+        let facts_line: Vec<String> = state
+            .facts
+            .iter()
+            .take(8)
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect();
+        parts.push(format!("Facts: {}", facts_line.join("; ")));
+    }
+    if !state.run_artifacts.is_empty() {
+        let arts: Vec<String> = state
+            .run_artifacts
+            .iter()
+            .take(4)
+            .map(|id| format!("artifact:/{id}"))
+            .collect();
+        parts.push(format!("Artifacts: {}", arts.join(", ")));
+    }
+
+    if !parts.is_empty() {
+        return parts.join("\n\n");
+    }
+    let titles: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Done)
+        .map(|s| s.title.clone())
+        .collect();
+    if titles.is_empty() {
+        "Completed.".to_owned()
+    } else {
+        format!("Completed: {}.", titles.join("; "))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_capture_thread_memory_parts(
+    store: &RingStore,
+    llm: &dyn AgentLlm,
+    runtime_opt: Option<&RingRuntime>,
+    user_id: &str,
+    thread_id: &str,
+    bot_id: Option<&str>,
+    idle_secs: i64,
+    closing: bool,
+    cap_chars: usize,
+    pending_completed: Option<(&str, &str, &str, &RunState)>,
+) -> RingResult<Vec<MemoryV2WriteResult>> {
+    let Some(detail) = store.get_thread_detail(user_id, thread_id)? else {
+        return Ok(Vec::new());
+    };
+    let pending_run_id = pending_completed.map(|(rid, _, _, _)| rid);
+    let mut user_msgs: Vec<String> = Vec::new();
+    let mut assistant_msgs: Vec<String> = Vec::new();
+    let mut completed_count = 0usize;
+    let mut last_emit_run_id: Option<String> = None;
+    let mut has_run_content_taint = false;
+
+    for r in &detail.runs {
+        if pending_run_id == Some(r.run_id.as_str()) {
+            continue;
+        }
+        if r.status == RunStatus::Completed {
+            completed_count += 1;
+            user_msgs.push(r.prompt.clone());
+            if let Some(ref s) = r.summary {
+                assistant_msgs.push(s.clone());
+            }
+            last_emit_run_id = Some(r.run_id.clone());
+            if r.state_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<RunState>(raw).ok())
+                .is_some_and(|st| st.taint.iter().any(|t| t.level == TaintLevel::Content))
+            {
+                has_run_content_taint = true;
+            }
+        }
+    }
+    if let Some((rid, prompt, summary, st)) = pending_completed {
+        completed_count += 1;
+        user_msgs.push(prompt.to_owned());
+        if !summary.is_empty() {
+            assistant_msgs.push(summary.to_owned());
+        }
+        last_emit_run_id = Some(rid.to_owned());
+        if st.taint.iter().any(|t| t.level == TaintLevel::Content) {
+            has_run_content_taint = true;
+        }
+    }
+
+    let (last_capture_turn, _) = store
+        .get_thread_capture_state(user_id, thread_id)?
+        .unwrap_or((0, None));
+    let docs = store.list_thread_docs(user_id, thread_id).unwrap_or_default();
+    let tainted = docs.iter().any(|d| d.tainted) || has_run_content_taint;
+
+    if !should_run_memory_capture(&CaptureTriggerContext {
+        total_completed_turns: completed_count,
+        last_capture_turn,
+        idle_secs,
+        closing,
+        tainted,
+    }) {
+        return Ok(Vec::new());
+    }
+
+    let written = run_memory_capture(
+        store,
+        llm,
+        user_id,
+        bot_id,
+        thread_id,
+        &user_msgs,
+        &assistant_msgs,
+        tainted,
+        cap_chars,
+    )
+    .await?;
+    let _ = store.record_thread_capture(thread_id, completed_count, &now_utc_rfc3339());
+    if let Some(ref emit_rid) = last_emit_run_id {
+        for item in &written {
+            let line = item
+                .item
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let payload = json!({
+                "run_id": emit_rid,
+                "user_id": user_id,
+                "bot_id": bot_id,
+                "op": "add",
+                "line": line,
+                "journal_id": &item.journal_id,
+            });
+            if let Some(rt) = runtime_opt {
+                let _ = rt.emit_persisted(emit_rid, "memory_changed", payload);
+            } else {
+                let _ = store.append_event(emit_rid, "memory_changed", &payload);
+            }
+        }
+    }
+    Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compact_and_flush_thread_parts(
+    store: &RingStore,
+    llm: &dyn AgentLlm,
+    thread_id: &str,
+    user_id: &str,
+    run_id: &str,
+    prompt: &str,
+    summary: &str,
+    completed: bool,
+    state: &RunState,
+) -> RingResult<()> {
+    let Some(detail) = store.get_thread_detail(user_id, thread_id)? else {
+        return Ok(());
+    };
+    let mut turns: Vec<(String, String)> = detail
+        .runs
+        .iter()
+        .filter(|r| r.run_id != run_id && r.status == RunStatus::Completed)
+        .map(|r| (r.prompt.clone(), r.summary.clone().unwrap_or_default()))
+        .collect();
+    turns.push((prompt.to_owned(), summary.to_owned()));
+    let unverified: Vec<String> = state.remaining.iter().take(4).cloned().collect();
+    let cp = if turns.len() >= 3 {
+        generate_thread_checkpoint(
+            llm,
+            &turns,
+            &detail.thread.compacted_summary,
+            &unverified,
+        )
+        .await
+    } else {
+        deterministic_checkpoint_fallback(&turns, &detail.thread.compacted_summary, &unverified)
+    };
+    store.update_thread_compaction(thread_id, &cp.to_markdown())?;
+
+    let has_content_taint = state
+        .taint
+        .iter()
+        .any(|t| matches!(t.level, TaintLevel::Content));
+    if completed && !has_content_taint {
+        for (k, v) in state.facts.iter().take(4) {
+            let _ = record_untainted_profile_signal(
+                store,
+                user_id,
+                "preference",
+                k,
+                v,
+                run_id,
+                0.7,
+                false,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn coworker_cap_for_personas(personas: &[RingBotPersona], bot_id: Option<&str>) -> usize {
