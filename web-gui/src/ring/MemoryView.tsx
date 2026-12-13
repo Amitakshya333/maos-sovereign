@@ -31,12 +31,15 @@ export interface MemoryViewProps {
 }
 
 // C-15: never surface a raw "Failed to fetch" — say it plainly, pair with Retry.
-function friendlyLoadError(err: unknown): string {
+function friendlyLoadError(
+  err: unknown,
+  actionLabel = 'Memories could not be loaded.',
+): string {
   const msg = err instanceof Error ? err.message : '';
   if (/failed to fetch|networkerror|load failed/i.test(msg)) {
-    return 'Memories could not be loaded. Check your connection, then try again.';
+    return `${actionLabel} Check your connection, then try again.`;
   }
-  return msg || 'Unable to load memory.';
+  return msg || actionLabel;
 }
 
 function parseJsonObject(raw?: string | null): Record<string, unknown> | null {
@@ -177,7 +180,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
       setToast(null);
       await loadMemory(scope);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not undo change.');
+      setErrorMsg(friendlyLoadError(err, 'Could not undo change.'));
     }
   };
 
@@ -201,31 +204,37 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
       showUndoToast(`Remembered: ${val.slice(0, 48)}`, res.journal_id);
       await loadMemory(scope);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not save memory.');
+      setErrorMsg(friendlyLoadError(err, 'Could not save memory.'));
     } finally {
       setAddBusy(false);
     }
   };
 
-  const handleSaveEdit = async (id: string | number) => {
+  const handleSaveEdit = async (id: string | number, aboutMeItem?: ProfileEntry) => {
     const val = editValue.trim();
     if (!val) return;
     setErrorMsg(null);
     try {
-      // C-07: editing updates the selected row in place (PATCH) for About me
-      // too — never POST a second row for the same field.
-      const res = isAboutMe
-        ? await patchMemoryV2(id, { value: val, target: 'about_me' })
-        : await patchMemoryV2(id, {
-            value: val,
-            target: 'coworker',
-            bot_id: activeCoworker.id,
-          });
+      // C-07: PATCH /api/memory/{id} only queries ring_memory, not user_profile.
+      // For About me rows, POST /api/memory upserts by (user_id, category, key) in place.
+      const res =
+        isAboutMe && aboutMeItem
+          ? await addMemoryV2({
+              target: 'about_me',
+              kind: aboutMeItem.category,
+              key: aboutMeItem.key,
+              value: val,
+            })
+          : await patchMemoryV2(id, {
+              value: val,
+              target: 'coworker',
+              bot_id: activeCoworker.id,
+            });
       setEditingId(null);
       showUndoToast('Updated memory', res.journal_id);
       await loadMemory(scope);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not update memory.');
+      setErrorMsg(friendlyLoadError(err, 'Could not update memory.'));
     }
   };
 
@@ -244,7 +253,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
       );
       await loadMemory(scope);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not switch mode.');
+      setErrorMsg(friendlyLoadError(err, 'Could not switch mode.'));
     }
   };
 
@@ -260,7 +269,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
       showUndoToast('Removed memory', res.journal_id);
       await loadMemory(scope);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not remove memory.');
+      setErrorMsg(friendlyLoadError(err, 'Could not remove memory.'));
     }
   };
 
@@ -282,7 +291,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
       }
       await loadMemory(scope);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not clear memory.');
+      setErrorMsg(friendlyLoadError(err, 'Could not clear memory.'));
     }
   };
 
@@ -415,7 +424,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
             className="cw-mem-edit-form"
             onSubmit={(e) => {
               e.preventDefault();
-              void handleSaveEdit(item.id);
+              void handleSaveEdit(item.id, item);
             }}
           >
             <input
