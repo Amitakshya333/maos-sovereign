@@ -791,3 +791,325 @@ async fn b1_read_note_acl_cleared_returns_note_restricted_returns_not_found() {
         "B1-C: run should complete: {summary_c}"
     );
 }
+
+/// Phase 3 S1: A Ring/Chat session without Code mode must perform 0 model swaps on an 8 GB GPU
+/// (even when Specialist/`engineer` or `"python formula"` appears), and an explicit model swap logs
+/// `previous -> next` with the caller without subsequent Auto runs swapping back.
+#[tokio::test(flavor = "current_thread")]
+async fn s1_ring_session_without_code_mode_does_zero_swaps() {
+    use sovereign_llm::{
+        log_model_swap, GpuCoordinator, LlmBackend, ModelEntry, ModelRegistry, ResidentModelInfo,
+        StreamChunk, VramProbe, VramSnapshot,
+    };
+
+    struct FixedVramProbe(VramSnapshot);
+    #[async_trait::async_trait]
+    impl VramProbe for FixedVramProbe {
+        async fn snapshot(&self) -> Option<VramSnapshot> {
+            Some(self.0)
+        }
+    }
+
+    struct TracingCapture(Arc<Mutex<Vec<String>>>);
+    struct Visitor(String);
+    impl tracing::field::Visit for Visitor {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={:?}", f.name(), v));
+        }
+        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={}", f.name(), v));
+        }
+    }
+    impl tracing::Subscriber for TracingCapture {
+        fn enabled(&self, _m: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _s: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _s: &tracing::span::Id, _v: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _s: &tracing::span::Id, _f: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut vis = Visitor(String::new());
+            event.record(&mut vis);
+            self.0.lock().unwrap().push(vis.0);
+        }
+        fn enter(&self, _s: &tracing::span::Id) {}
+        fn exit(&self, _s: &tracing::span::Id) {}
+    }
+
+    struct FakeSupervisor {
+        resident: Mutex<Option<ResidentModelInfo>>,
+        events: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmBackend for FakeSupervisor {
+        async fn ensure_loaded(&self, model: &ModelEntry) -> SovResult<()> {
+            self.ensure_loaded_with_caller(model, None).await
+        }
+        async fn ensure_loaded_with_caller(
+            &self,
+            model: &ModelEntry,
+            caller: Option<&str>,
+        ) -> SovResult<()> {
+            let mut guard = self.resident.lock().unwrap();
+            if let Some(ref prev) = *guard {
+                if prev.model_id != model.id {
+                    log_model_swap(&prev.model_id, &model.id, caller);
+                    let mut ev = self.events.lock().unwrap();
+                    ev.push(format!("stop:{}", prev.model_id));
+                    ev.push(format!("start:{}", model.id));
+                }
+            } else {
+                self.events.lock().unwrap().push(format!("start:{}", model.id));
+            }
+            *guard = Some(ResidentModelInfo {
+                model_id: model.id.clone(),
+                role: model.role,
+            });
+            Ok(())
+        }
+        async fn complete(
+            &self,
+            model: &ModelEntry,
+            _messages: &[ChatMessage],
+            opts: &CompletionOptions,
+        ) -> SovResult<CompletionResponse> {
+            self.ensure_loaded_with_caller(model, opts.caller.as_deref())
+                .await?;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("run:{}", model.id));
+            Ok(CompletionResponse {
+                content: format!("Completed on {}", model.id),
+                tool_calls: Vec::new(),
+                model: model.id.clone(),
+                finish_reason: Some("stop".to_owned()),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 40,
+                    completion_tokens: 12,
+                }),
+            })
+        }
+        async fn stream_complete(
+            &self,
+            model: &ModelEntry,
+            messages: &[ChatMessage],
+            opts: &CompletionOptions,
+            tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+        ) -> SovResult<CompletionResponse> {
+            let resp = self.complete(model, messages, opts).await?;
+            if let Some(sender) = tx {
+                let _ = sender.send(StreamChunk::Token(resp.content.clone()));
+                let _ = sender.send(StreamChunk::Done(resp.clone()));
+            }
+            Ok(resp)
+        }
+        async fn unload(&self) -> SovResult<()> {
+            *self.resident.lock().unwrap() = None;
+            Ok(())
+        }
+        async fn resident_info(&self) -> Option<ResidentModelInfo> {
+            self.resident.lock().unwrap().clone()
+        }
+    }
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let _sub = tracing::subscriber::set_default(TracingCapture(Arc::clone(&logs)));
+
+    let root = std::env::temp_dir().join(format!("maos_s1_{}", Uuid::new_v4().simple()));
+    let data_dir = root.join("data");
+    let workspace = root.join("ws");
+    let bots_dir = root.join("bots");
+    let recipes_dir = root.join("recipes");
+    let vault_dir = root.join("vault");
+    let downloads = root.join("roots").join("downloads");
+    let desktop = root.join("roots").join("desktop");
+    let documents = root.join("roots").join("documents");
+    for d in [
+        &data_dir,
+        &workspace,
+        &bots_dir,
+        &recipes_dir,
+        &vault_dir,
+        &downloads,
+        &desktop,
+        &documents,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let reasoning_file = root.join("qwen2.5-7b-instruct.gguf");
+    let coder_file = root.join("qwen2.5-coder-7b.gguf");
+    fs::write(&reasoning_file, b"r").unwrap();
+    fs::write(&coder_file, b"c").unwrap();
+
+    fs::write(
+        bots_dir.join("lead.toml"),
+        "id = \"lead\"\nname = \"Coordinator\"\ndescription = \"Front desk\"\nmodel_role = \"reasoning\"\ntools = [\"kb_search\"]\nsystem_prompt = \"Answer.\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bots_dir.join("engineer.toml"),
+        "id = \"engineer\"\nname = \"Specialist\"\ndescription = \"Code bot\"\nmodel_role = \"code\"\ntools = [\"kb_search\"]\nsystem_prompt = \"Inspect.\"\n",
+    )
+    .unwrap();
+
+    let cfg_path = write_harness_cfg(&root, &vault_dir, "loop");
+    let cfg = SovereignConfig::load(Some(&cfg_path), Some(&data_dir)).unwrap();
+    let audit = Arc::new(AuditStore::open(&cfg.data_dir).unwrap());
+    let key_cleanup = audit.key_path().to_path_buf();
+
+    let backend = Arc::new(FakeSupervisor {
+        resident: Mutex::new(None),
+        events: Mutex::new(Vec::new()),
+    });
+    let registry = ModelRegistry {
+        reasoning: Some(ModelEntry {
+            id: "qwen2.5-7b-instruct".into(),
+            role: ModelRole::Reasoning,
+            model_path: reasoning_file,
+            size_bytes: Some(4_683_074_240),
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+            supports_thinking: false,
+        }),
+        code: Some(ModelEntry {
+            id: "qwen2.5-coder-7b".into(),
+            role: ModelRole::Code,
+            model_path: coder_file,
+            size_bytes: Some(4_683_073_536),
+            sha256: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_sha256: None,
+            supports_thinking: false,
+        }),
+        vision: None,
+        extra: Vec::new(),
+    };
+    let gpu = GpuCoordinator::new_with_vram(
+        registry,
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        16_384,
+        Arc::new(FixedVramProbe(VramSnapshot {
+            used_mb: 500,
+            total_mb: 8192,
+        })),
+    );
+    let llm: Arc<dyn AgentLlm> =
+        Arc::new(sovereign_agent::CoordinatorAgentLlm::new(Arc::clone(&gpu)));
+    let mut services = build_app_services(&cfg, audit, Some(llm)).unwrap();
+    services.gpu = Some(Arc::clone(&gpu));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let admin_token = generate_session_token();
+    let state = build_app_state(cfg, admin_token.clone(), false, addr.port(), services);
+    let router = build_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let srv = TestServer {
+        base: format!("http://{addr}"),
+        admin_token: admin_token.clone(),
+        bob_token: String::new(),
+        _root: root,
+        key_cleanup,
+        handle,
+    };
+    let client = reqwest::Client::new();
+
+    // 1. Ring run (planner/loop prompt) + Chat turn to `engineer` ("python formula"), no Code mode.
+    let run1 = post_run(
+        &client,
+        &srv,
+        &admin_token,
+        "Search the vault for ops manual",
+    )
+    .await;
+    let _ = wait_terminal(&client, &srv, &admin_token, &run1).await;
+
+    let chat_resp = client
+        .post(format!("{}/api/chat", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+        .json(&json!({
+            "bot": "engineer",
+            "message": "Check the python formula in ops manual"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    let _ = chat_resp.text().await.unwrap();
+
+    let run2 = post_run(
+        &client,
+        &srv,
+        &admin_token,
+        "List files in documents root",
+    )
+    .await;
+    let _ = wait_terminal(&client, &srv, &admin_token, &run2).await;
+
+    let stop_count_before_explicit = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("stop:"))
+        .count();
+    assert_eq!(
+        stop_count_before_explicit, 0,
+        "Ring/Chat session without Code mode must perform 0 swaps, got: {:?}",
+        backend.events.lock().unwrap()
+    );
+
+    // 2. Explicit model load swaps once and logs previous -> next with caller; subsequent Ring stays.
+    let load_resp = client
+        .post(format!("{}/api/models/load", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+        .json(&json!({ "model_id": "qwen2.5-coder-7b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(load_resp.status(), StatusCode::OK);
+
+    let run3 = post_run(
+        &client,
+        &srv,
+        &admin_token,
+        "Search the vault for ops manual again",
+    )
+    .await;
+    let _ = wait_terminal(&client, &srv, &admin_token, &run3).await;
+
+    let stop_count_after_explicit = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("stop:"))
+        .count();
+    assert_eq!(
+        stop_count_after_explicit, 1,
+        "Only explicit load_model may swap; follow-up Ring must do 0 swaps back: {:?}",
+        backend.events.lock().unwrap()
+    );
+
+    let captured = logs.lock().unwrap().join("\n");
+    assert!(
+        captured.contains("qwen2.5-7b-instruct -> qwen2.5-coder-7b")
+            && captured.contains("api:models_load"),
+        "expected logged `previous -> next` swap with caller, got:\n{captured}"
+    );
+    gpu.shutdown().await;
+}

@@ -636,6 +636,7 @@ pub async fn run_memory_capture(
         }),
         timeout_ms: None,
         enable_thinking: Some(false),
+        caller: Some("ring:memory_capture".to_owned()),
     };
     let messages = vec![
         ChatMessage::new(
@@ -864,6 +865,7 @@ pub async fn generate_thread_checkpoint(
         }),
         timeout_ms: None,
         enable_thinking: Some(false),
+        caller: Some("ring:thread_checkpoint".to_owned()),
     };
     let messages = vec![
         ChatMessage::new(

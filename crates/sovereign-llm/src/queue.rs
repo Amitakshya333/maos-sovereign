@@ -1,6 +1,7 @@
 use crate::client::{CompletionOptions, CompletionResponse, StreamChunk};
-use crate::config::ModelRegistry;
+use crate::config::{ModelEntry, ModelRegistry, DEFAULT_CODE_CONTEXT_WINDOW};
 use crate::supervisor::LlmBackend;
+use crate::vram::{can_hold_dual_models, VramProbe};
 use serde::{Deserialize, Serialize};
 use sovereign_types::{ChatMessage, ModelRole, Result, SovereignError};
 use std::cmp::Ordering;
@@ -95,6 +96,25 @@ pub struct GpuCoordinator {
 
 impl GpuCoordinator {
     pub fn new(registry: ModelRegistry, backend: Arc<dyn LlmBackend>) -> Arc<Self> {
+        Self::new_inner(registry, backend, DEFAULT_CODE_CONTEXT_WINDOW, None)
+    }
+
+    /// VRAM-aware GPU coordinator checking `VramProbe` before choosing single-model sharing vs dual slots.
+    pub fn new_with_vram(
+        registry: ModelRegistry,
+        backend: Arc<dyn LlmBackend>,
+        code_context_window: u32,
+        vram_probe: Arc<dyn VramProbe>,
+    ) -> Arc<Self> {
+        Self::new_inner(registry, backend, code_context_window, Some(vram_probe))
+    }
+
+    fn new_inner(
+        registry: ModelRegistry,
+        backend: Arc<dyn LlmBackend>,
+        code_context_window: u32,
+        vram_probe: Option<Arc<dyn VramProbe>>,
+    ) -> Arc<Self> {
         let state = Arc::new(StdMutex::new(QueueState::default()));
         let notify = Arc::new(Notify::new());
         let worker_state = Arc::clone(&state);
@@ -103,7 +123,15 @@ impl GpuCoordinator {
         let worker_registry = registry.clone();
 
         let handle = tokio::spawn(async move {
-            run_worker_loop(worker_registry, worker_backend, worker_state, worker_notify).await;
+            run_worker_loop(
+                worker_registry,
+                worker_backend,
+                worker_state,
+                worker_notify,
+                code_context_window,
+                vram_probe,
+            )
+            .await;
         });
 
         Arc::new(Self {
@@ -239,7 +267,10 @@ impl GpuCoordinator {
                 true,
                 JobPriority::Interactive,
                 Vec::new(),
-                CompletionOptions::default(),
+                CompletionOptions {
+                    caller: Some("api:models_load".to_owned()),
+                    ..CompletionOptions::default()
+                },
                 None,
             )
             .await?;
@@ -334,11 +365,51 @@ async fn sync_resident_info(
     }
 }
 
+async fn resolve_job_model_entry(
+    registry: &ModelRegistry,
+    vram_probe: Option<&dyn VramProbe>,
+    code_context_window: u32,
+    resident_model: Option<&str>,
+    resident_role: Option<ModelRole>,
+    job: &QueuedJob,
+) -> Result<ModelEntry> {
+    if let Some(id) = job.model_id.as_deref() {
+        return registry.resolve_by_id(id).cloned();
+    }
+    if job.role == ModelRole::Vision {
+        return registry.resolve(ModelRole::Vision).cloned();
+    }
+    if let Some(probe) = vram_probe {
+        if let (Some(reasoning), Some(code)) = (registry.reasoning.as_ref(), registry.code.as_ref())
+        {
+            if reasoning.id != code.id {
+                let snap = probe.snapshot().await;
+                let one_text_resident =
+                    resident_model.is_some_and(|id| id == reasoning.id || id == code.id);
+                if !can_hold_dual_models(snap, reasoning, code, code_context_window, one_text_resident)
+                {
+                    if matches!(resident_role, Some(ModelRole::Reasoning | ModelRole::Code)) {
+                        if let Some(res_id) = resident_model {
+                            if let Ok(entry) = registry.resolve_by_id(res_id) {
+                                return Ok(entry.clone());
+                            }
+                        }
+                    }
+                    return Ok(reasoning.clone());
+                }
+            }
+        }
+    }
+    registry.resolve(job.role).cloned()
+}
+
 async fn run_worker_loop(
     registry: ModelRegistry,
     backend: Arc<dyn LlmBackend>,
     state: Arc<StdMutex<QueueState>>,
     notify: Arc<Notify>,
+    code_context_window: u32,
+    vram_probe: Option<Arc<dyn VramProbe>>,
 ) {
     loop {
         let next_job = {
@@ -367,10 +438,19 @@ async fn run_worker_loop(
             continue;
         };
 
-        let resolved = match job.model_id.as_deref() {
-            Some(id) => registry.resolve_by_id(id).cloned(),
-            None => registry.resolve(job.role).cloned(),
-        };
+        let (resident_model, resident_role) = state
+            .lock()
+            .map(|g| (g.resident_model.clone(), g.resident_role))
+            .unwrap_or((None, None));
+        let resolved = resolve_job_model_entry(
+            &registry,
+            vram_probe.as_deref(),
+            code_context_window,
+            resident_model.as_deref(),
+            resident_role,
+            &job,
+        )
+        .await;
         let result = match resolved {
             Ok(entry) => {
                 if let Ok(mut guard) = state.lock() {
@@ -394,7 +474,9 @@ async fn run_worker_loop(
                     }
                     res = async move {
                         if load_only {
-                            backend_ref.ensure_loaded(&entry_clone).await?;
+                            backend_ref
+                                .ensure_loaded_with_caller(&entry_clone, opts.caller.as_deref())
+                                .await?;
                             Ok(CompletionResponse {
                                 model: entry_clone.id.clone(),
                                 ..CompletionResponse::default()

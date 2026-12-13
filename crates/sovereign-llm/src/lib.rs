@@ -21,12 +21,17 @@ pub use config::{
 pub use job::ChildProcessGuard;
 pub use queue::{ConfiguredModelInfo, GpuCoordinator, GpuStatusSnapshot, JobPriority};
 pub use router::{route_task, select_model_for_task};
-pub use supervisor::{LlamaServerSupervisor, LlmBackend, ResidentModelInfo};
+pub use supervisor::{
+    can_add_supervisor_slot, log_model_swap, LlamaServerSupervisor, LlmBackend, ResidentModelInfo,
+};
 pub use vision::{
     encode_image_as_data_url, image_mime_for_path, SovereignVisionClient, MAX_VISION_IMAGE_BYTES,
     MIN_VLM_OUTPUT_TOKENS,
 };
-pub use vram::{parse_nvidia_smi_csv, query_vram_nvidia_smi, VramCache, VramSnapshot};
+pub use vram::{
+    can_hold_dual_models, estimate_model_vram_mb, parse_nvidia_smi_csv, query_vram_nvidia_smi,
+    SystemVramProbe, VramCache, VramProbe, VramSnapshot,
+};
 
 /// Crate version helper kept for workspace binary link checks.
 pub fn llm_stub_version() -> &'static str {

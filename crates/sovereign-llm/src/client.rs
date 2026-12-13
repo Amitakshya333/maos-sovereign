@@ -57,6 +57,7 @@ pub struct CompletionOptions {
     pub json_schema: Option<JsonSchemaResponseFormat>,
     pub timeout_ms: Option<u64>,
     pub enable_thinking: Option<bool>,
+    pub caller: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

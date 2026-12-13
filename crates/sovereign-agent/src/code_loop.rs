@@ -209,6 +209,7 @@ pub async fn run_code_turn(ctx: CodeTurnCtx<'_>, user_msg: &str) -> Result<CodeT
             json_schema: None,
             timeout_ms: Some(120_000),
             enable_thinking: Some(ctx.session.enable_thinking),
+            caller: Some(format!("code:{}", ctx.session_id)),
         };
 
         let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();

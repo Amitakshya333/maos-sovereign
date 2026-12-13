@@ -516,6 +516,7 @@ async fn discovery_draft(
                 json_schema: None,
                 timeout_ms: Some(600_000),
                 enable_thinking: Some(false),
+                caller: Some("discovery".to_owned()),
             },
         )
         .await;

@@ -29,7 +29,7 @@ use sovereign_kb::{
 };
 use sovereign_llm::{
     CompletionOptions, CompletionResponse, GpuCoordinator, LlamaServerSupervisor, LlmRuntimeConfig,
-    SovereignVisionClient,
+    SovereignVisionClient, SystemVramProbe, VramProbe,
 };
 use sovereign_office::SovereignOfficeWriter;
 use sovereign_safety::default_mail_secret_path;
@@ -178,9 +178,19 @@ pub fn build_gpu_coordinator(cfg: &SovereignConfig) -> Option<LlmServices> {
     }
 
     let registry = llm_cfg.registry.clone();
-    let supervisor = Arc::new(LlamaServerSupervisor::new(llm_cfg));
+    let code_ctx_window = llm_cfg.code_context_window;
+    let vram_probe: Arc<dyn VramProbe> = Arc::new(SystemVramProbe::default());
+    let supervisor = Arc::new(LlamaServerSupervisor::with_vram_probe(
+        llm_cfg,
+        Arc::clone(&vram_probe),
+    ));
     Some(LlmServices {
-        coordinator: GpuCoordinator::new(registry, supervisor),
+        coordinator: GpuCoordinator::new_with_vram(
+            registry,
+            supervisor,
+            code_ctx_window,
+            vram_probe,
+        ),
         has_vision,
     })
 }

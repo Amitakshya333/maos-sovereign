@@ -6,11 +6,11 @@ use axum::routing::post;
 use axum::Router;
 use futures_util::stream;
 use sovereign_llm::{
-    encode_image_as_data_url, parse_nvidia_smi_csv, route_task, select_model_for_task,
-    CompletionOptions, CompletionResponse, GpuCoordinator, JobPriority, LlamaServerSupervisor,
-    LlmBackend, LlmRuntimeConfig, ModelEntry, ModelRegistry, OpenAiCompatClient,
-    OpenAiSseAssembler, ResidentModelInfo, ShaCacheStore, SovereignVisionClient, StreamChunk,
-    MIN_VLM_OUTPUT_TOKENS,
+    can_hold_dual_models, encode_image_as_data_url, log_model_swap, parse_nvidia_smi_csv,
+    route_task, select_model_for_task, CompletionOptions, CompletionResponse, GpuCoordinator,
+    JobPriority, LlamaServerSupervisor, LlmBackend, LlmRuntimeConfig, ModelEntry, ModelRegistry,
+    OpenAiCompatClient, OpenAiSseAssembler, ResidentModelInfo, ShaCacheStore,
+    SovereignVisionClient, StreamChunk, VramProbe, VramSnapshot, MIN_VLM_OUTPUT_TOKENS,
 };
 use sovereign_types::{
     ChatMessage, ChatRole, ModelRole, Result, SovereignError, TaskKind, VisionClient,
@@ -1581,4 +1581,378 @@ async fn configured_models_report_disk_availability_and_missing_load_fails_early
         serde_json::from_value(old_payload).unwrap();
     assert!(!old_info.available);
     assert!(old_info.missing_reason.is_none());
+}
+
+struct FixedVramProbe(Mutex<Option<VramSnapshot>>);
+
+#[async_trait]
+impl VramProbe for FixedVramProbe {
+    async fn snapshot(&self) -> Option<VramSnapshot> {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct TracingCapture(Arc<Mutex<Vec<String>>>);
+struct StringVisitor(String);
+
+impl tracing::field::Visit for StringVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        self.0.push_str(&format!("{}={:?}", field.name(), value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        self.0.push_str(&format!("{}={}", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for TracingCapture {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut vis = StringVisitor(String::new());
+        event.record(&mut vis);
+        self.0.lock().unwrap().push(vis.0);
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct FakeSupervisorBackend {
+    events: Mutex<Vec<String>>,
+    resident: Mutex<Option<ResidentModelInfo>>,
+}
+
+impl FakeSupervisorBackend {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            resident: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmBackend for FakeSupervisorBackend {
+    async fn ensure_loaded(&self, model: &ModelEntry) -> Result<()> {
+        self.ensure_loaded_with_caller(model, None).await
+    }
+
+    async fn ensure_loaded_with_caller(
+        &self,
+        model: &ModelEntry,
+        caller: Option<&str>,
+    ) -> Result<()> {
+        let mut guard = self.resident.lock().unwrap();
+        let prev_id = guard.as_ref().map(|prev| prev.model_id.clone());
+        match prev_id {
+            Some(ref prev) if prev != &model.id => {
+                log_model_swap(prev, &model.id, caller);
+                let mut ev = self.events.lock().unwrap();
+                ev.push(format!("stop:{prev}"));
+                ev.push(format!("start:{}", model.id));
+            }
+            None => {
+                self.events.lock().unwrap().push(format!("start:{}", model.id));
+            }
+            Some(_) => {}
+        }
+        *guard = Some(ResidentModelInfo {
+            model_id: model.id.clone(),
+            role: model.role,
+        });
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        model: &ModelEntry,
+        _messages: &[ChatMessage],
+        opts: &CompletionOptions,
+    ) -> Result<CompletionResponse> {
+        self.ensure_loaded_with_caller(model, opts.caller.as_deref())
+            .await?;
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("run:{}:{}", model.id, opts.caller.as_deref().unwrap_or("none")));
+        Ok(CompletionResponse {
+            content: format!("ok:{}", model.id),
+            tool_calls: Vec::new(),
+            model: model.id.clone(),
+            finish_reason: Some("stop".into()),
+            usage: None,
+        })
+    }
+
+    async fn stream_complete(
+        &self,
+        model: &ModelEntry,
+        messages: &[ChatMessage],
+        opts: &CompletionOptions,
+        tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+    ) -> Result<CompletionResponse> {
+        let resp = self.complete(model, messages, opts).await?;
+        if let Some(sender) = tx {
+            let _ = sender.send(StreamChunk::Token(resp.content.clone()));
+            let _ = sender.send(StreamChunk::Done(resp.clone()));
+        }
+        Ok(resp)
+    }
+
+    async fn unload(&self) -> Result<()> {
+        *self.resident.lock().unwrap() = None;
+        Ok(())
+    }
+
+    async fn resident_info(&self) -> Option<ResidentModelInfo> {
+        self.resident.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn s1_vram_aware_coordinator_shares_single_model_on_8gb_and_logs_swaps_with_caller() {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let _sub = tracing::subscriber::set_default(TracingCapture(Arc::clone(&logs)));
+
+    let reasoning_entry = ModelEntry {
+        id: "qwen2.5-7b-instruct".into(),
+        role: ModelRole::Reasoning,
+        model_path: PathBuf::from("qwen2.5-7b-instruct.gguf"),
+        size_bytes: Some(4_683_074_240),
+        sha256: None,
+        mmproj_path: None,
+        mmproj_size_bytes: None,
+        mmproj_sha256: None,
+        supports_thinking: false,
+    };
+    let code_entry = ModelEntry {
+        id: "qwen2.5-coder-7b".into(),
+        role: ModelRole::Code,
+        model_path: PathBuf::from("qwen2.5-coder-7b.gguf"),
+        size_bytes: Some(4_683_073_536),
+        sha256: None,
+        mmproj_path: None,
+        mmproj_size_bytes: None,
+        mmproj_sha256: None,
+        supports_thinking: false,
+    };
+    let reg = ModelRegistry {
+        reasoning: Some(reasoning_entry.clone()),
+        code: Some(code_entry.clone()),
+        vision: Some(ModelEntry {
+            id: "qwen2.5-vl-7b".into(),
+            role: ModelRole::Vision,
+            model_path: PathBuf::from("qwen2.5-vl-7b.gguf"),
+            size_bytes: Some(4_683_072_384),
+            sha256: None,
+            mmproj_path: Some(PathBuf::from("mmproj.gguf")),
+            mmproj_size_bytes: Some(1_354_163_040),
+            mmproj_sha256: None,
+            supports_thinking: false,
+        }),
+        extra: Vec::new(),
+    };
+
+    // Real 8 GB card cannot hold two ~4.68 GB models + KV caches; 24 GB card can.
+    assert!(!can_hold_dual_models(
+        Some(VramSnapshot {
+            used_mb: 500,
+            total_mb: 8192,
+        }),
+        &reasoning_entry,
+        &code_entry,
+        16_384,
+        false,
+    ));
+    assert!(can_hold_dual_models(
+        Some(VramSnapshot {
+            used_mb: 500,
+            total_mb: 24_576,
+        }),
+        &reasoning_entry,
+        &code_entry,
+        16_384,
+        false,
+    ));
+
+    let vram_probe = Arc::new(FixedVramProbe(Mutex::new(Some(VramSnapshot {
+        used_mb: 500,
+        total_mb: 8192,
+    }))));
+    let backend = Arc::new(FakeSupervisorBackend::new());
+    let coord = GpuCoordinator::new_with_vram(
+        reg.clone(),
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        16_384,
+        vram_probe.clone(),
+    );
+
+    let msg = |text: &str| vec![ChatMessage::new(ChatRole::User, text)];
+    let ring_opts = CompletionOptions {
+        caller: Some("ring:rr_1".to_owned()),
+        ..CompletionOptions::default()
+    };
+    let code_opts = CompletionOptions {
+        caller: Some("code:cs_1".to_owned()),
+        ..CompletionOptions::default()
+    };
+
+    let r1 = coord
+        .complete(ModelRole::Reasoning, JobPriority::Interactive, msg("ring 1"), ring_opts.clone())
+        .await
+        .unwrap();
+    let c1 = coord
+        .complete(ModelRole::Code, JobPriority::Interactive, msg("code 1"), code_opts)
+        .await
+        .unwrap();
+    let r2 = coord
+        .complete(ModelRole::Reasoning, JobPriority::Interactive, msg("ring 2"), ring_opts.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(r1.model, "qwen2.5-7b-instruct");
+    assert_eq!(c1.model, "qwen2.5-7b-instruct", "8 GB VRAM must share one model for Ring and Code");
+    assert_eq!(r2.model, "qwen2.5-7b-instruct");
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("stop:"))
+            .count(),
+        0,
+        "Ring + Code on 8 GB must perform 0 swaps: {:?}",
+        backend.events.lock().unwrap()
+    );
+
+    // Explicit model swap logs `previous -> next` with caller, and subsequent Auto Ring stays on it.
+    let tmp = TempDirGuard::new("s1_load");
+    let mut reg_disk = reg;
+    let coder_path = tmp.path().join("qwen2.5-coder-7b.gguf");
+    fs::write(&coder_path, b"weights").unwrap();
+    let reason_path = tmp.path().join("qwen2.5-7b-instruct.gguf");
+    fs::write(&reason_path, b"weights").unwrap();
+    reg_disk.code.as_mut().unwrap().model_path = coder_path;
+    reg_disk.reasoning.as_mut().unwrap().model_path = reason_path;
+
+    let backend2 = Arc::new(FakeSupervisorBackend::new());
+    let coord2 = GpuCoordinator::new_with_vram(
+        reg_disk,
+        Arc::clone(&backend2) as Arc<dyn LlmBackend>,
+        16_384,
+        vram_probe,
+    );
+    coord2
+        .complete(ModelRole::Reasoning, JobPriority::Interactive, msg("warm"), ring_opts.clone())
+        .await
+        .unwrap();
+    coord2.load_model("qwen2.5-coder-7b").await.unwrap();
+    let after_load = coord2
+        .complete(ModelRole::Reasoning, JobPriority::Interactive, msg("after load"), ring_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_load.model, "qwen2.5-coder-7b",
+        "Auto Ring after explicit load on 8 GB should stay on resident text model (0 swaps back)"
+    );
+    assert_eq!(
+        backend2
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("stop:"))
+            .count(),
+        1,
+        "Expected only 1 swap (explicit load_model): {:?}",
+        backend2.events.lock().unwrap()
+    );
+
+    let captured = logs.lock().unwrap().join("\n");
+    assert!(
+        captured.contains("qwen2.5-7b-instruct -> qwen2.5-coder-7b")
+            && captured.contains("caller=")
+            && captured.contains("api:models_load"),
+        "expected supervisor swap log with `previous -> next` and caller, got:\n{captured}"
+    );
+
+    coord.shutdown().await;
+    coord2.shutdown().await;
+
+    // 24 GB VRAM permits dual slots (`can_add_supervisor_slot` true) and separate Ring/Code models.
+    let probe_24 = Arc::new(FixedVramProbe(Mutex::new(Some(VramSnapshot {
+        used_mb: 500,
+        total_mb: 24_576,
+    }))));
+    let reg_24 = ModelRegistry {
+        reasoning: Some(reasoning_entry.clone()),
+        code: Some(code_entry.clone()),
+        vision: None,
+        extra: Vec::new(),
+    };
+    assert!(sovereign_llm::can_add_supervisor_slot(
+        &[&reasoning_entry],
+        &code_entry,
+        Some(VramSnapshot {
+            used_mb: 5_991,
+            total_mb: 24_576,
+        }),
+        16_384,
+    ));
+    assert!(!sovereign_llm::can_add_supervisor_slot(
+        &[&reasoning_entry],
+        &code_entry,
+        Some(VramSnapshot {
+            used_mb: 5_991,
+            total_mb: 8192,
+        }),
+        16_384,
+    ));
+    let backend_24 = Arc::new(FakeSupervisorBackend::new());
+    let coord_24 = GpuCoordinator::new_with_vram(
+        reg_24,
+        Arc::clone(&backend_24) as Arc<dyn LlmBackend>,
+        16_384,
+        probe_24,
+    );
+    let r24 = coord_24
+        .complete(
+            ModelRole::Reasoning,
+            JobPriority::Interactive,
+            msg("ring 24"),
+            CompletionOptions {
+                caller: Some("ring:rr_24".to_owned()),
+                ..CompletionOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let c24 = coord_24
+        .complete(
+            ModelRole::Code,
+            JobPriority::Interactive,
+            msg("code 24"),
+            CompletionOptions {
+                caller: Some("code:cs_24".to_owned()),
+                ..CompletionOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r24.model, "qwen2.5-7b-instruct");
+    assert_eq!(c24.model, "qwen2.5-coder-7b");
+    coord_24.shutdown().await;
 }

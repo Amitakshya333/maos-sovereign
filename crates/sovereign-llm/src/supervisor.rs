@@ -1,10 +1,12 @@
 use crate::client::{CompletionOptions, CompletionResponse, OpenAiCompatClient, StreamChunk};
 use crate::config::{LlmRuntimeConfig, ModelEntry, ShaCacheStore};
 use crate::job::ChildProcessGuard;
+use crate::vram::{can_hold_dual_models, SystemVramProbe, VramProbe, VramSnapshot};
 use async_trait::async_trait;
 use reqwest::Client;
 use sovereign_types::{ChatMessage, ModelRole, Result, SovereignError};
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,10 +20,74 @@ pub struct ResidentModelInfo {
     pub role: ModelRole,
 }
 
+/// Log a model swap (`previous -> next`) with the initiating caller before stopping the previous instance.
+pub fn log_model_swap(previous_model: &str, next_model: &str, caller: Option<&str>) {
+    let caller_label = caller
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    tracing::info!(
+        previous_model = %previous_model,
+        next_model = %next_model,
+        caller = %caller_label,
+        "stopping resident llama-server before model swap: {} -> {} (caller={})",
+        previous_model,
+        next_model,
+        caller_label
+    );
+}
+
+fn append_swap_log_line(
+    log_path: &Path,
+    previous_model: &str,
+    next_model: &str,
+    caller: Option<&str>,
+) {
+    let caller_label = caller
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(
+            file,
+            "[supervisor] stopping resident llama-server before model swap: {previous_model} -> {next_model} (caller={caller_label})"
+        );
+    }
+}
+
+/// Decide whether `existing` live `llama-server` slots can stay resident alongside `next` under `vram`.
+pub fn can_add_supervisor_slot(
+    existing: &[&ModelEntry],
+    next: &ModelEntry,
+    vram: Option<VramSnapshot>,
+    code_context_window: u32,
+) -> bool {
+    if existing.is_empty() {
+        return true;
+    }
+    if existing.len() >= 2 {
+        return false;
+    }
+    can_hold_dual_models(vram, existing[0], next, code_context_window, true)
+}
+
 /// Abstract inference backend so the single-worker GPU queue can be tested without a GPU.
 #[async_trait]
 pub trait LlmBackend: Send + Sync {
     async fn ensure_loaded(&self, model: &ModelEntry) -> Result<()>;
+
+    async fn ensure_loaded_with_caller(
+        &self,
+        model: &ModelEntry,
+        _caller: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_loaded(model).await
+    }
 
     async fn complete(
         &self,
@@ -49,17 +115,22 @@ struct RunningServer {
     guard: ChildProcessGuard,
 }
 
-/// Manages at most one resident `llama-server` child process bound to a Windows JobObject.
+/// Manages up to two concurrent `llama-server` child processes (when VRAM fits) under Windows JobObjects.
 pub struct LlamaServerSupervisor {
     config: LlmRuntimeConfig,
     sha_cache: ShaCacheStore,
     client: OpenAiCompatClient,
     health_http: Client,
-    running: Arc<Mutex<Option<RunningServer>>>,
+    vram_probe: Arc<dyn VramProbe>,
+    slots: Arc<Mutex<Vec<RunningServer>>>,
 }
 
 impl LlamaServerSupervisor {
     pub fn new(config: LlmRuntimeConfig) -> Self {
+        Self::with_vram_probe(config, Arc::new(SystemVramProbe::default()))
+    }
+
+    pub fn with_vram_probe(config: LlmRuntimeConfig, vram_probe: Arc<dyn VramProbe>) -> Self {
         let sha_cache = ShaCacheStore::in_data_dir(&config.data_dir);
         let health_http = Client::builder()
             .no_proxy()
@@ -72,7 +143,8 @@ impl LlamaServerSupervisor {
             sha_cache,
             client: OpenAiCompatClient::new().with_cache_prompt(cache_prompt),
             health_http,
-            running: Arc::new(Mutex::new(None)),
+            vram_probe,
+            slots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -122,67 +194,59 @@ impl LlamaServerSupervisor {
         args
     }
 
-    fn verify_assets_sync(&self, model: &ModelEntry) -> Result<PathBuf> {
-        let bin = self.config.llama_server_bin.as_ref().ok_or_else(|| {
-            SovereignError::Unavailable(
-                "llama_server_bin is not configured in sovereign.toml".into(),
-            )
-        })?;
-        self.sha_cache
-            .verify_file(bin, None, self.config.llama_server_sha256.as_deref())?;
-        self.sha_cache
-            .verify_file(&model.model_path, model.size_bytes, model.sha256.as_deref())?;
-        if let Some(ref mmproj) = model.mmproj_path {
-            self.sha_cache.verify_file(
-                mmproj,
-                model.mmproj_size_bytes,
-                model.mmproj_sha256.as_deref(),
-            )?;
-        }
-        if let Some(ref draft) = self.config.draft_model_path {
-            self.sha_cache.verify_file(draft, None, None)?;
-        }
-        Ok(bin.clone())
-    }
+    async fn ensure_running(&self, model: &ModelEntry, caller: Option<&str>) -> Result<String> {
+        let mut guard = self.slots.lock().await;
+        guard.retain_mut(|slot| slot.guard.try_wait().ok().flatten().is_none());
 
-    async fn ensure_running(&self, model: &ModelEntry) -> Result<String> {
-        let mut guard = self.running.lock().await;
-        if let Some(ref mut active) = *guard {
-            if active.entry == *model {
-                let alive = active.guard.try_wait()?.is_none()
-                    && probe_health(&self.health_http, &active.base_url).await;
-                if alive {
-                    return Ok(active.base_url.clone());
-                }
+        if let Some(pos) = guard.iter().position(|slot| slot.entry == *model) {
+            let base_url = guard[pos].base_url.clone();
+            if probe_health(&self.health_http, &base_url).await {
+                let reused = guard.remove(pos);
+                guard.push(reused);
+                return Ok(base_url);
             }
-            tracing::info!(
-                previous_model = %active.entry.id,
-                next_model = %model.id,
-                "stopping resident llama-server before model swap"
-            );
-            active.guard.shutdown();
-            *guard = None;
+            let mut dead = guard.remove(pos);
+            dead.guard.shutdown();
+        }
+
+        let log_path = self.config.data_dir.join("llama-server.log");
+        if !guard.is_empty() {
+            let vram = self.vram_probe.snapshot().await;
+            loop {
+                let existing: Vec<&ModelEntry> = guard.iter().map(|s| &s.entry).collect();
+                if existing.is_empty()
+                    || can_add_supervisor_slot(
+                        &existing,
+                        model,
+                        vram,
+                        self.config.code_context_window,
+                    )
+                {
+                    if let Some(first) = existing.first() {
+                        tracing::info!(
+                            resident_model = %first.id,
+                            next_model = %model.id,
+                            caller = caller.unwrap_or("unknown"),
+                            "keeping resident llama-server and opening secondary slot on its own port: {} + {}",
+                            first.id,
+                            model.id
+                        );
+                    }
+                    break;
+                }
+                let mut prev = guard.remove(0);
+                log_model_swap(&prev.entry.id, &model.id, caller);
+                append_swap_log_line(&log_path, &prev.entry.id, &model.id, caller);
+                prev.guard.shutdown();
+            }
         }
 
         let bin = {
             let model_clone = model.clone();
-            let this_bin = self.config.llama_server_bin.clone();
-            let sha = self.config.llama_server_sha256.clone();
-            let cache = self.sha_cache.clone();
+            let sha_cache = self.sha_cache.clone();
             let cfg_clone = self.config.clone();
             tokio::task::spawn_blocking(move || {
-                let sup = LlamaServerSupervisor {
-                    config: LlmRuntimeConfig {
-                        llama_server_bin: this_bin,
-                        llama_server_sha256: sha,
-                        ..cfg_clone
-                    },
-                    sha_cache: cache,
-                    client: OpenAiCompatClient::new().with_cache_prompt(cfg_clone.cache_prompt),
-                    health_http: Client::new(),
-                    running: Arc::new(Mutex::new(None)),
-                };
-                sup.verify_assets_sync(&model_clone)
+                verify_model_assets_sync(&cfg_clone, &sha_cache, &model_clone)
             })
             .await
             .map_err(|e| SovereignError::Internal(format!("asset verify task failed: {e}")))??
@@ -190,7 +254,6 @@ impl LlamaServerSupervisor {
 
         let port = allocate_free_loopback_port()?;
         let args = self.build_llama_args(model, port);
-        let log_path = self.config.data_dir.join("llama-server.log");
         let child_guard = spawn_llama_process(&bin, &args, &log_path)?;
         let base_url = format!("http://127.0.0.1:{port}");
 
@@ -227,15 +290,46 @@ impl LlamaServerSupervisor {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        *guard = Some(running);
+        guard.push(running);
         Ok(base_url)
     }
+}
+
+fn verify_model_assets_sync(
+    config: &LlmRuntimeConfig,
+    sha_cache: &ShaCacheStore,
+    model: &ModelEntry,
+) -> Result<PathBuf> {
+    let bin = config.llama_server_bin.as_ref().ok_or_else(|| {
+        SovereignError::Unavailable("llama_server_bin is not configured in sovereign.toml".into())
+    })?;
+    sha_cache.verify_file(bin, None, config.llama_server_sha256.as_deref())?;
+    sha_cache.verify_file(&model.model_path, model.size_bytes, model.sha256.as_deref())?;
+    if let Some(ref mmproj) = model.mmproj_path {
+        sha_cache.verify_file(
+            mmproj,
+            model.mmproj_size_bytes,
+            model.mmproj_sha256.as_deref(),
+        )?;
+    }
+    if let Some(ref draft) = config.draft_model_path {
+        sha_cache.verify_file(draft, None, None)?;
+    }
+    Ok(bin.clone())
 }
 
 #[async_trait]
 impl LlmBackend for LlamaServerSupervisor {
     async fn ensure_loaded(&self, model: &ModelEntry) -> Result<()> {
-        let _ = self.ensure_running(model).await?;
+        self.ensure_loaded_with_caller(model, None).await
+    }
+
+    async fn ensure_loaded_with_caller(
+        &self,
+        model: &ModelEntry,
+        caller: Option<&str>,
+    ) -> Result<()> {
+        let _ = self.ensure_running(model, caller).await?;
         Ok(())
     }
 
@@ -245,7 +339,7 @@ impl LlmBackend for LlamaServerSupervisor {
         messages: &[ChatMessage],
         opts: &CompletionOptions,
     ) -> Result<CompletionResponse> {
-        let base_url = self.ensure_running(model).await?;
+        let base_url = self.ensure_running(model, opts.caller.as_deref()).await?;
         self.client
             .complete(&base_url, &model.id, messages, opts)
             .await
@@ -258,28 +352,24 @@ impl LlmBackend for LlamaServerSupervisor {
         opts: &CompletionOptions,
         tx: Option<mpsc::UnboundedSender<StreamChunk>>,
     ) -> Result<CompletionResponse> {
-        let base_url = self.ensure_running(model).await?;
+        let base_url = self.ensure_running(model, opts.caller.as_deref()).await?;
         self.client
             .stream_complete(&base_url, &model.id, messages, opts, tx)
             .await
     }
 
     async fn unload(&self) -> Result<()> {
-        let mut guard = self.running.lock().await;
-        if let Some(mut active) = guard.take() {
+        let mut guard = self.slots.lock().await;
+        for mut active in guard.drain(..) {
             active.guard.shutdown();
         }
         Ok(())
     }
 
     async fn resident_info(&self) -> Option<ResidentModelInfo> {
-        let mut guard = self.running.lock().await;
-        let active = guard.as_mut()?;
-        if active.guard.try_wait().ok().flatten().is_some() {
-            *guard = None;
-            return None;
-        }
-        Some(ResidentModelInfo {
+        let mut guard = self.slots.lock().await;
+        guard.retain_mut(|slot| slot.guard.try_wait().ok().flatten().is_none());
+        guard.last().map(|active| ResidentModelInfo {
             model_id: active.entry.id.clone(),
             role: active.entry.role,
         })

@@ -262,6 +262,9 @@ impl AgentLlm for RingRunLlmAdapter {
         mut opts: sovereign_llm::CompletionOptions,
         delta_tx: mpsc::UnboundedSender<String>,
     ) -> sovereign_types::Result<sovereign_llm::CompletionResponse> {
+        if opts.caller.is_none() {
+            opts.caller = Some(format!("ring:{}", self.run_id));
+        }
         let is_prose_call = opts.json_schema.is_none();
         if is_prose_call && self.enable_thinking {
             opts.enable_thinking = Some(true);

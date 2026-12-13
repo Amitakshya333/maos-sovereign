@@ -678,7 +678,10 @@ impl RingRuntime {
                 .stream_completion(
                     ModelRole::Reasoning,
                     vec![ChatMessage::new(ChatRole::User, prompt_msg)],
-                    CompletionOptions::default(),
+                    CompletionOptions {
+                        caller: Some("ring:routine".to_owned()),
+                        ..CompletionOptions::default()
+                    },
                     tx,
                 )
                 .await

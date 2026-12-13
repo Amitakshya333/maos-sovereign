@@ -610,6 +610,7 @@ pub async fn run_agent_loop(
             temperature: Some(0.2),
             tools: tool_defs.clone(),
             enable_thinking: Some(config.enable_thinking),
+            caller: Some(format!("chat:{}", config.persona.id)),
             ..CompletionOptions::default()
         };
         let budgeted_messages = fit_messages_to_budget(&messages, token_budget);

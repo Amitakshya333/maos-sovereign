@@ -106,6 +106,7 @@ where
             }),
             timeout_ms: None,
             enable_thinking: Some(false),
+            ..CompletionOptions::default()
         };
         let (tx, _rx) = mpsc::unbounded_channel();
         let resp = llm
@@ -1800,6 +1801,7 @@ pub async fn call_prose_with_layout(
         json_schema: None,
         timeout_ms: None,
         enable_thinking: None,
+        ..CompletionOptions::default()
     };
 
     let resp = llm

@@ -853,6 +853,7 @@ async fn live_discovery_draft_names_real_columns() {
                 json_schema: None,
                 timeout_ms: Some(600_000),
                 enable_thinking: Some(false),
+                ..CompletionOptions::default()
             },
         )
         .await

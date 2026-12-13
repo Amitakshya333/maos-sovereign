@@ -44,6 +44,7 @@ impl VisionClient for SovereignVisionClient {
         let opts = CompletionOptions {
             max_tokens: Some(self.max_tokens.max(MIN_VLM_OUTPUT_TOKENS)),
             temperature: Some(0.1),
+            caller: Some("vision".to_owned()),
             ..CompletionOptions::default()
         };
         let resp = self
