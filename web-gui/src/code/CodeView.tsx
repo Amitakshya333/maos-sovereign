@@ -123,15 +123,19 @@ function shortCodeModelLabel(id: string): string {
 }
 
 function formatArgsSummary(value: string | Record<string, unknown> | undefined): string | undefined {
-  if (typeof value === 'string') return value.trim() ? value : undefined;
+  if (typeof value === 'string') {
+    const clean = stripVerbatimPrefix(value);
+    return clean.trim() ? clean : undefined;
+  }
   if (!value || typeof value !== 'object') return undefined;
   const parts: string[] = [];
   const push = (v: unknown) => {
-    if (typeof v === 'string' && v) parts.push(v);
+    if (typeof v === 'string' && v) parts.push(stripVerbatimPrefix(v));
     else if (typeof v === 'number' || typeof v === 'boolean') parts.push(String(v));
     else if (Array.isArray(v) && v.length > 0) parts.push(v.map((x) => String(x)).join(' '));
   };
   push(value.path);
+  push(value.cwd);
   if (typeof value.start_line === 'number' && typeof value.end_line === 'number') {
     parts.push(`${value.start_line}-${value.end_line}`);
   }
@@ -141,7 +145,7 @@ function formatArgsSummary(value: string | Record<string, unknown> | undefined):
   push(value.command ?? value.cmd);
   if (parts.length === 0) {
     for (const [k, v] of Object.entries(value)) {
-      if (typeof v === 'string' && v) parts.push(`${k}: ${v}`);
+      if (typeof v === 'string' && v) parts.push(`${k}: ${stripVerbatimPrefix(v)}`);
       else if (typeof v === 'number' || typeof v === 'boolean') parts.push(`${k}: ${v}`);
     }
   }
@@ -149,14 +153,14 @@ function formatArgsSummary(value: string | Record<string, unknown> | undefined):
 }
 
 function previewSegments(preview: unknown): Array<{ label: string; value: string }> {
-  if (typeof preview === 'string') return preview ? [{ label: 'preview', value: preview }] : [];
+  if (typeof preview === 'string') return preview ? [{ label: 'preview', value: stripVerbatimPrefix(preview) }] : [];
   if (!preview || typeof preview !== 'object') return [];
   const obj = preview as Record<string, unknown>;
   const rows: Array<{ label: string; value: string }> = [];
   const seen = new Set<string>();
   const push = (label: string, value: unknown) => {
     seen.add(label);
-    if (typeof value === 'string' && value.trim()) rows.push({ label, value });
+    if (typeof value === 'string' && value.trim()) rows.push({ label, value: stripVerbatimPrefix(value) });
     else if (typeof value === 'number' || typeof value === 'boolean') {
       rows.push({ label, value: String(value) });
     } else if (Array.isArray(value) && value.length > 0) {

@@ -14,6 +14,7 @@ import {
 } from 'd3-force';
 import { ChevronRightIcon, SearchIcon } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
+import { useSession } from '../api/sessionStore';
 import {
   getVaultBacklinks,
   getVaultCalendar,
@@ -102,6 +103,7 @@ function VaultForceGraph({
 }) {
   const [view, setView] = useState<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
   const [nodePositions, setNodePositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [svgWidth, setSvgWidth] = useState<number>(GRAPH_VB_W);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const panRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
   const dragRef = useRef<{
@@ -187,6 +189,31 @@ function VaultForceGraph({
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, [layout.simNodes.length]);
+
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setSvgWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+      if (w > 0) setSvgWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [layout.simNodes.length]);
+
+  const isCompactSvg = svgWidth > 0 && svgWidth < 520;
+  const nodeScale = isCompactSvg ? Math.min(1.6, Math.max(1.4, 520 / svgWidth)) : 1;
+  // Keep rendered label font >= 10px even at 390px viewport (svgWidth ~ 334px => scale ~ 0.44).
+  const textScale = isCompactSvg
+    ? Math.max(nodeScale, 10.5 / (11 * (svgWidth / GRAPH_VB_W)))
+    : 1;
+  const compactFontSize = isCompactSvg ? Math.round(11 * textScale * 10) / 10 : undefined;
 
   const zoomBy = (factor: number) => {
     const cx = GRAPH_VB_W / 2;
@@ -312,14 +339,19 @@ function VaultForceGraph({
           const x = pos.x;
           const y = pos.y;
           const isSelected = node.id === activePath;
-          const r = 10 + Math.min(7, node.degree * 2);
+          const r = (10 + Math.min(7, node.degree * 2)) * nodeScale;
           const shortLabel = formatGraphNodeLabel(node);
-          const pillW = Math.max(64, shortLabel.length * 6.8 + 16);
-          const pillH = 20;
+          const pillW = Math.max(64 * textScale, shortLabel.length * (6.8 * textScale) + 16 * textScale);
+          const pillH = Math.round(20 * textScale);
+          const pillAscent = Math.round(14 * textScale);
+          const pillDescent = pillH - pillAscent;
+          const padX = 6 * textScale;
+          const labelGap = 8 * nodeScale;
+          const centerGap = 4 * nodeScale;
           const dx = x - GRAPH_VB_W / 2;
           const dy = y - GRAPH_VB_H / 2;
-          const rightFits = x + r + 8 + pillW <= GRAPH_VB_W - GRAPH_PAD_X;
-          const leftFits = x - (r + 8) - pillW >= GRAPH_PAD_X;
+          const rightFits = x + r + labelGap + pillW <= GRAPH_VB_W - GRAPH_PAD_X;
+          const leftFits = x - (r + labelGap) - pillW >= GRAPH_PAD_X;
           let placement: 'left' | 'right' | 'center';
           if (Math.abs(dx) < 24) {
             placement = 'center';
@@ -328,24 +360,34 @@ function VaultForceGraph({
           } else {
             placement = leftFits ? 'left' : rightFits ? 'right' : 'center';
           }
-          const lx = placement === 'right' ? r + 8 : placement === 'left' ? -(r + 8) : 0;
-          let ly = placement === 'center' ? (dy >= 0 ? r + 18 : -(r + 12)) : 4;
-          if (placement === 'center' && y + ly + 6 > GRAPH_VB_H - GRAPH_PAD_Y) ly = -(r + 12);
-          if (placement === 'center' && y + ly - 14 < GRAPH_PAD_Y) ly = r + 18;
+          const lx = placement === 'right' ? r + labelGap : placement === 'left' ? -(r + labelGap) : 0;
+          const belowLy = r + centerGap + pillAscent;
+          const aboveLy = -(r + centerGap + pillDescent);
+          let ly = placement === 'center' ? (dy >= 0 ? belowLy : aboveLy) : Math.round(4 * textScale);
+          if (placement === 'center' && y + ly + pillDescent > GRAPH_VB_H - GRAPH_PAD_Y) ly = aboveLy;
+          if (placement === 'center' && y + ly - pillAscent < GRAPH_PAD_Y) ly = belowLy;
           const anchor = placement === 'right' ? 'start' : placement === 'left' ? 'end' : 'middle';
           let rectX =
-            anchor === 'start' ? lx - 6 : anchor === 'end' ? lx - pillW + 6 : -pillW / 2;
+            anchor === 'start' ? lx - padX : anchor === 'end' ? lx - pillW + padX : -pillW / 2;
           if (x + rectX < GRAPH_PAD_X) rectX = GRAPH_PAD_X - x;
           if (x + rectX + pillW > GRAPH_VB_W - GRAPH_PAD_X) {
             rectX = GRAPH_VB_W - GRAPH_PAD_X - pillW - x;
           }
+          let rectY = ly - pillAscent;
+          if (y + rectY < GRAPH_PAD_Y) {
+            rectY = GRAPH_PAD_Y - y;
+            ly = rectY + pillAscent;
+          }
+          if (y + rectY + pillH > GRAPH_VB_H - GRAPH_PAD_Y) {
+            rectY = GRAPH_VB_H - GRAPH_PAD_Y - pillH - y;
+            ly = rectY + pillAscent;
+          }
           const textX =
             anchor === 'start'
-              ? rectX + 6
+              ? rectX + padX
               : anchor === 'end'
-                ? rectX + pillW - 6
+                ? rectX + pillW - padX
                 : rectX + pillW / 2;
-          const rectY = ly - 14;
 
           return (
             <g
@@ -382,13 +424,14 @@ function VaultForceGraph({
                     ? Math.min(rect.width / GRAPH_VB_W, rect.height / GRAPH_VB_H) || 1
                     : 1;
                 const factor = 1 / (scaleFit * view.k);
+                const clampPad = Math.max(16, Math.ceil(r));
                 const nextX = Math.max(
-                  GRAPH_PAD_X + 16,
-                  Math.min(GRAPH_VB_W - GRAPH_PAD_X - 16, drag.origX + dxClient * factor),
+                  GRAPH_PAD_X + clampPad,
+                  Math.min(GRAPH_VB_W - GRAPH_PAD_X - clampPad, drag.origX + dxClient * factor),
                 );
                 const nextY = Math.max(
-                  GRAPH_PAD_Y + 16,
-                  Math.min(GRAPH_VB_H - GRAPH_PAD_Y - 16, drag.origY + dyClient * factor),
+                  GRAPH_PAD_Y + clampPad,
+                  Math.min(GRAPH_VB_H - GRAPH_PAD_Y - clampPad, drag.origY + dyClient * factor),
                 );
                 setNodePositions((prev) => ({ ...prev, [node.id]: { x: nextX, y: nextY } }));
               }}
@@ -423,16 +466,22 @@ function VaultForceGraph({
               <title>{`${node.label} (${node.scope})`}</title>
               {isSelected && (
                 <circle
-                  r={r + 5}
+                  r={r + 5 * nodeScale}
                   fill="none"
                   stroke="var(--accent)"
-                  strokeWidth={1.5}
+                  strokeWidth={1.5 * nodeScale}
                   opacity={0.45}
                 />
               )}
               <circle r={r} className={`cw-graph-circle cw-scope-${node.kind}`} />
-              <rect x={rectX} y={rectY} width={pillW} height={pillH} rx={6} className="cw-graph-halo" />
-              <text x={textX} y={ly} textAnchor={anchor} className="cw-graph-label">
+              <rect x={rectX} y={rectY} width={pillW} height={pillH} rx={6 * textScale} className="cw-graph-halo" />
+              <text
+                x={textX}
+                y={ly}
+                textAnchor={anchor}
+                className="cw-graph-label"
+                style={compactFontSize ? { fontSize: `${compactFontSize}px` } : undefined}
+              >
                 {shortLabel}
               </text>
             </g>
@@ -445,6 +494,7 @@ function VaultForceGraph({
 }
 
 export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNote }) => {
+  const { token, authNeeded } = useSession();
   const [scopeFilter, setScopeFilter] = useState<string>('');
   const [sideTab, setSideTab] = useState<'notes' | 'calendar' | 'tags' | 'search'>('notes');
   const [centerMode, setCenterMode] = useState<'note' | 'graph'>('note');
@@ -513,8 +563,9 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
   }, [openNote]);
 
   useEffect(() => {
+    if (authNeeded || !token) return;
     void loadVaultWorkspace(scopeFilter, calendarMonth);
-  }, [scopeFilter, calendarMonth, loadVaultWorkspace]);
+  }, [authNeeded, token, scopeFilter, calendarMonth, loadVaultWorkspace]);
 
   const runSearch = useCallback(
     async (q: string) => {
