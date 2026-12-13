@@ -95,6 +95,37 @@ export interface ChatThreadMessage {
   meta?: string;
 }
 
+export interface ChatSessionSummary {
+  id: string;
+  bot_id: string;
+  title: string;
+  pinned: boolean;
+  archived: boolean;
+  owner_user_id?: string;
+  created_at?: string;
+  updated_at: string;
+  message_count?: number;
+  preview?: string;
+}
+
+export interface PersistedChatMessage {
+  id: string;
+  sender: string;
+  bot_id: string;
+  text: string;
+  created_at: string;
+  attachments?: string[];
+  thinking?: string;
+  tool_calls?: Array<{ id: string; name: string; arguments: unknown }>;
+  approvals?: ApprovalItem[];
+  artifacts?: ArtifactItem[];
+  meta?: unknown;
+}
+
+export interface ChatSessionDetail extends ChatSessionSummary {
+  messages: PersistedChatMessage[];
+}
+
 export interface LiveSessionRun {
   id: string;
   botId: string;

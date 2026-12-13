@@ -73,7 +73,8 @@ function loadStoredThreads(): Record<string, StoredChatMessage[]> {
     const out: Record<string, StoredChatMessage[]> = {};
     for (const [botId, list] of Object.entries(parsed)) {
       if (!Array.isArray(list)) continue;
-      out[botId] = list
+      const sessionId = window.localStorage.getItem(chatSessionStorageKey(botId)) ?? botId;
+      out[sessionId] = list
         .filter((m) => m && typeof m.id === 'string' && typeof m.text === 'string')
         .slice(-60)
         .map((m) => ({ ...m, streaming: false }));
@@ -149,9 +150,11 @@ interface SessionContextValue {
       model_id?: string | null;
       enable_thinking?: boolean;
       session_id?: string;
+      thread_key?: string;
+      temporary?: boolean;
       history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   stopChatRun: () => void;
   decideApproval: (aprId: string, allow: boolean) => Promise<void>;
 
@@ -209,8 +212,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => {
     try {
       const bounded: Record<string, StoredChatMessage[]> = {};
-      for (const [botId, list] of Object.entries(threads)) {
-        bounded[botId] = list.slice(-60).map((m) => ({ ...m, streaming: false }));
+      for (const [threadKey, list] of Object.entries(threads)) {
+        if (threadKey.startsWith('tmp:')) continue;
+        bounded[threadKey] = list.slice(-60).map((m) => ({ ...m, streaming: false }));
       }
       window.localStorage.setItem(CHAT_THREADS_STORAGE_KEY, JSON.stringify(bounded));
     } catch {
@@ -597,18 +601,21 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         model_id?: string | null;
         enable_thinking?: boolean;
         session_id?: string;
+        thread_key?: string;
+        temporary?: boolean;
         history?: Array<{ role: 'user' | 'assistant'; content: string }>;
       },
     ) => {
       const prompt = rawPrompt.trim();
-      if (!prompt || chatSending) return;
+      if (!prompt || chatSending) return false;
 
       const now = Date.now();
       const runId = `run_${now}`;
       const userMsgId = `u_${now}`;
       const botMsgId = `b_${now}`;
-      const chatSessionId = getOrCreateChatSessionId(botId);
-      const chatHistory = buildChatHistory(threadsRef.current[botId]);
+      const threadKey = modelOptions?.thread_key ?? botId;
+      const chatSessionId = modelOptions?.session_id ?? getOrCreateChatSessionId(botId);
+      const chatHistory = buildChatHistory(threadsRef.current[threadKey]);
 
       const userMsg: StoredChatMessage = {
         id: userMsgId,
@@ -634,7 +641,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       setThreads((prev) => ({
         ...prev,
-        [botId]: [...(prev[botId] ?? []), userMsg, botMsg],
+        [threadKey]: [...(prev[threadKey] ?? []), userMsg, botMsg],
       }));
 
       upsertRun(runId, () => ({
@@ -652,9 +659,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setChatSending(true);
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      let streamOpened = false;
+      let immediateFailure = false;
 
       const finalizePendingApprovals = (fallback: 'denied' | 'expired') => {
-        updateBotMessage(botId, botMsgId, (m) => ({
+        updateBotMessage(threadKey, botMsgId, (m) => ({
           ...m,
           approvals: m.approvals.map((a) => (a.decision ? a : { ...a, decision: fallback, submitting: false })),
         }));
@@ -666,21 +675,24 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           prompt,
           attached,
           {
+            onOpen: () => {
+              streamOpened = true;
+            },
             onThinking: (delta) => {
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 thinking: (m.thinking ?? '') + delta,
               }));
             },
             onToken: (delta) => {
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 text: m.text + delta,
               }));
             },
             onToolCall: (tc) => {
               pushSseEvent('tool_call', `${tc.name} (${tc.id})`);
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 toolCalls: [...m.toolCalls, tc],
               }));
@@ -701,7 +713,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             },
             onApprovalRequired: (req) => {
               pushSseEvent('approval_required', `${req.tool} (risk:${req.risk})`);
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 approvals: [...m.approvals, { ...req }],
               }));
@@ -727,7 +739,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             },
             onArtifact: (art) => {
               pushSseEvent('artifact', `${art.id} (${art.path})`);
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 artifacts: [...m.artifacts, art],
               }));
@@ -752,7 +764,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               if (meta.model_used) parts.push(meta.model_used);
               if (typeof meta.audit_seq === 'number') parts.push(`Audit #${meta.audit_seq}`);
               pushSseEvent('chat_done', parts.join(' ') || 'completed');
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 streaming: false,
                 text: m.text || meta.summary || '(completed)',
@@ -786,11 +798,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               );
             },
             onError: (err) => {
+              if (!streamOpened) immediateFailure = true;
               if (err.code === 'http_401') {
                 markAuthRequired('Session token rejected by daemon (HTTP 401).');
               }
               pushSseEvent('chat_error', `${err.code ?? 'error'}: ${err.message}`);
-              updateBotMessage(botId, botMsgId, (m) => ({
+              updateBotMessage(threadKey, botMsgId, (m) => ({
                 ...m,
                 sender: 'error',
                 streaming: false,
@@ -832,10 +845,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         );
       } catch (err) {
         const aborted = err instanceof DOMException && err.name === 'AbortError';
+        if (!streamOpened && !aborted) immediateFailure = true;
         const msg = aborted ? 'Cancelled by operator.' : extractErrMsg(err);
         pushSseEvent(aborted ? 'chat_cancelled' : 'chat_error', msg);
         finalizePendingApprovals(aborted ? 'denied' : 'expired');
-        updateBotMessage(botId, botMsgId, (m) => ({
+        updateBotMessage(threadKey, botMsgId, (m) => ({
           ...m,
           streaming: false,
           ...(aborted
@@ -878,6 +892,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void refreshCore();
         void refreshTelemetry();
       }
+      return !immediateFailure;
     },
     [chatSending, markAuthRequired, pushSseEvent, refreshCore, refreshTelemetry, updateBotMessage, upsertRun],
   );

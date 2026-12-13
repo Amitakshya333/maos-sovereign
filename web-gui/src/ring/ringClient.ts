@@ -170,19 +170,55 @@ export async function decideRingApproval(
   });
 }
 
-export async function listThreads(limit = 50): Promise<RingThreadSummary[]> {
+export async function listThreadsFiltered(opts?: {
+  limit?: number;
+  q?: string;
+  archived?: 'false' | 'true' | 'all';
+}): Promise<RingThreadSummary[]> {
+  const qs = new URLSearchParams();
+  qs.set('limit', String(opts?.limit ?? 50));
+  if (opts?.q && opts.q.trim()) qs.set('q', opts.q.trim());
+  if (opts?.archived) qs.set('archived', opts.archived);
   try {
-    const data = await apiJson<{ threads: RingThreadSummary[] }>(`/api/ring/threads?limit=${limit}`);
+    const data = await apiJson<{ threads: RingThreadSummary[] }>(`/api/ring/threads?${qs.toString()}`);
     return data.threads ?? [];
   } catch (err) {
-    // Fallback cleanly when connected to a v1 daemon without /api/ring/threads.
+    // Fallback cleanly when connected to a daemon without /api/ring/threads.
     if (err instanceof RingApiError && err.status === 404) return [];
     throw err;
   }
 }
 
+export async function listThreads(limit = 50): Promise<RingThreadSummary[]> {
+  return listThreadsFiltered({ limit });
+}
+
 export async function getThreadDetail(thread_id: string): Promise<RingThreadDetail> {
   return apiJson<RingThreadDetail>(`/api/ring/threads/${encodeURIComponent(thread_id)}`);
+}
+
+export async function patchThread(
+  thread_id: string,
+  body: { title?: string; pinned?: boolean; archived?: boolean },
+): Promise<RingThreadSummary> {
+  const data = await apiJson<{ thread: RingThreadSummary }>(
+    `/api/ring/threads/${encodeURIComponent(thread_id)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+  return data.thread;
+}
+
+export async function deleteThread(
+  thread_id: string,
+): Promise<{ deleted: boolean; thread_id: string }> {
+  return apiJson<{ deleted: boolean; thread_id: string }>(
+    `/api/ring/threads/${encodeURIComponent(thread_id)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export async function queryTelemetry(params?: {
@@ -209,7 +245,11 @@ export async function recordTelemetry(input: InsertTelemetryInput): Promise<Tele
   const data = await apiJson<{ item: TelemetryEntry }>('/api/ring/telemetry', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
+    body: JSON.stringify({
+      ...input,
+      tags: input.tags ?? '',
+      raw_json: input.raw_json ?? '{}',
+    }),
   });
   return data.item;
 }

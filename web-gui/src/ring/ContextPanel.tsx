@@ -22,6 +22,7 @@ export interface ContextPanelProps {
   undoOutcomes: UndoOutcome[];
   routines: RoutineRow[];
   contacts: RingContact[];
+  previewingVpath?: string;
   onPreviewFile: (item: { name: string; id?: string; vpath?: string }) => void;
   onDownloadArtifact: (id: string, name: string) => void;
   onRevealPath: (path: string) => void;
@@ -38,6 +39,7 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
   journals,
   undoOutcomes,
   routines,
+  previewingVpath,
   onPreviewFile,
   onDownloadArtifact,
   onRevealPath,
@@ -187,7 +189,8 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
                 <div className="cw-ctx-file-actions">
                   <button
                     type="button"
-                    className="cw-mini-btn"
+                    className={`cw-mini-btn${previewingVpath && previewingVpath === f.vpath ? ' active' : ''}`}
+                    aria-pressed={Boolean(previewingVpath && previewingVpath === f.vpath)}
                     onClick={() =>
                       onPreviewFile({
                         name: f.name,

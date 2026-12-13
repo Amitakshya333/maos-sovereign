@@ -37,7 +37,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/runs/{run_id}/resume", post(post_resume))
         .route("/runs/{run_id}/steer", post(post_steer))
         .route("/threads", get(get_threads))
-        .route("/threads/{thread_id}", get(get_thread_detail))
+        .route(
+            "/threads/{thread_id}",
+            get(get_thread_detail)
+                .patch(patch_thread_route)
+                .delete(delete_thread_route),
+        )
         .route("/threads/{thread_id}/files", get(get_thread_files))
         .route("/files", get(get_ring_files))
         .route("/telemetry", get(get_telemetry).post(post_telemetry))
@@ -597,6 +602,20 @@ async fn post_steer(
 #[derive(Debug, Deserialize, Default)]
 struct ThreadsQuery {
     limit: Option<usize>,
+    q: Option<String>,
+    archived: Option<String>,
+}
+
+fn parse_archived_filter(raw: Option<&str>) -> Result<Option<bool>, Response> {
+    let normalized = raw.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "false" => Ok(Some(false)),
+        "true" => Ok(Some(true)),
+        "all" => Ok(None),
+        other => Err(ring_err_response(RingError::invalid_input(format!(
+            "invalid archived filter '{other}' (expected true, false, or all)"
+        )))),
+    }
 }
 
 async fn get_threads(
@@ -609,8 +628,15 @@ async fn get_threads(
         Err(resp) => return *resp,
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let archived = match parse_archived_filter(query.archived.as_deref()) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     let user_id = caller.user_id.clone();
-    match ring.store.list_threads(&user_id, limit) {
+    match ring
+        .store
+        .list_threads_filtered(&user_id, limit, query.q.as_deref(), archived)
+    {
         Ok(threads) => Json(json!({ "threads": threads })).into_response(),
         Err(e) => ring_err_response(e),
     }
@@ -639,6 +665,79 @@ async fn get_thread_detail(
             "thread_not_found",
             format!("thread '{thread_id}' not found"),
         )),
+        Err(e) => ring_err_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PatchThreadBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    archived: Option<bool>,
+}
+
+async fn patch_thread_route(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(thread_id): AxumPath<String>,
+    payload: std::result::Result<Json<PatchThreadBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(rej) => return ring_err_response(RingError::invalid_input(rej.body_text())),
+    };
+    let user_id = caller.user_id.clone();
+    match ring.store.patch_thread(
+        &user_id,
+        &thread_id,
+        body.title.as_deref(),
+        body.pinned,
+        body.archived,
+    ) {
+        Ok(Some(thread)) => Json(json!({ "thread": thread })).into_response(),
+        Ok(None) => match ring.store.get_thread_owner(&thread_id) {
+            Ok(Some(owner)) if owner != user_id => {
+                ring_err_response(RingError::policy_denied("thread belongs to another user"))
+            }
+            Ok(_) => ring_err_response(RingError::not_found(
+                "thread_not_found",
+                format!("thread '{thread_id}' not found"),
+            )),
+            Err(e) => ring_err_response(e),
+        },
+        Err(e) => ring_err_response(e),
+    }
+}
+
+async fn delete_thread_route(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let user_id = caller.user_id.clone();
+    match ring.store.delete_thread(&user_id, &thread_id) {
+        Ok(true) => Json(json!({ "deleted": true, "id": thread_id })).into_response(),
+        Ok(false) => match ring.store.get_thread_owner(&thread_id) {
+            Ok(Some(owner)) if owner != user_id => {
+                ring_err_response(RingError::policy_denied("thread belongs to another user"))
+            }
+            Ok(_) => ring_err_response(RingError::not_found(
+                "thread_not_found",
+                format!("thread '{thread_id}' not found"),
+            )),
+            Err(e) => ring_err_response(e),
+        },
         Err(e) => ring_err_response(e),
     }
 }
