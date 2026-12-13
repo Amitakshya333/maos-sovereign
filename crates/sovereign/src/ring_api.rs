@@ -822,9 +822,9 @@ async fn get_ring_files(
             .unwrap_or(&artifact.id)
             .to_owned();
         let kind = serde_json::to_value(&artifact.kind)
-            .and_then(|v| match v {
-                Value::String(s) => Ok(s),
-                other => Ok(other.to_string()),
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => other.to_string(),
             })
             .unwrap_or_else(|_| "file".to_owned());
         files.push(json!({

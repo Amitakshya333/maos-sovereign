@@ -935,7 +935,7 @@ fn w1_persona(id: &str, name: &str) -> RingBotPersona {
         id: id.to_owned(),
         name: name.to_owned(),
         description: format!("{name} test persona."),
-        system_prompt: format!("You are {name}.").into(),
+        system_prompt: format!("You are {name}."),
         ring_tools: vec!["kb_search".into()],
         ..Default::default()
     }
@@ -1503,8 +1503,10 @@ async fn fix2_p2_delegation_handoff_reads_parent_artifact() {
     );
 
     let start = req("Review the weekly operations brief", None, AutoApprove::None);
-    let mut parent_state = sovereign_agent::ring::RunState::default();
-    parent_state.run_artifacts = vec![artifact.id.clone()];
+    let mut parent_state = sovereign_agent::ring::RunState {
+        run_artifacts: vec![artifact.id.clone()],
+        ..Default::default()
+    };
     let mut parent_schema_ctx = SchemaCtx::new();
     let spec = format!("artifact:/{}", artifact.id);
     let store = env.store();

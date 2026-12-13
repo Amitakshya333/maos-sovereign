@@ -1192,14 +1192,14 @@ struct PutBriefBody {
     sections: Vec<SavedBriefSection>,
 }
 
-fn validate_ymd_date(raw: &str) -> Result<String, Response> {
+fn validate_ymd_date(raw: &str) -> Result<String, Box<Response>> {
     let trimmed = raw.trim();
     let b = trimmed.as_bytes();
     let invalid = || {
-        api_error(
+        Box::new(api_error(
             StatusCode::BAD_REQUEST,
             format!("invalid_date: '{trimmed}' must match YYYY-MM-DD"),
-        )
+        ))
     };
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return Err(invalid());
@@ -1255,7 +1255,7 @@ async fn inbox_brief(
     let raw_date = clean_opt(&query.date).unwrap_or_else(local_today_ymd);
     let date = match validate_ymd_date(&raw_date) {
         Ok(d) => d,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let key = format!("{}|{date}", caller.user_id);
     if let Ok(cached) = state.brief_cache.lock() {
@@ -1307,14 +1307,14 @@ async fn inbox_brief_put(
     let query_date = match clean_opt(&query.date) {
         Some(raw) => match validate_ymd_date(&raw) {
             Ok(d) => Some(d),
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         },
         None => None,
     };
     let body_date = match clean_opt(&body.date) {
         Some(raw) => match validate_ymd_date(&raw) {
             Ok(d) => Some(d),
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         },
         None => None,
     };
