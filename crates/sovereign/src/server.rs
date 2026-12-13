@@ -195,16 +195,58 @@ fn chat_history_from_detail(detail: &ChatSessionDetail) -> Vec<sovereign_types::
     out
 }
 
+fn quarantine_corrupt_sessions_file(path: &Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut backup_os = path.as_os_str().to_os_string();
+    backup_os.push(format!(".corrupt-{ts}"));
+    let mut backup = PathBuf::from(backup_os);
+    if backup.exists() {
+        let mut alt_os = path.as_os_str().to_os_string();
+        alt_os.push(format!(".corrupt-{ts}-{}", uuid::Uuid::new_v4().simple()));
+        backup = PathBuf::from(alt_os);
+    }
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            tracing::warn!(
+                "chat sessions: quarantined corrupt '{}' to '{}'",
+                path.display(),
+                backup.display()
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                "chat sessions: failed to quarantine corrupt '{}' to '{}': {e}",
+                path.display(),
+                backup.display()
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ChatSessionStore {
     sessions: Mutex<HashMap<String, ChatSessionEntry>>,
+    write_lock: Mutex<()>,
     persist_path: Option<PathBuf>,
+}
+
+struct RecordedUserTurn<'a> {
+    session_id: &'a str,
+    owner_user_id: &'a str,
+    bot_id: &'a str,
+    seed_history: &'a [sovereign_types::ChatMessage],
+    user_text: &'a str,
+    attachments: &'a [String],
 }
 
 impl ChatSessionStore {
     fn open_or_memory(persist_path: Option<PathBuf>) -> Self {
         let mut store = Self {
             sessions: Mutex::new(HashMap::new()),
+            write_lock: Mutex::new(()),
             persist_path,
         };
         store.load_from_disk();
@@ -218,6 +260,11 @@ impl ChatSessionStore {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!("chat sessions: unreadable UTF-8 '{}': {e}", path.display());
+                quarantine_corrupt_sessions_file(&path);
+                return;
+            }
             Err(e) => {
                 tracing::warn!("chat sessions: cannot read '{}': {e}", path.display());
                 return;
@@ -231,12 +278,19 @@ impl ChatSessionStore {
             }
             Err(e) => {
                 tracing::warn!("chat sessions: corrupt '{}': {e}", path.display());
+                quarantine_corrupt_sessions_file(&path);
             }
         }
     }
 
+    // shortcut: O(total history) full-file rewrite serialized by write_lock; move to SQLite later.
     fn persist(&self) {
         let Some(path) = self.persist_path.clone() else {
+            return;
+        };
+        // Acquire write_lock before snapshotting sessions so concurrent writers
+        // never overwrite a newer snapshot with an older one.
+        let Ok(_write_guard) = self.write_lock.lock() else {
             return;
         };
         let snapshot = match self.sessions.lock() {
@@ -253,8 +307,15 @@ impl ChatSessionStore {
                 return;
             }
         };
-        // Atomic write: temp file + rename, never a half-written sessions file.
-        let tmp = path.with_extension("json.tmp");
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        // Atomic write: unique temp file + rename under write_lock, never a half-written sessions file.
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+        let tmp = PathBuf::from(tmp_os);
         if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
             tracing::warn!("chat sessions: cannot persist '{}': {e}", path.display());
             let _ = std::fs::remove_file(&tmp);
@@ -263,13 +324,6 @@ impl ChatSessionStore {
 
     fn is_persistent(&self) -> bool {
         self.persist_path.is_some()
-    }
-
-    fn entry_owner(&self, session_id: &str) -> Option<String> {        self.sessions
-            .lock()
-            .ok()?
-            .get(session_id)
-            .map(|e| e.detail.owner_user_id.clone())
     }
 
     fn load_for_caller(
@@ -293,43 +347,38 @@ impl ChatSessionStore {
 
     fn record_user_and_assistant(
         &self,
-        session_id: &str,
-        owner_user_id: &str,
-        bot_id: &str,
-        seed_history: &[sovereign_types::ChatMessage],
-        user_text: &str,
-        attachments: &[String],
+        turn: RecordedUserTurn<'_>,
         assistant: RecordedAssistant,
     ) {
         let now = sovereign_agent::ring::now_utc_rfc3339();
         if let Ok(mut guard) = self.sessions.lock() {
             let entry = guard
-                .entry(session_id.to_owned())
+                .entry(turn.session_id.to_owned())
                 .or_insert_with(|| ChatSessionEntry {
                     detail: ChatSessionDetail {
-                        id: session_id.to_owned(),
-                        owner_user_id: owner_user_id.to_owned(),
-                        bot_id: bot_id.to_owned(),
-                        title: derive_chat_title(user_text),
+                        id: turn.session_id.to_owned(),
+                        owner_user_id: turn.owner_user_id.to_owned(),
+                        bot_id: turn.bot_id.to_owned(),
+                        title: derive_chat_title(turn.user_text),
                         pinned: false,
                         archived: false,
                         created_at: now.clone(),
                         updated_at: now.clone(),
                         messages: Vec::new(),
                     },
-                    history: seed_history.to_vec(),
+                    history: turn.seed_history.to_vec(),
                 });
-            if entry.detail.bot_id != bot_id {
-                entry.detail.bot_id = bot_id.to_owned();
-                entry.history = seed_history.to_vec();
+            if entry.detail.bot_id != turn.bot_id {
+                entry.detail.bot_id = turn.bot_id.to_owned();
+                entry.history = turn.seed_history.to_vec();
             }
             entry.detail.messages.push(PersistedChatMessage {
                 id: new_message_id(),
                 sender: "user".to_owned(),
-                bot_id: bot_id.to_owned(),
-                text: user_text.to_owned(),
+                bot_id: turn.bot_id.to_owned(),
+                text: turn.user_text.to_owned(),
                 thinking: None,
-                attachments: attachments.to_vec(),
+                attachments: turn.attachments.to_vec(),
                 tool_calls: Vec::new(),
                 artifacts: Vec::new(),
                 meta: None,
@@ -338,7 +387,7 @@ impl ChatSessionStore {
             entry.detail.messages.push(PersistedChatMessage {
                 id: new_message_id(),
                 sender: assistant.sender,
-                bot_id: bot_id.to_owned(),
+                bot_id: turn.bot_id.to_owned(),
                 text: assistant.text,
                 thinking: assistant.thinking,
                 attachments: Vec::new(),
@@ -353,7 +402,7 @@ impl ChatSessionStore {
             }
             entry.history.push(sovereign_types::ChatMessage::new(
                 sovereign_types::ChatRole::User,
-                user_text,
+                turn.user_text,
             ));
             if assistant.for_history {
                 entry.history.push(sovereign_types::ChatMessage::new(
@@ -435,31 +484,34 @@ impl ChatSessionStore {
     fn patch_session(
         &self,
         session_id: &str,
-        title: Option<&str>,
-        pinned: Option<bool>,
-        archived: Option<bool>,
-        truncate_to_count: Option<usize>,
+        user_id: &str,
+        is_admin: bool,
+        patch: &PatchChatSessionBody,
     ) -> Result<Option<ChatSessionDetail>, String> {
-        if let Some(t) = title {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|e| format!("store lock failed: {e}"))?;
+        let Some(entry) = guard.get_mut(session_id) else {
+            return Ok(None);
+        };
+        if entry.detail.owner_user_id != user_id && !is_admin {
+            return Ok(None);
+        }
+        if let Some(ref t) = patch.title {
             let trimmed = t.trim();
             if trimmed.is_empty() || trimmed.chars().count() > 120 {
                 return Err("session title must be 1..=120 chars".to_owned());
             }
+            entry.detail.title = trimmed.to_owned();
         }
-        let mut guard = self.sessions.lock().map_err(|e| format!("store lock failed: {e}"))?;
-        let Some(entry) = guard.get_mut(session_id) else {
-            return Ok(None);
-        };
-        if let Some(t) = title {
-            entry.detail.title = t.trim().to_owned();
-        }
-        if let Some(p) = pinned {
+        if let Some(p) = patch.pinned {
             entry.detail.pinned = p;
         }
-        if let Some(a) = archived {
+        if let Some(a) = patch.archived {
             entry.detail.archived = a;
         }
-        if let Some(count) = truncate_to_count {
+        if let Some(count) = patch.truncate_to_count {
             // Keep the most recent `count` display messages.
             if entry.detail.messages.len() > count {
                 let excess = entry.detail.messages.len() - count;
@@ -474,9 +526,14 @@ impl ChatSessionStore {
         Ok(Some(detail))
     }
 
-    fn delete_session(&self, session_id: &str) -> bool {
+    fn delete_session(&self, session_id: &str, user_id: &str, is_admin: bool) -> bool {
         let removed = match self.sessions.lock() {
-            Ok(mut guard) => guard.remove(session_id).is_some(),
+            Ok(mut guard) => match guard.get(session_id) {
+                Some(entry) if entry.detail.owner_user_id == user_id || is_admin => {
+                    guard.remove(session_id).is_some()
+                }
+                _ => false,
+            },
             Err(_) => false,
         };
         if removed {
@@ -1948,12 +2005,14 @@ async fn post_chat(
                             }
                         };
                         chat_sessions.record_user_and_assistant(
-                            &sid_persist,
-                            &owner_uid,
-                            &bot_owned,
-                            &seed,
-                            &user_msg,
-                            &user_attachments,
+                            RecordedUserTurn {
+                                session_id: &sid_persist,
+                                owner_user_id: &owner_uid,
+                                bot_id: &bot_owned,
+                                seed_history: &seed,
+                                user_text: &user_msg,
+                                attachments: &user_attachments,
+                            },
                             RecordedAssistant {
                                 sender: "bot".to_owned(),
                                 text: assistant_final.to_owned(),
@@ -1971,12 +2030,14 @@ async fn post_chat(
                     }
                     AgentEvent::Error { code, message } => {
                         chat_sessions.record_user_and_assistant(
-                            &sid_persist,
-                            &owner_uid,
-                            &bot_owned,
-                            &seed,
-                            &user_msg,
-                            &user_attachments,
+                            RecordedUserTurn {
+                                session_id: &sid_persist,
+                                owner_user_id: &owner_uid,
+                                bot_id: &bot_owned,
+                                seed_history: &seed,
+                                user_text: &user_msg,
+                                attachments: &user_attachments,
+                            },
                             RecordedAssistant {
                                 sender: "error".to_owned(),
                                 text: message.clone(),
@@ -2029,15 +2090,14 @@ struct ChatSessionsQuery {
     archived: Option<String>,
 }
 
-fn parse_session_archived(raw: Option<&str>) -> Result<Option<bool>, Response> {
+fn parse_session_archived(raw: Option<&str>) -> Result<Option<bool>, String> {
     let normalized = raw.map(str::trim).unwrap_or("").to_ascii_lowercase();
     match normalized.as_str() {
         "" | "false" => Ok(Some(false)),
         "true" => Ok(Some(true)),
         "all" => Ok(None),
-        other => Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!("invalid archived filter '{other}' (expected true, false, or all)"),
+        other => Err(format!(
+            "invalid archived filter '{other}' (expected true, false, or all)"
         )),
     }
 }
@@ -2049,7 +2109,7 @@ async fn get_chat_sessions(
 ) -> Response {
     let archived = match parse_session_archived(query.archived.as_deref()) {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
     let sessions = state.chat_sessions.list_for_caller(
         &caller.user_id,
@@ -2066,25 +2126,15 @@ async fn get_chat_session(
     Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.chat_sessions.entry_owner(&id) {
+    match state
+        .chat_sessions
+        .get_for_caller(&id, &caller.user_id, caller.is_admin())
+    {
+        Some(detail) => Json(serde_json::json!({ "session": detail })).into_response(),
         None => api_error(
             StatusCode::NOT_FOUND,
             format!("not_found: chat session '{id}' not found"),
         ),
-        Some(owner) if owner != caller.user_id && !caller.is_admin() => api_error(
-            StatusCode::FORBIDDEN,
-            format!("forbidden: chat session '{id}' belongs to another user"),
-        ),
-        _ => match state
-            .chat_sessions
-            .get_for_caller(&id, &caller.user_id, caller.is_admin())
-        {
-            Some(detail) => Json(serde_json::json!({ "session": detail })).into_response(),
-            None => api_error(
-                StatusCode::NOT_FOUND,
-                format!("not_found: chat session '{id}' not found"),
-            ),
-        },
     }
 }
 
@@ -2106,28 +2156,10 @@ async fn patch_chat_session(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<PatchChatSessionBody>,
 ) -> Response {
-    match state.chat_sessions.entry_owner(&id) {
-        None => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                format!("not_found: chat session '{id}' not found"),
-            );
-        }
-        Some(owner) if owner != caller.user_id && !caller.is_admin() => {
-            return api_error(
-                StatusCode::FORBIDDEN,
-                format!("forbidden: chat session '{id}' belongs to another user"),
-            );
-        }
-        _ => {}
-    }
-    match state.chat_sessions.patch_session(
-        &id,
-        body.title.as_deref(),
-        body.pinned,
-        body.archived,
-        body.truncate_to_count,
-    ) {
+    match state
+        .chat_sessions
+        .patch_session(&id, &caller.user_id, caller.is_admin(), &body)
+    {
         Ok(Some(detail)) => Json(serde_json::json!({ "session": detail })).into_response(),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
@@ -2142,22 +2174,10 @@ async fn delete_chat_session(
     Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.chat_sessions.entry_owner(&id) {
-        None => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                format!("not_found: chat session '{id}' not found"),
-            );
-        }
-        Some(owner) if owner != caller.user_id && !caller.is_admin() => {
-            return api_error(
-                StatusCode::FORBIDDEN,
-                format!("forbidden: chat session '{id}' belongs to another user"),
-            );
-        }
-        _ => {}
-    }
-    if state.chat_sessions.delete_session(&id) {
+    if state
+        .chat_sessions
+        .delete_session(&id, &caller.user_id, caller.is_admin())
+    {
         Json(serde_json::json!({ "deleted": true, "id": id })).into_response()
     } else {
         api_error(

@@ -2970,7 +2970,7 @@ impl RingStore {
         }
         sql.push_str(" ORDER BY t.pinned DESC, t.updated_at DESC, t.rowid DESC LIMIT ?");
         let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-        let archived_i: Option<i64> = archived.map(|b| i64::from(b));
+        let archived_i: Option<i64> = archived.map(i64::from);
         let rows = match (&like, archived_i) {
             (Some(pat), Some(a)) => stmt
                 .query_map(params![user_id, a, pat, pat, pat, pat, cap], row_to_thread_summary),
@@ -3036,6 +3036,22 @@ impl RingStore {
         pinned: Option<bool>,
         archived: Option<bool>,
     ) -> RingResult<Option<RingThreadSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        match owner {
+            Some(ref o) if o == user_id => {}
+            _ => return Ok(None),
+        }
         let trimmed_title: Option<String> = match title {
             Some(t) => {
                 let trimmed = t.trim();
@@ -3048,22 +3064,6 @@ impl RingStore {
             }
             None => None,
         };
-        let conn = self.lock()?;
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        match owner {
-            None => return Ok(None),
-            Some(ref o) if o != user_id => {
-                return Err(RingError::policy_denied("thread belongs to another user"));
-            }
-            _ => {}
-        }
         if trimmed_title.is_none() && pinned.is_none() && archived.is_none() {
             return Err(RingError::invalid_input(
                 "nothing to patch: provide title, pinned, or archived",
@@ -3071,32 +3071,32 @@ impl RingStore {
         }
         let now = now_utc_rfc3339();
         if let Some(t) = trimmed_title.as_deref() {
-            conn.execute(
+            tx.execute(
                 "UPDATE ring_threads SET title = ?1 WHERE thread_id = ?2",
                 params![t, thread_id],
             )
             .map_err(sql_err)?;
         }
         if let Some(p) = pinned {
-            conn.execute(
+            tx.execute(
                 "UPDATE ring_threads SET pinned = ?1 WHERE thread_id = ?2",
                 params![i64::from(p), thread_id],
             )
             .map_err(sql_err)?;
         }
         if let Some(a) = archived {
-            conn.execute(
+            tx.execute(
                 "UPDATE ring_threads SET archived = ?1 WHERE thread_id = ?2",
                 params![i64::from(a), thread_id],
             )
             .map_err(sql_err)?;
         }
-        conn.execute(
+        tx.execute(
             "UPDATE ring_threads SET updated_at = ?1 WHERE thread_id = ?2",
             params![now, thread_id],
         )
         .map_err(sql_err)?;
-        let summary = conn
+        let summary = tx
             .query_row(
                 "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
                         (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
@@ -3110,12 +3110,16 @@ impl RingStore {
             )
             .optional()
             .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         Ok(summary)
     }
 
     pub fn delete_thread(&self, user_id: &str, thread_id: &str) -> RingResult<bool> {
         let mut conn = self.lock()?;
-        let owner: Option<String> = conn
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let owner: Option<String> = tx
             .query_row(
                 "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
                 params![thread_id],
@@ -3124,29 +3128,44 @@ impl RingStore {
             .optional()
             .map_err(sql_err)?;
         match owner {
-            None => return Ok(false),
-            Some(ref o) if o != user_id => {
-                return Err(RingError::policy_denied("thread belongs to another user"));
-            }
-            _ => {}
+            Some(ref o) if o == user_id => {}
+            _ => return Ok(false),
         }
-        let tx = conn.transaction().map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM ring_journal_ops WHERE journal_id IN (SELECT journal_id FROM ring_journal WHERE run_id IN (SELECT run_id FROM ring_runs WHERE thread_id = ?1))",
-            params![thread_id],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM ring_journal WHERE run_id IN (SELECT run_id FROM ring_runs WHERE thread_id = ?1)",
-            params![thread_id],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM ring_drafts WHERE run_id IN (SELECT run_id FROM ring_runs WHERE thread_id = ?1)",
-            params![thread_id],
-        )
-        .map_err(sql_err)?;
-        // ring_events also cascades from ring_runs, deleted explicitly for clarity.
+        let active_run: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM ring_runs
+                 WHERE thread_id = ?1 AND status IN ('running', 'waiting_approval', 'queued', 'awaiting_approval')
+                 ORDER BY turn_index DESC, rowid DESC LIMIT 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(active_run_id) = active_run {
+            return Err(RingError::new(
+                "run_active",
+                format!("thread has an active run; stop it first ({active_run_id})"),
+            ));
+        }
+        let open_approval: Option<String> = tx
+            .query_row(
+                "SELECT card_id FROM ring_cards
+                 WHERE thread_id = ?1 AND status = 'pending' AND approval_id IS NOT NULL
+                 LIMIT 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if open_approval.is_some() {
+            return Err(RingError::new(
+                "run_active",
+                "thread has an active run; stop it first",
+            ));
+        }
+        // Keep ring_journal, ring_journal_ops, and ring_drafts intact so undo history
+        // and unsent email drafts outlive thread deletion.
+        // ring_events cascades from ring_runs, deleted explicitly for clarity.
         tx.execute(
             "DELETE FROM ring_events WHERE run_id IN (SELECT run_id FROM ring_runs WHERE thread_id = ?1)",
             params![thread_id],

@@ -606,15 +606,15 @@ struct ThreadsQuery {
     archived: Option<String>,
 }
 
-fn parse_archived_filter(raw: Option<&str>) -> Result<Option<bool>, Response> {
+fn parse_archived_filter(raw: Option<&str>) -> Result<Option<bool>, String> {
     let normalized = raw.map(str::trim).unwrap_or("").to_ascii_lowercase();
     match normalized.as_str() {
         "" | "false" => Ok(Some(false)),
         "true" => Ok(Some(true)),
         "all" => Ok(None),
-        other => Err(ring_err_response(RingError::invalid_input(format!(
+        other => Err(format!(
             "invalid archived filter '{other}' (expected true, false, or all)"
-        )))),
+        )),
     }
 }
 
@@ -630,7 +630,7 @@ async fn get_threads(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let archived = match parse_archived_filter(query.archived.as_deref()) {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(msg) => return ring_err_response(RingError::invalid_input(msg)),
     };
     let user_id = caller.user_id.clone();
     match ring
@@ -662,6 +662,10 @@ async fn get_thread_detail(
             Json(json!({ "thread": detail.thread, "runs": runs })).into_response()
         }
         Ok(None) => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
+        Err(e) if e.code == "policy_denied" => ring_err_response(RingError::not_found(
             "thread_not_found",
             format!("thread '{thread_id}' not found"),
         )),
@@ -702,16 +706,14 @@ async fn patch_thread_route(
         body.archived,
     ) {
         Ok(Some(thread)) => Json(json!({ "thread": thread })).into_response(),
-        Ok(None) => match ring.store.get_thread_owner(&thread_id) {
-            Ok(Some(owner)) if owner != user_id => {
-                ring_err_response(RingError::policy_denied("thread belongs to another user"))
-            }
-            Ok(_) => ring_err_response(RingError::not_found(
-                "thread_not_found",
-                format!("thread '{thread_id}' not found"),
-            )),
-            Err(e) => ring_err_response(e),
-        },
+        Ok(None) => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
+        Err(e) if e.code == "policy_denied" => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
         Err(e) => ring_err_response(e),
     }
 }
@@ -728,16 +730,14 @@ async fn delete_thread_route(
     let user_id = caller.user_id.clone();
     match ring.store.delete_thread(&user_id, &thread_id) {
         Ok(true) => Json(json!({ "deleted": true, "id": thread_id })).into_response(),
-        Ok(false) => match ring.store.get_thread_owner(&thread_id) {
-            Ok(Some(owner)) if owner != user_id => {
-                ring_err_response(RingError::policy_denied("thread belongs to another user"))
-            }
-            Ok(_) => ring_err_response(RingError::not_found(
-                "thread_not_found",
-                format!("thread '{thread_id}' not found"),
-            )),
-            Err(e) => ring_err_response(e),
-        },
+        Ok(false) => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
+        Err(e) if e.code == "policy_denied" => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
         Err(e) => ring_err_response(e),
     }
 }
@@ -786,16 +786,10 @@ async fn post_thread_close(
 
     let user_id = caller.user_id;
     match ring.store.get_thread_detail(&user_id, &thread_id) {
-        Ok(None) => match ring.store.get_thread_owner(&thread_id) {
-            Ok(Some(owner)) if owner != user_id => {
-                ring_err_response(RingError::policy_denied("thread belongs to another user"))
-            }
-            Ok(_) => ring_err_response(RingError::not_found(
-                "not_found",
-                format!("thread '{thread_id}' not found"),
-            )),
-            Err(e) => ring_err_response(e),
-        },
+        Ok(None) => ring_err_response(RingError::not_found(
+            "not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
         Ok(Some(_)) => match ring
             .close_thread(
                 &user_id,
@@ -812,6 +806,10 @@ async fn post_thread_close(
             .into_response(),
             Err(e) => ring_err_response(e),
         },
+        Err(e) if e.code == "policy_denied" => ring_err_response(RingError::not_found(
+            "not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
         Err(e) => ring_err_response(e),
     }
 }
@@ -831,16 +829,10 @@ async fn get_thread_files(
     };
     let user_id = caller.user_id;
     match ring.store.get_thread_detail(&user_id, &thread_id) {
-        Ok(None) => match ring.store.get_thread_owner(&thread_id) {
-            Ok(Some(owner)) if owner != user_id => {
-                ring_err_response(RingError::policy_denied("thread belongs to another user"))
-            }
-            Ok(_) => ring_err_response(RingError::not_found(
-                "thread_not_found",
-                format!("thread '{thread_id}' not found"),
-            )),
-            Err(e) => ring_err_response(e),
-        },
+        Ok(None) => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
         Ok(Some(_)) => match ring.store.list_thread_docs(&user_id, &thread_id) {
             Ok(docs) => {
                 let files: Vec<Value> = docs
@@ -862,6 +854,10 @@ async fn get_thread_files(
             }
             Err(e) => ring_err_response(e),
         },
+        Err(e) if e.code == "policy_denied" => ring_err_response(RingError::not_found(
+            "thread_not_found",
+            format!("thread '{thread_id}' not found"),
+        )),
         Err(e) => ring_err_response(e),
     }
 }
@@ -921,9 +917,9 @@ async fn get_ring_files(
             .unwrap_or(&artifact.id)
             .to_owned();
         let kind = serde_json::to_value(&artifact.kind)
-            .and_then(|v| match v {
-                Value::String(s) => Ok(s),
-                other => Ok(other.to_string()),
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => other.to_string(),
             })
             .unwrap_or_else(|_| "file".to_owned());
         files.push(json!({

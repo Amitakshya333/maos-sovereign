@@ -1443,7 +1443,7 @@ fn validate_plan_entries(
                 "plan step intent exceeds 160 chars",
             ));
         }
-        if task_is_tool_echo(&intent, use_tool) {
+        if task_is_tool_echo(intent, use_tool) {
             return Err(RingError::invalid_input(format!(
                 "plan step intent must describe the work, not repeat the tool name '{use_tool}'"
             )));

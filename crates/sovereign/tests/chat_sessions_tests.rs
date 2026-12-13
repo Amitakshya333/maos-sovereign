@@ -1,11 +1,17 @@
+#[allow(dead_code)]
+#[path = "../../sovereign-agent/tests/common/scripted_llm.rs"]
+mod scripted_llm;
+
+use futures_util::future::join_all;
 use reqwest::header::AUTHORIZATION;
 use reqwest::StatusCode;
+use scripted_llm::ScriptedLlm;
 use serde_json::{json, Value};
 use sovereign::audit::AuditStore;
 use sovereign::config::SovereignConfig;
 use sovereign::server::{build_app_state, build_router, generate_session_token};
 use sovereign::services::{build_app_services, workstation_user_id};
-use sovereign_agent::ring::RingStore;
+use sovereign_agent::ring::{DraftRow, DraftStatus, RingStore};
 use sovereign_agent::AgentLlm;
 use sovereign_kb::vault::{NewUser, UserStore};
 use sovereign_llm::{CompletionOptions, CompletionResponse, TokenUsage};
@@ -14,6 +20,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -70,6 +77,8 @@ struct ChatServer {
     users: Arc<UserStore>,
     store: Arc<RingStore>,
     root: PathBuf,
+    downloads: PathBuf,
+    desktop: PathBuf,
     _key_cleanup: PathBuf,
     handle: JoinHandle<()>,
 }
@@ -78,6 +87,17 @@ impl Drop for ChatServer {
     fn drop(&mut self) {
         self.handle.abort();
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn copy_recipes_dir(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            fs::copy(&path, dst.join(path.file_name().unwrap())).unwrap();
+        }
     }
 }
 
@@ -100,6 +120,8 @@ async fn spawn_chat_server_at(root: PathBuf, llm: Arc<dyn AgentLlm>) -> ChatServ
     ] {
         fs::create_dir_all(d).unwrap();
     }
+    let shipped_recipes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    copy_recipes_dir(&shipped_recipes, &recipes_dir);
     fs::write(
         bots_dir.join("lead.toml"),
         "id = \"lead\"\nname = \"Coordinator\"\ndescription = \"Front desk\"\nmodel_role = \"reasoning\"\ntools = []\nsystem_prompt = \"Answer safely.\"\n",
@@ -137,6 +159,9 @@ documents = "./roots/documents"
     let _ = audit.append(json!({ "kind": "test_boot" }));
 
     let services = build_app_services(&cfg, audit, Some(llm)).unwrap();
+    if let Some(ref ring) = services.ring {
+        ring.startup().await.unwrap();
+    }
     let users = Arc::clone(&services.users);
     let store = services
         .ring
@@ -160,6 +185,8 @@ documents = "./roots/documents"
         users,
         store,
         root,
+        downloads,
+        desktop,
         _key_cleanup: key_cleanup,
         handle,
     }
@@ -387,7 +414,8 @@ async fn chat_sessions_enforce_caller_isolation() {
         .unwrap()
         .to_owned();
 
-    // Bob cannot read, rename, or delete Alice's session; his list is empty.
+    // Bob cannot read, rename, or delete Alice's session (404 not found, no ownership leak);
+    // his list is empty.
     for (method, url, body) in [
         ("get", format!("{}/api/chat/sessions/{sid}", srv.base), None),
         (
@@ -411,7 +439,12 @@ async fn chat_sessions_enforce_caller_isolation() {
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {url}");
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {url}");
+        let err_body = r.text().await.unwrap();
+        assert!(
+            !err_body.contains("belongs to another user"),
+            "must not disclose ownership: {err_body}"
+        );
     }
     let bob_list: Value = client
         .get(format!("{}/api/chat/sessions", srv.base))
@@ -761,23 +794,55 @@ async fn ring_threads_pin_archive_search_patch_delete() {
         .unwrap();
     assert_eq!(shown["threads"].as_array().unwrap().len(), 2);
 
-    // Cross-user access is 403; missing thread is 404.
+    // Cross-user access returns generic 404 (no existence/ownership disclosure); missing thread is 404.
     add_user(&srv.users, "usr_bob", "Bob", "bob-thread-tok");
-    let forbidden = client
+    let foreign_get = client
         .get(format!("{}/api/ring/threads/{tid_a}", srv.base))
         .header(AUTHORIZATION, "Bearer bob-thread-tok")
         .send()
         .await
         .unwrap();
-    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-    let forbidden_patch = client
+    assert_eq!(foreign_get.status(), StatusCode::NOT_FOUND);
+    let foreign_get_body = foreign_get.text().await.unwrap();
+    assert!(
+        !foreign_get_body.contains("belongs to another user"),
+        "must not disclose ownership: {foreign_get_body}"
+    );
+    let foreign_patch = client
         .patch(format!("{}/api/ring/threads/{tid_a}", srv.base))
         .header(AUTHORIZATION, "Bearer bob-thread-tok")
         .json(&json!({ "title": "Hijacked" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(forbidden_patch.status(), StatusCode::FORBIDDEN);
+    assert_eq!(foreign_patch.status(), StatusCode::NOT_FOUND);
+    let foreign_delete = client
+        .delete(format!("{}/api/ring/threads/{tid_a}", srv.base))
+        .header(AUTHORIZATION, "Bearer bob-thread-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_delete.status(), StatusCode::NOT_FOUND);
+    let foreign_delete_body = foreign_delete.text().await.unwrap();
+    assert!(
+        !foreign_delete_body.contains("belongs to another user"),
+        "must not disclose ownership: {foreign_delete_body}"
+    );
+    let foreign_files = client
+        .get(format!("{}/api/ring/threads/{tid_a}/files", srv.base))
+        .header(AUTHORIZATION, "Bearer bob-thread-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_files.status(), StatusCode::NOT_FOUND);
+    let foreign_close = client
+        .post(format!("{}/api/ring/threads/{tid_a}/close", srv.base))
+        .header(AUTHORIZATION, "Bearer bob-thread-tok")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_close.status(), StatusCode::NOT_FOUND);
     let missing = client
         .get(format!("{}/api/ring/threads/th_missing", srv.base))
         .header(AUTHORIZATION, auth.clone())
@@ -811,4 +876,345 @@ async fn ring_threads_pin_archive_search_patch_delete() {
         .await
         .unwrap();
     assert_eq!(gone2.status(), StatusCode::NOT_FOUND);
+}
+
+fn file_organize_llm(files: &[&str]) -> Arc<dyn AgentLlm> {
+    Arc::new(ScriptedLlm::new(vec![
+        json!({
+            "source": { "root": "downloads", "rel": "" },
+            "dest": { "root": "desktop", "rel": "Projects" }
+        })
+        .to_string(),
+        json!({ "name_filter": null }).to_string(),
+        json!({ "groups": [{ "folder": "Invoices", "files": files }] }).to_string(),
+    ]))
+}
+
+async fn wait_for_run_status(
+    client: &reqwest::Client,
+    srv: &ChatServer,
+    run_id: &str,
+    want: &[&str],
+) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let resp = client
+            .get(format!("{}/api/ring/runs/{run_id}", srv.base))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        let st = body["run"]["status"].as_str().unwrap_or("");
+        if want.contains(&st) {
+            return body;
+        }
+        if matches!(st, "completed" | "partial" | "failed" | "cancelled") {
+            panic!("run {run_id} reached terminal status {st} while waiting for {want:?}: {body}");
+        }
+        last = body;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for run {run_id} status in {want:?}; last={last}");
+}
+
+async fn start_file_organize(client: &reqwest::Client, srv: &ChatServer) -> Value {
+    let resp = client
+        .post(format!("{}/api/ring/runs", srv.base))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "prompt": "Organize my Downloads into project folders on the Desktop",
+            "auto_approve": "none",
+            "client": "api"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    resp.json::<Value>().await.unwrap()
+}
+
+#[tokio::test]
+async fn ring_thread_delete_refuses_active_run_and_allows_completion() {
+    let srv = spawn_chat_server("active_del", file_organize_llm(&["f1"])).await;
+    fs::write(srv.downloads.join("inv.pdf"), b"pdf-content").unwrap();
+    let client = reqwest::Client::new();
+    let auth = format!("Bearer {}", srv.token);
+
+    let created = start_file_organize(&client, &srv).await;
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+    let thread_id = created["thread_id"].as_str().unwrap().to_owned();
+
+    let waiting = wait_for_run_status(&client, &srv, &run_id, &["waiting_approval"]).await;
+    let apr_id = waiting["pending_approval"]["id"]
+        .as_str()
+        .expect("pending approval id")
+        .to_owned();
+
+    // Deleting while run is active / waiting_approval must return 409 Conflict.
+    let del_resp = client
+        .delete(format!("{}/api/ring/threads/{thread_id}", srv.base))
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::CONFLICT);
+    let del_err: Value = del_resp.json().await.unwrap();
+    let err_msg = del_err["error"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("thread has an active run; stop it first"),
+        "expected active-run refusal message, got: {del_err}"
+    );
+
+    // Approving the pending step still completes the run cleanly.
+    let dec = client
+        .post(format!("{}/api/approvals/{apr_id}", srv.base))
+        .header(AUTHORIZATION, auth.clone())
+        .json(&json!({ "allow": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dec.status(), StatusCode::OK);
+    wait_for_run_status(&client, &srv, &run_id, &["completed"]).await;
+    assert!(srv
+        .desktop
+        .join("Projects")
+        .join("Invoices")
+        .join("inv.pdf")
+        .is_file());
+
+    // Once completed, deleting the thread succeeds.
+    let del_ok = client
+        .delete(format!("{}/api/ring/threads/{thread_id}", srv.base))
+        .header(AUTHORIZATION, auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ring_thread_delete_preserves_undo_history_and_drafts() {
+    let srv = spawn_chat_server("undo_draft_keep", file_organize_llm(&["f1"])).await;
+    fs::write(srv.downloads.join("keep.pdf"), b"important-bytes").unwrap();
+    let client = reqwest::Client::new();
+    let auth = format!("Bearer {}", srv.token);
+    let ws_user = workstation_user_id();
+
+    let created = start_file_organize(&client, &srv).await;
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+    let thread_id = created["thread_id"].as_str().unwrap().to_owned();
+
+    let waiting = wait_for_run_status(&client, &srv, &run_id, &["waiting_approval"]).await;
+    let apr_id = waiting["pending_approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dec = client
+        .post(format!("{}/api/approvals/{apr_id}", srv.base))
+        .header(AUTHORIZATION, auth.clone())
+        .json(&json!({ "allow": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dec.status(), StatusCode::OK);
+    wait_for_run_status(&client, &srv, &run_id, &["completed"]).await;
+    assert!(!srv.downloads.join("keep.pdf").exists());
+    assert!(srv
+        .desktop
+        .join("Projects")
+        .join("Invoices")
+        .join("keep.pdf")
+        .is_file());
+
+    // Attach an unsent email draft to the thread's run.
+    let draft_id = "dr_keep_after_delete";
+    srv.store
+        .insert_draft(&DraftRow {
+            draft_id: draft_id.to_owned(),
+            run_id: run_id.clone(),
+            user_id: ws_user.clone(),
+            to: vec!["alice@example.com".to_owned()],
+            cc: Vec::new(),
+            subject: "Quarterly summary".to_owned(),
+            body: "Unsent draft body".to_owned(),
+            attachments: Vec::new(),
+            in_reply_to: None,
+            status: DraftStatus::Draft,
+            created_at: "2026-12-13T12:00:00Z".to_owned(),
+            send_after: None,
+            sent_at: None,
+            message_id: None,
+        })
+        .unwrap();
+
+    // Delete the thread.
+    let del = client
+        .delete(format!("{}/api/ring/threads/{thread_id}", srv.base))
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    let gone = client
+        .get(format!("{}/api/ring/threads/{thread_id}", srv.base))
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    // Undo journal must still be listed and executable.
+    let undo_list: Value = client
+        .get(format!("{}/api/ring/undo", srv.base))
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let journals = undo_list["journals"].as_array().unwrap();
+    assert_eq!(journals.len(), 1, "undo journal was lost: {undo_list}");
+    let journal_id = journals[0]["journal_id"].as_str().unwrap();
+
+    let undo_resp = client
+        .post(format!("{}/api/ring/undo/{journal_id}", srv.base))
+        .header(AUTHORIZATION, auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo_resp.status(), StatusCode::OK);
+    let undo_body: Value = undo_resp.json().await.unwrap();
+    assert_eq!(undo_body["ok"], json!(true));
+    assert!(srv.downloads.join("keep.pdf").is_file());
+
+    // Unsent email draft must still exist and remain queryable.
+    let saved_draft = srv
+        .store
+        .get_draft(draft_id)
+        .unwrap()
+        .expect("unsent draft must survive thread deletion");
+    assert_eq!(saved_draft.status, DraftStatus::Draft);
+    assert_eq!(saved_draft.subject, "Quarterly summary");
+}
+
+#[tokio::test]
+async fn chat_sessions_concurrent_writes_persist_all_messages() {
+    let srv = spawn_chat_server("concurrent20", Arc::new(ScriptedChatLlm::new(Vec::new()))).await;
+    let client = reqwest::Client::new();
+    let sid = "cs_concurrent_20";
+
+    let futs = (0..20).map(|i| {
+        let client = client.clone();
+        let base = srv.base.clone();
+        let token = srv.token.clone();
+        async move {
+            let resp = client
+                .post(format!("{base}/api/chat"))
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .json(&json!({
+                    "message": format!("concurrent message {i:02}"),
+                    "session_id": sid,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let (_, body) = drain_sse_body(resp).await;
+            assert!(body.contains("event: done"), "turn {i} missing done: {body}");
+        }
+    });
+    join_all(futs).await;
+
+    let persist_path = srv.root.join("data").join("chat_sessions.json");
+    let raw = fs::read_to_string(&persist_path).unwrap();
+    let parsed: Value = serde_json::from_str(&raw).expect("chat_sessions.json must be valid JSON");
+    let messages = parsed["sessions"][sid]["detail"]["messages"]
+        .as_array()
+        .expect("persisted session messages");
+    let user_msgs: Vec<&str> = messages
+        .iter()
+        .filter(|m| m["sender"] == "user")
+        .filter_map(|m| m["text"].as_str())
+        .collect();
+    assert_eq!(user_msgs.len(), 20, "expected all 20 user messages persisted");
+    assert_eq!(messages.len(), 40, "expected 20 user + 20 bot messages");
+}
+
+#[tokio::test]
+async fn chat_sessions_corrupt_file_is_quarantined_and_never_overwritten() {
+    let root = std::env::temp_dir().join(format!("maos_chat_corrupt_{}", Uuid::new_v4().simple()));
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let persist_path = data_dir.join("chat_sessions.json");
+    let corrupt_payload = "{corrupt_json_sentinel: [unclosed";
+    fs::write(&persist_path, corrupt_payload).unwrap();
+
+    let srv = spawn_chat_server_at(root.clone(), llm_say("Fresh after quarantine.")).await;
+    let client = reqwest::Client::new();
+
+    // Corrupt file must be renamed to *.corrupt-* backup before new writes.
+    let find_corrupt_backup = || -> Option<PathBuf> {
+        fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("sessions.json.corrupt-"))
+            })
+    };
+    let backup = find_corrupt_backup().expect("corrupt backup file must exist");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), corrupt_payload);
+
+    // Sending a new message writes fresh valid JSON without deleting the backup.
+    let resp = post_chat(
+        &client,
+        &srv,
+        &srv.token,
+        json!({ "message": "New session after corrupt load" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (_, body) = drain_sse_body(resp).await;
+    assert!(body.contains("event: done"));
+
+    let fresh: Value =
+        serde_json::from_str(&fs::read_to_string(&persist_path).unwrap()).unwrap();
+    assert_eq!(fresh["sessions"].as_object().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), corrupt_payload);
+}
+
+#[tokio::test]
+async fn ring_thread_patch_updates_atomically_and_rejects_invalid_title() {
+    let srv = spawn_chat_server("patch_tx", llm_say("Unused.")).await;
+    let ws_user = workstation_user_id();
+    let (tid, _) = srv
+        .store
+        .create_or_resolve_thread(&ws_user, None, "Original Title")
+        .unwrap();
+
+    // Invalid title must reject without mutating pinned or archived.
+    let err = srv
+        .store
+        .patch_thread(&ws_user, &tid, Some("   "), Some(true), Some(true))
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    let detail = srv.store.get_thread_detail(&ws_user, &tid).unwrap().unwrap();
+    assert_eq!(detail.thread.title, "Original Title");
+    assert!(!detail.thread.pinned);
+    assert!(!detail.thread.archived);
+
+    // Valid multi-field patch updates all three fields together.
+    let updated = srv
+        .store
+        .patch_thread(&ws_user, &tid, Some("Updated Title"), Some(true), Some(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.title, "Updated Title");
+    assert!(updated.pinned);
+    assert!(updated.archived);
 }
