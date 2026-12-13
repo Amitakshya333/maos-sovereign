@@ -10,10 +10,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
     apply_with_artifacts, child_tool_catalogue, load_recipes_dir, now_utc_rfc3339,
-    parse_at_mentions, preview_with_extra, AutoApprove, LocalFileHost, MailPolicyConfig,
-    MailToolCtx, PlainTextExtractor, PlanPins, PreviewOutcome, RingBotPersona, RingEvent,
-    RingExecutorMode, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunRow,
-    RunState, RunStatus, SchemaCtx, StartRun, ToolRunCtx,
+    parse_at_mentions, preview_with_extra, AutoApprove, DraftRow, DraftStatus, LocalFileHost,
+    MailFuture, MailPolicyConfig, MailToolCtx, MailTransport, OutgoingMail, PlainTextExtractor,
+    PlanPins, PreviewOutcome, RingBotPersona, RingError, RingEvent, RingExecutorMode, RingRoots,
+    RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunRow, RunState, RunStatus, SchemaCtx,
+    StartRun, ToolRunCtx,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub, ArtifactRegistry, CancelSignal};
 use sovereign_llm::{CompletionOptions, CompletionResponse};
@@ -21,12 +22,12 @@ use sovereign_types::{
     Artifact, ArtifactKind, ChatMessage, ChatRole, ModelRole, Result as SovResult, SovereignError,
     ToolCall,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
 
 /// One scripted model turn: native tool call(s), a prose answer, or an LLM
@@ -34,6 +35,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 enum LoopTurn {
     Tools(Vec<ToolCall>),
+    GatedTools(Arc<Semaphore>, Vec<ToolCall>),
     Prose(String),
     LlmError(String),
 }
@@ -106,6 +108,26 @@ impl AgentLlm for LoopScriptedLlm {
         opts: CompletionOptions,
         delta_tx: mpsc::UnboundedSender<String>,
     ) -> SovResult<CompletionResponse> {
+        for (index, message) in messages.iter().enumerate() {
+            if message.role != ChatRole::Assistant || message.tool_calls.is_empty() {
+                continue;
+            }
+            let required: HashSet<&str> = message.tool_calls.iter().map(|call| call.id.as_str()).collect();
+            let mut received = HashSet::new();
+            for result in messages.iter().skip(index + 1).take_while(|next| next.role == ChatRole::Tool) {
+                if let Some(id) = result.tool_call_id.as_deref() {
+                    received.insert(id);
+                }
+                if required.is_subset(&received) {
+                    break;
+                }
+            }
+            if !required.is_subset(&received) {
+                return Err(SovereignError::InvalidInput(
+                    "HTTP 400: Cannot continue conversation from role 'assistant' with tool_calls".to_owned(),
+                ));
+            }
+        }
         let transcript = messages
             .iter()
             .map(render_message)
@@ -120,13 +142,20 @@ impl AgentLlm for LoopScriptedLlm {
             json_schema: opts.json_schema.as_ref().map(|j| j.schema.clone()),
             transcript,
         });
-        match self
+        let mut turn = self
             .turns
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(LoopTurn::Prose("Done.".to_owned()))
-        {
+            .unwrap_or(LoopTurn::Prose("Done.".to_owned()));
+        turn = match turn {
+            LoopTurn::GatedTools(gate, calls) => {
+                gate.acquire().await.expect("email fixture gate closed").forget();
+                LoopTurn::Tools(calls)
+            }
+            other => other,
+        };
+        match turn {
             LoopTurn::Tools(calls) => Ok(CompletionResponse {
                 content: String::new(),
                 tool_calls: calls,
@@ -144,8 +173,43 @@ impl AgentLlm for LoopScriptedLlm {
                     usage: None,
                 })
             }
+            LoopTurn::GatedTools(gate, calls) => {
+                gate.acquire().await.expect("email fixture gate closed").forget();
+                Ok(CompletionResponse {
+                    content: String::new(),
+                    tool_calls: calls,
+                    model: "loop-7b".to_owned(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: None,
+                })
+            }
             LoopTurn::LlmError(msg) => Err(SovereignError::InvalidInput(msg)),
         }
+    }
+}
+
+struct LoopMailTransport {
+    sent: Mutex<Vec<OutgoingMail>>,
+    fail: bool,
+}
+
+impl LoopMailTransport {
+    fn new(fail: bool) -> Self {
+        Self { sent: Mutex::new(Vec::new()), fail }
+    }
+}
+
+impl MailTransport for LoopMailTransport {
+    fn smtp_host(&self) -> &str { "127.0.0.1" }
+
+    fn send<'a>(&'a self, message: &'a OutgoingMail) -> MailFuture<'a, String> {
+        Box::pin(async move {
+            if self.fail {
+                return Err(RingError::internal("simulated mail transport failure"));
+            }
+            self.sent.lock().unwrap().push(message.clone());
+            Ok("<f1@plant.local>".to_owned())
+        })
     }
 }
 
@@ -264,31 +328,71 @@ fn loop_personas() -> Vec<RingBotPersona> {
     ]
 }
 
+fn make_loop_runtime_with_options(
+    env: &LoopEnv,
+    llm: Arc<dyn AgentLlm>,
+    approvals: Arc<ApprovalHub>,
+    audit: Arc<MemAuditSink>,
+    approval_timeout_secs: u64,
+    mail_transport: Option<Arc<dyn MailTransport>>,
+    send_delay_secs: u64,
+) -> Arc<RingRuntime> {
+    let runtime = RingRuntime::new(
+        env.store(),
+        env.host(),
+        Arc::new(env.roots()),
+        env.quarantine.clone(),
+        Vec::new(),
+        llm,
+        approvals,
+        audit,
+        RingRuntimeConfig {
+            executor: RingExecutorMode::Loop,
+            approval_timeout_secs,
+            ..RingRuntimeConfig::default()
+        },
+    )
+    .with_extractor(Arc::new(PlainTextExtractor))
+    .with_personas(loop_personas());
+    let runtime = if let Some(transport) = mail_transport {
+        runtime.with_mail(
+            MailPolicyConfig { enabled: true, send_delay_secs, ..MailPolicyConfig::default() },
+            Some(transport),
+            None,
+        )
+    } else {
+        runtime
+    };
+    Arc::new(runtime)
+}
+
 fn make_loop_runtime(
     env: &LoopEnv,
     llm: Arc<dyn AgentLlm>,
     approvals: Arc<ApprovalHub>,
     audit: Arc<MemAuditSink>,
 ) -> Arc<RingRuntime> {
-    Arc::new(
-        RingRuntime::new(
-            env.store(),
-            env.host(),
-            Arc::new(env.roots()),
-            env.quarantine.clone(),
-            Vec::new(),
-            llm,
-            approvals,
-            audit,
-            RingRuntimeConfig {
-                executor: RingExecutorMode::Loop,
-                approval_timeout_secs: 15,
-                ..RingRuntimeConfig::default()
-            },
-        )
-        .with_extractor(Arc::new(PlainTextExtractor))
-        .with_personas(loop_personas()),
-    )
+    make_loop_runtime_with_options(env, llm, approvals, audit, 15, None, 0)
+}
+
+fn make_loop_runtime_with_recipes(
+    env: &LoopEnv,
+    llm: Arc<dyn AgentLlm>,
+    approvals: Arc<ApprovalHub>,
+    audit: Arc<MemAuditSink>,
+    mail_transport: Option<Arc<dyn MailTransport>>,
+) -> Arc<RingRuntime> {
+    let recipes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let recipes = load_recipes_dir(&recipes_dir).unwrap();
+    let runtime = RingRuntime::new(
+        env.store(), env.host(), Arc::new(env.roots()), env.quarantine.clone(), recipes,
+        llm, approvals, audit,
+        RingRuntimeConfig { executor: RingExecutorMode::Loop, approval_timeout_secs: 15, ..RingRuntimeConfig::default() },
+    ).with_extractor(Arc::new(PlainTextExtractor)).with_personas(loop_personas());
+    let runtime = if let Some(transport) = mail_transport {
+        runtime.with_mail(MailPolicyConfig { enabled: true, send_delay_secs: 0, ..MailPolicyConfig::default() }, Some(transport), None)
+    } else { runtime };
+    Arc::new(runtime)
 }
 
 fn loop_req(prompt: &str) -> StartRun {
@@ -667,6 +771,13 @@ async fn l6_approval_inside_loop_allow() {
         "applied journal must be audited"
     );
     assert!(llm.call_count() >= 3, "search, move, then prose");
+    assert!(
+        tool_results(&events).iter().any(|result| {
+            result["name"] == "move_files" && result["ok"] == true && result["output"]["applied"] == 1
+        }),
+        "Allow must return the applied move to the native history, events={events:?}"
+    );
+    assert!(llm.calls().last().unwrap().transcript.contains("Tool:"));
 }
 
 #[tokio::test]
@@ -709,6 +820,155 @@ async fn l6_approval_inside_loop_deny() {
             .any(|d| d.get("error").is_some_and(|e| !e.is_null())),
         "denial must surface in a step_result, events={events:?}"
     );
+    assert!(tool_results(&events).iter().any(|result| {
+        result["name"] == "move_files" && result["ok"] == false
+    }), "Deny must close the pending native tool call, events={events:?}");
+}
+
+#[tokio::test]
+async fn l6_approval_inside_loop_cancel_emits_tool_result() {
+    let env = LoopEnv::new("l6cancel");
+    fs::write(env.downloads.join("report.txt"), b"quarterly figures").unwrap();
+    let llm = Arc::new(LoopScriptedLlm::new(vec![LoopTurn::Tools(vec![tool_call(
+        "tc1", "move_files", json!({
+            "dest": "desktop:/",
+            "groups": [{"folder": "", "files": ["downloads:/report.txt"]}],
+        }),
+    )])]));
+    let rt = make_loop_runtime(&env, llm, Arc::new(ApprovalHub::new()), Arc::new(MemAuditSink::default()));
+    let rid = rt.start_run(loop_req("Move report.txt from Downloads to Desktop")).unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut rx = rt.subscribe(&rid, 0).unwrap();
+        let mut out = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if event.event == "approval_required" { rt.cancel(&rid, "local:test").unwrap(); }
+            let terminal = event.event == "done" || event.event == "error";
+            out.push(event);
+            if terminal { break; }
+        }
+        out
+    }).await.expect("cancelled run did not terminate");
+    assert!(events.iter().any(|event| event.event == "approval_required"));
+    assert_eq!(done_status(&events), "cancelled", "events={events:?}");
+    assert!(tool_results(&events).iter().any(|result| {
+        result["name"] == "move_files" && result["ok"] == false
+    }), "Cancel must close the pending native tool call, events={events:?}");
+}
+
+#[tokio::test]
+async fn l6_approval_inside_loop_timeout_emits_tool_result() {
+    let env = LoopEnv::new("l6timeout");
+    fs::write(env.downloads.join("report.txt"), b"quarterly figures").unwrap();
+    let llm = Arc::new(LoopScriptedLlm::new(vec![LoopTurn::Tools(vec![tool_call(
+        "tc1", "move_files", json!({
+            "dest": "desktop:/",
+            "groups": [{"folder": "", "files": ["downloads:/report.txt"]}],
+        }),
+    )])]));
+    let rt = make_loop_runtime_with_options(
+        &env, llm, Arc::new(ApprovalHub::new()), Arc::new(MemAuditSink::default()), 1, None, 0,
+    );
+    let rid = rt.start_run(loop_req("Move report.txt from Downloads to Desktop")).unwrap();
+    let events = collect_until_done(&rt, &rid).await;
+    assert!(events.iter().any(|event| event.event == "approval_required"));
+    assert_eq!(done_status(&events), "partial", "events={events:?}");
+    assert!(tool_results(&events).iter().any(|result| {
+        result["name"] == "move_files" && result["ok"] == false
+            && result["error"].as_str().is_some_and(|error| error.contains("timed out"))
+    }), "Timeout must close the pending native tool call, events={events:?}");
+}
+
+#[tokio::test]
+async fn l6_native_policy_block_emits_tool_result() {
+    let env = LoopEnv::new("l6policy");
+    fs::write(env.downloads.join("report.txt"), b"quarterly figures").unwrap();
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call("tc1", "read_document", json!({"file": "downloads:/report.txt"}))]),
+        LoopTurn::Tools(vec![tool_call("tc2", "move_files", json!({
+            "dest": "desktop:/",
+            "groups": [{"folder": "", "files": ["downloads:/report.txt"]}],
+        }))]),
+        LoopTurn::Prose("The file was read; moving it was blocked by policy.".to_owned()),
+    ]));
+    let rt = make_loop_runtime(&env, llm, Arc::new(ApprovalHub::new()), Arc::new(MemAuditSink::default()));
+    let rid = rt.start_run(loop_req("Read report.txt from Downloads, then move it to Desktop")).unwrap();
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "partial", "events={events:?}");
+    assert!(tool_results(&events).iter().any(|result| {
+        result["name"] == "move_files" && result["ok"] == false
+            && result["error"].as_str().is_some_and(|error| error.contains("taint"))
+    }), "policy block must close the pending native tool call, events={events:?}");
+}
+
+#[tokio::test]
+async fn l6_run_control_allow_cancels_target() {
+    let env = LoopEnv::new("l6control");
+    fs::write(env.downloads.join("a.txt"), b"file").unwrap();
+    b3_seed_run(&env.store(), "target_run");
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call("tc1", "run_cancel", json!({"run_id": "target_run", "reason": "test"}))]),
+        LoopTurn::Prose("The run was cancelled.".to_owned()),
+    ]));
+    let rt = make_loop_runtime(&env, llm, Arc::new(ApprovalHub::new()), Arc::new(MemAuditSink::default()));
+    let rid = rt.start_run(loop_req("Cancel the active run target_run")).unwrap();
+    let events = collect_with_approvals(&rt, &rid, true).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    assert_eq!(rt.store.get_run("target_run").unwrap().unwrap().status, RunStatus::Cancelled);
+}
+
+fn email_send_fixture(name: &str, fail: bool) -> (
+    LoopEnv,
+    Arc<LoopScriptedLlm>,
+    Arc<LoopMailTransport>,
+    Arc<RingRuntime>,
+    String,
+) {
+    let env = LoopEnv::new(name);
+    fs::write(env.downloads.join("report.txt"), b"report").unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::GatedTools(Arc::clone(&gate), vec![tool_call("tc-email", "email_send", json!({"draft": "draft_f1"}))]),
+        LoopTurn::Prose("The email was sent.".to_owned()),
+    ]));
+    let transport = Arc::new(LoopMailTransport::new(fail));
+    let rt = make_loop_runtime_with_recipes(
+        &env,
+        llm.clone(),
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+        Some(Arc::clone(&transport) as Arc<dyn MailTransport>),
+    );
+    let rid = rt.start_run(loop_req("Send an email to ops@plant.local with report.txt from Downloads")).unwrap();
+    rt.store.insert_draft(&DraftRow {
+        draft_id: "draft_f1".to_owned(),
+        run_id: rid.clone(),
+        user_id: "local:test".to_owned(),
+        to: vec!["ops@plant.local".to_owned()],
+        cc: Vec::new(),
+        subject: "Status".to_owned(),
+        body: "Ready.".to_owned(),
+        attachments: Vec::new(),
+        in_reply_to: None,
+        status: DraftStatus::Draft,
+        created_at: now_utc_rfc3339(),
+        send_after: None,
+        sent_at: None,
+        message_id: None,
+    }).unwrap();
+    gate.add_permits(1);
+    (env, llm, transport, rt, rid)
+}
+
+#[tokio::test]
+async fn l6_email_send_policy_block_emits_tool_result() {
+    let (_env, llm, transport, rt, rid) = email_send_fixture("l6emailsend", false);
+    let events = collect_with_approvals(&rt, &rid, true).await;
+    assert!(tool_results(&events).iter().any(|result| {
+        result["name"] == "email_send" && result["ok"] == false
+            && result["error"].as_str().is_some_and(|error| error.contains("not in plan.pins.recipients"))
+    }), "native EmailSend policy rejection must close the tool call, events={events:?}");
+    assert!(transport.sent.lock().unwrap().is_empty());
+    assert!(llm.calls().last().unwrap().transcript.contains("Tool:"));
 }
 
 #[tokio::test]

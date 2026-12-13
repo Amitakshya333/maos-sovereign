@@ -4646,6 +4646,13 @@ impl RingRuntime {
                 {
                     RingApprovalDecision::Proceed(_) => {}
                     RingApprovalDecision::Cancelled => {
+                        if let Some(native) = native_loop.as_mut() {
+                            native.last_failure = Some("run cancelled during approval".to_owned());
+                            self.emit_native_tool_result(
+                                run_id, native, &step_id, &tool_name, false, Value::Null,
+                                Some("run cancelled during approval"),
+                            )?;
+                        }
                         return self
                             .handle_cancelled(run_id, req, &plan, &state, started_at)
                             .await;
@@ -5466,6 +5473,13 @@ impl RingRuntime {
                     {
                         RingApprovalDecision::Proceed(ex) => ex,
                         RingApprovalDecision::Cancelled => {
+                            if let Some(native) = native_loop.as_mut() {
+                                native.last_failure = Some("run cancelled during approval".to_owned());
+                                self.emit_native_tool_result(
+                                    run_id, native, &step_id, &tool_name, false, Value::Null,
+                                    Some("run cancelled during approval"),
+                                )?;
+                            }
                             let _ = self.close_frame_delegation(
                                 run_id,
                                 req,
@@ -5579,9 +5593,18 @@ impl RingRuntime {
                                 "run_cancel/run_resume blocked while run carries content taint",
                             ));
                         }
-                        match kind {
-                            RunControlKind::Cancel => self.cancel(&target_run_id, &req.user_id)?,
-                            RunControlKind::Resume => self.resume(&target_run_id, &req.user_id)?,
+                        let control_result = match kind {
+                            RunControlKind::Cancel => self.cancel(&target_run_id, &req.user_id),
+                            RunControlKind::Resume => self.resume(&target_run_id, &req.user_id),
+                        };
+                        if let Err(e) = control_result {
+                            if let Some(native) = native_loop.as_mut() {
+                                native.last_failure = Some(e.message.clone());
+                                self.emit_native_tool_result(
+                                    run_id, native, &step_id, &tool_name, false, Value::Null, Some(&e.message),
+                                )?;
+                            }
+                            return Err(e);
                         }
                         let verb = match kind {
                             RunControlKind::Cancel => "Cancelled",
@@ -5598,6 +5621,12 @@ impl RingRuntime {
                         state
                             .step_outputs
                             .insert(step_id.clone(), applied_val.clone());
+                        if let Some(native) = native_loop.as_mut() {
+                            native.last_failure = None;
+                            self.emit_native_tool_result(
+                                run_id, native, &step_id, &tool_name, true, applied_val.clone(), None,
+                            )?;
+                        }
                         plan.steps[step_idx].status = StepStatus::Done;
                         self.record_audit(
                             run_id,
@@ -5626,18 +5655,6 @@ impl RingRuntime {
                                 "error": Value::Null,
                             }),
                         )?;
-                        if let Some(native) = native_loop.as_mut() {
-                            native.last_failure = None;
-                            self.emit_native_tool_result(
-                                run_id,
-                                native,
-                                &step_id,
-                                &tool_name,
-                                true,
-                                applied_val.clone(),
-                                None,
-                            )?;
-                        }
                         self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         continue;
@@ -5661,6 +5678,12 @@ impl RingRuntime {
                                 state
                                     .step_outputs
                                     .insert(step_id.clone(), applied_val.clone());
+                                if let Some(native) = native_loop.as_mut() {
+                                    native.last_failure = None;
+                                    self.emit_native_tool_result(
+                                        run_id, native, &step_id, &tool_name, true, applied_val.clone(), None,
+                                    )?;
+                                }
                                 plan.steps[step_idx].status = StepStatus::Done;
                                 let has_taint =
                                     state.taint.iter().any(|t| t.level == TaintLevel::Content);
@@ -5730,6 +5753,13 @@ impl RingRuntime {
                             }
                             Ok(EmailSendOutcome::UserUndone) => {
                                 plan.steps[step_idx].status = StepStatus::Denied;
+                                if let Some(native) = native_loop.as_mut() {
+                                    native.last_failure = Some("send cancelled inside undo window".to_owned());
+                                    self.emit_native_tool_result(
+                                        run_id, native, &step_id, &tool_name, false, Value::Null,
+                                        Some("send cancelled inside undo window"),
+                                    )?;
+                                }
                                 state.remaining.push(format!(
                                     "{step_title}: send cancelled inside undo window"
                                 ));
@@ -5788,6 +5818,13 @@ impl RingRuntime {
                             }
                             Ok(EmailSendOutcome::RunCancelled) => {
                                 plan.steps[step_idx].status = StepStatus::Pending;
+                                if let Some(native) = native_loop.as_mut() {
+                                    native.last_failure = Some("run cancelled".to_owned());
+                                    self.emit_native_tool_result(
+                                        run_id, native, &step_id, &tool_name, false, Value::Null,
+                                        Some("run cancelled"),
+                                    )?;
+                                }
                                 let _ = self.close_frame_delegation(
                                     run_id,
                                     req,
@@ -5807,6 +5844,13 @@ impl RingRuntime {
                                     .await;
                             }
                             Err(e) => {
+                                if let Some(native) = native_loop.as_mut() {
+                                    native.last_failure = Some(e.message.clone());
+                                    self.emit_native_tool_result(
+                                        run_id, native, &step_id, &tool_name, false, Value::Null,
+                                        Some(&e.message),
+                                    )?;
+                                }
                                 self.close_frame_delegation(
                                     run_id,
                                     req,
@@ -6053,6 +6097,13 @@ impl RingRuntime {
                     {
                         Ok(v) => v,
                         Err(e) => {
+                            if let Some(native) = native_loop.as_mut() {
+                                native.last_failure = Some(e.message.clone());
+                                self.emit_native_tool_result(
+                                    run_id, native, &step_id, &tool_name, false, Value::Null,
+                                    Some(&e.message),
+                                )?;
+                            }
                             let _ = self.close_frame_delegation(
                                 run_id,
                                 req,
@@ -6093,6 +6144,12 @@ impl RingRuntime {
                     state
                         .step_outputs
                         .insert(step_id.clone(), applied_val.clone());
+                    if let Some(native) = native_loop.as_mut() {
+                        native.last_failure = None;
+                        self.emit_native_tool_result(
+                            run_id, native, &step_id, &tool_name, true, applied_val.clone(), None,
+                        )?;
+                    }
 
                     if tool_name == "undo_last" {
                         let jid = applied_val
