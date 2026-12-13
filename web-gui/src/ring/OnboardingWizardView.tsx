@@ -59,6 +59,7 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
   const [draft, setDraft] = useState<DomainModel | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmMsg, setConfirmMsg] = useState<string | null>(null);
 
@@ -136,6 +137,7 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
     setErrorMsg(null);
     try {
       await deleteVaultSource(id);
+      setConfirmRemoveId((cur) => (cur === id ? null : cur));
       setSources((prev) => prev.filter((s) => s.source_id !== id));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not remove source.');
@@ -233,16 +235,40 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
                       {src.kind} · scope {src.scope} · {src.clearance} · retention {src.retention_days}d
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="cw-mini-btn"
-                    aria-label={`Remove source ${displayLoc}`}
-                    title="Remove source"
-                    disabled={busy}
-                    onClick={() => void handleRemoveSource(src.source_id)}
-                  >
-                    <TrashIcon size={13} />
-                  </button>
+                  {confirmRemoveId === src.source_id ? (
+                    <span className="cw-delete-confirm" data-testid={`source-remove-confirm-${src.source_id}`}>
+                      <span>Remove?</span>
+                      <button
+                        type="button"
+                        className="cw-mini-btn cw-mini-btn-danger"
+                        disabled={busy}
+                        onClick={() => void handleRemoveSource(src.source_id)}
+                        data-testid={`source-remove-yes-${src.source_id}`}
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        className="cw-mini-btn"
+                        disabled={busy}
+                        onClick={() => setConfirmRemoveId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="cw-mini-btn"
+                      aria-label={`Remove source ${displayLoc}`}
+                      title="Remove source"
+                      disabled={busy}
+                      onClick={() => setConfirmRemoveId(src.source_id)}
+                      data-testid={`source-remove-${src.source_id}`}
+                    >
+                      <TrashIcon size={13} />
+                    </button>
+                  )}
                 </div>
                 );
               })}
