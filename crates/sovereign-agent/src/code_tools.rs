@@ -80,6 +80,8 @@ pub enum CodeEvent {
         turn_id: String,
         tool_calls: usize,
         status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     #[serde(rename = "code.error")]
     Error {
@@ -172,7 +174,7 @@ pub fn code_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "code_edit",
-            "Edit a file you have read: pass whole_file=true (for files <= 200 lines) with full file contents in new_text, OR pass start_line and end_line (end_line = start_line - 1 to insert). Set create=true to make a new file.",
+            "Edit a file you have read: pass whole_file=true (for files <= 200 lines) with full file contents in new_text, OR pass append=true to append new_text as trailing line(s), OR pass start_line and end_line (end_line = start_line - 1 to insert). Set create=true to make a new file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -181,7 +183,8 @@ pub fn code_tool_definitions() -> Vec<ToolDefinition> {
                     "end_line": { "type": "integer", "minimum": 0 },
                     "new_text": { "type": "string" },
                     "create": { "type": "boolean" },
-                    "whole_file": { "type": "boolean" }
+                    "whole_file": { "type": "boolean" },
+                    "append": { "type": "boolean" }
                 },
                 "required": ["path", "new_text"]
             }),
@@ -226,6 +229,7 @@ pub fn summarize_code_tool_args(tool_name: &str, args: &Value) -> Value {
             "end_line": args.get("end_line").and_then(Value::as_u64),
             "create": args.get("create").and_then(Value::as_bool).unwrap_or(false),
             "whole_file": args.get("whole_file").and_then(Value::as_bool).unwrap_or(false),
+            "append": args.get("append").and_then(Value::as_bool).unwrap_or(false),
         }),
         "code_run" => json!({
             "argv": args.get("argv").cloned().unwrap_or_else(|| json!([])),
@@ -751,6 +755,14 @@ async fn exec_code_edit(
             .get("whole_file")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    // C-02: append=true appends new_text as trailing line(s) without line numbers.
+    // Like whole_file, a redundant append=true alongside create=true is ignored.
+    let append = !create
+        && call
+            .arguments
+            .get("append")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
     let (mut target_path, rel_path, old_bytes, old_sha256, updated_text, start_line, end_line) =
         if create {
@@ -805,6 +817,12 @@ async fn exec_code_edit(
             };
 
             let (start_line, end_line) = if whole_file {
+                if append {
+                    return tool_err_json(
+                        "invalid_args",
+                        "pass either append=true or whole_file=true, not both",
+                    );
+                }
                 let line_count = current_text.lines().count();
                 if line_count > 200 {
                     return tool_err_json(
@@ -813,12 +831,19 @@ async fn exec_code_edit(
                     );
                 }
                 (1usize, line_count)
+            } else if append {
+                // Append without line numbers: insert after the last line.
+                let line_count = current_text.lines().count();
+                (line_count + 1, line_count)
             } else {
+                let line_count = current_text.lines().count();
                 let Some(start_u64) = call.arguments.get("start_line").and_then(Value::as_u64)
                 else {
                     return tool_err_json(
                         "invalid_args",
-                        "either pass whole_file=true (for files <= 200 lines) or provide both start_line and end_line",
+                        &format!(
+                            "either pass whole_file=true (for files <= 200 lines; '{raw_path}' has {line_count} lines) with the full file in new_text, pass append=true to append trailing line(s), or provide both start_line and end_line",
+                        ),
                     );
                 };
                 if start_u64 == 0 {
@@ -827,7 +852,10 @@ async fn exec_code_edit(
                 let Some(end_u64) = call.arguments.get("end_line").and_then(Value::as_u64) else {
                     return tool_err_json(
                         "invalid_args",
-                        "end_line is required (use end_line = start_line - 1 to insert, or pass whole_file=true for files <= 200 lines)",
+                        &format!(
+                            "end_line is required (got start_line={start_u64} without end_line for '{raw_path}'). To insert/append at line {start_u64}, pass end_line = start_line - 1 (e.g. {{\"path\":\"{raw_path}\",\"start_line\":{start_u64},\"end_line\":{},\"new_text\":\"...\"}}). For files <= 200 lines ('{raw_path}' has {line_count} lines), you can instead pass whole_file=true with the complete file contents in new_text, or pass append=true to append trailing line(s) without line numbers",
+                            start_u64.saturating_sub(1),
+                        ),
                     );
                 };
                 (start_u64 as usize, end_u64 as usize)
@@ -1739,5 +1767,98 @@ mod tests {
             "pub fn ok() {}\n"
         );
         let _ = responder.await;
+    }
+
+    #[tokio::test]
+    async fn code_edit_append_mode_appends_without_end_line() {
+        // C-02 shape: append one line to a small existing file with append=true
+        // and no start_line/end_line.
+        let tmp = TempDirGuard::new("append_mode");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "line one\nline two\n").unwrap();
+
+        let approvals = Arc::new(ApprovalHub::new());
+        let audit = TestAudit::new();
+        let cancel = CancelSignal::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut session_reads = SessionReads::new();
+        let mut ctx = CodeToolExecCtx {
+            repo_root: &repo,
+            deny_roots: &[],
+            approvals: &approvals,
+            audit: &audit,
+            cancel: &cancel,
+            tx: &tx,
+            session_id: "s_append",
+            turn_id: "t_append",
+            owner_user_id: None,
+            approval_timeout: Duration::from_secs(5),
+            session_reads: &mut session_reads,
+        };
+
+        // Appends still require a prior read (stale-read guard applies).
+        let unread = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "a0".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "README.md",
+                    "append": true,
+                    "new_text": "QA test"
+                }),
+            },
+        )
+        .await;
+        assert!(!unread.ok);
+        assert!(unread.output.contains("stale_read"));
+
+        assert!(
+            execute_code_tool(
+                &mut ctx,
+                &ToolCall {
+                    id: "r1".into(),
+                    name: "code_read".into(),
+                    arguments: json!({ "path": "README.md" }),
+                },
+            )
+            .await
+            .ok
+        );
+
+        let approvals_bg = Arc::clone(&approvals);
+        let responder = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let CodeEvent::ApprovalRequired { approval_id, .. } = ev {
+                    approvals_bg.resolve(&approval_id, true).unwrap();
+                    break;
+                }
+            }
+        });
+
+        let ok_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "a1".into(),
+                name: "code_edit".into(),
+                arguments: json!({
+                    "path": "README.md",
+                    "append": true,
+                    "new_text": "QA test"
+                }),
+            },
+        )
+        .await;
+        assert!(
+            ok_res.ok,
+            "append mode should succeed, got: {}",
+            ok_res.output
+        );
+        let _ = responder.await;
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap(),
+            "line one\nline two\nQA test\n"
+        );
     }
 }

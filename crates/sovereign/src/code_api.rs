@@ -528,6 +528,7 @@ async fn post_code_message(
                         turn_id: turn_id_for_loop,
                         tool_calls: 0,
                         status: "error".to_owned(),
+                        model: None,
                     })
                     .await;
             }
