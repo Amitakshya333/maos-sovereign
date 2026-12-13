@@ -14,11 +14,9 @@ function check(label, ok) {
   if (!ok) failures++;
 }
 
-// --- SOV-1 types + Settings notice ---
-check('SOV-1 DaemonStatus.mail_non_loopback_warning typed', types.includes('mail_non_loopback_warning?: string'));
-check('SOV-1 SettingsView reads status from session', settings.includes('mail_non_loopback_warning') && /const \{[^}]*status/.test(settings));
-check('SOV-1 SettingsView renders notice testid', settings.includes('data-testid="settings-mail-warning"'));
-check('SOV-1 SettingsView notice gated on non-empty warning', settings.includes('status?.mail_non_loopback_warning'));
+// --- SOV-1 external mail option + notice removed ---
+check('SOV-1 DaemonStatus.mail_non_loopback_warning removed', !types.includes('mail_non_loopback_warning'));
+check('SOV-1 SettingsView mail warning removed', !settings.includes('mail_non_loopback_warning') && !settings.includes('settings-mail-warning'));
 
 // --- Inbox model switcher + brief note reset ---
 check('INBOX imports useModelSelector', inbox.includes("from './useModelSelector'") || inbox.includes('from "../ring/useModelSelector"'));

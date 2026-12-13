@@ -49,7 +49,6 @@ export interface DaemonStatus {
   audit_ok: boolean;
   sandbox_tier?: string;
   kb_mode?: string;
-  mail_non_loopback_warning?: string;
 }
 
 export interface BotPersona {

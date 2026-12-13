@@ -101,7 +101,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [section, setSection] = useState<SettingsSection>('org-general');
   const { theme, setTheme } = useTheme();
   const [prefs, setPrefs] = useDisplayPrefs();
-  const { refreshModels, status } = useSession();
+  const { refreshModels } = useSession();
 
   const [orgName, setOrgName] = useState(() => window.localStorage.getItem('maos:org:name') || 'Local Workspace');
   const [briefTime, setBriefTime] = useState(() => window.localStorage.getItem('maos:brief:time') || '08:00');
@@ -182,14 +182,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {statusNote && (
             <div className="cw-inline-confirm" role="status">
               <span>{statusNote}</span>
-            </div>
-          )}
-
-          {status?.mail_non_loopback_warning && (
-            <div className="inline-card approval" role="alert" data-testid="settings-mail-warning">
-              <div className="hit-head">
-                <span className="hit-title">Mail warning: {status.mail_non_loopback_warning}</span>
-              </div>
             </div>
           )}
 

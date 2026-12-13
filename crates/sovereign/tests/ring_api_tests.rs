@@ -385,9 +385,9 @@ fn config_startup_validation_table() {
             needle: "smtp_tls",
         },
         Case {
-            name: "smtp_host_outside_allowed_cidrs",
+            name: "smtp_host_non_loopback",
             ring_toml: "[ring]\nenabled = true\n[ring.mail]\nsmtp_host = \"93.184.216.34\"\nsmtp_tls = \"starttls\"\n",
-            needle: "allowed_host_cidrs",
+            needle: "loopback",
         },
         Case {
             name: "root_overlaps_data_dir",

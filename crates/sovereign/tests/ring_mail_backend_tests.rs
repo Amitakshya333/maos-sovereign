@@ -2,7 +2,7 @@ use axum::extract::Path as AxumPath;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use sovereign::config::{IpCidr, RingMailConfig, RingMailDemoServerConfig};
+use sovereign::config::{RingMailConfig, RingMailDemoServerConfig};
 use sovereign::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use sovereign_agent::ring::{
     sha256_file, EmailAttachmentMeta, MailReader, MailSearchQuery, MailTransport, OutgoingMail,
@@ -78,10 +78,6 @@ fn base_mail_cfg(smtp_host: &str, smtp_port: u16, mailpit_api: &str) -> RingMail
         smtp_username: String::new(),
         from_address: "ring@plant.local".to_owned(),
         allowed_recipient_domains: vec!["plant.local".to_owned()],
-        allowed_host_cidrs: vec![
-            IpCidr::parse("127.0.0.0/8").unwrap(),
-            IpCidr::parse("::1/128").unwrap(),
-        ],
         max_recipients: 5,
         max_attachments: 5,
         max_attachment_mb: 10,
@@ -187,9 +183,9 @@ async fn lettre_transport_delivers_to_local_listener() {
 }
 
 #[tokio::test]
-async fn transport_refuses_host_outside_allowed_cidrs() {
-    let tmp = TempDir::new("refuse_cidr");
-    // 192.0.2.1 is outside 127.0.0.0/8; rejected before any TCP connect attempt.
+async fn transport_refuses_non_loopback_host() {
+    let tmp = TempDir::new("refuse_non_loopback");
+    // 192.0.2.1 is non-loopback; rejected before any TCP connect attempt.
     let cfg = base_mail_cfg("192.0.2.1", 25, "http://127.0.0.1:8025");
     let transport = LettreTransport::new(cfg, tmp.path.join("ring-mail.secret"));
     let msg = OutgoingMail {

@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use sovereign_types::{Result, SovereignError};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 /// Parsed IPv4 or IPv6 CIDR block used to enforce `--lan` client allow-listing.
@@ -153,7 +153,6 @@ pub struct RingMailConfig {
     pub smtp_username: String,
     pub from_address: String,
     pub allowed_recipient_domains: Vec<String>,
-    pub allowed_host_cidrs: Vec<IpCidr>,
     pub max_recipients: usize,
     pub max_attachments: usize,
     pub max_attachment_mb: usize,
@@ -223,7 +222,6 @@ struct RawRingMail {
     smtp_username: Option<String>,
     from_address: Option<String>,
     allowed_recipient_domains: Option<Vec<String>>,
-    allowed_host_cidrs: Option<Vec<String>>,
     max_recipients: Option<usize>,
     max_attachments: Option<usize>,
     max_attachment_mb: Option<usize>,
@@ -1170,18 +1168,9 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
         .filter(|s| !s.is_empty())
         .collect();
 
-    let raw_cidrs = raw
-        .allowed_host_cidrs
-        .clone()
-        .unwrap_or_else(|| vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()]);
-    let allowed_host_cidrs = raw_cidrs
-        .iter()
-        .map(|s| IpCidr::parse(s))
-        .collect::<Result<Vec<_>>>()?;
-
-    if !host_matches_cidrs(&smtp_host, &allowed_host_cidrs) {
+    if !is_loopback_host_name(&smtp_host) {
         return Err(SovereignError::PolicyDenied(format!(
-            "ring.mail host '{smtp_host}' is outside allowed_host_cidrs"
+            "ring.mail host '{smtp_host}' must be a loopback host (external mail is disabled)"
         )));
     }
 
@@ -1205,9 +1194,9 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
                 "invalid ring.mail.mailpit_api URL '{mailpit_api}'"
             ))
         })?;
-        if !host_matches_cidrs(&api_host, &allowed_host_cidrs) {
+        if !is_loopback_host_name(&api_host) {
             return Err(SovereignError::PolicyDenied(format!(
-                "ring.mail host '{api_host}' is outside allowed_host_cidrs"
+                "ring.mail host '{api_host}' must be a loopback host (external mail is disabled)"
             )));
         }
     }
@@ -1273,7 +1262,6 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
         smtp_username,
         from_address,
         allowed_recipient_domains,
-        allowed_host_cidrs,
         max_recipients: raw.max_recipients.unwrap_or(5),
         max_attachments: raw.max_attachments.unwrap_or(5),
         max_attachment_mb: raw.max_attachment_mb.unwrap_or(10),
@@ -1293,32 +1281,6 @@ fn is_loopback_host_name(host: &str) -> bool {
         return ip.is_loopback();
     }
     false
-}
-
-fn host_matches_cidrs(host: &str, cidrs: &[IpCidr]) -> bool {
-    if cidrs.is_empty() {
-        return false;
-    }
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return cidrs.iter().any(|c| c.contains(ip));
-    }
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        let v4_ok = cidrs
-            .iter()
-            .any(|c| c.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        let v6_ok = cidrs
-            .iter()
-            .any(|c| c.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        return v4_ok || v6_ok;
-    }
-    match (trimmed, 0u16).to_socket_addrs() {
-        Ok(addrs) => {
-            let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-            !ips.is_empty() && ips.iter().all(|ip| cidrs.iter().any(|c| c.contains(*ip)))
-        }
-        Err(_) => false,
-    }
 }
 
 fn extract_url_host(url: &str) -> Option<String> {
@@ -1515,13 +1477,40 @@ mod tests {
             std::fs::write(
                 &cfg,
                 format!(
-                    "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"{smtp}\"\nsmtp_tls = \"starttls\"\nreader = \"none\"\nmailpit_api = \"http://{api}:8025\"\nallowed_host_cidrs = [\"0.0.0.0/0\", \"::/0\"]\n[ring.mail.demo_server]\nbin = \"./mailpit\"\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n"
+                    "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"{smtp}\"\nsmtp_tls = \"starttls\"\nreader = \"none\"\nmailpit_api = \"http://{api}:8025\"\n[ring.mail.demo_server]\nbin = \"./mailpit\"\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n"
                 ),
             )
             .unwrap();
             let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
             assert!(err.to_string().contains("loopback"));
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn non_loopback_mail_host_is_always_rejected_even_with_tls() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_mail_loopback_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = root.join("sovereign.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"mail.example.com\"\nsmtp_tls = \"starttls\"\nallowed_host_cidrs = [\"0.0.0.0/0\", \"::/0\"]\nreader = \"none\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "err={err}");
+
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"127.0.0.1\"\nsmtp_tls = \"none\"\nreader = \"mailpit\"\nmailpit_api = \"http://10.0.0.5:8025\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "err={err}");
         let _ = std::fs::remove_dir_all(root);
     }
 

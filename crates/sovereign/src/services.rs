@@ -1,6 +1,6 @@
 use crate::audit::AuditStore;
 use crate::bots::{load_agent_personas, load_ring_bots, BotPublic};
-use crate::config::{find_git_metadata, IpCidr, SovereignConfig, VaultConfig};
+use crate::config::{find_git_metadata, SovereignConfig, VaultConfig};
 use crate::ring_extract::RingExtract;
 use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use crate::server::{generate_session_token, AppServices};
@@ -680,30 +680,6 @@ pub fn build_app_services_with_ring_extractor(
     llm_override: Option<Arc<dyn AgentLlm>>,
     ring_extractor: Option<Arc<dyn DocExtractor>>,
 ) -> Result<AppServices> {
-    let loopback_cidrs = [
-        IpCidr::parse("127.0.0.0/8").expect("static loopback CIDR is valid"),
-        IpCidr::parse("127.0.0.1/32").expect("static loopback CIDR is valid"),
-        IpCidr::parse("::1/128").expect("static loopback CIDR is valid"),
-    ];
-    let mail_non_loopback_warning = if cfg
-        .ring
-        .mail
-        .allowed_host_cidrs
-        .iter()
-        .any(|cidr| !loopback_cidrs.contains(cidr))
-    {
-        let warning =
-            "mail allowed_host_cidrs includes non-loopback CIDRs; mail may connect to remote hosts"
-                .to_owned();
-        tracing::warn!(
-            allowed_host_cidrs = ?cfg.ring.mail.allowed_host_cidrs,
-            warning = %warning,
-            "ring.mail allows non-loopback hosts"
-        );
-        Some(warning)
-    } else {
-        None
-    };
     let kb = open_kb_store(cfg)?;
     let users = Arc::new(UserStore::open(UserStore::ring_db_path(&cfg.data_dir))?);
     if cfg.kb_mode() == "hybrid" && tokio::runtime::Handle::try_current().is_ok() {
@@ -963,7 +939,6 @@ pub fn build_app_services_with_ring_extractor(
         tool_deps,
         approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         ring,
-        mail_non_loopback_warning,
     })
 }
 

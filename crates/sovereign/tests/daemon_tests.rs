@@ -71,7 +71,7 @@ async fn spawn_test_daemon(
     with_gui: bool,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
     let (tmp, base, token, _state, handle) =
-        spawn_test_daemon_custom(label, with_bots, with_gui, None, None, None).await;
+        spawn_test_daemon_custom(label, with_bots, with_gui, None, None).await;
     (tmp, base, token, handle)
 }
 
@@ -82,7 +82,7 @@ async fn spawn_test_daemon_with_gpu(
     gpu: Option<Arc<GpuCoordinator>>,
 ) -> (TempDirGuard, String, String, tokio::task::JoinHandle<()>) {
     let (tmp, base, token, _state, handle) =
-        spawn_test_daemon_custom(label, with_bots, with_gui, gpu, None, None).await;
+        spawn_test_daemon_custom(label, with_bots, with_gui, gpu, None).await;
     (tmp, base, token, handle)
 }
 
@@ -92,7 +92,6 @@ async fn spawn_test_daemon_custom(
     with_gui: bool,
     gpu: Option<Arc<GpuCoordinator>>,
     llm_override: Option<Arc<dyn AgentLlm>>,
-    mail_allowed_host_cidrs: Option<&str>,
 ) -> (
     TempDirGuard,
     String,
@@ -144,12 +143,9 @@ system_prompt = "Analyse telemetry."
     }
 
     let cfg_path = tmp.path().join("sovereign.toml");
-    let mail_config = mail_allowed_host_cidrs
-        .map(|cidrs| format!("\n[ring.mail]\nallowed_host_cidrs = {cidrs}\n"))
-        .unwrap_or_default();
     fs::write(
         &cfg_path,
-        format!("[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./space data dir\"\nweb_gui_dist = \"./web-gui/dist\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\n{mail_config}"),
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./space data dir\"\nweb_gui_dist = \"./web-gui/dist\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\n",
     )
     .unwrap();
 
@@ -700,7 +696,7 @@ async fn daemon_chat_sse_approval_artifact_download_and_disconnect() {
     ]);
 
     let (tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("c4_full_sse", true, false, None, Some(llm), None).await;
+        spawn_test_daemon_custom("c4_full_sse", true, false, None, Some(llm)).await;
     let client = reqwest::Client::new();
 
     // 1. Streaming SSE /api/chat with 2 interactive approvals and 1 .xlsx artifact download
@@ -1532,7 +1528,7 @@ fn token_file_guard_enforces_0600_and_resets_permissive_mode() {
 #[tokio::test]
 async fn kb_ingest_records_started_completed_failed_and_fails_closed_when_audit_fails() {
     let (tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("kb_ingest_audit", false, false, None, None, None).await;
+        spawn_test_daemon_custom("kb_ingest_audit", false, false, None, None).await;
 
     let good_file = tmp.path().join("workspace").join("good.txt");
     let empty_dir = tmp.path().join("workspace").join("empty_dir");
@@ -1620,7 +1616,7 @@ async fn kb_ingest_records_started_completed_failed_and_fails_closed_when_audit_
 #[tokio::test]
 async fn kb_search_respects_optional_scope_filter_via_http() {
     let (_tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("kb_scope_http", false, false, None, None, None).await;
+        spawn_test_daemon_custom("kb_scope_http", false, false, None, None).await;
 
     state
         .kb
@@ -1767,7 +1763,7 @@ async fn cw11_agent_routes_allow_non_admin_with_caller_acl() {
     // CW-11 replaces the temporary CW-04 admin-only gate with per-caller ACL:
     // non-admin callers reach chat/ring/approvals; isolation is enforced per caller.
     let (_tmp, base, token, state, handle) =
-        spawn_test_daemon_custom("cw11_agent_acl", false, false, None, None, None).await;
+        spawn_test_daemon_custom("cw11_agent_acl", false, false, None, None).await;
 
     // Non-admin ring_users caller with a known token.
     let user_token = "cw11-ring-user-token";
@@ -2025,32 +2021,19 @@ async fn extra_only_model_config_initializes_gpu_coordinator() {
 }
 
 #[tokio::test]
-async fn status_exposes_non_loopback_mail_warning_and_omits_default_loopback() {
-    let (_tmp, base, token, _state, handle) = spawn_test_daemon_custom(
-        "mail_non_loopback_warning",
-        false,
-        false,
-        None,
-        None,
-        Some("[\"127.0.0.0/8\", \"::1/128\", \"10.0.0.0/8\"]"),
+async fn daemon_rejects_non_loopback_mail_and_omits_warning_from_status() {
+    let tmp = TempDirGuard::new("mail_reject_non_loopback");
+    let cfg_path = tmp.path().join("sovereign.toml");
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"10.0.0.5\"\nsmtp_tls = \"starttls\"\nallowed_host_cidrs = [\"127.0.0.0/8\", \"10.0.0.0/8\"]\nreader = \"none\"\n",
     )
-    .await;
-    let client = reqwest::Client::new();
-    let status: serde_json::Value = client
-        .get(format!("{base}/api/status"))
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(status["mail_non_loopback_warning"]
-        .as_str()
-        .is_some_and(|warning| warning.contains("non-loopback")));
-    handle.abort();
+    .unwrap();
+    let err = SovereignConfig::load(Some(&cfg_path), None).unwrap_err();
+    assert!(err.to_string().contains("loopback"), "err={err}");
 
     let (_tmp, base, token, handle) = spawn_test_daemon("mail_loopback_default", false, false).await;
+    let client = reqwest::Client::new();
     let status: serde_json::Value = client
         .get(format!("{base}/api/status"))
         .header(AUTHORIZATION, format!("Bearer {token}"))

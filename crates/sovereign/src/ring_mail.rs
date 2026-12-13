@@ -1,4 +1,4 @@
-use crate::config::{IpCidr, RingMailConfig};
+use crate::config::RingMailConfig;
 use lettre::message::{header::ContentType, Attachment, Mailbox, Message, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
@@ -37,31 +37,21 @@ pub fn format_mailpit_args(smtp_addr: &str, listen_addr: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn resolve_and_check_host_cidrs(
-    host: &str,
-    port: u16,
-    allowed: &[IpCidr],
-) -> RingResult<SocketAddr> {
-    let addrs = resolve_checked_addrs(host, port, allowed)?;
+/// Resolves `host:port` and rejects any literal or DNS address outside loopback.
+pub fn resolve_and_check_loopback(host: &str, port: u16) -> RingResult<SocketAddr> {
+    let addrs = resolve_loopback_addrs(host, port)?;
     Ok(addrs[0])
 }
 
-fn resolve_checked_addrs(host: &str, port: u16, allowed: &[IpCidr]) -> RingResult<Vec<SocketAddr>> {
-    if allowed.is_empty() {
-        return Err(RingError::new(
-            "mail_policy",
-            format!("host '{host}' rejected: allowed_host_cidrs is empty"),
-        ));
-    }
-
+fn resolve_loopback_addrs(host: &str, port: u16) -> RingResult<Vec<SocketAddr>> {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if allowed.iter().any(|c| c.contains(ip)) {
+        if ip.is_loopback() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
         return Err(RingError::new(
             "mail_policy",
-            format!("host '{host}' ({ip}) is outside allowed_host_cidrs"),
+            format!("host '{host}' ({ip}) is non-loopback; external mail is disabled"),
         ));
     }
 
@@ -81,11 +71,11 @@ fn resolve_checked_addrs(host: &str, port: u16, allowed: &[IpCidr]) -> RingResul
         ));
     }
     for sa in &addrs {
-        if !allowed.iter().any(|c| c.contains(sa.ip())) {
+        if !sa.ip().is_loopback() {
             return Err(RingError::new(
                 "mail_policy",
                 format!(
-                    "mail host '{host}' resolved to {} outside allowed_host_cidrs",
+                    "mail host '{host}' resolved to non-loopback {}; external mail is disabled",
                     sa.ip()
                 ),
             ));
@@ -321,11 +311,7 @@ impl MailTransport for LettreTransport {
                 }
             }
 
-            let resolved = resolve_and_check_host_cidrs(
-                &self.cfg.smtp_host,
-                self.cfg.smtp_port,
-                &self.cfg.allowed_host_cidrs,
-            )?;
+            let resolved = resolve_and_check_loopback(&self.cfg.smtp_host, self.cfg.smtp_port)?;
 
             if self.cfg.smtp_tls == "none" && !resolved.ip().is_loopback() {
                 return Err(RingError::new(
@@ -463,7 +449,7 @@ impl MailpitReader {
             )
         })?;
         let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
-        let addrs = resolve_checked_addrs(host_clean, port, &self.cfg.allowed_host_cidrs)?;
+        let addrs = resolve_loopback_addrs(host_clean, port)?;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
