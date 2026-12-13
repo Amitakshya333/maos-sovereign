@@ -5650,6 +5650,25 @@
   .cw-page-scroll {
     padding-bottom: calc(var(--space-32) + var(--space-32) + var(--space-32));
   }
+
+  .cw-vault-svg {
+    height: auto;
+    aspect-ratio: 760 / 460;
+    min-height: 240px;
+    max-height: 420px;
+  }
+
+  .cw-week-cal {
+    display: flex;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: var(--space-6);
+  }
+
+  .cw-week-col {
+    flex: 0 0 168px;
+    min-height: 220px;
+  }
 }
 
 @media (max-width: 640px) {
@@ -5690,18 +5709,6 @@
 
   .cw-mem-row {
     flex-wrap: wrap;
-  }
-
-  .cw-week-cal {
-    display: flex;
-    overflow-x: auto;
-    max-width: 100%;
-    padding-bottom: var(--space-6);
-  }
-
-  .cw-week-col {
-    flex: 0 0 168px;
-    min-height: 220px;
   }
 
   .cw-feed {

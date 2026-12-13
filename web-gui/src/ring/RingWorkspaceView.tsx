@@ -109,6 +109,20 @@ const UNREAD_KEY = 'maos:cw:unread-threads';
 const LOOK_PREFS_KEY = 'maos:cw:avatar-looks';
 const BACKUP_MODEL_KEY = 'maos:cw:backup-models';
 const INSTRUCTIONS_KEY = 'maos:cw:instructions';
+const RIGHT_TAB_KEY = 'maos:ring:right-tab';
+const PERSISTED_RIGHT_TABS = new Set<RightTab>(['overview', 'files', 'threads', 'settings']);
+
+function readRightTab(): RightTab {
+  try {
+    const raw = window.localStorage.getItem(RIGHT_TAB_KEY);
+    if (raw && PERSISTED_RIGHT_TABS.has(raw as RightTab)) {
+      return raw as RightTab;
+    }
+  } catch {
+    // storage optional
+  }
+  return 'overview';
+}
 
 function stripMarkdownSyntax(text: string): string {
   return text
@@ -373,7 +387,15 @@ export function RingWorkspaceView() {
   const [rightOpen, setRightOpen] = useState<boolean>(
     () => typeof window === 'undefined' || window.innerWidth > 1060,
   );
-  const [rightTab, setRightTab] = useState<RightTab>('overview');
+  const [rightTab, setRightTab] = useState<RightTab>(() => readRightTab());
+  useEffect(() => {
+    if (!PERSISTED_RIGHT_TABS.has(rightTab)) return;
+    try {
+      window.localStorage.setItem(RIGHT_TAB_KEY, rightTab);
+    } catch {
+      // storage optional
+    }
+  }, [rightTab]);
   const [previewExpanded, setPreviewExpanded] = useState<boolean>(false);
   const [filesSearch, setFilesSearch] = useState('');
   const [filesSort, setFilesSort] = useState<'recent' | 'name'>('recent');

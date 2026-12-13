@@ -13,6 +13,7 @@ import {
   getMemoryV2,
   getRingConfig,
   patchMemoryV2,
+  RingApiError,
   undoMemoryJournal,
 } from './ringClient';
 import type {
@@ -103,8 +104,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   const [clearConfirm, setClearConfirm] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
 
-  // One-line Undo toast
+  // One-line Undo toast & pending failed undo for Retry
   const [toast, setToast] = useState<{ text: string; journalId: string } | null>(null);
+  const [pendingUndoId, setPendingUndoId] = useState<string | null>(null);
 
   const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
   const isAboutMe = scope === 'about_me';
@@ -138,6 +140,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   }, []);
 
   useEffect(() => {
+    setPendingUndoId(null);
     void loadMemory(scope);
   }, [scope, loadMemory]);
 
@@ -177,9 +180,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     setErrorMsg(null);
     try {
       await undoMemoryJournal(journalId);
+      setPendingUndoId(null);
       setToast(null);
       await loadMemory(scope);
     } catch (err) {
+      if (err instanceof RingApiError && err.status === 409) {
+        setPendingUndoId(null);
+        setErrorMsg(null);
+        setToast({ text: 'Already undone', journalId: '' });
+        await loadMemory(scope);
+        return;
+      }
+      setPendingUndoId(journalId);
       setErrorMsg(friendlyLoadError(err, 'Could not undo change.'));
     }
   };
@@ -633,8 +645,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               type="button"
               className="cw-mini-btn"
               onClick={() => {
-                setLoading(true);
-                void loadMemory(scope);
+                if (pendingUndoId) {
+                  void handleUndo(pendingUndoId);
+                } else {
+                  setLoading(true);
+                  void loadMemory(scope);
+                }
               }}
               data-testid="memory-retry-btn"
             >
@@ -722,14 +738,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
         {toast && (
           <div className="cw-toast" role="status" aria-live="polite" data-testid="memory-toast">
             <span>{toast.text}</span>
-            <button
-              type="button"
-              className="cw-toast-undo"
-              onClick={() => void handleUndo(toast.journalId)}
-              data-testid="memory-toast-undo"
-            >
-              Undo
-            </button>
+            {Boolean(toast.journalId) && (
+              <button
+                type="button"
+                className="cw-toast-undo"
+                onClick={() => void handleUndo(toast.journalId)}
+                data-testid="memory-toast-undo"
+              >
+                Undo
+              </button>
+            )}
             <button
               type="button"
               className="cw-toast-close"
