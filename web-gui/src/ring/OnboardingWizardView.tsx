@@ -23,6 +23,32 @@ export interface OnboardingWizardViewProps {
   onBack: () => void;
 }
 
+function stripVerbatimPrefix(p: string): string {
+  return p.replace(/^\\\\\?\\(?:UNC\\)?/i, (m) => (m.toUpperCase().includes('UNC') ? '\\\\' : ''));
+}
+
+function normalizeRoutineSchedule(raw: string): string {
+  const s = raw.trim();
+  const m = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+(\*|1-5)$/i.exec(s);
+  if (m) {
+    const hh = m[2].padStart(2, '0');
+    const mm = m[1].padStart(2, '0');
+    return m[3] === '1-5' ? `weekdays ${hh}:${mm}` : `daily ${hh}:${mm}`;
+  }
+  const everyMin = /^\*\/(\d+)\s+\*\s+\*\s+\*\s+\*$/.exec(s);
+  if (everyMin) return `every ${everyMin[1]}m`;
+  return s;
+}
+
+function formatRoutineSchedule(raw: string): string {
+  const norm = normalizeRoutineSchedule(raw);
+  const low = norm.toLowerCase();
+  if (low.startsWith('daily ')) return `Daily at ${norm.slice(6).trim()}`;
+  if (low.startsWith('weekdays ')) return `Weekdays at ${norm.slice(9).trim()}`;
+  if (low.startsWith('every ')) return `Every ${norm.slice(6).trim()}`;
+  return norm;
+}
+
 export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
   onComplete,
   onBack,
@@ -149,9 +175,9 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
         suggested_coworkers: (draft.suggested_coworkers ?? []).filter(
           (c) => includedCoworkers[c.id] !== false,
         ),
-        suggested_routines: (draft.suggested_routines ?? []).filter(
-          (_, i) => includedRoutines[i] !== false,
-        ),
+        suggested_routines: (draft.suggested_routines ?? [])
+          .filter((_, i) => includedRoutines[i] !== false)
+          .map((r) => ({ ...r, schedule: normalizeRoutineSchedule(r.schedule) })),
       };
       const res = await confirmDiscoveryDomain(updatedDomain);
       setConfirmed(res.confirmed);
@@ -197,10 +223,12 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
           <section className="cw-inbox-group" data-testid="onboarding-step-1">
             <div className="cw-section-label">CONNECTED SOURCES · {sources.length}</div>
             <div className="cw-mem-list">
-              {sources.map((src) => (
+              {sources.map((src) => {
+                const displayLoc = stripVerbatimPrefix(src.location);
+                return (
                 <div key={src.source_id} className="cw-mem-row">
                   <div className="cw-mem-row-body">
-                    <div className="cw-mem-val">{src.location}</div>
+                    <div className="cw-mem-val">{displayLoc}</div>
                     <div className="cw-mem-quote">
                       {src.kind} · scope {src.scope} · {src.clearance} · retention {src.retention_days}d
                     </div>
@@ -208,7 +236,7 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
                   <button
                     type="button"
                     className="cw-mini-btn"
-                    aria-label={`Remove source ${src.location}`}
+                    aria-label={`Remove source ${displayLoc}`}
                     title="Remove source"
                     disabled={busy}
                     onClick={() => void handleRemoveSource(src.source_id)}
@@ -216,7 +244,8 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
                     <TrashIcon size={13} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             <form className="cw-ctx-card cw-onboard-form" onSubmit={(e) => void handleAddSource(e)}>
@@ -377,7 +406,7 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
                         />
                         <div>
                           <strong>{r.title_sentence}</strong>
-                          <div className="cw-mem-quote">{r.schedule}</div>
+                          <div className="cw-mem-quote">{formatRoutineSchedule(r.schedule)}</div>
                         </div>
                       </label>
                     ))}
