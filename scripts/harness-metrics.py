@@ -82,9 +82,9 @@ def main():
     with db:
         rows = db.execute(
             "select coalesce(r.route_kind, '<null>'), r.status, r.created_at, "
-            "r.finished_at, r.updated_at, r.state_json, coalesce(r.goal, ''), "
+            "r.finished_at, r.updated_at, r.state_json, coalesce(r.prompt, ''), "
             "coalesce(t.title, '') "
-            "from ring_runs r left join ring_threads t on t.id = r.thread_id"
+            "from ring_runs r left join ring_threads t on t.thread_id = r.thread_id"
         ).fetchall()
 
     def is_probe(goal, title):
