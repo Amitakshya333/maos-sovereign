@@ -421,6 +421,11 @@ pub static RING_MAIL_TOOLS: &[RingToolSpec] = &[
 
 pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
     RingToolSpec {
+        name: "read_note",
+        effect: Effect::Read,
+        schema: schema_read_note,
+    },
+    RingToolSpec {
         name: "read_document",
         effect: Effect::Read,
         schema: schema_read_document,
@@ -591,9 +596,10 @@ fn schema_list_dir(_ctx: &SchemaCtx) -> Value {
         "required": ["path"],
         "additionalProperties": false,
         "properties": {
-            "path": { "type": "string", "description": "Directory VPath (a folder, never a file), e.g. downloads:/ or workspace:/" },
+            "path": { "type": "string", "description": "Directory or file VPath, e.g. downloads:/ or workspace:/" },
             "roots": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
             "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
+            "sort": { "type": "string", "enum": ["name", "modified"] },
             "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
         }
     })
@@ -835,6 +841,89 @@ fn schema_read_document(ctx: &SchemaCtx) -> Value {
             "page": { "type": "integer", "minimum": 1 },
             "max_chars": { "type": "integer", "minimum": 500, "maximum": 6000 }
         }
+    })
+}
+
+fn schema_read_note(_ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+            "path": { "type": "string", "minLength": 1, "maxLength": 240 },
+            "max_chars": { "type": "integer", "minimum": 500, "maximum": 6000 }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadNoteArgs {
+    path: String,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+fn preview_read_note(
+    args: Value,
+    ctx: &ToolRunCtx<'_>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: ReadNoteArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let raw_path = parsed.path.trim();
+    let relative = raw_path
+        .split_once(":/")
+        .map(|(_, path)| path)
+        .unwrap_or(raw_path)
+        .trim_start_matches('/');
+    if relative.is_empty()
+        || relative.chars().count() > 240
+        || relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(RingError::invalid_input(
+            "read_note path must be a non-empty relative note path without traversal segments",
+        ));
+    }
+    let clean_path = relative;
+    let dctx =
+        doc_ctx.ok_or_else(|| RingError::new("unavailable", "note reader context unavailable"))?;
+    let vault = dctx
+        .tool_deps
+        .and_then(|td| td.company_vault.as_ref())
+        .ok_or_else(|| RingError::new("unavailable", "company vault is not configured"))?;
+    let caller = dctx
+        .caller
+        .ok_or_else(|| RingError::new("unavailable", "caller context unavailable"))?;
+    let content = vault
+        .read_note(caller, clean_path)
+        .map_err(RingError::from)?
+        .ok_or_else(|| {
+            RingError::not_found("not_found", format!("note '{clean_path}' not found"))
+        })?;
+    let cap = parsed
+        .max_chars
+        .unwrap_or(READ_DOCUMENT_DEFAULT_CHARS)
+        .clamp(500, 6000);
+    let total_chars = content.chars().count();
+    let clipped: String = content.chars().take(cap).collect();
+    let taint_added = vec![Taint {
+        level: TaintLevel::Content,
+        source: TaintSource::Kb,
+        source_ref: format!("vault:{clean_path}"),
+        step_id: ctx.step_id.to_owned(),
+    }];
+
+    Ok(PreviewOutcome::Result {
+        value: json!({
+            "ok": true,
+            "path": clean_path,
+            "text": wrap_evidence(&clipped),
+            "truncated": total_chars > cap,
+        }),
+        taint_added,
     })
 }
 
@@ -1094,8 +1183,18 @@ struct ListDirArgs {
     roots: Vec<String>,
     #[serde(default = "default_depth")]
     depth: u8,
+    #[serde(default)]
+    sort: Option<ListDirSort>,
     #[serde(default = "default_limit")]
     limit: usize,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ListDirSort {
+    Name,
+    #[serde(alias = "modified_desc")]
+    Modified,
 }
 
 fn default_depth() -> u8 {
@@ -1249,6 +1348,9 @@ pub fn validate_folder_vpath(roots: &RingRoots, field: &str, raw: &str) -> RingR
             .map(|m| !m.is_dir())
             .unwrap_or(false)
         {
+            if field == "path" {
+                return Ok(());
+            }
             return Err(RingError::invalid_input(format!(
                 "'{field}' must be a folder, never a file; did you mean '{parent}'?"
             )));
@@ -1285,6 +1387,7 @@ pub async fn preview_with_extract(
         "search_files" => preview_search_files(args, ctx).await,
         "find_duplicates" => preview_find_duplicates(args, ctx).await,
         "read_document" => preview_read_document(args, ctx, mail_ctx, doc_ctx).await,
+        "read_note" => preview_read_note(args, ctx, doc_ctx),
         "extract_table" => preview_extract_table(args, ctx, mail_ctx, doc_ctx).await,
         "extract_fields" => preview_extract_fields(args, ctx, mail_ctx, doc_ctx, extract_ctx).await,
         "table_to_xlsx" => preview_table_to_xlsx(args, ctx, mail_ctx, doc_ctx).await,
@@ -1564,58 +1667,90 @@ async fn preview_list_dir(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<P
     let limit = parsed.limit.clamp(1, 200);
     let mut all_entries: Vec<FileMeta> = Vec::new();
     let mut taint_added = Vec::new();
-    let mut truncated = false;
+    let mut scanned_roots = Vec::new();
+    let mut notes = Vec::new();
+    let mut listed_parent = None;
+    let fetch_limit = if parsed.sort.unwrap_or(ListDirSort::Name) == ListDirSort::Modified {
+        201
+    } else {
+        limit + 1
+    };
 
     for vp in &targets {
+        let dir = match ctx.host.stat(vp).await? {
+            Some(meta) if !meta.is_dir => {
+                let parent = vp.parent().ok_or_else(|| {
+                    RingError::invalid_input(format!("file path '{vp}' has no parent directory"))
+                })?;
+                notes.push(format!(
+                    "Listed parent directory '{}' because '{}' is a file.",
+                    parent, vp
+                ));
+                listed_parent.get_or_insert_with(|| (vp.clone(), parent.clone()));
+                parent
+            }
+            Some(_) | None => vp.clone(),
+        };
         if !ctx.pins.source_root.is_empty()
             && !ctx
                 .pins
                 .source_root
                 .iter()
                 .chain(ctx.pins.dest_root.iter())
-                .any(|p| vpath_matches_pin(vp, p))
+                .any(|p| vpath_matches_pin(&dir, p))
         {
             return Err(RingError::pin_violation(format!(
-                "source '{vp}' is outside pinned source_root"
+                "source '{dir}' is outside pinned source_root"
             )));
         }
-        let entries = match ctx.host.stat(vp).await? {
+        let entries = match ctx.host.stat(&dir).await? {
             None => Vec::new(),
-            Some(_) => ctx.host.list(vp, depth, limit + 1).await?,
+            Some(_) => ctx.host.list(&dir, depth, fetch_limit).await?,
         };
-        if all_entries.len() + entries.len() > limit {
-            truncated = true;
-        }
-        for m in entries {
-            if all_entries.len() < limit {
-                all_entries.push(m);
-            }
-        }
+        all_entries.extend(entries);
+        scanned_roots.push(dir.clone());
         taint_added.push(Taint {
             level: TaintLevel::Names,
             source: TaintSource::File,
-            source_ref: vp.as_str().to_owned(),
+            source_ref: dir.as_str().to_owned(),
             step_id: ctx.step_id.to_owned(),
         });
     }
+
+    if parsed.sort == Some(ListDirSort::Modified) {
+        all_entries.sort_by(|a, b| {
+            b.modified_ns
+                .cmp(&a.modified_ns)
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+    let truncated = all_entries.len() > limit;
+    all_entries.truncate(limit);
 
     let records: Vec<FileRecord> = all_entries
         .into_iter()
         .map(|m| ctx.schema_ctx.register_file(m))
         .collect();
-    let primary_path = targets[0].clone();
-    let scanned_roots: Vec<&str> = targets.iter().map(|v| v.as_str()).collect();
+    let primary_path = scanned_roots[0].clone();
+    let scanned_roots: Vec<&str> = scanned_roots.iter().map(|v| v.as_str()).collect();
 
-    Ok(PreviewOutcome::Result {
-        value: json!({
-            "ok": true,
-            "path": primary_path,
-            "scanned_roots": scanned_roots,
-            "entries": records,
-            "truncated": truncated,
-        }),
-        taint_added,
-    })
+    let mut value = json!({
+        "ok": true,
+        "path": primary_path,
+        "scanned_roots": scanned_roots,
+        "entries": records,
+        "truncated": truncated,
+    });
+    if !notes.is_empty() {
+        value["note"] = json!(notes.join(" "));
+    }
+    if let Some((requested, parent)) = listed_parent {
+        value["requested_file"] = json!(requested.as_str());
+        value["resolved_parent"] = json!(parent.as_str());
+    }
+
+    Ok(PreviewOutcome::Result { value, taint_added })
 }
 
 async fn preview_search_files(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<PreviewOutcome> {
@@ -1821,23 +1956,36 @@ async fn preview_move_or_copy(
             dest_vp.join(&folder)?
         };
         for fref in group.files {
-            if kind == BatchOpKind::Copy {
-                if let FileRef::VPath(vp) = &fref {
-                    if vp.root() == "artifact" {
-                        let key = vp.as_str().to_owned();
-                        if !seen_refs.insert(key.clone()) {
-                            duplicates_ignored.push(key);
-                            continue;
-                        }
-                        requests.push(BatchRequest::Copy {
-                            from: vp.clone(),
-                            dest_dir: target_dir.clone(),
-                        });
-                        continue;
-                    }
-                }
-            }
             let (key, vp) = resolve_file_ref(&fref, ctx)?;
+            if vp.root() == "artifact" {
+                if kind != BatchOpKind::Copy {
+                    return Err(RingError::invalid_input(
+                        "artifacts can be copied but not moved",
+                    ));
+                }
+                let art_id = vp.rel();
+                let run_member = mail_ctx.is_some_and(|m| {
+                    m.run_artifacts
+                        .iter()
+                        .any(|id| id == art_id || id == vp.as_str())
+                });
+                let handle_member = ctx.schema_ctx.handles.values().any(|rec| rec.path == vp);
+                if mail_ctx.is_some() && !run_member && !handle_member {
+                    return Err(RingError::invalid_input(format!(
+                        "artifact '{}' is not part of this run",
+                        vp
+                    )));
+                }
+                let registry = artifacts_reg.ok_or_else(|| {
+                    RingError::new("unavailable", "artifact registry is unavailable")
+                })?;
+                registry
+                    .get_bytes(art_id)
+                    .map_err(RingError::from)?
+                    .ok_or_else(|| {
+                        RingError::not_found("not_found", format!("artifact '{art_id}' not found"))
+                    })?;
+            }
             if !seen_refs.insert(key.clone()) {
                 duplicates_ignored.push(key);
                 continue;
@@ -2130,7 +2278,11 @@ fn resolve_file_ref(fref: &FileRef, ctx: &ToolRunCtx<'_>) -> RingResult<(String,
             Ok((h.clone(), rec.path.clone()))
         }
         FileRef::VPath(vp) => {
-            let checked = ctx.roots.parse(vp.as_str())?;
+            let checked = if vp.root() == "artifact" {
+                VPath::parse_syntax(vp.as_str())?
+            } else {
+                ctx.roots.parse(vp.as_str())?
+            };
             Ok((checked.as_str().to_owned(), checked))
         }
     }
@@ -3065,6 +3217,8 @@ async fn preview_reused_tool(
     if let Some(obj) = value.as_object_mut() {
         obj.entry("ok".to_owned()).or_insert(Value::Bool(res.ok));
         if !res.artifacts.is_empty() {
+            obj.entry("vpath".to_owned())
+                .or_insert_with(|| Value::String(format!("artifact:/{}", res.artifacts[0].id)));
             let arts = serde_json::to_value(&res.artifacts).unwrap_or_else(|_| json!([]));
             obj.insert("created_artifacts".into(), arts);
         }
@@ -4222,45 +4376,68 @@ fn resolve_artifact_bytes(
     spec: &str,
     mail_ctx: Option<&MailToolCtx<'_>>,
 ) -> RingResult<Option<(Vec<u8>, String)>> {
-    let Some(art_id) = spec.strip_prefix("artifact:/") else {
-        return Ok(None);
-    };
-    let art_id = art_id.trim();
-    if art_id.is_empty() {
-        return Err(RingError::invalid_input(format!(
-            "invalid artifact reference '{spec}'"
-        )));
+    if let Some(art_id) = spec.strip_prefix("artifact:/") {
+        let art_id = art_id.trim();
+        if art_id.is_empty() {
+            return Err(RingError::invalid_input(format!(
+                "invalid artifact reference '{spec}'"
+            )));
+        }
+        let Some(mctx) = mail_ctx else {
+            return Err(RingError::invalid_input(format!(
+                "artifact '{spec}' cannot be resolved without an artifact registry"
+            )));
+        };
+        if !mctx.run_artifacts.iter().any(|a| a == art_id || a == spec) {
+            return Err(RingError::invalid_input(format!(
+                "artifact '{spec}' is not part of this run"
+            )));
+        }
+        let registry = mctx.artifacts.ok_or_else(|| {
+            RingError::invalid_input(format!("artifact registry unavailable for '{spec}'"))
+        })?;
+        let loaded = registry
+            .get_bytes(art_id)
+            .map_err(RingError::from)?
+            .ok_or_else(|| RingError::invalid_input(format!("unknown artifact '{spec}'")))?;
+        let name = Path::new(&loaded.metadata.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(art_id)
+            .to_owned();
+        return Ok(Some((loaded.bytes, name)));
     }
-    let Some(mctx) = mail_ctx else {
-        return Err(RingError::invalid_input(format!(
-            "artifact '{spec}' cannot be resolved without an artifact registry"
-        )));
-    };
-    if !mctx
-        .run_artifacts
-        .iter()
-        .any(|a| a == art_id || a == spec)
+    if let Some(rel) = spec
+        .strip_prefix("artifacts:/")
+        .or_else(|| spec.strip_prefix("artifacts/"))
     {
-        return Err(RingError::invalid_input(format!(
-            "artifact '{spec}' is not part of this run"
-        )));
+        let rel = rel.trim().trim_start_matches('/');
+        if let (Some(mctx), false) = (mail_ctx, rel.is_empty()) {
+            if let Some(registry) = mctx.artifacts {
+                for raw_id in mctx.run_artifacts {
+                    let art_id = raw_id.strip_prefix("artifact:/").unwrap_or(raw_id).trim();
+                    if let Some(loaded) = registry.get_bytes(art_id).map_err(RingError::from)? {
+                        let stored_rel = loaded
+                            .metadata
+                            .path
+                            .strip_prefix("artifacts/")
+                            .unwrap_or(loaded.metadata.path.as_str());
+                        if stored_rel == rel {
+                            let name = Path::new(&loaded.metadata.path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(art_id)
+                                .to_owned();
+                            return Ok(Some((loaded.bytes, name)));
+                        }
+                    }
+                }
+            }
+        }
     }
-    let registry = mctx.artifacts.ok_or_else(|| {
-        RingError::invalid_input(format!(
-            "artifact registry unavailable for '{spec}'"
-        ))
-    })?;
-    let loaded = registry
-        .get_bytes(art_id)
-        .map_err(RingError::from)?
-        .ok_or_else(|| RingError::invalid_input(format!("unknown artifact '{spec}'")))?;
-    let name = Path::new(&loaded.metadata.path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(art_id)
-        .to_owned();
-    Ok(Some((loaded.bytes, name)))
+    Ok(None)
 }
 
 /// Load document bytes for `read_document` / `extract_table` / `extract_fields`.

@@ -3115,24 +3115,32 @@ impl RingRuntime {
                     }
                     Route::Chat => {
                         if !at_mentions.is_empty()
-                            && !Self::prompt_calls_for_specialist_tools(&req.prompt)
+                            && !Self::prompt_calls_for_specialist_tools(
+                                at_mentions[0].1.trim(),
+                            )
                         {
                             // Conceptual @mention: answer directly as the first-mentioned
-                            // specialist instead of delegating (zero-handle delegation
-                            // fabricates file args like read_document("main.rs")).
+                            // specialist using the cleaned task string instead of raw
+                            // @Lead boilerplate (zero-handle delegation fabricates file args).
                             let direct_bot = at_mentions[0].0.clone();
+                            let direct_task = at_mentions[0].1.trim();
+                            let chat_prompt = if direct_task.is_empty() {
+                                req.prompt.as_str()
+                            } else {
+                                direct_task
+                            };
                             let direct_persona = self.personas.iter().find(|p| p.id == direct_bot);
                             let (direct_mem, _) = self.load_prompt_memory(
                                 &req.user_id,
                                 Some(&direct_bot),
-                                &req.prompt,
+                                chat_prompt,
                             )?;
                             let direct_mem_opt =
                                 (!direct_mem.trim().is_empty()).then_some(direct_mem.as_str());
                             let (kb_evidence, kb_context) =
-                                self.chat_kb_snippets(run_id, req, &req.prompt).await;
+                                self.chat_kb_snippets(run_id, req, chat_prompt).await;
                             let base_ev =
-                                build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                                build_run_evidence(chat_prompt, &state.facts, &state.step_outputs);
                             let evidence = if kb_evidence.is_empty() {
                                 base_ev
                             } else {
@@ -3165,7 +3173,7 @@ impl RingRuntime {
                                 .call_verified_prose(
                                     run_id,
                                     "chat",
-                                    &req.prompt,
+                                    chat_prompt,
                                     &capability_ctx,
                                     &evidence,
                                     direct_mem_opt,
@@ -5104,6 +5112,14 @@ impl RingRuntime {
                                 step_artifact_ids.push(id.to_owned());
                                 if !state.run_artifacts.iter().any(|existing| existing == id) {
                                     state.run_artifacts.push(id.to_owned());
+                                }
+                                if let Some(registry) = self.artifacts.as_deref() {
+                                    let _ = Self::register_child_artifact_handle(
+                                        registry,
+                                        id,
+                                        &mut schema_ctx,
+                                        false,
+                                    );
                                 }
                                 let art_kind = art.get("kind").cloned().unwrap_or(Value::Null);
                                 let art_path = art.get("path").cloned().unwrap_or(Value::Null);
@@ -8647,6 +8663,47 @@ impl RingRuntime {
         Ok(())
     }
 
+    fn register_child_artifact_handle(
+        registry: &crate::artifacts::ArtifactRegistry,
+        art_id: &str,
+        ctx: &mut SchemaCtx,
+        fail_if_missing: bool,
+    ) -> RingResult<()> {
+        let art_vpath = VPath::from_parts("artifact", art_id)?;
+        if ctx.handles.values().any(|rec| rec.path == art_vpath) {
+            return Ok(());
+        }
+        let Some(loaded) = registry.get_bytes(art_id).map_err(RingError::from)? else {
+            if fail_if_missing {
+                return Err(RingError::invalid_input(format!(
+                    "unknown child input artifact 'artifact:/{art_id}'"
+                )));
+            }
+            return Ok(());
+        };
+        let name = Path::new(&loaded.metadata.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(art_id)
+            .to_owned();
+        let h = format!("f{}", ctx.next_handle);
+        ctx.next_handle += 1;
+        ctx.handles.insert(
+            h.clone(),
+            FileRecord {
+                h,
+                path: art_vpath,
+                name: name.clone(),
+                ext: crate::ring::extract::file_ext_lower(&name),
+                size: loaded.bytes.len() as u64,
+                modified: String::new(),
+                is_dir: false,
+            },
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_ask_agent_tool(
         &self,
@@ -8827,9 +8884,33 @@ impl RingRuntime {
             };
             if inputs.is_empty() {
                 child_schema_ctx.handles = parent_schema_ctx.handles.clone();
+                if let Some(registry) = self.artifacts.as_deref() {
+                    for raw_art in &parent_state.run_artifacts {
+                        let art_id = raw_art.strip_prefix("artifact:/").unwrap_or(raw_art).trim();
+                        if !art_id.is_empty() {
+                            Self::register_child_artifact_handle(
+                                registry,
+                                art_id,
+                                &mut child_schema_ctx,
+                                false,
+                            )?;
+                        }
+                    }
+                }
             } else {
                 for inp in inputs {
-                    if let Some(rec) = parent_schema_ctx.handles.get(inp) {
+                    if let Some(rec) = parent_schema_ctx.handles.get(inp).or_else(|| {
+                        let norm = inp
+                            .strip_prefix("artifacts:/")
+                            .or_else(|| inp.strip_prefix("artifacts/"))
+                            .unwrap_or(inp.as_str())
+                            .trim_start_matches('/');
+                        parent_schema_ctx.handles.values().find(|rec| {
+                            rec.path.root() == "artifact"
+                                && (rec.path.as_str() == inp.as_str() || rec.name == norm)
+                        })
+                    }) {
+                        let rec = rec.clone();
                         if !parent_pins.source_root.is_empty()
                             && !parent_pins
                                 .source_root
@@ -8841,7 +8922,7 @@ impl RingRuntime {
                                 inp, rec.path
                             )));
                         }
-                        child_schema_ctx.handles.insert(inp.clone(), rec.clone());
+                        child_schema_ctx.handles.insert(rec.h.clone(), rec);
                     } else if let Some(art_id) = inp.strip_prefix("artifact:/") {
                         // Fix2/P2: produced artifacts hand off via the registry,
                         // never via Roots (which reserves `artifact` and would
@@ -8866,34 +8947,12 @@ impl RingRuntime {
                                 "artifact registry unavailable for child input '{inp}'"
                             ))
                         })?;
-                        let loaded = registry
-                            .get_bytes(art_id)
-                            .map_err(RingError::from)?
-                            .ok_or_else(|| {
-                                RingError::invalid_input(format!(
-                                    "unknown child input artifact '{inp}'"
-                                ))
-                            })?;
-                        let name = Path::new(&loaded.metadata.path)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(art_id)
-                            .to_owned();
-                        let h = format!("f{}", child_schema_ctx.next_handle);
-                        child_schema_ctx.next_handle += 1;
-                        child_schema_ctx.handles.insert(
-                            h.clone(),
-                            FileRecord {
-                                h,
-                                path: VPath::from_parts("artifact", art_id)?,
-                                name: name.clone(),
-                                ext: crate::ring::extract::file_ext_lower(&name),
-                                size: loaded.bytes.len() as u64,
-                                modified: String::new(),
-                                is_dir: false,
-                            },
-                        );
+                        Self::register_child_artifact_handle(
+                            registry,
+                            art_id,
+                            &mut child_schema_ctx,
+                            true,
+                        )?;
                     } else if let Ok(vp) = self.roots.parse(inp) {
                         if !parent_pins.source_root.is_empty()
                             && !parent_pins

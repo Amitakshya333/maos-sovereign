@@ -217,6 +217,7 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
         "extract" | "report" | "company" => &[
             "search_files",
             "read_document",
+            "read_note",
             "extract_fields",
             "make_docx",
             "make_xlsx",
@@ -233,7 +234,7 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "telemetry_record",
             "make_pptx",
         ],
-        "agents" => &["ask_agent", "read_document", "search_files", "kb_search"],
+        "agents" => &["ask_agent", "read_document", "read_note", "search_files", "kb_search"],
         "meta" => &[
             "runs_list",
             "daemon_status",
@@ -282,7 +283,7 @@ fn collect_candidate_families<'a>(
 fn prioritized_family_tools(prompt: &str, families: &[&str]) -> Vec<&'static str> {
     let mut prioritized_tools: Vec<&str> = Vec::new();
     let lower = prompt.to_ascii_lowercase();
-    let cue_tools: [(&str, &[&str]); 20] = [
+    let cue_tools: [(&str, &[&str]); 21] = [
         (
             "runs_list",
             &["list runs", "active runs", "running tasks", "show runs"],
@@ -383,6 +384,10 @@ fn prioritized_family_tools(prompt: &str, families: &[&str]) -> Vec<&'static str
                 "formula",
                 "vault",
             ],
+        ),
+        (
+            "read_note",
+            &["note", "vault", "company vault", "operations/"],
         ),
         ("copy_files", &["copy", "duplicate", "backup"]),
         ("move_files", &["move", "organize", "sort", "put", "place"]),
@@ -608,6 +613,18 @@ pub fn loose_tool_families_for_prompt(prompt: &str) -> Option<Vec<&'static str>>
         && !fams.contains(&"files")
     {
         fams.push("files");
+    }
+
+    // Vault/company note reads route through the report family (loop) so the
+    // `read_note` tool is available in the catalogue (B1/RC4).
+    let lower_note = prompt.to_ascii_lowercase();
+    let looks_like_note_read = lower_note.contains("vault note")
+        || lower_note.contains("company vault")
+        || (lower_note.contains("note")
+            && (lower_note.contains("read") || lower_note.contains("summar")))
+        || (lower_note.contains("operations/") && lower_note.contains(".md"));
+    if looks_like_note_read && !fams.contains(&"report") {
+        fams.push("report");
     }
 
     if fams.is_empty() {

@@ -125,7 +125,7 @@ fn merge_sources(target: &mut Vec<SourceCitation>, extra: Vec<SourceCitation>) {
     }
 }
 
-pub const ALL_TOOL_NAMES: [&str; 14] = [
+pub const ALL_TOOL_NAMES: [&str; 15] = [
     "kb_search",
     "read_file",
     "write_file",
@@ -135,6 +135,7 @@ pub const ALL_TOOL_NAMES: [&str; 14] = [
     "make_pptx",
     "verify_calculation",
     "company_search",
+    "read_note",
     "series_query",
     "facts_at",
     "entity_history",
@@ -259,8 +260,8 @@ pub struct ToolDependencies {
 /// and the read-only company vault query tools), and fails closed (`Some("high")`) on unknown tool names.
 pub fn consequential_risk(tool_name: &str) -> Option<&'static str> {
     match tool_name {
-        "kb_search" | "read_file" | "verify_calculation" | "company_search" | "series_query"
-        | "facts_at" | "entity_history" | "brief_ask" | "compare_periods" => None,
+        "kb_search" | "read_file" | "verify_calculation" | "company_search" | "read_note"
+        | "series_query" | "facts_at" | "entity_history" | "brief_ask" | "compare_periods" => None,
         "make_xlsx" | "make_docx" | "make_pptx" => Some("low"),
         "write_file" => Some("medium"),
         "run_sandbox" => Some("high"),
@@ -675,6 +676,17 @@ fn schema_for_tool(name: &str) -> ToolDefinition {
                 "required": ["query"]
             }),
         ),
+        "read_note" => ToolDefinition::function(
+            "read_note",
+            "Read a single note from the Company Vault by relative path within caller ACL (returns not-found if missing or denied).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative vault note path, e.g. daily/2026-11-15.md" }
+                },
+                "required": ["path"]
+            }),
+        ),
         "series_query" => ToolDefinition::function(
             "series_query",
             "Query structured company time-series metrics by entity, metric, scope, and timestamp bounds (never SQL).",
@@ -784,8 +796,8 @@ pub async fn execute_tool_call_with_caller(
         "make_docx" => exec_make_docx(deps, call, args, evidence, caller).await?,
         "make_pptx" => exec_make_pptx(deps, call, args, evidence, caller).await?,
         "verify_calculation" => exec_verify_calculation(deps, call, args).await?,
-        "company_search" | "series_query" | "facts_at" | "entity_history" | "brief_ask"
-        | "compare_periods" => exec_company_tool(deps, call, args, caller).await?,
+        "company_search" | "read_note" | "series_query" | "facts_at" | "entity_history"
+        | "brief_ask" | "compare_periods" => exec_company_tool(deps, call, args, caller).await?,
         unknown => {
             return Err(SovereignError::PolicyDenied(format!(
                 "unknown tool '{unknown}' rejected (fail-closed)"
@@ -793,8 +805,8 @@ pub async fn execute_tool_call_with_caller(
         }
     };
     let cap = match result.name.as_str() {
-        "kb_search" | "company_search" | "series_query" | "facts_at" | "entity_history"
-        | "brief_ask" | "compare_periods" => MAX_KB_TOOL_OUTPUT_BYTES,
+        "kb_search" | "company_search" | "read_note" | "series_query" | "facts_at"
+        | "entity_history" | "brief_ask" | "compare_periods" => MAX_KB_TOOL_OUTPUT_BYTES,
         _ => MAX_TOOL_OUTPUT_BYTES,
     };
     if result.output.len() > cap {
@@ -1004,6 +1016,26 @@ async fn exec_company_tool(
                 .unwrap_or(10)
                 .clamp(1, 20) as usize;
             backend.company_search(&caller, query, scope, limit)
+        }
+        "read_note" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .map(|s| s.trim_start_matches('/'))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SovereignError::InvalidInput("read_note requires non-empty 'path'".into())
+                })?;
+            match backend.read_note(&caller, path)? {
+                Some(content) => Ok(serde_json::json!({
+                    "path": path,
+                    "content": content,
+                })),
+                None => Err(SovereignError::InvalidInput(format!(
+                    "note '{path}' not found"
+                ))),
+            }
         }
         "series_query" => backend.series_query(&caller, &args),
         "facts_at" => {

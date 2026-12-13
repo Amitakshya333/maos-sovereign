@@ -1277,6 +1277,7 @@ pub fn tool_description(name: &str) -> &'static str {
         "move_files" => "move selected files between available roots",
         "notify_user" => "create an in-app notification for the user",
         "read_document" => "read text from a supported local document",
+        "read_note" => "read a company vault note by path within caller access",
         "rename_files" => "rename selected files",
         "run_cancel" => "cancel an active Ring run owned by the user",
         "run_resume" => "resume an interrupted Ring run owned by the user",

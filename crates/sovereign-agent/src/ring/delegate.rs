@@ -333,6 +333,30 @@ pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(Stri
     }
     aliases.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
 
+    // Lead aliases are stripped like other mentions but never populate `found`
+    // (RC5: a leading "@Ring" must not route or leak into the delegated task).
+    let mut lead_aliases: Vec<String> = vec!["lead".to_owned()];
+    if let Some(lead) = personas.iter().find(|p| p.id == "lead") {
+        let underscored = lead.name.trim().replace(' ', "_").to_ascii_lowercase();
+        if !underscored.is_empty() && !lead_aliases.iter().any(|a| a == &underscored) {
+            lead_aliases.push(underscored);
+        }
+        let raw_name = lead.name.trim().to_ascii_lowercase();
+        if !raw_name.is_empty()
+            && !raw_name.contains(' ')
+            && !lead_aliases.iter().any(|a| a == &raw_name)
+        {
+            lead_aliases.push(raw_name);
+        }
+        if let Some(first) = lead.name.split_whitespace().next() {
+            let first_lower = first.to_ascii_lowercase();
+            if !first_lower.is_empty() && !lead_aliases.iter().any(|a| a == &first_lower) {
+                lead_aliases.push(first_lower);
+            }
+        }
+    }
+    lead_aliases.sort_by_key(|a| std::cmp::Reverse(a.len()));
+
     let bytes = trimmed.as_bytes();
     let mut found: Vec<String> = Vec::new();
     let mut cleaned_parts: Vec<(usize, usize)> = Vec::new();
@@ -362,6 +386,20 @@ pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(Stri
                     i = end;
                     continue;
                 }
+                // Lead mentions ("@Ring", "@lead", ...) are stripped from the
+                // task like other mentions but never count as delegation.
+                if let Some(matched) = lead_aliases.iter().find(|alias| {
+                    after_lower.starts_with(alias.as_str())
+                        && after_at[alias.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_')
+                }) {
+                    let end = i + 1 + matched.len();
+                    cleaned_parts.push((i, end));
+                    i = end;
+                    continue;
+                }
             }
         }
         i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
@@ -379,16 +417,110 @@ pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(Stri
     }
     clean_task.push_str(&trimmed[cursor..]);
     let task_str = clean_task.split_whitespace().collect::<Vec<_>>().join(" ");
-    let final_task = if task_str.is_empty() {
-        trimmed.to_owned()
+    let cleaned = clean_mention_task(&task_str);
+    let final_task = if cleaned.is_empty() {
+        if task_str.is_empty() {
+            trimmed.to_owned()
+        } else {
+            task_str
+        }
     } else {
-        task_str
+        cleaned
     };
 
     found
         .into_iter()
         .map(|bot_id| (bot_id, final_task.clone()))
         .collect()
+}
+
+/// Strip one leading whole word (case-insensitive), plus one trailing comma
+/// or colon and surrounding whitespace. Returns `None` when the first word
+/// does not match.
+fn strip_leading_word(s: &str, words: &[&str]) -> Option<String> {
+    let trimmed = s.trim_start();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let core = first.trim_end_matches([',', ':']);
+    if !core.is_empty() && words.iter().any(|w| core.eq_ignore_ascii_case(w)) {
+        let rest = parts.next().unwrap_or("");
+        let rest = rest.trim_start().trim_start_matches([',', ':']).trim_start();
+        return Some(rest.to_owned());
+    }
+    None
+}
+
+/// Strip one leading multi-word connective phrase (case-insensitive) when it
+/// ends at a word boundary.
+fn strip_leading_phrase(s: &str, phrases: &[&str]) -> Option<String> {
+    let trimmed = s.trim_start();
+    for phrase in phrases {
+        if trimmed
+            .get(..phrase.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(phrase))
+        {
+            let rest = &trimmed[phrase.len()..];
+            let ends_clean = rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+            if ends_clean {
+                let rest = rest.trim_start().trim_start_matches([',', ':']).trim_start();
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Collapse consecutive case-insensitive duplicate words anywhere in `s`.
+fn collapse_consecutive_duplicates(s: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for w in s.split_whitespace() {
+        if out.last().is_some_and(|last| last.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        out.push(w);
+    }
+    out.join(" ")
+}
+
+/// Clean conversational boilerplate left after `@mention` removal (RC5):
+/// leading greetings, delegation connectives, doubled words, and a
+/// connective-introduced leading "to ".
+fn clean_mention_task(raw: &str) -> String {
+    const GREETINGS: &[&str] = &["hey", "hi", "hello"];
+    const CONNECTIVES: &[&str] = &[
+        "give a task to",
+        "assign a task to",
+        "ask to",
+        "tell to",
+    ];
+    let mut task = raw.to_owned();
+    let mut saw_connective = false;
+    loop {
+        let mut progressed = false;
+        if let Some(rest) = strip_leading_word(&task, GREETINGS) {
+            task = rest;
+            progressed = true;
+        }
+        if let Some(rest) = strip_leading_phrase(&task, CONNECTIVES) {
+            task = rest;
+            saw_connective = true;
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    task = collapse_consecutive_duplicates(&task);
+    if saw_connective {
+        if let Some(rest) = strip_leading_word(&task, &["to"]) {
+            task = rest;
+        }
+    }
+    task
 }
 
 fn is_wrapped(s: &str) -> bool {
