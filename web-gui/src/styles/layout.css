@@ -1803,6 +1803,7 @@ button.sov-check-row:hover {
   gap: 10px;
   overflow-y: auto;
   min-height: 0;
+  min-width: 0;
 }
 
 .roster-header {
@@ -1901,13 +1902,16 @@ button.sov-check-row:hover {
   padding: 12px 18px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
   flex-shrink: 0;
 }
 
 .chat-header-info {
+  flex: 1 1 200px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1958,7 +1962,9 @@ button.sov-check-row:hover {
 .messages-scroll {
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 18px 20px 20px;
   scroll-padding-bottom: 20px;
   display: flex;
@@ -2088,7 +2094,8 @@ button.sov-check-row:hover {
 }
 
 .msg {
-  max-width: 800px;
+  max-width: min(800px, 100%);
+  min-width: 0;
   border: 1px solid var(--hairline-strong);
   border-radius: var(--radius-bubble);
   padding: 12px 15px;
@@ -2098,6 +2105,7 @@ button.sov-check-row:hover {
   gap: 8px;
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 
@@ -2117,6 +2125,8 @@ button.sov-check-row:hover {
 .msg.bot {
   align-self: flex-start;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   border-left: 2px solid var(--border-bright);
 }
 
@@ -2131,9 +2141,26 @@ button.sov-check-row:hover {
 }
 
 .msg-body {
+  min-width: 0;
   font-size: 13.5px;
   line-height: 1.55;
-  max-width: 68ch;
+  max-width: min(68ch, 100%);
+  overflow-wrap: anywhere;
+}
+
+.msg-body a,
+.msg-body code {
+  overflow-wrap: anywhere;
+}
+
+.msg-body pre,
+.msg-body .md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.msg-body table {
+  max-width: 100%;
 }
 
 .inline-card {
@@ -2269,6 +2296,8 @@ button.sov-check-row:hover {
 /* Unified Cohesive Composer Shell */
 .composer-shell {
   margin: 0 16px 14px;
+  min-width: 0;
+  max-width: 100%;
   border-radius: var(--radius-group);
   background: var(--surface-elevated);
   border: 1px solid var(--hairline-strong);
@@ -2285,8 +2314,8 @@ button.sov-check-row:hover {
 }
 
 .composer-shell:focus-within {
-  border-color: var(--border-bright);
-  box-shadow: 0 0 0 1px var(--hairline-strong);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 
 .composer-chips {
@@ -2301,10 +2330,12 @@ button.sov-check-row:hover {
   align-items: flex-end;
   gap: 8px;
   padding: 8px 10px 8px 14px;
+  min-width: 0;
 }
 
 .composer-input,
-.composer-input:focus {
+.composer-input:focus,
+.composer-input:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 28px;
@@ -2312,6 +2343,7 @@ button.sov-check-row:hover {
   overflow-y: auto;
   resize: none;
   border: none !important;
+  outline: none !important;
   background: transparent !important;
   padding: 4px 0 !important;
   font-size: 13.5px;
@@ -2356,14 +2388,27 @@ button.sov-check-row:hover {
 }
 
 .composer-attach-input,
-.composer-attach-input:focus {
+.composer-attach-input:focus,
+.composer-attach-input:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   border: none !important;
+  outline: none !important;
   background: transparent !important;
   padding: 2px 0 !important;
   font-size: 11.5px !important;
   color: var(--text-muted);
+}
+
+.bot-card:focus-visible,
+.starter-chip:focus-visible,
+.tool-call-toggle:focus-visible,
+.composer-context-toggle:focus-visible,
+.composer-attach-btn:focus-visible,
+.chat-layout button:focus-visible,
+.chat-layout a:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--space-2);
 }
 
 .composer-attach-btn {
@@ -2942,6 +2987,33 @@ button.sov-check-row:hover {
 }
 
 @media (max-width: 600px) {
+  .starter-grid {
+    grid-template-columns: 1fr;
+  }
+  .bot-card {
+    flex: 1 1 130px;
+    max-width: 100%;
+  }
+  .chat-header {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+  .messages-scroll {
+    padding: 10px 10px 14px;
+  }
+  .composer-shell {
+    margin: 0 8px 8px;
+  }
+  .composer-main-row {
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .composer-attach-row,
+  .composer-toolbar {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+  }
   .theme-seg-label {
     display: none;
   }
@@ -3738,5 +3810,22 @@ button.sov-check-row:hover {
   }
   .sov-badge-mid {
     display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-layout *,
+  .bot-card,
+  .starter-chip,
+  .starter-chip-cue,
+  .tool-call-chevron,
+  .composer-shell,
+  .composer-context-toggle,
+  .composer-attach-btn,
+  .composer-model-pill,
+  .app-sidebar {
+    transition: none !important;
+    animation: none !important;
+    transform: none !important;
   }
 }

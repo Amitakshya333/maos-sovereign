@@ -4,6 +4,8 @@ import type {
   AuditEvent,
   AuditVerifyResult,
   BotPersona,
+  ChatSessionDetail,
+  ChatSessionSummary,
   DaemonStatus,
   HealthResponse,
   IngestResponse,
@@ -85,6 +87,44 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function fetchHealth(): Promise<HealthResponse> {
   return apiJson<HealthResponse>('/api/health');
+}
+
+export async function listChatSessions(params: {
+  q?: string;
+  archived?: 'false' | 'true' | 'all';
+} = {}): Promise<{ sessions: ChatSessionSummary[]; persisted: boolean }> {
+  const query = new URLSearchParams();
+  if (params.q) query.set('q', params.q);
+  query.set('archived', params.archived ?? 'false');
+  return apiJson<{ sessions: ChatSessionSummary[]; persisted: boolean }>(`/api/chat/sessions?${query.toString()}`);
+}
+
+export async function getChatSession(id: string): Promise<{ session: ChatSessionDetail }> {
+  return apiJson<{ session: ChatSessionDetail }>(`/api/chat/sessions/${encodeURIComponent(id)}`);
+}
+
+export async function patchChatSession(
+  id: string,
+  patch: { title?: string; pinned?: boolean; archived?: boolean; truncate_to_count?: number },
+): Promise<{ session: ChatSessionDetail }> {
+  return apiJson<{ session: ChatSessionDetail }>(`/api/chat/sessions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteChatSession(id: string): Promise<{ deleted: true; id: string }> {
+  return apiJson<{ deleted: true; id: string }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function fetchArtifactBlob(id: string): Promise<Blob> {
+  const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, { headers: authHeaders() });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')) || res.statusText;
+    throw new Error(`HTTP ${res.status}: ${detail}`);
+  }
+  return res.blob();
 }
 
 export async function fetchStatus(): Promise<DaemonStatus> {
@@ -185,6 +225,7 @@ export async function verifyAudit(): Promise<AuditVerifyResult> {
 }
 
 export interface StreamHandlers {
+  onOpen?: () => void;
   onThinking?: (delta: string) => void;
   onToken: (delta: string) => void;
   onToolCall: (tc: { id: string; name: string; arguments: Record<string, unknown> }) => void;
@@ -210,6 +251,7 @@ export async function streamChat(
     enable_thinking?: boolean;
     session_id?: string;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    temporary?: boolean;
   },
 ): Promise<void> {
   const payloadBody: Record<string, unknown> = { bot, message, attachments };
@@ -223,6 +265,7 @@ export async function streamChat(
   if (typeof modelOptions?.enable_thinking === 'boolean') {
     payloadBody.enable_thinking = modelOptions.enable_thinking;
   }
+  if (typeof modelOptions?.temporary === 'boolean') payloadBody.temporary = modelOptions.temporary;
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -235,6 +278,8 @@ export async function streamChat(
     handlers.onError({ code: `http_${res.status}`, message: errText || 'Chat request failed' });
     return;
   }
+
+  handlers.onOpen?.();
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();

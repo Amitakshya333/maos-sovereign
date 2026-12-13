@@ -109,6 +109,8 @@ export interface RingThreadSummary {
   created_at: string;
   updated_at: string;
   bot_id?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
 }
 
 export interface RingThreadDetail {
@@ -136,9 +138,9 @@ export interface InsertTelemetryInput {
   event_time?: string;
   metric_key: string;
   metric_val: string;
-  tags: string;
+  tags?: string;
   summary: string;
-  raw_json: string;
+  raw_json?: string;
 }
 
 export type ProfileCategory = 'style' | 'preference' | 'workflow' | 'reaction';

@@ -409,6 +409,18 @@ impl RingStore {
             "last_capture_at",
             "ALTER TABLE ring_threads ADD COLUMN last_capture_at TEXT;",
         )?;
+        ensure_column_exists(
+            &conn,
+            "ring_threads",
+            "pinned",
+            "ALTER TABLE ring_threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "ring_threads",
+            "archived",
+            "ALTER TABLE ring_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;",
+        )?;
         migrate_ring_memory_scope_constraint(&mut conn)?;
         {
             let tx = conn.transaction().map_err(sql_err)?;
@@ -2912,23 +2924,66 @@ impl RingStore {
     }
 
     pub fn list_threads(&self, user_id: &str, limit: usize) -> RingResult<Vec<RingThreadSummary>> {
+        self.list_threads_filtered(user_id, limit, None, None)
+    }
+
+    pub fn list_threads_filtered(
+        &self,
+        user_id: &str,
+        limit: usize,
+        q: Option<&str>,
+        archived: Option<bool>,
+    ) -> RingResult<Vec<RingThreadSummary>> {
         let conn = self.lock()?;
         let cap = limit.clamp(1, 100) as i64;
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
-                        (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
-                        EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status = 'waiting_approval') AS waiting_approval,
-                        (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count
-                 FROM ring_threads t
-                 WHERE t.user_id = ?1
-                 ORDER BY t.updated_at DESC, t.rowid DESC
-                 LIMIT ?2",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![user_id, cap], row_to_thread_summary)
-            .map_err(sql_err)?;
+        let mut sql = String::from(
+            "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
+                    (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
+                    EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status = 'waiting_approval') AS waiting_approval,
+                    (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count,
+                    t.pinned, t.archived
+             FROM ring_threads t
+             WHERE t.user_id = ?1",
+        );
+        if archived.is_some() {
+            sql.push_str(" AND t.archived = ?");
+        }
+        let like: Option<String> = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut esc = String::with_capacity(s.len() + 2);
+                for c in s.chars() {
+                    if matches!(c, '\\' | '%' | '_') {
+                        esc.push('\\');
+                    }
+                    esc.push(c);
+                }
+                format!("%{}%", esc.to_lowercase())
+            });
+        if like.is_some() {
+            sql.push_str(
+                " AND (LOWER(t.title) LIKE ? ESCAPE '\\' OR LOWER(t.compacted_summary) LIKE ? ESCAPE '\\' \
+                 OR EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id \
+                 AND (LOWER(r.prompt) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(r.summary, '')) LIKE ? ESCAPE '\\')))",
+            );
+        }
+        sql.push_str(" ORDER BY t.pinned DESC, t.updated_at DESC, t.rowid DESC LIMIT ?");
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let archived_i: Option<i64> = archived.map(i64::from);
+        let rows = match (&like, archived_i) {
+            (Some(pat), Some(a)) => stmt
+                .query_map(params![user_id, a, pat, pat, pat, pat, cap], row_to_thread_summary),
+            (Some(pat), None) => stmt.query_map(
+                params![user_id, pat, pat, pat, pat, cap],
+                row_to_thread_summary,
+            ),
+            (None, Some(a)) => {
+                stmt.query_map(params![user_id, a, cap], row_to_thread_summary)
+            }
+            (None, None) => stmt.query_map(params![user_id, cap], row_to_thread_summary),
+        }
+        .map_err(sql_err)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(sql_err)?);
@@ -2947,7 +3002,8 @@ impl RingStore {
                 "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
                         (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
                         EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status = 'waiting_approval') AS waiting_approval,
-                        (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count
+                        (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count,
+                        t.pinned, t.archived
                  FROM ring_threads t
                  WHERE t.thread_id = ?1",
                 params![thread_id],
@@ -2970,6 +3026,183 @@ impl RingStore {
             .map_err(sql_err)?;
         let runs = collect_runs(&mut stmt, params![thread_id])?;
         Ok(Some(RingThreadDetail { thread, runs }))
+    }
+
+    pub fn patch_thread(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+        title: Option<&str>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> RingResult<Option<RingThreadSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        match owner {
+            Some(ref o) if o == user_id => {}
+            _ => return Ok(None),
+        }
+        let trimmed_title: Option<String> = match title {
+            Some(t) => {
+                let trimmed = t.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 120 {
+                    return Err(RingError::invalid_input(
+                        "thread title must be 1..=120 chars",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        if trimmed_title.is_none() && pinned.is_none() && archived.is_none() {
+            return Err(RingError::invalid_input(
+                "nothing to patch: provide title, pinned, or archived",
+            ));
+        }
+        let now = now_utc_rfc3339();
+        if let Some(t) = trimmed_title.as_deref() {
+            tx.execute(
+                "UPDATE ring_threads SET title = ?1 WHERE thread_id = ?2",
+                params![t, thread_id],
+            )
+            .map_err(sql_err)?;
+        }
+        if let Some(p) = pinned {
+            tx.execute(
+                "UPDATE ring_threads SET pinned = ?1 WHERE thread_id = ?2",
+                params![i64::from(p), thread_id],
+            )
+            .map_err(sql_err)?;
+        }
+        if let Some(a) = archived {
+            tx.execute(
+                "UPDATE ring_threads SET archived = ?1 WHERE thread_id = ?2",
+                params![i64::from(a), thread_id],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.execute(
+            "UPDATE ring_threads SET updated_at = ?1 WHERE thread_id = ?2",
+            params![now, thread_id],
+        )
+        .map_err(sql_err)?;
+        let summary = tx
+            .query_row(
+                "SELECT t.thread_id, t.user_id, t.title, t.compacted_summary, t.created_at, t.updated_at,
+                        (SELECT r.run_id FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('running', 'waiting_approval') ORDER BY r.turn_index DESC, r.rowid DESC LIMIT 1) AS active_run_id,
+                        EXISTS(SELECT 1 FROM ring_runs r WHERE r.thread_id = t.thread_id AND r.status = 'waiting_approval') AS waiting_approval,
+                        (SELECT COUNT(*) FROM ring_runs r WHERE r.thread_id = t.thread_id) AS run_count,
+                        t.pinned, t.archived
+                 FROM ring_threads t
+                 WHERE t.thread_id = ?1",
+                params![thread_id],
+                row_to_thread_summary,
+            )
+            .optional()
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(summary)
+    }
+
+    pub fn delete_thread(&self, user_id: &str, thread_id: &str) -> RingResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM ring_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        match owner {
+            Some(ref o) if o == user_id => {}
+            _ => return Ok(false),
+        }
+        let active_run: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM ring_runs
+                 WHERE thread_id = ?1 AND status IN ('running', 'waiting_approval', 'queued', 'awaiting_approval')
+                 ORDER BY turn_index DESC, rowid DESC LIMIT 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(active_run_id) = active_run {
+            return Err(RingError::new(
+                "run_active",
+                format!("thread has an active run; stop it first ({active_run_id})"),
+            ));
+        }
+        let open_approval: Option<String> = tx
+            .query_row(
+                "SELECT card_id FROM ring_cards
+                 WHERE thread_id = ?1 AND status = 'pending' AND approval_id IS NOT NULL
+                 LIMIT 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if open_approval.is_some() {
+            return Err(RingError::new(
+                "run_active",
+                "thread has an active run; stop it first",
+            ));
+        }
+        // Keep ring_journal, ring_journal_ops, and ring_drafts intact so undo history
+        // and unsent email drafts outlive thread deletion.
+        // ring_events cascades from ring_runs, deleted explicitly for clarity.
+        tx.execute(
+            "DELETE FROM ring_events WHERE run_id IN (SELECT run_id FROM ring_runs WHERE thread_id = ?1)",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM ring_runs WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM ring_thread_docs WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM ring_cards WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM ring_inbox WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "UPDATE ring_routines SET thread_id = NULL WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM ring_threads WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
     }
 
     pub fn update_thread_compaction(
@@ -3894,6 +4127,8 @@ fn resolve_or_create_thread_tx(
 fn row_to_thread_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RingThreadSummary> {
     let waiting_i: i64 = row.get(7)?;
     let count_i: i64 = row.get(8)?;
+    let pinned_i: i64 = row.get(9)?;
+    let archived_i: i64 = row.get(10)?;
     Ok(RingThreadSummary {
         thread_id: row.get(0)?,
         user_id: row.get(1)?,
@@ -3904,6 +4139,8 @@ fn row_to_thread_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RingThread
         active_run_id: row.get(6)?,
         waiting_approval: waiting_i != 0,
         run_count: count_i.max(0) as usize,
+        pinned: pinned_i != 0,
+        archived: archived_i != 0,
     })
 }
 
