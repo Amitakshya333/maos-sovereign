@@ -22,6 +22,7 @@ pub enum RoutineSchedule {
     Every(ChronoDuration),
     Daily(NaiveTime),
     Weekdays(NaiveTime),
+    Weekly(Weekday, NaiveTime),
     Once(DateTime<Utc>),
 }
 
@@ -49,7 +50,8 @@ pub fn parse_hh_mm(raw: &str) -> RingResult<NaiveTime> {
 }
 
 /// Parse deterministic schedule expressions (PLAN P4 / CONTRACTS §2.1):
-/// `"every Ns|Nm|Nh"`, `"daily HH:MM"`, `"weekdays HH:MM"`, or `"at <RFC3339>"` / `<RFC3339>`.
+/// `"every Ns|Nm|Nh"`, `"daily HH:MM"`, `"weekdays HH:MM"`,
+/// `"<weekday>[s] HH:MM"` (e.g. `"mondays 09:00"`), or `"at <RFC3339>"` / `<RFC3339>`.
 pub fn parse_routine_schedule(raw: &str) -> RingResult<RoutineSchedule> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -83,6 +85,11 @@ pub fn parse_routine_schedule(raw: &str) -> RingResult<RoutineSchedule> {
     if let Some(rest) = lower.strip_prefix("weekdays ") {
         return Ok(RoutineSchedule::Weekdays(parse_hh_mm(rest)?));
     }
+    if let Some((head, rest)) = lower.split_once(char::is_whitespace) {
+        if let Some(wd) = parse_weekday_name(head) {
+            return Ok(RoutineSchedule::Weekly(wd, parse_hh_mm(rest)?));
+        }
+    }
     let ts_str = trimmed
         .strip_prefix("at ")
         .or_else(|| trimmed.strip_prefix("AT "))
@@ -95,8 +102,39 @@ pub fn parse_routine_schedule(raw: &str) -> RingResult<RoutineSchedule> {
     )))
 }
 
+fn parse_weekday_name(token: &str) -> Option<Weekday> {
+    match token {
+        "monday" | "mondays" => Some(Weekday::Mon),
+        "tuesday" | "tuesdays" => Some(Weekday::Tue),
+        "wednesday" | "wednesdays" => Some(Weekday::Wed),
+        "thursday" | "thursdays" => Some(Weekday::Thu),
+        "friday" | "fridays" => Some(Weekday::Fri),
+        "saturday" | "saturdays" => Some(Weekday::Sat),
+        "sunday" | "sundays" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
 fn is_weekday(wd: Weekday) -> bool {
     !matches!(wd, Weekday::Sat | Weekday::Sun)
+}
+
+fn next_matching_day_after(
+    after: DateTime<Utc>,
+    t: NaiveTime,
+    pred: impl Fn(Weekday) -> bool,
+) -> Option<DateTime<Utc>> {
+    for offset in 0..8i64 {
+        let date = after.date_naive() + ChronoDuration::days(offset);
+        if !pred(date.weekday()) {
+            continue;
+        }
+        let candidate = Utc.from_utc_datetime(&date.and_time(t));
+        if candidate > after {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn next_occurrence_after(
@@ -120,19 +158,8 @@ pub fn next_occurrence_after(
                 Some(today_dt + ChronoDuration::days(1))
             }
         }
-        RoutineSchedule::Weekdays(t) => {
-            for offset in 0..8i64 {
-                let date = after.date_naive() + ChronoDuration::days(offset);
-                if !is_weekday(date.weekday()) {
-                    continue;
-                }
-                let candidate = Utc.from_utc_datetime(&date.and_time(*t));
-                if candidate > after {
-                    return Some(candidate);
-                }
-            }
-            None
-        }
+        RoutineSchedule::Weekdays(t) => next_matching_day_after(after, *t, is_weekday),
+        RoutineSchedule::Weekly(wd, t) => next_matching_day_after(after, *t, |d| d == *wd),
     }
 }
 
@@ -171,7 +198,9 @@ pub fn collect_due_occurrences(
             }
             (due, Some(cursor))
         }
-        RoutineSchedule::Daily(_) | RoutineSchedule::Weekdays(_) => {
+        RoutineSchedule::Daily(_)
+        | RoutineSchedule::Weekdays(_)
+        | RoutineSchedule::Weekly(_, _) => {
             let mut due = Vec::new();
             let mut cursor = Some(scheduled_next);
             while let Some(c) = cursor {
@@ -706,4 +735,84 @@ fn extract_summary_text(raw: &str) -> String {
         }
     }
     raw.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_routine_schedule_supports_weekly_weekdays_and_rejects_invalid() {
+        assert_eq!(
+            parse_routine_schedule("mondays 09:00").unwrap(),
+            RoutineSchedule::Weekly(Weekday::Mon, NaiveTime::from_hms_opt(9, 0, 0).unwrap())
+        );
+        assert_eq!(
+            parse_routine_schedule("monday 09:00").unwrap(),
+            RoutineSchedule::Weekly(Weekday::Mon, NaiveTime::from_hms_opt(9, 0, 0).unwrap())
+        );
+        assert_eq!(
+            parse_routine_schedule("Fridays 17:30").unwrap(),
+            RoutineSchedule::Weekly(Weekday::Fri, NaiveTime::from_hms_opt(17, 30, 0).unwrap())
+        );
+        for (expr, expected_wd, h, m) in [
+            ("tuesdays 09:00", Weekday::Tue, 9, 0),
+            ("wednesday 12:15", Weekday::Wed, 12, 15),
+            ("thursdays 08:45", Weekday::Thu, 8, 45),
+            ("saturdays 10:00", Weekday::Sat, 10, 0),
+            ("sunday 18:05", Weekday::Sun, 18, 5),
+        ] {
+            assert_eq!(
+                parse_routine_schedule(expr).unwrap(),
+                RoutineSchedule::Weekly(expected_wd, NaiveTime::from_hms_opt(h, m, 0).unwrap()),
+                "failed to parse {expr}"
+            );
+        }
+
+        assert!(parse_routine_schedule("funday 09:00").is_err());
+        assert!(parse_routine_schedule("mondayss 09:00").is_err());
+        assert!(parse_routine_schedule("mondays").is_err());
+        assert!(parse_routine_schedule("mondays 25:00").is_err());
+    }
+
+    #[test]
+    fn weekly_schedule_computes_next_occurrence_and_due_slots() {
+        // 2026-12-07 is Monday.
+        let before_mon = "2026-12-07T08:00:00Z";
+        assert_eq!(
+            next_occurrence_after_str("mondays 09:00", before_mon)
+                .unwrap()
+                .unwrap(),
+            "2026-12-07T09:00:00Z"
+        );
+
+        let exact_mon = "2026-12-07T09:00:00Z";
+        assert_eq!(
+            next_occurrence_after_str("mondays 09:00", exact_mon)
+                .unwrap()
+                .unwrap(),
+            "2026-12-14T09:00:00Z"
+        );
+
+        // 2026-12-13 is Sunday -> next fridays 17:30 is 2026-12-18T17:30:00Z.
+        assert_eq!(
+            next_occurrence_after_str("fridays 17:30", "2026-12-13T10:00:00Z")
+                .unwrap()
+                .unwrap(),
+            "2026-12-18T17:30:00Z"
+        );
+
+        let sched = parse_routine_schedule("mondays 09:00").unwrap();
+        let first = parse_rfc3339_utc("2026-12-07T09:00:00Z").unwrap();
+        let now = parse_rfc3339_utc("2026-12-14T10:00:00Z").unwrap();
+        let (due, next) = collect_due_occurrences(&sched, first, now, 10);
+        assert_eq!(
+            due,
+            vec![
+                parse_rfc3339_utc("2026-12-07T09:00:00Z").unwrap(),
+                parse_rfc3339_utc("2026-12-14T09:00:00Z").unwrap(),
+            ]
+        );
+        assert_eq!(next, Some(parse_rfc3339_utc("2026-12-21T09:00:00Z").unwrap()));
+    }
 }

@@ -70,16 +70,40 @@ function routineOccursOnDay(schedule: string, dayKey: string): boolean {
 }
 
 function statusBadgeInfo(r: RoutineRow): { label: string; cls: string } {
-  const raw = r.last_status ?? (r.fail_count > 0 ? 'failed' : r.enabled ? 'done' : 'queued');
-  if (raw === 'needs_attention') return { label: 'needs attention', cls: 'cw-status-warn' };
-  if (raw === 'running' || r.running_since) return { label: 'running', cls: 'cw-status-accent' };
-  if (raw === 'failed' || r.fail_count >= 3) return { label: 'failed', cls: 'cw-status-danger' };
-  if (raw === 'done' || raw === 'completed') return { label: 'done', cls: 'cw-status-ok' };
-  return { label: 'queued', cls: 'cw-status-muted' };
+  if (r.running_since || r.last_status === 'running') {
+    return { label: 'running', cls: 'cw-status-accent' };
+  }
+  if (!r.enabled) {
+    return { label: 'paused', cls: 'cw-status-muted' };
+  }
+  if (r.last_status === 'needs_attention') {
+    return { label: 'needs attention', cls: 'cw-status-warn' };
+  }
+  if (r.last_status === 'failed' || r.fail_count >= 3) {
+    return { label: 'failed', cls: 'cw-status-danger' };
+  }
+  if (r.last_status === 'done' || r.last_status === 'completed') {
+    return { label: 'done', cls: 'cw-status-ok' };
+  }
+  if (r.last_status === 'queued') {
+    return { label: 'queued', cls: 'cw-status-muted' };
+  }
+  return { label: 'never run', cls: 'cw-status-muted' };
 }
 
 function calendarSlotBadge(r: RoutineRow, day: WeekDaySlot): { label: string; cls: string } {
-  if (day.isFuture) return { label: 'scheduled', cls: 'cw-status-muted' };
+  if (r.running_since || r.last_status === 'running') {
+    return { label: 'running', cls: 'cw-status-accent' };
+  }
+  if (!r.enabled) {
+    return { label: 'paused', cls: 'cw-status-muted' };
+  }
+  if (day.isFuture) {
+    return { label: 'scheduled', cls: 'cw-status-muted' };
+  }
+  if (day.isToday && !r.last_status && !r.last_run_at && r.fail_count === 0) {
+    return { label: 'scheduled', cls: 'cw-status-muted' };
+  }
   return statusBadgeInfo(r);
 }
 
@@ -98,6 +122,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   // Expanded routine (A7 policies + run history)
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [runsById, setRunsById] = useState<Record<string, RoutineRunRow[]>>({});
+  const [loadingRunsById, setLoadingRunsById] = useState<Record<string, boolean>>({});
   const [runsErrorById, setRunsErrorById] = useState<Record<string, string>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [routineQuery, setRoutineQuery] = useState('');
@@ -155,6 +180,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   }, [loadAll]);
 
   const loadRuns = useCallback(async (id: string) => {
+    setLoadingRunsById((prev) => ({ ...prev, [id]: true }));
     try {
       const runs = await listRoutineRuns(id, 15);
       setRunsById((prev) => ({ ...prev, [id]: runs }));
@@ -168,6 +194,8 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
         ...prev,
         [id]: err instanceof Error ? err.message : 'Could not load run history.',
       }));
+    } finally {
+      setLoadingRunsById((prev) => ({ ...prev, [id]: false }));
     }
   }, []);
 
@@ -177,9 +205,13 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
       return;
     }
     setExpandedId(id);
-    if (!runsById[id] && !runsErrorById[id]) {
-      await loadRuns(id);
-    }
+    await loadRuns(id);
+  };
+
+  const openRoutineFromCalendar = (id: string) => {
+    setViewMode('list');
+    setExpandedId(id);
+    void loadRuns(id);
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -231,11 +263,15 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
     setErrorMsg(null);
     try {
       const runRow = await runRoutineNow(id);
-      setRunsById((prev) => ({
-        ...prev,
-        [id]: [runRow, ...(prev[id] ?? [])],
-      }));
-      await loadAll();
+      setRunsById((prev) => {
+        const existing = prev[id] ?? [];
+        const deduped = existing.filter((row) => row.id !== runRow.id);
+        return {
+          ...prev,
+          [id]: [runRow, ...deduped],
+        };
+      });
+      await Promise.all([loadAll(), loadRuns(id)]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Routine run failed.');
     } finally {
@@ -258,6 +294,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   };
 
   const openSlotCreator = (defaultSchedule: string) => {
+    setErrorMsg(null);
     setScheduleDraft(defaultSchedule);
     setCreateOpen(true);
   };
@@ -422,7 +459,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
         )}
 
         {/* D7 Empty State */}
-        {!loading && routines.length === 0 && (
+        {!loading && routines.length === 0 && viewMode === 'list' && (
           <div className="cw-d7-card" data-testid="routines-placeholder">
             <div className="cw-d7-ghost-cal" aria-hidden="true">
               {['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map((day, idx) => (
@@ -447,10 +484,48 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
           </div>
         )}
 
-        {!loading && routines.length > 0 && visibleRoutines.length === 0 && (
+        {!loading && routines.length === 0 && viewMode === 'calendar' && (
+          <div className="cw-inline-confirm" data-testid="routines-calendar-empty-banner">
+            <div>
+              <strong>No routines scheduled yet.</strong>{' '}
+              <span className="cw-d7-body">
+                Click + or any day slot below to schedule one.
+              </span>
+            </div>
+            <div className="cw-mem-row-actions">
+              <button type="button" className="cw-btn cw-btn-primary" onClick={() => setCreateOpen(true)}>
+                Create routine
+              </button>
+              <button type="button" className="cw-btn" onClick={onGoCoworkers}>
+                Ask a coworker
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!loading && routines.length > 0 && visibleRoutines.length === 0 && viewMode === 'list' && (
           <div className="cw-d7-card" data-testid="routines-no-match">
             <h2 className="cw-d7-title">No routines match your filters.</h2>
             <p className="cw-d7-body">Try a different search or coworker.</p>
+            <button
+              type="button"
+              className="cw-btn"
+              onClick={() => {
+                setRoutineQuery('');
+                setRoutineCoworker('all');
+              }}
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
+        {!loading && routines.length > 0 && visibleRoutines.length === 0 && viewMode === 'calendar' && (
+          <div className="cw-inline-confirm" data-testid="routines-no-match">
+            <div>
+              <strong>No routines match your filters.</strong>{' '}
+              <span className="cw-d7-body">Try a different search or coworker.</span>
+            </div>
             <button
               type="button"
               className="cw-btn"
@@ -615,6 +690,8 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                             Retry
                           </button>
                         </div>
+                      ) : loadingRunsById[r.id] && runs.length === 0 ? (
+                        <div className="cw-d7-body">Loading run history…</div>
                       ) : runs.length === 0 ? (
                         <div className="cw-d7-body">No runs recorded yet.</div>
                       ) : (
@@ -659,7 +736,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
         )}
 
         {/* Week Calendar View (D5 + V2 dates, today highlight, future scheduled) */}
-        {!loading && visibleRoutines.length > 0 && viewMode === 'calendar' && (
+        {!loading && viewMode === 'calendar' && (
           <section className="cw-week-cal" data-testid="routines-week-calendar">
             {getCurrentWeekSlots().map((day) => {
               const dayRoutines = visibleRoutines.filter((r) => routineOccursOnDay(r.schedule, day.key));
@@ -703,10 +780,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                             <button
                               type="button"
                               className="cw-week-event-main"
-                              onClick={() => {
-                                setViewMode('list');
-                                setExpandedId(r.id);
-                              }}
+                              onClick={() => openRoutineFromCalendar(r.id)}
                             >
                               <div className="cw-week-event-top">
                                 <CoworkerAvatar
