@@ -30,6 +30,15 @@ export interface MemoryViewProps {
   onBack?: () => void;
 }
 
+// C-15: never surface a raw "Failed to fetch" — say it plainly, pair with Retry.
+function friendlyLoadError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return 'Memories could not be loaded. Check your connection, then try again.';
+  }
+  return msg || 'Unable to load memory.';
+}
+
 function parseJsonObject(raw?: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
@@ -73,6 +82,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   const [memData, setMemData] = useState<MemoryGetResponse | null>(null);
   const [journal, setJournal] = useState<MemoryJournalEntry[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -111,7 +121,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
       setMemData(memRes);
       setJournal(journalRes);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load memory.');
+      setErrorMsg(friendlyLoadError(err));
     } finally {
       setLoading(false);
     }
@@ -197,18 +207,15 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     }
   };
 
-  const handleSaveEdit = async (id: string | number, profileItemArg?: ProfileEntry) => {
+  const handleSaveEdit = async (id: string | number) => {
     const val = editValue.trim();
     if (!val) return;
     setErrorMsg(null);
     try {
+      // C-07: editing updates the selected row in place (PATCH) for About me
+      // too — never POST a second row for the same field.
       const res = isAboutMe
-        ? await addMemoryV2({
-            target: 'about_me',
-            kind: profileItemArg?.category || 'preference',
-            key: profileItemArg?.key || `note_${String(id)}`,
-            value: val,
-          })
+        ? await patchMemoryV2(id, { value: val, target: 'about_me' })
         : await patchMemoryV2(id, {
             value: val,
             target: 'coworker',
@@ -282,6 +289,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   const alwaysItems = memData?.coworker_memory.always ?? [];
   const relevantItems = memData?.coworker_memory.relevant ?? [];
   const aboutMeItems = memData?.about_me ?? [];
+
+  const searchNeedle = searchQuery.trim().toLowerCase();
+  const matchesSearch = (value: string, extra = '') =>
+    !searchNeedle ||
+    value.toLowerCase().includes(searchNeedle) ||
+    extra.toLowerCase().includes(searchNeedle);
+  const filteredAboutMe = aboutMeItems.filter((i) => matchesSearch(i.value, `${i.category} ${i.key}`));
+  const filteredAlways = alwaysItems.filter((i) => matchesSearch(i.value, i.quote ?? ''));
+  const filteredRelevant = relevantItems.filter((i) => matchesSearch(i.value, i.quote ?? ''));
+  const filteredCount = filteredAboutMe.length + filteredAlways.length + filteredRelevant.length;
   const stats = memData?.stats;
 
   const usedChars = isAboutMe ? (stats?.about_me_chars ?? 0) : (stats?.coworker_chars ?? 0);
@@ -574,6 +591,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
           ))}
         </div>
 
+        {/* C-08: instant client-side search across this scope's memories */}
+        <div className="cw-mem-search-row">
+          <input
+            type="search"
+            className="cw-inbox-field"
+            placeholder="Search memory..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search memory"
+            data-testid="memory-search-input"
+          />
+        </div>
+
         {/* Budget bar */}
         <div className="cw-mem-budget" aria-label="Memory budget">
           <div className="cw-mem-budget-meta">
@@ -589,7 +619,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
 
         {errorMsg && (
           <div className="cw-inline-alert" role="alert" data-testid="memory-error">
-            {errorMsg}
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              className="cw-mini-btn"
+              onClick={() => {
+                setLoading(true);
+                void loadMemory(scope);
+              }}
+              data-testid="memory-retry-btn"
+            >
+              Retry
+            </button>
           </div>
         )}
 
@@ -625,7 +666,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
           </form>
         )}
 
-        {!loading && isEmpty && (
+        {!loading && isEmpty && !searchNeedle && (
           <div className="cw-d7-card" data-testid="memory-empty">
             <h3 className="cw-d7-title">Tell it once. It remembers.</h3>
             <p className="cw-d7-body">
@@ -637,24 +678,34 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
           </div>
         )}
 
-        {!loading && isAboutMe && aboutMeItems.length > 0 && (
+        {!loading && searchNeedle && !isEmpty && filteredCount === 0 && (
+          <div className="cw-d7-card" data-testid="memory-search-empty">
+            <h3 className="cw-d7-title">No memories match your search.</h3>
+            <p className="cw-d7-body">Try different words, or clear the search to see everything.</p>
+            <button type="button" className="cw-btn" onClick={() => setSearchQuery('')}>
+              Clear search
+            </button>
+          </div>
+        )}
+
+        {!loading && isAboutMe && filteredAboutMe.length > 0 && (
           <section className="cw-inbox-group" data-testid="memory-group-aboutme">
-            <div className="cw-section-label">ABOUT ME · {aboutMeItems.length}</div>
-            <div className="cw-mem-list">{aboutMeItems.map(renderAboutMeRow)}</div>
+            <div className="cw-section-label">ABOUT ME · {filteredAboutMe.length}</div>
+            <div className="cw-mem-list">{filteredAboutMe.map(renderAboutMeRow)}</div>
           </section>
         )}
 
-        {!loading && !isAboutMe && alwaysItems.length > 0 && (
+        {!loading && !isAboutMe && filteredAlways.length > 0 && (
           <section className="cw-inbox-group" data-testid="memory-group-always">
-            <div className="cw-section-label">ALWAYS USED · {alwaysItems.length}</div>
-            <div className="cw-mem-list">{alwaysItems.map(renderCoworkerRow)}</div>
+            <div className="cw-section-label">ALWAYS USED · {filteredAlways.length}</div>
+            <div className="cw-mem-list">{filteredAlways.map(renderCoworkerRow)}</div>
           </section>
         )}
 
-        {!loading && !isAboutMe && relevantItems.length > 0 && (
+        {!loading && !isAboutMe && filteredRelevant.length > 0 && (
           <section className="cw-inbox-group" data-testid="memory-group-relevant">
-            <div className="cw-section-label">USED WHEN RELEVANT · {relevantItems.length}</div>
-            <div className="cw-mem-list">{relevantItems.map(renderCoworkerRow)}</div>
+            <div className="cw-section-label">USED WHEN RELEVANT · {filteredRelevant.length}</div>
+            <div className="cw-mem-list">{filteredRelevant.map(renderCoworkerRow)}</div>
           </section>
         )}
 
