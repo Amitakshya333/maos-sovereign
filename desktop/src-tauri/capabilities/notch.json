@@ -15,6 +15,11 @@
     "allow-notch-set-config",
     "allow-notch-set-ignore-cursor",
     "allow-notch-toggle-composer",
+    "allow-notch-can-auto-expand",
+    "allow-notch-read-clipboard",
+    "allow-notch-backdrop-status",
+    "allow-notch-open-main",
+    "allow-notch-start-artifact-drag",
     "allow-ring-hide",
     "allow-ring-expand",
     "allow-ring-notify"

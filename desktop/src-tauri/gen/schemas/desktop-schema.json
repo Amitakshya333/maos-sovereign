@@ -189,6 +189,30 @@
           "markdownDescription": "Enables the code_pick_folder command without any pre-configured scope."
         },
         {
+          "description": "Enables the notch_backdrop_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-backdrop-status",
+          "markdownDescription": "Enables the notch_backdrop_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_can_auto_expand command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-can-auto-expand",
+          "markdownDescription": "Enables the notch_can_auto_expand command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_open_main command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-open-main",
+          "markdownDescription": "Enables the notch_open_main command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_read_clipboard command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-read-clipboard",
+          "markdownDescription": "Enables the notch_read_clipboard command without any pre-configured scope."
+        },
+        {
           "description": "Enables the notch_set_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-notch-set-config",
@@ -205,6 +229,12 @@
           "type": "string",
           "const": "allow-notch-set-state",
           "markdownDescription": "Enables the notch_set_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_start_artifact_drag command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-start-artifact-drag",
+          "markdownDescription": "Enables the notch_start_artifact_drag command without any pre-configured scope."
         },
         {
           "description": "Enables the notch_toggle_composer command without any pre-configured scope.",
@@ -249,6 +279,30 @@
           "markdownDescription": "Denies the code_pick_folder command without any pre-configured scope."
         },
         {
+          "description": "Denies the notch_backdrop_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-backdrop-status",
+          "markdownDescription": "Denies the notch_backdrop_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_can_auto_expand command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-can-auto-expand",
+          "markdownDescription": "Denies the notch_can_auto_expand command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_open_main command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-open-main",
+          "markdownDescription": "Denies the notch_open_main command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_read_clipboard command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-read-clipboard",
+          "markdownDescription": "Denies the notch_read_clipboard command without any pre-configured scope."
+        },
+        {
           "description": "Denies the notch_set_config command without any pre-configured scope.",
           "type": "string",
           "const": "deny-notch-set-config",
@@ -265,6 +319,12 @@
           "type": "string",
           "const": "deny-notch-set-state",
           "markdownDescription": "Denies the notch_set_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_start_artifact_drag command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-start-artifact-drag",
+          "markdownDescription": "Denies the notch_start_artifact_drag command without any pre-configured scope."
         },
         {
           "description": "Denies the notch_toggle_composer command without any pre-configured scope.",

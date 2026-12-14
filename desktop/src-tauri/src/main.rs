@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
-#[allow(unsafe_code)]
 mod win_platform;
 
 use std::fs;
@@ -347,6 +346,52 @@ fn find_daemon_token() -> Option<String> {
         .find_map(|p| read_token_from_file(&p))
 }
 
+fn resolve_confined_artifact_path(
+    data_dir: &Path,
+    artifact_id: &str,
+    caller_user: &str,
+    is_admin: bool,
+) -> Result<PathBuf, String> {
+    let id = artifact_id.trim();
+    if id.is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
+        return Err("invalid artifact id".to_owned());
+    }
+    let artifacts_dir = fs::canonicalize(data_dir.join("artifacts"))
+        .map_err(|e| format!("artifact directory unavailable: {e}"))?;
+    let index_path = artifacts_dir.join("index.json");
+    let index: serde_json::Value = serde_json::from_slice(
+        &fs::read(&index_path).map_err(|e| format!("artifact index unavailable: {e}"))?,
+    )
+    .map_err(|e| format!("artifact index is invalid: {e}"))?;
+    let record = index
+        .get("artifacts")
+        .and_then(|items| items.get(id))
+        .ok_or_else(|| "artifact not found".to_owned())?;
+    let owner = record
+        .get("owner_user_id")
+        .and_then(serde_json::Value::as_str);
+    if !is_admin && owner != Some(caller_user) {
+        return Err("artifact is not owned by caller".to_owned());
+    }
+    let registered_path = record
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "artifact path is missing".to_owned())?;
+    let relative = registered_path
+        .strip_prefix("artifacts/")
+        .unwrap_or(registered_path);
+    let candidate = Path::new(relative);
+    if candidate.is_absolute() {
+        return Err("artifact path must be relative".to_owned());
+    }
+    let path = fs::canonicalize(artifacts_dir.join(candidate))
+        .map_err(|e| format!("artifact file unavailable: {e}"))?;
+    if !path.starts_with(&artifacts_dir) || !path.is_file() {
+        return Err("artifact path escapes artifacts directory".to_owned());
+    }
+    Ok(path)
+}
+
 fn collect_relative_daemon_bins(base_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut bins = Vec::<PathBuf>::new();
     for rel in DAEMON_BIN_CANDIDATES {
@@ -447,6 +492,13 @@ fn find_canonical_config() -> Option<PathBuf> {
         exe_dir.as_deref(),
         None,
     )
+}
+
+fn desktop_data_dir() -> PathBuf {
+    std::env::var_os("MAOS_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| find_canonical_config().and_then(|path| parse_data_dir_from_toml(&path)))
+        .unwrap_or_else(|| PathBuf::from("data"))
 }
 
 fn build_daemon_command(bin: &Path, daemon_args: &[String]) -> Command {
@@ -564,8 +616,9 @@ const RING_MARGIN: f64 = 24.0;
 const RING_HOTKEY_ENV: &str = "MAOS_RING_HOTKEY";
 
 const NOTCH_WINDOW_LABEL: &str = "notch";
-const NOTCH_DEFAULT_W: f64 = 240.0;
-const NOTCH_DEFAULT_H: f64 = 40.0;
+const NOTCH_DEFAULT_W: f64 = 120.0;
+const NOTCH_DEFAULT_H: f64 = 32.0;
+const NOTCH_DEFAULT_CORNER_RADIUS: f64 = 16.0;
 const NOTCH_TOP_MARGIN: f64 = 8.0;
 const NOTCH_FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_COMPOSER_HOTKEY: &str = "Ctrl+Alt+Space";
@@ -585,6 +638,9 @@ struct RingShellConfig {
     notch_enabled: bool,
     notch_auto_hide_when_idle: bool,
     notch_monitor_mode: String,
+    notch_expand_for_approvals: bool,
+    notch_show_clipboard_chip: bool,
+    notch_privacy_breach: bool,
 }
 
 impl RingShellConfig {
@@ -596,6 +652,9 @@ impl RingShellConfig {
             notch_enabled: false,
             notch_auto_hide_when_idle: false,
             notch_monitor_mode: "main".to_owned(),
+            notch_expand_for_approvals: true,
+            notch_show_clipboard_chip: true,
+            notch_privacy_breach: false,
         }
     }
 }
@@ -644,6 +703,18 @@ fn decide_ring_fetch(status: u16, body: &str) -> RingFetch {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("main")
                 .to_owned();
+            let notch_expand_for_approvals = v
+                .get("expand_for_approvals")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            let notch_show_clipboard_chip = v
+                .get("show_clipboard_chip")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            let notch_privacy_breach = v
+                .get("privacy_breach")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
             RingFetch::Answered(RingShellConfig {
                 enabled,
                 hotkey,
@@ -651,6 +722,9 @@ fn decide_ring_fetch(status: u16, body: &str) -> RingFetch {
                 notch_enabled,
                 notch_auto_hide_when_idle,
                 notch_monitor_mode,
+                notch_expand_for_approvals,
+                notch_show_clipboard_chip,
+                notch_privacy_breach,
             })
         }
         Err(_) => RingFetch::Answered(RingShellConfig::disabled()),
@@ -1269,6 +1343,10 @@ struct NotchInner {
     enabled: bool,
     monitor_mode: String,
     auto_hide_when_idle: bool,
+    expand_for_approvals: bool,
+    show_clipboard_chip: bool,
+    privacy_breach: bool,
+    corner_radius: f64,
     composer_open: bool,
     focusable: bool,
     target_w: f64,
@@ -1292,6 +1370,10 @@ impl NotchController {
                 enabled: cfg.enabled && cfg.notch_enabled,
                 monitor_mode: normalize_monitor_mode(&cfg.notch_monitor_mode),
                 auto_hide_when_idle: cfg.notch_auto_hide_when_idle,
+                expand_for_approvals: cfg.notch_expand_for_approvals,
+                show_clipboard_chip: cfg.notch_show_clipboard_chip,
+                privacy_breach: cfg.notch_privacy_breach,
+                corner_radius: NOTCH_DEFAULT_CORNER_RADIUS,
                 composer_open: false,
                 focusable: false,
                 target_w: NOTCH_DEFAULT_W,
@@ -1323,6 +1405,23 @@ fn normalize_monitor_mode(mode: &str) -> String {
         "cursor" | "active" => "cursor".to_owned(),
         _ => "main".to_owned(),
     }
+}
+
+fn notch_auto_hide_enabled(auto_hide_when_idle: bool, privacy_breach: bool) -> bool {
+    auto_hide_when_idle && !privacy_breach
+}
+
+fn notch_should_show(
+    enabled: bool,
+    auto_hide_when_idle: bool,
+    composer_open: bool,
+    privacy_breach: bool,
+) -> bool {
+    enabled && (composer_open || !notch_auto_hide_enabled(auto_hide_when_idle, privacy_breach))
+}
+
+fn notch_can_expand(expand_for_approvals: bool, idle_ms: u64, main_focused: bool) -> bool {
+    expand_for_approvals && (idle_ms >= 2_000 || main_focused)
 }
 
 fn monitor_work_area_for_notch(
@@ -1435,7 +1534,33 @@ fn apply_notch_rect(
         }
         let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
     }
+    apply_notch_region(window, ctrl, rect.logical_w, rect.logical_h);
     ctrl.repositioning.store(false, Ordering::SeqCst);
+}
+
+fn apply_notch_region(
+    window: &tauri::WebviewWindow,
+    ctrl: &NotchController,
+    logical_w: f64,
+    logical_h: f64,
+) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        let scale = sanitize_scale_factor(window.scale_factor().unwrap_or(1.0));
+        let radius = ctrl
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .corner_radius;
+        win_platform::apply_rounded_window_region(
+            hwnd.0 as isize,
+            (logical_w * scale).round() as i32,
+            (logical_h * scale).round() as i32,
+            (radius * scale).round() as i32,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (window, ctrl, logical_w, logical_h);
 }
 
 fn start_fullscreen_poller(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
@@ -1511,6 +1636,9 @@ fn show_notch_window(app: &tauri::AppHandle, ctrl: &Arc<NotchController>, grow_f
 fn hide_notch_window(app: &tauri::AppHandle, ctrl: &Arc<NotchController>, for_fullscreen: bool) {
     {
         let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.enabled && g.privacy_breach && !for_fullscreen {
+            return;
+        }
         g.composer_open = false;
         g.focusable = false;
         g.hidden_for_fullscreen = for_fullscreen;
@@ -1547,6 +1675,8 @@ fn recenter_notch(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
     };
     if needs_pos {
         apply_notch_rect(&w, ctrl, rect, false);
+    } else {
+        apply_notch_region(&w, ctrl, rect.logical_w, rect.logical_h);
     }
 }
 
@@ -1559,14 +1689,19 @@ fn toggle_notch_composer(app: &tauri::AppHandle) {
         return;
     };
 
-    let (enabled, auto_hide, next_open) = {
+    let (enabled, auto_hide, privacy_breach, next_open) = {
         let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.enabled {
             return;
         }
         g.composer_open = !g.composer_open;
         g.focusable = g.composer_open;
-        (g.enabled, g.auto_hide_when_idle, g.composer_open)
+        (
+            g.enabled,
+            g.auto_hide_when_idle,
+            g.privacy_breach,
+            g.composer_open,
+        )
     };
     if !enabled {
         return;
@@ -1583,10 +1718,55 @@ fn toggle_notch_composer(app: &tauri::AppHandle) {
     } else {
         let _ = w.set_focusable(false);
         let _ = w.emit("notch-toggle-composer", false);
-        if auto_hide {
+        if notch_auto_hide_enabled(auto_hide, privacy_breach) {
             hide_notch_window(app, &ctrl, false);
         }
         eprintln!("[notch] composer closed");
+    }
+}
+
+fn apply_notch_backdrop(window: &tauri::WebviewWindow) -> serde_json::Value {
+    use tauri::window::{Color, Effect, EffectsBuilder};
+
+    let transparency_enabled = win_platform::is_transparency_enabled();
+    if !transparency_enabled {
+        let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
+        let _ = window.set_background_color(Some(Color(0, 0, 0, 224)));
+        return serde_json::json!({
+            "acrylic": false,
+            "mode": "solid",
+            "transparencyEnabled": false,
+        });
+    }
+
+    let _ = window.set_background_color(None);
+    let acrylic = EffectsBuilder::new()
+        .effect(Effect::Acrylic)
+        .color(Color(10, 10, 12, 140))
+        .build();
+    if window.set_effects(acrylic).is_ok() {
+        return serde_json::json!({
+            "acrylic": true,
+            "mode": "acrylic",
+            "transparencyEnabled": true,
+        });
+    }
+
+    let mica = EffectsBuilder::new().effect(Effect::Mica).build();
+    if window.set_effects(mica).is_ok() {
+        serde_json::json!({
+            "acrylic": false,
+            "mode": "mica",
+            "transparencyEnabled": true,
+        })
+    } else {
+        let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
+        let _ = window.set_background_color(Some(Color(0, 0, 0, 224)));
+        serde_json::json!({
+            "acrylic": false,
+            "mode": "solid",
+            "transparencyEnabled": true,
+        })
     }
 }
 
@@ -1615,9 +1795,11 @@ fn build_notch_window(
         notch_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
     let window = notch_builder.build()?;
     apply_notch_rect(&window, ctrl, rect, true);
+    let _ = apply_notch_backdrop(&window);
 
     let app_handle = app.clone();
     let ctrl_ref = Arc::clone(ctrl);
+    let backdrop_window = window.clone();
     window.on_window_event(move |event| match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -1627,6 +1809,9 @@ fn build_notch_window(
         | tauri::WindowEvent::Resized(_)
         | tauri::WindowEvent::ScaleFactorChanged { .. } => {
             recenter_notch(&app_handle, &ctrl_ref);
+        }
+        tauri::WindowEvent::ThemeChanged(_) => {
+            let _ = apply_notch_backdrop(&backdrop_window);
         }
         _ => {}
     });
@@ -1886,6 +2071,7 @@ async fn code_pick_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn notch_set_state(
     app: tauri::AppHandle,
     ctrl: tauri::State<'_, Arc<NotchController>>,
@@ -1893,6 +2079,8 @@ fn notch_set_state(
     state_h: f64,
     focus: bool,
     grow_first: bool,
+    corner_radius: Option<f64>,
+    privacy_breach: Option<bool>,
 ) -> Result<(), String> {
     let ctrl_arc = Arc::clone(&*ctrl);
     if !state_w.is_finite() || !state_h.is_finite() || state_w <= 0.0 || state_h <= 0.0 {
@@ -1903,6 +2091,12 @@ fn notch_set_state(
         let mut g = ctrl_arc.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.target_w = state_w;
         g.target_h = state_h;
+        if let Some(radius) = corner_radius.filter(|value| value.is_finite() && *value >= 0.0) {
+            g.corner_radius = radius;
+        }
+        if let Some(breach) = privacy_breach {
+            g.privacy_breach = breach;
+        }
         g.focusable = focus;
         g.composer_open = focus;
         g.enabled
@@ -1916,12 +2110,17 @@ fn notch_set_state(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn notch_set_config(
     app: tauri::AppHandle,
     ctrl: tauri::State<'_, Arc<NotchController>>,
     enabled: bool,
     monitor_mode: String,
     auto_hide_when_idle: bool,
+    hotkey: Option<String>,
+    expand_for_approvals: Option<bool>,
+    show_clipboard_chip: Option<bool>,
+    privacy_breach: Option<bool>,
 ) -> Result<(), String> {
     let ctrl_arc = Arc::clone(&*ctrl);
     let (should_show, focusable) = {
@@ -1929,9 +2128,30 @@ fn notch_set_config(
         g.enabled = enabled;
         g.monitor_mode = normalize_monitor_mode(&monitor_mode);
         g.auto_hide_when_idle = auto_hide_when_idle;
-        let show = enabled && (!auto_hide_when_idle || g.composer_open);
+        if let Some(value) = expand_for_approvals {
+            g.expand_for_approvals = value;
+        }
+        if let Some(value) = show_clipboard_chip {
+            g.show_clipboard_chip = value;
+        }
+        if let Some(value) = privacy_breach {
+            g.privacy_breach = value;
+        }
+        let show = notch_should_show(
+            enabled,
+            auto_hide_when_idle,
+            g.composer_open,
+            g.privacy_breach,
+        );
         (show, g.focusable)
     };
+
+    if let Some(hotkey) = hotkey {
+        update_composer_hotkey(&app, &composer_hotkey_with_override(&hotkey, None));
+    }
+    if let Some(window) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
+        let _ = apply_notch_backdrop(&window);
+    }
 
     if !should_show {
         hide_notch_window(&app, &ctrl_arc, false);
@@ -1959,6 +2179,34 @@ fn notch_set_config(
     Ok(())
 }
 
+fn update_composer_hotkey(app: &tauri::AppHandle, hotkey: &str) {
+    let Some(bindings) = app.try_state::<Mutex<HotkeyBindings>>() else {
+        return;
+    };
+    let Ok(mut bindings) = bindings.lock() else {
+        return;
+    };
+    let previous = bindings.composer;
+    if ring_hotkey_or_tray(hotkey)
+        .ok()
+        .is_some_and(|requested| Some(requested) == previous)
+    {
+        return;
+    }
+    if let Some(old) = previous.as_ref() {
+        let _ = app.global_shortcut().unregister(*old);
+    }
+    let next = register_composer_hotkey(app, hotkey, bindings.ring);
+    if next.is_some() {
+        bindings.composer = next;
+    } else {
+        if let Some(old) = previous.as_ref() {
+            let _ = app.global_shortcut().register(*old);
+        }
+        bindings.composer = previous;
+    }
+}
+
 #[tauri::command]
 fn notch_set_ignore_cursor(app: tauri::AppHandle, ignore: bool) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
@@ -1972,6 +2220,81 @@ fn notch_set_ignore_cursor(app: tauri::AppHandle, ignore: bool) -> Result<(), St
 fn notch_toggle_composer(app: tauri::AppHandle) -> Result<(), String> {
     toggle_notch_composer(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn notch_can_auto_expand(
+    app: tauri::AppHandle,
+    ctrl: tauri::State<'_, Arc<NotchController>>,
+) -> bool {
+    let can_expand = ctrl
+        .inner
+        .lock()
+        .map(|g| g.expand_for_approvals)
+        .unwrap_or(false);
+    notch_can_expand(
+        can_expand,
+        win_platform::user_idle_ms(),
+        app.get_webview_window("main")
+            .and_then(|window| window.is_focused().ok())
+            .unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn notch_read_clipboard(ctrl: tauri::State<'_, Arc<NotchController>>) -> Option<String> {
+    if !ctrl
+        .inner
+        .lock()
+        .map(|g| g.show_clipboard_chip)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    win_platform::read_clipboard_text()
+}
+
+#[tauri::command]
+fn notch_backdrop_status(app: tauri::AppHandle) -> serde_json::Value {
+    app.get_webview_window(NOTCH_WINDOW_LABEL)
+        .map(|window| apply_notch_backdrop(&window))
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "acrylic": false,
+                "mode": "unavailable",
+                "transparencyEnabled": win_platform::is_transparency_enabled(),
+            })
+        })
+}
+
+#[tauri::command]
+fn notch_open_main(app: tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window is unavailable".to_owned())?;
+    window
+        .show()
+        .map_err(|e| format!("show main window: {e}"))?;
+    window
+        .set_focus()
+        .map_err(|e| format!("focus main window: {e}"))
+}
+
+#[tauri::command]
+fn notch_start_artifact_drag(app: tauri::AppHandle, artifact_id: String) -> Result<(), String> {
+    let window = app
+        .get_webview_window(NOTCH_WINDOW_LABEL)
+        .ok_or_else(|| "notch window is unavailable".to_owned())?;
+    #[cfg(windows)]
+    let hwnd = window
+        .hwnd()
+        .map_err(|e| format!("get notch window handle: {e}"))?
+        .0 as isize;
+    #[cfg(not(windows))]
+    let hwnd = 0isize;
+    let path =
+        resolve_confined_artifact_path(&desktop_data_dir(), &artifact_id, "local:admin", true)?;
+    win_platform::start_artifact_file_drag(hwnd, &path)
 }
 
 fn main() {
@@ -2155,7 +2478,12 @@ fn main() {
             notch_set_state,
             notch_set_config,
             notch_set_ignore_cursor,
-            notch_toggle_composer
+            notch_toggle_composer,
+            notch_can_auto_expand,
+            notch_read_clipboard,
+            notch_backdrop_status,
+            notch_open_main,
+            notch_start_artifact_drag
         ])
         .build(tauri::generate_context!())
         .expect("error building MAOS Sovereign desktop shell");
@@ -2184,6 +2512,80 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn write_artifact_index(root: &Path, id: &str, path: &str, owner: Option<&str>) {
+        let artifacts = root.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let entry = serde_json::json!({
+            "path": path,
+            "owner_user_id": owner,
+        });
+        let mut entries = serde_json::Map::new();
+        entries.insert(id.to_owned(), entry);
+        let index = serde_json::json!({"artifacts": entries});
+        fs::write(
+            artifacts.join("index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn artifact_drag_path_rejects_unknown_artifact_id() {
+        let root = unique_test_dir("artifact_unknown");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::write(root.join("artifacts/index.json"), br#"{"artifacts":{}}"#).unwrap();
+
+        assert!(resolve_confined_artifact_path(&root, "art_missing", "alice", false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn artifact_drag_path_rejects_empty_and_traversal_ids() {
+        let root = unique_test_dir("artifact_invalid_id");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::write(root.join("artifacts/index.json"), br#"{"artifacts":{}}"#).unwrap();
+
+        for id in ["", "../report.txt", "a\\b", "a/b"] {
+            assert!(resolve_confined_artifact_path(&root, id, "alice", true).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn artifact_drag_path_rejects_path_outside_artifacts_directory() {
+        let root = unique_test_dir("artifact_escape");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::write(root.join("outside.txt"), "outside").unwrap();
+        write_artifact_index(
+            &root,
+            "art_escape",
+            "artifacts/../outside.txt",
+            Some("alice"),
+        );
+
+        assert!(resolve_confined_artifact_path(&root, "art_escape", "alice", false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn artifact_drag_path_rejects_another_users_artifact() {
+        let root = unique_test_dir("artifact_owner");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::write(root.join("artifacts/report.txt"), "report").unwrap();
+        write_artifact_index(&root, "art_owned", "artifacts/report.txt", Some("alice"));
+
+        assert!(resolve_confined_artifact_path(&root, "art_owned", "bob", false).is_err());
+        assert_eq!(
+            resolve_confined_artifact_path(&root, "art_owned", "bob", true).unwrap(),
+            fs::canonicalize(root.join("artifacts/report.txt")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2886,6 +3288,40 @@ mod tests {
     }
 
     #[test]
+    fn notch_privacy_breach_overrides_auto_hide_and_expansion_respects_idle_or_focus() {
+        assert!(!notch_auto_hide_enabled(true, true));
+        assert!(notch_should_show(true, true, false, true));
+        assert!(!notch_should_show(false, false, false, true));
+        assert!(!notch_can_expand(false, 5_000, false));
+        assert!(!notch_can_expand(true, 1_999, false));
+        assert!(notch_can_expand(true, 2_000, false));
+        assert!(notch_can_expand(true, 0, true));
+    }
+
+    #[test]
+    fn notch_resting_rect_stays_within_pill_margin_and_centered() {
+        for (x, y, w, h, scale) in [
+            (0, 0, 1920, 1080, 1.0),
+            (0, 0, 2560, 1440, 1.25),
+            (-1920, 0, 1920, 1080, 1.5),
+            (0, 0, 3840, 2160, 2.0),
+        ] {
+            let rect = notch_rect_for_monitor(x, y, w, h, scale, NOTCH_DEFAULT_W, NOTCH_DEFAULT_H);
+            let width = (rect.logical_w * scale).round() as i32;
+            let height = (rect.logical_h * scale).round() as i32;
+            let left = rect.physical_x - x;
+            let right = x + w as i32 - (rect.physical_x + width);
+            assert!(rect.logical_w <= NOTCH_DEFAULT_W + 24.0);
+            assert!(rect.logical_h <= NOTCH_DEFAULT_H + 24.0);
+            assert!(
+                (left - right).abs() <= 1,
+                "notch must stay horizontally centered"
+            );
+            assert_eq!(height, (NOTCH_DEFAULT_H * scale).round() as i32);
+        }
+    }
+
+    #[test]
     fn notch_overlay_url_sets_notch_hash_and_token() {
         assert_eq!(
             notch_overlay_url("127.0.0.1:7341", "tok123", false),
@@ -2963,6 +3399,11 @@ mod tests {
             "allow-notch-set-config",
             "allow-notch-set-ignore-cursor",
             "allow-notch-toggle-composer",
+            "allow-notch-can-auto-expand",
+            "allow-notch-read-clipboard",
+            "allow-notch-backdrop-status",
+            "allow-notch-open-main",
+            "allow-notch-start-artifact-drag",
             "allow-ring-hide",
             "allow-ring-expand",
             "allow-ring-notify",

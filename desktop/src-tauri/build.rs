@@ -11,6 +11,11 @@ fn main() {
             "notch_set_config",
             "notch_set_ignore_cursor",
             "notch_toggle_composer",
+            "notch_can_auto_expand",
+            "notch_read_clipboard",
+            "notch_backdrop_status",
+            "notch_open_main",
+            "notch_start_artifact_drag",
         ]),
     ))
     .expect("tauri build failed");
