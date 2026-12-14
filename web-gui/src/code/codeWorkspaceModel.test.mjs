@@ -7,13 +7,16 @@ import {
   COMPOSER_SLASH_COMMANDS,
   DEFAULT_CODE_LAYOUT,
   DIFF_MAX_LINES,
+  MAX_PTY_TABS,
   buildExplorerTree,
+  canAddPtyTab,
   computeLineDiff,
   detectAtMentionTrigger,
   detectSlashTrigger,
   extractAtMentions,
   flattenVisibleExplorerTree,
   formatCodeModelBadge,
+  formatTerminalContext,
   getCodeResponsiveMode,
   getComposerAvailability,
   insertMentionChip,
@@ -21,6 +24,7 @@ import {
   matchCodeShortcut,
   matchSlashCommands,
   mergeComposerContextFiles,
+  nextPtyShellTitle,
   openBottomTab,
   parseCargoProblems,
   parseLeadingSlashCommand,
@@ -35,6 +39,7 @@ import {
   resizeLeftPanel,
   resizeRightPanel,
   saveCodeLayout,
+  stripAnsi,
   summarizeToolSteps,
   toggleActivityTab,
   toggleBottomPanel,
@@ -401,4 +406,60 @@ test('formatCodeModelBadge provides consistent single source across Auto and exp
     formatCodeModelBadge({ selectedModelId: 'gemma-4-27b-it', residentModelId: 'qwen2.5-coder-7b-instruct' }),
     'Gemma 4 27B',
   );
+});
+
+test('stripAnsi removes CSI, OSC titles, and ConPTY CRLF sequences for problem parsing', () => {
+  const noisy = [
+    '\u001b]0;MINGW64:/c/repo\u0007',
+    '\u001b[1;31merror[E0308]\u001b[0m: mismatched types\r',
+    '  \u001b[36m-->\u001b[0m src/lib.rs:12:5\r',
+    '\u001b[31msrc/app.ts(7,3): error TS2322: Type string is not assignable to number.\u001b[0m\r',
+  ].join('\n');
+
+  const cleaned = stripAnsi(noisy);
+  assert.equal(cleaned.includes('\u001b'), false);
+  assert.equal(cleaned.includes('\r'), false);
+  assert.equal(cleaned.includes('MINGW64'), false);
+
+  const problems = parseProblemsOutput(noisy);
+  assert.equal(problems.length, 2);
+  assert.equal(problems[0].file, 'src/lib.rs');
+  assert.equal(problems[0].line, 12);
+  assert.equal(problems[1].file, 'src/app.ts');
+  assert.equal(problems[1].code, 'TS2322');
+});
+
+test('formatTerminalContext prefers selection and falls back to last 200 buffer lines', () => {
+  const lines = Array.from({ length: 250 }, (_, i) => `\u001b[32mline-${i + 1}\u001b[0m`).join('\n');
+  const fromBuf = formatTerminalContext({
+    selection: '',
+    bufferText: `${lines}\n\n`,
+    cwd: 'C:\\repo\\app',
+    statusLabel: 'exit 0',
+  });
+  assert.equal(fromBuf.includes('Terminal output (C:\\repo\\app · exit 0):'), true);
+  assert.equal(fromBuf.includes('line-50\n'), false);
+  assert.equal(fromBuf.includes('line-51'), true);
+  assert.equal(fromBuf.includes('line-250'), true);
+  assert.equal(fromBuf.includes('\u001b'), false);
+
+  const fromSel = formatTerminalContext({
+    selection: '  \u001b[31merror: custom selection\u001b[0m  ',
+    bufferText: lines,
+    cwd: 'C:\\repo\\app',
+    statusLabel: 'running',
+  });
+  assert.equal(fromSel.includes('error: custom selection'), true);
+  assert.equal(fromSel.includes('line-250'), false);
+  assert.equal(formatTerminalContext({ selection: '   ', bufferText: '\n\n' }), '');
+});
+
+test('PTY multi-shell tab limit enforces max 3 shells cleanly', () => {
+  assert.equal(MAX_PTY_TABS, 3);
+  const tabs = [{ title: 'Shell 1' }, { title: 'Shell 2' }];
+  assert.equal(canAddPtyTab(tabs), true);
+  assert.equal(nextPtyShellTitle(tabs), 'Shell 3');
+  const full = [...tabs, { title: 'Shell 3' }];
+  assert.equal(canAddPtyTab(full), false);
+  assert.equal(nextPtyShellTitle([{ title: 'Shell 1' }, { title: 'Shell 3' }]), 'Shell 2');
 });

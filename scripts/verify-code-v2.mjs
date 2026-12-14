@@ -190,16 +190,22 @@ function createMockState() {
   const recorded = {
     requests: [],
     lazyChunksFetched: [],
+    terminalChunksFetched: [],
     createdWorkspaces: [],
     savedFiles: [],
     promptsReceived: [],
     approvalsDecided: [],
-    terminalCommands: [],
+    ptyCreated: [],
+    ptyInputs: [],
+    ptyResizes: [],
+    ptyClosed: [],
   };
 
   let seq = 0;
+  let ptySeq = 0;
   let configuredRoot = '';
   const sessions = new Map();
+  const ptys = new Map(); // ptyId -> { sid, lineBuf }
   const pendingApprovals = new Map();
   const sseClients = new Map(); // sid -> Set<ServerResponse>
 
@@ -228,6 +234,9 @@ function createMockState() {
 
     if (pathname.startsWith('/assets/CodeEditor-')) {
       recorded.lazyChunksFetched.push(pathname);
+    }
+    if (pathname.startsWith('/assets/CodeTerminal-')) {
+      recorded.terminalChunksFetched.push(pathname);
     }
 
     if (!pathname.startsWith('/api/')) {
@@ -454,35 +463,83 @@ function createMockState() {
         return sendJson(200, { ok: true, path: rel, sha256: nextSha, size: Buffer.byteLength(body.content) });
       }
 
-      if (sub === 'terminal' && req.method === 'POST') {
+      if (sub === 'pty' && req.method === 'POST') {
         const body = await readBody();
-        const cmd = String(body.command ?? '').trim();
-        recorded.terminalCommands.push(cmd);
-        pushSessionEvent(sid, 'terminal_started', { command: cmd, cwd: configuredRoot });
-        let out = '';
-        let exitCode = 0;
-        if (cmd === 'cargo --version') {
-          out = 'cargo 1.84.0 (mock build)\n';
-        } else if (cmd === 'cargo check') {
-          out = [
-            'error[E0308]: mismatched types',
-            '  --> src/lib.rs:4:5',
-            '   |',
-            '4  |     let port: u16 = "8080";',
-            '   |                     ^^^^^^ expected `u16`, found `&str`',
-            '',
-          ].join('\n');
-          exitCode = 1;
-        } else {
-          out = `${cmd}: ok\n`;
-        }
-        pushSessionEvent(sid, 'terminal_output', { stream: exitCode === 0 ? 'stdout' : 'stderr', chunk: out });
-        pushSessionEvent(sid, 'terminal_exited', { exit_code: exitCode, cancelled: false });
-        return sendJson(200, { ok: exitCode === 0, exit_code: exitCode, output: out, cancelled: false });
+        ptySeq += 1;
+        const ptyId = `pty_${ptySeq}`;
+        const cols = Number(body.cols) || 80;
+        const rows = Number(body.rows) || 14;
+        const cwd = String(body.cwd ?? configuredRoot ?? 'C:\\repo\\maos-workspace');
+        ptys.set(ptyId, { sid, lineBuf: '' });
+        recorded.ptyCreated.push({ sid, ptyId, cols, rows, cwd });
+        pushSessionEvent(sid, 'code.pty.output', {
+          pty_id: ptyId,
+          cwd,
+          data: `\u001b[36mPS maos-workspace>\u001b[0m `,
+        });
+        return sendJson(200, { pty_id: ptyId, cols, rows, cwd });
       }
 
-      if (sub === 'terminal/cancel' && req.method === 'POST') {
-        return sendJson(200, { ok: true, session_id: sid, cancelled: true });
+      const ptyMatch = /^pty\/([^/]+)(?:\/(input|resize))?$/.exec(sub);
+      if (ptyMatch) {
+        const ptyId = decodeURIComponent(ptyMatch[1]);
+        const action = ptyMatch[2] ?? '';
+        if (!action && req.method === 'DELETE') {
+          ptys.delete(ptyId);
+          recorded.ptyClosed.push({ sid, ptyId });
+          pushSessionEvent(sid, 'code.pty.exit', { pty_id: ptyId, exit_code: 0 });
+          return sendJson(200, { ok: true, closed: true });
+        }
+        if (action === 'resize' && req.method === 'POST') {
+          const body = await readBody();
+          const cols = Number(body.cols) || 80;
+          const rows = Number(body.rows) || 14;
+          recorded.ptyResizes.push({ sid, ptyId, cols, rows });
+          return sendJson(200, { ok: true, cols, rows });
+        }
+        if (action === 'input' && req.method === 'POST') {
+          const body = await readBody();
+          const data = String(body.data ?? '');
+          recorded.ptyInputs.push({ sid, ptyId, data });
+          const state = ptys.get(ptyId) ?? { sid, lineBuf: '' };
+          ptys.set(ptyId, state);
+          if (data.includes('\x0c')) {
+            pushSessionEvent(sid, 'code.pty.output', {
+              pty_id: ptyId,
+              data: '\u001b[2J\u001b[H\u001b[36mPS maos-workspace>\u001b[0m ',
+            });
+            return sendJson(200, { ok: true });
+          }
+          for (const ch of data) {
+            if (ch === '\r' || ch === '\n') {
+              const cmd = state.lineBuf.trim();
+              state.lineBuf = '';
+              let reply = '\r\n';
+              if (cmd === 'cargo --version') {
+                reply += '\u001b[32mcargo 1.84.0\u001b[0m (mock pty)\r\n';
+              } else if (cmd === 'cargo check') {
+                reply += [
+                  '\u001b[1;31merror[E0308]\u001b[0m: mismatched types',
+                  '  \u001b[36m-->\u001b[0m src/lib.rs:4:5',
+                  '   |',
+                  '4  |     let port: u16 = "8080";',
+                  '   |                     ^^^^^^ expected `u16`, found `&str`',
+                  '',
+                ].join('\r\n');
+              } else if (cmd) {
+                reply += `${cmd}: ok\r\n`;
+              }
+              reply += '\u001b[36mPS maos-workspace>\u001b[0m ';
+              pushSessionEvent(sid, 'code.pty.output', { pty_id: ptyId, data: reply });
+            } else if (ch === '\x7f' || ch === '\b') {
+              state.lineBuf = state.lineBuf.slice(0, -1);
+            } else {
+              state.lineBuf += ch;
+              pushSessionEvent(sid, 'code.pty.output', { pty_id: ptyId, data: ch });
+            }
+          }
+          return sendJson(200, { ok: true });
+        }
       }
 
       if (sub === 'cancel' && req.method === 'POST') {
@@ -714,12 +771,16 @@ async function main() {
     await cdp.send('Page.navigate', { url: `${appUrl}/#/code` });
     await waitFor(cdp, `document.querySelector('[data-testid="code-welcome-card"]') !== null`, 10000, 'welcome card');
 
-    // Verify lazy chunk NOT fetched while no file open!
+    // Verify lazy chunks NOT fetched while empty / before opening file or terminal!
     assert(
       recorded.lazyChunksFetched.length === 0,
       `CodeEditor chunk should stay lazy until file opens; fetched: ${recorded.lazyChunksFetched.join(',')}`,
     );
-    metrics.checks.push('PASS: CodeEditor lazy chunk deferred on empty state');
+    assert(
+      recorded.terminalChunksFetched.length === 0,
+      `CodeTerminal chunk should stay lazy until terminal opens; fetched: ${recorded.terminalChunksFetched.join(',')}`,
+    );
+    metrics.checks.push('PASS: CodeEditor & CodeTerminal lazy chunks deferred on empty state');
 
     // Empty state 1: No folder (4 screenshots)
     await captureShots(cdp, 'empty-no-folder', metrics);
@@ -917,56 +978,124 @@ async function main() {
     assert(recorded.savedFiles.length >= 1, 'Expected PUT /api/code/sessions/{id}/file save call');
     metrics.checks.push('PASS: Edit + dirty dot + Ctrl+S save with base_sha256');
 
-    // 1c. Ctrl+` toggles bottom panel UNDER EDITOR ONLY + cargo --version + Problems/Output
+    // 1c. Ctrl+` toggles Ghostty @xterm/xterm PTY panel UNDER EDITOR ONLY + lazy chunk + multi-shell + Problems
     assert((await evalJs(cdp, `document.querySelector('[data-testid="code-bottom-panel"]') === null`)), 'Bottom panel hidden initially');
+    assert(
+      recorded.terminalChunksFetched.length === 0,
+      `CodeTerminal lazy chunk loaded prematurely: ${recorded.terminalChunksFetched.join(',')}`,
+    );
     await pressShortcut(cdp, { key: '`', code: 'Backquote', windowsVirtualKeyCode: 192, modifiers: 2 });
     await waitFor(cdp, `document.querySelector('[data-testid="code-bottom-panel"]') !== null`);
-    const bottomUnderEditorOnly = await evalJs(
+    await waitFor(cdp, `document.querySelector('[data-testid="code-pty-tab"]') !== null`, 6000, 'Shell 1 PTY created');
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-pty-viewport"] .xterm-rows') !== null`,
+      5000,
+      'xterm rendered',
+    );
+    assert(
+      recorded.terminalChunksFetched.length > 0,
+      'Expected CodeTerminal lazy chunk to load only after opening Terminal',
+    );
+    const termSurfaceAudit = await evalJs(
       cdp,
       `(() => {
         const bp = document.querySelector('[data-testid="code-bottom-panel"]').getBoundingClientRect();
         const ag = document.querySelector('[data-testid="code-agent-panel"]').getBoundingClientRect();
-        return bp.right <= ag.left + 1;
+        const surf = document.querySelector('[data-testid="code-terminal-output"]');
+        const inputCount = document.querySelectorAll('[data-testid="code-terminal-panel"] input').length;
+        return {
+          underEditorOnly: bp.right <= ag.left + 1,
+          bg: surf ? getComputedStyle(surf).backgroundColor : null,
+          inputCount,
+        };
       })()`,
     );
-    assert(bottomUnderEditorOnly, 'Bottom panel must sit under editor only (never under agent panel)');
+    assert(termSurfaceAudit.underEditorOnly, 'Bottom panel must sit under editor only (never under agent panel)');
+    assert(termSurfaceAudit.inputCount === 0, `Expected 0 chat <input> inside terminal, got ${termSurfaceAudit.inputCount}`);
+    assert(termSurfaceAudit.bg === 'rgb(11, 13, 18)', `Expected Ghostty obsidian bg rgb(11, 13, 18), got ${termSurfaceAudit.bg}`);
+    assert(recorded.ptyResizes.length >= 1, 'Expected initial FitAddon resize POST .../pty/{id}/resize');
 
-    await evalJs(
-      cdp,
-      `(() => {
-        const inp = document.querySelector('[data-testid="code-terminal-input"]');
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        setter.call(inp, 'cargo --version');
-        inp.dispatchEvent(new Event('input', { bubbles: true }));
-      })()`,
-    );
-    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-input"]').focus()`);
+    // Type cargo --version into xterm via keyboard input
+    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-output"]').click()`);
+    await sleep(80);
+    await cdp.send('Input.insertText', { text: 'cargo --version' });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await waitFor(
       cdp,
-      `(document.querySelector('[data-testid="code-terminal-output"]')?.innerText ?? '').includes('cargo 1.84.0')`,
+      `(document.querySelector('[data-testid="code-pty-viewport"] .xterm-rows')?.innerText ?? '').includes('cargo 1.84.0')`,
       5000,
-      'cargo --version output',
+      'cargo --version xterm SSE output',
     );
     await captureShots(cdp, 'terminal-open', metrics);
 
-    // Run cargo check -> Problems tab parses E0308 and click jumps to src/lib.rs:4
+    // Test multi-shell tabs (create up to 3, disabled at 3, switch back preserves buffer, close calls DELETE)
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pty-new-btn"]').click()`);
+    await waitFor(cdp, `document.querySelectorAll('[data-testid="code-pty-tab"]').length === 2`, 4000, '2nd PTY shell');
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pty-new-btn"]').click()`);
+    await waitFor(cdp, `document.querySelectorAll('[data-testid="code-pty-tab"]').length === 3`, 4000, '3rd PTY shell');
+    assert(
+      await evalJs(cdp, `document.querySelector('[data-testid="code-pty-new-btn"]').disabled === true`),
+      'Expected + new shell button disabled at max 3 shells',
+    );
+    // Switch to Shell 2 and confirm Ctrl+L passes straight to PTY (\x0c) without focusing Composer, then switch back to Shell 1
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pty-tab"][data-pty-id="pty_2"] .code-pty-tab-select').click()`);
+    await sleep(60);
+    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-output"]').click()`);
+    await pressShortcut(cdp, { key: 'l', code: 'KeyL', windowsVirtualKeyCode: 76, modifiers: 2 });
+    await waitFor(
+      cdp,
+      `document.activeElement?.closest('.code-xterm-surface') !== null`,
+      2000,
+      'Ctrl+L stays in terminal',
+    );
+    await sleep(80);
+    assert(
+      recorded.ptyInputs.some((i) => i.ptyId === 'pty_2' && i.data.includes('\x0c')),
+      'Expected Ctrl+L (\\x0c) to pass straight through to PTY shell',
+    );
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pty-tab"][data-pty-id="pty_1"] .code-pty-tab-select').click()`);
+    await waitFor(
+      cdp,
+      `!document.querySelector('[data-testid="code-pty-viewport"][data-pty-id="pty_1"]').classList.contains('is-hidden') && (document.querySelector('[data-testid="code-pty-viewport"][data-pty-id="pty_1"] .xterm-rows')?.innerText ?? '').includes('cargo 1.84.0')`,
+      4000,
+      'Shell 1 buffer preserved after switching tabs',
+    );
+    // Close Shell 3 via X button -> DELETE /pty/pty_3
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pty-tab"][data-pty-id="pty_3"] [data-testid="code-pty-close-btn"]').click()`);
+    await waitFor(cdp, `document.querySelectorAll('[data-testid="code-pty-tab"]').length === 2`, 4000, 'Shell 3 closed');
+    assert(recorded.ptyClosed.some((c) => c.ptyId === 'pty_3'), 'Expected DELETE /pty/pty_3 call');
+
+    // Test Send to agent (reads last 200 buffer lines when no selection -> populates composer), then Clear input
+    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-send-to-chat-btn"]').click()`);
+    await waitFor(
+      cdp,
+      `(document.querySelector('[data-testid="code-composer-input"]')?.value ?? '').includes('cargo 1.84.0')`,
+      3000,
+      'Send to agent populated composer',
+    );
     await evalJs(
       cdp,
       `(() => {
-        const inp = document.querySelector('[data-testid="code-terminal-input"]');
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        setter.call(inp, 'cargo check');
+        const inp = document.querySelector('[data-testid="code-composer-input"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(inp, '');
         inp.dispatchEvent(new Event('input', { bubbles: true }));
       })()`,
     );
-    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-input"]').focus()`);
+
+    // Run cargo check inside xterm -> ANSI stripped -> Problems tab parses E0308 and click jumps to src/lib.rs:4
+    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-output"]').click()`);
+    await sleep(60);
+    await cdp.send('Input.insertText', { text: 'cargo check' });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await waitFor(
       cdp,
-      `(document.querySelector('[data-testid="code-terminal-output"]')?.innerText ?? '').includes('error[E0308]')`,
+      `(document.querySelector('[data-testid="code-pty-viewport"][data-pty-id="pty_1"] .xterm-rows')?.innerText ?? '').includes('error[E0308]')`,
+      5000,
+      'cargo check ANSI output in xterm',
     );
     await evalJs(cdp, `document.querySelector('[data-testid="code-bottom-tab-output"]').click()`);
     await waitFor(cdp, `document.querySelector('[data-testid="code-output-log"]') !== null`);

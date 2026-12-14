@@ -56,17 +56,16 @@ export interface CodeFileSaveResult {
   size: number;
 }
 
-export interface CodeTerminalResult {
-  ok: boolean;
-  exit_code: number | null;
-  output: string;
-  cancelled: boolean;
+export interface CodePtyCreateResult {
+  pty_id: string;
+  cols?: number;
+  rows?: number;
+  cwd?: string;
 }
 
-export interface CodeTerminalCancelResult {
+export interface CodePtyCloseResult {
   ok?: boolean;
-  session_id?: string;
-  cancelled: boolean;
+  closed?: boolean;
 }
 
 export interface CodeEventData {
@@ -92,18 +91,15 @@ export interface CodeEventData {
   status?: string;
   code?: string;
   message?: string;
-  // Built-in line-mode terminal SSE fields
-  command?: string;
-  cmd?: string;
+  // PTY SSE fields (code.pty.output / code.pty.exit)
+  pty_id?: string;
+  data?: string;
   cwd?: string;
   chunk?: string;
   output?: string;
-  line?: string;
-  stream?: string;
   exit_code?: number | null;
   exitCode?: number | null;
   cancelled?: boolean;
-  terminal_id?: string;
   [key: string]: unknown;
 }
 
@@ -329,31 +325,75 @@ export async function cancelCodeSession(sessionId: string): Promise<void> {
   }
 }
 
-// POST /api/code/sessions/{id}/terminal with { command }.
-export async function runCodeTerminal(
+// POST /api/code/sessions/{id}/pty with optional { cols, rows, cwd }.
+export async function createCodePty(
   sessionId: string,
-  command: string,
-  signal?: AbortSignal,
-): Promise<CodeTerminalResult> {
-  return apiJson<CodeTerminalResult>(
-    `/api/code/sessions/${encodeURIComponent(sessionId)}/terminal`,
+  options?: { cols?: number; rows?: number; cwd?: string },
+): Promise<CodePtyCreateResult> {
+  return apiJson<CodePtyCreateResult>(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/pty`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command }),
-      signal,
+      body: JSON.stringify({
+        ...(options?.cols !== undefined ? { cols: options.cols } : {}),
+        ...(options?.rows !== undefined ? { rows: options.rows } : {}),
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
+      }),
     },
   );
 }
 
-// POST /api/code/sessions/{id}/terminal/cancel. Kills active terminal command (Ctrl+C).
-export async function cancelCodeTerminal(sessionId: string): Promise<CodeTerminalCancelResult> {
-  return apiJson<CodeTerminalCancelResult>(
-    `/api/code/sessions/${encodeURIComponent(sessionId)}/terminal/cancel`,
+// POST /api/code/sessions/{id}/pty/{pty_id}/input with { data }.
+export async function sendCodePtyInput(
+  sessionId: string,
+  ptyId: string,
+  data: string,
+): Promise<void> {
+  const res = await fetch(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/pty/${encodeURIComponent(ptyId)}/input`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      headers: headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ data }),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new CodeApiError(res.status, `http_${res.status}`, body || res.statusText);
+  }
+}
+
+// POST /api/code/sessions/{id}/pty/{pty_id}/resize with { cols, rows }.
+export async function resizeCodePty(
+  sessionId: string,
+  ptyId: string,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  const res = await fetch(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/pty/${encodeURIComponent(ptyId)}/resize`,
+    {
+      method: 'POST',
+      headers: headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ cols, rows }),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new CodeApiError(res.status, `http_${res.status}`, body || res.statusText);
+  }
+}
+
+// DELETE /api/code/sessions/{id}/pty/{pty_id}. Closes and cleans up a PTY shell.
+export async function closeCodePty(
+  sessionId: string,
+  ptyId: string,
+): Promise<CodePtyCloseResult> {
+  return apiJson<CodePtyCloseResult>(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/pty/${encodeURIComponent(ptyId)}`,
+    {
+      method: 'DELETE',
     },
   );
 }

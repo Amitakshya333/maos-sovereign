@@ -33,15 +33,18 @@ import type { ConfiguredModelInfo } from '../types';
 import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
 import { CodeComposer } from './CodeComposer';
 import { CodeDiffView } from './CodeDiffView';
+import type { CodeTerminalHandle } from './CodeTerminal';
 import {
   CODE_SHORTCUTS,
   buildExplorerTree,
+  canAddPtyTab,
   fileBaseName,
   flattenVisibleExplorerTree,
   formatCodeModelBadge,
   getCodeResponsiveMode,
   loadCodeLayout,
   matchCodeShortcut,
+  nextPtyShellTitle,
   normalizeCodePath,
   openBottomTab,
   parseProblemsOutput,
@@ -53,12 +56,14 @@ import {
   resizeLeftPanel,
   resizeRightPanel,
   saveCodeLayout,
+  stripAnsi,
   summarizeToolSteps,
   toggleActivityTab,
   toggleBottomMaximized,
   toggleBottomPanel,
   toggleLeftSidebar,
   type CodeProblem,
+  type CodePtyTab,
   type CodeSinglePaneView,
   type CodeWorkspaceLayout,
   type ComposerSlashCommand,
@@ -79,7 +84,8 @@ import {
 import {
   CodeApiError,
   cancelCodeSession,
-  cancelCodeTerminal,
+  closeCodePty,
+  createCodePty,
   createCodeSession,
   decideCodeApproval,
   desktopRevealPath,
@@ -93,10 +99,11 @@ import {
   loadRecentCodeFolders,
   pickCodeFile,
   pickCodeFolder,
-  runCodeTerminal,
+  resizeCodePty,
   saveCodeFile,
   saveRecentCodeFolder,
   searchCodeFiles,
+  sendCodePtyInput,
   streamCodeEvents,
   streamCodeMessage,
   type CodeConfig,
@@ -108,6 +115,9 @@ import './code.css';
 
 const CodeEditor = lazy(() =>
   import('./CodeEditor').then((m) => ({ default: m.CodeEditor })),
+);
+const CodeTerminal = lazy(() =>
+  import('./CodeTerminal').then((m) => ({ default: m.CodeTerminal })),
 );
 
 interface ChatMsg {
@@ -150,25 +160,10 @@ interface PendingApproval {
   callId?: string;
 }
 
-interface TerminalLogEntry {
-  id: number;
-  kind: 'cmd' | 'stdout' | 'stderr' | 'meta';
-  text: string;
-}
-
 interface OutputLogEntry {
   id: number;
   text: string;
   level: 'info' | 'warn' | 'error';
-}
-
-interface TerminalRunTracker {
-  cmd: string;
-  sseStarted: boolean;
-  sseExited: boolean;
-  sseOutput: string;
-  httpSettled: boolean;
-  httpOutput: string;
 }
 
 interface ApprovalDiffInfo {
@@ -182,7 +177,6 @@ const SESSION_STORAGE_KEY = 'maos:code:session-id';
 const PINNED_FILES_STORAGE_KEY = 'maos:code:pinned-files';
 const RECENT_FILES_STORAGE_KEY = 'maos:code:recent-files';
 const MAX_RECENT_FILES = 10;
-const MAX_CHAT_TERMINAL_CHARS = 6000;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -413,12 +407,6 @@ function nextMsgId(): number {
   return msgSeq;
 }
 
-let termSeq = 0;
-function nextTermId(): number {
-  termSeq += 1;
-  return termSeq;
-}
-
 let outSeq = 0;
 function nextOutputId(): number {
   outSeq += 1;
@@ -504,19 +492,23 @@ export function CodeView() {
     }
   }, [responsiveMode]);
 
-  // Built-in terminal, Output & Editor state
-  const [termCwd, setTermCwd] = useState('');
-  const [termCommand, setTermCommand] = useState('');
-  const [termEntries, setTermEntries] = useState<TerminalLogEntry[]>([]);
+  // Built-in PTY terminal, Output & Editor state
+  const [ptyTabs, setPtyTabs] = useState<CodePtyTab[]>([]);
+  const [activePtyId, setActivePtyId] = useState<string | null>(null);
+  const [ptyCreating, setPtyCreating] = useState(false);
+  const [ptyError, setPtyError] = useState<string | null>(null);
+  const [termPlainLogs, setTermPlainLogs] = useState('');
+  const [terminalLoaded, setTerminalLoaded] = useState(false);
   const [outputEntries, setOutputEntries] = useState<OutputLogEntry[]>([]);
-  const [termBusy, setTermBusy] = useState(false);
-  const [termExitCode, setTermExitCode] = useState<number | null>(null);
-  const [termCancelled, setTermCancelled] = useState(false);
-  const [termError, setTermError] = useState<string | null>(null);
-  const [termHistory, setTermHistory] = useState<string[]>([]);
   const [editorState, setEditorState] = useState<EditorState>(INITIAL_EDITOR_STATE);
   const [editorLoadingPath, setEditorLoadingPath] = useState<string | null>(null);
   const [activeLineHint, setActiveLineHint] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (layout.bottomOpen && layout.bottomTab === 'terminal') {
+      setTerminalLoaded(true);
+    }
+  }, [layout.bottomOpen, layout.bottomTab]);
 
   const updateLayout = useCallback(
     (updater: (prev: CodeWorkspaceLayout) => CodeWorkspaceLayout) => {
@@ -537,7 +529,6 @@ export function CodeView() {
   const switcherRef = useRef<HTMLDivElement>(null);
   const centerPaneRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
-  const termBusyRef = useRef(false);
   const decidingRef = useRef(false);
   const seqRef = useRef(0);
   const seenSeqRef = useRef<Set<number>>(new Set());
@@ -548,8 +539,13 @@ export function CodeView() {
   const turnCounterRef = useRef(0);
   const currentTurnIdRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const termScrollRef = useRef<HTMLDivElement>(null);
-  const termInputRef = useRef<HTMLInputElement>(null);
+  const ptyTerminalRef = useRef<CodeTerminalHandle | null>(null);
+  const ptyTabsRef = useRef<CodePtyTab[]>(ptyTabs);
+  ptyTabsRef.current = ptyTabs;
+  const activePtyIdRef = useRef<string | null>(activePtyId);
+  activePtyIdRef.current = activePtyId;
+  const ptyRawBuffersRef = useRef<Map<string, string>>(new Map());
+  const autoSpawnAttemptedRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const quickOpenInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
@@ -562,9 +558,6 @@ export function CodeView() {
   const lastApprovalScrollRef = useRef<string | null>(null);
   const seenUserTurnsRef = useRef<Set<string>>(new Set());
   const livePendingUserRef = useRef<string | null>(null);
-  const pendingTermRunRef = useRef<TerminalRunTracker | null>(null);
-  const termHistoryIdxRef = useRef(-1);
-  const termDraftBeforeHistoryRef = useRef('');
   const lastUserPromptRef = useRef<string | null>(null);
   const pendingJumpRef = useRef<{ path: string; line: number } | null>(null);
 
@@ -573,27 +566,10 @@ export function CodeView() {
     setBusy(v);
   }, []);
 
-  const setTermBusyBoth = useCallback((v: boolean) => {
-    termBusyRef.current = v;
-    setTermBusy(v);
-  }, []);
-
   const appendOutput = useCallback((text: string, level: OutputLogEntry['level'] = 'info') => {
     const clean = text.trim();
     if (!clean) return;
     setOutputEntries((prev) => [...prev.slice(-299), { id: nextOutputId(), text: clean, level }]);
-  }, []);
-
-  const appendTermEntry = useCallback((entry: TerminalLogEntry) => {
-    setTermEntries((prev) => {
-      const last = prev[prev.length - 1];
-      if (last && last.kind === entry.kind && (entry.kind === 'stdout' || entry.kind === 'stderr')) {
-        const next = [...prev];
-        next[next.length - 1] = { ...last, text: last.text + entry.text };
-        return next;
-      }
-      return [...prev, entry];
-    });
   }, []);
 
   const session = useOptionalSession();
@@ -676,7 +652,6 @@ export function CodeView() {
         }
         if (cfg?.repo_root) {
           setRepoRoot(cfg.repo_root);
-          setTermCwd(stripVerbatimPrefix(cfg.repo_root));
           setRecentFiles(readRecentFilesForRoot(cfg.repo_root));
         }
         setConfigChecked(true);
@@ -708,11 +683,6 @@ export function CodeView() {
     const el = scrollRef.current;
     if (el && pinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [msgs, tools, edits, busy]);
-
-  useEffect(() => {
-    const el = termScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [termEntries, layout.bottomOpen, layout.bottomTab]);
 
   useEffect(() => {
     const id = approval?.approvalId ?? null;
@@ -1020,83 +990,52 @@ export function CodeView() {
           appendOutput(errMsg, 'error');
           break;
         }
-        case 'terminal_started': {
-          const cmd =
-            typeof d.command === 'string'
-              ? d.command
-              : typeof d.cmd === 'string'
-                ? d.cmd
-                : '';
-          const cwd = typeof d.cwd === 'string' ? stripVerbatimPrefix(d.cwd) : '';
-          if (cwd) setTermCwd(cwd);
-          const run = pendingTermRunRef.current;
-          if (run && !run.sseStarted && run.cmd === cmd.trim()) {
-            run.sseStarted = true;
-            if (!run.httpSettled) {
-              setTermBusyBoth(true);
-              setTermExitCode(null);
-              setTermCancelled(false);
-              setTermError(null);
-            }
-          } else {
-            setTermBusyBoth(true);
-            setTermExitCode(null);
-            setTermCancelled(false);
-            setTermError(null);
-            if (cmd) {
-              appendTermEntry({ id: nextTermId(), kind: 'cmd', text: `$ ${cmd}` });
-            }
-          }
-          break;
-        }
-        case 'terminal_output': {
-          const run = pendingTermRunRef.current;
-          if (run && run.httpSettled && run.sseOutput === '' && run.httpOutput !== '') {
-            break;
-          }
+        case 'code.pty.output': {
+          const ptyId =
+            typeof d.pty_id === 'string' && d.pty_id ? d.pty_id : activePtyIdRef.current;
           const rawChunk =
-            typeof d.chunk === 'string'
-              ? d.chunk
-              : typeof d.output === 'string'
-                ? d.output
-                : typeof d.text === 'string'
-                  ? d.text
-                  : typeof d.line === 'string'
-                    ? `${d.line}\n`
-                    : '';
-          if (rawChunk) {
-            if (run) run.sseOutput += rawChunk;
-            const kind = d.stream === 'stderr' ? 'stderr' : 'stdout';
-            appendTermEntry({ id: nextTermId(), kind, text: rawChunk });
+            typeof d.data === 'string'
+              ? d.data
+              : typeof d.chunk === 'string'
+                ? d.chunk
+                : typeof d.output === 'string'
+                  ? d.output
+                  : '';
+          if (rawChunk && ptyId) {
+            const prevRaw = ptyRawBuffersRef.current.get(ptyId) ?? '';
+            const nextRaw = `${prevRaw}${rawChunk}`.slice(-200_000);
+            ptyRawBuffersRef.current.set(ptyId, nextRaw);
+            ptyTerminalRef.current?.writeOutput(ptyId, rawChunk);
+            const plain = stripAnsi(rawChunk);
+            if (plain) {
+              setTermPlainLogs((prev) => `${prev}${plain}`.slice(-120_000));
+            }
+          }
+          if (typeof d.cwd === 'string' && ptyId) {
+            const cwd = stripVerbatimPrefix(d.cwd);
+            setPtyTabs((prev) => prev.map((t) => (t.ptyId === ptyId ? { ...t, cwd } : t)));
           }
           break;
         }
-        case 'terminal_exited': {
+        case 'code.pty.exit': {
+          const ptyId =
+            typeof d.pty_id === 'string' && d.pty_id ? d.pty_id : activePtyIdRef.current;
           const code =
             typeof d.exit_code === 'number'
               ? d.exit_code
               : typeof d.exitCode === 'number'
                 ? d.exitCode
-                : typeof d.code === 'number'
-                  ? d.code
-                  : null;
-          const cancelled = Boolean(d.cancelled);
-          const run = pendingTermRunRef.current;
-          if (run) {
-            run.sseExited = true;
-            if (run.httpSettled) {
-              pendingTermRunRef.current = null;
-            }
+                : 0;
+          if (ptyId) {
+            setPtyTabs((prev) =>
+              prev.map((t) => (t.ptyId === ptyId ? { ...t, alive: false, exitCode: code } : t)),
+            );
+            const exitLine = `\r\n\u001b[90m[process exited (${code})]\u001b[0m\r\n`;
+            const prevRaw = ptyRawBuffersRef.current.get(ptyId) ?? '';
+            ptyRawBuffersRef.current.set(ptyId, `${prevRaw}${exitLine}`.slice(-200_000));
+            ptyTerminalRef.current?.writeOutput(ptyId, exitLine);
           }
-          setTermBusyBoth(false);
-          setTermExitCode(code);
-          setTermCancelled(cancelled);
-          if (
-            cancelled &&
-            (!run || !run.httpSettled || run.sseOutput !== '' || run.httpOutput === '')
-          ) {
-            appendTermEntry({ id: nextTermId(), kind: 'meta', text: '^C Command cancelled.' });
-          }
+          appendOutput(`Shell exited (${code})`, code === 0 ? 'info' : 'warn');
           const termSid = sessionRef.current;
           const activeEdPath = editorStateRef.current.activePath;
           if (termSid && activeEdPath) {
@@ -1123,7 +1062,7 @@ export function CodeView() {
           break;
       }
     },
-    [appendOutput, appendTermEntry, recordUserTurn, setBusyBoth, setTermBusyBoth, tools.length],
+    [appendOutput, recordUserTurn, setBusyBoth, tools.length],
   );
 
   const handleEventRef = useRef(handleEvent);
@@ -1157,7 +1096,6 @@ export function CodeView() {
       }
       if (root) {
         setRepoRoot(root);
-        setTermCwd(stripVerbatimPrefix(root));
         setRecentFiles(readRecentFilesForRoot(root));
       }
       if (branch !== undefined) {
@@ -1214,7 +1152,6 @@ export function CodeView() {
     pinnedToBottomRef.current = true;
     lastApprovalScrollRef.current = null;
     currentTurnIdRef.current = null;
-    pendingTermRunRef.current = null;
     setMsgs([]);
     setTools([]);
     setEdits([]);
@@ -1224,12 +1161,14 @@ export function CodeView() {
     setError(null);
     setCurrentTurnId(null);
     setBusyBoth(false);
-    setTermEntries([]);
+    setPtyTabs([]);
+    setActivePtyId(null);
+    setPtyCreating(false);
+    setPtyError(null);
+    setTermPlainLogs('');
+    ptyRawBuffersRef.current.clear();
+    autoSpawnAttemptedRef.current = null;
     setOutputEntries([]);
-    setTermExitCode(null);
-    setTermCancelled(false);
-    setTermError(null);
-    setTermBusyBoth(false);
     setSearchMatches([]);
     setSearchTruncated(false);
     setSearchError(null);
@@ -1237,7 +1176,7 @@ export function CodeView() {
     setEditorState(INITIAL_EDITOR_STATE);
     setEditorLoadingPath(null);
     setActiveLineHint(null);
-  }, [setBusyBoth, setTermBusyBoth]);
+  }, [setBusyBoth]);
 
   const replaySession = useCallback(
     (id: string) => {
@@ -1347,7 +1286,7 @@ export function CodeView() {
 
   const switchSession = useCallback(
     (id: string) => {
-      if (!id || busyRef.current || termBusyRef.current || sessionRef.current === id) return;
+      if (!id || busyRef.current || sessionRef.current === id) return;
       const meta = sessions.find((s) => s.session_id === id);
       resetTranscript();
       restoredRef.current.add(id);
@@ -1371,7 +1310,7 @@ export function CodeView() {
 
   const openWorkspace = useCallback(
     async (requestedWorkspace?: string, opts?: { rememberRecent?: boolean; closeBar?: boolean }) => {
-      if (busyRef.current || termBusyRef.current || switchingWorkspace) return false;
+      if (busyRef.current || switchingWorkspace) return false;
       setWorkspaceError(null);
       setSwitchingWorkspace(true);
       try {
@@ -1452,7 +1391,6 @@ export function CodeView() {
           const matched = lst.find((s) => s.session_id === savedId);
           if (matched?.repo_root) {
             setRepoRoot(matched.repo_root);
-            setTermCwd(stripVerbatimPrefix(matched.repo_root));
             setRecentFiles(readRecentFilesForRoot(matched.repo_root));
           }
           if (matched?.git_branch !== undefined) {
@@ -1562,7 +1500,7 @@ export function CodeView() {
 
   const handleOpenFolderClick = useCallback(async () => {
     setSwitcherOpen(false);
-    if (busyRef.current || termBusyRef.current || switchingWorkspace) return;
+    if (busyRef.current || switchingWorkspace) return;
     setWorkspaceError(null);
     if (isTauriCodePickerAvailable()) {
       try {
@@ -1584,7 +1522,7 @@ export function CodeView() {
 
   const handlePickFileClick = useCallback(async () => {
     setSwitcherOpen(false);
-    if (busyRef.current || termBusyRef.current || switchingWorkspace) return;
+    if (busyRef.current || switchingWorkspace) return;
     setWorkspaceError(null);
     if (isTauriCodePickerAvailable()) {
       try {
@@ -1626,95 +1564,130 @@ export function CodeView() {
     });
   }, []);
 
-  const executeTerminalCommand = useCallback(
-    async (rawCmd: string) => {
-      const cmd = rawCmd.trim();
-      if (!cmd || termBusyRef.current || adminDenied) return;
-      updateLayout((prev) => openBottomTab(prev, 'terminal'));
-      setTermError(null);
-      setTermExitCode(null);
-      setTermCancelled(false);
-      setTermCommand('');
-      termHistoryIdxRef.current = -1;
-      termDraftBeforeHistoryRef.current = '';
-      setTermHistory((prev) => (prev[0] === cmd ? prev : [cmd, ...prev].slice(0, 50)));
-
-      const runTracker: TerminalRunTracker = {
-        cmd,
-        sseStarted: false,
-        sseExited: false,
-        sseOutput: '',
-        httpSettled: false,
-        httpOutput: '',
-      };
-      pendingTermRunRef.current = runTracker;
-      appendTermEntry({ id: nextTermId(), kind: 'cmd', text: `$ ${cmd}` });
-      setTermBusyBoth(true);
-
+  const handleCreatePtyTab = useCallback(
+    async (dims?: { cols: number; rows: number }): Promise<string | null> => {
+      if (adminDenied || !canAddPtyTab(ptyTabsRef.current)) return null;
+      setPtyError(null);
+      setPtyCreating(true);
       try {
         const sid = await ensureSession();
-        const res = await runCodeTerminal(sid, cmd);
-        runTracker.httpSettled = true;
-        runTracker.httpOutput = res.output ?? '';
-        if (runTracker.sseOutput === '' && runTracker.httpOutput) {
-          appendTermEntry({ id: nextTermId(), kind: 'stdout', text: runTracker.httpOutput });
-        }
-        setTermExitCode(res.exit_code);
-        setTermCancelled(res.cancelled);
-        if (res.cancelled && runTracker.sseOutput === '' && !runTracker.sseExited) {
-          appendTermEntry({ id: nextTermId(), kind: 'meta', text: '^C Command cancelled.' });
-        }
-        if (runTracker.sseExited && pendingTermRunRef.current === runTracker) {
-          pendingTermRunRef.current = null;
-        }
+        const created = await createCodePty(sid, {
+          ...(dims?.cols ? { cols: dims.cols } : {}),
+          ...(dims?.rows ? { rows: dims.rows } : {}),
+        });
+        const newTab: CodePtyTab = {
+          ptyId: created.pty_id,
+          title: nextPtyShellTitle(ptyTabsRef.current),
+          cwd: stripVerbatimPrefix(created.cwd ?? repoRootRef.current ?? ''),
+          alive: true,
+          exitCode: null,
+        };
+        setPtyTabs((prev) =>
+          prev.some((t) => t.ptyId === newTab.ptyId) ? prev : [...prev, newTab],
+        );
+        setActivePtyId(newTab.ptyId);
+        appendOutput(`Started ${newTab.title}`);
+        window.requestAnimationFrame(() => ptyTerminalRef.current?.focusActive());
+        return newTab.ptyId;
       } catch (err) {
-        runTracker.httpSettled = true;
-        if (pendingTermRunRef.current === runTracker) {
-          pendingTermRunRef.current = null;
-        }
         if (isCodeAdminDenied(err)) {
           setAdminDenied(true);
         }
-        setTermError(err instanceof Error ? err.message : 'Terminal command failed.');
+        setPtyError(err instanceof Error ? err.message : 'Could not open PTY shell.');
+        return null;
       } finally {
-        setTermBusyBoth(false);
-        window.setTimeout(() => termInputRef.current?.focus(), 0);
+        setPtyCreating(false);
       }
     },
-    [adminDenied, appendTermEntry, ensureSession, setTermBusyBoth, updateLayout],
+    [adminDenied, appendOutput, ensureSession],
   );
 
-  const cancelTerminalCommand = useCallback(async () => {
+  // Spawn Shell 1 automatically on first Terminal open in a session.
+  useEffect(() => {
+    if (
+      !terminalLoaded ||
+      !layout.bottomOpen ||
+      layout.bottomTab !== 'terminal' ||
+      !sessionId ||
+      adminDenied ||
+      config?.enabled !== true ||
+      ptyTabs.length > 0 ||
+      ptyCreating
+    ) {
+      return;
+    }
+    if (autoSpawnAttemptedRef.current === sessionId) return;
+    autoSpawnAttemptedRef.current = sessionId;
+    void handleCreatePtyTab(ptyTerminalRef.current?.getDims() ?? undefined);
+  }, [
+    adminDenied,
+    config?.enabled,
+    handleCreatePtyTab,
+    layout.bottomOpen,
+    layout.bottomTab,
+    ptyCreating,
+    ptyTabs.length,
+    sessionId,
+    terminalLoaded,
+  ]);
+
+  const handleSendPtyInput = useCallback(async (ptyId: string, data: string) => {
     const sid = sessionRef.current;
-    if (!sid) return;
+    if (!sid || !ptyId || !data) return;
     try {
-      await cancelCodeTerminal(sid);
+      await sendCodePtyInput(sid, ptyId, data);
     } catch (err) {
       if (isCodeAdminDenied(err)) setAdminDenied(true);
-      setTermError(err instanceof Error ? err.message : 'Could not cancel terminal command.');
+      setPtyError(err instanceof Error ? err.message : 'Failed sending input to shell.');
     }
   }, []);
 
-  const sendTerminalOutputToChat = useCallback(() => {
-    const body = termEntries
-      .map((entry) => entry.text.replace(/\r\n/g, '\n'))
-      .join('\n')
-      .trim();
-    if (!body) return;
-    const clipped =
-      body.length > MAX_CHAT_TERMINAL_CHARS
-        ? `…(truncated)\n${body.slice(-MAX_CHAT_TERMINAL_CHARS)}`
-        : body;
-    const cwdLabel = stripVerbatimPrefix(termCwd || repoRoot || 'maos-workspace');
-    const exitLabel = termCancelled
-      ? 'cancelled'
-      : termExitCode !== null
-        ? `exit ${termExitCode}`
-        : 'running';
-    const snippet = `Terminal output (${cwdLabel} · ${exitLabel}):\n\`\`\`text\n${clipped}\n\`\`\``;
-    setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`));
+  const handleResizePty = useCallback(async (ptyId: string, cols: number, rows: number) => {
+    const sid = sessionRef.current;
+    if (!sid || !ptyId || cols <= 0 || rows <= 0) return;
+    try {
+      await resizeCodePty(sid, ptyId, cols, rows);
+    } catch {
+      /* ignore transient resize errors */
+    }
+  }, []);
+
+  const handleClosePtyTab = useCallback(async (ptyId: string) => {
+    const sid = sessionRef.current;
+    if (sid) {
+      await closeCodePty(sid, ptyId).catch(() => undefined);
+    }
+    ptyRawBuffersRef.current.delete(ptyId);
+    setPtyTabs((prev) => {
+      const idx = prev.findIndex((t) => t.ptyId === ptyId);
+      const next = prev.filter((t) => t.ptyId !== ptyId);
+      if (activePtyIdRef.current === ptyId) {
+        const fallback = next[Math.min(idx, next.length - 1)]?.ptyId ?? null;
+        setActivePtyId(fallback);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleClearPtyBuffer = useCallback((ptyId: string) => {
+    ptyRawBuffersRef.current.set(ptyId, '');
+    setTermPlainLogs('');
+    setPtyError(null);
+  }, []);
+
+  const handleSendTerminalToAgent = useCallback((formattedContext: string) => {
+    if (!formattedContext) return;
+    setDraft((prev) =>
+      prev.trim() ? `${prev.trimEnd()}\n\n${formattedContext}\n` : `${formattedContext}\n`,
+    );
+    if (responsiveMode === 'agent-drawer') {
+      setAgentDrawerOpen(true);
+      setSideOverlayOpen(false);
+    } else if (responsiveMode === 'single-pane') {
+      setSinglePane('agent');
+    }
     window.setTimeout(() => textareaRef.current?.focus(), 0);
-  }, [repoRoot, termCancelled, termCwd, termEntries, termExitCode]);
+  }, [responsiveMode]);
 
   const runWorkspaceSearch = useCallback(
     async (queryText = searchQuery, caseFlag = searchCaseSensitive) => {
@@ -1776,14 +1749,14 @@ export function CodeView() {
     [approval],
   );
 
-  // Parsed compiler/test Problems from terminal & tool outputs
+  // Parsed compiler/test Problems from stripped PTY stream & tool outputs
   const problems: CodeProblem[] = useMemo(() => {
     const combinedText = [
-      ...termEntries.map((e) => e.text),
+      termPlainLogs,
       ...tools.map((t) => t.summary ?? '').filter(Boolean),
     ].join('\n');
     return parseProblemsOutput(combinedText);
-  }, [termEntries, tools]);
+  }, [termPlainLogs, tools]);
 
   const handleSlashCommand = useCallback(
     async (cmd: ComposerSlashCommand, rest: string) => {
@@ -1798,10 +1771,19 @@ export function CodeView() {
       }
       if (cmd.id === 'run') {
         updateLayout((prev) => openBottomTab(prev, 'terminal'));
-        if (rest.trim()) {
-          await executeTerminalCommand(rest.trim());
+        const text = rest.trim();
+        if (text) {
+          let targetPty = activePtyIdRef.current;
+          if (!targetPty) {
+            const sid = sessionRef.current ?? (await ensureSession());
+            autoSpawnAttemptedRef.current = sid;
+            targetPty = await handleCreatePtyTab(ptyTerminalRef.current?.getDims() ?? undefined);
+          }
+          if (targetPty) {
+            await handleSendPtyInput(targetPty, `${text}\r`);
+          }
         } else {
-          window.setTimeout(() => termInputRef.current?.focus(), 0);
+          window.setTimeout(() => ptyTerminalRef.current?.focusActive(), 0);
         }
         return;
       }
@@ -1831,7 +1813,15 @@ export function CodeView() {
         );
       }
     },
-    [executeTerminalCommand, newSession, problems, sendPrompt, updateLayout],
+    [
+      ensureSession,
+      handleCreatePtyTab,
+      handleSendPtyInput,
+      newSession,
+      problems,
+      sendPrompt,
+      updateLayout,
+    ],
   );
 
   // Drag resizing for left, right, and bottom splitters
@@ -1896,6 +1886,9 @@ export function CodeView() {
     const onKeyDown = (e: KeyboardEvent) => {
       const matched = matchCodeShortcut(e);
       if (!matched) return;
+      const target = e.target;
+      const insideTerminal =
+        target instanceof Element && target.closest('.code-xterm-surface') !== null;
 
       switch (matched) {
         case 'quick-open': {
@@ -1920,10 +1913,12 @@ export function CodeView() {
         case 'toggle-terminal': {
           e.preventDefault();
           updateLayout((prev) => toggleBottomPanel(prev, 'terminal'));
-          window.setTimeout(() => termInputRef.current?.focus(), 0);
+          window.setTimeout(() => ptyTerminalRef.current?.focusActive(), 0);
           return;
         }
         case 'focus-composer': {
+          // Let Ctrl+L pass straight through to xterm / active shell when focused in terminal.
+          if (insideTerminal) return;
           e.preventDefault();
           if (responsiveMode === 'agent-drawer') {
             setAgentDrawerOpen(true);
@@ -1998,12 +1993,12 @@ export function CodeView() {
   const disabled = configChecked && (config?.enabled !== true || adminDenied);
   const canUseTerminal = Boolean(configChecked && config?.enabled === true && !adminDenied);
   const displayRepoRoot = stripVerbatimPrefix(repoRoot);
-  const displayTermCwd = stripVerbatimPrefix(termCwd || repoRoot || 'maos-workspace');
+  const activePtyTab = ptyTabs.find((t) => t.ptyId === activePtyId) ?? null;
+  const displayTermCwd = stripVerbatimPrefix(activePtyTab?.cwd || repoRoot || 'maos-workspace');
   const hasRoot = displayRepoRoot.length > 0;
   const isDefaultWorkspace =
     !config?.repo_root ||
     stripVerbatimPrefix(config.repo_root).toLowerCase() === displayRepoRoot.toLowerCase();
-  const hasTerminalOutput = termEntries.length > 0;
   const canRevealInExplorer =
     typeof window !== 'undefined' &&
     typeof (window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }).__TAURI__?.core
@@ -2228,158 +2223,42 @@ export function CodeView() {
             </div>
           </div>
 
-          {layout.bottomTab === 'terminal' && (
-            <div
-              className="code-terminal-panel"
-              data-testid="code-terminal-panel"
-              onKeyDown={(e) => {
-                if (!termBusy || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'c') {
-                  return;
-                }
-                const insideOutput =
-                  termScrollRef.current !== null &&
-                  e.target instanceof Node &&
-                  termScrollRef.current.contains(e.target);
-                const selected = insideOutput ? (window.getSelection()?.toString() ?? '') : '';
-                if (!selected) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void cancelTerminalCommand();
-                }
-              }}
+          {(terminalLoaded || layout.bottomTab === 'terminal') && (
+            <Suspense
+              fallback={
+                <div
+                  className={`code-xterm-empty${layout.bottomTab === 'terminal' ? '' : ' is-hidden'}`}
+                  data-testid="code-terminal-loading"
+                >
+                  Loading terminal…
+                </div>
+              }
             >
-              <div className="code-terminal-head">
-                <span className="code-terminal-cwd" data-testid="code-terminal-cwd" title={displayTermCwd}>
-                  {displayTermCwd}
-                </span>
-                {(termBusy || termExitCode !== null || termCancelled) && (
-                  <span
-                    className={`code-terminal-badge${
-                      termBusy
-                        ? ' is-running'
-                        : termCancelled
-                          ? ' is-cancelled'
-                          : termExitCode === 0
-                            ? ' is-ok'
-                            : ' is-fail'
-                    }`}
-                    data-testid="code-terminal-exit-badge"
-                  >
-                    {termBusy
-                      ? 'Running…'
-                      : termCancelled
-                        ? `Cancelled${termExitCode !== null ? ` (${termExitCode})` : ''}`
-                        : `Exit ${termExitCode}`}
-                  </span>
-                )}
-                <div className="code-terminal-actions">
-                  <button
-                    type="button"
-                    className="code-btn"
-                    data-testid="code-terminal-send-to-chat-btn"
-                    disabled={!hasTerminalOutput}
-                    onClick={sendTerminalOutputToChat}
-                  >
-                    Send to agent
-                  </button>
-                  <button
-                    type="button"
-                    className="code-btn"
-                    data-testid="code-terminal-clear-btn"
-                    disabled={!hasTerminalOutput && !termError}
-                    onClick={() => {
-                      setTermEntries([]);
-                      setTermExitCode(null);
-                      setTermCancelled(false);
-                      setTermError(null);
-                    }}
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-
-              <div
-                ref={termScrollRef}
-                className="code-terminal-output"
-                role="log"
-                aria-live="polite"
-                tabIndex={0}
-                data-testid="code-terminal-output"
-              >
-                {termEntries.length === 0 ? (
-                  <div className="code-terminal-empty">
-                    Run a command in {compactRepoLabel(displayTermCwd) || 'workspace'}…
-                  </div>
-                ) : (
-                  termEntries.map((entry) => (
-                    <pre key={entry.id} className={`code-terminal-line is-${entry.kind}`}>
-                      {entry.text}
-                    </pre>
-                  ))
-                )}
-              </div>
-
-              {termError && (
-                <div className="code-terminal-err" role="alert" data-testid="code-terminal-error">
-                  <AlertCircleIcon size={14} />
-                  <span>{termError}</span>
-                </div>
-              )}
-
-              <div className="code-terminal-input-row">
-                <span className="code-terminal-prompt" aria-hidden="true">
-                  $
-                </span>
-                <input
-                  ref={termInputRef}
-                  type="text"
-                  className="code-terminal-input"
-                  data-testid="code-terminal-input"
-                  aria-label="Terminal command"
-                  placeholder="Enter command… (↑/↓ history, Ctrl+C to stop)"
-                  value={termCommand}
-                  readOnly={termBusy}
-                  onChange={(e) => {
-                    setTermCommand(e.target.value);
-                    if (termHistoryIdxRef.current === -1) {
-                      termDraftBeforeHistoryRef.current = e.target.value;
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (termBusy) {
-                      if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                        e.preventDefault();
-                      }
-                      return;
-                    }
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void executeTerminalCommand(termCommand);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp' && termHistory.length > 0) {
-                      e.preventDefault();
-                      if (termHistoryIdxRef.current === -1) {
-                        termDraftBeforeHistoryRef.current = termCommand;
-                      }
-                      const nextIdx = Math.min(termHistoryIdxRef.current + 1, termHistory.length - 1);
-                      termHistoryIdxRef.current = nextIdx;
-                      setTermCommand(termHistory[nextIdx]);
-                      return;
-                    }
-                    if (e.key === 'ArrowDown' && termHistoryIdxRef.current >= 0) {
-                      e.preventDefault();
-                      const nextIdx = termHistoryIdxRef.current - 1;
-                      termHistoryIdxRef.current = nextIdx;
-                      setTermCommand(
-                        nextIdx === -1 ? termDraftBeforeHistoryRef.current : termHistory[nextIdx],
-                      );
-                    }
-                  }}
-                />
-              </div>
-            </div>
+              <CodeTerminal
+                ref={ptyTerminalRef}
+                visible={layout.bottomTab === 'terminal'}
+                maximized={layout.bottomMaximized}
+                tabs={ptyTabs}
+                activePtyId={activePtyId}
+                cwdLabel={displayTermCwd}
+                error={ptyError}
+                creating={ptyCreating}
+                getBufferedOutput={(ptyId) => ptyRawBuffersRef.current.get(ptyId) ?? ''}
+                onSelectTab={(id) => setActivePtyId(id)}
+                onCreateTab={(dims) => {
+                  if (sessionRef.current) {
+                    autoSpawnAttemptedRef.current = sessionRef.current;
+                  }
+                  void handleCreatePtyTab(dims);
+                }}
+                onCloseTab={(id) => void handleClosePtyTab(id)}
+                onSendInput={(ptyId, data) => void handleSendPtyInput(ptyId, data)}
+                onResize={(ptyId, cols, rows) => void handleResizePty(ptyId, cols, rows)}
+                onSendToAgent={handleSendTerminalToAgent}
+                onClearBuffer={handleClearPtyBuffer}
+                onDismissError={() => setPtyError(null)}
+              />
+            </Suspense>
           )}
 
           {layout.bottomTab === 'output' && (
@@ -2466,7 +2345,7 @@ export function CodeView() {
                   role="menuitem"
                   className="code-switcher-item"
                   data-testid="code-open-folder-btn"
-                  disabled={busy || termBusy || switchingWorkspace}
+                  disabled={busy || switchingWorkspace}
                   onClick={() => void handleOpenFolderClick()}
                 >
                   <span>Open folder…</span>
@@ -2476,7 +2355,7 @@ export function CodeView() {
                   role="menuitem"
                   className="code-switcher-item"
                   data-testid="code-pick-file-btn"
-                  disabled={busy || termBusy || switchingWorkspace}
+                  disabled={busy || switchingWorkspace}
                   onClick={() => void handlePickFileClick()}
                 >
                   <span>Open file…</span>
@@ -2504,7 +2383,7 @@ export function CodeView() {
                         className="code-switcher-item"
                         data-testid="code-recent-folder-chip"
                         title={folder}
-                        disabled={busy || termBusy || switchingWorkspace}
+                        disabled={busy || switchingWorkspace}
                         onClick={() => {
                           setSwitcherOpen(false);
                           void openWorkspace(folder, { rememberRecent: true, closeBar: true });
@@ -2704,7 +2583,7 @@ export function CodeView() {
               type="submit"
               className="code-btn code-btn-primary"
               data-testid="code-workspace-open-btn"
-              disabled={switchingWorkspace || busy || termBusy}
+              disabled={switchingWorkspace || busy}
             >
               {switchingWorkspace ? 'Opening…' : 'Open'}
             </button>
@@ -2713,7 +2592,7 @@ export function CodeView() {
                 type="button"
                 className="code-btn"
                 data-testid="code-workspace-default-btn"
-                disabled={switchingWorkspace || busy || termBusy}
+                disabled={switchingWorkspace || busy}
                 onClick={() =>
                   void openWorkspace(undefined, { rememberRecent: false, closeBar: true })
                 }
@@ -3034,7 +2913,7 @@ export function CodeView() {
                       data-testid="code-new-session-btn"
                       aria-label="New session"
                       title="New session (Ctrl+N)"
-                      disabled={busy || termBusy || switchingWorkspace}
+                      disabled={busy || switchingWorkspace}
                       onClick={() => void newSession()}
                     >
                       <PlusIcon size={14} />
@@ -3051,7 +2930,7 @@ export function CodeView() {
                             key={s.session_id}
                             type="button"
                             className={`code-history-row${isCur ? ' is-active' : ''}`}
-                            disabled={busy || termBusy || switchingWorkspace}
+                            disabled={busy || switchingWorkspace}
                             onClick={() => switchSession(s.session_id)}
                             title={s.repo_root ? stripVerbatimPrefix(s.repo_root) : s.session_id}
                           >
@@ -3248,7 +3127,7 @@ export function CodeView() {
                     className="code-icon-btn"
                     aria-label="New agent session (Ctrl+N)"
                     title="New session (Ctrl+N)"
-                    disabled={busy || termBusy || switchingWorkspace}
+                    disabled={busy || switchingWorkspace}
                     onClick={() => void newSession()}
                   >
                     <PlusIcon size={14} />
@@ -3635,11 +3514,15 @@ export function CodeView() {
                   title="Toggle terminal (Ctrl+`)"
                   onClick={() => {
                     updateLayout((prev) => toggleBottomPanel(prev, 'terminal'));
-                    window.setTimeout(() => termInputRef.current?.focus(), 0);
+                    window.setTimeout(() => ptyTerminalRef.current?.focusActive(), 0);
                   }}
                 >
                   <TerminalIcon size={12} />
-                  <span>{termBusy ? 'Terminal running…' : 'Terminal (Ctrl+`)'}</span>
+                  <span>
+                    {ptyTabs.some((t) => t.alive)
+                      ? `Terminal (${ptyTabs.filter((t) => t.alive).length})`
+                      : 'Terminal (Ctrl+`)'}
+                  </span>
                 </button>
               )}
               <span className="code-status-item" data-testid="code-status-model">

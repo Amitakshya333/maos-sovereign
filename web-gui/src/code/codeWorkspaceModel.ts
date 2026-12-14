@@ -577,9 +577,14 @@ export interface CodeProblem {
   col: number;
 }
 
-function stripAnsi(text: string): string {
+export function stripAnsi(text: string): string {
+  // Strip OSC (e.g. window title / ConPTY CWD), CSI, and 2-char ESC sequences cleanly.
   // eslint-disable-next-line no-control-regex
-  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  const noEsc = text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '');
+  return noEsc.replace(/\r\n/g, '\n').replace(/\r/g, '');
 }
 
 const CARGO_HEADER_RE = /^(error|warning)(?:\[([^\]]+)\])?:\s+(.+)$/;
@@ -1338,4 +1343,62 @@ export function formatCodeModelBadge(options: {
     return `Auto · ${shortCodeModelDisplayName(resident)}`;
   }
   return 'Auto';
+}
+
+// ── Multi-shell PTY tabs & Terminal Context ───────────────────────────────────
+
+export const MAX_PTY_TABS = 3;
+export const TERMINAL_CONTEXT_DEFAULT_LINES = 200;
+export const TERMINAL_CONTEXT_DEFAULT_CHARS = 12000;
+
+export interface CodePtyTab {
+  ptyId: string;
+  title: string;
+  cwd: string;
+  alive: boolean;
+  exitCode: number | null;
+}
+
+export function canAddPtyTab(tabs: readonly unknown[]): boolean {
+  return tabs.length < MAX_PTY_TABS;
+}
+
+export function nextPtyShellTitle(tabs: readonly Pick<CodePtyTab, 'title'>[]): string {
+  const used = new Set(tabs.map((t) => t.title.trim()));
+  for (let i = 1; i <= MAX_PTY_TABS + 1; i++) {
+    const candidate = `Shell ${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `Shell ${tabs.length + 1}`;
+}
+
+export function formatTerminalContext(options: {
+  selection?: string | null;
+  bufferText?: string | null;
+  cwd?: string | null;
+  statusLabel?: string | null;
+  maxLines?: number;
+  maxChars?: number;
+}): string {
+  const maxLines = Math.max(1, options.maxLines ?? TERMINAL_CONTEXT_DEFAULT_LINES);
+  const maxChars = Math.max(200, options.maxChars ?? TERMINAL_CONTEXT_DEFAULT_CHARS);
+  const cleanSel = options.selection ? stripAnsi(options.selection).trim() : '';
+
+  let body = cleanSel;
+  if (!body && options.bufferText) {
+    const cleanBuf = stripAnsi(options.bufferText);
+    const lines = cleanBuf.split('\n');
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
+      lines.pop();
+    }
+    body = lines.slice(-maxLines).join('\n').trim();
+  }
+  if (!body) return '';
+
+  const clipped =
+    body.length > maxChars ? `…(truncated)\n${body.slice(-maxChars)}` : body;
+  const cwdLabel = (options.cwd ?? '').trim() || 'workspace';
+  const status = (options.statusLabel ?? '').trim();
+  const header = status ? `${cwdLabel} · ${status}` : cwdLabel;
+  return `Terminal output (${header}):\n\`\`\`text\n${clipped}\n\`\`\``;
 }
