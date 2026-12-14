@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sovereign_types::{AuditEvent, Result, SovereignError};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -374,6 +374,12 @@ impl AuditLog {
             KeyLoadResult::Invalid(_) => None,
         };
 
+        let recovery = if let Some(key) = loaded_key.as_ref() {
+            recover_audit_tail(&audit_path, &head_path, &key_path, key)
+                .map_err(SovereignError::Io)?
+        } else {
+            None
+        };
         let initial_verify = verify_audit_files_with_key(&audit_path, &head_path, &key_path);
         let last_mtime_nanos = file_mtime_nanos(&audit_path);
 
@@ -420,7 +426,7 @@ impl AuditLog {
                 SovereignError::Internal(format!("failed to spawn audit writer thread: {e}"))
             })?;
 
-        Ok(Self {
+        let log = Self {
             inner: Arc::new(AuditLogInner {
                 audit_path,
                 head_path,
@@ -429,7 +435,21 @@ impl AuditLog {
                 tx: Mutex::new(Some(tx)),
                 handle: Mutex::new(Some(handle)),
             }),
-        })
+        };
+        if let Some(recovery) = recovery {
+            let mut event = serde_json::json!({
+                "kind": "audit_recovered",
+                "recovered_events": recovery.recovered_events,
+                "from_seq": recovery.from_seq,
+                "to_seq": recovery.to_seq,
+                "truncated_bytes": recovery.truncated_bytes,
+            });
+            if let Some(partial_file) = recovery.partial_file {
+                event["partial_file"] = serde_json::Value::String(partial_file);
+            }
+            log.append(event)?;
+        }
+        Ok(log)
     }
 
     /// Path to `audit.jsonl`.
@@ -1223,6 +1243,272 @@ fn read_anchor_file(anchor_path: &Path) -> std::result::Result<AuditAnchor, Stri
     Ok(anchor)
 }
 
+struct StartupTailRecovery {
+    recovered_events: u64,
+    from_seq: u64,
+    to_seq: u64,
+    truncated_bytes: u64,
+    partial_file: Option<String>,
+}
+
+fn verify_audit_prefix(audit_path: &Path, head: &AuditHead, key: &[u8; 32]) -> Result<bool> {
+    let file = File::open(audit_path).map_err(|e| {
+        SovereignError::Io(format!(
+            "failed opening audit log '{}': {e}",
+            audit_path.display()
+        ))
+    })?;
+    let mut reader = BufReader::new(file.take(head.byte_len));
+    let mut line = Vec::new();
+    let mut checked = 0u64;
+    let mut total_bytes = 0u64;
+    let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| SovereignError::Io(format!("failed reading audit prefix: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        if !line.ends_with(b"\n") || line.len() < 2 || line[line.len() - 2] == b'\r' {
+            return Ok(false);
+        }
+        let event: AuditEvent = match serde_json::from_slice(&line[..line.len() - 1]) {
+            Ok(event) => event,
+            Err(_) => return Ok(false),
+        };
+        if event.seq != checked || event.prev_hash != expected_prev {
+            return Ok(false);
+        }
+        let expected_hash =
+            hash_audit_event_keyed(key, event.seq, &event.ts, &event.event, &event.prev_hash);
+        if !constant_time_eq_bytes(event.hash.as_bytes(), expected_hash.as_bytes()) {
+            return Ok(false);
+        }
+        checked = match checked.checked_add(1) {
+            Some(count) => count,
+            None => return Ok(false),
+        };
+        expected_prev = event.hash;
+    }
+    Ok(total_bytes == head.byte_len
+        && checked == head.event_count
+        && checked.checked_sub(1) == head.last_seq
+        && expected_prev == head.last_hash)
+}
+
+fn save_partial_tail(audit_path: &Path, bytes: &[u8]) -> std::result::Result<String, String> {
+    let parent = audit_parent_dir(audit_path);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for suffix in 0u64.. {
+        let name = if suffix == 0 {
+            format!("audit.jsonl.partial-{stamp}")
+        } else {
+            format!("audit.jsonl.partial-{stamp}-{suffix}")
+        };
+        let path = parent.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
+                file.sync_all()
+                    .map_err(|e| format!("failed syncing '{}': {e}", path.display()))?;
+                return Ok(name);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating '{}': {e}", path.display())),
+        }
+    }
+    unreachable!()
+}
+
+fn recover_audit_tail(
+    audit_path: &Path,
+    head_path: &Path,
+    key_path: &Path,
+    key: &[u8; 32],
+) -> std::result::Result<Option<StartupTailRecovery>, String> {
+    let disk_len = match std::fs::metadata(audit_path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat audit log '{}': {e}",
+                audit_path.display()
+            ))
+        }
+    };
+    let head = match read_head_file(head_path) {
+        Ok(head) if disk_len > head.byte_len => head,
+        _ => return Ok(None),
+    };
+    let expected_head_mac = compute_head_mac(
+        key,
+        head.event_count,
+        head.last_seq,
+        &head.last_hash,
+        head.byte_len,
+    );
+    if !constant_time_eq_bytes(head.head_mac.as_bytes(), expected_head_mac.as_bytes()) {
+        return Ok(None);
+    }
+
+    let anchor_path = anchor_path_for_key(key_path);
+    match std::fs::metadata(&anchor_path) {
+        Ok(_) => {
+            let anchor = match read_anchor_file(&anchor_path) {
+                Ok(anchor) => anchor,
+                Err(_) => return Ok(None),
+            };
+            let expected_anchor_mac =
+                compute_anchor_mac(key, anchor.event_count, anchor.last_seq, &anchor.last_hash);
+            if !constant_time_eq_bytes(anchor.anchor_mac.as_bytes(), expected_anchor_mac.as_bytes())
+                || head.event_count < anchor.event_count
+                || (head.event_count == anchor.event_count
+                    && (head.last_seq != anchor.last_seq || head.last_hash != anchor.last_hash))
+            {
+                return Ok(None);
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to stat audit anchor '{}': {e}",
+                anchor_path.display()
+            ))
+        }
+    }
+
+    if !verify_audit_prefix(audit_path, &head, key).map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+
+    let mut file = File::open(audit_path)
+        .map_err(|e| format!("failed opening audit log '{}': {e}", audit_path.display()))?;
+    file.seek(SeekFrom::Start(head.byte_len))
+        .map_err(|e| format!("failed seeking audit tail: {e}"))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)
+        .map_err(|e| format!("failed reading audit tail: {e}"))?;
+    if tail.len() as u64 != disk_len - head.byte_len {
+        return Ok(None);
+    }
+
+    let mut expected_seq = head.event_count;
+    let mut expected_prev = head.last_hash.clone();
+    let mut complete_len = 0usize;
+    let mut complete_count = 0u64;
+    let mut partial_slice: Option<&[u8]> = None;
+    let mut start = 0usize;
+    while start < tail.len() {
+        let newline = tail[start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| start + index);
+        let terminated = newline.is_some();
+        let end = newline.unwrap_or(tail.len());
+        let line = &tail[start..end];
+        let is_final = !terminated || end + 1 == tail.len();
+        let event = if line.is_empty() || line.ends_with(b"\r") {
+            None
+        } else {
+            serde_json::from_slice::<AuditEvent>(line).ok()
+        };
+        let Some(event) = event else {
+            if is_final {
+                partial_slice = Some(&tail[start..]);
+                break;
+            }
+            return Ok(None);
+        };
+        if !terminated {
+            partial_slice = Some(&tail[start..]);
+            break;
+        }
+        if event.seq != expected_seq || event.prev_hash != expected_prev {
+            return Ok(None);
+        }
+        let expected_hash =
+            hash_audit_event_keyed(key, event.seq, &event.ts, &event.event, &event.prev_hash);
+        if !constant_time_eq_bytes(event.hash.as_bytes(), expected_hash.as_bytes()) {
+            return Ok(None);
+        }
+        expected_seq = match expected_seq.checked_add(1) {
+            Some(seq) => seq,
+            None => return Ok(None),
+        };
+        expected_prev = event.hash;
+        complete_count += 1;
+        complete_len = end + 1;
+        start = end + 1;
+    }
+
+    let truncated_bytes = partial_slice.map_or(0, |bytes| bytes.len() as u64);
+    let partial_file = if let Some(bytes) = partial_slice {
+        Some(save_partial_tail(audit_path, bytes)?)
+    } else {
+        None
+    };
+    let new_byte_len = head.byte_len + complete_len as u64;
+    if truncated_bytes > 0 {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(audit_path)
+            .map_err(|e| format!("failed opening audit log for truncation: {e}"))?;
+        file.set_len(new_byte_len)
+            .map_err(|e| format!("failed truncating audit tail: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("failed syncing truncated audit log: {e}"))?;
+    }
+
+    let new_head = AuditHead {
+        version: HEAD_SCHEMA_VERSION,
+        event_count: expected_seq,
+        last_seq: expected_seq.checked_sub(1),
+        last_hash: expected_prev.clone(),
+        byte_len: new_byte_len,
+        head_mac: compute_head_mac(
+            key,
+            expected_seq,
+            expected_seq.checked_sub(1),
+            &expected_prev,
+            new_byte_len,
+        ),
+    };
+    write_head_atomic(head_path, &new_head)?;
+    let anchor_last_hash = expected_prev.clone();
+    let anchor = AuditAnchor {
+        version: ANCHOR_SCHEMA_VERSION,
+        event_count: expected_seq,
+        last_seq: expected_seq.checked_sub(1),
+        last_hash: anchor_last_hash.clone(),
+        anchor_mac: compute_anchor_mac(
+            key,
+            expected_seq,
+            expected_seq.checked_sub(1),
+            &anchor_last_hash,
+        ),
+    };
+    write_anchor_atomic(&anchor_path, &anchor)?;
+
+    Ok(Some(StartupTailRecovery {
+        recovered_events: complete_count,
+        from_seq: head.event_count,
+        to_seq: if complete_count == 0 {
+            head.event_count
+        } else {
+            expected_seq - 1
+        },
+        truncated_bytes,
+        partial_file,
+    }))
+}
+
 fn verify_anchor_against_head(
     anchor_path: &Path,
     key: &[u8; 32],
@@ -1782,6 +2068,36 @@ mod tests {
         (root, data_dir, key_path)
     }
 
+    fn seeded_audit(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, AuditHead) {
+        let (root, dir, key_path) = temp_audit_dir(label);
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let head_path = dir.join(AUDIT_HEAD_FILENAME);
+        let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+        log.append(serde_json::json!({"kind": "seed"})).unwrap();
+        drop(log);
+        let head = read_head_file(&head_path).unwrap();
+        (root, audit_path, head_path, key_path, head)
+    }
+
+    fn signed_test_line(
+        key: &[u8; 32],
+        seq: u64,
+        prev_hash: &str,
+        event: serde_json::Value,
+    ) -> Vec<u8> {
+        let ts = "2026-12-14T12:00:00.000Z";
+        let record = AuditEvent {
+            seq,
+            ts: ts.to_owned(),
+            hash: hash_audit_event_keyed(key, seq, ts, &event, prev_hash),
+            event,
+            prev_hash: prev_hash.to_owned(),
+        };
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
     #[test]
     fn writer_lock_excludes_second_writer_but_allows_read_only_verify() {
         let (root, dir, _) = temp_audit_dir("lock");
@@ -1884,6 +2200,204 @@ mod tests {
             assert_eq!(since_1[0].seq, 1);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_recovers_a_complete_signed_extra_line() {
+        let (root, audit_path, _head_path, key_path, head) = seeded_audit("recover-complete");
+        let key = match load_existing_key(&key_path) {
+            KeyLoadResult::Loaded(key) => key,
+            other => panic!("expected loaded key, got {other:?}"),
+        };
+        let extra = signed_test_line(
+            &key,
+            head.event_count,
+            &head.last_hash,
+            serde_json::json!({"kind": "extra"}),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&audit_path)
+            .unwrap()
+            .write_all(&extra)
+            .unwrap();
+
+        let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+        let report = log.verify().unwrap();
+        assert!(report.ok, "{:?}", report.error);
+        assert_eq!(report.checked_events, head.event_count + 2);
+        let events = log.events_since(head.event_count).unwrap();
+        assert_eq!(events[0].event["kind"], "extra");
+        assert_eq!(events[1].event["kind"], "audit_recovered");
+        assert_eq!(events[1].event["recovered_events"], 1);
+        drop(log);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn startup_archives_partial_trailing_lines_byte_for_byte() {
+        for (label, partial) in [
+            ("recover-partial-no-newline", b"{\"cut\":".as_slice()),
+            ("recover-partial-json", b"not-json\n".as_slice()),
+        ] {
+            let (root, audit_path, _head_path, key_path, head) = seeded_audit(label);
+            let prefix = std::fs::read(&audit_path).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&audit_path)
+                .unwrap()
+                .write_all(partial)
+                .unwrap();
+
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            assert!(log.verify().unwrap().ok);
+            let recovered = log.events_since(head.event_count).unwrap();
+            assert_eq!(recovered.len(), 1);
+            let event = &recovered[0].event;
+            assert_eq!(event["kind"], "audit_recovered");
+            assert_eq!(event["recovered_events"], 0);
+            assert_eq!(event["truncated_bytes"], partial.len() as u64);
+            let partial_name = event["partial_file"].as_str().unwrap();
+            let saved = audit_path.parent().unwrap().join(partial_name);
+            assert_eq!(std::fs::read(saved).unwrap(), partial);
+            let recovered_log = std::fs::read(&audit_path).unwrap();
+            assert!(recovered_log.starts_with(&prefix));
+            assert!(!recovered_log
+                .windows(partial.len())
+                .any(|part| part == partial));
+            drop(log);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn startup_refuses_invalid_complete_extra_lines_without_mutation() {
+        for (label, kind) in [
+            ("recover-tamper-hash", "hash"),
+            ("recover-tamper-chain", "chain"),
+            ("recover-tamper-sequence", "sequence"),
+        ] {
+            let (root, audit_path, head_path, key_path, head) = seeded_audit(label);
+            let key = match load_existing_key(&key_path) {
+                KeyLoadResult::Loaded(key) => key,
+                other => panic!("expected loaded key, got {other:?}"),
+            };
+            let (seq, prev_hash) = match kind {
+                "chain" => (head.event_count, "f".repeat(64)),
+                "sequence" => (head.event_count + 1, head.last_hash.clone()),
+                _ => (head.event_count, head.last_hash.clone()),
+            };
+            let mut extra =
+                signed_test_line(&key, seq, &prev_hash, serde_json::json!({"kind": "extra"}));
+            if kind == "hash" {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&extra[..extra.len() - 1]).unwrap();
+                value["event"]["kind"] = serde_json::json!("modified");
+                extra = serde_json::to_vec(&value).unwrap();
+                extra.push(b'\n');
+            }
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&audit_path)
+                .unwrap()
+                .write_all(&extra)
+                .unwrap();
+            let original_audit = std::fs::read(&audit_path).unwrap();
+            let original_head = std::fs::read(&head_path).unwrap();
+
+            let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+            let report = log.verify().unwrap();
+            assert!(!report.ok);
+            assert_eq!(report.status, AuditVerifyStatus::Tampered);
+            assert_eq!(std::fs::read(&audit_path).unwrap(), original_audit);
+            assert_eq!(std::fs::read(&head_path).unwrap(), original_head);
+            drop(log);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn startup_refuses_bad_head_mac_without_rolling_forward() {
+        let (root, audit_path, head_path, key_path, head) = seeded_audit("recover-bad-head-mac");
+        let key = match load_existing_key(&key_path) {
+            KeyLoadResult::Loaded(key) => key,
+            other => panic!("expected loaded key, got {other:?}"),
+        };
+        let extra = signed_test_line(
+            &key,
+            head.event_count,
+            &head.last_hash,
+            serde_json::json!({"kind": "extra"}),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&audit_path)
+            .unwrap()
+            .write_all(&extra)
+            .unwrap();
+        let mut bad_head = head;
+        bad_head.head_mac = "0".repeat(64);
+        if bad_head.head_mac
+            == compute_head_mac(
+                &key,
+                bad_head.event_count,
+                bad_head.last_seq,
+                &bad_head.last_hash,
+                bad_head.byte_len,
+            )
+        {
+            bad_head.head_mac = "1".repeat(64);
+        }
+        write_head_atomic(&head_path, &bad_head).unwrap();
+        let original_audit = std::fs::read(&audit_path).unwrap();
+        let original_head = std::fs::read(&head_path).unwrap();
+
+        let log = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+        assert_eq!(log.verify().unwrap().status, AuditVerifyStatus::Tampered);
+        assert_eq!(std::fs::read(&audit_path).unwrap(), original_audit);
+        assert_eq!(std::fs::read(&head_path).unwrap(), original_head);
+        drop(log);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn startup_recovery_is_idempotent_across_restarts() {
+        let (root, audit_path, _head_path, key_path, head) = seeded_audit("recover-idempotent");
+        let key = match load_existing_key(&key_path) {
+            KeyLoadResult::Loaded(key) => key,
+            other => panic!("expected loaded key, got {other:?}"),
+        };
+        let extra = signed_test_line(
+            &key,
+            head.event_count,
+            &head.last_hash,
+            serde_json::json!({"kind": "extra"}),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&audit_path)
+            .unwrap()
+            .write_all(&extra)
+            .unwrap();
+
+        let first = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+        assert!(first.verify().unwrap().ok);
+        drop(first);
+        let recovered_bytes = std::fs::read(&audit_path).unwrap();
+        let second = AuditLog::open_with_key_file(&audit_path, &key_path).unwrap();
+        assert!(second.verify().unwrap().ok);
+        assert_eq!(std::fs::read(&audit_path).unwrap(), recovered_bytes);
+        assert_eq!(
+            second
+                .events_since(0)
+                .unwrap()
+                .iter()
+                .filter(|event| event.event["kind"] == "audit_recovered")
+                .count(),
+            1
+        );
+        drop(second);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
