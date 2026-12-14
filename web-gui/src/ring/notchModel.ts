@@ -485,3 +485,169 @@ export function applyMockSseEvent(
       return state;
   }
 }
+
+export const INTENT_CHIPS = ['Summarize', 'Extract', 'Draft', 'Ask'] as const;
+export type IntentChip = (typeof INTENT_CHIPS)[number];
+
+export interface NotchQuestionSummary {
+  itemId: string;
+  question: string;
+  botId?: string;
+  coworkerName?: string;
+  runId?: string;
+  threadId?: string;
+  createdAtMs?: number;
+}
+
+export interface SmartSuggestionInput {
+  recentDownloadsCount?: number;
+  anomalyCount?: number;
+  pendingDraftAgeMs?: number | null;
+  clipboardChars?: number;
+  failedCount?: number;
+  defaultCoworkerName?: string;
+}
+
+export interface SmartSuggestion {
+  id: string;
+  kind: 'review-draft' | 'open-anomalies' | 'clipboard-ask' | 'summarize-downloads' | 'retry-failed';
+  label: string;
+  actionLabel: string;
+  prompt?: string;
+  targetView?: string;
+}
+
+function stripMarkdownSyntax(raw: string): string {
+  return raw
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`{1,3}([^`]+)`{1,3}/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|\s)\*([^*]+)\*(?=\s|$|[.,!?;:])/g, '$1$2')
+    .replace(/(^|\s)#{1,6}\s+/g, '$1')
+    .replace(/(^|\n)\s*[-*+]\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function stripMarkdownOneLine(raw: string, maxChars = 110): string {
+  const clean = stripMarkdownSyntax(raw);
+  if (!clean) return '';
+  const sentenceEnd = /[.!?](?:\s|$)/.exec(clean);
+  const firstSentence = sentenceEnd ? clean.slice(0, sentenceEnd.index + 1).trim() : clean;
+  if (firstSentence.length <= maxChars) return firstSentence;
+  return `${firstSentence.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+export function tailStreamTokens(raw: string, maxChars = 80): string {
+  const clean = stripMarkdownSyntax(raw);
+  if (clean.length <= maxChars) return clean;
+  const slice = clean.slice(clean.length - maxChars).trimStart();
+  return `…${slice}`;
+}
+
+export function buildSmartSuggestions(input: SmartSuggestionInput): SmartSuggestion[] {
+  const out: Array<SmartSuggestion & { rank: number }> = [];
+  const coworker = input.defaultCoworkerName?.trim() || 'Analyst';
+
+  if ((input.failedCount ?? 0) > 0) {
+    out.push({
+      rank: 100,
+      id: 'sug-failed',
+      kind: 'retry-failed',
+      label: `${input.failedCount} task${input.failedCount === 1 ? '' : 's'} need attention`,
+      actionLabel: 'Review',
+      targetView: 'inbox',
+    });
+  }
+  if (typeof input.pendingDraftAgeMs === 'number' && input.pendingDraftAgeMs >= 60_000) {
+    const mins = Math.floor(input.pendingDraftAgeMs / 60_000);
+    const ageLabel = mins >= 60 ? `${Math.floor(mins / 60)}h` : `${mins}m`;
+    out.push({
+      rank: 95,
+      id: 'sug-draft',
+      kind: 'review-draft',
+      label: `Draft waiting ${ageLabel}`,
+      actionLabel: 'Review',
+      targetView: 'inbox',
+    });
+  }
+  if ((input.anomalyCount ?? 0) > 0) {
+    out.push({
+      rank: 90,
+      id: 'sug-anomalies',
+      kind: 'open-anomalies',
+      label: `Check found ${input.anomalyCount} anomal${input.anomalyCount === 1 ? 'y' : 'ies'}`,
+      actionLabel: 'Open',
+      targetView: 'vault',
+    });
+  }
+  if ((input.clipboardChars ?? 0) > 0) {
+    out.push({
+      rank: 80,
+      id: 'sug-clipboard',
+      kind: 'clipboard-ask',
+      label: `Clipboard: ${input.clipboardChars} chars`,
+      actionLabel: `Ask ${coworker}`,
+      prompt: `@${coworker} Summarize clipboard`,
+    });
+  }
+  if ((input.recentDownloadsCount ?? 0) > 0) {
+    const n = input.recentDownloadsCount ?? 0;
+    out.push({
+      rank: 70,
+      id: 'sug-downloads',
+      kind: 'summarize-downloads',
+      label: `${n} recent file${n === 1 ? '' : 's'} in Downloads`,
+      actionLabel: 'Summarize',
+      prompt: `@${coworker} Summarize the recent files in Downloads`,
+    });
+  }
+
+  out.sort((a, b) => b.rank - a.rank);
+  return out.slice(0, 3).map(({ rank: _rank, ...rest }) => rest);
+}
+
+export function shouldTriggerEdgeGlow(
+  runDurationMs: number,
+  status: 'completed' | 'partial' | 'failed' | 'cancelled',
+  reducedMotion: boolean,
+  edgeGlowEnabled = true,
+): 'green' | 'red' | null {
+  if (!edgeGlowEnabled || reducedMotion || runDurationMs <= 20_000) return null;
+  if (status === 'failed' || status === 'cancelled') return 'red';
+  return 'green';
+}
+
+export function formatChipHandoffPrompt(
+  coworkerName: string,
+  intent: IntentChip | string,
+  topic: string,
+): string {
+  const cw = coworkerName.trim() || 'Ring Lead';
+  const cleanTopic = topic.trim();
+  if (!cleanTopic) return `@${cw} ${intent}`;
+  return `@${cw} ${intent}: ${cleanTopic}`;
+}
+
+export async function answerQuestionWithoutApproving(
+  state: {
+    pendingApproval: NotchApprovalSummary | null;
+    pendingQuestion: NotchQuestionSummary | null;
+  },
+  answer: string,
+  resolveQuestionFn: (itemId: string, answerText: string) => Promise<unknown>,
+): Promise<{
+  pendingApproval: NotchApprovalSummary | null;
+  pendingQuestion: NotchQuestionSummary | null;
+}> {
+  const trimmed = answer.trim();
+  if (!state.pendingQuestion || !trimmed) return state;
+  await resolveQuestionFn(state.pendingQuestion.itemId, trimmed);
+  return {
+    pendingApproval: state.pendingApproval,
+    pendingQuestion: null,
+  };
+}

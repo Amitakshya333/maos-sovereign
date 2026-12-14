@@ -33,6 +33,13 @@ import {
   nextReconnectDelayMs,
   isIdlePollingAllowed,
   applyMockSseEvent,
+  INTENT_CHIPS,
+  stripMarkdownOneLine,
+  tailStreamTokens,
+  buildSmartSuggestions,
+  shouldTriggerEdgeGlow,
+  formatChipHandoffPrompt,
+  answerQuestionWithoutApproving,
 } from './notchModel.ts';
 
 const now = 1_700_000_000_000;
@@ -306,4 +313,65 @@ test('strict email, Esc behavior, hub/drop/peek priority, and live activity help
   );
   assert.equal(mock.lastResult?.text, 'All set');
   assert.equal(mock.doneAtMs, now);
+});
+
+test('Addendum A: markdown strips to plain one-line summary, preserves snake_case, and excludes dev strings', () => {
+  const md = '**Executive Summary:**\n- **Model Change:** Updated `cycle_time_s` metrics in [report](https://local/x). More details follow here.';
+  const plain = stripMarkdownOneLine(md, 96);
+  assert.ok(!plain.includes('**'));
+  assert.ok(!plain.includes('`'));
+  assert.ok(plain.includes('Executive Summary:'));
+  assert.ok(!plain.includes('/api/'));
+  assert.ok(!plain.includes('POST'));
+
+  // Preserves snake_case underscores cleanly
+  const snake = stripMarkdownOneLine('Checked `head_temp_c` and `cycle_time_s` metrics.');
+  assert.ok(snake.includes('head_temp_c') && snake.includes('cycle_time_s'));
+});
+
+test('Addendum A: live token tail, smart suggestions (max 3), edge glow (>20s), intent chips, and question vs approval isolation', async () => {
+  const streamed = 'The quarterly revenue report shows **North** rose 14% and South reached 9,800 units total this month.';
+  const tail = tailStreamTokens(streamed, 80);
+  assert.ok(tail.length <= 82);
+  assert.ok(!tail.includes('**'));
+  assert.ok(tail.endsWith('total this month.'));
+
+  const suggestions = buildSmartSuggestions({
+    pendingDraftAgeMs: 7_200_000,
+    anomalyCount: 2,
+    clipboardChars: 432,
+    recentDownloadsCount: 3,
+    defaultCoworkerName: 'Analyst',
+  });
+  assert.equal(suggestions.length, 3);
+  assert.equal(suggestions[0].kind, 'review-draft');
+
+  // Edge glow only > 20s and respects reduced motion + pref
+  assert.equal(shouldTriggerEdgeGlow(19_999, 'completed', false, true), null);
+  assert.equal(shouldTriggerEdgeGlow(21_000, 'completed', false, true), 'green');
+  assert.equal(shouldTriggerEdgeGlow(25_000, 'failed', false, true), 'red');
+  assert.equal(shouldTriggerEdgeGlow(25_000, 'completed', true, true), null);
+  assert.equal(shouldTriggerEdgeGlow(25_000, 'completed', false, false), null);
+
+  assert.deepEqual(INTENT_CHIPS, ['Summarize', 'Extract', 'Draft', 'Ask']);
+  assert.equal(formatChipHandoffPrompt('Analyst', 'Summarize', 'weekly report'), '@Analyst Summarize: weekly report');
+
+  // Replying to a question must NEVER approve/resolve a pending approval gate
+  const aprCalls = [];
+  const inboxCalls = [];
+  const state = {
+    pendingApproval: { id: 'apr_pending_1', tool: 'move_files', summary: 'Move 2 files' },
+    pendingQuestion: { itemId: 'inb_q1', question: 'Which folder?', botId: 'analyst', runId: 'rr_1' },
+  };
+  const next = await answerQuestionWithoutApproving(
+    state,
+    'Archive',
+    async (itemId, answer) => {
+      inboxCalls.push([itemId, answer]);
+    },
+  );
+  assert.deepEqual(inboxCalls, [['inb_q1', 'Archive']]);
+  assert.equal(aprCalls.length, 0);
+  assert.equal(next.pendingQuestion, null);
+  assert.equal(next.pendingApproval?.id, 'apr_pending_1');
 });
