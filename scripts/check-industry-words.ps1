@@ -39,7 +39,19 @@ $legacyPatterns = @(
     "\bPump P-12\b",
     "\bPlant Analyst\b",
     "\bplant_a\b",
-    "\bvibration thresholds\b"
+    "\bP-12\s+vibration\b",
+    "\bplant\s+SOPs?\b",
+    "\bvibration\s+thresholds?\b"
+)
+
+# UI copy strings banned unconditionally across all web-gui/src subdirectories (including views).
+$uiLegacyPatterns = @(
+    "\bP-12\s+vibration\b",
+    "\bplant\s+SOPs?\b",
+    "\bvibration\s+thresholds?\b",
+    "\bturbine\b",
+    "\bPlant\s+Analyst\b",
+    "\bplant_a\b"
 )
 
 $patterns = @($fixturePatterns)
@@ -75,6 +87,25 @@ if ($LASTEXITCODE -eq 0 -and $matches) {
     Write-Host "FAIL: Disallowed industry-specific words found outside eval/:" -ForegroundColor Red
     $matches | ForEach-Object { Write-Host "  $_" }
     exit 1
+}
+
+$webGuiSrc = Join-Path $repoRoot "web-gui/src"
+if (Test-Path $webGuiSrc) {
+    $uiRgArgs = @(
+        "-n",
+        "-i",
+        "--glob", "!**/tests/**",
+        "--glob", "!**/node_modules/**",
+        "--glob", "!**/dist/**",
+        "-e", ($uiLegacyPatterns -join "|"),
+        $webGuiSrc
+    )
+    $uiMatches = & rg @uiRgArgs 2>$null
+    if ($LASTEXITCODE -eq 0 -and $uiMatches) {
+        Write-Host "FAIL: Legacy plant UI copy found under web-gui/src:" -ForegroundColor Red
+        $uiMatches | ForEach-Object { Write-Host "  $_" }
+        exit 1
+    }
 }
 
 Write-Host "PASS: Industry-word check clean across $($scanDirs -join ', ')." -ForegroundColor Green

@@ -117,7 +117,7 @@ export const KnowledgeView: React.FC = () => {
         <div>
           <h1 className="view-title">Knowledge Search &amp; Ingestion</h1>
           <p className="view-desc">
-            Local SQLite FTS5 and vector hybrid index grounded directly in plant SOPs, drawings, and workspace files.
+            Local SQLite FTS5 and vector hybrid index grounded directly in indexed manuals, guides, and workspace documents.
           </p>
         </div>
         <button
@@ -259,7 +259,7 @@ export const KnowledgeView: React.FC = () => {
           <input
             type="text"
             className="input"
-            placeholder="Search manuals, SOPs, vibration thresholds, tag numbers (e.g. P-12 vibration)…"
+            placeholder="Search indexed manuals, guides, and workspace documents (e.g. quarterly revenue summary)…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             disabled={searching}

@@ -1001,3 +1001,297 @@ async fn cm03_cm01_code_sessions_list_and_confined_files_endpoints() {
         escape_resp.status()
     );
 }
+
+#[tokio::test]
+async fn code_picker_accepts_outside_workspace_and_file_pick_and_refuses_protected_roots() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("picker_outside", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+
+    // Outside-workspace project directory under temp (not under maos-workspace, and not protected).
+    let external = TempDirGuard::new("external_proj");
+    let src_dir = external.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+    // 1. Admin picks folder outside maos-workspace -> 200 and session uses external dir as repo_root.
+    let dir_resp = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": external.path().to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dir_resp.status(),
+        200,
+        "admin picking non-refused folder outside maos-workspace must succeed: {}",
+        dir_resp.text().await.unwrap()
+    );
+    let dir_json: Value = dir_resp.json().await.unwrap();
+    assert!(
+        dir_json["repo_root"]
+            .as_str()
+            .unwrap()
+            .ends_with(external.path().file_name().unwrap().to_str().unwrap()),
+        "expected picked folder as repo_root, got {dir_json:?}"
+    );
+
+    // 2. Admin picks a single file -> opens parent dir (or containing repo root) and pins that file as focus.
+    let main_file = src_dir.join("main.rs");
+    let file_resp = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": main_file.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), 200);
+    let file_json: Value = file_resp.json().await.unwrap();
+    assert_eq!(
+        file_json["pinned_file"].as_str(),
+        Some("main.rs"),
+        "picking a single file must return pinned_file focus: {file_json:?}"
+    );
+    let file_sid = file_json["session_id"].as_str().unwrap();
+
+    // Traversal `..` outside the picked root is still denied.
+    let esc = client
+        .get(format!("{}/api/code/sessions/{file_sid}/files?path=..", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert!(esc.status() == 400 || esc.status() == 403);
+
+    // 3. Refused protected roots: C:\, C:\Windows, %USERPROFILE%, AppData, MAOS data_dir.
+    let mut refused = vec![
+        srv._tmp.path().join("data").to_string_lossy().into_owned(),
+    ];
+    #[cfg(windows)]
+    {
+        refused.push(r"C:\".to_owned());
+        refused.push(r"C:\Windows".to_owned());
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            refused.push(pf);
+        }
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            let appdata = std::path::PathBuf::from(&up).join("AppData");
+            refused.push(up);
+            refused.push(appdata.to_string_lossy().into_owned());
+        }
+        if let Ok(ad) = std::env::var("APPDATA") {
+            refused.push(ad);
+        }
+        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
+            refused.push(lad);
+        }
+    }
+    for bad in refused {
+        let r = client
+            .post(format!("{}/api/code/sessions", srv.base_url))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .json(&json!({ "workspace": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.status() == 400 || r.status() == 403,
+            "refused root {bad} must be denied, got {}",
+            r.status()
+        );
+    }
+}
+
+#[tokio::test]
+async fn code_terminal_runs_command_streams_sse_audits_and_cancels() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_terminal", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+
+    let non_admin_tok = "non-admin-term-tok";
+    srv.state
+        .users
+        .add_user(
+            &NewUser::new(
+                "usr_non_admin_term",
+                "Viewer",
+                vec!["ops".into()],
+                vec!["internal".into()],
+                non_admin_tok,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Non-admin gets 403 on terminal.
+    let na = client
+        .post(format!("{}/api/code/sessions/cs_any/terminal", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {non_admin_tok}"))
+        .json(&json!({ "command": "echo hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(na.status(), 403);
+
+    let sess: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap();
+
+    // Run `echo hi` in session root.
+    let term_resp = client
+        .post(format!("{}/api/code/sessions/{sid}/terminal", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "command": "echo hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(term_resp.status(), 200);
+    let term_json: Value = term_resp.json().await.unwrap();
+    assert_eq!(term_json["exit_code"], 0);
+    assert!(
+        term_json["output"].as_str().unwrap_or("").contains("hi"),
+        "expected stdout 'hi', got: {term_json:?}"
+    );
+
+    // Check SSE includes terminal_started, terminal_output, terminal_exited.
+    let sse_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        async {
+            let mut resp = client
+                .get(format!("{}/api/code/sessions/{sid}/events?after=0", srv.base_url))
+                .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+                .send()
+                .await
+                .unwrap();
+            let mut raw = String::new();
+            while let Ok(Ok(Some(bytes))) = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                resp.chunk(),
+            )
+            .await
+            {
+                raw.push_str(&String::from_utf8_lossy(&bytes));
+                if raw.contains("terminal_exited") {
+                    break;
+                }
+            }
+            raw
+        },
+    )
+    .await
+    .unwrap();
+    let frames = parse_sse_frames(&sse_resp);
+    assert!(frames.iter().any(|f| f.event == "terminal_started"));
+    assert!(frames.iter().any(|f| f.event == "terminal_output"));
+    assert!(frames.iter().any(|f| f.event == "terminal_exited"));
+
+    // Long-running command is killed cleanly via POST .../terminal/cancel (Ctrl+C).
+    let long_cmd = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
+    let client_bg = client.clone();
+    let base = srv.base_url.clone();
+    let tok = srv.token.clone();
+    let sid_owned = sid.to_owned();
+    let bg_run = tokio::spawn(async move {
+        client_bg
+            .post(format!("{base}/api/code/sessions/{sid_owned}/terminal"))
+            .header(AUTHORIZATION, format!("Bearer {tok}"))
+            .json(&json!({ "command": long_cmd }))
+            .send()
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let cancel_resp = client
+        .post(format!(
+            "{}/api/code/sessions/{sid}/terminal/cancel",
+            srv.base_url
+        ))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), 200);
+    let cancel_json: Value = cancel_resp.json().await.unwrap();
+    assert_eq!(cancel_json["cancelled"], true);
+
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), bg_run)
+        .await
+        .expect("long-running command must terminate quickly on cancel")
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.status(), 200);
+    let fin_json: Value = finished.json().await.unwrap();
+    assert_eq!(fin_json["cancelled"], true);
+}
+
+#[tokio::test]
+async fn code_editor_confines_reads_and_writes_and_saves_atomically() {
+    let srv = spawn_test_server("editor_api", true, Some(Arc::new(FakeCodeLlm::with_responses(Vec::new())))).await;
+    let client = reqwest::Client::new();
+    let session: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send().await.unwrap().json().await.unwrap();
+    let sid = session["session_id"].as_str().unwrap();
+    let read_url = format!("{}/api/code/sessions/{sid}/file", srv.base_url);
+    let get_file = |path: &str| client.get(&read_url).header(AUTHORIZATION, format!("Bearer {}", srv.token)).query(&[("path", path)]);
+    let put_file = |path: &str, content: &str, base_sha256: Option<&str>| client.put(&read_url).header(AUTHORIZATION, format!("Bearer {}", srv.token)).json(&json!({"path": path, "content": content, "base_sha256": base_sha256}));
+
+    let initial = get_file("src/lib.rs").send().await.unwrap();
+    assert_eq!(initial.status(), 200);
+    let initial: Value = initial.json().await.unwrap();
+    let base = initial["sha256"].as_str().unwrap();
+    assert!(initial["content"].as_str().unwrap().contains("a - b"));
+    let saved = put_file("src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 {\r\n    a + b\r\n}\r\n", Some(base)).send().await.unwrap();
+    assert_eq!(saved.status(), 200);
+    assert_eq!(fs::read(srv._tmp.path().join("workspace/repo/src/lib.rs")).unwrap(), b"pub fn add(a: i32, b: i32) -> i32 {\r\n    a + b\r\n}\r\n");
+    let stale = put_file("src/lib.rs", "overwritten", Some(base)).send().await.unwrap();
+    assert_eq!(stale.status(), 409);
+    assert!(stale.text().await.unwrap().contains("file changed on disk"));
+
+    for path in ["../outside", ".git/config"] {
+        let result = get_file(path).send().await.unwrap();
+        assert!(result.status() == 400 || result.status() == 403, "path {path} was not confined");
+        let result = put_file(path, "bad", None).send().await.unwrap();
+        assert!(result.status() == 400 || result.status() == 403, "path {path} was not confined");
+    }
+    let too_large = "x".repeat(2 * 1024 * 1024 + 1);
+    assert_eq!(put_file("src/large.txt", &too_large, None).send().await.unwrap().status(), 413);
+    fs::write(srv._tmp.path().join("workspace/repo/src/large.bin"), too_large.as_bytes()).unwrap();
+    assert_eq!(get_file("src/large.bin").send().await.unwrap().status(), 413);
+    assert_eq!(put_file("src/binary.txt", "a\0b", None).send().await.unwrap().status(), 422);
+    fs::write(srv._tmp.path().join("workspace/repo/src/binary.bin"), [0, 159, 146, 150]).unwrap();
+    assert_eq!(get_file("src/binary.bin").send().await.unwrap().status(), 422);
+
+    let non_admin = "non-admin-editor-token";
+    srv.state.users.add_user(&NewUser::new("usr_non_admin_editor", "Viewer", vec!["ops".into()], vec!["internal".into()], non_admin).unwrap()).unwrap();
+    assert_eq!(client.get(&read_url).header(AUTHORIZATION, format!("Bearer {non_admin}")).query(&[("path", "src/lib.rs")]).send().await.unwrap().status(), 403);
+    assert_eq!(client.put(&read_url).header(AUTHORIZATION, format!("Bearer {non_admin}")).json(&json!({"path":"src/lib.rs","content":"x","base_sha256":base})).send().await.unwrap().status(), 403);
+
+    #[cfg(unix)]
+    let junction_created = std::os::unix::fs::symlink(srv._tmp.path(), srv._tmp.path().join("workspace/repo/junction")).is_ok();
+    #[cfg(windows)]
+    let junction_created = std::os::windows::fs::symlink_dir(srv._tmp.path(), srv._tmp.path().join("workspace/repo/junction")).is_ok();
+    if junction_created {
+        let result = get_file("junction/data").send().await.unwrap();
+        assert!(result.status() == 400 || result.status() == 403);
+        let result = put_file("junction/new.txt", "blocked", None).send().await.unwrap();
+        assert!(result.status() == 400 || result.status() == 403);
+    }
+    let src = srv._tmp.path().join("workspace/repo/src");
+    assert!(fs::read_dir(src).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+}

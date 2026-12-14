@@ -1,23 +1,56 @@
-// Code workspace API client (Stage C-2). Mirrors ringClient.ts patterns:
-// Bearer session token via getSessionToken(), hand-written SSE reader parsing
-// id:/event:/data: frames, and POST /api/approvals/{id} decisions.
+// Code workspace API client (Stage C-2 + C-3 workspace picker & terminal).
+// Mirrors ringClient.ts patterns: Bearer session token via getSessionToken(),
+// hand-written SSE reader parsing id:/event:/data: frames, and POST /api/approvals/{id}.
 import { getSessionToken } from '../api/client';
+
+export const RECENT_CODE_FOLDERS_KEY = 'maos:code:recent-folders';
+const MAX_RECENT_CODE_FOLDERS = 8;
 
 export interface CodeConfig {
   enabled: boolean;
   repo_root: string;
   context_window: number;
+  is_admin?: boolean;
 }
 
 export interface CodeSession {
   session_id: string;
   repo_root: string;
+  created_at?: string;
+  pinned_file?: string | null;
 }
 
 export interface CodeApprovalDecision {
   ok: boolean;
   id: string;
   decision: string;
+}
+
+export interface CodeFileReadResult {
+  path: string;
+  content: string;
+  sha256: string;
+  size: number;
+}
+
+export interface CodeFileSaveResult {
+  ok: boolean;
+  path: string;
+  sha256: string;
+  size: number;
+}
+
+export interface CodeTerminalResult {
+  ok: boolean;
+  exit_code: number | null;
+  output: string;
+  cancelled: boolean;
+}
+
+export interface CodeTerminalCancelResult {
+  ok?: boolean;
+  session_id?: string;
+  cancelled: boolean;
 }
 
 export interface CodeEventData {
@@ -43,6 +76,18 @@ export interface CodeEventData {
   status?: string;
   code?: string;
   message?: string;
+  // Built-in line-mode terminal SSE fields
+  command?: string;
+  cmd?: string;
+  cwd?: string;
+  chunk?: string;
+  output?: string;
+  line?: string;
+  stream?: string;
+  exit_code?: number | null;
+  exitCode?: number | null;
+  cancelled?: boolean;
+  terminal_id?: string;
   [key: string]: unknown;
 }
 
@@ -81,10 +126,13 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
     let code = `http_${res.status}`;
     let detail = body || res.statusText;
     try {
-      const parsed = JSON.parse(body) as { error?: string; code?: string };
+      const parsed = JSON.parse(body) as { error?: string; code?: string; message?: string };
       if (typeof parsed.error === 'string' && parsed.error.trim()) {
         detail = parsed.error.trim();
         code = detail.split(':')[0].trim() || code;
+      } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        detail = parsed.message.trim();
+        code = parsed.code?.trim() || detail.split(':')[0].trim() || code;
       } else if (typeof parsed.code === 'string' && parsed.code.trim()) {
         code = parsed.code.trim();
       }
@@ -100,6 +148,27 @@ export function isCodeDisabled(err: unknown): boolean {
   return err instanceof CodeApiError && err.status === 404;
 }
 
+export function isCodeAdminDenied(err: unknown): boolean {
+  if (!(err instanceof CodeApiError) || err.status !== 403) return false;
+  const hay = `${err.code} ${err.message}`.toLowerCase();
+  return hay.includes('admin required') || err.code.trim().toLowerCase() === 'forbidden';
+}
+
+export function isProtectedRootError(err: unknown): boolean {
+  if (!(err instanceof CodeApiError)) return false;
+  if (err.status !== 403 && err.status !== 400) return false;
+  if (isCodeAdminDenied(err)) return false;
+  const hay = `${err.code} ${err.message}`.toLowerCase();
+  return (
+    hay.includes('policy_denied') ||
+    hay.includes('policy') ||
+    hay.includes('denied') ||
+    hay.includes('protected') ||
+    hay.includes('refused') ||
+    hay.includes('outside')
+  );
+}
+
 // GET /api/code/config. Returns null when the endpoint is absent (404).
 export async function getCodeConfig(): Promise<CodeConfig | null> {
   try {
@@ -112,16 +181,20 @@ export async function getCodeConfig(): Promise<CodeConfig | null> {
 
 // POST /api/code/sessions (body { workspace?: string }).
 export async function createCodeSession(workspace?: string): Promise<CodeSession> {
+  const trimmed = workspace?.trim();
   return apiJson<CodeSession>('/api/code/sessions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(workspace ? { workspace } : {}),
+    body: JSON.stringify(trimmed ? { workspace: trimmed } : {}),
   });
 }
 
 export interface CodeSessionListItem {
   session_id: string;
   repo_root?: string;
+  created_at?: string;
+  pinned_file?: string | null;
+  active?: boolean;
   [key: string]: unknown;
 }
 
@@ -146,10 +219,11 @@ export async function listCodeSessions(): Promise<CodeSessionListItem[]> {
 }
 
 // GET /api/code/sessions/{id}/files -> normalized paths, [] on 404/malformed.
-export async function listCodeFiles(sessionId: string): Promise<string[]> {
+export async function listCodeFiles(sessionId: string, relPath?: string): Promise<string[]> {
   try {
+    const qs = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
     const data = await apiJson<unknown>(
-      `/api/code/sessions/${encodeURIComponent(sessionId)}/files`,
+      `/api/code/sessions/${encodeURIComponent(sessionId)}/files${qs}`,
     );
     const raw = Array.isArray(data) ? data : (data as { files?: unknown } | null)?.files;
     if (!Array.isArray(raw)) return [];
@@ -168,6 +242,28 @@ export async function listCodeFiles(sessionId: string): Promise<string[]> {
   }
 }
 
+// GET /api/code/sessions/{id}/file?path=... -> file content + sha256 + size.
+export async function getCodeFile(sessionId: string, relPath: string): Promise<CodeFileReadResult> {
+  return apiJson<CodeFileReadResult>(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(relPath)}`,
+  );
+}
+
+// PUT /api/code/sessions/{id}/file -> optimistic-locked write with base_sha256.
+export async function saveCodeFile(
+  sessionId: string,
+  payload: { path: string; content: string; base_sha256: string },
+): Promise<CodeFileSaveResult> {
+  return apiJson<CodeFileSaveResult>(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/file`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
 // POST /api/code/sessions/{id}/cancel. Cancels the active turn, if any.
 export async function cancelCodeSession(sessionId: string): Promise<void> {
   const res = await fetch(`/api/code/sessions/${encodeURIComponent(sessionId)}/cancel`, {
@@ -180,6 +276,35 @@ export async function cancelCodeSession(sessionId: string): Promise<void> {
   }
 }
 
+// POST /api/code/sessions/{id}/terminal with { command }.
+export async function runCodeTerminal(
+  sessionId: string,
+  command: string,
+  signal?: AbortSignal,
+): Promise<CodeTerminalResult> {
+  return apiJson<CodeTerminalResult>(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/terminal`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command }),
+      signal,
+    },
+  );
+}
+
+// POST /api/code/sessions/{id}/terminal/cancel. Kills active terminal command (Ctrl+C).
+export async function cancelCodeTerminal(sessionId: string): Promise<CodeTerminalCancelResult> {
+  return apiJson<CodeTerminalCancelResult>(
+    `/api/code/sessions/${encodeURIComponent(sessionId)}/terminal/cancel`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    },
+  );
+}
+
 // POST /api/approvals/{id} with { allow } (shared with Ring approvals).
 export async function decideCodeApproval(id: string, allow: boolean): Promise<CodeApprovalDecision> {
   return apiJson<CodeApprovalDecision>(`/api/approvals/${encodeURIComponent(id)}`, {
@@ -187,6 +312,88 @@ export async function decideCodeApproval(id: string, allow: boolean): Promise<Co
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ allow }),
   });
+}
+
+// Desktop Tauri invoke bridge (native picker) + web recent folders persistence.
+interface TauriInvokeFn {
+  (cmd: string, args?: Record<string, unknown>): Promise<unknown>;
+}
+
+interface TauriWindowBridge {
+  __TAURI_INTERNALS__?: { invoke?: TauriInvokeFn };
+  __TAURI__?: { core?: { invoke?: TauriInvokeFn } };
+}
+
+export function isTauriCodePickerAvailable(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as TauriWindowBridge;
+  return Boolean(w.__TAURI_INTERNALS__);
+}
+
+async function invokeDesktopPicker(cmd: 'code_pick_folder' | 'code_pick_file'): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as TauriWindowBridge;
+  if (!w.__TAURI_INTERNALS__) return null;
+  const invoke =
+    typeof w.__TAURI__?.core?.invoke === 'function'
+      ? w.__TAURI__.core.invoke
+      : typeof w.__TAURI_INTERNALS__?.invoke === 'function'
+        ? w.__TAURI_INTERNALS__.invoke
+        : null;
+  if (!invoke) {
+    throw new Error('Desktop picker bridge is unavailable.');
+  }
+  const result = await invoke(cmd);
+  if (typeof result === 'string') {
+    const clean = result.trim();
+    return clean.length > 0 ? clean : null;
+  }
+  return null;
+}
+
+export async function pickCodeFolder(): Promise<string | null> {
+  return invokeDesktopPicker('code_pick_folder');
+}
+
+export async function pickCodeFile(): Promise<string | null> {
+  return invokeDesktopPicker('code_pick_file');
+}
+
+export function loadRecentCodeFolders(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_CODE_FOLDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || seen.has(clean.toLowerCase())) continue;
+      seen.add(clean.toLowerCase());
+      out.push(clean);
+      if (out.length >= MAX_RECENT_CODE_FOLDERS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentCodeFolder(folder: string): string[] {
+  const clean = folder.trim();
+  if (!clean) return loadRecentCodeFolders();
+  const deduped = loadRecentCodeFolders().filter(
+    (entry) => entry.toLowerCase() !== clean.toLowerCase(),
+  );
+  const next = [clean, ...deduped].slice(0, MAX_RECENT_CODE_FOLDERS);
+  try {
+    window.localStorage.setItem(RECENT_CODE_FOLDERS_KEY, JSON.stringify(next));
+  } catch {
+    // storage unavailable
+  }
+  return next;
 }
 
 async function readSseStream(

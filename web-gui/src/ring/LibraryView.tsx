@@ -1,6 +1,6 @@
 // DESIGN.md D5/D7 Library View:
 // Left filter sidebar (All files · Recent · Not in a folder · per coworker) + Grid/List + Preview.
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { downloadArtifact, fetchArtifacts } from '../api/client';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime } from './coworkerHelpers';
@@ -35,6 +35,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
   const [previewText, setPreviewText] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // R2-P7-04: bring the preview card into view as soon as it opens/changes.
+  const previewRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (selectedFile) {
+      previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFile]);
 
   const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
 
@@ -313,7 +322,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
           )}
 
           {selectedFile && (
-            <section className="cw-ctx-card cw-lib-preview" data-testid="library-preview">
+            <section
+              ref={previewRef}
+              className="cw-ctx-card cw-lib-preview"
+              data-testid="library-preview"
+            >
               <div className="cw-inbox-card-top">
                 <div className="cw-ctx-title">{selectedFile.name}</div>
                 <button type="button" className="cw-mini-btn" onClick={() => setSelectedFile(null)}>

@@ -1395,13 +1395,8 @@ async fn b4_list_dir_on_file_lists_parent_and_sort_modified_limit() {
 }
 
 #[tokio::test]
-async fn s2_completed_summary_uses_zero_llm_calls() {
+async fn s2_completed_summary_uses_zero_llm_calls_for_action_tasks() {
     let env = LoopEnv::new("s2");
-    fs::write(
-        env.documents.join("ops_note.md"),
-        b"Turbine T-4 bearing temp 74 C nominal.",
-    )
-    .unwrap();
     let recipes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -1409,11 +1404,10 @@ async fn s2_completed_summary_uses_zero_llm_calls() {
     let recipes = load_recipes_dir(&recipes_dir).expect("load shipped recipes");
 
     let llm = Arc::new(LoopScriptedLlm::new(vec![
-        // doc_summary pinned slot fill (`source`), other slot fill (`name_filter`), and `read_document` (`file`).
-        LoopTurn::Prose(json!({ "source": { "root": "documents", "rel": "" } }).to_string()),
-        LoopTurn::Prose(json!({ "name_filter": "ops_note.md" }).to_string()),
-        LoopTurn::Prose(json!({ "file": "f1" }).to_string()),
-        // Sentinel: if `render_completed_summary` still calls `call_verified_prose`, this 4th turn gets consumed!
+        // make_dirs slot fill (`parent`) and `make_dir` step fill (`paths`).
+        LoopTurn::Prose(json!({ "parent": { "root": "downloads", "rel": "" } }).to_string()),
+        LoopTurn::Prose(json!({ "paths": ["downloads:/Reports"] }).to_string()),
+        // Sentinel: if `render_completed_summary` still calls `call_verified_prose`, this 3rd turn gets consumed!
         LoopTurn::Prose("LLM_PROSE_SHOULD_NOT_BE_CALLED".to_owned()),
     ]));
     let rt = Arc::new(
@@ -1437,14 +1431,14 @@ async fn s2_completed_summary_uses_zero_llm_calls() {
     );
 
     let rid = rt
-        .start_run(loop_req("Summarize documents:/ops_note.md"))
+        .start_run(loop_req("Create folders named Reports in Downloads"))
         .expect("start_run");
-    let events = collect_until_done(&rt, &rid).await;
+    let events = collect_with_approvals(&rt, &rid, true).await;
     assert_eq!(done_status(&events), "completed", "events={events:?}");
     assert_eq!(
         llm.call_count(),
-        3,
-        "S2: completed summary must use 0 extra prose LLM calls (only 3 step-fill calls), calls={:?}",
+        2,
+        "S2: action-task summary must use 0 extra prose LLM calls (only 2 fill calls), calls={:?}",
         llm.calls()
     );
     let summary = terminal_text(&events);
@@ -1453,8 +1447,8 @@ async fn s2_completed_summary_uses_zero_llm_calls() {
         "summary came from unexpected LLM call: {summary}"
     );
     assert!(
-        summary.contains("ops_note.md") || summary.contains("Turbine T-4"),
-        "deterministic summary should reflect completed output: {summary}"
+        env.downloads.join("Reports").is_dir(),
+        "action task should have created downloads:/Reports"
     );
 }
 
@@ -1757,5 +1751,259 @@ async fn helper_coworker_cannot_delegate_or_self_delegate() {
     assert!(
         !enum_vals.contains(&"ask_agent".to_owned()),
         "child micro-plan schema enum must not offer ask_agent: {enum_vals:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_gemma_prose_wrapped_artifact_and_verbose_delegate_inputs_succeed() {
+    let env = LoopEnv::new("bug_a_gemma_artifact");
+    let artifacts = Arc::new(ArtifactRegistry::open(&env.data_dir).unwrap());
+    let sandbox_root = env.root.join("sandbox");
+    let templates_dir = env.root.join("templates");
+    fs::create_dir_all(&sandbox_root).unwrap();
+    fs::create_dir_all(&templates_dir).unwrap();
+    let tool_deps = Arc::new(sovereign_agent::ToolDependencies {
+        workspace_root: env.workspace.clone(),
+        sandbox_root,
+        deny_roots: vec![env.data_dir.clone()],
+        kb: Arc::new(sovereign_kb::SqliteKbStore::open(env.data_dir.join("kb.sqlite")).unwrap()),
+        office: Arc::new(sovereign_office::SovereignOfficeWriter::new(&templates_dir)),
+        sandbox: Arc::new(sovereign_sandbox::SovereignSandbox::new()),
+        artifacts: Arc::clone(&artifacts),
+        company_vault: None,
+    });
+    let mut personas = loop_personas();
+    personas.push(RingBotPersona {
+        id: "doc-writer".to_owned(),
+        name: "Doc Writer".to_owned(),
+        description: "Writes and verifies documents".to_owned(),
+        system_prompt: "You are Doc Writer.".to_owned(),
+        ring_tools: vec![
+            "read_document".to_owned(),
+            "make_docx".to_owned(),
+            "search_files".to_owned(),
+        ],
+        ..Default::default()
+    });
+
+    // Script Gemma E2B failure shapes:
+    // 1. Coordinator creates a docx via make_docx, then calls ask_agent with verbose sentence in `inputs`.
+    // 2. Child (doc-writer) calls read_document with prose wrapping `artifacts/chain_check.docx`.
+    // Both must extract the real artifact URI and complete without "root 'artifact' is not available" or invalid input.
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![ToolCall {
+            id: "c_docx".into(),
+            name: "make_docx".into(),
+            arguments: json!({
+                "filename": "chain_check.docx",
+                "title": "Operations Check",
+                "sections": [{ "heading": "Status", "paragraphs": ["Status nominal"] }]
+            }),
+        }]),
+        LoopTurn::Tools(vec![ToolCall {
+            id: "c_ask".into(),
+            name: "ask_agent".into(),
+            arguments: json!({
+                "bot_id": "doc-writer",
+                "task": "Read the generated document and verify its line.",
+                "inputs": ["Read the document artifacts/chain_check.docx and verify its line"]
+            }),
+        }]),
+        // Child micro-plan
+        LoopTurn::Prose(
+            json!({
+                "steps": [{ "use": "read_document", "intent": "Read the generated artifact" }]
+            })
+            .to_string(),
+        ),
+        // Child arg fill: prose sentence referencing `artifacts/...`
+        LoopTurn::Prose(
+            json!({
+                "file": "The document chain_check.docx is stored under artifacts/chain_check.docx"
+            })
+            .to_string(),
+        ),
+        // Child report
+        LoopTurn::Prose(
+            json!({
+                "summary": "Verified chain_check.docx contains Status nominal.",
+                "findings": [{ "claim": "Status nominal verified", "source": "chain_check.docx" }],
+                "remaining": []
+            })
+            .to_string(),
+        ),
+        // Coordinator completes after delegation
+        LoopTurn::Prose("Created chain_check.docx and @Doc Writer verified Status nominal.".into()),
+    ]));
+
+    struct DocxTestExtractor;
+    impl sovereign_agent::ring::DocExtractor for DocxTestExtractor {
+        fn extract<'a>(
+            &'a self,
+            bytes: Vec<u8>,
+            name: &'a str,
+        ) -> sovereign_agent::ring::ExtractFuture<'a, sovereign_agent::ring::ExtractedText>
+        {
+            Box::pin(async move {
+                assert!(bytes.starts_with(b"PK"), "expected docx zip bytes for {name}");
+                Ok(sovereign_agent::ring::ExtractedText {
+                    kind: "docx".to_owned(),
+                    pages: vec!["Operations Check\nStatus nominal".to_owned()],
+                    truncated: false,
+                    requires_review: false,
+                    tables: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let audit = Arc::new(MemAuditSink::default());
+    let rt = Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            Vec::new(),
+            Arc::clone(&llm) as Arc<dyn AgentLlm>,
+            Arc::new(ApprovalHub::new()),
+            audit,
+            RingRuntimeConfig {
+                executor: RingExecutorMode::Loop,
+                approval_timeout_secs: 15,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_tool_deps(tool_deps)
+        .with_artifacts(artifacts)
+        .with_extractor(Arc::new(DocxTestExtractor))
+        .with_personas(personas),
+    );
+
+    let rid = rt
+        .start_run(loop_req(
+            "Create a short Word document named chain_check.docx titled Operations Check with one line Status nominal, then delegate to @Doc Writer to read that generated document and verify its line.",
+        ))
+        .unwrap();
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+}
+
+#[tokio::test]
+async fn bug_d_lead_chat_general_planning_prompt_is_not_over_grounded() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let toml_text = std::fs::read_to_string(manifest_dir.join("../../bots/lead.toml")).unwrap();
+    let lead: RingBotPersona = toml::from_str(&toml_text).unwrap();
+    let prompt = sovereign_agent::ring::persona::build_cache_stable_system_prompt(
+        &lead,
+        "Answer directly.",
+        None,
+    );
+    assert!(
+        !prompt.contains("Ground every answer in retrieved local knowledge-base hits"),
+        "lead.toml must not unconditionally force local KB hits for general planning questions: {prompt}"
+    );
+    assert!(
+        prompt.to_ascii_lowercase().contains("never tell the user to search the internet")
+            || prompt.to_ascii_lowercase().contains("offline"),
+        "lead.toml must remind the model not to suggest searching the internet on an offline node: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn r2_p7_02a_content_read_and_summarize_uses_prose_while_action_stays_deterministic() {
+    let env = LoopEnv::new("r2_p7_02a");
+    fs::write(
+        env.downloads.join("weekly_sales.csv"),
+        b"date,region,revenue\n2026-12-01,North,12400\n2026-12-02,South,9800\n",
+    )
+    .unwrap();
+
+    // Recipe doc_summary under Loop mode with "summarize" prompt MUST invoke prose synthesis
+    let llm_summary = Arc::new(LoopScriptedLlm::new(vec![
+        // doc_summary slots (`source`, `name_filter`) + read_document (`file`)
+        LoopTurn::Prose(json!({ "source": { "root": "downloads", "rel": "" } }).to_string()),
+        LoopTurn::Prose(json!({ "name_filter": "weekly_sales.csv" }).to_string()),
+        LoopTurn::Prose(json!({ "file": "f1" }).to_string()),
+        // call_verified_prose synthesis turn (must be invoked, not skipped by S2!):
+        LoopTurn::Prose("- North: 12,400\n- South: 9,800".into()),
+    ]));
+    let rt_summary = make_loop_runtime_with_recipes(
+        &env,
+        Arc::clone(&llm_summary) as Arc<dyn AgentLlm>,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+        None,
+    );
+    let rid = rt_summary
+        .start_run(loop_req(
+            "Summarize downloads:/weekly_sales.csv into 2 revenue bullets by region.",
+        ))
+        .unwrap();
+    let events = collect_until_done(&rt_summary, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    let summary = terminal_text(&events);
+    assert!(
+        summary.contains("North") && summary.contains("12,400"),
+        "expected synthesized 2-bullet summary, got raw summary: {summary}"
+    );
+    assert!(
+        !summary.starts_with("Matched (1):"),
+        "must not leak raw Matched (1) search string: {summary}"
+    );
+    // 3 slot/step fills + 1 synthesis prose call
+    assert!(llm_summary.call_count() >= 4, "calls={}", llm_summary.call_count());
+}
+
+#[tokio::test]
+async fn r2_p7_02b_locator_stop_nudges_model_to_read_document_and_answer() {
+    let env = LoopEnv::new("r2_p7_02b");
+    fs::write(
+        env.downloads.join("weekly_sales.csv"),
+        b"date,region,revenue\n2026-12-01,North,12400\n2026-12-02,South,9800\n",
+    )
+    .unwrap();
+
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        // Turn 1: model runs search_files locator
+        LoopTurn::Tools(vec![tool_call(
+            "tc1",
+            "search_files",
+            json!({ "root": "downloads:/", "name_contains": "weekly_sales", "recursive": true }),
+        )]),
+        // Turn 2: locator-stop! Model prematurely tries to finish without reading the file!
+        LoopTurn::Prose("Matched (1): downloads:/weekly_sales.csv".into()),
+        // Turn 3 (after harness nudge): model reads the file with read_document
+        LoopTurn::Tools(vec![tool_call(
+            "tc2",
+            "read_document",
+            json!({ "file": "downloads:/weekly_sales.csv" }),
+        )]),
+        // Turn 4: final synthesized answer
+        LoopTurn::Prose("- North: 12,400\n- South: 9,800".into()),
+    ]));
+
+    let rt = make_loop_runtime(
+        &env,
+        Arc::clone(&llm) as Arc<dyn AgentLlm>,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+    );
+    let rid = rt
+        .start_run(loop_req(
+            "Read downloads:/weekly_sales.csv and give me a 2-bullet revenue summary by region.",
+        ))
+        .unwrap();
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    let summary = terminal_text(&events);
+    assert!(
+        summary.contains("North") && summary.contains("12,400"),
+        "expected read+summarized output after locator nudge, got: {summary}"
+    );
+    let calls = llm.calls();
+    assert!(
+        calls.iter().any(|c| c.transcript.contains("read it with read_document")),
+        "expected locator nudge in transcript: {calls:?}"
     );
 }

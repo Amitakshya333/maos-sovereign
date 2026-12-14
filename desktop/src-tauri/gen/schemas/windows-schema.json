@@ -177,6 +177,42 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the code_pick_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-pick-file",
+          "markdownDescription": "Enables the code_pick_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_pick_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-pick-folder",
+          "markdownDescription": "Enables the code_pick_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_set_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-set-config",
+          "markdownDescription": "Enables the notch_set_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_set_ignore_cursor command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-set-ignore-cursor",
+          "markdownDescription": "Enables the notch_set_ignore_cursor command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_set_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-set-state",
+          "markdownDescription": "Enables the notch_set_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notch_toggle_composer command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-toggle-composer",
+          "markdownDescription": "Enables the notch_toggle_composer command without any pre-configured scope."
+        },
+        {
           "description": "Enables the ring_expand command without any pre-configured scope.",
           "type": "string",
           "const": "allow-ring-expand",
@@ -199,6 +235,42 @@
           "type": "string",
           "const": "allow-ring-set-overlay-expanded",
           "markdownDescription": "Enables the ring_set_overlay_expanded command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_pick_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-pick-file",
+          "markdownDescription": "Denies the code_pick_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_pick_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-pick-folder",
+          "markdownDescription": "Denies the code_pick_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_set_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-set-config",
+          "markdownDescription": "Denies the notch_set_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_set_ignore_cursor command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-set-ignore-cursor",
+          "markdownDescription": "Denies the notch_set_ignore_cursor command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_set_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-set-state",
+          "markdownDescription": "Denies the notch_set_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_toggle_composer command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-toggle-composer",
+          "markdownDescription": "Denies the notch_toggle_composer command without any pre-configured scope."
         },
         {
           "description": "Denies the ring_expand command without any pre-configured scope.",

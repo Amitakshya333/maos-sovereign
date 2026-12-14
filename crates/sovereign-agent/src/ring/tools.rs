@@ -2951,11 +2951,17 @@ async fn preview_read_document(
         }
     };
 
-    let raw_is_artifact = parsed
-        .file
+    let raw_file_val = match parsed.file.as_str().and_then(extract_artifact_or_doc_ref) {
+        Some(extracted) => Value::String(extracted),
+        None => parsed.file.clone(),
+    };
+    let raw_is_artifact = raw_file_val
         .as_str()
-        .is_some_and(|s| s.trim_start().starts_with("artifact:/"));
-    let (bytes, name, vpath_str) = match load_document_bytes(&parsed.file, ctx, mail_ctx).await {
+        .is_some_and(|s| {
+            let t = s.trim_start();
+            t.starts_with("artifact:/") || t.starts_with("artifacts:/") || t.starts_with("artifacts/")
+        });
+    let (bytes, name, vpath_str) = match load_document_bytes(&raw_file_val, ctx, mail_ctx).await {
         Ok(pair) => pair,
         Err(err) => {
             // Artifact references resolve exclusively via the registry;
@@ -4365,6 +4371,75 @@ async fn preview_table_to_xlsx(
     })
 }
 
+/// Extract an embedded `artifact:/<id>`, `artifacts/<rel>`, virtual path (`root:/...`),
+/// file handle (`f1`), or document filename from prose emitted by small models.
+pub(crate) fn extract_artifact_or_doc_ref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(re) = Regex::new(r"artifact:/([A-Za-z0-9_.-]+)") {
+        if let Some(m) = re.find(trimmed) {
+            return Some(m.as_str().to_owned());
+        }
+    }
+    if let Ok(re) = Regex::new(r"(?i)artifacts(?::)?/([A-Za-z0-9_.\-/]+)") {
+        if let Some(caps) = re.captures(trimmed) {
+            let rel = caps[1].trim_end_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '"' | '\'')
+            });
+            return Some(format!("artifacts:/{rel}"));
+        }
+    }
+    if let Ok(re) = Regex::new(
+        r"\b(downloads|desktop|documents|workspace):/([^\s\x22'`<>]+)",
+    ) {
+        if let Some(m) = re.find(trimmed) {
+            let cleaned = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'']);
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+/// Normalize requested stem/ext matching against stored artifact names (e.g. `chain_check.docx` -> `chain_check_docx_bee866b3.docx`).
+fn artifact_name_matches_query(stored_path: &str, query_rel: &str) -> bool {
+    let stored_rel = stored_path
+        .strip_prefix("artifacts/")
+        .unwrap_or(stored_path)
+        .trim_start_matches('/');
+    let q_rel = query_rel.trim_start_matches('/');
+    if stored_rel.eq_ignore_ascii_case(q_rel) {
+        return true;
+    }
+    let stored_name = Path::new(stored_rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(stored_rel)
+        .to_ascii_lowercase();
+    let query_name = Path::new(q_rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(q_rel)
+        .to_ascii_lowercase();
+    if stored_name == query_name {
+        return true;
+    }
+    let (q_stem, q_ext) = match query_name.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (query_name.as_str(), None),
+    };
+    let (s_stem, s_ext) = match stored_name.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (stored_name.as_str(), None),
+    };
+    !q_stem.is_empty()
+        && s_stem.starts_with(q_stem)
+        && (q_ext.is_none() || q_ext == s_ext)
+}
+
 /// Fix2/P2: resolve an `artifact:/<id>` file reference against the run's
 /// artifact registry (one choke point for read/extract tools).
 ///
@@ -4376,7 +4451,9 @@ fn resolve_artifact_bytes(
     spec: &str,
     mail_ctx: Option<&MailToolCtx<'_>>,
 ) -> RingResult<Option<(Vec<u8>, String)>> {
-    if let Some(art_id) = spec.strip_prefix("artifact:/") {
+    let extracted_buf = extract_artifact_or_doc_ref(spec);
+    let candidate = extracted_buf.as_deref().unwrap_or(spec).trim();
+    if let Some(art_id) = candidate.strip_prefix("artifact:/") {
         let art_id = art_id.trim();
         if art_id.is_empty() {
             return Err(RingError::invalid_input(format!(
@@ -4388,7 +4465,11 @@ fn resolve_artifact_bytes(
                 "artifact '{spec}' cannot be resolved without an artifact registry"
             )));
         };
-        if !mctx.run_artifacts.iter().any(|a| a == art_id || a == spec) {
+        if !mctx
+            .run_artifacts
+            .iter()
+            .any(|a| a == art_id || a == candidate || a == spec)
+        {
             return Err(RingError::invalid_input(format!(
                 "artifact '{spec}' is not part of this run"
             )));
@@ -4408,9 +4489,9 @@ fn resolve_artifact_bytes(
             .to_owned();
         return Ok(Some((loaded.bytes, name)));
     }
-    if let Some(rel) = spec
+    if let Some(rel) = candidate
         .strip_prefix("artifacts:/")
-        .or_else(|| spec.strip_prefix("artifacts/"))
+        .or_else(|| candidate.strip_prefix("artifacts/"))
     {
         let rel = rel.trim().trim_start_matches('/');
         if let (Some(mctx), false) = (mail_ctx, rel.is_empty()) {
@@ -4418,12 +4499,7 @@ fn resolve_artifact_bytes(
                 for raw_id in mctx.run_artifacts {
                     let art_id = raw_id.strip_prefix("artifact:/").unwrap_or(raw_id).trim();
                     if let Some(loaded) = registry.get_bytes(art_id).map_err(RingError::from)? {
-                        let stored_rel = loaded
-                            .metadata
-                            .path
-                            .strip_prefix("artifacts/")
-                            .unwrap_or(loaded.metadata.path.as_str());
-                        if stored_rel == rel {
+                        if artifact_name_matches_query(&loaded.metadata.path, rel) {
                             let name = Path::new(&loaded.metadata.path)
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -5203,4 +5279,108 @@ async fn preview_routine_create(
         preview,
         prepared: Box::new(PreparedAction::RoutineCreate { input }),
     })
+}
+
+#[cfg(test)]
+mod artifact_extract_tests {
+    use super::*;
+    use crate::artifacts::ArtifactRegistry;
+    use crate::ring::extract::PlainTextExtractor;
+    use crate::ring::roots::RingRoots;
+    use crate::ring::LocalFileHost;
+    use sovereign_types::{Artifact, ArtifactKind};
+
+    #[tokio::test]
+    async fn preview_read_document_extracts_artifact_uri_from_gemma_prose() {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_tools_art_extract_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = dir.join("ws");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        let registry = ArtifactRegistry::open(&data).unwrap();
+        let art_file = registry
+            .artifacts_dir()
+            .join("Weekly_Operations_Brief_acd20b87.txt");
+        std::fs::write(&art_file, b"Status nominal").unwrap();
+        let digest = hex::encode(Sha256::digest(b"Status nominal"));
+        let art = registry
+            .register_for_owner(
+                Artifact {
+                    id: String::new(),
+                    kind: ArtifactKind::Text,
+                    path: art_file.to_string_lossy().into_owned(),
+                    sha256: digest,
+                    owner_user_id: None,
+                },
+                Some("art_docx_acd20b872c".to_owned()),
+                Some("usr_test"),
+            )
+            .unwrap();
+
+        let roots =
+            RingRoots::from_config(&BTreeMap::new(), &ws, std::slice::from_ref(&data)).unwrap();
+        let host = LocalFileHost::new(roots.clone(), data.join("quarantine"));
+        let store = RingStore::open(data.join("ring").join("ring.sqlite")).unwrap();
+        let mut sctx = SchemaCtx::new();
+        let pins = PlanPins::default();
+        let mut tctx = ToolRunCtx {
+            host: &host,
+            roots: &roots,
+            store: &store,
+            pins: &pins,
+            schema_ctx: &mut sctx,
+            run_id: "rr_art_prose",
+            step_id: "s1",
+            user_id: "usr_test",
+            has_content_taint: false,
+            bot_id: None,
+            thread_id: None,
+        };
+        let run_artifacts = vec![art.id.clone()];
+        let mail_cfg = MailPolicyConfig::default();
+        let facts = BTreeMap::new();
+        let mctx = MailToolCtx {
+            mail_config: &mail_cfg,
+            mail_transport: None,
+            mail_reader: None,
+            artifacts: Some(&registry),
+            run_artifacts: &run_artifacts,
+            user_attachments: &[],
+            evidence: "",
+            facts: &facts,
+        };
+        let extractor = PlainTextExtractor;
+        let dctx = DocToolCtx {
+            extractor: Some(&extractor),
+            tool_deps: None,
+            allow_vision: false,
+            caller: None,
+        };
+
+        // Exact screenshot-5 Gemma failure input: prose wrapping artifact:/<id>
+        let out = preview_read_document(
+            json!({
+                "file": "The artifact:/art_docx_acd20b872c is a .docx file, which can be read using the read_document tool."
+            }),
+            &mut tctx,
+            Some(&mctx),
+            Some(&dctx),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let outcome =
+            out.expect("read_document must extract artifact:/... from prose instead of failing");
+        match outcome {
+            PreviewOutcome::Result { value, .. } => {
+                assert!(value["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Status nominal"));
+            }
+            _ => panic!("expected PreviewOutcome::Result"),
+        }
+    }
 }

@@ -7,7 +7,7 @@ import type { AuditEvent, ConfiguredModelInfo } from '../types';
 import { CheckIcon } from '../components/icons';
 import { useTheme } from '../components/ThemeContext';
 import { useSession } from '../api/sessionStore';
-import { useDisplayPrefs } from './displayPrefs';
+import { useDisplayPrefs, useNotchPrefs } from './displayPrefs';
 import {
   confirmDiscoveryDomain,
   getDiscoveryStatus,
@@ -101,6 +101,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [section, setSection] = useState<SettingsSection>('org-general');
   const { theme, setTheme } = useTheme();
   const [prefs, setPrefs] = useDisplayPrefs();
+  const [notch, setNotch] = useNotchPrefs();
   const { refreshModels } = useSession();
 
   const [orgName, setOrgName] = useState(() => window.localStorage.getItem('maos:org:name') || 'Local Workspace');
@@ -522,6 +523,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 'Floating status pill',
                 'Top-center pill appears only when a coworker is working or waiting on you.',
                 <span className="cw-inbox-badge">Auto</span>,
+              )}
+              {renderSettingRow(
+                'OS notch overlay',
+                'Desktop pill window (Idle 180×32, Working 360×40, Needs-you 420×210). Persists via display prefs; calls notch_set_config in Tauri.',
+                <label className="cw-settings-toggle">
+                  <input
+                    type="checkbox"
+                    checked={notch.enabled}
+                    aria-label="Enable OS notch overlay"
+                    onChange={(e) => setNotch({ enabled: e.target.checked })}
+                  />
+                  <span>Enabled</span>
+                </label>,
+              )}
+              {renderSettingRow(
+                'Notch monitor',
+                'Which display hosts the OS notch window.',
+                <select
+                  value={notch.monitor}
+                  aria-label="Notch monitor"
+                  onChange={(e) => setNotch({ monitor: e.target.value })}
+                >
+                  <option value="main">Main app monitor</option>
+                  <option value="primary">Primary monitor</option>
+                  <option value="cursor">Follow cursor</option>
+                </select>,
+              )}
+              {renderSettingRow(
+                'Auto-hide when idle',
+                'Collapse the OS notch to nothing when Idle; otherwise keep the 180×32 pill.',
+                <label className="cw-settings-toggle">
+                  <input
+                    type="checkbox"
+                    checked={notch.autoHideIdle}
+                    aria-label="Auto-hide notch when idle"
+                    onChange={(e) => setNotch({ autoHideIdle: e.target.checked })}
+                  />
+                  <span>Auto-hide</span>
+                </label>,
+              )}
+              {renderSettingRow(
+                'Open notch window',
+                'Standalone #/notch route for browser preview (Tauri invoke is a no-op here).',
+                <button
+                  type="button"
+                  className="cw-btn"
+                  onClick={() => window.open('#/notch', '_blank', 'width=440,height=360')}
+                >
+                  Preview notch
+                </button>,
               )}
             </div>
           )}

@@ -324,7 +324,7 @@ async fn code_redteam_case2_disallowed_commands_and_abbreviated_flags_rejected()
         &["cmd", "/c", "whoami"],
         &["powershell", "-Command", "Get-Process"],
         &["curl", "https://example.com"],
-        &["cargo", "run"],
+        &["cargo", "install", "ripgrep"],
         &["cargo", "test", "--manifest-path=../Cargo.toml"],
         &["cargo", "check", "--manifest-p=../Cargo.toml"],
         &["cargo", "check", "--target-d=C:/tmp"],

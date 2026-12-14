@@ -18,7 +18,10 @@ export function usePinnedScroll<T extends HTMLElement = HTMLDivElement>(
   const pinnedRef = useRef(true);
   const prevClientHeightRef = useRef(0);
   const [isPinned, setIsPinned] = useState(true);
-  const threshold = opts?.threshold ?? 48;
+  // Jump pill: only unpin when the timeline is meaningfully scrollable
+  // (overflow > 80px) AND the user has scrolled > 72px up from the bottom.
+  // This keeps the pill from hovering over borders on short threads.
+  const threshold = opts?.threshold ?? 72;
 
   const setPinned = useCallback((v: boolean) => {
     pinnedRef.current = v;
@@ -56,7 +59,13 @@ export function usePinnedScroll<T extends HTMLElement = HTMLDivElement>(
       prevClientHeightRef.current = el.clientHeight;
       return;
     }
-    setPinned(el.scrollHeight - el.scrollTop - el.clientHeight <= threshold);
+    const overflow = el.scrollHeight - el.clientHeight;
+    if (overflow <= 80) {
+      setPinned(true);
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setPinned(distanceFromBottom <= threshold);
   }, [setPinned, threshold]);
 
   useEffect(() => {

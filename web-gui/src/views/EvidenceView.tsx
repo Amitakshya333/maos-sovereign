@@ -13,7 +13,7 @@ export const EvidenceView: React.FC = () => {
   const { kbStatus, artifacts, refreshTelemetry, markAuthRequired } = useSession();
 
   const [tab, setTab] = useState<'search' | 'review' | 'artifacts'>('search');
-  const [query, setQuery] = useState('P-12 vibration');
+  const [query, setQuery] = useState('quarterly revenue summary');
   const [hits, setHits] = useState<KbHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -44,7 +44,7 @@ export const EvidenceView: React.FC = () => {
   );
 
   useEffect(() => {
-    void runSearch('P-12 vibration');
+    void runSearch('quarterly revenue summary');
   }, [runSearch]);
 
   const visibleHits = reviewOnly ? hits.filter((h) => h.requires_review) : hits;
@@ -193,7 +193,7 @@ export const EvidenceView: React.FC = () => {
                   </div>
                   <p className="state-message">
                     {tab === 'review'
-                      ? 'Try searching for a scanned asset filename (for example: scan, seal, boiler, plate) or ingest documents via Knowledge Search.'
+                      ? 'Try searching for a document filename (for example: scan, invoice, receipt, form) or ingest documents via Knowledge Search.'
                       : 'Enter a query above or ingest local documents in Knowledge Search.'}
                   </p>
                 </div>

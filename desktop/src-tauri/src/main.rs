@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod win_platform;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7,13 +10,14 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
@@ -548,7 +552,7 @@ fn resolve_target_url(addr: &str, spawned_url: Option<&str>) -> WebviewUrl {
     WebviewUrl::App(PathBuf::from("index.html"))
 }
 
-// --- Ring overlay shell (RING-06, GUI.md G2, PLATFORMS.md P1/P2/P8) ---
+// --- Ring & Notch overlay shells (RING-06, GUI.md G2, PLATFORMS.md P1/P2/P8) ---
 const RING_WINDOW_LABEL: &str = "ring";
 const RING_WINDOW_W: f64 = 480.0;
 const RING_WINDOW_H: f64 = 680.0;
@@ -559,6 +563,15 @@ const RING_WINDOW_MIN_H: f64 = 480.0;
 const RING_MARGIN: f64 = 24.0;
 const RING_HOTKEY_ENV: &str = "MAOS_RING_HOTKEY";
 
+const NOTCH_WINDOW_LABEL: &str = "notch";
+const NOTCH_DEFAULT_W: f64 = 240.0;
+const NOTCH_DEFAULT_H: f64 = 40.0;
+const NOTCH_TOP_MARGIN: f64 = 8.0;
+const NOTCH_FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_COMPOSER_HOTKEY: &str = "Ctrl+Alt+Space";
+const COMPOSER_HOTKEY_ENV: &str = "MAOS_NOTCH_HOTKEY";
+const COMPOSER_HOTKEY_ALT_ENV: &str = "MAOS_COMPOSER_HOTKEY";
+
 // --- Main window shell (W-01): frameless 40 px custom titlebar, matching the
 // ring overlay. Native OS decorations stay off; caption buttons, drag regions
 // and the 40 px bar live in web-gui Header behind `tauri:*-drag` regions.
@@ -568,6 +581,10 @@ const MAIN_WINDOW_DECORATIONS: bool = false;
 struct RingShellConfig {
     enabled: bool,
     hotkey: String,
+    composer_hotkey: String,
+    notch_enabled: bool,
+    notch_auto_hide_when_idle: bool,
+    notch_monitor_mode: String,
 }
 
 impl RingShellConfig {
@@ -575,6 +592,10 @@ impl RingShellConfig {
         Self {
             enabled: false,
             hotkey: String::new(),
+            composer_hotkey: DEFAULT_COMPOSER_HOTKEY.to_owned(),
+            notch_enabled: false,
+            notch_auto_hide_when_idle: false,
+            notch_monitor_mode: "main".to_owned(),
         }
     }
 }
@@ -598,7 +619,39 @@ fn decide_ring_fetch(status: u16, body: &str) -> RingFetch {
                 .and_then(|h| h.as_str())
                 .unwrap_or("")
                 .to_owned();
-            RingFetch::Answered(RingShellConfig { enabled, hotkey })
+            let composer_hotkey = v
+                .get("composer_hotkey")
+                .or_else(|| v.get("notch_hotkey"))
+                .and_then(|h| h.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_COMPOSER_HOTKEY)
+                .to_owned();
+            let notch_enabled = v
+                .get("notch_enabled")
+                .and_then(|e| e.as_bool())
+                .unwrap_or(enabled);
+            let notch_auto_hide_when_idle = v
+                .get("notch_auto_hide_when_idle")
+                .or_else(|| v.get("auto_hide_when_idle"))
+                .and_then(|e| e.as_bool())
+                .unwrap_or(false);
+            let notch_monitor_mode = v
+                .get("notch_monitor_mode")
+                .or_else(|| v.get("monitor_mode"))
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_owned();
+            RingFetch::Answered(RingShellConfig {
+                enabled,
+                hotkey,
+                composer_hotkey,
+                notch_enabled,
+                notch_auto_hide_when_idle,
+                notch_monitor_mode,
+            })
         }
         Err(_) => RingFetch::Answered(RingShellConfig::disabled()),
     }
@@ -722,6 +775,17 @@ fn ring_overlay_url(addr: &str, token: &str, opaque: bool) -> String {
     }
 }
 
+fn notch_overlay_url(addr: &str, token: &str, opaque: bool) -> String {
+    if token.is_empty() {
+        return format!("http://{addr}#/notch");
+    }
+    if opaque {
+        format!("http://{addr}/?token={token}&opaque=1#/notch")
+    } else {
+        format!("http://{addr}/?token={token}#/notch")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RingWindowRect {
     logical_x: f64,
@@ -781,6 +845,69 @@ fn ring_overlay_rect_for_monitor_sized(
         .clamp(phys_mon_x, phys_max_x)
         .round() as i32;
     let physical_y = (phys_mon_y + wa_h as f64 - phys_h - phys_margin)
+        .clamp(phys_mon_y, phys_max_y)
+        .round() as i32;
+
+    RingWindowRect {
+        logical_x,
+        logical_y,
+        logical_w,
+        logical_h,
+        physical_x,
+        physical_y,
+    }
+}
+
+/// Convert a monitor's physical work area and DPI scale factor into a clamped,
+/// pixel-centered top-center notch rectangle positioned at `y = mon_y + 8.0`
+/// within the monitor's work area.
+fn notch_rect_for_monitor(
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: u32,
+    wa_h: u32,
+    scale_factor: f64,
+    target_w: f64,
+    target_h: f64,
+) -> RingWindowRect {
+    let scale = sanitize_scale_factor(scale_factor);
+    let mon_x = wa_x as f64 / scale;
+    let mon_y = wa_y as f64 / scale;
+    let mon_w = (wa_w as f64 / scale).max(1.0);
+    let mon_h = (wa_h as f64 / scale).max(1.0);
+
+    let clean_w = if target_w.is_finite() {
+        target_w
+    } else {
+        NOTCH_DEFAULT_W
+    };
+    let clean_h = if target_h.is_finite() {
+        target_h
+    } else {
+        NOTCH_DEFAULT_H
+    };
+    let logical_w = clean_w.max(1.0).min(mon_w);
+    let logical_h = clean_h
+        .max(1.0)
+        .min((mon_h - NOTCH_TOP_MARGIN).max(1.0))
+        .min(mon_h);
+
+    let max_x = mon_x + (mon_w - logical_w).max(0.0);
+    let max_y = mon_y + (mon_h - logical_h).max(0.0);
+    let logical_x = (mon_x + (mon_w - logical_w) * 0.5).clamp(mon_x, max_x);
+    let logical_y = (mon_y + NOTCH_TOP_MARGIN).clamp(mon_y, max_y);
+
+    let phys_w = (logical_w * scale).round();
+    let phys_h = (logical_h * scale).round();
+    let phys_margin_y = (NOTCH_TOP_MARGIN * scale).round();
+    let phys_mon_x = wa_x as f64;
+    let phys_mon_y = wa_y as f64;
+    let phys_max_x = phys_mon_x + (wa_w as f64 - phys_w).max(0.0);
+    let phys_max_y = phys_mon_y + (wa_h as f64 - phys_h).max(0.0);
+    let physical_x = (phys_mon_x + (wa_w as f64 - phys_w) * 0.5)
+        .clamp(phys_mon_x, phys_max_x)
+        .round() as i32;
+    let physical_y = (phys_mon_y + phys_margin_y)
         .clamp(phys_mon_y, phys_max_y)
         .round() as i32;
 
@@ -980,6 +1107,50 @@ fn ring_hotkey_with_override(config_hotkey: &str, env: Option<String>) -> String
     }
 }
 
+/// Env override (`MAOS_NOTCH_HOTKEY` / `MAOS_COMPOSER_HOTKEY`) wins over config;
+/// falls back to `Ctrl+Alt+Space`.
+fn composer_hotkey_string(config_hotkey: &str) -> String {
+    let env = non_empty_env_var(COMPOSER_HOTKEY_ENV)
+        .or_else(|| non_empty_env_var(COMPOSER_HOTKEY_ALT_ENV));
+    composer_hotkey_with_override(config_hotkey, env)
+}
+
+fn composer_hotkey_with_override(config_hotkey: &str, env: Option<String>) -> String {
+    if let Some(v) = env.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return v;
+    }
+    let cfg = config_hotkey.trim();
+    if cfg.is_empty() {
+        DEFAULT_COMPOSER_HOTKEY.to_owned()
+    } else {
+        cfg.to_owned()
+    }
+}
+
+#[derive(Debug, Default)]
+struct HotkeyBindings {
+    ring: Option<Shortcut>,
+    composer: Option<Shortcut>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyDispatch {
+    ToggleRing,
+    ToggleComposer,
+}
+
+fn classify_hotkey_action(
+    pressed: &Shortcut,
+    ring: Option<&Shortcut>,
+    composer: Option<&Shortcut>,
+) -> HotkeyDispatch {
+    if composer == Some(pressed) && ring != Some(pressed) {
+        HotkeyDispatch::ToggleComposer
+    } else {
+        HotkeyDispatch::ToggleRing
+    }
+}
+
 #[derive(Debug)]
 enum HotkeyFallback {
     TrayOnly { reason: String },
@@ -1002,9 +1173,9 @@ fn clip_notify_text(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn show_ring_notification(app: &tauri::AppHandle, title: &str, body: &str) {
-    let title = clip_notify_text(title, 60);
-    let body = clip_notify_text(body, 200);
+fn show_ring_notification(app: &tauri::AppHandle, title: String, body: String) {
+    let title = clip_notify_text(&title, 60);
+    let body = clip_notify_text(&body, 200);
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         eprintln!("[ring] notification failed: {e}");
     }
@@ -1034,29 +1205,432 @@ fn focus_main(app: &tauri::AppHandle) {
     }
 }
 
-fn register_ring_hotkey(app: &tauri::AppHandle, shortcut_str: &str) {
+fn register_ring_hotkey(app: &tauri::AppHandle, shortcut_str: &str) -> Option<Shortcut> {
     let shortcut = match ring_hotkey_or_tray(shortcut_str) {
         Ok(s) => s,
         Err(HotkeyFallback::TrayOnly { reason }) => {
             eprintln!("[ring] warning: {reason}; open Ring from the tray");
             show_ring_notification(
                 app,
-                "Ring hotkey unavailable",
-                "Open Ring from the tray icon.",
+                "Ring hotkey unavailable".to_owned(),
+                "Open Ring from the tray icon.".to_owned(),
             );
-            return;
+            return None;
         }
     };
     if let Err(e) = app.global_shortcut().register(shortcut) {
         eprintln!("[ring] warning: hotkey '{shortcut_str}' failed: {e}; open Ring from the tray");
         show_ring_notification(
             app,
-            "Ring hotkey unavailable",
-            &format!("Ring hotkey {shortcut_str} is in use; open Ring from the tray"),
+            "Ring hotkey unavailable".to_owned(),
+            format!("Ring hotkey {shortcut_str} is in use; open Ring from the tray"),
         );
+        None
     } else {
         eprintln!("[ring] hotkey registered: {shortcut_str}");
+        Some(shortcut)
     }
+}
+
+fn register_composer_hotkey(
+    app: &tauri::AppHandle,
+    shortcut_str: &str,
+    ring_shortcut: Option<Shortcut>,
+) -> Option<Shortcut> {
+    let shortcut = match ring_hotkey_or_tray(shortcut_str) {
+        Ok(s) => s,
+        Err(HotkeyFallback::TrayOnly { reason }) => {
+            eprintln!("[notch] warning: composer hotkey parse failed: {reason}");
+            return None;
+        }
+    };
+    if ring_shortcut == Some(shortcut) {
+        eprintln!(
+            "[notch] warning: composer hotkey '{shortcut_str}' matches ring hotkey; skipping duplicate registration"
+        );
+        return None;
+    }
+    if let Err(e) = app.global_shortcut().register(shortcut) {
+        eprintln!("[notch] warning: composer hotkey '{shortcut_str}' failed: {e}");
+        show_ring_notification(
+            app,
+            "Notch hotkey unavailable".to_owned(),
+            format!("Notch hotkey {shortcut_str} is in use."),
+        );
+        None
+    } else {
+        eprintln!("[notch] composer hotkey registered: {shortcut_str}");
+        Some(shortcut)
+    }
+}
+
+#[derive(Debug)]
+struct NotchInner {
+    enabled: bool,
+    monitor_mode: String,
+    auto_hide_when_idle: bool,
+    composer_open: bool,
+    focusable: bool,
+    target_w: f64,
+    target_h: f64,
+    hidden_for_fullscreen: bool,
+    last_work_area: Option<(i32, i32, u32, u32, f64)>,
+    poller_active: bool,
+    poller_gen: u64,
+}
+
+struct NotchController {
+    inner: Mutex<NotchInner>,
+    poller_wake: Condvar,
+    repositioning: AtomicBool,
+}
+
+impl NotchController {
+    fn from_config(cfg: &RingShellConfig) -> Self {
+        Self {
+            inner: Mutex::new(NotchInner {
+                enabled: cfg.enabled && cfg.notch_enabled,
+                monitor_mode: normalize_monitor_mode(&cfg.notch_monitor_mode),
+                auto_hide_when_idle: cfg.notch_auto_hide_when_idle,
+                composer_open: false,
+                focusable: false,
+                target_w: NOTCH_DEFAULT_W,
+                target_h: NOTCH_DEFAULT_H,
+                hidden_for_fullscreen: false,
+                last_work_area: None,
+                poller_active: false,
+                poller_gen: 0,
+            }),
+            poller_wake: Condvar::new(),
+            repositioning: AtomicBool::new(false),
+        }
+    }
+
+    fn stop_poller(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.poller_active {
+                guard.poller_active = false;
+                guard.poller_gen = guard.poller_gen.wrapping_add(1);
+                self.poller_wake.notify_all();
+            }
+        }
+    }
+}
+
+fn normalize_monitor_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "primary" => "primary".to_owned(),
+        "cursor" | "active" => "cursor".to_owned(),
+        _ => "main".to_owned(),
+    }
+}
+
+fn monitor_work_area_for_notch(
+    app: &tauri::AppHandle,
+    ctrl: &NotchController,
+) -> (i32, i32, u32, u32, f64) {
+    let (mode, cached) = {
+        let g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.monitor_mode.clone(), g.last_work_area)
+    };
+
+    let resolved = match mode.as_str() {
+        "primary" => app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| monitor_work_area_or_bounds(&m)),
+        "cursor" => {
+            let mut found = None;
+            if let Ok(c) = app.cursor_position() {
+                for m in app.available_monitors().unwrap_or_default() {
+                    let p = m.position();
+                    let s = m.size();
+                    let (mx, my, mw, mh) =
+                        (p.x as f64, p.y as f64, s.width as f64, s.height as f64);
+                    if c.x >= mx && c.x < mx + mw && c.y >= my && c.y < my + mh {
+                        found = Some(monitor_work_area_or_bounds(&m));
+                        break;
+                    }
+                }
+            }
+            found.or_else(|| {
+                app.get_webview_window("main")
+                    .filter(|m| {
+                        !m.is_minimized().unwrap_or(false) && m.is_visible().unwrap_or(false)
+                    })
+                    .and_then(|m| m.current_monitor().ok().flatten())
+                    .map(|m| monitor_work_area_or_bounds(&m))
+            })
+        }
+        _ => app
+            .get_webview_window("main")
+            .filter(|m| !m.is_minimized().unwrap_or(false) && m.is_visible().unwrap_or(false))
+            .and_then(|m| m.current_monitor().ok().flatten())
+            .map(|m| monitor_work_area_or_bounds(&m))
+            .or(cached),
+    };
+
+    let wa = resolved
+        .or_else(|| {
+            app.get_webview_window(NOTCH_WINDOW_LABEL)
+                .and_then(|w| w.current_monitor().ok().flatten())
+                .map(|m| monitor_work_area_or_bounds(&m))
+        })
+        .or_else(|| {
+            app.primary_monitor()
+                .ok()
+                .flatten()
+                .map(|m| monitor_work_area_or_bounds(&m))
+        })
+        .unwrap_or((0, 0, 1920, 1080, 1.0));
+
+    if let Ok(mut g) = ctrl.inner.lock() {
+        g.last_work_area = Some(wa);
+    }
+    wa
+}
+
+fn pick_notch_rect(
+    app: &tauri::AppHandle,
+    ctrl: &NotchController,
+    target_w: f64,
+    target_h: f64,
+) -> RingWindowRect {
+    let (wx, wy, ww, wh, scale) = monitor_work_area_for_notch(app, ctrl);
+    notch_rect_for_monitor(wx, wy, ww, wh, scale, target_w, target_h)
+}
+
+fn apply_notch_rect(
+    window: &tauri::WebviewWindow,
+    ctrl: &NotchController,
+    rect: RingWindowRect,
+    grow_first: bool,
+) {
+    if ctrl
+        .repositioning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let needs_pos = match window.outer_position() {
+        Ok(pos) => (pos.x - rect.physical_x).abs() > 1 || (pos.y - rect.physical_y).abs() > 1,
+        Err(_) => true,
+    };
+    if grow_first {
+        let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
+        if needs_pos {
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                rect.physical_x,
+                rect.physical_y,
+            ));
+        }
+    } else {
+        if needs_pos {
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                rect.physical_x,
+                rect.physical_y,
+            ));
+        }
+        let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
+    }
+    ctrl.repositioning.store(false, Ordering::SeqCst);
+}
+
+fn start_fullscreen_poller(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
+    let my_gen = {
+        let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.poller_active {
+            return;
+        }
+        g.poller_active = true;
+        g.poller_gen = g.poller_gen.wrapping_add(1);
+        g.poller_gen
+    };
+
+    let app_handle = app.clone();
+    let ctrl_ref = Arc::clone(ctrl);
+    thread::spawn(move || loop {
+        {
+            let g = ctrl_ref.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.poller_active || g.poller_gen != my_gen {
+                break;
+            }
+            let (g, _) = ctrl_ref
+                .poller_wake
+                .wait_timeout(g, NOTCH_FULLSCREEN_POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+            if !g.poller_active || g.poller_gen != my_gen {
+                break;
+            }
+        }
+
+        let visible = app_handle
+            .get_webview_window(NOTCH_WINDOW_LABEL)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        if !visible {
+            let mut g = ctrl_ref.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.poller_gen == my_gen {
+                g.poller_active = false;
+            }
+            break;
+        }
+
+        if win_platform::is_foreground_fullscreen() {
+            eprintln!("[notch] fullscreen foreground detected; hiding notch and stopping poller");
+            hide_notch_window(&app_handle, &ctrl_ref, true);
+            break;
+        }
+    });
+}
+
+fn show_notch_window(app: &tauri::AppHandle, ctrl: &Arc<NotchController>, grow_first: bool) {
+    let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) else {
+        return;
+    };
+    let (tw, th, focusable) = {
+        let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.hidden_for_fullscreen = false;
+        (g.target_w, g.target_h, g.focusable)
+    };
+    let rect = pick_notch_rect(app, ctrl, tw, th);
+    apply_notch_rect(&w, ctrl, rect, grow_first);
+    if focusable {
+        let _ = w.set_ignore_cursor_events(false);
+    }
+    let _ = w.set_focusable(focusable);
+    let _ = w.show();
+    if focusable {
+        let _ = w.set_focus();
+    }
+    start_fullscreen_poller(app, ctrl);
+}
+
+fn hide_notch_window(app: &tauri::AppHandle, ctrl: &Arc<NotchController>, for_fullscreen: bool) {
+    {
+        let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.composer_open = false;
+        g.focusable = false;
+        g.hidden_for_fullscreen = for_fullscreen;
+        if g.poller_active {
+            g.poller_active = false;
+            g.poller_gen = g.poller_gen.wrapping_add(1);
+            ctrl.poller_wake.notify_all();
+        }
+    }
+    if let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
+        let _ = w.set_focusable(false);
+        let _ = w.hide();
+    }
+}
+
+fn recenter_notch(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
+    if ctrl.repositioning.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) else {
+        return;
+    };
+    if !w.is_visible().unwrap_or(false) {
+        return;
+    }
+    let (tw, th) = {
+        let g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.target_w, g.target_h)
+    };
+    let rect = pick_notch_rect(app, ctrl, tw, th);
+    let needs_pos = match w.outer_position() {
+        Ok(pos) => (pos.x - rect.physical_x).abs() > 1 || (pos.y - rect.physical_y).abs() > 1,
+        Err(_) => true,
+    };
+    if needs_pos {
+        apply_notch_rect(&w, ctrl, rect, false);
+    }
+}
+
+fn toggle_notch_composer(app: &tauri::AppHandle) {
+    let Some(ctrl) = app.try_state::<Arc<NotchController>>() else {
+        return;
+    };
+    let ctrl = Arc::clone(&*ctrl);
+    let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) else {
+        return;
+    };
+
+    let (enabled, auto_hide, next_open) = {
+        let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.enabled {
+            return;
+        }
+        g.composer_open = !g.composer_open;
+        g.focusable = g.composer_open;
+        (g.enabled, g.auto_hide_when_idle, g.composer_open)
+    };
+    if !enabled {
+        return;
+    }
+
+    if next_open {
+        if win_platform::is_foreground_fullscreen() {
+            hide_notch_window(app, &ctrl, true);
+            return;
+        }
+        show_notch_window(app, &ctrl, true);
+        let _ = w.emit("notch-toggle-composer", true);
+        eprintln!("[notch] composer opened");
+    } else {
+        let _ = w.set_focusable(false);
+        let _ = w.emit("notch-toggle-composer", false);
+        if auto_hide {
+            hide_notch_window(app, &ctrl, false);
+        }
+        eprintln!("[notch] composer closed");
+    }
+}
+
+fn build_notch_window(
+    app: &tauri::AppHandle,
+    url: WebviewUrl,
+    transparent: bool,
+    ctrl: &Arc<NotchController>,
+) -> tauri::Result<()> {
+    let rect = pick_notch_rect(app, ctrl, NOTCH_DEFAULT_W, NOTCH_DEFAULT_H);
+    let notch_builder = WebviewWindowBuilder::new(app, NOTCH_WINDOW_LABEL, url)
+        .title("Notch")
+        .inner_size(rect.logical_w, rect.logical_h)
+        .decorations(false)
+        .transparent(transparent)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .visible_on_all_workspaces(true)
+        .focusable(false)
+        .position(rect.logical_x, rect.logical_y);
+    #[cfg(windows)]
+    let notch_builder =
+        notch_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
+    let window = notch_builder.build()?;
+    apply_notch_rect(&window, ctrl, rect, true);
+
+    let app_handle = app.clone();
+    let ctrl_ref = Arc::clone(ctrl);
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            hide_notch_window(&app_handle, &ctrl_ref, false);
+        }
+        tauri::WindowEvent::Moved(_)
+        | tauri::WindowEvent::Resized(_)
+        | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            recenter_notch(&app_handle, &ctrl_ref);
+        }
+        _ => {}
+    });
+    Ok(())
 }
 
 fn build_ring_window(
@@ -1197,7 +1771,7 @@ fn ring_expand(app: tauri::AppHandle, run_id: Option<String>) {
 
 #[tauri::command]
 fn ring_notify(app: tauri::AppHandle, title: String, body: String) {
-    show_ring_notification(&app, &title, &body);
+    show_ring_notification(&app, title, body);
 }
 
 #[tauri::command]
@@ -1215,6 +1789,189 @@ fn ring_set_overlay_expanded(app: tauri::AppHandle, expanded: bool) {
             rect.physical_y,
         ));
     }
+}
+
+#[cfg(any(windows, test))]
+fn parse_picker_stdout(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn ps_picker_script(folder: bool) -> &'static str {
+    if folder {
+        concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+            "$d.Description = 'Select workspace folder'; ",
+            "$d.ShowNewFolderButton = $true; ",
+            "$f = New-Object System.Windows.Forms.Form; ",
+            "$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.FormBorderStyle = 'None'; ",
+            "$f.Size = New-Object System.Drawing.Size(1,1); $f.StartPosition = 'Manual'; ",
+            "$f.Location = New-Object System.Drawing.Point(-32000,-32000); ",
+            "$r = $d.ShowDialog($f); $f.Dispose(); ",
+            "if ($r -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) { ",
+            "[Console]::Out.WriteLine($d.SelectedPath) }"
+        )
+    } else {
+        concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$d.Title = 'Select file'; $d.Multiselect = $false; $d.CheckFileExists = $true; ",
+            "$f = New-Object System.Windows.Forms.Form; ",
+            "$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.FormBorderStyle = 'None'; ",
+            "$f.Size = New-Object System.Drawing.Size(1,1); $f.StartPosition = 'Manual'; ",
+            "$f.Location = New-Object System.Drawing.Point(-32000,-32000); ",
+            "$r = $d.ShowDialog($f); $f.Dispose(); ",
+            "if ($r -eq [System.Windows.Forms.DialogResult]::OK -and $d.FileName) { ",
+            "[Console]::Out.WriteLine($d.FileName) }"
+        )
+    }
+}
+
+fn run_ps_picker(folder: bool) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                ps_picker_script(folder),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("failed to launch picker: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                format!("picker exited with status {}", output.status)
+            } else {
+                format!("picker failed: {err}")
+            });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_picker_stdout(&stdout))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = folder;
+        Err("native PowerShell picker is only supported on Windows".to_owned())
+    }
+}
+
+#[tauri::command]
+async fn code_pick_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| run_ps_picker(true))
+        .await
+        .map_err(|e| format!("folder picker join error: {e}"))?
+}
+
+#[tauri::command]
+async fn code_pick_file() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| run_ps_picker(false))
+        .await
+        .map_err(|e| format!("file picker join error: {e}"))?
+}
+
+#[tauri::command]
+fn notch_set_state(
+    app: tauri::AppHandle,
+    ctrl: tauri::State<'_, Arc<NotchController>>,
+    state_w: f64,
+    state_h: f64,
+    focus: bool,
+    grow_first: bool,
+) -> Result<(), String> {
+    let ctrl_arc = Arc::clone(&*ctrl);
+    if !state_w.is_finite() || !state_h.is_finite() || state_w <= 0.0 || state_h <= 0.0 {
+        hide_notch_window(&app, &ctrl_arc, false);
+        return Ok(());
+    }
+    let enabled = {
+        let mut g = ctrl_arc.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.target_w = state_w;
+        g.target_h = state_h;
+        g.focusable = focus;
+        g.composer_open = focus;
+        g.enabled
+    };
+    if !enabled || win_platform::is_foreground_fullscreen() {
+        hide_notch_window(&app, &ctrl_arc, win_platform::is_foreground_fullscreen());
+        return Ok(());
+    }
+    show_notch_window(&app, &ctrl_arc, grow_first);
+    Ok(())
+}
+
+#[tauri::command]
+fn notch_set_config(
+    app: tauri::AppHandle,
+    ctrl: tauri::State<'_, Arc<NotchController>>,
+    enabled: bool,
+    monitor_mode: String,
+    auto_hide_when_idle: bool,
+) -> Result<(), String> {
+    let ctrl_arc = Arc::clone(&*ctrl);
+    let (should_show, focusable) = {
+        let mut g = ctrl_arc.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.enabled = enabled;
+        g.monitor_mode = normalize_monitor_mode(&monitor_mode);
+        g.auto_hide_when_idle = auto_hide_when_idle;
+        let show = enabled && (!auto_hide_when_idle || g.composer_open);
+        (show, g.focusable)
+    };
+
+    if !should_show {
+        hide_notch_window(&app, &ctrl_arc, false);
+        return Ok(());
+    }
+    if win_platform::is_foreground_fullscreen() {
+        hide_notch_window(&app, &ctrl_arc, true);
+        return Ok(());
+    }
+
+    if let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
+        let (tw, th) = {
+            let g = ctrl_arc.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (g.target_w, g.target_h)
+        };
+        let rect = pick_notch_rect(&app, &ctrl_arc, tw, th);
+        apply_notch_rect(&w, &ctrl_arc, rect, false);
+        let _ = w.set_focusable(focusable);
+        let _ = w.show();
+        if focusable {
+            let _ = w.set_focus();
+        }
+        start_fullscreen_poller(&app, &ctrl_arc);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn notch_set_ignore_cursor(app: tauri::AppHandle, ignore: bool) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
+        w.set_ignore_cursor_events(ignore)
+            .map_err(|e| format!("set_ignore_cursor_events failed: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn notch_toggle_composer(app: tauri::AppHandle) -> Result<(), String> {
+    toggle_notch_composer(&app);
+    Ok(())
 }
 
 fn main() {
@@ -1240,7 +1997,13 @@ fn main() {
     let ring = ring_shell_config(&ring_addr, &token);
     let target = resolve_target_url(&daemon_addr, spawned_url.as_deref());
 
-    let mut builder = tauri::Builder::default();
+    let notch_ctrl = Arc::new(NotchController::from_config(&ring));
+    let notch_for_setup = Arc::clone(&notch_ctrl);
+    let notch_for_exit = Arc::clone(&notch_ctrl);
+
+    let mut builder = tauri::Builder::default()
+        .manage(notch_ctrl)
+        .manage(Mutex::new(HotkeyBindings::default()));
     if ring.enabled {
         builder = builder
             .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1251,9 +2014,19 @@ fn main() {
             }))
             .plugin(
                 tauri_plugin_global_shortcut::Builder::new()
-                    .with_handler(|app, _shortcut, event| {
+                    .with_handler(|app, shortcut, event| {
                         if event.state == ShortcutState::Pressed {
-                            toggle_ring(app);
+                            let dispatch = app
+                                .try_state::<Mutex<HotkeyBindings>>()
+                                .and_then(|m| m.lock().ok().map(|b| (b.ring, b.composer)))
+                                .map(|(r, c)| {
+                                    classify_hotkey_action(shortcut, r.as_ref(), c.as_ref())
+                                })
+                                .unwrap_or(HotkeyDispatch::ToggleRing);
+                            match dispatch {
+                                HotkeyDispatch::ToggleRing => toggle_ring(app),
+                                HotkeyDispatch::ToggleComposer => toggle_notch_composer(app),
+                            }
                         }
                     })
                     .build(),
@@ -1279,11 +2052,31 @@ fn main() {
                 // Closing "main" hides it while Ring runs (C3-27); destroying
                 // it would strand the tray/hotkey with no window to show.
                 let main_handle = main_window.clone();
-                main_window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let main_app = app.app_handle().clone();
+                let main_notch = Arc::clone(&notch_for_setup);
+                main_window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = main_handle.hide();
                     }
+                    tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+                        if !main_handle.is_minimized().unwrap_or(false)
+                            && main_handle.is_visible().unwrap_or(false) =>
+                    {
+                        recenter_notch(&main_app, &main_notch);
+                    }
+                    tauri::WindowEvent::Focused(true) => {
+                        let should_restore = {
+                            let g = main_notch.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.hidden_for_fullscreen && g.enabled && !g.auto_hide_when_idle
+                        };
+                        if should_restore && !win_platform::is_foreground_fullscreen() {
+                            show_notch_window(&main_app, &main_notch, false);
+                        }
+                    }
+                    _ => {}
                 });
                 let opaque = overlay_opaque();
                 let ring_url = ring_overlay_url(&ring_addr, &token, opaque);
@@ -1296,13 +2089,54 @@ fn main() {
                     }
                     Err(e) => eprintln!("[ring] overlay URL failed: {e}"),
                 }
+
+                let notch_url_str = notch_overlay_url(&ring_addr, &token, opaque);
+                match tauri::Url::parse(&notch_url_str) {
+                    Ok(parsed) => {
+                        match build_notch_window(
+                            app.app_handle(),
+                            WebviewUrl::External(parsed),
+                            !opaque,
+                            &notch_for_setup,
+                        ) {
+                            Ok(()) => {
+                                eprintln!("[notch] window created");
+                                let show_at_start = {
+                                    let g = notch_for_setup
+                                        .inner
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    g.enabled && !g.auto_hide_when_idle
+                                };
+                                if show_at_start && !win_platform::is_foreground_fullscreen() {
+                                    show_notch_window(app.app_handle(), &notch_for_setup, false);
+                                }
+                            }
+                            Err(e) => eprintln!("[notch] window failed: {e}"),
+                        }
+                    }
+                    Err(e) => eprintln!("[notch] URL failed: {e}"),
+                }
+
                 build_ring_tray(app.app_handle());
                 match hotkey_mode() {
                     HotkeyMode::ArgvOnly => eprintln!(
                         "[ring] Wayland session: global hotkey skipped; bind a desktop shortcut to `maos-sovereign-desktop --ring` or use the tray icon"
                     ),
                     HotkeyMode::Register => {
-                        register_ring_hotkey(app.app_handle(), &ring_hotkey_string(&ring.hotkey));
+                        let ring_shortcut =
+                            register_ring_hotkey(app.app_handle(), &ring_hotkey_string(&ring.hotkey));
+                        let composer_shortcut = register_composer_hotkey(
+                            app.app_handle(),
+                            &composer_hotkey_string(&ring.composer_hotkey),
+                            ring_shortcut,
+                        );
+                        if let Some(bindings) = app.try_state::<Mutex<HotkeyBindings>>() {
+                            if let Ok(mut guard) = bindings.lock() {
+                                guard.ring = ring_shortcut;
+                                guard.composer = composer_shortcut;
+                            }
+                        }
                     }
                 }
                 eprintln!("[ring] enabled (hotkey '{}')", ring.hotkey);
@@ -1315,13 +2149,20 @@ fn main() {
             ring_hide,
             ring_expand,
             ring_notify,
-            ring_set_overlay_expanded
+            ring_set_overlay_expanded,
+            code_pick_folder,
+            code_pick_file,
+            notch_set_state,
+            notch_set_config,
+            notch_set_ignore_cursor,
+            notch_toggle_composer
         ])
         .build(tauri::generate_context!())
         .expect("error building MAOS Sovereign desktop shell");
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
+            notch_for_exit.stop_poller();
             if let Ok(mut guard) = child_for_exit.lock() {
                 if let Some(mut child) = guard.take() {
                     let _ = child.kill();
@@ -1970,9 +2811,166 @@ mod tests {
         ] {
             assert!(ring.iter().any(|p| p == kept), "ring.json lost {kept}");
         }
-        assert!(
-            !MAIN_WINDOW_DECORATIONS,
-            "main window must stay frameless (decorations(false))"
+        const {
+            assert!(
+                !MAIN_WINDOW_DECORATIONS,
+                "main window must stay frameless (decorations(false))"
+            );
+        }
+    }
+
+    #[test]
+    fn notch_rect_for_monitor_centers_within_one_px_across_dpi_and_taskbar_sides() {
+        // Test 100%, 125%, 150%, 200% scaling with bottom, top, and left taskbars.
+        let cases = [
+            // (wa_x, wa_y, wa_w, wa_h, scale, tw, th, label)
+            (0, 0, 1920, 1032, 1.0, 240.0, 40.0, "100% bottom taskbar"),
+            (0, 0, 1920, 1032, 1.25, 240.0, 40.0, "125% bottom taskbar"),
+            (0, 0, 1920, 1020, 1.5, 240.0, 40.0, "150% bottom taskbar"),
+            (0, 0, 3840, 2064, 2.0, 240.0, 40.0, "200% bottom taskbar"),
+            (0, 0, 1920, 1032, 1.0, 241.0, 40.0, "100% odd width"),
+            (0, 60, 1920, 1020, 1.25, 420.0, 180.0, "125% top taskbar"),
+            (72, 0, 1848, 1080, 1.25, 420.0, 180.0, "125% left taskbar"),
+            (
+                -1920,
+                48,
+                1920,
+                1032,
+                1.5,
+                320.0,
+                96.0,
+                "150% secondary top taskbar",
+            ),
+        ];
+
+        for (wa_x, wa_y, wa_w, wa_h, scale, tw, th, label) in cases {
+            let r = notch_rect_for_monitor(wa_x, wa_y, wa_w, wa_h, scale, tw, th);
+            let mon_y = wa_y as f64 / scale;
+            assert!(
+                (r.logical_y - (mon_y + 8.0)).abs() < 1e-6,
+                "{label}: expected logical_y={}, got {}",
+                mon_y + 8.0,
+                r.logical_y
+            );
+
+            let phys_w = (r.logical_w * scale).round() as i32;
+            let phys_h = (r.logical_h * scale).round() as i32;
+            let left_gap = r.physical_x - wa_x;
+            let right_gap = (wa_x + wa_w as i32) - (r.physical_x + phys_w);
+            assert!(
+                (left_gap - right_gap).abs() <= 1,
+                "{label}: physical centering off by >1 px (left_gap={left_gap}, right_gap={right_gap}, scale={scale})"
+            );
+            assert!(r.physical_x >= wa_x, "{label}: clips left of work area");
+            assert!(
+                r.physical_x + phys_w <= wa_x + wa_w as i32,
+                "{label}: clips right of work area"
+            );
+            assert!(r.physical_y >= wa_y, "{label}: overlaps top taskbar");
+            assert!(
+                r.physical_y + phys_h <= wa_y + wa_h as i32,
+                "{label}: clips bottom of work area"
+            );
+        }
+    }
+
+    #[test]
+    fn notch_rect_for_monitor_clamps_oversized_target() {
+        let r = notch_rect_for_monitor(0, 40, 800, 560, 1.0, 1200.0, 900.0);
+        assert_eq!(r.logical_w, 800.0);
+        assert_eq!(r.logical_h, 552.0);
+        assert_eq!(r.logical_x, 0.0);
+        assert_eq!(r.logical_y, 48.0);
+        assert_eq!(r.physical_x, 0);
+        assert_eq!(r.physical_y, 48);
+    }
+
+    #[test]
+    fn notch_overlay_url_sets_notch_hash_and_token() {
+        assert_eq!(
+            notch_overlay_url("127.0.0.1:7341", "tok123", false),
+            "http://127.0.0.1:7341/?token=tok123#/notch"
         );
+        assert_eq!(
+            notch_overlay_url("127.0.0.1:7341", "tok123", true),
+            "http://127.0.0.1:7341/?token=tok123&opaque=1#/notch"
+        );
+        assert_eq!(
+            notch_overlay_url("127.0.0.1:7341", "", false),
+            "http://127.0.0.1:7341#/notch"
+        );
+    }
+
+    #[test]
+    fn composer_hotkey_override_and_dispatch_behave_cleanly() {
+        assert_eq!(composer_hotkey_with_override("", None), "Ctrl+Alt+Space");
+        assert_eq!(
+            composer_hotkey_with_override("Ctrl+Shift+N", None),
+            "Ctrl+Shift+N"
+        );
+        assert_eq!(
+            composer_hotkey_with_override("Ctrl+Shift+N", Some("Alt+Space".to_owned())),
+            "Alt+Space"
+        );
+
+        let ring_sc = Shortcut::from_str("Ctrl+Shift+Space").unwrap();
+        let comp_sc = Shortcut::from_str("Ctrl+Alt+Space").unwrap();
+        assert_eq!(
+            classify_hotkey_action(&comp_sc, Some(&ring_sc), Some(&comp_sc)),
+            HotkeyDispatch::ToggleComposer
+        );
+        assert_eq!(
+            classify_hotkey_action(&ring_sc, Some(&ring_sc), Some(&comp_sc)),
+            HotkeyDispatch::ToggleRing
+        );
+    }
+
+    #[test]
+    fn parse_picker_stdout_trims_and_rejects_empty() {
+        assert_eq!(parse_picker_stdout(""), None);
+        assert_eq!(parse_picker_stdout("  \r\n "), None);
+        assert_eq!(
+            parse_picker_stdout("C:\\Users\\Alice\\repo folder\r\n"),
+            Some("C:\\Users\\Alice\\repo folder".to_owned())
+        );
+    }
+
+    #[test]
+    fn picker_and_notch_capabilities_match_contract() {
+        for file in ["default.json", "ring.json"] {
+            let perms = capability_permissions(file);
+            for perm in ["allow-code-pick-folder", "allow-code-pick-file"] {
+                assert!(perms.iter().any(|p| p == perm), "{file} must grant {perm}");
+            }
+        }
+
+        let notch_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join("notch.json");
+        let notch_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&notch_path).expect("read notch.json"))
+                .expect("valid JSON in notch.json");
+        let windows: Vec<&str> = notch_val["windows"]
+            .as_array()
+            .expect("notch windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(windows, vec!["notch", "main"]);
+        let notch_perms = capability_permissions("notch.json");
+        for perm in [
+            "allow-notch-set-state",
+            "allow-notch-set-config",
+            "allow-notch-set-ignore-cursor",
+            "allow-notch-toggle-composer",
+            "allow-ring-hide",
+            "allow-ring-expand",
+            "allow-ring-notify",
+        ] {
+            assert!(
+                notch_perms.iter().any(|p| p == perm),
+                "notch.json must grant {perm}"
+            );
+        }
     }
 }

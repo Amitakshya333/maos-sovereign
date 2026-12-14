@@ -80,10 +80,14 @@ pub struct Brief {
 /// Shortest stable rendering: integers without decimals, else shortest
 /// round-trip (`148.5`, `29`, `-4.2`, `61200`).
 pub fn fmt_num(value: f64) -> String {
-    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
+    if !value.is_finite() {
+        return format!("{value}");
+    }
+    let rounded = (value * 10_000.0).round() / 10_000.0;
+    if rounded.fract() == 0.0 && rounded.abs() < 1e15 {
+        format!("{}", rounded as i64)
     } else {
-        format!("{value}")
+        format!("{rounded}")
     }
 }
 

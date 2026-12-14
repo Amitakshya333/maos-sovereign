@@ -10,6 +10,12 @@ export interface RingDisplayPrefs {
   toolActivity: ToolActivityDisplay;
 }
 
+export interface NotchPrefs {
+  enabled: boolean;
+  monitor: string;
+  autoHideIdle: boolean;
+}
+
 export interface LiveRingStage {
   label: string;
   status: string;
@@ -18,6 +24,9 @@ export interface LiveRingStage {
 const DEV_KEY = 'maos:dev-mode';
 const REASONING_KEY = 'maos:ring:reasoning';
 const TOOL_KEY = 'maos:ring:tool-activity';
+const NOTCH_ENABLED_KEY = 'maos:notch:enabled';
+const NOTCH_MONITOR_KEY = 'maos:notch:monitor';
+const NOTCH_AUTOHIDE_KEY = 'maos:notch:autohide';
 const PREFS_EVENT = 'maos:display-prefs-changed';
 const STAGE_EVENT = 'maos:ring-stage-changed';
 
@@ -50,6 +59,70 @@ export function getDisplayPrefs(): RingDisplayPrefs {
     reasoning: readStr(REASONING_KEY, ['off', 'on'] as const, 'off'),
     toolActivity: readStr(TOOL_KEY, ['off', 'summary', 'full'] as const, 'summary'),
   };
+}
+
+export function getNotchPrefs(): NotchPrefs {
+  let monitor = 'main';
+  try {
+    const raw = localStorage.getItem(NOTCH_MONITOR_KEY);
+    if (raw && raw.trim()) monitor = raw.trim().slice(0, 64);
+  } catch {
+    // ignore
+  }
+  return {
+    enabled: readBool(NOTCH_ENABLED_KEY, true),
+    monitor,
+    autoHideIdle: readBool(NOTCH_AUTOHIDE_KEY, false),
+  };
+}
+
+export function setNotchPrefs(patch: Partial<NotchPrefs>): void {
+  try {
+    if (patch.enabled !== undefined) {
+      localStorage.setItem(NOTCH_ENABLED_KEY, patch.enabled ? '1' : '0');
+    }
+    if (patch.monitor !== undefined) {
+      localStorage.setItem(NOTCH_MONITOR_KEY, patch.monitor);
+    }
+    if (patch.autoHideIdle !== undefined) {
+      localStorage.setItem(NOTCH_AUTOHIDE_KEY, patch.autoHideIdle ? '1' : '0');
+    }
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new CustomEvent(PREFS_EVENT));
+  void notifyNotchConfig();
+}
+
+async function notifyNotchConfig(): Promise<boolean> {
+  try {
+    const w = window as unknown as { __TAURI__?: { core?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } } };
+    const core = w.__TAURI__?.core;
+    if (!core) return false;
+    const prefs = getNotchPrefs();
+    await core.invoke('notch_set_config', {
+      enabled: prefs.enabled,
+      monitorMode: prefs.monitor,
+      autoHideWhenIdle: prefs.autoHideIdle,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function useNotchPrefs(): [NotchPrefs, (patch: Partial<NotchPrefs>) => void] {
+  const [prefs, setPrefs] = useState<NotchPrefs>(() => getNotchPrefs());
+  useEffect(() => {
+    const sync = () => setPrefs(getNotchPrefs());
+    window.addEventListener(PREFS_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(PREFS_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+  return [prefs, setNotchPrefs];
 }
 
 export function setDisplayPrefs(patch: Partial<RingDisplayPrefs>): void {

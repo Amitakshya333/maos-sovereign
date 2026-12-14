@@ -238,6 +238,7 @@ pub fn family_tools(family: &str) -> &'static [&'static str] {
             "rename_files",
             "trash_files",
             "undo_last",
+            "read_document",
         ],
         "email" => &[
             "email_search",

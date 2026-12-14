@@ -3038,6 +3038,18 @@ button.sov-check-row:hover {
   .form-row-responsive .input {
     min-width: 180px;
   }
+  .segmented-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    overflow-x: visible;
+    gap: var(--space-4);
+  }
+  .seg-tab-btn {
+    flex: 1 1 auto;
+    text-align: center;
+    white-space: normal;
+  }
 }
 
 

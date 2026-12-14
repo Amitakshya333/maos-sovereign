@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "notch",
+  "description": "Notch floating window and main window notch control permissions",
+  "windows": ["notch", "main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "allow-notch-set-state",
+    "allow-notch-set-config",
+    "allow-notch-set-ignore-cursor",
+    "allow-notch-toggle-composer",
+    "allow-ring-hide",
+    "allow-ring-expand",
+    "allow-ring-notify"
+  ]
+}

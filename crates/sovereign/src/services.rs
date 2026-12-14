@@ -527,8 +527,17 @@ impl CompanyVaultBackend for DaemonCompanyVault {
             return Ok(None);
         }
         let vc = vault_caller_from_agent(caller);
-        let Some(row) = vault.get_note_as(&vc, clean)? else {
-            return Ok(None);
+        let row = match vault.get_note_as(&vc, clean)? {
+            Some(r) => r,
+            None => {
+                let Some(resolved) = vault.resolve_wikilink_as(&vc, None, clean)? else {
+                    return Ok(None);
+                };
+                let Some(r) = vault.get_note_as(&vc, &resolved)? else {
+                    return Ok(None);
+                };
+                r
+            }
         };
         let canon_root = std::fs::canonicalize(notes_dir).map_err(|e| {
             SovereignError::Io(format!("vault notes_dir unavailable: {e}"))

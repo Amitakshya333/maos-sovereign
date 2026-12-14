@@ -39,6 +39,10 @@ export interface CompanyVaultViewProps {
 }
 
 function cleanBacklinkSnippet(raw: string): string {
+  // R2-P7-07: keep identifier underscores literally visible.
+  // The old strip set nuked snake_case (metrics/item_count_n -> metrics/itemcountn).
+  // MarkdownText already guards snake_case (boundary-safe _..._ + code spans), so
+  // only strip *, `, ~ emphasis markers and leave _ alone.
   return raw
     .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
     .replace(/\[\[([^\]]+)\]\]/g, '$1')
@@ -46,7 +50,7 @@ function cleanBacklinkSnippet(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/(^|\s)#{1,6}\s+/g, '$1')
     .replace(/(^|\s)[-*+]\s+/g, '$1')
-    .replace(/[*_`~]+/g, '')
+    .replace(/[*`~]+/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -70,6 +74,70 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 function stripYamlFrontmatter(md: string): string {
   const m = /^---\r?\n[\s\S]*?\r?\n---\r?\n*/.exec(md);
   return m ? md.slice(m[0].length) : md;
+}
+
+// R2-P7-01: server-provided wikilink resolution (local helper type, no ringTypes change).
+// Backend GET /api/vault/note returns `links` plus optional `resolved_links`.
+// Resolved  -> keep [[target|label]] so openNote(target) never 404s.
+// Unresolved (resolved === false) -> plain-text label, never a clickable 404 link.
+type VaultNoteWithResolved = VaultNoteResponse & {
+  resolved_links?: Array<{ raw: string; target: string | null; resolved: boolean }>;
+};
+
+function basenameOf(p: string): string {
+  const clean = p.trim().replace(/^\.\//, '');
+  const parts = clean.split('/');
+  return parts[parts.length - 1] ?? clean;
+}
+
+function normalizeWikiRaw(raw: string): string {
+  return raw.trim().replace(/^\.\//, '');
+}
+
+function applyResolvedWikilinks(md: string, note: VaultNoteWithResolved): string {
+  const resolved = Array.isArray(note.resolved_links) ? note.resolved_links : null;
+  const links = Array.isArray(note.links) ? note.links : [];
+  const scopePrefix = (note.scope || '').trim();
+
+  const findInLinks = (rawPath: string): string | null => {
+    const withMd = rawPath.endsWith('.md') ? rawPath : `${rawPath}.md`;
+    const candidates = new Set<string>([
+      rawPath,
+      withMd,
+      ...(scopePrefix ? [`${scopePrefix}/${rawPath}`, `${scopePrefix}/${withMd}`] : []),
+    ]);
+    for (const l of links) {
+      if (candidates.has(l)) return l;
+      if (l.endsWith(`/${withMd}`)) return l;
+    }
+    return null;
+  };
+
+  return md.replace(
+    /\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]/g,
+    (full: string, rawPart: string, aliasPart?: string) => {
+      const rawPath = normalizeWikiRaw(String(rawPart ?? ''));
+      if (!rawPath) return full;
+      const label =
+        (aliasPart ?? '').trim() || basenameOf(rawPath).replace(/\.md$/, '') || rawPath;
+
+      if (resolved) {
+        const hit = resolved.find(
+          (r) =>
+            normalizeWikiRaw(r.raw) === rawPath ||
+            (r.target !== null && (r.target === rawPath || r.target === `${rawPath}.md`)),
+        );
+        if (hit) {
+          if (hit.resolved && hit.target) return `[[${hit.target}|${label}]]`;
+          return label;
+        }
+      }
+
+      const fallback = findInLinks(rawPath);
+      if (fallback) return `[[${fallback}|${label}]]`;
+      return full;
+    },
+  );
 }
 
 function formatGraphNodeLabel(node: VaultGraphNode, maxChars = 22): string {
@@ -658,6 +726,18 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
     activeNote?.path.split('/').pop() ||
     'Note';
 
+  // R2-P7-01: rewrite [[wikilinks]] against server resolution before render.
+  const resolvedNoteText = useMemo(
+    () =>
+      activeNote
+        ? applyResolvedWikilinks(
+            stripYamlFrontmatter(activeNote.content_md),
+            activeNote as VaultNoteWithResolved,
+          )
+        : '',
+    [activeNote],
+  );
+
   return (
     <div className="cw-vault-shell" data-testid="company-vault-view">
       {/* Left Sidebar: Scopes, File Tree, Daily Notes Calendar, Tags, KB Search */}
@@ -908,7 +988,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
             </div>
             <div className="cw-vault-md">
               <MarkdownText
-                text={stripYamlFrontmatter(activeNote.content_md)}
+                text={resolvedNoteText}
                 onWikiLink={(targetPath) => void openNote(targetPath)}
               />
             </div>

@@ -10,7 +10,7 @@ import { useSession } from '../api/sessionStore';
 import type { StoredChatMessage } from '../api/sessionStore';
 import { BrandMark } from '../components/BrandMark';
 import { ComposerModelControls } from '../components/ComposerModelControls';
-import { ChatIcon, SidebarIcon } from '../components/icons';
+import { ChatIcon, ChevronDownIcon, SidebarIcon } from '../components/icons';
 import { usePinnedScroll } from '../hooks/usePinnedScroll';
 import { useModelSelector } from '../ring/useModelSelector';
 import type { ArtifactItem, ChatSessionDetail, ChatSessionSummary } from '../types';
@@ -607,7 +607,22 @@ export const ChatView: React.FC = () => {
                 />;
               })}
             </div>
-            {!isPinned && messages.length > 0 && <button type="button" className="p5-chat-jump" onClick={jumpToBottom} data-testid="chat-jump-latest">Jump to latest</button>}
+            {!isPinned && messages.length > 0 && (
+              <div className="p5-chat-jump-wrap" role="status" aria-label="More messages below">
+                <button
+                  type="button"
+                  className="p5-chat-jump"
+                  onClick={jumpToBottom}
+                  data-testid="chat-jump-latest"
+                  aria-label="Jump to latest messages"
+                >
+                  <span aria-hidden="true" className="p5-chat-jump-icon">
+                    <ChevronDownIcon size={13} />
+                  </span>
+                  <span>Jump to latest</span>
+                </button>
+              </div>
+            )}
             <div className="p5-chat-live" aria-live="polite" role="status">{politeStatus}</div>
             <div className="p5-chat-live assertive" aria-live="assertive">{approvalAnnouncement}</div>
 

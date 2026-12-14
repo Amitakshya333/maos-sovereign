@@ -16,6 +16,15 @@ interface HeaderProps {
   onToggleDrawer: () => void;
 }
 
+function isTauriDesktopShell(): boolean {
+  try {
+    const w = window as unknown as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown };
+    return Boolean(w.__TAURI__ || w.__TAURI_INTERNALS__);
+  } catch {
+    return false;
+  }
+}
+
 export const Header: React.FC<HeaderProps> = ({
   activeView,
   onSelectView,
@@ -130,15 +139,17 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="cw-topbar-center" data-tauri-drag-region="false">
-        <FloatingIsland
-          workingCoworker={island.workingCoworker}
-          needsYouCount={island.needsYouCount}
-          routineUpdates={island.routineUpdates}
-          onActivate={() => {
-            onSelectView('ring');
-            requestActivateIsland(island.workingCoworker?.id);
-          }}
-        />
+        {!isTauriDesktopShell() && (
+          <FloatingIsland
+            workingCoworker={island.workingCoworker}
+            needsYouCount={island.needsYouCount}
+            routineUpdates={island.routineUpdates}
+            onActivate={() => {
+              onSelectView('ring');
+              requestActivateIsland(island.workingCoworker?.id);
+            }}
+          />
+        )}
         <button
           type="button"
           className="quick-switcher-chip"

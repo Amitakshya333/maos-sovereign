@@ -224,3 +224,77 @@ fn calendar_lists_daily_notes_per_month() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn obsidian_wikilink_resolves_same_scope_unique_vault_wide_and_unresolved() {
+    let root = fresh_dir("obsidian_wikilinks");
+    let (db, _audit) = open_db_audit(&root);
+    let caller = admin();
+
+    let ops = sovereign_vault::DocAccess::new("operations", Vec::new(), "internal").unwrap();
+    let fin = sovereign_vault::DocAccess::new("finance", Vec::new(), "internal").unwrap();
+    let hr = sovereign_vault::DocAccess::new("hr", Vec::new(), "internal").unwrap();
+
+    for (path, title, kind, access) in [
+        ("operations/daily/2026-11-15.md", "Daily", "daily", &ops),
+        ("operations/entities/M-101.md", "M-101", "entity", &ops),
+        ("operations/shared.md", "Ops Shared", "index", &ops),
+        ("finance/shared.md", "Finance Shared", "index", &fin),
+        ("finance/index.md", "Finance", "index", &fin),
+        ("hr/index.md", "HR", "index", &hr),
+    ] {
+        db.insert_note(
+            &caller,
+            &sovereign_vault::NewNote {
+                path: path.into(),
+                title: title.into(),
+                note_kind: kind.into(),
+                date: None,
+                sha256: "0".repeat(64),
+                tags: vec![],
+                anomaly_count: 0,
+            },
+            access,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        db.resolve_wikilink_as(&caller, Some("operations/daily/2026-11-15.md"), "entities/M-101")
+            .unwrap()
+            .as_deref(),
+        Some("operations/entities/M-101.md")
+    );
+    assert_eq!(
+        db.resolve_wikilink_as(&caller, Some("finance/index.md"), "entities/M-101")
+            .unwrap()
+            .as_deref(),
+        Some("operations/entities/M-101.md")
+    );
+    assert_eq!(
+        db.resolve_wikilink_as(&caller, Some("hr/index.md"), "shared").unwrap(),
+        None
+    );
+    assert_eq!(
+        db.resolve_wikilink_as(&caller, Some("operations/daily/2026-11-15.md"), "entities/NOPE")
+            .unwrap(),
+        None
+    );
+    db.sync_note_markdown_links(
+        &caller,
+        "operations/daily/2026-11-15.md",
+        "See [[entities/M-101]] and [[does_not_exist]].",
+        &[],
+    )
+    .unwrap();
+    let stored = note_links_as(&db, &caller, "operations/daily/2026-11-15.md").unwrap();
+    assert_eq!(stored, vec!["operations/entities/M-101.md".to_owned()]);
+    assert!(
+        note_backlinks_as(&db, &caller, "operations/entities/M-101.md")
+            .unwrap()
+            .iter()
+            .any(|(src, _)| src == "operations/daily/2026-11-15.md")
+    );
+    assert_eq!(sovereign_vault::fmt_num(82.55000000000001), "82.55");
+    let _ = std::fs::remove_dir_all(&root);
+}

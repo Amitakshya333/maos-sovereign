@@ -337,6 +337,14 @@ pub struct LinkRow {
     pub kind: String,
 }
 
+/// Resolution result for an inline `[[wikilink]]` token inside a note body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedWikilink {
+    pub raw: String,
+    pub target: Option<String>,
+    pub resolved: bool,
+}
+
 /// One registered source row.
 #[derive(Debug, Clone)]
 pub struct SourceRow {
@@ -1268,6 +1276,102 @@ impl VaultDb {
             .map_err(sqlite_err)?;
         rows.collect::<std::result::Result<Vec<String>, _>>()
             .map_err(sqlite_err)
+    }
+
+    /// Resolve one Obsidian-style `[[wikilink]]` target within caller visibility:
+    /// exact path first, then source note scope, then a unique vault-wide match;
+    /// returns `None` when missing or ambiguous across multiple scopes.
+    pub fn resolve_wikilink_as(
+        &self,
+        caller: &Caller,
+        from_note_path: Option<&str>,
+        raw_target: &str,
+    ) -> Result<Option<String>> {
+        let Some((cand, cand_md)) = normalize_wikilink_candidate(raw_target) else {
+            return Ok(None);
+        };
+        let visible = self.list_notes_as(caller, None)?;
+        let visible_paths: Vec<String> = visible.iter().map(|r| r.path.clone()).collect();
+        let source_scope = from_note_path.and_then(|from| {
+            visible
+                .iter()
+                .find(|r| r.path == from.trim())
+                .map(|r| r.scope.clone())
+                .or_else(|| {
+                    from.trim()
+                        .split('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+        });
+        Ok(resolve_in_visible_paths(
+            &visible_paths,
+            source_scope.as_deref(),
+            &cand,
+            &cand_md,
+        ))
+    }
+
+    /// Extract and resolve all inline `[[wikilink]]` tokens from a Markdown note body.
+    pub fn resolve_note_wikilinks_as(
+        &self,
+        caller: &Caller,
+        from_note_path: &str,
+        body: &str,
+    ) -> Result<Vec<ResolvedWikilink>> {
+        let raw_links = extract_wikilinks(body);
+        if raw_links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let visible = self.list_notes_as(caller, None)?;
+        let visible_paths: Vec<String> = visible.iter().map(|r| r.path.clone()).collect();
+        let source_scope = visible
+            .iter()
+            .find(|r| r.path == from_note_path.trim())
+            .map(|r| r.scope.clone())
+            .or_else(|| {
+                from_note_path
+                    .trim()
+                    .split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let mut out = Vec::with_capacity(raw_links.len());
+        for raw in raw_links {
+            let target = normalize_wikilink_candidate(&raw).and_then(|(cand, cand_md)| {
+                resolve_in_visible_paths(&visible_paths, source_scope.as_deref(), &cand, &cand_md)
+            });
+            out.push(ResolvedWikilink {
+                resolved: target.is_some(),
+                raw,
+                target,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve all inline `[[wikilink]]` tokens from `body` plus `explicit_dsts` and
+    /// store the canonical resolved destinations in `vault_links`. Unresolved targets are omitted.
+    pub fn sync_note_markdown_links(
+        &self,
+        caller: &Caller,
+        src_path: &str,
+        body: &str,
+        explicit_dsts: &[String],
+    ) -> Result<()> {
+        let mut resolved = self
+            .resolve_note_wikilinks_as(caller, src_path, body)?
+            .into_iter()
+            .filter_map(|r| r.target)
+            .collect::<Vec<_>>();
+        for dst in explicit_dsts {
+            if let Some(target) = self.resolve_wikilink_as(caller, Some(src_path), dst)? {
+                resolved.push(target);
+            }
+        }
+        self.replace_note_links(caller, src_path, &resolved)
     }
 
     /// Backlinks of one note as `(source_path, source_title)` over
@@ -2650,4 +2754,89 @@ fn fts_tokens(query: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
+}
+
+/// Normalize an Obsidian-style `[[wikilink]]` candidate (`[[scope/path|alias#sec]]`)
+/// into `(raw_rel, raw_rel_with_md)`, rejecting empty targets or traversal segments.
+fn normalize_wikilink_candidate(raw_target: &str) -> Option<(String, String)> {
+    let without_alias = raw_target.split('|').next().unwrap_or("");
+    let without_anchor = without_alias.split('#').next().unwrap_or("");
+    let normalized = without_anchor.trim().replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    let cand = trimmed.to_owned();
+    let cand_md = if cand.ends_with(".md") {
+        cand.clone()
+    } else {
+        format!("{cand}.md")
+    };
+    Some((cand, cand_md))
+}
+
+/// Resolve normalized wikilink candidate against caller-visible note paths:
+/// 1) exact path match, 2) same source scope match (exact scoped path, else unique in-scope suffix),
+/// 3) unique vault-wide suffix match; returns `None` when missing or ambiguous.
+fn resolve_in_visible_paths(
+    visible_paths: &[String],
+    source_scope: Option<&str>,
+    cand: &str,
+    cand_md: &str,
+) -> Option<String> {
+    if let Some(hit) = visible_paths
+        .iter()
+        .find(|p| p.as_str() == cand || p.as_str() == cand_md)
+    {
+        return Some(hit.clone());
+    }
+    let suffix = format!("/{cand_md}");
+    if let Some(scope) = source_scope {
+        let scoped = format!("{scope}/{cand_md}");
+        if let Some(hit) = visible_paths.iter().find(|p| p.as_str() == scoped) {
+            return Some(hit.clone());
+        }
+        let scope_prefix = format!("{scope}/");
+        let in_scope: Vec<&String> = visible_paths
+            .iter()
+            .filter(|p| p.starts_with(&scope_prefix) && p.ends_with(&suffix))
+            .collect();
+        if in_scope.len() == 1 {
+            return Some(in_scope[0].clone());
+        }
+    }
+    let matches: Vec<&String> = visible_paths
+        .iter()
+        .filter(|p| p.as_str() == cand_md || p.ends_with(&suffix))
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    }
+}
+
+/// Extract unique inline `[[...]]` tokens in order of first appearance.
+fn extract_wikilinks(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            break;
+        };
+        let inner = &after[..end];
+        if !inner.contains('\n') && !inner.contains('\r') {
+            let trimmed = inner.trim().to_owned();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    out
 }

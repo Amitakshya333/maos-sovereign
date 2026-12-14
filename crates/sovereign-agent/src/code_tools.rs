@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sovereign_llm::ToolDefinition;
 use sovereign_safety::canonical_json;
-use sovereign_sandbox::{run_repo_command, validate_repo_argv};
+use sovereign_sandbox::{normalize_repo_argv, run_repo_command, validate_repo_argv};
 use sovereign_types::{ApprovalRequest, SovereignError, ToolCall};
 use std::collections::HashMap;
 use std::fs;
@@ -191,7 +191,7 @@ pub fn code_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "code_run",
-            "Run one allowed command (cargo check/test/build/clippy, git status/diff/log) in the repo.",
+            "Run one allowed command (cargo check/test/build/clippy/run, git status/diff/log) in the repo. Cannot open browsers or launch live localhost preview URLs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1163,6 +1163,12 @@ async fn exec_code_run(
         argv.push(s.to_owned());
     }
 
+    let raw_argv = argv;
+    let argv = match normalize_repo_argv(&raw_argv) {
+        Ok(normalized) => normalized,
+        Err(err) => return tool_err_json("policy_denied", &err.to_string()),
+    };
+
     // Gate G1: reject outside allowlist BEFORE requesting approval.
     if let Err(err) = validate_repo_argv(&argv) {
         return tool_err_json("policy_denied", &err.to_string());
@@ -1293,26 +1299,38 @@ async fn exec_code_run(
                 "stderr_bytes": stderr_bytes,
                 "outcome": if ok { "ok" } else { "error" },
             }));
+            let timeout_note = if out.timed_out {
+                Some("stopped after 120s (long-running programs: use the terminal)")
+            } else {
+                None
+            };
             let combined_stdout = wrap_evidence(&clip_utf8_bytes(&out.stdout, 12 * 1024));
             let combined_stderr = wrap_evidence(&clip_utf8_bytes(&out.stderr, 12 * 1024));
-            let payload = json!({
+            let mut payload_val = json!({
                 "ok": ok,
                 "exit_code": out.exit_code,
                 "timed_out": out.timed_out,
                 "stdout": combined_stdout,
                 "stderr": combined_stderr,
-            })
-            .to_string();
+            });
+            if let (Some(msg), Some(obj)) = (timeout_note, payload_val.as_object_mut()) {
+                obj.insert("error".to_owned(), json!(msg));
+            }
+            let payload = payload_val.to_string();
             let bytes = payload.len();
             CodeToolResult {
                 ok,
                 output: payload,
-                summary: format!(
-                    "{} -> exit {}{}",
-                    argv.join(" "),
-                    out.exit_code,
-                    if out.timed_out { " (timed out)" } else { "" }
-                ),
+                summary: if let Some(msg) = timeout_note {
+                    format!("{} {msg}", argv.join(" "))
+                } else {
+                    format!(
+                        "{} -> exit {}{}",
+                        argv.join(" "),
+                        out.exit_code,
+                        if out.timed_out { " (timed out)" } else { "" }
+                    )
+                },
                 bytes,
                 cancelled: false,
             }
@@ -1860,5 +1878,109 @@ mod tests {
             fs::read_to_string(repo.join("README.md")).unwrap(),
             "line one\nline two\nQA test\n"
         );
+    }
+
+    #[tokio::test]
+    async fn code_run_maps_bare_check_and_run_gates_approval_and_rejects_browsers() {
+        let tmp = TempDirGuard::new("code_run_bare_mapping");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n").unwrap();
+
+        let approvals = Arc::new(ApprovalHub::new());
+        let audit = TestAudit::new();
+        let cancel = CancelSignal::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut session_reads = SessionReads::new();
+        let mut ctx = CodeToolExecCtx {
+            repo_root: &repo,
+            deny_roots: &[],
+            approvals: &approvals,
+            audit: &audit,
+            cancel: &cancel,
+            tx: &tx,
+            session_id: "s_map",
+            turn_id: "t_map",
+            owner_user_id: None,
+            approval_timeout: Duration::from_secs(5),
+            session_reads: &mut session_reads,
+        };
+
+        // 1. Browser / localhost launch request is rejected up front WITHOUT asking approval.
+        let browser = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "b1".into(),
+                name: "code_run".into(),
+                arguments: json!({ "argv": ["open", "http://localhost:3000"] }),
+            },
+        )
+        .await;
+        assert!(!browser.ok);
+        assert!(
+            browser.output.to_ascii_lowercase().contains("browser")
+                || browser.output.to_ascii_lowercase().contains("localhost"),
+            "expected clear browser/localhost refusal, got: {}",
+            browser.output
+        );
+        assert_eq!(approvals.pending_count(), 0);
+
+        // 2. Bare "check" maps to ["cargo", "check"] and goes through ApprovalHub (deny -> executes nothing).
+        let approvals_bg = Arc::clone(&approvals);
+        let deny_task = tokio::spawn(async move {
+            let mut seen_argvs = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                if let CodeEvent::ApprovalRequired {
+                    approval_id,
+                    preview,
+                    ..
+                } = ev
+                {
+                    seen_argvs.push(preview["argv"].clone());
+                    approvals_bg.resolve(&approval_id, false).unwrap();
+                    if seen_argvs.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            seen_argvs
+        });
+
+        let check_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "c1".into(),
+                name: "code_run".into(),
+                arguments: json!({ "argv": ["check"] }),
+            },
+        )
+        .await;
+        assert!(!check_res.ok);
+        assert!(
+            check_res.output.contains("\"denied\""),
+            "bare check must normalize to cargo check and reach approval hub, got: {}",
+            check_res.output
+        );
+
+        // 3. Bare "run" maps to ["cargo", "run"] and goes through ApprovalHub (deny -> executes nothing).
+        let run_res = execute_code_tool(
+            &mut ctx,
+            &ToolCall {
+                id: "r1".into(),
+                name: "code_run".into(),
+                arguments: json!({ "argv": ["run"] }),
+            },
+        )
+        .await;
+        assert!(!run_res.ok);
+        assert!(
+            run_res.output.contains("\"denied\""),
+            "bare run must normalize to cargo run and reach approval hub, got: {}",
+            run_res.output
+        );
+
+        let seen = deny_task.await.unwrap();
+        assert_eq!(seen[0], json!(["cargo", "check"]));
+        assert_eq!(seen[1], json!(["cargo", "run"]));
     }
 }

@@ -22,7 +22,10 @@ use sovereign_llm::config::{
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as TokioMutex, Notify};
@@ -47,12 +50,19 @@ impl WireCodeEvent {
 struct CodeSessionEntry {
     session_id: String,
     repo_root: PathBuf,
+    pinned_file: Option<String>,
     owner_user_id: String,
     created_at: String,
     state: Arc<TokioMutex<CodeSessionState>>,
     active_turn: Arc<StdMutex<Option<CancelSignal>>>,
+    active_terminal: Arc<StdMutex<Option<ActiveTerminal>>>,
     events: Arc<StdMutex<Vec<WireCodeEvent>>>,
     notify: Arc<Notify>,
+}
+
+struct ActiveTerminal {
+    cancelled: Arc<AtomicBool>,
+    pid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -61,6 +71,14 @@ pub struct CodeSessionStore {
 }
 
 impl CodeSessionStore {
+    pub(crate) fn kill_terminals(&self) {
+        if let Ok(sessions) = self.sessions.lock() {
+            for session in sessions.values() {
+                kill_active_terminal(&session.active_terminal);
+            }
+        }
+    }
+
     fn insert(&self, entry: CodeSessionEntry) -> Arc<CodeSessionEntry> {
         let id = entry.session_id.clone();
         let arc = Arc::new(entry);
@@ -98,6 +116,12 @@ impl CodeSessionStore {
     }
 }
 
+impl Drop for CodeSessionStore {
+    fn drop(&mut self) {
+        self.kill_terminals();
+    }
+}
+
 struct ActiveTurnGuard {
     slot: Arc<StdMutex<Option<CancelSignal>>>,
 }
@@ -118,13 +142,17 @@ pub fn router() -> Router<AppState> {
             get(get_code_sessions).post(post_code_session),
         )
         .route("/code/sessions/{id}/files", get(get_code_session_files))
+        .route("/code/sessions/{id}/file", get(get_code_session_file).put(put_code_session_file))
         .route("/code/sessions/{id}/messages", post(post_code_message))
         .route("/code/sessions/{id}/events", get(get_code_events))
         .route("/code/sessions/{id}/cancel", post(post_code_cancel))
+        .route("/code/sessions/{id}/terminal", post(post_code_terminal))
+        .route("/code/sessions/{id}/terminal/cancel", post(post_code_terminal_cancel))
         .layer(middleware::from_fn(require_code_admin))
 }
 
 async fn require_code_admin(req: Request<Body>, next: Next) -> Response {
+    // shortcut: Code mode is workstation-admin only; add per-user allowed_roots when multi-user Code is requested
     let allowed = req
         .extensions()
         .get::<Caller>()
@@ -156,6 +184,188 @@ fn display_clean_path(path: &std::path::Path) -> String {
     } else {
         raw
     }
+}
+
+fn is_drive_root(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    { path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count() == 0 && path.has_root() }
+    #[cfg(not(windows))]
+    { path == std::path::Path::new("/") }
+}
+
+struct ProtectedCodeRoots {
+    subtree: Vec<PathBuf>,
+    exact: Vec<PathBuf>,
+}
+
+fn protected_code_roots(data_dir: &std::path::Path) -> ProtectedCodeRoots {
+    let mut subtree = vec![data_dir.to_path_buf()];
+    let mut exact = Vec::new();
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "APPDATA"] {
+            if let Some(value) = std::env::var_os(key) {
+                subtree.push(PathBuf::from(value));
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = PathBuf::from(profile);
+            subtree.push(profile.join("AppData\\LocalLow"));
+            exact.push(profile.join("AppData"));
+            exact.push(profile);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            exact.push(PathBuf::from(local));
+        }
+    }
+    ProtectedCodeRoots { subtree, exact }
+}
+
+fn canonical_cmp_path(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_or_under_root(candidate: &std::path::Path, root: &std::path::Path, allow_children: bool) -> bool {
+    let root = canonical_cmp_path(root);
+    if cfg!(windows) {
+        let cand_s = candidate.to_string_lossy().replace('/', "\\");
+        let root_s = root.to_string_lossy().replace('/', "\\");
+        let root_trimmed = root_s.trim_end_matches('\\');
+        if cand_s.trim_end_matches('\\').eq_ignore_ascii_case(root_trimmed) {
+            return true;
+        }
+        if !allow_children {
+            return false;
+        }
+        cand_s
+            .to_lowercase()
+            .starts_with(&format!("{}\\", root_trimmed.to_lowercase()))
+    } else if allow_children {
+        candidate == root || candidate.starts_with(&root)
+    } else {
+        candidate == root
+    }
+}
+
+fn is_protected_code_path(path: &std::path::Path, roots: &ProtectedCodeRoots) -> bool {
+    let candidate = canonical_cmp_path(path);
+    roots
+        .subtree
+        .iter()
+        .any(|root| same_or_under_root(&candidate, root, true))
+        || roots
+            .exact
+            .iter()
+            .any(|root| same_or_under_root(&candidate, root, false))
+}
+
+fn kill_active_terminal(slot: &Arc<StdMutex<Option<ActiveTerminal>>>) {
+    let pid = slot.lock().ok().and_then(|mut active| active.as_mut().map(|a| {
+        a.cancelled.store(true, Ordering::SeqCst);
+        a.pid
+    })).flatten();
+    if let Some(pid) = pid { kill_process_tree(pid); }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+#[cfg(unix)]
+fn kill_process_tree(pid: u32) {
+    let _ = Command::new("kill").args(["-TERM", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+#[cfg(not(any(windows, unix)))]
+fn kill_process_tree(_pid: u32) {}
+
+struct ActiveTerminalGuard { slot: Arc<StdMutex<Option<ActiveTerminal>>> }
+impl Drop for ActiveTerminalGuard {
+    fn drop(&mut self) { if let Ok(mut slot) = self.slot.lock() { *slot = None; } }
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalBody { command: String }
+
+async fn post_code_terminal(
+    State(state): State<AppState>, Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>, Json(body): Json<TerminalBody>,
+) -> Response {
+    if !state.config.code.enabled { return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled"); }
+    let Some(session) = state.code_sessions.get(&session_id) else { return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}")); };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() { return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user"); }
+    let command = body.command.trim().to_owned();
+    if command.is_empty() { return api_error(StatusCode::BAD_REQUEST, "terminal command must not be empty"); }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Ok(mut active) = session.active_terminal.lock() {
+        if active.is_some() { return api_error(StatusCode::CONFLICT, "terminal_busy: a command is already active on this session"); }
+        *active = Some(ActiveTerminal { cancelled: Arc::clone(&cancelled), pid: None });
+    } else { return api_error(StatusCode::INTERNAL_SERVER_ERROR, "terminal mutex poisoned"); }
+    let _guard = ActiveTerminalGuard { slot: Arc::clone(&session.active_terminal) };
+    append_wire_event_data(&session, "terminal_started", json!({ "command": command }));
+    let session_for_run = Arc::clone(&session);
+    let slot = Arc::clone(&session.active_terminal);
+    let cwd = session.repo_root.clone();
+    let command_for_run = command.clone();
+    let run = tokio::task::spawn_blocking(move || run_terminal_command(&command_for_run, &cwd, &session_for_run, &slot, &cancelled)).await;
+    let (exit_code, output, was_cancelled) = match run {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("terminal failed: {err}")),
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("terminal task failed: {err}")),
+    };
+    let _ = state.audit.append(json!({ "kind": "code_terminal", "session_id": session_id, "command": command, "exit_code": exit_code }));
+    append_wire_event_data(&session, "terminal_exited", json!({ "exit_code": exit_code, "cancelled": was_cancelled }));
+    Json(json!({ "ok": exit_code == Some(0), "exit_code": exit_code, "output": output, "cancelled": was_cancelled })).into_response()
+}
+
+fn run_terminal_command(command: &str, cwd: &std::path::Path, session: &CodeSessionEntry, slot: &Arc<StdMutex<Option<ActiveTerminal>>>, cancelled: &Arc<AtomicBool>) -> std::io::Result<(Option<i32>, String, bool)> {
+    // shortcut: line-mode only, move to a PTY crate if interactive programs are needed
+    let mut cmd = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/C", command]); c } else { let mut c = Command::new("sh"); c.args(["-c", command]); c };
+    cmd.current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)] { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    if let Ok(mut active) = slot.lock() { if let Some(a) = active.as_mut() { a.pid = Some(pid); } }
+    if cancelled.load(Ordering::SeqCst) { kill_process_tree(pid); }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(pipe) = child.stdout.take() { forward_terminal_pipe(pipe, "stdout", tx.clone()); }
+    if let Some(pipe) = child.stderr.take() { forward_terminal_pipe(pipe, "stderr", tx.clone()); }
+    drop(tx);
+    let mut status = None;
+    let mut combined = String::new();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok((label, chunk)) => {
+                combined.push_str(&chunk);
+                append_wire_event_data(session, "terminal_output", json!({ "stream": label, "text": chunk }));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if status.is_none() { status = child.try_wait()?; }
+            }
+        }
+    }
+    let status = match status { Some(status) => status, None => child.wait()? };
+    Ok((status.code(), combined, cancelled.load(Ordering::SeqCst)))
+}
+
+fn forward_terminal_pipe<R: Read + Send + 'static>(mut pipe: R, label: &'static str, tx: std::sync::mpsc::Sender<(&'static str, String)>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 { break; }
+            if tx.send((label, String::from_utf8_lossy(&buf[..n]).into_owned())).is_err() { break; }
+        }
+    });
+}
+
+async fn post_code_terminal_cancel(State(state): State<AppState>, Extension(caller): Extension<Caller>, AxumPath(session_id): AxumPath<String>) -> Response {
+    let Some(session) = state.code_sessions.get(&session_id) else { return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}")); };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() { return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user"); }
+    let active = session.active_terminal.lock().map(|g| g.is_some()).unwrap_or(false);
+    if active { kill_active_terminal(&session.active_terminal); }
+    Json(json!({ "cancelled": active })).into_response()
 }
 
 async fn get_code_config(State(state): State<AppState>) -> Response {
@@ -222,23 +432,51 @@ async fn post_code_session(
     let ws_root = state.config.workspace_root.clone();
     let cfg_root = state.config.code.repo_root.clone();
     let deny_roots = state.tool_deps.deny_roots.clone();
+    let data_dir = state.config.data_dir.clone();
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let candidate_raw = match requested_root {
-            Some(req) => req,
-            None => match cfg_root {
-                Some(ref r) => r.to_string_lossy().into_owned(),
-                None => ".".to_owned(),
-            },
+        let missing_relative_escape = requested_root.as_deref().is_some_and(|raw| {
+            let path = std::path::Path::new(raw);
+            path.is_relative() && path.components().any(|component| component == std::path::Component::ParentDir)
+        });
+        let candidate = requested_root.map(PathBuf::from).unwrap_or_else(|| {
+            cfg_root.unwrap_or_else(|| ws_root.join("maos-workspace"))
+        });
+        let candidate = if candidate.is_absolute() { candidate } else { ws_root.join(candidate) };
+        let protected = protected_code_roots(&data_dir);
+        if is_drive_root(&candidate) || is_protected_code_path(&candidate, &protected) {
+            return Err(sovereign_types::SovereignError::PolicyDenied("refusing protected system or MAOS data directory".into()));
+        }
+        let metadata = std::fs::symlink_metadata(&candidate).map_err(|e| {
+            if missing_relative_escape && e.kind() == std::io::ErrorKind::NotFound {
+                return sovereign_types::SovereignError::PolicyDenied("relative workspace escapes the selected root".into());
+            }
+            sovereign_types::SovereignError::InvalidInput(format!("cannot access workspace '{}': {e}", candidate.display()))
+        })?;
+        let (resolved_dir, pinned_file) = if metadata.is_file() {
+            let parent = candidate.parent().ok_or_else(|| sovereign_types::SovereignError::InvalidInput("picked file has no parent directory".into()))?;
+            let name = candidate.file_name().ok_or_else(|| sovereign_types::SovereignError::InvalidInput("picked file has no filename".into()))?;
+            let parent = std::fs::canonicalize(parent).map_err(|e| sovereign_types::SovereignError::InvalidInput(format!("cannot access file parent: {e}")))?;
+            let _ = sovereign_agent::resolve_confined_read_with_deny(&parent, &deny_roots, &name.to_string_lossy())?;
+            (parent, Some(name.to_string_lossy().into_owned()))
+        } else {
+            let parent = candidate.parent().ok_or_else(|| sovereign_types::SovereignError::InvalidInput("picked folder has no parent directory".into()))?;
+            let name = candidate.file_name().ok_or_else(|| sovereign_types::SovereignError::InvalidInput("picked folder has no name".into()))?;
+            let parent = std::fs::canonicalize(parent).map_err(|e| sovereign_types::SovereignError::InvalidInput(format!("cannot access folder parent: {e}")))?;
+            let dir = resolve_confined_dir_with_deny(&parent, &deny_roots, &name.to_string_lossy())?;
+            (dir, None)
         };
-        let resolved_dir = resolve_confined_dir_with_deny(&ws_root, &deny_roots, &candidate_raw)?;
+        if is_protected_code_path(&resolved_dir, &protected) || pinned_file.as_ref().is_some_and(|f| is_protected_code_path(&resolved_dir.join(f), &protected)) {
+            return Err(sovereign_types::SovereignError::PolicyDenied("refusing protected system or MAOS data directory".into()));
+        }
         let effective_deny = effective_deny_roots(&resolved_dir, &deny_roots);
-        resolve_confined_dir_with_deny(&resolved_dir, &effective_deny, ".")
+        let resolved_dir = resolve_confined_dir_with_deny(&resolved_dir, &effective_deny, ".")?;
+        Ok::<_, sovereign_types::SovereignError>((resolved_dir, pinned_file))
     })
     .await;
 
-    let repo_root = match resolved {
-        Ok(Ok(dir)) => dir,
+    let (repo_root, pinned_file) = match resolved {
+        Ok(Ok(result)) => result,
         Ok(Err(err)) => {
             let status = match err {
                 sovereign_types::SovereignError::PolicyDenied(_) => StatusCode::FORBIDDEN,
@@ -260,10 +498,12 @@ async fn post_code_session(
     state.code_sessions.insert(CodeSessionEntry {
         session_id: session_id.clone(),
         repo_root,
+        pinned_file: pinned_file.clone(),
         owner_user_id: caller.user_id,
         created_at: created_at.clone(),
         state: Arc::new(TokioMutex::new(CodeSessionState::default())),
         active_turn: Arc::new(StdMutex::new(None)),
+        active_terminal: Arc::new(StdMutex::new(None)),
         events: Arc::new(StdMutex::new(Vec::new())),
         notify: Arc::new(Notify::new()),
     });
@@ -271,6 +511,7 @@ async fn post_code_session(
     Json(json!({
         "session_id": session_id,
         "repo_root": repo_display,
+        "pinned_file": pinned_file,
         "created_at": created_at,
     }))
     .into_response()
@@ -292,6 +533,7 @@ async fn get_code_sessions(
             json!({
                 "session_id": s.session_id,
                 "repo_root": display_clean_path(&s.repo_root),
+                "pinned_file": s.pinned_file,
                 "created_at": s.created_at,
                 "active": active,
             })
@@ -371,6 +613,79 @@ async fn get_code_session_files(
         "truncated": listed.truncated,
     }))
     .into_response()
+}
+
+const CODE_EDITOR_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+async fn get_code_session_file(
+    State(state): State<AppState>, Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>, Query(query): Query<CodeFilesQuery>,
+) -> Response {
+    if !state.config.code.enabled { return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled"); }
+    let Some(path) = query.path.as_deref().filter(|p| !p.trim().is_empty()) else {
+        return api_error(StatusCode::BAD_REQUEST, "file path is required");
+    };
+    let Some(session) = state.code_sessions.get(&session_id) else { return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}")); };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() { return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user"); }
+    let deny = effective_deny_roots(&session.repo_root, &state.tool_deps.deny_roots);
+    let file = match sovereign_agent::resolve_confined_read_with_deny(&session.repo_root, &deny, path) {
+        Ok(path) => path,
+        Err(err) => return api_error(if matches!(err, sovereign_types::SovereignError::PolicyDenied(_)) { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST }, err.to_string()),
+    };
+    let source = match std::fs::File::open(file) { Ok(file) => file, Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("cannot read file: {err}")) };
+    match source.metadata() { Ok(meta) if meta.len() > CODE_EDITOR_MAX_BYTES as u64 => return api_error(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 2 MB editor limit"), Ok(_) => {}, Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("cannot stat file: {err}")) }
+    let mut bytes = Vec::new();
+    if let Err(err) = source.take((CODE_EDITOR_MAX_BYTES + 1) as u64).read_to_end(&mut bytes) { return api_error(StatusCode::BAD_REQUEST, format!("cannot read file: {err}")); }
+    if bytes.len() > CODE_EDITOR_MAX_BYTES { return api_error(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 2 MB editor limit"); }
+    let content = match String::from_utf8(bytes.clone()) { Ok(text) if !bytes.contains(&0) => text, _ => return api_error(StatusCode::UNPROCESSABLE_ENTITY, "file is binary or not valid UTF-8") };
+    Json(json!({ "path": path, "content": content, "sha256": sovereign_agent::code_tools::sha256_hex(&bytes), "size": bytes.len() })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveCodeFileBody { path: String, content: String, base_sha256: Option<String> }
+
+async fn put_code_session_file(
+    State(state): State<AppState>, Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>, Json(body): Json<SaveCodeFileBody>,
+) -> Response {
+    if !state.config.code.enabled { return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled"); }
+    let Some(session) = state.code_sessions.get(&session_id) else { return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}")); };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() { return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user"); }
+    let bytes = body.content.as_bytes();
+    if bytes.len() > CODE_EDITOR_MAX_BYTES { return api_error(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 2 MB editor limit"); }
+    if bytes.contains(&0) { return api_error(StatusCode::UNPROCESSABLE_ENTITY, "binary file content is not supported"); }
+    let active_turn = match session.active_turn.lock() {
+        Ok(guard) if guard.is_none() => guard,
+        Ok(_) => return api_error(StatusCode::CONFLICT, "turn_active: cannot save while a Code turn is active"),
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "active turn mutex poisoned"),
+    };
+    let deny = effective_deny_roots(&session.repo_root, &state.tool_deps.deny_roots);
+    let target = match sovereign_agent::resolve_confined_write_with_deny(&session.repo_root, &deny, &body.path) {
+        Ok(path) => path,
+        Err(err) => return api_error(if matches!(err, sovereign_types::SovereignError::PolicyDenied(_)) { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST }, err.to_string()),
+    };
+    let current = match std::fs::read(&target) {
+        Ok(current) => Some(sovereign_agent::code_tools::sha256_hex(&current)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("cannot read current file: {err}")),
+    };
+    if current != body.base_sha256 { return api_error(StatusCode::CONFLICT, "file changed on disk"); }
+    // shortcut: editor saves use atomic replacement; undo needs the code_edit journal and is separate.
+    let tmp = target.with_extension(format!("{}.{}.tmp", target.extension().and_then(|s| s.to_str()).unwrap_or("file"), Uuid::new_v4().simple()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("atomic file save failed: {err}"));
+    }
+    let sha_after = sovereign_agent::code_tools::sha256_hex(bytes);
+    let _ = state.audit.append(json!({ "kind": "code_editor_save", "path": body.path, "sha_before": current, "sha_after": sha_after }));
+    drop(active_turn);
+    Json(json!({ "ok": true, "path": body.path, "sha256": sha_after, "size": bytes.len() })).into_response()
 }
 
 #[derive(Debug, Deserialize)]

@@ -6,7 +6,7 @@ use crate::ring::persona::{
     build_cache_stable_system_prompt, RoleTemplateGlossary, RING_SHARED_SYSTEM_PREFIX,
 };
 use crate::ring::recipe::{Recipe, RecipeStepDef, SlotDef};
-use crate::ring::tools::{find_tool, validate_folder_vpath, SchemaCtx};
+use crate::ring::tools::{extract_artifact_or_doc_ref, find_tool, validate_folder_vpath, SchemaCtx};
 use crate::ring::types::{
     AgentFinding, AgentReport, FileRef, RingBotPersona, RingError, RingResult, VPath,
 };
@@ -1057,10 +1057,14 @@ fn validate_args_response(
         "read_document" | "extract_table" => {
             if let Some(file_s) = obj.get("file").and_then(|v| v.as_str()) {
                 reject_angle_placeholder("file", file_s)?;
-                if FileRef::is_handle_str(file_s) {
-                    check_handle(file_s)?;
-                } else {
-                    VPath::parse_syntax(file_s)?;
+                let extracted = extract_artifact_or_doc_ref(file_s);
+                let normalized = extracted.as_deref().unwrap_or(file_s);
+                if FileRef::is_handle_str(normalized) {
+                    check_handle(normalized)?;
+                } else if !normalized.starts_with("artifact:/")
+                    && !normalized.starts_with("artifacts:/")
+                {
+                    VPath::parse_syntax(normalized)?;
                 }
             }
         }

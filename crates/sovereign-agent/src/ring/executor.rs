@@ -51,9 +51,9 @@ use crate::ring::router::{
 };
 use crate::ring::store::RingStore;
 use crate::ring::tools::{
-    apply_with_artifacts, find_tool, preview, preview_with_extra, preview_with_extract,
-    recheck_and_prepare_edited_draft, DocToolCtx, ExtractRunCtx, MailToolCtx, PreparedAction,
-    PreviewOutcome, RunControlKind, SchemaCtx, ToolRunCtx,
+    apply_with_artifacts, extract_artifact_or_doc_ref, find_tool, preview, preview_with_extra,
+    preview_with_extract, recheck_and_prepare_edited_draft, DocToolCtx, ExtractRunCtx, MailToolCtx,
+    PreparedAction, PreviewOutcome, RunControlKind, SchemaCtx, ToolRunCtx,
 };
 use crate::ring::types::{
     generate_prefixed_id, now_utc_rfc3339, AgentReport, AgentReportError, ApprovalId, AutoApprove,
@@ -132,12 +132,132 @@ struct NativeLoopState {
     previous_call: Option<(String, String)>,
     pending_call_id: Option<String>,
     last_failure: Option<String>,
+    locator_nudge_used: bool,
+    executed_tools: Vec<String>,
+    last_locator_file: Option<String>,
 }
 
 enum NativeLoopTurn {
     Tool(ToolCall),
     Prose(String),
     Stop(String),
+}
+
+fn first_locator_path(output: &Value) -> Option<String> {
+    let arr = output
+        .get("files")
+        .or_else(|| output.get("entries"))
+        .and_then(Value::as_array)?;
+    arr.first().and_then(|item| {
+        item.get("path")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+fn prompt_wants_content_answer(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "summarize",
+        "summarise",
+        "summary",
+        "explain",
+        "analy",
+        "answer",
+        "read",
+        "extract",
+        "bullet",
+        "tell me",
+        "what is",
+        "what's",
+        "how many",
+        "how much",
+        "break down",
+        "overview",
+        "key points",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn prompt_asks_for_directory_listing(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("what files")
+        || lower.contains("files are there")
+        || (lower.contains("list ") && lower.contains(" instead"))
+}
+
+fn needs_locator_read_nudge(prompt: &str, native: &NativeLoopState) -> Option<String> {
+    if native.locator_nudge_used
+        || prompt_asks_for_directory_listing(prompt)
+        || !prompt_wants_content_answer(prompt)
+    {
+        return None;
+    }
+    let last_is_locator = native
+        .executed_tools
+        .last()
+        .is_some_and(|t| matches!(t.as_str(), "search_files" | "list_dir"));
+    let already_read_content = native.executed_tools.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "read_document" | "read_email" | "read_note" | "kb_search" | "search_documents"
+        )
+    });
+    if !last_is_locator || already_read_content {
+        return None;
+    }
+    let target = native
+        .last_locator_file
+        .as_deref()
+        .unwrap_or("the matching file");
+    Some(format!(
+        "You found {target}. Now read it with read_document and answer the user's request."
+    ))
+}
+
+/// Phase 4 S2 deterministic zero-LLM summary applies to action tasks (move/copy/create/send)
+/// and already-synthesized delegated reports; content reads and explain/summarize prompts must
+/// synthesize via `call_verified_prose`.
+fn should_use_deterministic_loop_summary(
+    prompt: &str,
+    plan: &Plan,
+    _state: &RunState,
+    needs_prose: bool,
+) -> bool {
+    if !needs_prose {
+        return true;
+    }
+    let has_delegation_only =
+        !plan.steps.is_empty() && plan.steps.iter().all(|s| s.tool == "ask_agent");
+    if has_delegation_only {
+        return true;
+    }
+    let has_action_step = plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.effect, Effect::LocalWrite | Effect::Send));
+    if has_action_step && !prompt_wants_content_answer(prompt) {
+        return true;
+    }
+    let has_content_read_step = plan.steps.iter().any(|s| {
+        matches!(
+            s.tool.as_str(),
+            "read_document"
+                | "read_email"
+                | "read_note"
+                | "kb_search"
+                | "search_documents"
+                | "search_emails"
+                | "search_files"
+                | "list_dir"
+        )
+    });
+    if has_content_read_step || prompt_wants_content_answer(prompt) {
+        return false;
+    }
+    has_action_step
 }
 
 fn sanitize_native_loop_schema(value: &mut Value) {
@@ -2487,6 +2607,14 @@ impl RingRuntime {
             json!({ "ok": false, "error": message })
         };
         self.emit_persisted(run_id, "tool_result", event)?;
+        if ok {
+            native.executed_tools.push(tool_name.to_owned());
+            if matches!(tool_name, "search_files" | "list_dir") {
+                if let Some(found) = first_locator_path(&output) {
+                    native.last_locator_file = Some(found);
+                }
+            }
+        }
         native.messages.push(ChatMessage {
             role: ChatRole::Tool,
             content: result_message.to_string(),
@@ -3782,6 +3910,12 @@ impl RingRuntime {
                 if let Some(native) = native_loop.as_mut() {
                     match self.native_loop_turn(run_id, native, &mut state).await? {
                         NativeLoopTurn::Prose(text) => {
+                            if let Some(nudge) = needs_locator_read_nudge(&req.prompt, native) {
+                                native.locator_nudge_used = true;
+                                native.messages.push(ChatMessage::new(ChatRole::Assistant, text));
+                                native.messages.push(ChatMessage::new(ChatRole::User, nudge));
+                                continue;
+                            }
                             return self
                                 .finish_native_loop_prose(
                                     run_id,
@@ -8118,7 +8252,9 @@ impl RingRuntime {
         if !needs_prose && !rendered_finishes.is_empty() {
             return Ok(rendered_finishes.join(" "));
         }
-        if self.config.executor == RingExecutorMode::Loop {
+        if self.config.executor == RingExecutorMode::Loop
+            && should_use_deterministic_loop_summary(&req.prompt, plan, state, needs_prose)
+        {
             return Ok(format_deterministic_completed_summary(
                 &rendered_finishes,
                 plan,
@@ -8239,6 +8375,9 @@ impl RingRuntime {
             previous_call: None,
             pending_call_id: None,
             last_failure: None,
+            locator_nudge_used: false,
+            executed_tools: Vec::new(),
+            last_locator_file: None,
         }
     }
 
@@ -9196,7 +9335,10 @@ impl RingRuntime {
                     }
                 }
             } else {
-                for inp in inputs {
+                for raw_inp in inputs {
+                    let extracted_inp = extract_artifact_or_doc_ref(raw_inp);
+                    let inp_owned = extracted_inp.unwrap_or_else(|| raw_inp.clone());
+                    let inp = &inp_owned;
                     if let Some(rec) = parent_schema_ctx.handles.get(inp).or_else(|| {
                         let norm = inp
                             .strip_prefix("artifacts:/")
@@ -9245,13 +9387,10 @@ impl RingRuntime {
                         }
                         child_schema_ctx.handles.insert(rec.h.clone(), rec);
                     } else if let Some(art_id) = inp.strip_prefix("artifact:/") {
-                        // Fix2/P2: produced artifacts hand off via the registry,
-                        // never via Roots (which reserves `artifact` and would
-                        // reject it). Unknown or out-of-run ids fail loudly.
                         let art_id = art_id.trim();
                         if art_id.is_empty() {
                             return Err(RingError::invalid_input(format!(
-                                "invalid child input '{inp}'"
+                                "invalid child input '{raw_inp}'"
                             )));
                         }
                         if !parent_state
@@ -9260,12 +9399,12 @@ impl RingRuntime {
                             .any(|a| a == art_id || a == inp)
                         {
                             return Err(RingError::invalid_input(format!(
-                                "child input '{inp}' is not a known run artifact"
+                                "child input '{raw_inp}' is not a known run artifact"
                             )));
                         }
                         let registry = self.artifacts.as_deref().ok_or_else(|| {
                             RingError::invalid_input(format!(
-                                "artifact registry unavailable for child input '{inp}'"
+                                "artifact registry unavailable for child input '{raw_inp}'"
                             ))
                         })?;
                         Self::register_child_artifact_handle(
@@ -9274,6 +9413,61 @@ impl RingRuntime {
                             &mut child_schema_ctx,
                             true,
                         )?;
+                    } else if let Some(rel) = inp
+                        .strip_prefix("artifacts:/")
+                        .or_else(|| inp.strip_prefix("artifacts/"))
+                    {
+                        let rel = rel.trim().trim_start_matches('/');
+                        let norm_stem = rel
+                            .rsplit_once('.')
+                            .map(|(s, _)| s)
+                            .unwrap_or(rel)
+                            .to_ascii_lowercase();
+                        let norm_ext = rel
+                            .rsplit_once('.')
+                            .map(|(_, e)| e.to_ascii_lowercase());
+                        let mut matched_id: Option<String> = None;
+                        if let Some(registry) = self.artifacts.as_deref() {
+                            for raw_art in &parent_state.run_artifacts {
+                                let art_id = raw_art.strip_prefix("artifact:/").unwrap_or(raw_art).trim();
+                                if let Ok(Some(meta)) = registry.get_bytes(art_id) {
+                                    let stored = std::path::Path::new(&meta.metadata.path)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    let ext_ok = norm_ext
+                                        .as_deref()
+                                        .is_none_or(|e| stored.ends_with(&format!(".{e}")));
+                                    if stored == rel.to_ascii_lowercase()
+                                        || (!norm_stem.is_empty() && stored.starts_with(&norm_stem) && ext_ok)
+                                    {
+                                        matched_id = Some(art_id.to_owned());
+                                        break;
+                                    }
+                                }
+                            }
+                            if matched_id.is_none() && parent_state.run_artifacts.len() == 1 {
+                                let raw_art = &parent_state.run_artifacts[0];
+                                matched_id = Some(raw_art.strip_prefix("artifact:/").unwrap_or(raw_art).trim().to_owned());
+                            }
+                            if let Some(art_id) = matched_id {
+                                Self::register_child_artifact_handle(
+                                    registry,
+                                    &art_id,
+                                    &mut child_schema_ctx,
+                                    false,
+                                )?;
+                            } else {
+                                return Err(RingError::invalid_input(format!(
+                                    "child input '{raw_inp}' is not a known run artifact"
+                                )));
+                            }
+                        } else {
+                            return Err(RingError::invalid_input(format!(
+                                "artifact registry unavailable for child input '{raw_inp}'"
+                            )));
+                        }
                     } else if let Ok(vp) = self.roots.parse(inp) {
                         if !parent_pins.source_root.is_empty()
                             && !parent_pins
@@ -9305,7 +9499,7 @@ impl RingRuntime {
                         // Fix2/P2: fail loudly instead of silently omitting the
                         // input and echoing a pseudo-path into prompt text.
                         return Err(RingError::invalid_input(format!(
-                            "child input '{inp}' is not a known file handle, virtual path, or run artifact"
+                            "child input '{raw_inp}' is not a known file handle, virtual path, or run artifact"
                         )));
                     }
                 }

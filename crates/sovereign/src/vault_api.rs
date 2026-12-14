@@ -888,13 +888,31 @@ async fn vault_note(
     let notes_dir = state.config.vault.notes_dir.clone();
     let res = tokio::task::spawn_blocking(
         move || -> std::result::Result<Option<serde_json::Value>, SovereignError> {
-            let Some(row) = vault.get_note_as(&caller, &path)? else {
-                return Ok(None);
+            let row = match vault.get_note_as(&caller, &path)? {
+                Some(r) => r,
+                None => {
+                    let Some(resolved) = vault.resolve_wikilink_as(&caller, None, &path)? else {
+                        return Ok(None);
+                    };
+                    let Some(r) = vault.get_note_as(&caller, &resolved)? else {
+                        return Ok(None);
+                    };
+                    r
+                }
             };
             let Ok(body) = std::fs::read_to_string(notes_dir.join(&row.path)) else {
                 return Ok(None);
             };
-            let links = vault.note_links_as(&caller, &row.path)?;
+            let mut links = vault.note_links_as(&caller, &row.path)?;
+            let resolved_links = vault.resolve_note_wikilinks_as(&caller, &row.path, &body)?;
+            for item in &resolved_links {
+                if let Some(target) = &item.target {
+                    if !links.contains(target) {
+                        links.push(target.clone());
+                    }
+                }
+            }
+            links.sort();
             Ok(Some(serde_json::json!({
                 "path": row.path,
                 "scope": row.scope,
@@ -906,6 +924,7 @@ async fn vault_note(
                 "sha256": row.sha256,
                 "content_md": body,
                 "links": links,
+                "resolved_links": resolved_links,
                 "frontmatter": {
                     "title": row.title,
                     "kind": row.note_kind,

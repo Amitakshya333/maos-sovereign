@@ -2750,14 +2750,20 @@ export function RingWorkspaceView() {
           <div ref={endRef} />
         </div>
         {!feedPinned && (
-          <button
-            type="button"
-            className="cw-scroll-jump-btn"
-            data-testid="cw-jump-latest-btn"
-            onClick={jumpFeedToBottom}
-          >
-            Jump to latest
-          </button>
+          <div className="cw-jump-wrap" role="status" aria-label="More messages below">
+            <button
+              type="button"
+              className="cw-scroll-jump-btn"
+              data-testid="cw-jump-latest-btn"
+              onClick={jumpFeedToBottom}
+              aria-label="Jump to latest messages"
+            >
+              <span aria-hidden="true" className="cw-jump-icon">
+                <ChevronDownIcon size={13} />
+              </span>
+              <span>Jump to latest</span>
+            </button>
+          </div>
         )}
 
         {/* Thread-scoped Undo toast */}

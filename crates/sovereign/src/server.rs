@@ -938,6 +938,8 @@ pub async fn start_embedded_daemon(
     let vault_scheduler = crate::services::maybe_start_vault_scheduler(&vault_cfg, vault_audit);
 
     let shutdown_gpu = state.gpu.clone();
+    let shutdown_code_sessions = Arc::clone(&state.code_sessions);
+    let shutdown_code_sessions_on_signal = Arc::clone(&shutdown_code_sessions);
     let app = build_router(state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
@@ -948,8 +950,10 @@ pub async fn start_embedded_daemon(
         )
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
+            shutdown_code_sessions_on_signal.kill_terminals();
         })
         .await;
+        shutdown_code_sessions.kill_terminals();
         netmon_task.abort();
         if let Some(scheduler) = vault_scheduler {
             scheduler.shutdown().await;
@@ -1057,15 +1061,21 @@ pub async fn run_daemon(
     let _ = std::io::stdout().flush();
 
     let shutdown_gpu = state.gpu.clone();
+    let shutdown_code_sessions = Arc::clone(&state.code_sessions);
+    let shutdown_code_sessions_on_signal = Arc::clone(&shutdown_code_sessions);
     let app = build_router(state);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_code_sessions_on_signal.kill_terminals();
+    })
     .await
     .map_err(|e| sovereign_types::SovereignError::Internal(format!("daemon serve error: {e}")))?;
 
+    shutdown_code_sessions.kill_terminals();
     netmon_task.abort();
     if let Some(scheduler) = vault_scheduler {
         scheduler.shutdown().await;

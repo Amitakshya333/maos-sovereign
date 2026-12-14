@@ -505,7 +505,9 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
         >
           Open
         </button>
-        {(kind === 'waiting' || kind === 'done') && (
+        {/* R2-S3-01: Dismiss only on active Waiting cards. Done cards are
+            already resolved — rendering Dismiss there is a visual no-op. */}
+        {kind === 'waiting' && (
           <button
             type="button"
             className="cw-mini-btn"

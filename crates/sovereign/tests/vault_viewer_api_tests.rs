@@ -236,6 +236,20 @@ async fn viewer_endpoints_serve_contract_shapes() {
         .unwrap()
         .iter()
         .any(|l| l.as_str().unwrap().contains("entities/M-102.md")));
+    assert!(note["resolved_links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["target"] == "manufacturing/entities/M-102.md" && r["resolved"] == true));
+    let resolved_get = client
+        .get(format!("{base}/api/vault/note?path=entities/M-102.md"))
+        .header(AUTHORIZATION, &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolved_get.status(), 200);
+    let resolved_body: serde_json::Value = resolved_get.json().await.unwrap();
+    assert_eq!(resolved_body["path"], "manufacturing/entities/M-102.md");
     assert_eq!(note["frontmatter"]["kind"], "daily");
     assert!(!note["sha256"].as_str().unwrap().is_empty());
 

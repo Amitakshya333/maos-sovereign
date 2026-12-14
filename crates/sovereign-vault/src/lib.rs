@@ -29,7 +29,7 @@ pub use connectors::{
 pub use db::{
     DigestRunRow, FactQuery, FactRow, HourlyQuery, HourlyRow, LinkRow, ManifestRow, NewFact,
     NewManifest, NewNote, NewRecord, NewSeriesPoint, NewSource, NoteHit, NoteRow, RecordQuery,
-    RecordRow, SeriesQuery, SeriesRow, SourceRow, VaultDb,
+    RecordRow, ResolvedWikilink, SeriesQuery, SeriesRow, SourceRow, VaultDb,
 };
 pub use digest::{
     build_brief, check_numerals, fmt_num, local_today_ymd, past_local_hhmm, run_digest,

@@ -319,6 +319,57 @@ fn is_allowed_git_flag(arg: &str) -> bool {
     false
 }
 
+/// Normalize common bare subcommands (`["check"]` -> `["cargo", "check"]`, etc.)
+/// and reject browser/localhost launch attempts up front with an actionable message
+/// before `validate_repo_argv` runs.
+pub fn normalize_repo_argv(argv: &[String]) -> Result<Vec<String>> {
+    let Some(first) = argv.first().map(|s| s.trim()) else {
+        return Ok(Vec::new());
+    };
+    let lower_first = first.to_ascii_lowercase();
+
+    // Reject browser or localhost-opening invocations up front (G1/UX).
+    let is_browser_launcher = matches!(
+        lower_first.as_str(),
+        "open" | "xdg-open" | "start" | "explorer" | "chrome" | "msedge" | "firefox" | "brave"
+    );
+    let has_localhost_target = argv.iter().any(|arg| {
+        let low = arg.to_ascii_lowercase();
+        low.contains("localhost:")
+            || low.contains("127.0.0.1:")
+            || low.starts_with("http://")
+            || low.starts_with("https://")
+    });
+    if is_browser_launcher
+        || (has_localhost_target && !matches!(lower_first.as_str(), "cargo" | "git"))
+    {
+        return Err(SovereignError::PolicyDenied(
+            "policy_denied: MAOS Code cannot open a browser or launch a localhost preview window. Report the created files or build/test commands for the user to run in the built-in Terminal instead."
+                .into(),
+        ));
+    }
+
+    if matches!(
+        lower_first.as_str(),
+        "check" | "test" | "build" | "clippy" | "run"
+    ) {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.push("cargo".to_owned());
+        out.push(lower_first);
+        out.extend(argv[1..].iter().cloned());
+        return Ok(out);
+    }
+    if matches!(lower_first.as_str(), "status" | "diff" | "log") {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.push("git".to_owned());
+        out.push(lower_first);
+        out.extend(argv[1..].iter().cloned());
+        return Ok(out);
+    }
+
+    Ok(argv.to_vec())
+}
+
 /// Validate `argv` against the strict `C-1` Gate G1/G2 allowlist (`cargo` / `git` only, no shell).
 pub fn validate_repo_argv(argv: &[String]) -> Result<RepoCommandKind> {
     let Some(program) = argv.first().map(String::as_str) else {
@@ -334,7 +385,7 @@ pub fn validate_repo_argv(argv: &[String]) -> Result<RepoCommandKind> {
 
     match program {
         "cargo" => {
-            if !matches!(subcmd, "check" | "test" | "build" | "clippy") {
+            if !matches!(subcmd, "check" | "test" | "build" | "clippy" | "run") {
                 return Err(SovereignError::PolicyDenied(format!(
                     "policy_denied: cargo subcommand '{subcmd}' is not allowlisted"
                 )));
@@ -771,7 +822,6 @@ mod tests {
             &[][..],
             &["cmd", "/c", "dir"],
             &["sh", "-c", "ls"],
-            &["cargo", "run"],
             &["cargo", "install", "foo"],
             &["cargo", "check", "--manifest-path", "../Cargo.toml"],
             &["cargo", "check", "--manifest-path=../Cargo.toml"],
@@ -886,5 +936,13 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_repo_argv_allows_cargo_run() {
+        assert_eq!(
+            validate_repo_argv(&["cargo".to_owned(), "run".to_owned()]).unwrap(),
+            RepoCommandKind::Cargo
+        );
     }
 }
