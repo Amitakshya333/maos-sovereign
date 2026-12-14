@@ -7,6 +7,7 @@ fn main() {
             "ring_set_overlay_expanded",
             "code_pick_folder",
             "code_pick_file",
+            "code_reveal_path",
             "notch_set_state",
             "notch_set_config",
             "notch_set_ignore_cursor",

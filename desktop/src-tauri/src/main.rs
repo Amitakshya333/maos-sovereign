@@ -1970,40 +1970,118 @@ fn parse_picker_stdout(raw: &str) -> Option<String> {
     }
 }
 
+/// Native COM interop for the modern Windows common-item dialog
+/// (`IFileOpenDialog`). Shared by the folder and file pickers so both render
+/// the modern Explorer dialog — never the legacy SHBrowseForFolder tree.
 #[cfg(windows)]
-fn ps_picker_script(folder: bool) -> &'static str {
-    if folder {
-        concat!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
-            "Add-Type -AssemblyName System.Windows.Forms; ",
-            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
-            "$d.Description = 'Select workspace folder'; ",
-            "$d.ShowNewFolderButton = $true; ",
-            "$f = New-Object System.Windows.Forms.Form; ",
-            "$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.FormBorderStyle = 'None'; ",
-            "$f.Size = New-Object System.Drawing.Size(1,1); $f.StartPosition = 'Manual'; ",
-            "$f.Location = New-Object System.Drawing.Point(-32000,-32000); ",
-            "$r = $d.ShowDialog($f); $f.Dispose(); ",
-            "if ($r -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) { ",
-            "[Console]::Out.WriteLine($d.SelectedPath) }"
-        )
-    } else {
-        concat!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
-            "Add-Type -AssemblyName System.Windows.Forms; ",
-            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
-            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
-            "$d.Title = 'Select file'; $d.Multiselect = $false; $d.CheckFileExists = $true; ",
-            "$f = New-Object System.Windows.Forms.Form; ",
-            "$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.FormBorderStyle = 'None'; ",
-            "$f.Size = New-Object System.Drawing.Size(1,1); $f.StartPosition = 'Manual'; ",
-            "$f.Location = New-Object System.Drawing.Point(-32000,-32000); ",
-            "$r = $d.ShowDialog($f); $f.Dispose(); ",
-            "if ($r -eq [System.Windows.Forms.DialogResult]::OK -and $d.FileName) { ",
-            "[Console]::Out.WriteLine($d.FileName) }"
-        )
+fn picker_com_interop_cs() -> &'static str {
+    r#"
+using System;
+using System.Runtime.InteropServices;
+
+[ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")]
+public class FileOpenDialog
+{
+}
+
+[ComImport, Guid("D57C7288-D4AD-4768-BE02-9D969532D960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IFileOpenDialog
+{
+    [PreserveSig] int Show(IntPtr hwndOwner);
+    void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+    void SetFileTypeIndex(uint iFileType);
+    void GetFileType(out uint piFileType);
+    void Advise(IntPtr pfde, out uint pdwCookie);
+    void Unadvise(uint dwCookie);
+    void SetOptions(uint fos);
+    void GetOptions(out uint pfos);
+    void SetDefaultFolder([MarshalAs(UnmanagedType.Interface)] object psi);
+    void SetFolder([MarshalAs(UnmanagedType.Interface)] object psi);
+    void GetFolder([MarshalAs(UnmanagedType.Interface)] out object ppsi);
+    void GetCurrentSelection([MarshalAs(UnmanagedType.Interface)] out object ppsi);
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+    void GetResult([MarshalAs(UnmanagedType.Interface)] out object ppsi);
+    void AddPlace([MarshalAs(UnmanagedType.Interface)] object psi, int fdap);
+    void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+    void Close(int hr);
+    void SetClientGuid(ref Guid guid);
+    void ClearClientData();
+    void SetFilter(IntPtr pFilter);
+    void GetResults([MarshalAs(UnmanagedType.Interface)] out object ppenum);
+    void GetSelectedItems([MarshalAs(UnmanagedType.Interface)] out object ppsai);
+}
+
+[ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IShellItem
+{
+    void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+    void GetParent([MarshalAs(UnmanagedType.Interface)] out object ppsi);
+    [PreserveSig] int GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+    void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+    void Compare([MarshalAs(UnmanagedType.Interface)] object psi, uint hint, out int piOrder);
+}
+
+public static class Picker
+{
+    private const uint SIGDN_FILESYSPATH = 0x80058000;
+    private const uint FOS_PICKFOLDERS = 0x20;
+    private const uint FOS_FORCEFILESYSTEM = 0x40;
+
+    public static string ShowFolder()
+    {
+        return Show(true);
     }
+
+    public static string ShowFile()
+    {
+        return Show(false);
+    }
+
+    private static string Show(bool folders)
+    {
+        try
+        {
+            var dlg = (IFileOpenDialog)new FileOpenDialog();
+            uint cur;
+            dlg.GetOptions(out cur);
+            dlg.SetOptions(cur | (folders ? FOS_PICKFOLDERS : 0) | FOS_FORCEFILESYSTEM);
+            if (dlg.Show(IntPtr.Zero) != 0)
+                return null;
+            object item;
+            dlg.GetResult(out item);
+            var shell = (IShellItem)item;
+            string path;
+            shell.GetDisplayName(SIGDN_FILESYSPATH, out path);
+            return path;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+"#
+}
+
+/// Modern Explorer picker for folders (`[Picker]::ShowFolder`, FOS_PICKFOLDERS)
+/// and files (`[Picker]::ShowFile`, no extra flags): inline C# `Add-Type` COM
+/// interop over PowerShell STA. Zero legacy `SHBrowseForFolder` surface.
+#[cfg(windows)]
+fn ps_picker_script(folder: bool) -> String {
+    let open = if folder {
+        "[Picker]::ShowFolder()"
+    } else {
+        "[Picker]::ShowFile()"
+    };
+    format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -TypeDefinition @\"\n{cs}\n\"@; $p = {open}; if ($p) {{ [Console]::Out.WriteLine($p) }}",
+        cs = picker_com_interop_cs(),
+        open = open,
+    )
 }
 
 fn run_ps_picker(folder: bool) -> Result<Option<String>, String> {
@@ -2017,7 +2095,7 @@ fn run_ps_picker(folder: bool) -> Result<Option<String>, String> {
                 "-NonInteractive",
                 "-STA",
                 "-Command",
-                ps_picker_script(folder),
+                ps_picker_script(folder).as_str(),
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -2052,6 +2130,56 @@ async fn code_pick_file() -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(|| run_ps_picker(false))
         .await
         .map_err(|e| format!("file picker join error: {e}"))?
+}
+
+/// Resolve `path` strictly inside the canonical workspace root for Explorer
+/// reveal. The path must exist; the result is the canonical absolute path.
+/// Returns an error for empty input, missing paths, the root itself, and any
+/// target that escapes the workspace root.
+fn resolve_reveal_target(path: &str, workspace_root: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    let canon_root = fs::canonicalize(workspace_root.trim())
+        .map_err(|e| format!("workspace root is not accessible: {e}"))?;
+    if !canon_root.is_dir() {
+        return Err("workspace root is not a directory".to_owned());
+    }
+    let candidate = Path::new(trimmed);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canon_root.join(candidate)
+    };
+    let canon = fs::canonicalize(&joined).map_err(|e| format!("path is not accessible: {e}"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err("path escapes the workspace root".to_owned());
+    }
+    if canon == canon_root {
+        return Err("cannot reveal the workspace root itself".to_owned());
+    }
+    Ok(canon)
+}
+
+#[tauri::command]
+fn code_reveal_path(path: String, workspace_root: String) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (&path, &workspace_root);
+        return Err("code reveal is only supported on Windows".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let target = resolve_reveal_target(&path, &workspace_root)?;
+        let display = target.display().to_string();
+        let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", clean))
+            .spawn()
+            .map_err(|e| format!("failed to launch explorer: {e}"))?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -2459,6 +2587,7 @@ fn main() {
             ring_set_overlay_expanded,
             code_pick_folder,
             code_pick_file,
+            code_reveal_path,
             notch_set_state,
             notch_set_config,
             notch_set_ignore_cursor,
@@ -3353,6 +3482,119 @@ mod tests {
             parse_picker_stdout("C:\\Users\\Alice\\repo folder\r\n"),
             Some("C:\\Users\\Alice\\repo folder".to_owned())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picker_uses_native_ifileopendialog_not_legacy_dialogs() {
+        let folder = ps_picker_script(true);
+        for token in [
+            "Add-Type",
+            "IFileOpenDialog",
+            "FileOpenDialog",
+            "[Picker]::ShowFolder()",
+            "FOS_PICKFOLDERS",
+            "0x20",
+            "GetResult",
+            "GetDisplayName",
+            "Show(",
+        ] {
+            assert!(
+                folder.contains(token),
+                "folder picker script must contain native dialog marker {token}"
+            );
+        }
+        assert!(
+            !folder.contains("[Picker]::ShowFile()"),
+            "folder script must open the folder dialog"
+        );
+        for legacy in ["FolderBrowserDialog", "ShowDialog", "SHBrowseForFolder"] {
+            assert!(
+                !folder.contains(legacy),
+                "folder picker must not use legacy {legacy}"
+            );
+        }
+
+        let file = ps_picker_script(false);
+        for token in [
+            "Add-Type",
+            "IFileOpenDialog",
+            "FileOpenDialog",
+            "[Picker]::ShowFile()",
+            "GetResult",
+            "GetDisplayName",
+            "Show(",
+        ] {
+            assert!(
+                file.contains(token),
+                "file picker script must contain native dialog marker {token}"
+            );
+        }
+        assert!(
+            !file.contains("[Picker]::ShowFolder()"),
+            "file script must open the file dialog"
+        );
+        for legacy in ["FolderBrowserDialog", "ShowDialog", "SHBrowseForFolder"] {
+            assert!(
+                !file.contains(legacy),
+                "file picker must not use legacy {legacy}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_reveal_stays_inside_workspace_root() {
+        let root = unique_test_dir("reveal_ok");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        let inside = resolve_reveal_target("src/main.rs", &root_str).unwrap();
+        assert_eq!(inside.file_name().unwrap(), "main.rs");
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert!(inside.starts_with(&canon_root));
+
+        let abs = resolve_reveal_target(
+            &root.join("src/main.rs").to_string_lossy(),
+            &root_str,
+        )
+        .unwrap();
+        assert_eq!(abs, inside);
+
+        for bad in ["", "   ", "../outside", "..", "src/../../outside"] {
+            assert!(
+                resolve_reveal_target(bad, &root_str).is_err(),
+                "must refuse {bad:?}"
+            );
+        }
+        assert!(resolve_reveal_target(
+            &root.join("does-not-exist.rs").to_string_lossy(),
+            &root_str
+        )
+        .is_err());
+        assert!(resolve_reveal_target("src/main.rs", &root.join("missing-root").to_string_lossy()).is_err());
+        assert!(resolve_reveal_target("src/main.rs", &root_str).is_ok());
+
+        // The root itself is not a reveal target.
+        assert!(resolve_reveal_target(".", &root_str).is_err());
+
+        // Sibling directory outside the root is refused.
+        let sibling = root.parent().unwrap().join("reveal_sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        assert!(resolve_reveal_target(
+            &sibling.to_string_lossy(),
+            &root_str
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sibling);
+    }
+
+    #[test]
+    fn code_reveal_capability_granted() {
+        assert!(capability_permissions("default.json")
+            .iter()
+            .any(|p| p == "allow-code-reveal-path"));
     }
 
     #[test]
