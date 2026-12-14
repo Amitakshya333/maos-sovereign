@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from './api/sessionStore';
+import { verifyAudit } from './api/client';
 import { VIEW_NAV_ITEMS } from './components/ActivityBar';
 import { CommandOverlay, type CommandOverlayMode } from './components/CommandOverlay';
 import { ContextDrawer } from './components/ContextDrawer';
@@ -249,6 +250,115 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectView, toggleTheme, navItems]);
+
+  // Bridge actions emitted by the standalone Sovereign Island (#/notch) into the main window.
+  useEffect(() => {
+    const w = window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (
+            event: string,
+            cb: (ev: { payload: unknown }) => void,
+          ) => Promise<() => void>;
+        };
+      };
+    };
+    const listen = w.__TAURI__?.event?.listen;
+    if (!listen) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen('notch-main-action', (msg) => {
+      const p = (msg?.payload ?? {}) as Record<string, unknown>;
+      const action =
+        typeof p.action === 'string'
+          ? p.action
+          : typeof p.type === 'string'
+            ? p.type
+            : typeof p.kind === 'string'
+              ? p.kind
+              : '';
+      if (action === 'open-view' && typeof p.view === 'string') {
+        selectView(p.view as ActiveView);
+      } else if (action === 'new-routine') {
+        try {
+          window.localStorage.setItem('maos:routines:new', '1');
+        } catch {
+          // storage optional
+        }
+        window.dispatchEvent(new CustomEvent('maos:new-routine'));
+        selectView('routines');
+      } else if (action === 'verify-audit') {
+        void verifyAudit().catch(() => undefined);
+        selectView('audit');
+      } else if (action === 'select-thread') {
+        const threadId =
+          typeof p.threadId === 'string'
+            ? p.threadId
+            : typeof p.thread_id === 'string'
+              ? p.thread_id
+              : '';
+        const botId =
+          typeof p.botId === 'string'
+            ? p.botId
+            : typeof p.bot_id === 'string'
+              ? p.bot_id
+              : undefined;
+        if (threadId) {
+          try {
+            window.localStorage.setItem('maos:cw:active-thread', threadId);
+            if (botId) window.localStorage.setItem('maos:cw:active-bot', botId);
+          } catch {
+            // storage optional
+          }
+          window.dispatchEvent(
+            new CustomEvent('maos:select-thread', { detail: { threadId, botId } }),
+          );
+        }
+        selectView('ring');
+      } else if (action === 'open-vault-note') {
+        const notePath =
+          typeof p.path === 'string'
+            ? p.path
+            : typeof p.notePath === 'string'
+              ? p.notePath
+              : '';
+        if (notePath) {
+          try {
+            window.localStorage.setItem('maos:vault:selected-path', notePath);
+          } catch {
+            // storage optional
+          }
+        }
+        selectView('vault');
+      } else if (action === 'open-library-file') {
+        const filePath =
+          typeof p.path === 'string'
+            ? p.path
+            : typeof p.filePath === 'string'
+              ? p.filePath
+              : '';
+        if (filePath) {
+          try {
+            window.localStorage.setItem('maos:library:selected-path', filePath);
+          } catch {
+            // storage optional
+          }
+        }
+        selectView('library');
+      } else if (action === 'toggle-theme') {
+        toggleTheme();
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [selectView, toggleTheme]);
 
   const handleSaveToken = (e: React.FormEvent) => {
     e.preventDefault();

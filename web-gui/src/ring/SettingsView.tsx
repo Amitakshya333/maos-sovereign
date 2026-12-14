@@ -105,6 +105,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const { refreshModels } = useSession();
 
   const [orgName, setOrgName] = useState(() => window.localStorage.getItem('maos:org:name') || 'Local Workspace');
+  const [hotkeyDraft, setHotkeyDraft] = useState(() => notch.hotkey);
   const [briefTime, setBriefTime] = useState(() => window.localStorage.getItem('maos:brief:time') || '08:00');
   const [digestTime, setDigestTime] = useState(() => window.localStorage.getItem('maos:vault:digest') || '23:30');
   const [models, setModels] = useState<ConfiguredModelInfo[]>([]);
@@ -521,12 +522,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="cw-settings-cards">
               {renderSettingRow(
                 'Floating status pill',
-                'Top-center pill appears only when a coworker is working or waiting on you.',
+                'Top-center Sovereign Island pill (120×32 idle) and Hub (440×360) appear cleanly when working, waiting on you, or summoned.',
                 <span className="cw-inbox-badge">Auto</span>,
               )}
               {renderSettingRow(
                 'OS notch overlay',
-                'Desktop pill window (Idle 180×32, Working 360×40, Needs-you 420×210). Persists via display prefs; calls notch_set_config in Tauri.',
+                'Desktop Sovereign Island pill (Idle 120×32, Hub 440×360). Persists via display prefs and updates Tauri notch_set_config.',
                 <label className="cw-settings-toggle">
                   <input
                     type="checkbox"
@@ -551,8 +552,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </select>,
               )}
               {renderSettingRow(
+                'Notch hotkey',
+                'Global keyboard shortcut to summon or dismiss the 440×360 Hub.',
+                <input
+                  type="text"
+                  className="input"
+                  style={{ maxWidth: 180 }}
+                  value={hotkeyDraft}
+                  placeholder="Ctrl+Alt+Space"
+                  aria-label="Notch hotkey"
+                  data-testid="settings-notch-hotkey"
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setHotkeyDraft(next);
+                    if (next.trim()) setNotch({ hotkey: next.trim() });
+                  }}
+                  onBlur={() => {
+                    const normalized = hotkeyDraft.trim() || 'Ctrl+Alt+Space';
+                    setHotkeyDraft(normalized);
+                    setNotch({ hotkey: normalized });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const normalized = hotkeyDraft.trim() || 'Ctrl+Alt+Space';
+                      setHotkeyDraft(normalized);
+                      setNotch({ hotkey: normalized });
+                    }
+                  }}
+                />,
+              )}
+              {renderSettingRow(
                 'Auto-hide when idle',
-                'Collapse the OS notch to nothing when Idle; otherwise keep the 180×32 pill.',
+                'Collapse the OS island to nothing when Idle; otherwise keep the 120×32 pill.',
                 <label className="cw-settings-toggle">
                   <input
                     type="checkbox"
@@ -561,6 +592,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => setNotch({ autoHideIdle: e.target.checked })}
                   />
                   <span>Auto-hide</span>
+                </label>,
+              )}
+              {renderSettingRow(
+                'Expand for approvals',
+                'Auto-expand the 400×176 approval card when idle or focused; keep compact 260×36 pill while typing elsewhere.',
+                <label className="cw-settings-toggle">
+                  <input
+                    type="checkbox"
+                    checked={notch.expandForApprovals}
+                    aria-label="Expand for approvals"
+                    onChange={(e) => setNotch({ expandForApprovals: e.target.checked })}
+                  />
+                  <span>Expand</span>
+                </label>,
+              )}
+              {renderSettingRow(
+                'Show clipboard chip',
+                'Offer a one-click clipboard summary chip inside the 440×360 Hub when opened.',
+                <label className="cw-settings-toggle">
+                  <input
+                    type="checkbox"
+                    checked={notch.showClipboardChip}
+                    aria-label="Show clipboard chip"
+                    onChange={(e) => setNotch({ showClipboardChip: e.target.checked })}
+                  />
+                  <span>Show chip</span>
+                </label>,
+              )}
+              {renderSettingRow(
+                'Edge glow on finish',
+                'Brief 1s bottom edge glow when runs longer than 20s complete or fail.',
+                <label className="cw-settings-toggle">
+                  <input
+                    type="checkbox"
+                    checked={notch.edgeGlow}
+                    aria-label="Edge glow on finish"
+                    onChange={(e) => setNotch({ edgeGlow: e.target.checked })}
+                  />
+                  <span>Edge glow</span>
                 </label>,
               )}
               {renderSettingRow(

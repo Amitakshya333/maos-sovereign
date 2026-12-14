@@ -14,6 +14,10 @@ export interface NotchPrefs {
   enabled: boolean;
   monitor: string;
   autoHideIdle: boolean;
+  hotkey: string;
+  expandForApprovals: boolean;
+  showClipboardChip: boolean;
+  edgeGlow: boolean;
 }
 
 export interface LiveRingStage {
@@ -27,6 +31,11 @@ const TOOL_KEY = 'maos:ring:tool-activity';
 const NOTCH_ENABLED_KEY = 'maos:notch:enabled';
 const NOTCH_MONITOR_KEY = 'maos:notch:monitor';
 const NOTCH_AUTOHIDE_KEY = 'maos:notch:autohide';
+const NOTCH_HOTKEY_KEY = 'maos:notch:hotkey';
+const NOTCH_EXPAND_APPROVALS_KEY = 'maos:notch:expand-approvals';
+const NOTCH_CLIPBOARD_CHIP_KEY = 'maos:notch:clipboard-chip';
+const NOTCH_EDGE_GLOW_KEY = 'maos:notch:edge-glow';
+const DEFAULT_NOTCH_HOTKEY = 'Ctrl+Alt+Space';
 const PREFS_EVENT = 'maos:display-prefs-changed';
 const STAGE_EVENT = 'maos:ring-stage-changed';
 
@@ -63,9 +72,12 @@ export function getDisplayPrefs(): RingDisplayPrefs {
 
 export function getNotchPrefs(): NotchPrefs {
   let monitor = 'main';
+  let hotkey = DEFAULT_NOTCH_HOTKEY;
   try {
     const raw = localStorage.getItem(NOTCH_MONITOR_KEY);
     if (raw && raw.trim()) monitor = raw.trim().slice(0, 64);
+    const rawKey = localStorage.getItem(NOTCH_HOTKEY_KEY);
+    if (rawKey && rawKey.trim()) hotkey = rawKey.trim().slice(0, 48);
   } catch {
     // ignore
   }
@@ -73,6 +85,10 @@ export function getNotchPrefs(): NotchPrefs {
     enabled: readBool(NOTCH_ENABLED_KEY, true),
     monitor,
     autoHideIdle: readBool(NOTCH_AUTOHIDE_KEY, false),
+    hotkey,
+    expandForApprovals: readBool(NOTCH_EXPAND_APPROVALS_KEY, true),
+    showClipboardChip: readBool(NOTCH_CLIPBOARD_CHIP_KEY, true),
+    edgeGlow: readBool(NOTCH_EDGE_GLOW_KEY, true),
   };
 }
 
@@ -86,6 +102,19 @@ export function setNotchPrefs(patch: Partial<NotchPrefs>): void {
     }
     if (patch.autoHideIdle !== undefined) {
       localStorage.setItem(NOTCH_AUTOHIDE_KEY, patch.autoHideIdle ? '1' : '0');
+    }
+    if (patch.hotkey !== undefined) {
+      const cleaned = patch.hotkey.trim() || DEFAULT_NOTCH_HOTKEY;
+      localStorage.setItem(NOTCH_HOTKEY_KEY, cleaned.slice(0, 48));
+    }
+    if (patch.expandForApprovals !== undefined) {
+      localStorage.setItem(NOTCH_EXPAND_APPROVALS_KEY, patch.expandForApprovals ? '1' : '0');
+    }
+    if (patch.showClipboardChip !== undefined) {
+      localStorage.setItem(NOTCH_CLIPBOARD_CHIP_KEY, patch.showClipboardChip ? '1' : '0');
+    }
+    if (patch.edgeGlow !== undefined) {
+      localStorage.setItem(NOTCH_EDGE_GLOW_KEY, patch.edgeGlow ? '1' : '0');
     }
   } catch {
     // ignore
@@ -104,6 +133,9 @@ async function notifyNotchConfig(): Promise<boolean> {
       enabled: prefs.enabled,
       monitorMode: prefs.monitor,
       autoHideWhenIdle: prefs.autoHideIdle,
+      hotkey: prefs.hotkey,
+      expandForApprovals: prefs.expandForApprovals,
+      showClipboardChip: prefs.showClipboardChip,
     });
     return true;
   } catch {
