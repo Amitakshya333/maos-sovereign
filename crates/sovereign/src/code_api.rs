@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
@@ -23,16 +23,29 @@ use sovereign_kb::vault::Caller;
 use sovereign_llm::config::{
     DEFAULT_CODE_CONTEXT_WINDOW, MAX_CODE_CONTEXT_WINDOW, MIN_CODE_CONTEXT_WINDOW,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as TokioMutex, Notify};
 use uuid::Uuid;
+
+/// Strict 1 MB cap on queued SSE backlog bytes so a fast PTY flood never OOMs the daemon.
+const SSE_BACKLOG_MAX_BYTES: usize = 1_048_576;
+/// Max live PTYs per code session.
+const PTY_MAX_PER_SESSION: usize = 3;
+/// Max single PTY input payload bytes (64 KiB).
+const PTY_INPUT_MAX_BYTES: usize = 64 * 1024;
+const PTY_DEFAULT_COLS: u16 = 80;
+const PTY_DEFAULT_ROWS: u16 = 24;
+const PTY_MIN_COLS: u16 = 20;
+const PTY_MAX_COLS: u16 = 400;
+const PTY_MIN_ROWS: u16 = 5;
+const PTY_MAX_ROWS: u16 = 120;
 
 #[derive(Debug, Clone)]
 pub struct WireCodeEvent {
@@ -58,14 +71,53 @@ struct CodeSessionEntry {
     created_at: String,
     state: Arc<TokioMutex<CodeSessionState>>,
     active_turn: Arc<StdMutex<Option<CancelSignal>>>,
-    active_terminal: Arc<StdMutex<Option<ActiveTerminal>>>,
-    events: Arc<StdMutex<Vec<WireCodeEvent>>>,
+    ptys: Arc<StdMutex<HashMap<String, Arc<PtySlot>>>>,
+    events: Arc<StdMutex<VecDeque<WireCodeEvent>>>,
+    next_seq: AtomicU64,
+    backlog_bytes: AtomicUsize,
     notify: Arc<Notify>,
 }
 
-struct ActiveTerminal {
-    cancelled: Arc<AtomicBool>,
-    pid: Option<u32>,
+impl CodeSessionEntry {
+    fn live_pty_count(&self) -> usize {
+        self.ptys
+            .lock()
+            .map(|g| g.values().filter(|s| !s.exited.load(Ordering::SeqCst)).count())
+            .unwrap_or(0)
+    }
+
+    fn kill_all_ptys(&self) {
+        let slots: Vec<Arc<PtySlot>> = self
+            .ptys
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for slot in slots {
+            kill_pty_slot(&slot);
+        }
+        if let Ok(mut g) = self.ptys.lock() {
+            g.clear();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct PtySlot {
+    pty_id: String,
+    shell: String,
+    writer: StdMutex<Option<Box<dyn Write + Send>>>,
+    master: StdMutex<Option<Box<dyn portable_pty::MasterPty + Send>>>,
+    child: StdMutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>,
+    exited: AtomicBool,
+    cols: AtomicU16,
+    rows: AtomicU16,
+}
+
+#[cfg(not(windows))]
+struct PtySlot {
+    pty_id: String,
+    shell: String,
+    exited: AtomicBool,
 }
 
 #[derive(Default)]
@@ -77,7 +129,7 @@ impl CodeSessionStore {
     pub(crate) fn kill_terminals(&self) {
         if let Ok(sessions) = self.sessions.lock() {
             for session in sessions.values() {
-                kill_active_terminal(&session.active_terminal);
+                session.kill_all_ptys();
             }
         }
     }
@@ -86,7 +138,9 @@ impl CodeSessionStore {
         let id = entry.session_id.clone();
         let arc = Arc::new(entry);
         if let Ok(mut guard) = self.sessions.lock() {
-            guard.insert(id, Arc::clone(&arc));
+            if let Some(old) = guard.insert(id, Arc::clone(&arc)) {
+                old.kill_all_ptys();
+            }
         }
         arc
     }
@@ -151,8 +205,10 @@ pub fn router() -> Router<AppState> {
         .route("/code/sessions/{id}/messages", post(post_code_message))
         .route("/code/sessions/{id}/events", get(get_code_events))
         .route("/code/sessions/{id}/cancel", post(post_code_cancel))
-        .route("/code/sessions/{id}/terminal", post(post_code_terminal))
-        .route("/code/sessions/{id}/terminal/cancel", post(post_code_terminal_cancel))
+        .route("/code/sessions/{id}/pty", post(post_code_pty))
+        .route("/code/sessions/{id}/pty/{pty_id}/input", post(post_code_pty_input))
+        .route("/code/sessions/{id}/pty/{pty_id}/resize", post(post_code_pty_resize))
+        .route("/code/sessions/{id}/pty/{pty_id}", delete(delete_code_pty))
         .layer(middleware::from_fn(require_code_admin))
 }
 
@@ -333,14 +389,6 @@ fn is_protected_code_path(path: &std::path::Path, roots: &ProtectedCodeRoots) ->
             .any(|root| same_or_under_root(&candidate, root, false))
 }
 
-fn kill_active_terminal(slot: &Arc<StdMutex<Option<ActiveTerminal>>>) {
-    let pid = slot.lock().ok().and_then(|mut active| active.as_mut().map(|a| {
-        a.cancelled.store(true, Ordering::SeqCst);
-        a.pid
-    })).flatten();
-    if let Some(pid) = pid { kill_process_tree(pid); }
-}
-
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) {
     let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -354,92 +402,481 @@ fn kill_process_tree(pid: u32) {
 #[cfg(not(any(windows, unix)))]
 fn kill_process_tree(_pid: u32) {}
 
-struct ActiveTerminalGuard { slot: Arc<StdMutex<Option<ActiveTerminal>>> }
-impl Drop for ActiveTerminalGuard {
-    fn drop(&mut self) { if let Ok(mut slot) = self.slot.lock() { *slot = None; } }
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminalBody { command: String }
-
-async fn post_code_terminal(
-    State(state): State<AppState>, Extension(caller): Extension<Caller>,
-    AxumPath(session_id): AxumPath<String>, Json(body): Json<TerminalBody>,
-) -> Response {
-    if !state.config.code.enabled { return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled"); }
-    let Some(session) = state.code_sessions.get(&session_id) else { return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}")); };
-    if session.owner_user_id != caller.user_id && !caller.is_admin() { return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user"); }
-    let command = body.command.trim().to_owned();
-    if command.is_empty() { return api_error(StatusCode::BAD_REQUEST, "terminal command must not be empty"); }
-    let cancelled = Arc::new(AtomicBool::new(false));
-    if let Ok(mut active) = session.active_terminal.lock() {
-        if active.is_some() { return api_error(StatusCode::CONFLICT, "terminal_busy: a command is already active on this session"); }
-        *active = Some(ActiveTerminal { cancelled: Arc::clone(&cancelled), pid: None });
-    } else { return api_error(StatusCode::INTERNAL_SERVER_ERROR, "terminal mutex poisoned"); }
-    let _guard = ActiveTerminalGuard { slot: Arc::clone(&session.active_terminal) };
-    append_wire_event_data(&session, "terminal_started", json!({ "command": command }));
-    let session_for_run = Arc::clone(&session);
-    let slot = Arc::clone(&session.active_terminal);
-    let cwd = session.repo_root.clone();
-    let command_for_run = command.clone();
-    let run = tokio::task::spawn_blocking(move || run_terminal_command(&command_for_run, &cwd, &session_for_run, &slot, &cancelled)).await;
-    let (exit_code, output, was_cancelled) = match run {
-        Ok(Ok(result)) => result,
-        Ok(Err(err)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("terminal failed: {err}")),
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("terminal task failed: {err}")),
-    };
-    let _ = state.audit.append(json!({ "kind": "code_terminal", "session_id": session_id, "command": command, "exit_code": exit_code }));
-    append_wire_event_data(&session, "terminal_exited", json!({ "exit_code": exit_code, "cancelled": was_cancelled }));
-    Json(json!({ "ok": exit_code == Some(0), "exit_code": exit_code, "output": output, "cancelled": was_cancelled })).into_response()
-}
-
-fn run_terminal_command(command: &str, cwd: &std::path::Path, session: &CodeSessionEntry, slot: &Arc<StdMutex<Option<ActiveTerminal>>>, cancelled: &Arc<AtomicBool>) -> std::io::Result<(Option<i32>, String, bool)> {
-    // shortcut: line-mode only, move to a PTY crate if interactive programs are needed
-    let mut cmd = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/C", command]); c } else { let mut c = Command::new("sh"); c.args(["-c", command]); c };
-    cmd.current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)] { use std::os::unix::process::CommandExt; cmd.process_group(0); }
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-    if let Ok(mut active) = slot.lock() { if let Some(a) = active.as_mut() { a.pid = Some(pid); } }
-    if cancelled.load(Ordering::SeqCst) { kill_process_tree(pid); }
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(pipe) = child.stdout.take() { forward_terminal_pipe(pipe, "stdout", tx.clone()); }
-    if let Some(pipe) = child.stderr.take() { forward_terminal_pipe(pipe, "stderr", tx.clone()); }
-    drop(tx);
-    let mut status = None;
-    let mut combined = String::new();
-    loop {
-        match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok((label, chunk)) => {
-                combined.push_str(&chunk);
-                append_wire_event_data(session, "terminal_output", json!({ "stream": label, "text": chunk }));
+fn kill_pty_slot(slot: &Arc<PtySlot>) {
+    slot.exited.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        let pid = slot.child.lock().ok().and_then(|g| g.as_ref().and_then(|c| c.process_id()));
+        if let Some(pid) = pid {
+            kill_process_tree(pid);
+        }
+        if let Ok(mut g) = slot.child.lock() {
+            if let Some(mut child) = g.take() {
+                let _ = child.kill();
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if status.is_none() { status = child.try_wait()?; }
+        }
+        if let Ok(mut g) = slot.master.lock() {
+            g.take();
+        }
+        if let Ok(mut g) = slot.writer.lock() {
+            g.take();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = slot;
+    }
+}
+
+fn probe_in_path(exe: &str) -> bool {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&paths) {
+            let cand = Path::new(&p).join(exe);
+            if cand.is_file() {
+                return true;
             }
         }
     }
-    let status = match status { Some(status) => status, None => child.wait()? };
-    Ok((status.code(), combined, cancelled.load(Ordering::SeqCst)))
+    false
 }
 
-fn forward_terminal_pipe<R: Read + Send + 'static>(mut pipe: R, label: &'static str, tx: std::sync::mpsc::Sender<(&'static str, String)>) {
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 { break; }
-            if tx.send((label, String::from_utf8_lossy(&buf[..n]).into_owned())).is_err() { break; }
+#[cfg(windows)]
+fn resolve_pty_shell() -> String {
+    if probe_in_path("pwsh.exe") {
+        "pwsh.exe".to_owned()
+    } else {
+        "powershell.exe".to_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_pty_shell() -> String {
+    if probe_in_path("bash") {
+        "bash".to_owned()
+    } else {
+        "sh".to_owned()
+    }
+}
+
+const PTY_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "SystemRoot",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "LANG",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+#[cfg(windows)]
+fn apply_pty_env_scrub(cmd: &mut portable_pty::CommandBuilder) {
+    cmd.env_clear();
+    for key in PTY_ENV_ALLOWLIST {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
         }
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+}
+
+fn clamp_pty_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(PTY_MIN_COLS, PTY_MAX_COLS), rows.clamp(PTY_MIN_ROWS, PTY_MAX_ROWS))
+}
+
+/// Drain as much valid UTF-8 as possible from `carry`, leaving only a trailing
+/// incomplete multi-byte sequence (if any) for the next read. Invalid bytes are
+/// replaced with U+FFFD so ANSI/multi-byte glyphs are never corrupted.
+fn drain_valid_utf8(carry: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut consumed: usize = 0;
+    let mut i: usize = 0;
+    while i < carry.len() {
+        match std::str::from_utf8(&carry[i..]) {
+            Ok(s) => {
+                out.push_str(s);
+                consumed = carry.len();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&carry[i..i + valid]) {
+                        out.push_str(s);
+                    } else {
+                        out.push('\u{FFFD}');
+                    }
+                    i += valid;
+                    if let Some(len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        i += len;
+                    } else {
+                        consumed = i;
+                        break;
+                    }
+                } else if let Some(len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    i += len;
+                } else {
+                    consumed = i;
+                    break;
+                }
+            }
+        }
+    }
+    if consumed > 0 {
+        carry.drain(..consumed.min(carry.len()));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn spawn_pty_reader_thread(
+    session: Arc<CodeSessionEntry>,
+    slot: Arc<PtySlot>,
+    mut reader: Box<dyn Read + Send>,
+    audit: Arc<crate::audit::AuditStore>,
+) {
+    let pty_id = slot.pty_id.clone();
+    let shell = slot.shell.clone();
+    std::thread::spawn(move || {
+        let mut carry: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Answer PSReadLine / conhost cursor-position queries (ESC[6n)
+                    // so interactive shells never block waiting for a terminal reply.
+                    // Each query expects ESC[{row};{col}R back on the input channel.
+                    let mut dsr_reports: usize = 0;
+                    let mut i = 0;
+                    while i + 2 < n + 1 {
+                        if i + 3 <= n && buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'6' && buf[i + 3] == b'n' {
+                            dsr_reports += 1;
+                            i += 4;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if dsr_reports > 0 {
+                        let rows = slot.rows.load(Ordering::SeqCst).max(1);
+                        let reply = format!("\x1b[{rows};1R");
+                        for _ in 0..dsr_reports {
+                            if let Ok(mut g) = slot.writer.lock() {
+                                if let Some(w) = g.as_mut() {
+                                    let _ = w.write_all(reply.as_bytes());
+                                    let _ = w.flush();
+                                }
+                            }
+                        }
+                    }
+                    carry.extend_from_slice(&buf[..n]);
+                    let text = drain_valid_utf8(&mut carry);
+                    if !text.is_empty() {
+                        append_wire_event_data(
+                            &session,
+                            "code.pty.output",
+                            json!({ "pty_id": pty_id, "data": text }),
+                        );
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !carry.is_empty() {
+            let tail = String::from_utf8_lossy(&carry).into_owned();
+            if !tail.is_empty() {
+                append_wire_event_data(
+                    &session,
+                    "code.pty.output",
+                    json!({ "pty_id": pty_id, "data": tail }),
+                );
+            }
+            carry.clear();
+        }
+        let exit_code: Option<i32> = slot
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|c| c.wait()))
+            .and_then(|r| r.ok())
+            .map(|st| st.exit_code() as i32);
+        slot.exited.store(true, Ordering::SeqCst);
+        append_wire_event_data(
+            &session,
+            "code.pty.exit",
+            json!({ "pty_id": pty_id, "exit_code": exit_code }),
+        );
+        let _ = audit.append(json!({
+            "kind": "code_pty_exit",
+            "session_id": session.session_id,
+            "pty_id": pty_id,
+            "shell": shell,
+            "exit_code": exit_code,
+        }));
     });
 }
 
-async fn post_code_terminal_cancel(State(state): State<AppState>, Extension(caller): Extension<Caller>, AxumPath(session_id): AxumPath<String>) -> Response {
-    let Some(session) = state.code_sessions.get(&session_id) else { return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}")); };
-    if session.owner_user_id != caller.user_id && !caller.is_admin() { return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user"); }
-    let active = session.active_terminal.lock().map(|g| g.is_some()).unwrap_or(false);
-    if active { kill_active_terminal(&session.active_terminal); }
-    Json(json!({ "cancelled": active })).into_response()
+#[derive(Debug, Deserialize)]
+struct PtyOpenBody {
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+async fn post_code_pty(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>,
+    body: Option<Json<PtyOpenBody>>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}"));
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user");
+    }
+    let (req_cols, req_rows) = match body {
+        Some(Json(b)) => (b.cols, b.rows),
+        None => (None, None),
+    };
+    let (cols, rows) = clamp_pty_size(
+        req_cols.unwrap_or(PTY_DEFAULT_COLS),
+        req_rows.unwrap_or(PTY_DEFAULT_ROWS),
+    );
+    if session.live_pty_count() >= PTY_MAX_PER_SESSION {
+        return api_error(
+            StatusCode::CONFLICT,
+            "pty_limit_reached: max 3 terminals per session",
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cols, rows);
+        return api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "pty_not_supported: interactive PTY requires Windows in this build",
+        );
+    }
+    #[cfg(windows)]
+    {
+        let shell = resolve_pty_shell();
+        let pty_id = format!("pty_{}", Uuid::new_v4().simple());
+        let repo_root = session.repo_root.clone();
+        let pty_system = portable_pty::native_pty_system();
+        let pair = match pty_system.openpty(portable_pty::PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("pty open failed: {e}"));
+            }
+        };
+        let mut cmd = portable_pty::CommandBuilder::new(shell.clone());
+        cmd.cwd(display_clean_path(&repo_root));
+        apply_pty_env_scrub(&mut cmd);
+        let child = match pair.slave.spawn_command(cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("pty spawn failed: {e}"));
+            }
+        };
+        let reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("pty reader failed: {e}"));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("pty writer failed: {e}"));
+            }
+        };
+        let slot = Arc::new(PtySlot {
+            pty_id: pty_id.clone(),
+            shell: shell.clone(),
+            writer: StdMutex::new(Some(writer)),
+            master: StdMutex::new(Some(pair.master)),
+            child: StdMutex::new(Some(child)),
+            exited: AtomicBool::new(false),
+            cols: AtomicU16::new(cols),
+            rows: AtomicU16::new(rows),
+        });
+        if let Ok(mut g) = session.ptys.lock() {
+            g.insert(pty_id.clone(), Arc::clone(&slot));
+        }
+        spawn_pty_reader_thread(Arc::clone(&session), Arc::clone(&slot), reader, Arc::clone(&state.audit));
+        let _ = state.audit.append(json!({
+            "kind": "code_pty_open",
+            "session_id": session_id,
+            "pty_id": pty_id,
+            "shell": shell,
+        }));
+        Json(json!({ "pty_id": pty_id, "shell": shell, "cols": cols, "rows": rows })).into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyInputBody {
+    data: String,
+}
+
+async fn post_code_pty_input(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath((session_id, pty_id)): AxumPath<(String, String)>,
+    Json(body): Json<PtyInputBody>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}"));
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user");
+    }
+    if body.data.len() > PTY_INPUT_MAX_BYTES {
+        return api_error(StatusCode::BAD_REQUEST, "pty input exceeds 64 KiB limit");
+    }
+    let slot = session
+        .ptys
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&pty_id).cloned());
+    let Some(slot) = slot else {
+        return api_error(StatusCode::NOT_FOUND, format!("pty_not_found: {pty_id}"));
+    };
+    if slot.exited.load(Ordering::SeqCst) {
+        return api_error(StatusCode::GONE, format!("pty_exited: {pty_id}"));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &slot;
+        return api_error(StatusCode::NOT_IMPLEMENTED, "pty_not_supported");
+    }
+    #[cfg(windows)]
+    {
+        let mut guard = match slot.writer.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, "pty writer mutex poisoned");
+            }
+        };
+        let Some(writer) = guard.as_mut() else {
+            return api_error(StatusCode::GONE, format!("pty_exited: {pty_id}"));
+        };
+        if let Err(e) = writer.write_all(body.data.as_bytes()).and_then(|()| writer.flush()) {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("pty write failed: {e}"));
+        }
+        Json(json!({ "ok": true })).into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyResizeBody {
+    cols: u16,
+    rows: u16,
+}
+
+async fn post_code_pty_resize(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath((session_id, pty_id)): AxumPath<(String, String)>,
+    Json(body): Json<PtyResizeBody>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}"));
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user");
+    }
+    let slot = session
+        .ptys
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&pty_id).cloned());
+    let Some(slot) = slot else {
+        return api_error(StatusCode::NOT_FOUND, format!("pty_not_found: {pty_id}"));
+    };
+    if slot.exited.load(Ordering::SeqCst) {
+        return api_error(StatusCode::GONE, format!("pty_exited: {pty_id}"));
+    }
+    let (cols, rows) = clamp_pty_size(body.cols, body.rows);
+    #[cfg(not(windows))]
+    {
+        let _ = &slot;
+        let _ = (cols, rows);
+        return api_error(StatusCode::NOT_IMPLEMENTED, "pty_not_supported");
+    }
+    #[cfg(windows)]
+    {
+        let guard = match slot.master.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, "pty master mutex poisoned");
+            }
+        };
+        let Some(master) = guard.as_ref() else {
+            return api_error(StatusCode::GONE, format!("pty_exited: {pty_id}"));
+        };
+        if let Err(e) = master.resize(portable_pty::PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("pty resize failed: {e}"));
+        }
+        slot.cols.store(cols, Ordering::SeqCst);
+        slot.rows.store(rows, Ordering::SeqCst);
+        Json(json!({ "ok": true, "cols": cols, "rows": rows })).into_response()
+    }
+}
+
+async fn delete_code_pty(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath((session_id, pty_id)): AxumPath<(String, String)>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("session_not_found: {session_id}"));
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(StatusCode::FORBIDDEN, "forbidden: code session belongs to another user");
+    }
+    let slot = session
+        .ptys
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&pty_id));
+    let Some(slot) = slot else {
+        return api_error(StatusCode::NOT_FOUND, format!("pty_not_found: {pty_id}"));
+    };
+    kill_pty_slot(&slot);
+    let _ = state.audit.append(json!({
+        "kind": "code_pty_close",
+        "session_id": session_id,
+        "pty_id": pty_id,
+    }));
+    Json(json!({ "closed": true })).into_response()
 }
 
 async fn get_code_config(State(state): State<AppState>) -> Response {
@@ -601,8 +1038,10 @@ async fn post_code_session(
         created_at: created_at.clone(),
         state: Arc::new(TokioMutex::new(CodeSessionState::default())),
         active_turn: Arc::new(StdMutex::new(None)),
-        active_terminal: Arc::new(StdMutex::new(None)),
-        events: Arc::new(StdMutex::new(Vec::new())),
+        ptys: Arc::new(StdMutex::new(HashMap::new())),
+        events: Arc::new(StdMutex::new(VecDeque::new())),
+        next_seq: AtomicU64::new(1),
+        backlog_bytes: AtomicUsize::new(0),
         notify: Arc::new(Notify::new()),
     });
 
@@ -1188,7 +1627,7 @@ async fn post_code_message(
                 .events
                 .lock()
                 .ok()
-                .and_then(|g| g.last().map(|e| e.event == "code.turn.completed"))
+                .and_then(|g| g.back().map(|e| e.event == "code.turn.completed"))
                 .unwrap_or(false);
             if !already_errored {
                 let _ = raw_tx
@@ -1244,7 +1683,7 @@ fn append_wire_event_data(
     let mut data_map = data.as_object().cloned().unwrap_or_default();
     let wire = {
         let mut guard = session.events.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = (guard.len() as u64) + 1;
+        let seq = session.next_seq.fetch_add(1, Ordering::SeqCst);
         data_map.insert("seq".to_owned(), json!(seq));
         data_map.insert("session_id".to_owned(), json!(session.session_id));
         let wire = WireCodeEvent {
@@ -1252,7 +1691,23 @@ fn append_wire_event_data(
             event: event_name.to_owned(),
             data: Value::Object(data_map),
         };
-        guard.push(wire.clone());
+        let size = wire.event.len() + wire.data.to_string().len();
+        guard.push_back(wire.clone());
+        session.backlog_bytes.fetch_add(size, Ordering::SeqCst);
+        while session.backlog_bytes.load(Ordering::SeqCst) > SSE_BACKLOG_MAX_BYTES
+            && guard.len() > 1
+        {
+            if let Some(old) = guard.pop_front() {
+                let old_size = old.event.len() + old.data.to_string().len();
+                let _ = session.backlog_bytes.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |b| Some(b.saturating_sub(old_size.min(b))),
+                );
+            } else {
+                break;
+            }
+        }
         wire
     };
     session.notify.notify_waiters();

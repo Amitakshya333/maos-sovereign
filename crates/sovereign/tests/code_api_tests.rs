@@ -1117,18 +1117,197 @@ async fn code_picker_accepts_outside_workspace_and_file_pick_and_refuses_protect
     }
 }
 
+async fn pty_create_session(client: &reqwest::Client, base_url: &str, token: &str) -> String {
+    let sess: Value = client
+        .post(format!("{base_url}/api/code/sessions"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    sess["session_id"].as_str().unwrap().to_owned()
+}
+
+async fn pty_open(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Value {
+    let mut body = json!({});
+    if let Some(c) = cols {
+        body["cols"] = json!(c);
+    }
+    if let Some(r) = rows {
+        body["rows"] = json!(r);
+    }
+    client
+        .post(format!("{base_url}/api/code/sessions/{sid}/pty"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn pty_send(client: &reqwest::Client, base_url: &str, token: &str, sid: &str, pty_id: &str, data: &str) {
+    let resp = client
+        .post(format!("{base_url}/api/code/sessions/{sid}/pty/{pty_id}/input"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .json(&json!({ "data": data }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "pty input failed for {data:?}: {}", resp.text().await.unwrap());
+}
+
+fn pty_combined_text(frames: &[ParsedSse], pty_id: &str) -> String {
+    let mut out = String::new();
+    for f in frames {
+        if f.event == "code.pty.output" && f.data.get("pty_id").and_then(|v| v.as_str()) == Some(pty_id) {
+            if let Some(t) = f.data.get("data").and_then(|v| v.as_str()) {
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ch.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ch == '\x07' || ch == '\x1b' {
+                            break;
+                        }
+                    }
+                }
+                _ => continue,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sse_wait_for_pty_text(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+    after: u64,
+    pty_id: &str,
+    needle: &str,
+    timeout: std::time::Duration,
+) -> Vec<ParsedSse> {
+    let mut resp = client
+        .get(format!("{base_url}/api/code/sessions/{sid}/events?after_seq={after}"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut raw = String::new();
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), resp.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
+                raw.push_str(&String::from_utf8_lossy(&bytes));
+                let frames = parse_sse_frames(&raw);
+                let text = strip_ansi_codes(&pty_combined_text(&frames, pty_id));
+                if text.contains(needle) {
+                    return frames;
+                }
+            }
+            _ => {
+                let frames = parse_sse_frames(&raw);
+                let text = strip_ansi_codes(&pty_combined_text(&frames, pty_id));
+                if text.contains(needle) {
+                    return frames;
+                }
+            }
+        }
+    }
+    parse_sse_frames(&raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sse_wait_for_event(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+    after: u64,
+    event_name: &str,
+    pty_id: &str,
+    timeout: std::time::Duration,
+) -> Vec<ParsedSse> {
+    let mut resp = client
+        .get(format!("{base_url}/api/code/sessions/{sid}/events?after_seq={after}"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut raw = String::new();
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), resp.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
+                raw.push_str(&String::from_utf8_lossy(&bytes));
+                let frames = parse_sse_frames(&raw);
+                if frames.iter().any(|f| {
+                    f.event == event_name && f.data.get("pty_id").and_then(|v| v.as_str()) == Some(pty_id)
+                }) {
+                    return frames;
+                }
+            }
+            _ => {
+                let frames = parse_sse_frames(&raw);
+                if frames.iter().any(|f| {
+                    f.event == event_name && f.data.get("pty_id").and_then(|v| v.as_str()) == Some(pty_id)
+                }) {
+                    return frames;
+                }
+            }
+        }
+    }
+    parse_sse_frames(&raw)
+}
+
 #[tokio::test]
-async fn code_terminal_runs_command_streams_sse_audits_and_cancels() {
+async fn code_pty_non_admin_gets_403() {
     let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
-    let srv = spawn_test_server("code_terminal", true, Some(backend)).await;
+    let srv = spawn_test_server("code_pty_acl", true, Some(backend)).await;
     let client = reqwest::Client::new();
 
-    let non_admin_tok = "non-admin-term-tok";
+    let non_admin_tok = "non-admin-pty-tok";
     srv.state
         .users
         .add_user(
             &NewUser::new(
-                "usr_non_admin_term",
+                "usr_non_admin_pty",
                 "Viewer",
                 vec!["ops".into()],
                 vec!["internal".into()],
@@ -1138,117 +1317,423 @@ async fn code_terminal_runs_command_streams_sse_audits_and_cancels() {
         )
         .unwrap();
 
-    // Non-admin gets 403 on terminal.
-    let na = client
-        .post(format!("{}/api/code/sessions/cs_any/terminal", srv.base_url))
-        .header(AUTHORIZATION, format!("Bearer {non_admin_tok}"))
-        .json(&json!({ "command": "echo hi" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(na.status(), 403);
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
 
-    let sess: Value = client
-        .post(format!("{}/api/code/sessions", srv.base_url))
-        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let sid = sess["session_id"].as_str().unwrap();
-
-    // Run `echo hi` in session root.
-    let term_resp = client
-        .post(format!("{}/api/code/sessions/{sid}/terminal", srv.base_url))
-        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
-        .json(&json!({ "command": "echo hi" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(term_resp.status(), 200);
-    let term_json: Value = term_resp.json().await.unwrap();
-    assert_eq!(term_json["exit_code"], 0);
-    assert!(
-        term_json["output"].as_str().unwrap_or("").contains("hi"),
-        "expected stdout 'hi', got: {term_json:?}"
-    );
-
-    // Check SSE includes terminal_started, terminal_output, terminal_exited.
-    let sse_resp = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        async {
-            let mut resp = client
-                .get(format!("{}/api/code/sessions/{sid}/events?after=0", srv.base_url))
-                .header(AUTHORIZATION, format!("Bearer {}", srv.token))
-                .send()
-                .await
-                .unwrap();
-            let mut raw = String::new();
-            while let Ok(Ok(Some(bytes))) = tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                resp.chunk(),
-            )
-            .await
-            {
-                raw.push_str(&String::from_utf8_lossy(&bytes));
-                if raw.contains("terminal_exited") {
-                    break;
-                }
-            }
-            raw
-        },
-    )
-    .await
-    .unwrap();
-    let frames = parse_sse_frames(&sse_resp);
-    assert!(frames.iter().any(|f| f.event == "terminal_started"));
-    assert!(frames.iter().any(|f| f.event == "terminal_output"));
-    assert!(frames.iter().any(|f| f.event == "terminal_exited"));
-
-    // Long-running command is killed cleanly via POST .../terminal/cancel (Ctrl+C).
-    let long_cmd = if cfg!(windows) {
-        "ping -n 30 127.0.0.1 >nul"
-    } else {
-        "sleep 30"
-    };
-    let client_bg = client.clone();
-    let base = srv.base_url.clone();
-    let tok = srv.token.clone();
-    let sid_owned = sid.to_owned();
-    let bg_run = tokio::spawn(async move {
-        client_bg
-            .post(format!("{base}/api/code/sessions/{sid_owned}/terminal"))
-            .header(AUTHORIZATION, format!("Bearer {tok}"))
-            .json(&json!({ "command": long_cmd }))
+    for (method, path) in [
+        ("POST", format!("/api/code/sessions/{sid}/pty")),
+        ("POST", format!("/api/code/sessions/{sid}/pty/pty_nope/input")),
+        ("POST", format!("/api/code/sessions/{sid}/pty/pty_nope/resize")),
+        ("DELETE", format!("/api/code/sessions/{sid}/pty/pty_nope")),
+    ] {
+        let req = if method == "DELETE" {
+            client.delete(format!("{}{}", srv.base_url, path))
+        } else {
+            client.post(format!("{}{}", srv.base_url, path)).json(&json!({}))
+        };
+        let resp = req
+            .header(AUTHORIZATION, format!("Bearer {non_admin_tok}"))
             .send()
             .await
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let cancel_resp = client
-        .post(format!(
-            "{}/api/code/sessions/{sid}/terminal/cancel",
-            srv.base_url
-        ))
+            .unwrap();
+        assert_eq!(resp.status(), 403, "expected 403 for {method} {path}");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn code_pty_echo_hi_roundtrip_over_sse() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_pty_echo", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
+
+    let opened = pty_open(&client, &srv.base_url, &srv.token, &sid, Some(80), Some(24)).await;
+    let pty_id = opened["pty_id"].as_str().unwrap().to_owned();
+    assert!(!opened["shell"].as_str().unwrap_or("").is_empty());
+    assert_eq!(opened["cols"], 80);
+    assert_eq!(opened["rows"], 24);
+
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "echo ('hi_' + 'ROUNDTRIP_98765')\r").await;
+    let frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "hi_ROUNDTRIP_98765",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    let combined = strip_ansi_codes(&pty_combined_text(&frames, &pty_id));
+    assert!(combined.contains("hi"), "expected PTY output to contain 'hi', got: {combined:?}");
+    assert!(combined.contains("hi_ROUNDTRIP_98765"), "echo round-trip failed, got: {combined:?}");
+
+    let audits = srv.state.audit.events_since(0).unwrap();
+    assert!(audits.iter().any(|e| e.event.get("kind").and_then(|v| v.as_str()) == Some("code_pty_open")
+        && e.event.get("pty_id").and_then(|v| v.as_str()) == Some(pty_id.as_str())));
+    assert!(!audits.iter().any(|e| {
+        let s = e.event.to_string();
+        s.contains("hi_ROUNDTRIP_98765")
+    }), "PTY stdin/stdout must never be persisted to audit");
+
+    let del = client
+        .delete(format!("{}/api/code/sessions/{sid}/pty/{pty_id}", srv.base_url))
         .header(AUTHORIZATION, format!("Bearer {}", srv.token))
-        .json(&json!({}))
         .send()
         .await
         .unwrap();
-    assert_eq!(cancel_resp.status(), 200);
-    let cancel_json: Value = cancel_resp.json().await.unwrap();
-    assert_eq!(cancel_json["cancelled"], true);
+    assert_eq!(del.status(), 200);
+}
 
-    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), bg_run)
+#[cfg(windows)]
+#[tokio::test]
+async fn code_pty_interactive_prompt_read_host() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_pty_prompt", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
+    let opened = pty_open(&client, &srv.base_url, &srv.token, &sid, Some(80), Some(24)).await;
+    let pty_id = opened["pty_id"].as_str().unwrap().to_owned();
+
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    pty_send(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        &pty_id,
+        "$ans = Read-Host 'PROMPTTAG'; echo ('G'+'OT_' + $ans)\r",
+    )
+    .await;
+    let prompt_frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "PROMPTTAG:",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert!(strip_ansi_codes(&pty_combined_text(&prompt_frames, &pty_id)).contains("PROMPTTAG:"), "Read-Host prompt never appeared");
+
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "hello-response\r").await;
+    let got_frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "GOT_hello-response",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    let combined = strip_ansi_codes(&pty_combined_text(&got_frames, &pty_id));
+    assert!(combined.contains("GOT_hello-response"), "interactive response not observed, got: {combined:?}");
+
+    let del = client
+        .delete(format!("{}/api/code/sessions/{sid}/pty/{pty_id}", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
         .await
-        .expect("long-running command must terminate quickly on cancel")
-        .unwrap()
         .unwrap();
-    assert_eq!(finished.status(), 200);
-    let fin_json: Value = finished.json().await.unwrap();
-    assert_eq!(fin_json["cancelled"], true);
+    assert_eq!(del.status(), 200);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn code_pty_resize_changes_columns() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_pty_resize", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
+    let opened = pty_open(&client, &srv.base_url, &srv.token, &sid, Some(80), Some(24)).await;
+    let pty_id = opened["pty_id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "echo ('B'+'W1=' + [Console]::WindowWidth + '=E' + 'B1')\r").await;
+    let before_frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "=EB1",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    let before_raw = pty_combined_text(&before_frames, &pty_id);
+    let before_clean = strip_ansi_codes(&before_raw);
+    let before_width: Option<u32> = before_clean
+        .split("BW1=")
+        .nth(1)
+        .and_then(|s| s.split("=EB1").next())
+        .and_then(|n| n.trim().parse().ok());
+    assert!(before_width.is_some(), "could not parse width before resize from {before_clean:?}");
+
+    let resize_resp = client
+        .post(format!("{}/api/code/sessions/{sid}/pty/{pty_id}/resize", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "cols": 120, "rows": 30 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resize_resp.status(), 200);
+    let resize_json: Value = resize_resp.json().await.unwrap();
+    assert_eq!(resize_json["ok"], true);
+    assert_eq!(resize_json["cols"], 120);
+    assert_eq!(resize_json["rows"], 30);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "echo ('A'+'W2=' + [Console]::WindowWidth + '=E' + 'A2')\r").await;
+    let after_frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "=EA2",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    let after_raw = pty_combined_text(&after_frames, &pty_id);
+    let after_clean = strip_ansi_codes(&after_raw);
+    let widths: Vec<u32> = after_clean
+        .split("AW2=")
+        .skip(1)
+        .filter_map(|s| s.split("=EA2").next().and_then(|n| n.trim().parse().ok()))
+        .collect();
+    assert!(!widths.is_empty(), "could not parse widths after resize from {after_clean:?}");
+    assert!(widths.contains(&120), "resized width 120 not reflected (saw {widths:?} in {after_clean:?})");
+
+    let del = client
+        .delete(format!("{}/api/code/sessions/{sid}/pty/{pty_id}", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn code_pty_ctrl_c_interrupts_ping() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_pty_ctrlc", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
+    let opened = pty_open(&client, &srv.base_url, &srv.token, &sid, Some(80), Some(24)).await;
+    let pty_id = opened["pty_id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "ping -n 30 127.0.0.1\r").await;
+    let _ = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "Pinging",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "\x03").await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "echo AFTER_CTRLC_13579\r").await;
+    let frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "AFTER_CTRLC_13579",
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    let combined = pty_combined_text(&frames, &pty_id);
+    assert!(combined.contains("AFTER_CTRLC_13579"), "shell did not recover after Ctrl+C; ping was not interrupted: {combined:?}");
+
+    let del = client
+        .delete(format!("{}/api/code/sessions/{sid}/pty/{pty_id}", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn code_pty_env_scrub_no_leak() {
+    std::env::set_var("MAOS_TOKEN", "leak-test-secret-123");
+    std::env::set_var("MAOS_SOVEREIGN_TOKEN", "leak-test-secret-456");
+    std::env::set_var("MAOS_AUDIT_KEY_PATH", "C:\\leak\\audit.key");
+    std::env::set_var("SOVEREIGN_TEST_LEAK", "leak-test-secret-789");
+
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_pty_env", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
+    let opened = pty_open(&client, &srv.base_url, &srv.token, &sid, Some(80), Some(24)).await;
+    let pty_id = opened["pty_id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    pty_send(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        &pty_id,
+        "if ($env:MAOS_TOKEN -or $env:MAOS_SOVEREIGN_TOKEN -or $env:MAOS_AUDIT_KEY_PATH) { 'LE'+'AK99' } else { 'CL'+'EAN99' }\r",
+    )
+    .await;
+    let frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "CLEAN99",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    let combined = strip_ansi_codes(&pty_combined_text(&frames, &pty_id));
+    assert!(combined.contains("CLEAN99"), "env scrub failed, expected CLEAN99, got: {combined:?}");
+    assert!(!combined.contains("LEAK99"), "daemon env leaked into PTY child: {combined:?}");
+
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "echo ('TO'+'KEN=[' + $env:MAOS_TOKEN + ']')\r").await;
+    let tok_frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "TOKEN=[]",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert!(strip_ansi_codes(&pty_combined_text(&tok_frames, &pty_id)).contains("TOKEN=[]"), "MAOS_TOKEN must be empty in child");
+
+    pty_send(&client, &srv.base_url, &srv.token, &sid, &pty_id, "echo ('SO'+'V=[' + $env:SOVEREIGN_TEST_LEAK + ']')\r").await;
+    let sov_frames = sse_wait_for_pty_text(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        &pty_id,
+        "SOV=[]",
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert!(strip_ansi_codes(&pty_combined_text(&sov_frames, &pty_id)).contains("SOV=[]"), "SOVEREIGN_* must be scrubbed");
+
+    let del = client
+        .delete(format!("{}/api/code/sessions/{sid}/pty/{pty_id}", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+
+    std::env::remove_var("MAOS_TOKEN");
+    std::env::remove_var("MAOS_SOVEREIGN_TOKEN");
+    std::env::remove_var("MAOS_AUDIT_KEY_PATH");
+    std::env::remove_var("SOVEREIGN_TEST_LEAK");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn code_pty_process_tree_gone_and_max3_conflict() {
+    let backend = Arc::new(FakeCodeLlm::with_responses(Vec::new()));
+    let srv = spawn_test_server("code_pty_limit", true, Some(backend)).await;
+    let client = reqwest::Client::new();
+    let sid = pty_create_session(&client, &srv.base_url, &srv.token).await;
+
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let opened = pty_open(&client, &srv.base_url, &srv.token, &sid, Some(80), Some(24)).await;
+        ids.push(opened["pty_id"].as_str().unwrap().to_owned());
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let fourth = client
+        .post(format!("{}/api/code/sessions/{sid}/pty", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "cols": 80, "rows": 24 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fourth.status(), 409);
+    assert!(fourth.text().await.unwrap().contains("pty_limit_reached"));
+
+    let victim = ids[0].clone();
+    let del = client
+        .delete(format!("{}/api/code/sessions/{sid}/pty/{victim}", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+    let del_json: Value = del.json().await.unwrap();
+    assert_eq!(del_json["closed"], true);
+
+    for (method, url, body) in [
+        ("POST", format!("/api/code/sessions/{sid}/pty/{victim}/input"), Some(json!({ "data": "echo hi\r" }))),
+        ("POST", format!("/api/code/sessions/{sid}/pty/{victim}/resize"), Some(json!({ "cols": 80, "rows": 24 }))),
+        ("DELETE", format!("/api/code/sessions/{sid}/pty/{victim}"), None),
+    ] {
+        let req = if method == "DELETE" {
+            client.delete(format!("{}{}", srv.base_url, url))
+        } else {
+            client.post(format!("{}{}", srv.base_url, url)).json(&body.unwrap())
+        };
+        let resp = req.header(AUTHORIZATION, format!("Bearer {}", srv.token)).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "deleted pty must be gone for {method} {url}");
+    }
+
+    let exit_frames = sse_wait_for_event(
+        &client,
+        &srv.base_url,
+        &srv.token,
+        &sid,
+        0,
+        "code.pty.exit",
+        &victim,
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    assert!(exit_frames.iter().any(|f| f.event == "code.pty.exit"
+        && f.data.get("pty_id").and_then(|v| v.as_str()) == Some(victim.as_str())),
+        "expected code.pty.exit after DELETE");
+
+    let reopened = client
+        .post(format!("{}/api/code/sessions/{sid}/pty", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "cols": 80, "rows": 24 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reopened.status(), 200, "slot must be freed after DELETE");
+
+    let audits = srv.state.audit.events_since(0).unwrap();
+    assert!(audits.iter().any(|e| e.event.get("kind").and_then(|v| v.as_str()) == Some("code_pty_close")
+        && e.event.get("pty_id").and_then(|v| v.as_str()) == Some(victim.as_str())));
+    assert!(audits.iter().any(|e| e.event.get("kind").and_then(|v| v.as_str()) == Some("code_pty_exit")
+        && e.event.get("pty_id").and_then(|v| v.as_str()) == Some(victim.as_str())));
 }
 
 #[tokio::test]
