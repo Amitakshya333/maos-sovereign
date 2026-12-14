@@ -88,6 +88,7 @@ export const AuditView: React.FC = () => {
   }, [loadAudit]);
 
   const handleVerify = async () => {
+    if (adminDenied) return;
     setVerifying(true);
     try {
       const res = await verifyAudit();
@@ -184,6 +185,9 @@ export const AuditView: React.FC = () => {
 
   const latestHash = auditEvents.length > 0 ? auditEvents[auditEvents.length - 1].hash : null;
   const error = localError ?? auditError;
+  const adminDenied = Boolean(
+    error && (error.includes('403') || error.toLowerCase().includes('admin required')),
+  );
   const loading = refreshing || (!telemetryLoaded && auditEvents.length === 0 && !error);
 
   return (
@@ -209,7 +213,8 @@ export const AuditView: React.FC = () => {
             type="button"
             className="btn-primary"
             onClick={() => void handleVerify()}
-            disabled={verifying}
+            disabled={verifying || adminDenied}
+            title={adminDenied ? 'Administrator access required to verify the audit chain' : undefined}
             data-testid="btn-verify-audit"
           >
             {verifying ? 'Verifying…' : 'Verify Chain'}
@@ -301,9 +306,11 @@ export const AuditView: React.FC = () => {
         <div className="state-box surface-card" style={{ borderColor: 'var(--status-red)' }}>
           <AlertCircleIcon size={20} className="state-icon" />
           <div className="state-title" style={{ color: 'var(--status-red)' }}>
-            Audit Read Error
+            {adminDenied ? 'Administrator Access Required' : 'Audit Read Error'}
           </div>
-          <p className="state-message">{error}</p>
+          <p className="state-message">
+            {adminDenied ? 'Administrator access is required to view or verify the audit trail.' : error}
+          </p>
         </div>
       )}
 

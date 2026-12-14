@@ -4731,6 +4731,16 @@
   color: var(--text-2);
 }
 
+.cw-form-hint {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+
+.cw-form-error {
+  font-size: var(--text-xs);
+  color: var(--pill-red-ink);
+}
+
 .cw-create-submit-row {
   display: flex;
   justify-content: flex-end;

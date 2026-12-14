@@ -91,6 +91,53 @@ function statusBadgeInfo(r: RoutineRow): { label: string; cls: string } {
   return { label: 'never run', cls: 'cw-status-muted' };
 }
 
+const WEEKDAY_RE = /^(monday|mondays|tuesday|tuesdays|wednesday|wednesdays|thursday|thursdays|friday|fridays|saturday|saturdays|sunday|sundays)$/;
+const HH_MM_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i;
+
+function validateRoutineSchedule(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null; // falls back to default weekdays 09:00
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('every ')) {
+    const spec = lower.slice(6).trim();
+    const match = /^(\d+)\s*([smh])$/.exec(spec);
+    if (match && Number(match[1]) > 0) return null;
+    return 'Use a positive interval such as every 15m, every 2h, or every 30s.';
+  }
+  if (lower.startsWith('daily ')) {
+    if (HH_MM_RE.test(lower.slice(6).trim())) return null;
+    return 'Daily schedules must use 24-hour HH:MM time (e.g. daily 09:00).';
+  }
+  if (lower.startsWith('weekdays ')) {
+    if (HH_MM_RE.test(lower.slice(9).trim())) return null;
+    return 'Weekday schedules must use 24-hour HH:MM time (e.g. weekdays 08:30).';
+  }
+  const spaceIdx = lower.search(/\s/);
+  if (spaceIdx > 0) {
+    const head = lower.slice(0, spaceIdx);
+    const rest = lower.slice(spaceIdx).trim();
+    if (WEEKDAY_RE.test(head)) {
+      if (HH_MM_RE.test(rest)) return null;
+      return `Weekly schedules must use 24-hour HH:MM time (e.g. ${head} 09:00).`;
+    }
+  }
+  const tsCandidate = /^at\s+/i.test(trimmed) ? trimmed.replace(/^at\s+/i, '').trim() : trimmed;
+  if (ISO_TS_RE.test(tsCandidate) && Number.isFinite(Date.parse(tsCandidate))) {
+    return null;
+  }
+  return 'Use weekdays 08:30, daily 09:00, Mondays 09:00, every 15m, or an ISO UTC timestamp (2026-12-20T09:00:00Z).';
+}
+
+function friendlyRoutineError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback;
+  const cleaned = raw.replace(/^HTTP \d+:\s*/i, '').replace(/^invalid_input:\s*/i, '').trim();
+  if (/unsupported routine schedule|invalid interval/i.test(cleaned)) {
+    return 'Enter a valid schedule such as weekdays 08:30, daily 09:00, Mondays 09:00, or every 15m.';
+  }
+  return cleaned || fallback;
+}
+
 function calendarSlotBadge(r: RoutineRow, day: WeekDaySlot): { label: string; cls: string } {
   if (r.running_since || r.last_status === 'running') {
     return { label: 'running', cls: 'cw-status-accent' };
@@ -140,6 +187,20 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const [overlapPolicy, setOverlapPolicy] = useState<'skip' | 'wait'>('skip');
   const [runLocation, setRunLocation] = useState<'thread' | 'main'>('thread');
   const [taskMode, setTaskMode] = useState<'freeform' | 'file_organize' | 'digest'>('freeform');
+
+  const scheduleError = useMemo(() => validateRoutineSchedule(scheduleDraft), [scheduleDraft]);
+
+  const resetCreateForm = useCallback(() => {
+    setTitleDraft('');
+    setBotId('analyst');
+    setScheduleDraft('weekdays 08:30');
+    setModeDraft('tell');
+    setMissedPolicy('skip');
+    setOverlapPolicy('skip');
+    setRunLocation('thread');
+    setTaskMode('freeform');
+    setErrorMsg(null);
+  }, []);
 
   const roster = useMemo(() => buildCoworkerRoster(agents, domain), [agents, domain]);
   const coworkerById = useMemo(() => {
@@ -217,7 +278,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = titleDraft.trim();
-    if (!title || creating) return;
+    if (!title || scheduleError || creating) return;
     setCreating(true);
     setErrorMsg(null);
     try {
@@ -233,10 +294,10 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
         run_location: runLocation,
       });
       setRoutines((prev) => [created, ...prev]);
-      setTitleDraft('');
+      resetCreateForm();
       setCreateOpen(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not create routine.');
+      setErrorMsg(friendlyRoutineError(err, 'Could not create routine.'));
     } finally {
       setCreating(false);
     }
@@ -356,7 +417,14 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
             <button
               type="button"
               className="cw-btn cw-btn-primary"
-              onClick={() => setCreateOpen((v) => !v)}
+              onClick={() => {
+                if (createOpen) {
+                  resetCreateForm();
+                  setCreateOpen(false);
+                } else {
+                  setCreateOpen(true);
+                }
+              }}
               data-testid="routines-new-btn"
             >
               <PlusIcon size={14} /> New routine
@@ -403,7 +471,18 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                   value={scheduleDraft}
                   onChange={(e) => setScheduleDraft(e.target.value)}
                   aria-label="Schedule"
+                  aria-invalid={Boolean(scheduleError)}
+                  data-testid="routine-schedule-input"
                 />
+                {scheduleError ? (
+                  <span className="cw-form-error" role="alert" data-testid="routine-schedule-error">
+                    {scheduleError}
+                  </span>
+                ) : (
+                  <span className="cw-form-hint">
+                    weekdays 08:30 · daily 09:00 · Mondays 09:00 · every 15m
+                  </span>
+                )}
               </label>
               <label className="cw-form-field">
                 <span className="cw-form-label">Mode</span>
@@ -448,10 +527,23 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
               </label>
             </div>
             <div className="cw-create-submit-row">
-              <button type="button" className="cw-btn" onClick={() => setCreateOpen(false)}>
+              <button
+                type="button"
+                className="cw-btn"
+                onClick={() => {
+                  resetCreateForm();
+                  setCreateOpen(false);
+                }}
+                data-testid="routine-cancel-btn"
+              >
                 Cancel
               </button>
-              <button type="submit" className="cw-btn cw-btn-primary" disabled={!titleDraft.trim() || creating} data-testid="routine-save-btn">
+              <button
+                type="submit"
+                className="cw-btn cw-btn-primary"
+                disabled={!titleDraft.trim() || Boolean(scheduleError) || creating}
+                data-testid="routine-save-btn"
+              >
                 {creating ? 'Saving…' : 'Save routine'}
               </button>
             </div>
