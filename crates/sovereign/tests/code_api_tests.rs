@@ -130,9 +130,23 @@ async fn spawn_test_server(
     code_enabled: bool,
     backend: Option<Arc<dyn LlmBackend>>,
 ) -> TestServer {
+    let code_section = if code_enabled {
+        "enabled = true\nrepo_root = \"./workspace/repo\"\ncontext_window = 16384\n"
+    } else {
+        "enabled = false\nrepo_root = \"./workspace/repo\"\ncontext_window = 16384\n"
+    };
+    spawn_code_server_with_section(label, "./workspace", code_section, backend).await
+}
+
+async fn spawn_code_server_with_section(
+    label: &str,
+    workspace_rel: &str,
+    code_section: &str,
+    backend: Option<Arc<dyn LlmBackend>>,
+) -> TestServer {
     let tmp = TempDirGuard::new(label);
     let data_dir = tmp.path().join("data");
-    let ws = tmp.path().join("workspace");
+    let ws = tmp.path().join(workspace_rel);
     let repo = ws.join("repo");
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -148,7 +162,7 @@ async fn spawn_test_server(
     fs::write(
         &cfg_path,
         format!(
-            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nbots_dir = \"./bots\"\ntemplates_dir = \"./templates\"\n\n[code]\nenabled = {code_enabled}\nrepo_root = \"./workspace/repo\"\ncontext_window = 16384\n"
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"{workspace_rel}\"\nbots_dir = \"./bots\"\ntemplates_dir = \"./templates\"\n\n[code]\n{code_section}"
         ),
     )
     .unwrap();
@@ -1294,4 +1308,445 @@ async fn code_editor_confines_reads_and_writes_and_saves_atomically() {
     }
     let src = srv._tmp.path().join("workspace/repo/src");
     assert!(fs::read_dir(src).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+}
+
+fn displayed_test_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+#[tokio::test]
+async fn code_workspace_omitted_uses_workspace_root_without_doubling() {
+    // Bug 1: with no repo_root configured, an omitted workspace must resolve to
+    // workspace_root itself — never workspace_root joined with "maos-workspace".
+    let srv = spawn_code_server_with_section(
+        "ws_default_root",
+        "./ws/maos-workspace",
+        "enabled = true\ncontext_window = 16384\n",
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "omitted workspace must resolve to the default root");
+    let sess: Value = resp.json().await.unwrap();
+    let repo_str = sess["repo_root"].as_str().unwrap();
+    assert!(
+        !repo_str.contains("maos-workspace/maos-workspace")
+            && !repo_str.contains(r"maos-workspace\maos-workspace"),
+        "doubled default root: {repo_str}"
+    );
+    let canon = fs::canonicalize(srv._tmp.path().join("ws/maos-workspace")).unwrap();
+    assert_eq!(repo_str, displayed_test_path(&canon));
+}
+
+#[tokio::test]
+async fn code_workspace_absolute_pick_and_reopen_do_not_double() {
+    let srv = spawn_test_server(
+        "ws_pick_abs",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // (b) Picking an absolute root ending in maos-workspace keeps it exactly.
+    let ext = TempDirGuard::new("ws_pick_external");
+    let root = ext.path().join("maos-workspace");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let first = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": root.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let first_json: Value = first.json().await.unwrap();
+    let picked = first_json["repo_root"].as_str().unwrap().to_owned();
+    let canon = displayed_test_path(&fs::canonicalize(&root).unwrap());
+    assert_eq!(picked, canon, "absolute pick must set the root exactly");
+    assert!(
+        !picked.contains("maos-workspace/maos-workspace")
+            && !picked.contains(r"maos-workspace\maos-workspace"),
+        "doubled picked root: {picked}"
+    );
+
+    // (c) Re-opening the Recent root (re-sending the resolved root) is stable.
+    let second = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": picked.clone() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let second_json: Value = second.json().await.unwrap();
+    assert_eq!(second_json["repo_root"].as_str().unwrap(), picked);
+}
+
+#[tokio::test]
+async fn code_workspace_blank_and_relative_paths_rejected() {
+    let srv = spawn_test_server(
+        "ws_bad_paths",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // (d) Blank or relative non-'..' workspace paths are 400, not silent defaults.
+    for bad in ["", "   ", "src", "sub/dir", "notes.md"] {
+        let resp = client
+            .post(format!("{}/api/code/sessions", srv.base_url))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .json(&json!({ "workspace": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "workspace {bad:?} must be rejected with 400");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("workspace"), "unexpected body for {bad:?}: {body}");
+    }
+    let rel = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": "src" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel.status(), 400);
+    assert!(rel.text().await.unwrap().contains("absolute path"));
+
+    // '..' traversal keeps its existing 403 behavior.
+    let trav = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": "../outside" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), 403);
+}
+
+#[tokio::test]
+async fn code_fixture_tree_lists_real_files_with_excludes() {
+    // (e) + tree excludes: real files listed; target/, node_modules/, .git/,
+    // .gitignore'd entries hidden.
+    let srv = spawn_test_server(
+        "ws_tree_fixture",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let repo = srv._tmp.path().join("workspace/repo");
+    fs::write(repo.join("README.md"), "# Fixture\n").unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/guide.md"), "guide\n").unwrap();
+    fs::write(repo.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+    fs::create_dir_all(repo.join("target/debug")).unwrap();
+    fs::write(repo.join("target/debug/out"), "bin").unwrap();
+    fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    fs::write(repo.join("node_modules/pkg/index.js"), "module.exports={};").unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+    fs::write(repo.join(".gitignore"), "ignored.log\nbuild/\n").unwrap();
+    fs::write(repo.join("ignored.log"), "noise\n").unwrap();
+    fs::create_dir_all(repo.join("build")).unwrap();
+    fs::write(repo.join("build/out.txt"), "noise\n").unwrap();
+
+    let sess: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap();
+
+    let files_resp = client
+        .get(format!("{}/api/code/sessions/{sid}/files?depth=3", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(files_resp.status(), 200);
+    let files_json: Value = files_resp.json().await.unwrap();
+    let files = files_json["files"].as_array().unwrap();
+    for want in ["src/lib.rs", "src/extra.rs", "README.md", "docs/guide.md"] {
+        assert!(files.iter().any(|f| f == want), "missing {want}: {files:?}");
+    }
+    for f in files {
+        let s = f.as_str().unwrap();
+        assert!(
+            s != ".git" && !s.starts_with(".git/") && !s.starts_with("target/") && !s.starts_with("node_modules/") && s != "ignored.log" && !s.starts_with("build/"),
+            "excluded path leaked: {s}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn code_sessions_report_git_branch() {
+    let srv = spawn_test_server(
+        "ws_git_branch",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let repo = srv._tmp.path().join("workspace/repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/login\n").unwrap();
+
+    let sess: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap();
+    assert_eq!(sess["git_branch"], json!("feature/login"));
+
+    let detail: Value = client
+        .get(format!("{}/api/code/sessions/{sid}", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["session_id"], json!(sid));
+    assert_eq!(detail["git_branch"], json!("feature/login"));
+
+    // Detached HEAD reports the short 7-char sha.
+    fs::write(
+        repo.join(".git/HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    let detached: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detached["git_branch"], json!("0123456"));
+
+    // A directory that is not a git repo reports null.
+    let plain = TempDirGuard::new("ws_git_plain");
+    fs::create_dir_all(plain.path().join("src")).unwrap();
+    fs::write(plain.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    let nogit: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "workspace": plain.path().to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(nogit["git_branch"].is_null(), "expected null branch, got {nogit:?}");
+}
+
+#[tokio::test]
+async fn code_search_requires_admin_and_confines_paths() {
+    let srv = spawn_test_server(
+        "ws_search_acl",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // Non-admin is refused before any session lookup.
+    let non_admin = "non-admin-search-token";
+    srv.state
+        .users
+        .add_user(&NewUser::new("usr_non_admin_search", "Viewer", vec!["ops".into()], vec!["internal".into()], non_admin).unwrap())
+        .unwrap();
+    let denied = client
+        .get(format!("{}/api/code/sessions/cs_nope/search?q=x", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {non_admin}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    let sess: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap();
+
+    // Missing / blank query is 400.
+    for qs in ["", "   "] {
+        let r = client
+            .get(format!("{}/api/code/sessions/{sid}/search", srv.base_url))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .query(&[("q", qs)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "blank query must be 400");
+    }
+    let missing = client
+        .get(format!("{}/api/code/sessions/{sid}/search", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 400);
+
+    // The query is a literal string, never a path: even ".." searches literally.
+    let literal = client
+        .get(format!("{}/api/code/sessions/{sid}/search", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .query(&[("q", "..")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(literal.status(), 200);
+}
+
+#[tokio::test]
+async fn code_search_literal_caps_binary_and_case_toggle() {
+    let srv = spawn_test_server(
+        "ws_search_caps",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let repo = srv._tmp.path().join("workspace/repo");
+    fs::write(
+        repo.join("a.txt"),
+        "alpha first\nHello World\nhello again\nHELLO up\nMiXeD token here\na needle in hay\n",
+    )
+    .unwrap();
+    let big: String = (0..600).map(|i| format!("filler needle {i}\n")).collect();
+    fs::write(repo.join("big.rs"), big).unwrap();
+    fs::write(repo.join("binary.bin"), [0, 159, 146, 150, 110, 101, 101, 100, 108, 101]).unwrap();
+    let large = "x".repeat(2 * 1024 * 1024 + 10);
+    fs::write(repo.join("large.txt"), large.as_bytes()).unwrap();
+    fs::create_dir_all(repo.join("target")).unwrap();
+    fs::write(repo.join("target/skip.rs"), "needle in target\n").unwrap();
+    fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(repo.join("ignored.txt"), "needle ignored\n").unwrap();
+
+    let sess: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap();
+    let search = |q: &str, case: Option<bool>| {
+        let mut req = client
+            .get(format!("{}/api/code/sessions/{sid}/search", srv.base_url))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .query(&[("q", q)]);
+        if let Some(c) = case {
+            req = req.query(&[("case_sensitive", if c { "true" } else { "false" })]);
+        }
+        req
+    };
+
+    // 600 big.rs lines + 1 a.txt line: capped at 500 with truncated set.
+    let capped: Value = search("needle", None).send().await.unwrap().json().await.unwrap();
+    let capped_matches = capped["matches"].as_array().unwrap();
+    assert_eq!(capped_matches.len(), 500);
+    assert_eq!(capped["truncated"], true);
+    assert!(capped_matches.iter().any(|m| m["path"] == json!("a.txt")
+        && m["line"] == json!(6)
+        && m["column"] == json!(3)));
+    for bad in ["binary.bin", "large.txt", "target/skip.rs", "ignored.txt"] {
+        assert!(
+            !capped_matches.iter().any(|m| m["path"].as_str().unwrap().contains(bad)),
+            "{bad} must be skipped: {capped_matches:?}"
+        );
+    }
+
+    // Case toggle: insensitive finds the mixed-case line, sensitive misses it.
+    let ci: Value = search("mixed", Some(false)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ci["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(ci["truncated"], false);
+    let cs: Value = search("mixed", Some(true)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(cs["matches"].as_array().unwrap().len(), 0);
+    assert_eq!(cs["truncated"], false);
+    let exact: Value = search("MiXeD", Some(true)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(exact["matches"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn code_search_file_cap_truncates() {
+    let srv = spawn_test_server(
+        "ws_search_filecap",
+        true,
+        Some(Arc::new(FakeCodeLlm::with_responses(Vec::new()))),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let repo = srv._tmp.path().join("workspace/repo");
+    for i in 0..210 {
+        fs::write(repo.join(format!("cap_{i:03}.txt")), "cap token here\n").unwrap();
+    }
+    let sess: Value = client
+        .post(format!("{}/api/code/sessions", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap();
+    let res: Value = client
+        .get(format!("{}/api/code/sessions/{sid}/search", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .query(&[("q", "cap token")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let matches = res["matches"].as_array().unwrap();
+    // The 200-file scan cap fires before the 500-match cap: exactly the first
+    // 200 matching files are reported and `truncated` is set.
+    assert_eq!(matches.len(), 200);
+    assert_eq!(res["truncated"], true);
 }

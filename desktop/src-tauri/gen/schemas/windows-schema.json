@@ -189,6 +189,12 @@
           "markdownDescription": "Enables the code_pick_folder command without any pre-configured scope."
         },
         {
+          "description": "Enables the code_reveal_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-reveal-path",
+          "markdownDescription": "Enables the code_reveal_path command without any pre-configured scope."
+        },
+        {
           "description": "Enables the notch_backdrop_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-notch-backdrop-status",
@@ -277,6 +283,12 @@
           "type": "string",
           "const": "deny-code-pick-folder",
           "markdownDescription": "Denies the code_pick_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_reveal_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-reveal-path",
+          "markdownDescription": "Denies the code_reveal_path command without any pre-configured scope."
         },
         {
           "description": "Denies the notch_backdrop_status command without any pre-configured scope.",

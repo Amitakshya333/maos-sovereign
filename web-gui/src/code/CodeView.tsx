@@ -1,18 +1,29 @@
-// Code workspace (Stage C-2 + C-3): repo/file picker, built-in line-mode terminal,
-// prompt composer with @file scoping, streaming output, tool timeline, edit log,
-// and inline approvals via POST /api/approvals/{id}. Contract lives in codeClient.ts.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+// Code workspace v2 (Cursor/Zed IDE layout): workspace switcher header, E/S/H activity rail,
+// lazy-loaded CodeMirror 6 editor with bottom Terminal/Output/Problems panel under editor only,
+// resizable full-height right Agent panel with grouped tool steps, CodeDiffView, and CodeComposer.
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from 'react';
 import {
   AlertCircleIcon,
-  AtSignIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   ClockIcon,
   CloseIcon,
   EvidenceIcon,
+  HelpIcon,
+  PlusIcon,
   RefreshIcon,
-  SendArrowIcon,
-  StopSquareIcon,
+  SearchIcon,
+  SidebarIcon,
   TerminalIcon,
 } from '../components/icons';
 import { useOptionalSession } from '../api/sessionStore';
@@ -20,7 +31,33 @@ import { MarkdownText } from '../components/MarkdownText';
 import { useModelSelector } from '../ring/useModelSelector';
 import type { ConfiguredModelInfo } from '../types';
 import { sanitizeToolLeak } from '../utils/sanitizeToolLeak';
-import { CodeEditor } from './CodeEditor';
+import { CodeComposer } from './CodeComposer';
+import { CodeDiffView } from './CodeDiffView';
+import {
+  CODE_SHORTCUTS,
+  fileBaseName,
+  loadCodeLayout,
+  matchCodeShortcut,
+  normalizeCodePath,
+  openBottomTab,
+  parseProblemsOutput,
+  rankMentionCandidates,
+  resetBottomHeight,
+  resetLeftWidth,
+  resetRightWidth,
+  resizeBottomPanel,
+  resizeLeftPanel,
+  resizeRightPanel,
+  saveCodeLayout,
+  summarizeToolSteps,
+  toggleActivityTab,
+  toggleBottomMaximized,
+  toggleBottomPanel,
+  toggleLeftSidebar,
+  type CodeProblem,
+  type CodeWorkspaceLayout,
+  type ComposerSlashCommand,
+} from './codeWorkspaceModel';
 import {
   INITIAL_EDITOR_STATE,
   applyModelEditEvent,
@@ -40,6 +77,7 @@ import {
   cancelCodeTerminal,
   createCodeSession,
   decideCodeApproval,
+  desktopRevealPath,
   getCodeConfig,
   getCodeFile,
   isCodeAdminDenied,
@@ -53,13 +91,19 @@ import {
   runCodeTerminal,
   saveCodeFile,
   saveRecentCodeFolder,
+  searchCodeFiles,
   streamCodeEvents,
   streamCodeMessage,
   type CodeConfig,
+  type CodeSearchMatch,
   type CodeSessionListItem,
   type CodeStreamEvent,
 } from './codeClient';
 import './code.css';
+
+const CodeEditor = lazy(() =>
+  import('./CodeEditor').then((m) => ({ default: m.CodeEditor })),
+);
 
 interface ChatMsg {
   id: number;
@@ -75,6 +119,8 @@ interface ToolEntry {
   summary?: string;
   bytes?: number;
   turnId?: string;
+  startedAt?: number;
+  durationMs?: number;
 }
 
 interface EditEntry {
@@ -105,6 +151,12 @@ interface TerminalLogEntry {
   text: string;
 }
 
+interface OutputLogEntry {
+  id: number;
+  text: string;
+  level: 'info' | 'warn' | 'error';
+}
+
 interface TerminalRunTracker {
   cmd: string;
   sseStarted: boolean;
@@ -113,6 +165,19 @@ interface TerminalRunTracker {
   httpSettled: boolean;
   httpOutput: string;
 }
+
+interface ApprovalDiffInfo {
+  path: string;
+  before: string;
+  after: string;
+  line?: number;
+}
+
+const SESSION_STORAGE_KEY = 'maos:code:session-id';
+const PINNED_FILES_STORAGE_KEY = 'maos:code:pinned-files';
+const RECENT_FILES_STORAGE_KEY = 'maos:code:recent-files';
+const MAX_RECENT_FILES = 10;
+const MAX_CHAT_TERMINAL_CHARS = 6000;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -142,6 +207,19 @@ function formatElapsed(totalSeconds: number): string {
   const m = Math.floor(totalSeconds / 60);
   const s = totalSeconds % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return 'recent';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const diffMin = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.round(diffHr / 24);
+  return `${diffDays}d ago`;
 }
 
 function dedupeConsecutiveLines(text: string): string {
@@ -206,15 +284,18 @@ function formatArgsSummary(value: string | Record<string, unknown> | undefined):
 }
 
 function previewSegments(preview: unknown): Array<{ label: string; value: string }> {
-  if (typeof preview === 'string') return preview ? [{ label: 'preview', value: stripVerbatimPrefix(preview) }] : [];
+  if (typeof preview === 'string') {
+    return preview ? [{ label: 'preview', value: stripVerbatimPrefix(preview) }] : [];
+  }
   if (!preview || typeof preview !== 'object') return [];
   const obj = preview as Record<string, unknown>;
   const rows: Array<{ label: string; value: string }> = [];
   const seen = new Set<string>();
   const push = (label: string, value: unknown) => {
     seen.add(label);
-    if (typeof value === 'string' && value.trim()) rows.push({ label, value: stripVerbatimPrefix(value) });
-    else if (typeof value === 'number' || typeof value === 'boolean') {
+    if (typeof value === 'string' && value.trim()) {
+      rows.push({ label, value: stripVerbatimPrefix(value) });
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
       rows.push({ label, value: String(value) });
     } else if (Array.isArray(value) && value.length > 0) {
       rows.push({ label, value: value.map((v) => String(v)).join(' ') });
@@ -231,8 +312,6 @@ function previewSegments(preview: unknown): Array<{ label: string; value: string
   push('summary', obj.summary);
   push('reason', obj.reason);
   push('notice', obj.notice);
-  // Unknown keys (incl. alias spellings): labeled rows, one nesting level
-  // flattened — never a raw JSON dump.
   for (const [key, value] of Object.entries(obj)) {
     if (seen.has(key)) continue;
     if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -246,20 +325,46 @@ function previewSegments(preview: unknown): Array<{ label: string; value: string
   return rows;
 }
 
-function scopePromptWithPinnedFile(rawPrompt: string, pinnedFile: string | null): string {
-  const prompt = rawPrompt.trim();
-  const pinned = pinnedFile?.trim();
-  if (!prompt || !pinned) return prompt;
-  const escaped = pinned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (new RegExp(`(?:^|\\s)@${escaped}(?:\\s|$)`).test(prompt)) {
-    return prompt;
+function extractApprovalDiff(preview: unknown): ApprovalDiffInfo | null {
+  if (!preview || typeof preview !== 'object') return null;
+  const obj = preview as Record<string, unknown>;
+  const path = typeof obj.path === 'string' && obj.path.trim() ? stripVerbatimPrefix(obj.path) : '';
+  const line =
+    typeof obj.start_line === 'number'
+      ? obj.start_line
+      : typeof obj.line === 'number'
+        ? obj.line
+        : undefined;
+  if (typeof obj.before === 'string' && typeof obj.after === 'string') {
+    return { path: path || 'pending change', before: obj.before, after: obj.after, line };
   }
-  return `@${pinned} ${prompt}`;
+  if (typeof obj.diff === 'string' && obj.diff.trim()) {
+    const beforeLines: string[] = [];
+    const afterLines: string[] = [];
+    for (const raw of obj.diff.split(/\r?\n/)) {
+      if (raw.startsWith('---') || raw.startsWith('+++') || raw.startsWith('@@')) continue;
+      if (raw.startsWith('-')) {
+        beforeLines.push(raw.slice(1));
+      } else if (raw.startsWith('+')) {
+        afterLines.push(raw.slice(1));
+      } else if (raw.startsWith(' ')) {
+        const text = raw.slice(1);
+        beforeLines.push(text);
+        afterLines.push(text);
+      } else {
+        beforeLines.push(raw);
+        afterLines.push(raw);
+      }
+    }
+    return {
+      path: path || 'pending change',
+      before: beforeLines.join('\n'),
+      after: afterLines.join('\n'),
+      line,
+    };
+  }
+  return null;
 }
-
-const SESSION_STORAGE_KEY = 'maos:code:session-id';
-const PINNED_FILES_STORAGE_KEY = 'maos:code:pinned-files';
-const MAX_CHAT_TERMINAL_CHARS = 6000;
 
 function loadPinnedFilesMap(): Record<string, string> {
   try {
@@ -286,6 +391,38 @@ function savePinnedFileForSession(sessionId: string, pinned: string | null): voi
   }
 }
 
+function loadRecentFilesMap(): Record<string, string[]> {
+  try {
+    const raw = window.localStorage.getItem(RECENT_FILES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string[]>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRecentFileForRoot(root: string, relPath: string): string[] {
+  const key = normalizeCodePath(stripVerbatimPrefix(root || 'default')).toLowerCase();
+  const clean = normalizeCodePath(relPath);
+  const map = loadRecentFilesMap();
+  const existing = Array.isArray(map[key]) ? map[key] : [];
+  const next = [clean, ...existing.filter((p) => p !== clean)].slice(0, MAX_RECENT_FILES);
+  map[key] = next;
+  try {
+    window.localStorage.setItem(RECENT_FILES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // storage unavailable
+  }
+  return next;
+}
+
+function readRecentFilesForRoot(root: string): string[] {
+  const key = normalizeCodePath(stripVerbatimPrefix(root || 'default')).toLowerCase();
+  const map = loadRecentFilesMap();
+  return Array.isArray(map[key]) ? map[key] : [];
+}
+
 let msgSeq = 0;
 function nextMsgId(): number {
   msgSeq += 1;
@@ -298,6 +435,12 @@ function nextTermId(): number {
   return termSeq;
 }
 
+let outSeq = 0;
+function nextOutputId(): number {
+  outSeq += 1;
+  return outSeq;
+}
+
 export function CodeView() {
   const [config, setConfig] = useState<CodeConfig | null>(null);
   const [configChecked, setConfigChecked] = useState(false);
@@ -305,6 +448,7 @@ export function CodeView() {
   const [adminDenied, setAdminDenied] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [repoRoot, setRepoRoot] = useState('');
+  const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [pinnedFile, setPinnedFile] = useState<string | null>(null);
   const [msgs, setMsgs] = useState<ChatMsg[]>([]);
   const [tools, setTools] = useState<ToolEntry[]>([]);
@@ -315,6 +459,7 @@ export function CodeView() {
   const [error, setError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  const [attachedChips, setAttachedChips] = useState<string[]>([]);
   const [phase, setPhase] = useState('Thinking…');
   const [elapsedSec, setElapsedSec] = useState(0);
   const [turnStatus, setTurnStatus] = useState<TurnStatus | null>(null);
@@ -322,10 +467,6 @@ export function CodeView() {
   const [sessions, setSessions] = useState<CodeSessionListItem[]>([]);
   const [repoFiles, setRepoFiles] = useState<string[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
-  const [fileOpen, setFileOpen] = useState(false);
-  const [fileIndex, setFileIndex] = useState(0);
-  const [fileQuery, setFileQuery] = useState<string | null>(null);
-  const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
   const [drawerFilter, setDrawerFilter] = useState('');
   const [workspaceBarOpen, setWorkspaceBarOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<'folder' | 'file'>('folder');
@@ -333,34 +474,60 @@ export function CodeView() {
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false);
   const [recentFolders, setRecentFolders] = useState<string[]>(() => loadRecentCodeFolders());
+  const [recentFiles, setRecentFiles] = useState<string[]>([]);
 
-  // Built-in line-mode terminal state (admin-only).
-  const [terminalOpen, setTerminalOpen] = useState(false);
+  // Search-in-files panel state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchMatches, setSearchMatches] = useState<CodeSearchMatch[]>([]);
+  const [searchTruncated, setSearchTruncated] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  // Header switcher, Quick Open (Ctrl+P), Shortcuts Help (?)
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const [quickOpenQuery, setQuickOpenQuery] = useState('');
+  const [quickOpenIdx, setQuickOpenIdx] = useState(0);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // IDE split layout state (persisted)
+  const [layout, setLayout] = useState<CodeWorkspaceLayout>(() => loadCodeLayout());
+  const [draggingSplit, setDraggingSplit] = useState<'left' | 'right' | 'bottom' | null>(null);
+  const [expandedStepGroups, setExpandedStepGroups] = useState<Record<string, boolean>>({});
+
+  // Built-in terminal, Output & Editor state
   const [termCwd, setTermCwd] = useState('');
   const [termCommand, setTermCommand] = useState('');
   const [termEntries, setTermEntries] = useState<TerminalLogEntry[]>([]);
+  const [outputEntries, setOutputEntries] = useState<OutputLogEntry[]>([]);
   const [termBusy, setTermBusy] = useState(false);
   const [termExitCode, setTermExitCode] = useState<number | null>(null);
   const [termCancelled, setTermCancelled] = useState(false);
   const [termError, setTermError] = useState<string | null>(null);
   const [termHistory, setTermHistory] = useState<string[]>([]);
-  const [editorOpen, setEditorOpen] = useState(false);
   const [editorState, setEditorState] = useState<EditorState>(INITIAL_EDITOR_STATE);
   const [editorLoadingPath, setEditorLoadingPath] = useState<string | null>(null);
+  const [activeLineHint, setActiveLineHint] = useState<number | null>(null);
 
-  const [modelOpen, setModelOpen] = useState(false);
-  const [modelPopoverPos, setModelPopoverPos] = useState<{
-    vertical: 'up' | 'down';
-    horizontal: 'left' | 'right';
-    maxHeight: number;
-  }>({ vertical: 'up', horizontal: 'left', maxHeight: 340 });
+  const updateLayout = useCallback(
+    (updater: (prev: CodeWorkspaceLayout) => CodeWorkspaceLayout) => {
+      setLayout((prev) => {
+        const next = updater(prev);
+        saveCodeLayout(next);
+        return next;
+      });
+    },
+    [],
+  );
 
   const sessionRef = useRef<string | null>(null);
   const repoRootRef = useRef('');
   repoRootRef.current = repoRoot;
   const editorStateRef = useRef<EditorState>(editorState);
   editorStateRef.current = editorState;
-  const modelWrapRef = useRef<HTMLDivElement>(null);
+  const switcherRef = useRef<HTMLDivElement>(null);
+  const centerPaneRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
   const termBusyRef = useRef(false);
   const decidingRef = useRef(false);
@@ -375,6 +542,8 @@ export function CodeView() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const termScrollRef = useRef<HTMLDivElement>(null);
   const termInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const quickOpenInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
   const restoredRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -388,6 +557,8 @@ export function CodeView() {
   const pendingTermRunRef = useRef<TerminalRunTracker | null>(null);
   const termHistoryIdxRef = useRef(-1);
   const termDraftBeforeHistoryRef = useRef('');
+  const lastUserPromptRef = useRef<string | null>(null);
+  const pendingJumpRef = useRef<{ path: string; line: number } | null>(null);
 
   const setBusyBoth = useCallback((v: boolean) => {
     busyRef.current = v;
@@ -397,6 +568,12 @@ export function CodeView() {
   const setTermBusyBoth = useCallback((v: boolean) => {
     termBusyRef.current = v;
     setTermBusy(v);
+  }, []);
+
+  const appendOutput = useCallback((text: string, level: OutputLogEntry['level'] = 'info') => {
+    const clean = text.trim();
+    if (!clean) return;
+    setOutputEntries((prev) => [...prev.slice(-299), { id: nextOutputId(), text: clean, level }]);
   }, []);
 
   const appendTermEntry = useCallback((entry: TerminalLogEntry) => {
@@ -420,7 +597,6 @@ export function CodeView() {
     const roleRank = (r: string) => (r === 'code' ? 0 : r === 'reasoning' ? 1 : 2);
     const sorted = [...modelSel.models].sort((a, b) => roleRank(a.role) - roleRank(b.role));
     for (const m of sorted) {
-      // Exclude vision models lacking mmproj (e.g. text-only fallback or unconfigured qwen2.5-vl-7b)
       if (m.role === 'vision' && !m.has_mmproj) continue;
       if (seen.has(m.id)) continue;
       seen.add(m.id);
@@ -448,52 +624,23 @@ export function CodeView() {
     enable_thinking: effectiveThinking,
   };
 
-  useLayoutEffect(() => {
-    if (!modelOpen) return;
-    const updatePlacement = () => {
-      const el = modelWrapRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const spaceAbove = Math.max(0, rect.top - 12);
-      const spaceBelow = Math.max(0, vh - rect.bottom - 12);
-      const vertical: 'up' | 'down' = spaceAbove < 300 && spaceBelow > spaceAbove ? 'down' : 'up';
-      const availableV = vertical === 'down' ? spaceBelow : spaceAbove;
-      const maxHeight = Math.max(160, Math.min(360, Math.floor(availableV)));
-      const popWidth = 280;
-      const fitsLeft = rect.left + popWidth <= vw - 12;
-      const fitsRight = rect.right >= popWidth + 12;
-      const horizontal: 'left' | 'right' =
-        !fitsRight || (fitsLeft && rect.left < vw / 2) ? 'left' : 'right';
-      setModelPopoverPos({ vertical, horizontal, maxHeight });
-    };
-    updatePlacement();
-    window.addEventListener('resize', updatePlacement);
-    return () => window.removeEventListener('resize', updatePlacement);
-  }, [modelOpen]);
-
   useEffect(() => {
-    if (!modelOpen) return;
-    const onDoc = (e: MouseEvent) => {
-      if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
-        setModelOpen(false);
+    if (!switcherOpen) return undefined;
+    const onDocDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModelOpen(false);
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false);
     };
-    document.addEventListener('mousedown', onDoc);
-    window.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onEsc);
     return () => {
-      document.removeEventListener('mousedown', onDoc);
-      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onEsc);
     };
-  }, [modelOpen]);
-
-  useEffect(() => {
-    if (busy) setModelOpen(false);
-  }, [busy]);
+  }, [switcherOpen]);
 
   useEffect(() => {
     if (authNeeded) return;
@@ -510,6 +657,7 @@ export function CodeView() {
         if (cfg?.repo_root) {
           setRepoRoot(cfg.repo_root);
           setTermCwd(stripVerbatimPrefix(cfg.repo_root));
+          setRecentFiles(readRecentFilesForRoot(cfg.repo_root));
         }
         setConfigChecked(true);
       })
@@ -544,7 +692,7 @@ export function CodeView() {
   useEffect(() => {
     const el = termScrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [termEntries, terminalOpen]);
+  }, [termEntries, layout.bottomOpen, layout.bottomTab]);
 
   useEffect(() => {
     const id = approval?.approvalId ?? null;
@@ -564,7 +712,7 @@ export function CodeView() {
     return () => window.clearInterval(timer);
   }, [busy]);
 
-  // Focus Allow when an approval arrives, unless the user is typing.
+  // Focus Allow when an approval arrives, unless user is typing in textarea/input.
   useEffect(() => {
     if (!approval) return;
     const activeEl = document.activeElement;
@@ -576,12 +724,32 @@ export function CodeView() {
     return () => window.clearTimeout(t);
   }, [approval]);
 
+  const scrollEditorToPendingLine = useCallback((relPath: string) => {
+    const pending = pendingJumpRef.current;
+    if (!pending || normalizeCodePath(pending.path) !== normalizeCodePath(relPath)) return;
+    const targetLine = Math.max(1, pending.line);
+    pendingJumpRef.current = null;
+    setActiveLineHint(targetLine);
+    let attempts = 0;
+    const tryScroll = () => {
+      const scroller = centerPaneRef.current?.querySelector('.cm-scroller');
+      if (scroller instanceof HTMLElement) {
+        scroller.scrollTop = Math.max(0, (targetLine - 4) * 18);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 12) {
+        window.requestAnimationFrame(tryScroll);
+      }
+    };
+    window.requestAnimationFrame(tryScroll);
+  }, []);
+
   useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.max(44, Math.min(el.scrollHeight, 160))}px`;
-  }, [draft]);
+    if (editorState.activePath) {
+      scrollEditorToPendingLine(editorState.activePath);
+    }
+  }, [editorState.activePath, scrollEditorToPendingLine]);
 
   const recordUserTurn = useCallback((turnId: string | null, rawText: unknown) => {
     const text = typeof rawText === 'string' ? rawText.trim() : '';
@@ -626,11 +794,10 @@ export function CodeView() {
           setStatusNote(null);
           setTurnStatus(null);
           setPhase('Thinking…');
+          appendOutput(`Turn started (${tid})`);
           break;
         }
         case 'code.message.delta':
-        // code.message.replace: server correction of already-streamed text —
-        // replaces the current assistant segment instead of appending a delta.
         case 'code.message.replace': {
           const text = typeof d.text === 'string' ? d.text : '';
           if (!text) break;
@@ -664,7 +831,9 @@ export function CodeView() {
         case 'code.tool.call': {
           const callId = typeof d.call_id === 'string' ? d.call_id : `tool-${tools.length}`;
           const toolName = typeof d.tool === 'string' ? d.tool : 'tool';
+          const argsSummary = formatArgsSummary(d.args_summary);
           setPhase(`Running ${toolName}…`);
+          appendOutput(`Tool call: ${toolName}${argsSummary ? ` (${argsSummary})` : ''}`);
           setTools((prev) =>
             prev.some((t) => t.callId === callId)
               ? prev
@@ -673,12 +842,12 @@ export function CodeView() {
                   {
                     callId,
                     tool: toolName,
-                    argsSummary: formatArgsSummary(d.args_summary),
+                    argsSummary,
                     turnId: currentTurnIdRef.current ?? undefined,
+                    startedAt: Date.now(),
                   },
                 ],
           );
-          // Clean step break before the next prose segment streams in.
           setMsgs((prev) => {
             const targetId = assistantIdRef.current;
             const idx =
@@ -696,6 +865,7 @@ export function CodeView() {
         }
         case 'code.tool.result': {
           setPhase('Thinking…');
+          const now = Date.now();
           setTools((prev) =>
             prev.map((t) =>
               t.callId === d.call_id
@@ -705,10 +875,14 @@ export function CodeView() {
                     ok: typeof d.ok === 'boolean' ? d.ok : t.ok,
                     summary: typeof d.summary === 'string' ? d.summary : t.summary,
                     bytes: typeof d.bytes === 'number' ? d.bytes : t.bytes,
+                    durationMs: t.startedAt ? Math.max(0, now - t.startedAt) : t.durationMs,
                   }
                 : t,
             ),
           );
+          if (typeof d.summary === 'string' && d.summary.trim()) {
+            appendOutput(d.summary, d.ok === false ? 'warn' : 'info');
+          }
           break;
         }
         case 'code.approval.required': {
@@ -720,6 +894,7 @@ export function CodeView() {
             turnId: typeof d.turn_id === 'string' ? d.turn_id : undefined,
             callId: typeof d.call_id === 'string' ? d.call_id : undefined,
           });
+          appendOutput(`Approval requested for ${typeof d.tool === 'string' ? d.tool : 'tool'}`, 'warn');
           break;
         }
         case 'code.approval.resolved': {
@@ -728,7 +903,10 @@ export function CodeView() {
               ? prev
               : null,
           );
-          if (typeof d.outcome === 'string') setStatusNote(`Approval ${d.outcome}.`);
+          if (typeof d.outcome === 'string') {
+            setStatusNote(`Approval ${d.outcome}.`);
+            appendOutput(`Approval ${d.outcome}`);
+          }
           break;
         }
         case 'code.edit.applied': {
@@ -739,6 +917,7 @@ export function CodeView() {
             sha: typeof d.new_sha256 === 'string' ? d.new_sha256 : undefined,
             turnId: currentTurnIdRef.current ?? undefined,
           };
+          appendOutput(`Edit applied: ${stripVerbatimPrefix(nextEntry.path)}`);
           setEdits((prev) =>
             prev.some(
               (e) =>
@@ -784,6 +963,7 @@ export function CodeView() {
           const status = typeof d.status === 'string' ? d.status : 'completed';
           setTurnStatus({ status, toolCalls: calls });
           setStatusNote(null);
+          appendOutput(`Turn ${status} (${calls} tool calls)`);
           const activeSid = sessionRef.current;
           const activeTabPath = editorStateRef.current.activePath;
           if (activeSid && activeTabPath) {
@@ -810,13 +990,14 @@ export function CodeView() {
           turnDoneRef.current = true;
           assistantIdRef.current = null;
           setBusyBoth(false);
-          setError(
+          const errMsg =
             typeof d.message === 'string' && d.message.trim()
               ? d.message
               : typeof d.code === 'string' && d.code.trim()
                 ? d.code
-                : 'Code turn failed.',
-          );
+                : 'Code turn failed.';
+          setError(errMsg);
+          appendOutput(errMsg, 'error');
           break;
         }
         case 'terminal_started': {
@@ -850,7 +1031,6 @@ export function CodeView() {
         }
         case 'terminal_output': {
           const run = pendingTermRunRef.current;
-          // Suppress duplicate trailing SSE frames if HTTP fallback already rendered output.
           if (run && run.httpSettled && run.sseOutput === '' && run.httpOutput !== '') {
             break;
           }
@@ -891,7 +1071,10 @@ export function CodeView() {
           setTermBusyBoth(false);
           setTermExitCode(code);
           setTermCancelled(cancelled);
-          if (cancelled && (!run || !run.httpSettled || run.sseOutput !== '' || run.httpOutput === '')) {
+          if (
+            cancelled &&
+            (!run || !run.httpSettled || run.sseOutput !== '' || run.httpOutput === '')
+          ) {
             appendTermEntry({ id: nextTermId(), kind: 'meta', text: '^C Command cancelled.' });
           }
           const termSid = sessionRef.current;
@@ -920,7 +1103,7 @@ export function CodeView() {
           break;
       }
     },
-    [appendTermEntry, recordUserTurn, setBusyBoth, setTermBusyBoth, tools.length],
+    [appendOutput, appendTermEntry, recordUserTurn, setBusyBoth, setTermBusyBoth, tools.length],
   );
 
   const handleEventRef = useRef(handleEvent);
@@ -940,7 +1123,7 @@ export function CodeView() {
   }, []);
 
   const adoptSession = useCallback(
-    (id: string, root?: string, nextPinned?: string | null) => {
+    (id: string, root?: string, nextPinned?: string | null, branch?: string | null) => {
       if (sessionRef.current !== id) {
         seenSeqRef.current.clear();
       }
@@ -949,11 +1132,15 @@ export function CodeView() {
       try {
         window.localStorage.setItem(SESSION_STORAGE_KEY, id);
       } catch {
-        // storage unavailable: session still works in-memory
+        // storage unavailable
       }
       if (root) {
         setRepoRoot(root);
         setTermCwd(stripVerbatimPrefix(root));
+        setRecentFiles(readRecentFilesForRoot(root));
+      }
+      if (branch !== undefined) {
+        setGitBranch(branch);
       }
       if (nextPinned !== undefined) {
         const cleanPin = nextPinned && nextPinned.trim() ? nextPinned.trim() : null;
@@ -973,6 +1160,7 @@ export function CodeView() {
                     ...s,
                     repo_root: root ?? s.repo_root,
                     pinned_file: nextPinned !== undefined ? nextPinned : s.pinned_file,
+                    git_branch: branch !== undefined ? branch : s.git_branch,
                   }
                 : s,
             )
@@ -981,6 +1169,8 @@ export function CodeView() {
                 session_id: id,
                 repo_root: root,
                 pinned_file: nextPinned ?? undefined,
+                git_branch: branch ?? undefined,
+                created_at: new Date().toISOString(),
               },
               ...prev,
             ],
@@ -1012,16 +1202,20 @@ export function CodeView() {
     setStatusNote(null);
     setError(null);
     setCurrentTurnId(null);
-    setFileOpen(false);
     setBusyBoth(false);
     setTermEntries([]);
+    setOutputEntries([]);
     setTermExitCode(null);
     setTermCancelled(false);
     setTermError(null);
     setTermBusyBoth(false);
+    setSearchMatches([]);
+    setSearchTruncated(false);
+    setSearchError(null);
     editorStateRef.current = INITIAL_EDITOR_STATE;
     setEditorState(INITIAL_EDITOR_STATE);
     setEditorLoadingPath(null);
+    setActiveLineHint(null);
   }, [setBusyBoth, setTermBusyBoth]);
 
   const replaySession = useCallback(
@@ -1048,22 +1242,38 @@ export function CodeView() {
     if (sessionRef.current) return sessionRef.current;
     const created = await createCodeSession();
     restoredRef.current.add(created.session_id);
-    adoptSession(created.session_id, created.repo_root, created.pinned_file ?? null);
+    adoptSession(
+      created.session_id,
+      created.repo_root,
+      created.pinned_file ?? null,
+      created.git_branch ?? null,
+    );
     replaySession(created.session_id);
+    void refreshFilesForSession(created.session_id);
     return created.session_id;
-  }, [adoptSession, replaySession]);
+  }, [adoptSession, refreshFilesForSession, replaySession]);
 
   const openFileInEditor = useCallback(
-    async (rawPath: string, opts?: { forceReload?: boolean; sessionOverride?: string }) => {
+    async (
+      rawPath: string,
+      opts?: { forceReload?: boolean; sessionOverride?: string; line?: number },
+    ) => {
       const rel = toSessionRelPath(rawPath, repoRootRef.current);
       if (!rel) return;
-      setEditorOpen(true);
+      if (typeof opts?.line === 'number' && opts.line > 0) {
+        pendingJumpRef.current = { path: rel, line: opts.line };
+        setActiveLineHint(opts.line);
+      } else {
+        setActiveLineHint(null);
+      }
       setEditorLoadingPath(rel);
       try {
         const sid = opts?.sessionOverride ?? (await ensureSession());
         const res = await getCodeFile(sid, rel);
         if (sessionRef.current !== sid) return;
         setEditorState((prev) => openOrSelectTab(prev, res, { forceReload: opts?.forceReload }));
+        setRecentFiles(saveRecentFileForRoot(repoRootRef.current, res.path));
+        scrollEditorToPendingLine(res.path);
       } catch (err) {
         const msg = err instanceof Error ? err.message : `Could not open ${rel}.`;
         setEditorState((prev) => {
@@ -1075,7 +1285,7 @@ export function CodeView() {
         setEditorLoadingPath((curr) => (curr === rel ? null : curr));
       }
     },
-    [ensureSession],
+    [ensureSession, scrollEditorToPendingLine],
   );
 
   const handleSaveEditorTab = useCallback(async (tabPath: string) => {
@@ -1096,6 +1306,7 @@ export function CodeView() {
       setEditorState((prev) =>
         markTabSaved(prev, saved.path || tab.path, saved.sha256, contentToSave, saved.size),
       );
+      setStatusNote(`Saved ${fileBaseName(saved.path || tab.path)}.`);
     } catch (err) {
       if (sessionRef.current !== sid) return;
       const msg =
@@ -1114,11 +1325,9 @@ export function CodeView() {
       const meta = sessions.find((s) => s.session_id === id);
       resetTranscript();
       restoredRef.current.add(id);
-      adoptSession(id, meta?.repo_root, meta?.pinned_file);
+      adoptSession(id, meta?.repo_root, meta?.pinned_file, meta?.git_branch ?? null);
       replaySession(id);
-      if (filesDrawerOpen) {
-        void refreshFilesForSession(id);
-      }
+      void refreshFilesForSession(id);
       const nextPin = meta?.pinned_file ?? loadPinnedFilesMap()[id] ?? null;
       if (nextPin) {
         void openFileInEditor(nextPin, { sessionOverride: id });
@@ -1126,7 +1335,6 @@ export function CodeView() {
     },
     [
       adoptSession,
-      filesDrawerOpen,
       openFileInEditor,
       refreshFilesForSession,
       replaySession,
@@ -1144,7 +1352,12 @@ export function CodeView() {
         const created = await createCodeSession(requestedWorkspace);
         resetTranscript();
         restoredRef.current.add(created.session_id);
-        adoptSession(created.session_id, created.repo_root, created.pinned_file ?? null);
+        adoptSession(
+          created.session_id,
+          created.repo_root,
+          created.pinned_file ?? null,
+          created.git_branch ?? null,
+        );
         replaySession(created.session_id);
         if (opts?.rememberRecent !== false && requestedWorkspace?.trim()) {
           const nextRecent = saveRecentCodeFolder(stripVerbatimPrefix(created.repo_root));
@@ -1191,9 +1404,10 @@ export function CodeView() {
   );
 
   const newSession = useCallback(async () => {
-    await openWorkspace(undefined, { rememberRecent: false, closeBar: true });
+    await openWorkspace(repoRootRef.current || undefined, { rememberRecent: false, closeBar: true });
   }, [openWorkspace]);
 
+  // Restore session and load sessions/files on mount when Code is enabled.
   useEffect(() => {
     if (config?.enabled !== true || adminDenied) return;
     let cancelled = false;
@@ -1202,6 +1416,7 @@ export function CodeView() {
       restoredRef.current.add(savedId);
       adoptSession(savedId);
       replaySession(savedId);
+      void refreshFilesForSession(savedId);
     }
     void listCodeSessions()
       .then((lst) => {
@@ -1212,6 +1427,10 @@ export function CodeView() {
           if (matched?.repo_root) {
             setRepoRoot(matched.repo_root);
             setTermCwd(stripVerbatimPrefix(matched.repo_root));
+            setRecentFiles(readRecentFilesForRoot(matched.repo_root));
+          }
+          if (matched?.git_branch !== undefined) {
+            setGitBranch(matched.git_branch ?? null);
           }
           if (!busyRef.current && !matched) {
             eventsAbortRef.current?.abort();
@@ -1225,6 +1444,8 @@ export function CodeView() {
               // storage unavailable
             }
           }
+        } else if (!sessionRef.current && lst.length === 0 && config?.repo_root) {
+          void ensureSession();
         }
       })
       .catch((err: unknown) => {
@@ -1236,13 +1457,28 @@ export function CodeView() {
     return () => {
       cancelled = true;
     };
-  }, [config?.enabled === true, adminDenied, adoptSession, replaySession]);
+  }, [
+    config?.enabled === true,
+    config?.repo_root,
+    adminDenied,
+    adoptSession,
+    ensureSession,
+    refreshFilesForSession,
+    replaySession,
+  ]);
 
   const sendPrompt = useCallback(
     async (rawPrompt: string) => {
-      const prompt = scopePromptWithPinnedFile(rawPrompt, pinnedFile);
+      let prompt = rawPrompt.trim();
+      const pinned = pinnedFile?.trim();
+      if (prompt && pinned) {
+        const escaped = pinned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (!new RegExp(`(?:^|\\s)@${escaped}(?:\\s|$)`).test(prompt)) {
+          prompt = `@${pinned} ${prompt}`;
+        }
+      }
       if (!prompt || busyRef.current) return;
-      setModelOpen(false);
+      lastUserPromptRef.current = rawPrompt.trim();
       setError(null);
       setStatusNote(null);
       setTurnStatus(null);
@@ -1264,8 +1500,6 @@ export function CodeView() {
           modelOptsRef.current,
         );
         seqRef.current = lastSeq;
-        // Stream ended without a terminal event: replay anything missed, but
-        // bound the wait — the replay stream itself never terminates.
         if (busyRef.current && !turnDoneRef.current && !controller.signal.aborted) {
           const replay = streamCodeEvents(sid, lastSeq, handleEvent, controller.signal);
           const grace = new Promise<number>((resolve) =>
@@ -1300,86 +1534,8 @@ export function CodeView() {
     [ensureSession, handleEvent, pinnedFile, setBusyBoth],
   );
 
-  const syncFilePicker = useCallback(
-    (val: string) => {
-      const ta = textareaRef.current;
-      const cursor = ta?.selectionStart ?? val.length;
-      const match = /(?:^|\s)@([A-Za-z0-9_./-]*)$/.exec(val.slice(0, cursor));
-      if (!match) {
-        setFileOpen(false);
-        setFileQuery(null);
-        return;
-      }
-      setFileQuery(match[1]);
-      setFileOpen(true);
-      setFileIndex(0);
-      const sid = sessionRef.current;
-      if (sid && filesForRef.current !== sid) {
-        void refreshFilesForSession(sid);
-      } else if (!sid && filesForRef.current !== 'pending') {
-        filesForRef.current = 'pending';
-        void ensureSession()
-          .then((newSid) => refreshFilesForSession(newSid))
-          .catch(() => {
-            filesForRef.current = null;
-            setRepoFiles([]);
-          });
-      }
-    },
-    [ensureSession, refreshFilesForSession],
-  );
-
-  const insertFile = useCallback(
-    (path: string) => {
-      const ta = textareaRef.current;
-      const val = draft;
-      const cursor = ta?.selectionStart ?? val.length;
-      const before = val.slice(0, cursor);
-      const after = val.slice(cursor);
-      const match = /(?:^|\s)@([A-Za-z0-9_./-]*)$/.exec(before);
-      const token = `@${path} `;
-      let nextVal: string;
-      if (match) {
-        const startIdx = before.length - match[0].length + (match[0].startsWith(' ') ? 1 : 0);
-        nextVal = `${before.slice(0, startIdx)}${token}${after}`;
-      } else {
-        const needsSpace = before.length > 0 && !/\s$/.test(before);
-        nextVal = `${before}${needsSpace ? ' ' : ''}${token}${after}`;
-      }
-      setDraft(nextVal);
-      setFileOpen(false);
-      window.setTimeout(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          const pos = nextVal.length - after.length;
-          el.setSelectionRange(pos, pos);
-        }
-      }, 0);
-    },
-    [draft],
-  );
-
-  const toggleFilesDrawer = useCallback(() => {
-    setFilesDrawerOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        const sid = sessionRef.current;
-        if (sid) {
-          if (filesForRef.current !== sid || repoFiles.length === 0) {
-            void refreshFilesForSession(sid);
-          }
-        } else {
-          void ensureSession()
-            .then((newSid) => refreshFilesForSession(newSid))
-            .catch(() => undefined);
-        }
-      }
-      return next;
-    });
-  }, [ensureSession, refreshFilesForSession, repoFiles.length]);
-
   const handleOpenFolderClick = useCallback(async () => {
+    setSwitcherOpen(false);
     if (busyRef.current || termBusyRef.current || switchingWorkspace) return;
     setWorkspaceError(null);
     if (isTauriCodePickerAvailable()) {
@@ -1396,16 +1552,12 @@ export function CodeView() {
       return;
     }
     setWorkspaceMode('folder');
-    setWorkspaceBarOpen((prev) => {
-      const next = workspaceMode !== 'folder' ? true : !prev;
-      if (next) {
-        window.setTimeout(() => workspaceInputRef.current?.focus(), 0);
-      }
-      return next;
-    });
-  }, [openWorkspace, switchingWorkspace, workspaceMode]);
+    setWorkspaceBarOpen(true);
+    window.setTimeout(() => workspaceInputRef.current?.focus(), 0);
+  }, [openWorkspace, switchingWorkspace]);
 
   const handlePickFileClick = useCallback(async () => {
+    setSwitcherOpen(false);
     if (busyRef.current || termBusyRef.current || switchingWorkspace) return;
     setWorkspaceError(null);
     if (isTauriCodePickerAvailable()) {
@@ -1426,11 +1578,14 @@ export function CodeView() {
     window.setTimeout(() => workspaceInputRef.current?.focus(), 0);
   }, [openWorkspace, switchingWorkspace]);
 
-  const handleRemovePinnedFile = useCallback(() => {
-    setPinnedFile(null);
-    if (sessionRef.current) {
-      savePinnedFileForSession(sessionRef.current, null);
-    }
+  const handleRemovePinnedFile = useCallback((pathToRemove: string) => {
+    setPinnedFile((curr) => {
+      const next = curr === pathToRemove ? null : curr;
+      if (sessionRef.current && next !== curr) {
+        savePinnedFileForSession(sessionRef.current, next);
+      }
+      return next;
+    });
   }, []);
 
   const handlePinRepoFile = useCallback((filePath: string) => {
@@ -1449,6 +1604,7 @@ export function CodeView() {
     async (rawCmd: string) => {
       const cmd = rawCmd.trim();
       if (!cmd || termBusyRef.current || adminDenied) return;
+      updateLayout((prev) => openBottomTab(prev, 'terminal'));
       setTermError(null);
       setTermExitCode(null);
       setTermCancelled(false);
@@ -1492,7 +1648,6 @@ export function CodeView() {
         }
         if (isCodeAdminDenied(err)) {
           setAdminDenied(true);
-          setTerminalOpen(false);
         }
         setTermError(err instanceof Error ? err.message : 'Terminal command failed.');
       } finally {
@@ -1500,7 +1655,7 @@ export function CodeView() {
         window.setTimeout(() => termInputRef.current?.focus(), 0);
       }
     },
-    [adminDenied, appendTermEntry, ensureSession, setTermBusyBoth],
+    [adminDenied, appendTermEntry, ensureSession, setTermBusyBoth, updateLayout],
   );
 
   const cancelTerminalCommand = useCallback(async () => {
@@ -1509,9 +1664,7 @@ export function CodeView() {
     try {
       await cancelCodeTerminal(sid);
     } catch (err) {
-      if (isCodeAdminDenied(err)) {
-        setAdminDenied(true);
-      }
+      if (isCodeAdminDenied(err)) setAdminDenied(true);
       setTermError(err instanceof Error ? err.message : 'Could not cancel terminal command.');
     }
   }, []);
@@ -1534,35 +1687,34 @@ export function CodeView() {
         : 'running';
     const snippet = `Terminal output (${cwdLabel} · ${exitLabel}):\n\`\`\`text\n${clipped}\n\`\`\``;
     setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`));
-    window.setTimeout(() => {
-      const ta = textareaRef.current;
-      if (ta) {
-        ta.focus();
-        const end = ta.value.length;
-        ta.setSelectionRange(end, end);
-      }
-    }, 0);
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
   }, [repoRoot, termCancelled, termCwd, termEntries, termExitCode]);
 
-  const visibleFiles = (
-    fileQuery
-      ? repoFiles.filter((f) => f.toLowerCase().includes(fileQuery.toLowerCase()))
-      : repoFiles
-  ).slice(0, 8);
-
-  const filteredDrawerFiles = useMemo(() => {
-    const q = drawerFilter.trim().toLowerCase();
-    return q ? repoFiles.filter((f) => f.toLowerCase().includes(q)) : repoFiles;
-  }, [drawerFilter, repoFiles]);
-
-  const send = useCallback(async () => {
-    const prompt = draft.trim();
-    if (!prompt || busyRef.current) return;
-    setDraft('');
-    setFileOpen(false);
-    setModelOpen(false);
-    await sendPrompt(prompt);
-  }, [draft, sendPrompt]);
+  const runWorkspaceSearch = useCallback(
+    async (queryText = searchQuery, caseFlag = searchCaseSensitive) => {
+      const q = queryText.trim();
+      if (!q) {
+        setSearchMatches([]);
+        setSearchTruncated(false);
+        setSearchError(null);
+        return;
+      }
+      setSearchBusy(true);
+      setSearchError(null);
+      try {
+        const sid = await ensureSession();
+        const res = await searchCodeFiles(sid, q, caseFlag);
+        setSearchMatches(res.matches);
+        setSearchTruncated(res.truncated);
+      } catch (err) {
+        setSearchMatches([]);
+        setSearchError(err instanceof Error ? err.message : 'Search failed.');
+      } finally {
+        setSearchBusy(false);
+      }
+    },
+    [ensureSession, searchCaseSensitive, searchQuery],
+  );
 
   const cancel = useCallback(() => {
     turnAbortRef.current?.abort();
@@ -1598,186 +1750,457 @@ export function CodeView() {
     [approval],
   );
 
+  // Parsed compiler/test Problems from terminal & tool outputs
+  const problems: CodeProblem[] = useMemo(() => {
+    const combinedText = [
+      ...termEntries.map((e) => e.text),
+      ...tools.map((t) => t.summary ?? '').filter(Boolean),
+    ].join('\n');
+    return parseProblemsOutput(combinedText);
+  }, [termEntries, tools]);
+
+  const handleSlashCommand = useCallback(
+    async (cmd: ComposerSlashCommand, rest: string) => {
+      if (cmd.id === 'new') {
+        await newSession();
+        return;
+      }
+      if (cmd.id === 'clear') {
+        setDraft('');
+        setAttachedChips([]);
+        return;
+      }
+      if (cmd.id === 'run') {
+        updateLayout((prev) => openBottomTab(prev, 'terminal'));
+        if (rest.trim()) {
+          await executeTerminalCommand(rest.trim());
+        } else {
+          window.setTimeout(() => termInputRef.current?.focus(), 0);
+        }
+        return;
+      }
+      if (cmd.id === 'test') {
+        const prompt = rest.trim()
+          ? `Run the tests: ${rest.trim()}`
+          : 'Run the test suite and fix or report any failures.';
+        await sendPrompt(prompt);
+        return;
+      }
+      if (cmd.id === 'explain') {
+        const target = editorStateRef.current.activePath;
+        const base = target ? `Explain @${target}` : 'Explain this code';
+        await sendPrompt(rest.trim() ? `${base}: ${rest.trim()}` : `${base}.`);
+        return;
+      }
+      if (cmd.id === 'fix') {
+        const probSummary =
+          problems.length > 0
+            ? `\nDiagnostics:\n${problems
+                .slice(0, 8)
+                .map((p) => `- ${p.file}:${p.line}:${p.col} ${p.code} ${p.message}`)
+                .join('\n')}`
+            : '';
+        await sendPrompt(
+          `${rest.trim() || 'Diagnose and fix the current build/test problems.'}${probSummary}`,
+        );
+      }
+    },
+    [executeTerminalCommand, newSession, problems, sendPrompt, updateLayout],
+  );
+
+  // Drag resizing for left, right, and bottom splitters
+  useEffect(() => {
+    if (!draggingSplit) return undefined;
+    const onMove = (e: MouseEvent) => {
+      if (draggingSplit === 'left') {
+        const leftStart = 40; // activity rail
+        updateLayout((prev) => resizeLeftPanel(prev, e.clientX - leftStart));
+      } else if (draggingSplit === 'right') {
+        const vw = window.innerWidth;
+        updateLayout((prev) => resizeRightPanel(prev, vw - e.clientX));
+      } else if (draggingSplit === 'bottom') {
+        const centerEl = centerPaneRef.current;
+        if (!centerEl) return;
+        const rect = centerEl.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        const nextPct = ((rect.bottom - e.clientY) / rect.height) * 100;
+        updateLayout((prev) => resizeBottomPanel(prev, nextPct));
+      }
+    };
+    const onUp = () => setDraggingSplit(null);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [draggingSplit, updateLayout]);
+
+  // Quick open candidates
+  const openPaths = useMemo(() => editorState.tabs.map((t) => t.path), [editorState.tabs]);
+  const quickOpenCandidates = useMemo(
+    () =>
+      rankMentionCandidates(repoFiles, quickOpenQuery, {
+        openPaths,
+        activePath: editorState.activePath,
+        limit: 30,
+      }),
+    [repoFiles, quickOpenQuery, openPaths, editorState.activePath],
+  );
+
+  useEffect(() => {
+    setQuickOpenIdx(0);
+  }, [quickOpenQuery, quickOpenVisible]);
+
+  // All 10 global IDE keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const matched = matchCodeShortcut(e);
+      if (!matched) return;
+
+      switch (matched) {
+        case 'quick-open': {
+          e.preventDefault();
+          setQuickOpenQuery('');
+          setQuickOpenVisible(true);
+          window.setTimeout(() => quickOpenInputRef.current?.focus(), 0);
+          return;
+        }
+        case 'search-files': {
+          e.preventDefault();
+          updateLayout((prev) => ({ ...prev, activityTab: 'search' }));
+          window.setTimeout(() => searchInputRef.current?.focus(), 0);
+          return;
+        }
+        case 'toggle-terminal': {
+          e.preventDefault();
+          updateLayout((prev) => toggleBottomPanel(prev, 'terminal'));
+          window.setTimeout(() => termInputRef.current?.focus(), 0);
+          return;
+        }
+        case 'focus-composer': {
+          e.preventDefault();
+          textareaRef.current?.focus();
+          return;
+        }
+        case 'new-session': {
+          e.preventDefault();
+          void newSession();
+          return;
+        }
+        case 'save-file': {
+          const ap = editorStateRef.current.activePath;
+          if (ap) {
+            e.preventDefault();
+            void handleSaveEditorTab(ap);
+          }
+          return;
+        }
+        case 'close-tab': {
+          const ap = editorStateRef.current.activePath;
+          if (ap) {
+            e.preventDefault();
+            setEditorState((prev) => closeEditorTab(prev, ap));
+          }
+          return;
+        }
+        case 'toggle-sidebar': {
+          e.preventDefault();
+          updateLayout((prev) => toggleLeftSidebar(prev, 'explorer'));
+          return;
+        }
+        case 'toggle-bottom': {
+          e.preventDefault();
+          updateLayout((prev) => toggleBottomPanel(prev));
+          return;
+        }
+        case 'approve-change': {
+          if (approval && !decidingRef.current) {
+            e.preventDefault();
+            decide(true);
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [approval, decide, handleSaveEditorTab, newSession, updateLayout]);
+
   const disabled = configChecked && (config?.enabled !== true || adminDenied);
   const canUseTerminal = Boolean(configChecked && config?.enabled === true && !adminDenied);
-  const riskClass = approval?.risk.toLowerCase().includes('high')
-    ? ' code-risk-high'
-    : approval?.risk.toLowerCase().includes('med')
-      ? ' code-risk-med'
-      : '';
-  const previewRows = approval ? previewSegments(approval.preview) : [];
-  const editLines = edits.map((e) => {
-    const displayPath = stripVerbatimPrefix(e.path);
-    const range =
-      e.startLine != null && e.endLine != null
-        ? `${displayPath}:${e.startLine}-${e.endLine}`
-        : displayPath;
-    return e.sha ? `${range}  sha256:${e.sha.slice(0, 12)}` : range;
-  });
-  const currentTools = currentTurnId
-    ? tools.filter((t) => !t.turnId || t.turnId === currentTurnId)
-    : tools;
-  const currentEdits = currentTurnId
-    ? edits.filter((e) => !e.turnId || e.turnId === currentTurnId)
-    : edits;
-  const currentEditLines = editLines.filter((_, i) => {
-    const e = edits[i];
-    return !currentTurnId || !e.turnId || e.turnId === currentTurnId;
-  });
-  const prevTurnSummaries: string[] = [];
-  if (currentTurnId) {
-    const seen: string[] = [];
-    for (const t of tools) {
-      if (t.turnId && t.turnId !== currentTurnId && !seen.includes(t.turnId)) seen.push(t.turnId);
-    }
-    for (const e of edits) {
-      if (e.turnId && e.turnId !== currentTurnId && !seen.includes(e.turnId)) seen.push(e.turnId);
-    }
-    for (const tid of seen) {
-      const tc = tools.filter((t) => t.turnId === tid).length;
-      const ec = edits.filter((e) => e.turnId === tid).length;
-      prevTurnSummaries.push(
-        `Previous turn · ${tc} tool call${tc === 1 ? '' : 's'} · ${ec} edit${ec === 1 ? '' : 's'}`,
-      );
-    }
-  }
   const displayRepoRoot = stripVerbatimPrefix(repoRoot);
   const displayTermCwd = stripVerbatimPrefix(termCwd || repoRoot || 'maos-workspace');
+  const hasRoot = displayRepoRoot.length > 0;
   const isDefaultWorkspace =
     !config?.repo_root ||
     stripVerbatimPrefix(config.repo_root).toLowerCase() === displayRepoRoot.toLowerCase();
   const hasTerminalOutput = termEntries.length > 0;
+  const canRevealInExplorer =
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }).__TAURI__?.core
+      ?.invoke === 'function';
+
+  const filteredDrawerFiles = useMemo(() => {
+    const q = drawerFilter.trim().toLowerCase();
+    return q ? repoFiles.filter((f) => f.toLowerCase().includes(q)) : repoFiles;
+  }, [drawerFilter, repoFiles]);
+
+  const currentTools = useMemo(
+    () => (currentTurnId ? tools.filter((t) => !t.turnId || t.turnId === currentTurnId) : tools),
+    [currentTurnId, tools],
+  );
+  const groupedToolSteps = useMemo(() => summarizeToolSteps(currentTools), [currentTools]);
+
+  const currentEdits = useMemo(
+    () => (currentTurnId ? edits.filter((e) => !e.turnId || e.turnId === currentTurnId) : edits),
+    [currentTurnId, edits],
+  );
+
+  const approvalDiff = useMemo(
+    () => (approval ? extractApprovalDiff(approval.preview) : null),
+    [approval],
+  );
+
+  const previewRows = useMemo(
+    () => (approval ? previewSegments(approval.preview) : []),
+    [approval],
+  );
+
+  const errorCount = useMemo(
+    () => problems.filter((p) => p.severity === 'error').length,
+    [problems],
+  );
+  const warningCount = useMemo(
+    () => problems.filter((p) => p.severity === 'warning').length,
+    [problems],
+  );
+
+  const estimatedUsedTokens = useMemo(() => {
+    const chars = msgs.reduce((sum, m) => sum + m.text.length, 0) + draft.length;
+    const est = Math.round(chars / 4);
+    const maxW = config?.context_window ?? 0;
+    return maxW > 0 ? Math.min(maxW, est) : est;
+  }, [config?.context_window, draft.length, msgs]);
+
+  const guidingRecentFiles = useMemo(() => {
+    if (recentFiles.length > 0) return recentFiles.slice(0, 5);
+    return repoFiles.slice(0, 5);
+  }, [recentFiles, repoFiles]);
+
+  const activeSegments = useMemo(() => {
+    if (editorState.activePath) {
+      return normalizeCodePath(editorState.activePath).split('/').filter(Boolean);
+    }
+    const label = compactRepoLabel(displayRepoRoot);
+    return label ? [label] : [];
+  }, [displayRepoRoot, editorState.activePath]);
+
+  const starterPrompts = useMemo(() => {
+    const rootName = compactRepoLabel(displayRepoRoot) || 'this project';
+    return [
+      `Explain the architecture of ${rootName}`,
+      'Run the tests and summarize any failures',
+      'Find TODOs or incomplete handlers across the codebase',
+    ];
+  }, [displayRepoRoot]);
+
+  const handleEditorAuxClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button !== 1) return;
+    const target = e.target as HTMLElement | null;
+    const tabBtn = target?.closest('[data-testid="code-editor-tab"]');
+    const tabPath = tabBtn?.getAttribute('title');
+    if (tabPath) {
+      e.preventDefault();
+      setEditorState((prev) => closeEditorTab(prev, tabPath));
+    }
+  }, []);
 
   return (
     <div className="code-view" data-testid="code-view">
-      <div className="code-header">
-        <span className="code-title">Code</span>
-        <span className="code-repo-root" data-testid="code-repo-root" title={displayRepoRoot}>
-          {displayRepoRoot || (configChecked ? 'maos-workspace' : 'Loading workspace…')}
-        </span>
-        <span className="code-header-meta">
-          {!disabled && (
-            <>
-              <button
-                type="button"
-                className="code-btn"
-                data-testid="code-open-folder-btn"
-                disabled={busy || termBusy || switchingWorkspace}
-                title="Open a local project folder"
-                onClick={() => void handleOpenFolderClick()}
-              >
-                Open folder…
-              </button>
-              <button
-                type="button"
-                className="code-btn"
-                data-testid="code-pick-file-btn"
-                disabled={busy || termBusy || switchingWorkspace}
-                title="Open and pin a single file"
-                onClick={() => void handlePickFileClick()}
-              >
-                Pick file…
-              </button>
-              <button
-                type="button"
-                className={`code-btn${workspaceBarOpen ? ' is-active' : ''}`}
-                data-testid="code-workspace-bar-btn"
-                aria-expanded={workspaceBarOpen}
-                disabled={busy || termBusy || switchingWorkspace}
-                title="Enter a path or pick a recent folder"
-                onClick={() => setWorkspaceBarOpen((v) => !v)}
-              >
-                Recent
-              </button>
-              <button
-                type="button"
-                className={`code-btn${filesDrawerOpen ? ' is-active' : ''}`}
-                data-testid="code-files-drawer-btn"
-                aria-expanded={filesDrawerOpen}
-                aria-controls="code-files-drawer"
-                title="Browse workspace files"
-                onClick={toggleFilesDrawer}
-              >
-                <EvidenceIcon size={14} />
-                Files
-              </button>
-              <button
-                type="button"
-                className={`code-btn${editorOpen ? ' is-active' : ''}`}
-                data-testid="code-editor-toggle-btn"
-                aria-expanded={editorOpen}
-                title="Toggle file editor"
-                onClick={() => setEditorOpen((v) => !v)}
-              >
-                Editor
-                {editorState.tabs.length > 0 ? ` (${editorState.tabs.length})` : ''}
-              </button>
-            </>
-          )}
-          {canUseTerminal && (
+      {/* 32px Single-Row Header */}
+      <header className="code-header">
+        <div className="code-header-left">
+          <div ref={switcherRef} className="code-switcher-wrap">
             <button
               type="button"
-              className={`code-btn${terminalOpen ? ' is-active' : ''}${termBusy ? ' is-running' : ''}`}
-              data-testid="code-terminal-toggle-btn"
-              aria-expanded={terminalOpen}
-              aria-controls="code-terminal-panel"
-              title="Toggle built-in workspace terminal"
-              onClick={() => {
-                setTerminalOpen((v) => {
-                  const next = !v;
-                  if (next) {
-                    window.setTimeout(() => termInputRef.current?.focus(), 0);
+              className="code-switcher-btn"
+              data-testid="code-workspace-switcher-btn"
+              aria-expanded={switcherOpen}
+              aria-haspopup="menu"
+              disabled={disabled}
+              title={displayRepoRoot || 'Select workspace folder'}
+              onClick={() => setSwitcherOpen((v) => !v)}
+            >
+              <SidebarIcon size={13} />
+              <span className="code-switcher-label">
+                {compactRepoLabel(displayRepoRoot) || (configChecked ? 'Select folder' : 'Loading…')}
+              </span>
+              <ChevronDownIcon size={12} />
+            </button>
+
+            {switcherOpen && !disabled && (
+              <div className="code-switcher-menu" role="menu" aria-label="Workspace actions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-switcher-item"
+                  data-testid="code-open-folder-btn"
+                  disabled={busy || termBusy || switchingWorkspace}
+                  onClick={() => void handleOpenFolderClick()}
+                >
+                  <span>Open folder…</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-switcher-item"
+                  data-testid="code-pick-file-btn"
+                  disabled={busy || termBusy || switchingWorkspace}
+                  onClick={() => void handlePickFileClick()}
+                >
+                  <span>Open file…</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-switcher-item"
+                  data-testid="code-workspace-bar-btn"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    setWorkspaceBarOpen((v) => !v);
+                  }}
+                >
+                  <span>Enter path manually…</span>
+                </button>
+                <div className="code-switcher-sep" />
+                {recentFolders.length > 0 && (
+                  <>
+                    {recentFolders.slice(0, 8).map((folder) => (
+                      <button
+                        key={folder}
+                        type="button"
+                        role="menuitem"
+                        className="code-switcher-item"
+                        data-testid="code-recent-folder-chip"
+                        title={folder}
+                        disabled={busy || termBusy || switchingWorkspace}
+                        onClick={() => {
+                          setSwitcherOpen(false);
+                          void openWorkspace(folder, { rememberRecent: true, closeBar: true });
+                        }}
+                      >
+                        <span>Recent: {compactRepoLabel(folder)}</span>
+                      </button>
+                    ))}
+                    <div className="code-switcher-sep" />
+                  </>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-switcher-item"
+                  disabled={!canRevealInExplorer || !displayRepoRoot}
+                  title={
+                    canRevealInExplorer
+                      ? `Reveal ${displayRepoRoot}`
+                      : 'Reveal in Explorer is available in the desktop app'
                   }
-                  return next;
-                });
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    void desktopRevealPath(displayRepoRoot, displayRepoRoot);
+                  }}
+                >
+                  <span>Reveal in Explorer</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-switcher-item"
+                  disabled={!displayRepoRoot}
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    if (displayRepoRoot && navigator.clipboard?.writeText) {
+                      void navigator.clipboard.writeText(displayRepoRoot);
+                      setStatusNote('Copied workspace path.');
+                    }
+                  }}
+                >
+                  <span>Copy path</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <nav className="code-breadcrumbs" aria-label="Breadcrumb" data-testid="code-breadcrumbs">
+            {activeSegments.map((seg, idx) => (
+              <span key={`${seg}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="code-breadcrumb-sep" aria-hidden="true">
+                  ›
+                </span>
+                <span
+                  className={`code-breadcrumb-seg${
+                    idx === activeSegments.length - 1 ? ' is-leaf' : ''
+                  }`}
+                >
+                  {seg}
+                </span>
+              </span>
+            ))}
+            {activeLineHint && editorState.activePath && (
+              <span className="code-breadcrumb-seg">:{activeLineHint}</span>
+            )}
+          </nav>
+        </div>
+
+        <div className="code-header-right">
+          {!disabled && (
+            <button
+              type="button"
+              className="code-quick-open-pill"
+              data-testid="code-quick-open-btn"
+              title="Go to file (Ctrl+P)"
+              aria-label="Go to file (Ctrl+P)"
+              onClick={() => {
+                setQuickOpenQuery('');
+                setQuickOpenVisible(true);
+                window.setTimeout(() => quickOpenInputRef.current?.focus(), 0);
               }}
             >
-              <TerminalIcon size={14} />
-              Terminal
+              <span className="code-kbd">Ctrl+P</span>
+              <span>Go to file</span>
             </button>
           )}
-          {sessions.length > 0 && (
-            <select
-              className="code-session-select"
-              data-testid="code-session-select"
-              aria-label="Code session"
-              value={sessionId ?? ''}
-              disabled={busy || termBusy || switchingWorkspace}
-              onChange={(e) => switchSession(e.target.value)}
-            >
-              <option value="" disabled>
-                Session…
-              </option>
-              {sessions.map((s) => (
-                <option
-                  key={s.session_id}
-                  value={s.session_id}
-                  title={s.repo_root ? stripVerbatimPrefix(s.repo_root) : s.session_id}
-                >
-                  {s.session_id.slice(0, 8)}
-                  {s.repo_root ? ` · ${compactRepoLabel(s.repo_root)}` : ''}
-                </option>
-              ))}
-            </select>
-          )}
+          <span className={`code-meta-badge${busy ? ' is-accent' : ''}`}>
+            {activeCodeModel
+              ? shortCodeModelLabel(activeCodeModel.id)
+              : busy
+                ? 'Working'
+                : sessionId
+                  ? 'Ready'
+                  : 'No session'}
+          </span>
+          {config?.context_window ? (
+            <span className="code-meta-badge">
+              {Math.round(config.context_window / 1000)}k ctx
+            </span>
+          ) : null}
           <button
             type="button"
-            className="code-btn"
-            data-testid="code-new-session-btn"
-            disabled={busy || termBusy || disabled || switchingWorkspace}
-            onClick={() => void newSession()}
+            className="code-icon-btn"
+            data-testid="code-help-btn"
+            aria-label="Keyboard shortcuts help"
+            title="Keyboard shortcuts (?)"
+            onClick={() => setShortcutsOpen(true)}
           >
-            New session
+            <HelpIcon size={14} />
           </button>
-          {config?.context_window ? (
-            <span className="code-meta-badge">Context {config.context_window.toLocaleString()}</span>
-          ) : null}
-          <span className={`code-meta-badge${busy ? ' is-accent' : ''}`}>
-            {busy ? 'Working' : sessionId ? 'Session ready' : 'No session'}
-          </span>
-        </span>
-      </div>
+        </div>
+      </header>
 
+      {/* Optional manual path bar (browser fallback & direct entry) */}
       {workspaceBarOpen && !disabled && (
         <div className="code-workspace-bar" data-testid="code-workspace-bar">
           <form
@@ -1795,11 +2218,13 @@ export function CodeView() {
               type="text"
               className="code-workspace-input"
               data-testid="code-workspace-path-input"
-              aria-label={workspaceMode === 'file' ? 'File path to open and pin' : 'Workspace folder or file path'}
+              aria-label={
+                workspaceMode === 'file' ? 'File path to open and pin' : 'Workspace folder or file path'
+              }
               placeholder={
                 workspaceMode === 'file'
                   ? 'Enter file path to open and pin (e.g. C:\\projects\\app\\src\\main.rs)…'
-                  : 'Enter folder or file path (leave empty for maos-workspace)…'
+                  : 'Enter folder path (leave empty for maos-workspace)…'
               }
               value={workspacePathInput}
               disabled={switchingWorkspace}
@@ -1836,49 +2261,6 @@ export function CodeView() {
               <CloseIcon size={14} />
             </button>
           </form>
-
-          {recentFolders.length > 0 && (
-            <div className="code-recent-row" data-testid="code-recent-folders">
-              <span className="code-recent-label">Recent folders</span>
-              <select
-                className="code-recent-select"
-                data-testid="code-recent-select"
-                aria-label="Recent folders"
-                value=""
-                disabled={switchingWorkspace || busy || termBusy}
-                onChange={(e) => {
-                  const chosen = e.target.value;
-                  if (chosen) void openWorkspace(chosen, { rememberRecent: true, closeBar: true });
-                }}
-              >
-                <option value="" disabled>
-                  Choose recent…
-                </option>
-                {recentFolders.map((folder) => (
-                  <option key={folder} value={folder} title={folder}>
-                    {compactRepoLabel(folder)} · {folder}
-                  </option>
-                ))}
-              </select>
-              <div className="code-recent-chips">
-                {recentFolders.map((folder) => (
-                  <button
-                    key={folder}
-                    type="button"
-                    className="code-recent-chip"
-                    data-testid="code-recent-folder-chip"
-                    title={folder}
-                    disabled={switchingWorkspace || busy || termBusy}
-                    onClick={() =>
-                      void openWorkspace(folder, { rememberRecent: true, closeBar: true })
-                    }
-                  >
-                    {compactRepoLabel(folder)}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       )}
 
@@ -1904,134 +2286,767 @@ export function CodeView() {
         </div>
       ) : (
         <>
-          <div className="code-main">
-            {filesDrawerOpen && (
-              <aside
-                id="code-files-drawer"
-                className="code-files-drawer"
-                aria-label="Workspace files"
-                data-testid="code-files-drawer"
+          <div className="code-ide-body">
+            {/* Activity Rail (E / S / H) */}
+            <aside className="code-activity-rail" aria-label="Workspace activity" data-testid="code-activity-rail">
+              <button
+                type="button"
+                className={`code-rail-btn${layout.activityTab === 'explorer' ? ' is-active' : ''}`}
+                data-testid="code-rail-explorer"
+                aria-label="Explorer"
+                aria-pressed={layout.activityTab === 'explorer'}
+                title="Explorer (Ctrl+B)"
+                onClick={() => updateLayout((prev) => toggleActivityTab(prev, 'explorer'))}
               >
-                <div className="code-files-head">
-                  <span className="code-files-title">Files</span>
-                  <span className="code-meta-badge">{repoFiles.length}</span>
-                  <div className="code-files-head-actions">
+                <EvidenceIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`code-rail-btn${layout.activityTab === 'search' ? ' is-active' : ''}`}
+                data-testid="code-rail-search"
+                aria-label="Search in files"
+                aria-pressed={layout.activityTab === 'search'}
+                title="Search in files (Ctrl+Shift+F)"
+                onClick={() => {
+                  updateLayout((prev) => toggleActivityTab(prev, 'search'));
+                  window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                }}
+              >
+                <SearchIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`code-rail-btn${layout.activityTab === 'history' ? ' is-active' : ''}`}
+                data-testid="code-rail-history"
+                aria-label="Session history"
+                aria-pressed={layout.activityTab === 'history'}
+                title="Session history"
+                onClick={() => updateLayout((prev) => toggleActivityTab(prev, 'history'))}
+              >
+                <ClockIcon size={15} />
+              </button>
+            </aside>
+
+            {/* Collapsible Side Panel */}
+            <aside
+              id="code-side-panel"
+              className={`code-side-panel${layout.activityTab === null ? ' is-collapsed' : ''}`}
+              style={{ width: layout.activityTab === null ? 0 : layout.leftWidth }}
+              aria-label="Workspace side panel"
+              data-testid="code-side-panel"
+            >
+              {layout.activityTab === 'explorer' && (
+                <>
+                  <div className="code-panel-head">
+                    <span className="code-panel-title">Explorer</span>
+                    <div className="code-files-head-actions">
+                      <span className="code-meta-badge">{repoFiles.length}</span>
+                      <button
+                        type="button"
+                        className="code-icon-btn"
+                        aria-label="Refresh workspace files"
+                        title="Refresh files"
+                        disabled={filesLoading}
+                        onClick={() => {
+                          if (sessionRef.current) {
+                            void refreshFilesForSession(sessionRef.current);
+                          } else {
+                            void ensureSession().then((sid) => refreshFilesForSession(sid));
+                          }
+                        }}
+                      >
+                        <RefreshIcon size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="code-files-search-wrap">
+                    <input
+                      type="text"
+                      className="code-files-search"
+                      data-testid="code-files-filter"
+                      aria-label="Filter files"
+                      placeholder="Filter files…"
+                      value={drawerFilter}
+                      onChange={(e) => setDrawerFilter(e.target.value)}
+                    />
+                  </div>
+                  <div className="code-tree-list">
+                    {!hasRoot ? (
+                      <div className="code-file-empty">Pick a folder to inspect files.</div>
+                    ) : filesLoading ? (
+                      <div className="code-file-empty">Loading files…</div>
+                    ) : filteredDrawerFiles.length === 0 ? (
+                      <div className="code-file-empty">No files found</div>
+                    ) : (
+                      filteredDrawerFiles.map((file) => {
+                        const isPinned = pinnedFile === file;
+                        const isActive = editorState.activePath === file;
+                        return (
+                          <div
+                            key={file}
+                            className={`code-tree-row${isActive ? ' is-active' : ''}${
+                              isPinned ? ' is-pinned' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className="code-drawer-file-btn"
+                              data-testid="code-drawer-file-open"
+                              title={`Open ${file}`}
+                              onClick={() => void openFileInEditor(file)}
+                            >
+                              {file}
+                            </button>
+                            <button
+                              type="button"
+                              className="code-drawer-pin-btn"
+                              data-testid="code-file-at-btn"
+                              aria-label={`Attach ${file} to composer`}
+                              title={`Attach @${file}`}
+                              onClick={() => {
+                                const norm = normalizeCodePath(file);
+                                setAttachedChips((prev) =>
+                                  prev.includes(norm) ? prev : [...prev, norm],
+                                );
+                                textareaRef.current?.focus();
+                              }}
+                            >
+                              @
+                            </button>
+                            <button
+                              type="button"
+                              className={`code-drawer-pin-btn${isPinned ? ' is-active' : ''}`}
+                              data-testid="code-file-pin-btn"
+                              aria-label={isPinned ? `Unpin ${file}` : `Pin ${file}`}
+                              title={isPinned ? 'Unpin focus file' : 'Pin as focus file'}
+                              onClick={() => handlePinRepoFile(file)}
+                            >
+                              {isPinned ? 'Pinned' : 'Pin'}
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+
+              {layout.activityTab === 'search' && (
+                <>
+                  <div className="code-panel-head">
+                    <span className="code-panel-title">Search</span>
                     <button
                       type="button"
-                      className="code-icon-btn"
-                      aria-label="Refresh repo files"
-                      title="Refresh file list"
-                      disabled={filesLoading}
+                      className={`code-drawer-pin-btn${searchCaseSensitive ? ' is-active' : ''}`}
+                      data-testid="code-search-case-btn"
+                      aria-pressed={searchCaseSensitive}
+                      aria-label="Toggle case sensitivity"
+                      title="Match case"
                       onClick={() => {
-                        if (sessionRef.current) {
-                          void refreshFilesForSession(sessionRef.current);
-                        } else {
-                          void ensureSession().then((sid) => refreshFilesForSession(sid));
-                        }
+                        const next = !searchCaseSensitive;
+                        setSearchCaseSensitive(next);
+                        if (searchQuery.trim()) void runWorkspaceSearch(searchQuery, next);
                       }}
                     >
-                      <RefreshIcon size={13} />
+                      Aa
                     </button>
+                  </div>
+                  <div className="code-files-search-wrap">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void runWorkspaceSearch();
+                      }}
+                    >
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        className="code-files-search"
+                        data-testid="code-search-input"
+                        aria-label="Search in files"
+                        placeholder="Search literal text… (Enter)"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                      />
+                    </form>
+                  </div>
+                  <div className="code-tree-list" data-testid="code-search-results">
+                    {searchBusy ? (
+                      <div className="code-file-empty">Searching…</div>
+                    ) : searchError ? (
+                      <div className="code-file-empty">{searchError}</div>
+                    ) : searchMatches.length === 0 ? (
+                      <div className="code-file-empty">
+                        {searchQuery.trim() ? 'No matches found' : 'Type query and press Enter'}
+                      </div>
+                    ) : (
+                      <>
+                        {searchTruncated && (
+                          <div className="code-file-empty">Showing truncated results</div>
+                        )}
+                        {searchMatches.map((m, idx) => (
+                          <button
+                            key={`${m.path}:${m.line}:${m.column}:${idx}`}
+                            type="button"
+                            className="code-history-row"
+                            onClick={() => void openFileInEditor(m.path, { line: m.line })}
+                            title={`${m.path}:${m.line}:${m.column}`}
+                          >
+                            <span className="code-history-title">
+                              {fileBaseName(m.path)}:{m.line}
+                            </span>
+                            <span className="code-history-meta">{m.text.trim() || m.path}</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {layout.activityTab === 'history' && (
+                <>
+                  <div className="code-panel-head">
+                    <span className="code-panel-title">History</span>
                     <button
                       type="button"
                       className="code-icon-btn"
-                      aria-label="Close files drawer"
-                      title="Close files drawer"
-                      onClick={() => setFilesDrawerOpen(false)}
+                      data-testid="code-new-session-btn"
+                      aria-label="New session"
+                      title="New session (Ctrl+N)"
+                      disabled={busy || termBusy || switchingWorkspace}
+                      onClick={() => void newSession()}
                     >
-                      <CloseIcon size={13} />
+                      <PlusIcon size={14} />
                     </button>
                   </div>
-                </div>
-                <div className="code-files-search-wrap">
-                  <input
-                    type="text"
-                    className="code-files-search"
-                    data-testid="code-files-filter"
-                    aria-label="Filter repo files"
-                    placeholder="Filter files…"
-                    value={drawerFilter}
-                    onChange={(e) => setDrawerFilter(e.target.value)}
-                  />
-                </div>
-                <div className="code-files-list">
-                  {filesLoading ? (
-                    <div className="code-file-empty">Loading files…</div>
-                  ) : filteredDrawerFiles.length === 0 ? (
-                    <div className="code-file-empty">No files found</div>
-                  ) : (
-                    filteredDrawerFiles.map((file) => {
-                      const isPinned = pinnedFile === file;
-                      return (
-                        <div key={file} className={`code-drawer-file-row${isPinned ? ' is-pinned' : ''}`}>
+                  <div className="code-tree-list" data-testid="code-history-list">
+                    {sessions.length === 0 ? (
+                      <div className="code-file-empty">No previous sessions</div>
+                    ) : (
+                      sessions.map((s) => {
+                        const isCur = s.session_id === sessionId;
+                        return (
                           <button
+                            key={s.session_id}
                             type="button"
-                            className="code-drawer-file-btn"
-                            data-testid="code-drawer-file-open"
-                            title={`Open ${file} in editor`}
-                            onClick={() => void openFileInEditor(file)}
+                            className={`code-history-row${isCur ? ' is-active' : ''}`}
+                            disabled={busy || termBusy || switchingWorkspace}
+                            onClick={() => switchSession(s.session_id)}
+                            title={s.repo_root ? stripVerbatimPrefix(s.repo_root) : s.session_id}
                           >
-                            {file}
+                            <span className="code-history-title">
+                              {s.repo_root ? compactRepoLabel(s.repo_root) : s.session_id.slice(0, 8)}
+                            </span>
+                            <span className="code-history-meta">
+                              {s.session_id.slice(0, 8)} · {formatRelativeTime(s.created_at)} ·{' '}
+                              {isCur ? (busy ? 'running' : 'active') : s.active ? 'open' : 'saved'}
+                            </span>
                           </button>
-                          <button
-                            type="button"
-                            className="code-drawer-pin-btn"
-                            data-testid="code-file-at-btn"
-                            aria-label={`Reference ${file} in prompt`}
-                            title={`Reference @${file} in prompt`}
-                            onClick={() => insertFile(file)}
-                          >
-                            @
-                          </button>
-                          <button
-                            type="button"
-                            className={`code-drawer-pin-btn${isPinned ? ' is-active' : ''}`}
-                            data-testid="code-file-pin-btn"
-                            aria-label={isPinned ? `Unpin ${file}` : `Pin ${file} focus`}
-                            title={isPinned ? `Unpin ${file}` : `Pin ${file} as focus`}
-                            onClick={() => handlePinRepoFile(file)}
-                          >
-                            {isPinned ? 'Pinned' : 'Pin'}
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </aside>
-            )}
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+            </aside>
 
-            {editorOpen && (
-              <CodeEditor
-                tabs={editorState.tabs}
-                activePath={editorState.activePath}
-                loadingPath={editorLoadingPath}
-                onSelectTab={(path) => setEditorState((prev) => selectEditorTab(prev, path))}
-                onCloseTab={(path) => setEditorState((prev) => closeEditorTab(prev, path))}
-                onChangeContent={(path, content) =>
-                  setEditorState((prev) => updateTabContent(prev, path, content))
-                }
-                onSaveTab={(path) => void handleSaveEditorTab(path)}
-                onReloadTab={(path) => void openFileInEditor(path, { forceReload: true })}
-                onKeepMineConflict={(path) =>
-                  setEditorState((prev) => dismissModelConflictKeepMine(prev, path))
-                }
-                onDismissError={(path) => setEditorState((prev) => setTabError(prev, path, null))}
-                onOpenFilesDrawer={() => {
-                  if (!filesDrawerOpen) toggleFilesDrawer();
-                }}
+            {layout.activityTab !== null && (
+              <div
+                className={`code-splitter-v${draggingSplit === 'left' ? ' is-dragging' : ''}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize side panel (double-click to reset)"
+                data-testid="code-splitter-left"
+                onMouseDown={() => setDraggingSplit('left')}
+                onDoubleClick={() => updateLayout(resetLeftWidth)}
               />
             )}
 
-            <div className="code-scroll" ref={scrollRef} onScroll={handleScroll}>
-              <div className="code-feed">
+            {/* Center Workspace: Editor + Bottom Panel UNDER EDITOR ONLY */}
+            <main ref={centerPaneRef} className="code-center-pane">
+              {!hasRoot && configChecked ? (
+                <div className="code-welcome-wrap" data-testid="code-welcome-card">
+                  <div className="code-welcome-card">
+                    <h2 className="code-welcome-title">Open a workspace</h2>
+                    <p className="code-welcome-sub">
+                      Choose a local folder to browse files, run commands, and collaborate with the
+                      coding agent.
+                    </p>
+                    <button
+                      type="button"
+                      className="code-btn code-btn-primary"
+                      onClick={() => void handleOpenFolderClick()}
+                    >
+                      Open folder…
+                    </button>
+                    {recentFolders.length > 0 && (
+                      <div className="code-starter-prompts">
+                        <div className="code-section-label">Recent folders</div>
+                        {recentFolders.slice(0, 5).map((folder) => (
+                          <button
+                            key={folder}
+                            type="button"
+                            className="code-starter-btn"
+                            title={folder}
+                            onClick={() =>
+                              void openWorkspace(folder, { rememberRecent: true, closeBar: true })
+                            }
+                          >
+                            <span>{compactRepoLabel(folder)}</span>
+                            <span className="code-history-meta">{folder}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="code-welcome-shortcuts">
+                      <div className="code-welcome-shortcut">
+                        <span className="code-kbd">Ctrl+P</span>
+                        <span>Go to file</span>
+                      </div>
+                      <div className="code-welcome-shortcut">
+                        <span className="code-kbd">Ctrl+`</span>
+                        <span>Terminal</span>
+                      </div>
+                      <div className="code-welcome-shortcut">
+                        <span className="code-kbd">Ctrl+L</span>
+                        <span>Focus agent</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className={`code-center-editor-slot${
+                    layout.bottomOpen && layout.bottomMaximized ? ' is-hidden' : ''
+                  }`}
+                  onAuxClick={handleEditorAuxClick}
+                >
+                  {editorState.tabs.length === 0 && !editorLoadingPath ? (
+                    <div className="code-editor-empty" data-testid="code-editor-empty">
+                      <div className="code-editor-empty-title">
+                        Open a file from Explorer or press Ctrl+P
+                      </div>
+                      <div>
+                        Ctrl+S saves changes · Ctrl+Shift+F searches across files · Ctrl+` toggles
+                        terminal
+                      </div>
+                      {guidingRecentFiles.length > 0 && (
+                        <div className="code-starter-prompts" style={{ width: '100%', maxWidth: 420 }}>
+                          {guidingRecentFiles.map((filePath) => (
+                            <button
+                              key={filePath}
+                              type="button"
+                              className="code-starter-btn"
+                              onClick={() => void openFileInEditor(filePath)}
+                            >
+                              <span>{fileBaseName(filePath)}</span>
+                              <span className="code-history-meta">{filePath}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <Suspense
+                      fallback={
+                        <div className="code-editor-empty">Loading editor…</div>
+                      }
+                    >
+                      <CodeEditor
+                        tabs={editorState.tabs}
+                        activePath={editorState.activePath}
+                        loadingPath={editorLoadingPath}
+                        onSelectTab={(path) => setEditorState((prev) => selectEditorTab(prev, path))}
+                        onCloseTab={(path) => setEditorState((prev) => closeEditorTab(prev, path))}
+                        onChangeContent={(path, content) =>
+                          setEditorState((prev) => updateTabContent(prev, path, content))
+                        }
+                        onSaveTab={(path) => void handleSaveEditorTab(path)}
+                        onReloadTab={(path) => void openFileInEditor(path, { forceReload: true })}
+                        onKeepMineConflict={(path) =>
+                          setEditorState((prev) => dismissModelConflictKeepMine(prev, path))
+                        }
+                        onDismissError={(path) =>
+                          setEditorState((prev) => setTabError(prev, path, null))
+                        }
+                        onOpenFilesDrawer={() =>
+                          updateLayout((prev) => ({ ...prev, activityTab: 'explorer' }))
+                        }
+                      />
+                    </Suspense>
+                  )}
+                </div>
+              )}
+
+              {/* Bottom Panel UNDER EDITOR ONLY (hidden until first used) */}
+              {layout.bottomOpen && canUseTerminal && (
+                <>
+                  {!layout.bottomMaximized && (
+                    <div
+                      className={`code-splitter-h${draggingSplit === 'bottom' ? ' is-dragging' : ''}`}
+                      role="separator"
+                      aria-orientation="horizontal"
+                      aria-label="Resize bottom panel (double-click to reset)"
+                      data-testid="code-splitter-bottom"
+                      onMouseDown={() => setDraggingSplit('bottom')}
+                      onDoubleClick={() => updateLayout(resetBottomHeight)}
+                    />
+                  )}
+                  <section
+                    id="code-bottom-panel"
+                    className={`code-bottom-panel${layout.bottomMaximized ? ' is-maximized' : ''}`}
+                    style={
+                      layout.bottomMaximized ? undefined : { height: `${layout.bottomHeightPct}%` }
+                    }
+                    aria-label="Bottom workspace panel"
+                    data-testid="code-bottom-panel"
+                  >
+                    <div className="code-bottom-tabs">
+                      <div className="code-bottom-tab-list" role="tablist" aria-label="Bottom views">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={layout.bottomTab === 'terminal'}
+                          className={`code-bottom-tab${
+                            layout.bottomTab === 'terminal' ? ' is-active' : ''
+                          }`}
+                          data-testid="code-bottom-tab-terminal"
+                          onClick={() => updateLayout((prev) => openBottomTab(prev, 'terminal'))}
+                        >
+                          Terminal
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={layout.bottomTab === 'output'}
+                          className={`code-bottom-tab${
+                            layout.bottomTab === 'output' ? ' is-active' : ''
+                          }`}
+                          data-testid="code-bottom-tab-output"
+                          onClick={() => updateLayout((prev) => openBottomTab(prev, 'output'))}
+                        >
+                          Output
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={layout.bottomTab === 'problems'}
+                          className={`code-bottom-tab${
+                            layout.bottomTab === 'problems' ? ' is-active' : ''
+                          }`}
+                          data-testid="code-bottom-tab-problems"
+                          onClick={() => updateLayout((prev) => openBottomTab(prev, 'problems'))}
+                        >
+                          Problems
+                          {problems.length > 0 && (
+                            <span
+                              className={`code-bottom-count${errorCount > 0 ? ' has-errors' : ''}`}
+                            >
+                              {problems.length}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="code-terminal-actions">
+                        <button
+                          type="button"
+                          className="code-btn"
+                          aria-label={layout.bottomMaximized ? 'Restore panel size' : 'Maximize panel'}
+                          title={layout.bottomMaximized ? 'Restore panel' : 'Maximize panel'}
+                          onClick={() => updateLayout(toggleBottomMaximized)}
+                        >
+                          {layout.bottomMaximized ? 'Restore' : 'Maximize'}
+                        </button>
+                        <button
+                          type="button"
+                          className="code-icon-btn"
+                          aria-label="Hide bottom panel (Ctrl+J)"
+                          title="Hide bottom panel (Ctrl+J)"
+                          onClick={() => updateLayout((prev) => toggleBottomPanel(prev))}
+                        >
+                          <CloseIcon size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {layout.bottomTab === 'terminal' && (
+                      <div
+                        className="code-terminal-panel"
+                        data-testid="code-terminal-panel"
+                        onKeyDown={(e) => {
+                          if (!termBusy || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'c') {
+                            return;
+                          }
+                          const insideOutput =
+                            termScrollRef.current !== null &&
+                            e.target instanceof Node &&
+                            termScrollRef.current.contains(e.target);
+                          const selected = insideOutput ? (window.getSelection()?.toString() ?? '') : '';
+                          if (!selected) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void cancelTerminalCommand();
+                          }
+                        }}
+                      >
+                        <div className="code-terminal-head">
+                          <span className="code-terminal-cwd" data-testid="code-terminal-cwd" title={displayTermCwd}>
+                            {displayTermCwd}
+                          </span>
+                          {(termBusy || termExitCode !== null || termCancelled) && (
+                            <span
+                              className={`code-terminal-badge${
+                                termBusy
+                                  ? ' is-running'
+                                  : termCancelled
+                                    ? ' is-cancelled'
+                                    : termExitCode === 0
+                                      ? ' is-ok'
+                                      : ' is-fail'
+                              }`}
+                              data-testid="code-terminal-exit-badge"
+                            >
+                              {termBusy
+                                ? 'Running…'
+                                : termCancelled
+                                  ? `Cancelled${termExitCode !== null ? ` (${termExitCode})` : ''}`
+                                  : `Exit ${termExitCode}`}
+                            </span>
+                          )}
+                          <div className="code-terminal-actions">
+                            <button
+                              type="button"
+                              className="code-btn"
+                              data-testid="code-terminal-send-to-chat-btn"
+                              disabled={!hasTerminalOutput}
+                              onClick={sendTerminalOutputToChat}
+                            >
+                              Send to agent
+                            </button>
+                            <button
+                              type="button"
+                              className="code-btn"
+                              data-testid="code-terminal-clear-btn"
+                              disabled={!hasTerminalOutput && !termError}
+                              onClick={() => {
+                                setTermEntries([]);
+                                setTermExitCode(null);
+                                setTermCancelled(false);
+                                setTermError(null);
+                              }}
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          ref={termScrollRef}
+                          className="code-terminal-output"
+                          role="log"
+                          aria-live="polite"
+                          tabIndex={0}
+                          data-testid="code-terminal-output"
+                        >
+                          {termEntries.length === 0 ? (
+                            <div className="code-terminal-empty">
+                              Run a command in {compactRepoLabel(displayTermCwd) || 'workspace'}…
+                            </div>
+                          ) : (
+                            termEntries.map((entry) => (
+                              <pre key={entry.id} className={`code-terminal-line is-${entry.kind}`}>
+                                {entry.text}
+                              </pre>
+                            ))
+                          )}
+                        </div>
+
+                        {termError && (
+                          <div className="code-terminal-err" role="alert" data-testid="code-terminal-error">
+                            <AlertCircleIcon size={14} />
+                            <span>{termError}</span>
+                          </div>
+                        )}
+
+                        <div className="code-terminal-input-row">
+                          <span className="code-terminal-prompt" aria-hidden="true">
+                            $
+                          </span>
+                          <input
+                            ref={termInputRef}
+                            type="text"
+                            className="code-terminal-input"
+                            data-testid="code-terminal-input"
+                            aria-label="Terminal command"
+                            placeholder="Enter command… (↑/↓ history, Ctrl+C to stop)"
+                            value={termCommand}
+                            readOnly={termBusy}
+                            onChange={(e) => {
+                              setTermCommand(e.target.value);
+                              if (termHistoryIdxRef.current === -1) {
+                                termDraftBeforeHistoryRef.current = e.target.value;
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (termBusy) {
+                                if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                                  e.preventDefault();
+                                }
+                                return;
+                              }
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void executeTerminalCommand(termCommand);
+                                return;
+                              }
+                              if (e.key === 'ArrowUp' && termHistory.length > 0) {
+                                e.preventDefault();
+                                if (termHistoryIdxRef.current === -1) {
+                                  termDraftBeforeHistoryRef.current = termCommand;
+                                }
+                                const nextIdx = Math.min(termHistoryIdxRef.current + 1, termHistory.length - 1);
+                                termHistoryIdxRef.current = nextIdx;
+                                setTermCommand(termHistory[nextIdx]);
+                                return;
+                              }
+                              if (e.key === 'ArrowDown' && termHistoryIdxRef.current >= 0) {
+                                e.preventDefault();
+                                const nextIdx = termHistoryIdxRef.current - 1;
+                                termHistoryIdxRef.current = nextIdx;
+                                setTermCommand(
+                                  nextIdx === -1 ? termDraftBeforeHistoryRef.current : termHistory[nextIdx],
+                                );
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {layout.bottomTab === 'output' && (
+                      <div className="code-terminal-output" data-testid="code-output-log">
+                        {outputEntries.length === 0 ? (
+                          <div className="code-terminal-empty">No session output yet.</div>
+                        ) : (
+                          outputEntries.map((entry) => (
+                            <pre
+                              key={entry.id}
+                              className={`code-terminal-line${
+                                entry.level === 'error'
+                                  ? ' is-stderr'
+                                  : entry.level === 'warn'
+                                    ? ' is-meta'
+                                    : ''
+                              }`}
+                            >
+                              {entry.text}
+                            </pre>
+                          ))
+                        )}
+                      </div>
+                    )}
+
+                    {layout.bottomTab === 'problems' && (
+                      <div className="code-problems-list" data-testid="code-problems-list">
+                        {problems.length === 0 ? (
+                          <div className="code-terminal-empty">
+                            No compiler or test problems detected in terminal output.
+                          </div>
+                        ) : (
+                          problems.map((prob) => (
+                            <button
+                              key={prob.id}
+                              type="button"
+                              className="code-problem-row"
+                              onClick={() => void openFileInEditor(prob.file, { line: prob.line })}
+                              title={`Open ${prob.file}:${prob.line}:${prob.col}`}
+                            >
+                              <span className={`code-problem-sev is-${prob.severity}`}>
+                                {prob.code || prob.severity}
+                              </span>
+                              <span className="code-problem-msg">{prob.message}</span>
+                              <span className="code-problem-loc">
+                                {prob.file}:{prob.line}:{prob.col}
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+            </main>
+
+            {/* Right Splitter */}
+            <div
+              className={`code-splitter-v${draggingSplit === 'right' ? ' is-dragging' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize agent panel (double-click to reset)"
+              data-testid="code-splitter-right"
+              onMouseDown={() => setDraggingSplit('right')}
+              onDoubleClick={() => updateLayout(resetRightWidth)}
+            />
+
+            {/* Right Full-Height Agent Panel */}
+            <aside
+              className="code-agent-panel"
+              style={{ width: layout.rightWidth }}
+              aria-label="Coding agent"
+              data-testid="code-agent-panel"
+            >
+              <div className="code-agent-head">
+                <span className="code-panel-title">Agent</span>
+                <div className="code-files-head-actions">
+                  {busy && (
+                    <span className="code-activity" role="status" data-testid="code-activity">
+                      <span>{phase}</span>
+                      <span className="tabular">{formatElapsed(elapsedSec)}</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="code-icon-btn"
+                    aria-label="New agent session (Ctrl+N)"
+                    title="New session (Ctrl+N)"
+                    disabled={busy || termBusy || switchingWorkspace}
+                    onClick={() => void newSession()}
+                  >
+                    <PlusIcon size={14} />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                ref={scrollRef}
+                className="code-agent-timeline"
+                onScroll={handleScroll}
+                data-testid="code-agent-timeline"
+              >
                 {msgs.length === 0 && tools.length === 0 && !busy && (
-                  <div className="code-empty">
-                    <TerminalIcon size={32} />
-                    <div className="code-empty-title">Describe a coding task to begin.</div>
-                    <div>Changes and commands pause for approval before they run.</div>
+                  <div className="code-agent-empty" data-testid="code-agent-empty">
+                    <div className="code-empty-title">Ask the coding agent</div>
+                    <div className="code-starter-prompts">
+                      {starterPrompts.map((starter) => (
+                        <button
+                          key={starter}
+                          type="button"
+                          className="code-starter-btn"
+                          onClick={() => {
+                            setDraft(starter);
+                            window.setTimeout(() => textareaRef.current?.focus(), 0);
+                          }}
+                        >
+                          <span>{starter}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
+
                 {msgs.map((m) =>
                   m.role === 'user' ? (
                     <div key={m.id} className="code-msg-user">
@@ -2043,147 +3058,205 @@ export function CodeView() {
                     </div>
                   ),
                 )}
-                {busy && (
-                  <div className="code-activity" role="status" data-testid="code-activity">
-                    <ClockIcon size={13} className="code-tool-pending" />
-                    <span>{phase}</span>
-                    <span className="tabular">{formatElapsed(elapsedSec)}</span>
-                  </div>
-                )}
-                {prevTurnSummaries.length > 0 && (
-                  <div className="code-prev-turns" data-testid="code-prev-turns">
-                    {prevTurnSummaries.map((s, i) => (
-                      <div key={`${s}-${i}`}>{s}</div>
-                    ))}
-                  </div>
-                )}
-                {currentTools.length > 0 && (
-                  <div>
-                    <div className="code-section-label">Tool timeline</div>
-                    <div
-                      className="code-tool-timeline"
-                      data-testid="code-tool-timeline"
-                      role="log"
-                      aria-label="Tool timeline"
-                    >
-                      {currentTools.map((t) => (
-                        <div key={t.callId} className="code-tool-row">
-                          {t.ok === true ? (
-                            <CheckIcon size={14} className="code-tool-ok" />
-                          ) : t.ok === false ? (
-                            <CloseIcon size={14} className="code-tool-fail" />
-                          ) : (
-                            <ClockIcon size={14} className="code-tool-pending" />
+
+                {/* Grouped Collapsible Tool Steps */}
+                {groupedToolSteps.length > 0 && (
+                  <div className="code-starter-prompts" data-testid="code-tool-timeline">
+                    {groupedToolSteps.map((group) => {
+                      const isExpanded = Boolean(expandedStepGroups[group.id]);
+                      return (
+                        <div key={group.id} className="code-step-group">
+                          <button
+                            type="button"
+                            className="code-step-group-toggle"
+                            aria-expanded={isExpanded}
+                            onClick={() =>
+                              setExpandedStepGroups((prev) => ({
+                                ...prev,
+                                [group.id]: !prev[group.id],
+                              }))
+                            }
+                          >
+                            {isExpanded ? (
+                              <ChevronDownIcon size={13} />
+                            ) : (
+                              <ChevronRightIcon size={13} />
+                            )}
+                            {group.status === 'ok' ? (
+                              <CheckIcon size={13} className="code-tool-ok" />
+                            ) : group.status === 'fail' ? (
+                              <CloseIcon size={13} className="code-tool-fail" />
+                            ) : (
+                              <ClockIcon size={13} className="code-tool-pending" />
+                            )}
+                            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {group.label}
+                            </span>
+                            {group.totalBytes > 0 && (
+                              <span className="code-tool-bytes">{formatBytes(group.totalBytes)}</span>
+                            )}
+                          </button>
+                          {isExpanded && (
+                            <div className="code-step-group-items">
+                              {group.items.map((item) => (
+                                <div key={item.callId} className="code-tool-row">
+                                  {item.ok === true ? (
+                                    <CheckIcon size={12} className="code-tool-ok" />
+                                  ) : item.ok === false ? (
+                                    <CloseIcon size={12} className="code-tool-fail" />
+                                  ) : (
+                                    <ClockIcon size={12} className="code-tool-pending" />
+                                  )}
+                                  <span className="code-tool-name">{item.tool}</span>
+                                  {item.argsSummary && (
+                                    <span className="code-tool-args">{item.argsSummary}</span>
+                                  )}
+                                  {item.summary && (
+                                    <span className="code-tool-summary">{item.summary}</span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
                           )}
-                          <span className="code-tool-name">{t.tool}</span>
-                          {t.argsSummary ? <span className="code-tool-args">{t.argsSummary}</span> : null}
-                          {t.summary ? <span className="code-tool-summary">{t.summary}</span> : null}
-                          {typeof t.bytes === 'number' ? (
-                            <span className="code-tool-bytes">{formatBytes(t.bytes)}</span>
-                          ) : null}
                         </div>
-                      ))}
-                    </div>
+                      );
+                    })}
                   </div>
                 )}
+
+                {/* Applied edits list */}
                 {currentEdits.length > 0 && (
-                  <div>
-                    <div className="code-section-label">Edits applied</div>
-                    <div className="code-edit-log" data-testid="code-edit-log">
-                      {currentEdits.map((e, i) => (
+                  <div className="code-edit-log" data-testid="code-edit-log">
+                    {currentEdits.map((e, i) => {
+                      const displayPath = stripVerbatimPrefix(e.path);
+                      const range =
+                        e.startLine != null && e.endLine != null
+                          ? `${displayPath}:${e.startLine}-${e.endLine}`
+                          : displayPath;
+                      return (
                         <div key={`${e.path}-${i}`} className="code-edit-entry">
                           <button
                             type="button"
                             className="code-edit-link"
-                            title={`Open ${stripVerbatimPrefix(e.path)} in editor`}
-                            onClick={() => void openFileInEditor(e.path)}
+                            title={`Open ${displayPath} in editor`}
+                            onClick={() => void openFileInEditor(e.path, { line: e.startLine })}
                           >
-                            {currentEditLines[i]}
+                            {range}
+                            {e.sha ? `  sha256:${e.sha.slice(0, 12)}` : ''}
                           </button>
                         </div>
-                      ))}
-                    </div>
+                      );
+                    })}
                   </div>
                 )}
+
+                {/* Plain error + Retry + collapsible raw Details */}
                 {error && (
-                  <div className="code-error-line" role="alert" data-testid="code-error">
-                    <AlertCircleIcon size={15} />
-                    <span>{error}</span>
+                  <div className="code-error-line" role="alert" data-testid="code-error" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <AlertCircleIcon size={15} />
+                      <span style={{ flex: 1 }}>The last action could not be completed.</span>
+                      {lastUserPromptRef.current && (
+                        <button
+                          type="button"
+                          className="code-btn"
+                          onClick={() => {
+                            if (lastUserPromptRef.current) {
+                              void sendPrompt(lastUserPromptRef.current);
+                            }
+                          }}
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                    <details>
+                      <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)' }}>
+                        Details
+                      </summary>
+                      <pre className="code-terminal-line" style={{ marginTop: 4 }}>
+                        {error}
+                      </pre>
+                    </details>
                   </div>
                 )}
-                {approval && (
-                  <div
-                    className="code-approval"
-                    role="region"
-                    aria-label="Approval required"
-                    data-testid="code-approval-card"
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault();
-                        denyBtnRef.current?.focus();
-                        return;
-                      }
-                      if (e.altKey && (e.key === 'a' || e.key === 'A')) {
-                        e.preventDefault();
-                        decide(true);
-                        return;
-                      }
-                      if (e.altKey && (e.key === 'd' || e.key === 'D')) {
-                        e.preventDefault();
-                        decide(false);
-                        return;
-                      }
-                      if (e.key === 'Enter') {
-                        const target = e.target as HTMLElement;
-                        if (target.tagName !== 'TEXTAREA' && target.tagName !== 'INPUT') {
-                          e.preventDefault();
-                          decide(true);
-                        }
-                      }
-                    }}
-                  >
-                    <div className="code-approval-head">
-                      <span className="code-approval-title">Approval required</span>
-                      <span className="code-approval-tool">{approval.tool}</span>
-                      {approval.risk ? (
-                        <span className={`code-risk-badge${riskClass}`}>{approval.risk}</span>
-                      ) : null}
-                    </div>
-                    {previewRows.length > 0 && (
-                      <div className="code-approval-preview" data-testid="code-approval-preview">
-                        {previewRows.map((r, i) => (
-                          <div className="code-approval-row" key={`${r.label}-${i}`}>
-                            <span className="code-approval-label">{r.label}</span>
-                            <span className="code-approval-value">{r.value}</span>
-                          </div>
-                        ))}
+
+                {/* Inline Diffs via CodeDiffView or Command Approval Card */}
+                {approval && approvalDiff ? (
+                  <CodeDiffView
+                    path={approvalDiff.path}
+                    before={approvalDiff.before}
+                    after={approvalDiff.after}
+                    approvalId={approval.approvalId}
+                    risk={approval.risk}
+                    targetLine={approvalDiff.line}
+                    deciding={deciding}
+                    onAccept={() => decide(true)}
+                    onReject={() => decide(false)}
+                    onJumpToLine={(p, line) => void openFileInEditor(p, { line })}
+                  />
+                ) : (
+                  approval && (
+                    <div
+                      className="code-approval"
+                      role="region"
+                      aria-label="Approval required"
+                      data-testid="code-approval-card"
+                    >
+                      <div className="code-approval-head">
+                        <span className="code-approval-title">Command approval</span>
+                        <span className="code-approval-tool">{approval.tool}</span>
+                        {approval.risk && (
+                          <span
+                            className={`code-risk-badge${
+                              approval.risk.toLowerCase().includes('high')
+                                ? ' code-risk-high'
+                                : approval.risk.toLowerCase().includes('med')
+                                  ? ' code-risk-med'
+                                  : ''
+                            }`}
+                          >
+                            {approval.risk}
+                          </span>
+                        )}
                       </div>
-                    )}
-                    <div className="code-approval-actions">
-                      <span className="code-approval-hint">Enter / Alt+A to allow · Alt+D to deny</span>
-                      <button
-                        ref={denyBtnRef}
-                        type="button"
-                        className="code-btn code-btn-danger"
-                        disabled={deciding}
-                        onClick={() => decide(false)}
-                        data-testid="code-approval-deny"
-                      >
-                        Deny
-                      </button>
-                      <button
-                        ref={allowBtnRef}
-                        type="button"
-                        className="code-btn code-btn-primary"
-                        disabled={deciding}
-                        onClick={() => decide(true)}
-                        data-testid="code-approval-allow"
-                      >
-                        Allow
-                      </button>
+                      {previewRows.length > 0 && (
+                        <div className="code-approval-preview" data-testid="code-approval-preview">
+                          {previewRows.map((r, i) => (
+                            <div className="code-approval-row" key={`${r.label}-${i}`}>
+                              <span className="code-approval-label">{r.label}</span>
+                              <span className="code-approval-value">{r.value}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="code-approval-actions">
+                        <span className="code-approval-hint">Ctrl+Enter to run</span>
+                        <button
+                          ref={denyBtnRef}
+                          type="button"
+                          className="code-btn code-btn-danger"
+                          disabled={deciding}
+                          onClick={() => decide(false)}
+                          data-testid="code-approval-deny"
+                        >
+                          Deny
+                        </button>
+                        <button
+                          ref={allowBtnRef}
+                          type="button"
+                          className="code-btn code-btn-primary"
+                          disabled={deciding}
+                          onClick={() => decide(true)}
+                          data-testid="code-approval-allow"
+                        >
+                          Run
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )
                 )}
+
                 {turnStatus && !busy && (
                   <div
                     className={`code-turn-note${
@@ -2216,489 +3289,253 @@ export function CodeView() {
                     )}
                   </div>
                 )}
+
                 {statusNote && !busy && (
                   <div className="code-status-line" role="status" data-testid="code-status">
                     {statusNote}
                   </div>
                 )}
               </div>
-            </div>
-          </div>
 
-          {terminalOpen && canUseTerminal && (
-            <section
-              id="code-terminal-panel"
-              className="code-terminal-panel"
-              aria-label="Built-in terminal"
-              data-testid="code-terminal-panel"
-              onKeyDown={(e) => {
-                if (!termBusy || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'c') return;
-                const insideOutput =
-                  termScrollRef.current !== null &&
-                  e.target instanceof Node &&
-                  termScrollRef.current.contains(e.target);
-                const selected = insideOutput ? (window.getSelection()?.toString() ?? '') : '';
-                if (!selected) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void cancelTerminalCommand();
-                }
-              }}
-            >
-              <div className="code-terminal-head">
-                <span className="code-terminal-title">
-                  <TerminalIcon size={14} />
-                  Terminal
-                </span>
-                <span
-                  className="code-terminal-cwd"
-                  data-testid="code-terminal-cwd"
-                  title={displayTermCwd}
-                >
-                  {displayTermCwd}
-                </span>
-                {(termBusy || termExitCode !== null || termCancelled) && (
-                  <span
-                    className={`code-terminal-badge${
-                      termBusy
-                        ? ' is-running'
-                        : termCancelled
-                          ? ' is-cancelled'
-                          : termExitCode === 0
-                            ? ' is-ok'
-                            : ' is-fail'
-                    }`}
-                    data-testid="code-terminal-exit-badge"
-                  >
-                    {termBusy
-                      ? 'Running…'
-                      : termCancelled
-                        ? `Cancelled${termExitCode !== null ? ` (${termExitCode})` : ''}`
-                        : `Exit ${termExitCode}`}
-                  </span>
-                )}
-                <div className="code-terminal-actions">
-                  <button
-                    type="button"
-                    className="code-btn"
-                    data-testid="code-terminal-send-to-chat-btn"
-                    disabled={!hasTerminalOutput}
-                    onClick={sendTerminalOutputToChat}
-                  >
-                    Send output to chat
-                  </button>
-                  <button
-                    type="button"
-                    className="code-btn"
-                    data-testid="code-terminal-clear-btn"
-                    disabled={!hasTerminalOutput && !termError}
-                    onClick={() => {
-                      setTermEntries([]);
-                      setTermExitCode(null);
-                      setTermCancelled(false);
-                      setTermError(null);
-                    }}
-                  >
-                    Clear
-                  </button>
-                  <button
-                    type="button"
-                    className="code-icon-btn"
-                    aria-label="Hide terminal"
-                    title="Hide terminal"
-                    onClick={() => setTerminalOpen(false)}
-                  >
-                    <CloseIcon size={14} />
-                  </button>
-                </div>
-              </div>
-
-              <div
-                ref={termScrollRef}
-                className="code-terminal-output"
-                role="log"
-                aria-live="polite"
-                tabIndex={0}
-                data-testid="code-terminal-output"
-              >
-                {termEntries.length === 0 ? (
-                  <div className="code-terminal-empty">
-                    Run a command in {compactRepoLabel(displayTermCwd) || 'workspace'}…
-                  </div>
-                ) : (
-                  termEntries.map((entry) => (
-                    <pre key={entry.id} className={`code-terminal-line is-${entry.kind}`}>
-                      {entry.text}
-                    </pre>
-                  ))
-                )}
-              </div>
-
-              {termError && (
-                <div className="code-terminal-err" role="alert" data-testid="code-terminal-error">
-                  <AlertCircleIcon size={14} />
-                  <span>{termError}</span>
-                </div>
-              )}
-
-              <div className="code-terminal-input-row">
-                <span className="code-terminal-prompt" aria-hidden="true">
-                  $
-                </span>
-                <input
-                  ref={termInputRef}
-                  type="text"
-                  className="code-terminal-input"
-                  data-testid="code-terminal-input"
-                  aria-label="Terminal command"
-                  placeholder="Enter command… (↑/↓ history, Ctrl+C to stop)"
-                  value={termCommand}
-                  readOnly={termBusy}
-                  onChange={(e) => {
-                    setTermCommand(e.target.value);
-                    if (termHistoryIdxRef.current === -1) {
-                      termDraftBeforeHistoryRef.current = e.target.value;
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (termBusy) {
-                      if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                        e.preventDefault();
-                      }
-                      return;
-                    }
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void executeTerminalCommand(termCommand);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp' && termHistory.length > 0) {
-                      e.preventDefault();
-                      if (termHistoryIdxRef.current === -1) {
-                        termDraftBeforeHistoryRef.current = termCommand;
-                      }
-                      const nextIdx = Math.min(termHistoryIdxRef.current + 1, termHistory.length - 1);
-                      termHistoryIdxRef.current = nextIdx;
-                      setTermCommand(termHistory[nextIdx]);
-                      return;
-                    }
-                    if (e.key === 'ArrowDown' && termHistoryIdxRef.current >= 0) {
-                      e.preventDefault();
-                      const nextIdx = termHistoryIdxRef.current - 1;
-                      termHistoryIdxRef.current = nextIdx;
-                      setTermCommand(
-                        nextIdx === -1 ? termDraftBeforeHistoryRef.current : termHistory[nextIdx],
-                      );
-                    }
-                  }}
-                />
-                {termBusy ? (
-                  <button
-                    type="button"
-                    className="code-btn code-btn-danger"
-                    data-testid="code-terminal-stop-btn"
-                    title="Stop running command (Ctrl+C)"
-                    onClick={() => void cancelTerminalCommand()}
-                  >
-                    <StopSquareIcon size={13} />
-                    Ctrl+C Stop
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="code-btn code-btn-primary"
-                    data-testid="code-terminal-run-btn"
-                    disabled={!termCommand.trim()}
-                    onClick={() => void executeTerminalCommand(termCommand)}
-                  >
-                    Run
-                  </button>
-                )}
-              </div>
-            </section>
-          )}
-
-          <div className="code-composer-wrap">
-            {fileOpen && (
-              <div
-                className="code-file-popover"
-                role="listbox"
-                aria-label="Files"
-                data-testid="code-file-popover"
-              >
-                {visibleFiles.length === 0 ? (
-                  <div className="code-file-empty">No matching files</div>
-                ) : (
-                  visibleFiles.map((f, i) => (
-                    <div
-                      key={f}
-                      role="option"
-                      aria-selected={i === fileIndex}
-                      className={`code-file-opt${i === fileIndex ? ' active' : ''}`}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        insertFile(f);
-                      }}
-                      onMouseEnter={() => setFileIndex(i)}
-                    >
-                      {f}
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-            {pinnedFile && (
-              <div className="code-focus-bar">
-                <span className="code-focus-chip" data-testid="code-pinned-file-chip">
-                  <button
-                    type="button"
-                    className="code-focus-open-btn"
-                    data-testid="code-pinned-file-open"
-                    title={`Open ${pinnedFile} in editor`}
-                    onClick={() => void openFileInEditor(pinnedFile)}
-                  >
-                    <AtSignIcon size={13} />
-                    <span className="code-focus-file">{pinnedFile}</span>
-                    <span className="code-focus-tag">pinned</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="code-focus-remove"
-                    data-testid="code-pinned-file-remove"
-                    aria-label={`Remove pinned file ${pinnedFile}`}
-                    title="Remove pinned file"
-                    onClick={handleRemovePinnedFile}
-                  >
-                    <CloseIcon size={12} />
-                  </button>
-                </span>
-                <span className="code-focus-hint">
-                  Automatically scoped as @{pinnedFile} on send
-                </span>
-              </div>
-            )}
-            <div className="code-composer">
-              <textarea
-                ref={textareaRef}
-                className="code-composer-textarea"
+              {/* Codex-grade Composer anchored to bottom of Agent panel */}
+              <CodeComposer
+                textareaRef={textareaRef}
                 value={draft}
-                onChange={(e) => {
-                  setDraft(e.target.value);
-                  syncFilePicker(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (fileOpen && e.key === 'Escape') {
-                    e.preventDefault();
-                    setFileOpen(false);
+                onChangeValue={setDraft}
+                attachedFiles={attachedChips}
+                onChangeAttachedFiles={setAttachedChips}
+                files={repoFiles}
+                openFiles={openPaths}
+                activeFile={editorState.activePath}
+                pinnedFiles={pinnedFile ? [pinnedFile] : []}
+                onRemovePinnedFile={handleRemovePinnedFile}
+                onOpenFile={(path) => void openFileInEditor(path)}
+                hasRoot={hasRoot}
+                enabled={!configChecked || config?.enabled === true}
+                isAdmin={!adminDenied}
+                busy={busy}
+                models={codeModels}
+                selectedModelId={modelSel.selectedModelId}
+                residentModelId={modelSel.modelResident}
+                loadingModelId={modelSel.loadingModelId}
+                modelLabel={
+                  activeCodeModel ? shortCodeModelLabel(activeCodeModel.id) : 'Auto'
+                }
+                modelError={modelSel.modelError}
+                thinkingEnabled={effectiveThinking}
+                thinkingSupported={thinkingSupported}
+                onSelectModel={(id) => void modelSel.selectModel(id)}
+                onToggleThinking={() => void modelSel.toggleThinking()}
+                contextUsedTokens={estimatedUsedTokens}
+                contextWindowTokens={config?.context_window ?? 0}
+                onSend={async ({ prompt, slashCommand }) => {
+                  if (slashCommand?.command.id === 'run') {
+                    await handleSlashCommand(slashCommand.command, slashCommand.rest);
+                    setDraft('');
                     return;
                   }
-                  if (fileOpen && visibleFiles.length > 0) {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setFileIndex((i) => (i + 1) % visibleFiles.length);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setFileIndex((i) => (i - 1 + visibleFiles.length) % visibleFiles.length);
-                      return;
-                    }
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      const chosen = visibleFiles[fileIndex];
-                      if (chosen) insertFile(chosen);
-                      return;
-                    }
-                  }
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    void send();
-                  }
+                  setDraft('');
+                  setAttachedChips([]);
+                  await sendPrompt(prompt);
                 }}
-                placeholder={
-                  pinnedFile
-                    ? `Describe the edit for ${pinnedFile}… (@ to reference another file)`
-                    : 'Describe the change to make… (@ to reference a file)'
-                }
-                aria-label="Code prompt"
-                data-testid="code-composer-input"
-                rows={2}
+                onCancel={cancel}
+                onSlashCommand={handleSlashCommand}
               />
-              {busy ? (
+            </aside>
+          </div>
+
+          {/* 24px Status Bar */}
+          <footer className="code-status-bar" data-testid="code-status-bar">
+            <div className="code-status-group">
+              {gitBranch && (
+                <span className="code-status-item" title={`Git branch: ${gitBranch}`}>
+                  ⎇ {gitBranch}
+                </span>
+              )}
+              <span className="code-status-item" title={displayRepoRoot}>
+                {compactRepoLabel(displayRepoRoot) || 'no root'}
+              </span>
+              {approval && (
                 <button
                   type="button"
-                  className="code-btn"
-                  onClick={cancel}
-                  data-testid="code-cancel-btn"
+                  className="code-status-item"
+                  title="Jump to pending approval/diff in agent panel"
+                  onClick={() => {
+                    if (scrollRef.current) {
+                      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+                    }
+                  }}
                 >
-                  <StopSquareIcon size={14} />
-                  Cancel
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="code-btn code-btn-primary"
-                  disabled={!draft.trim() || disabled}
-                  onClick={() => void send()}
-                  data-testid="code-send-btn"
-                >
-                  <SendArrowIcon size={15} />
-                  Send
+                  1 change pending
                 </button>
               )}
+              <button
+                type="button"
+                className="code-status-item"
+                title="Open Problems panel"
+                onClick={() => updateLayout((prev) => openBottomTab(prev, 'problems'))}
+              >
+                {errorCount} err · {warningCount} warn
+              </button>
             </div>
-            {codeModels.length > 0 && (
-              <div className="code-composer-toolbar">
-                <div ref={modelWrapRef} className="composer-model-controls">
-                  <button
-                    type="button"
-                    className={`cw-model-chip ${modelSel.selectedModelId !== null ? 'pinned' : ''}`}
-                    disabled={busy || modelSel.loadingModelId !== null}
-                    aria-expanded={modelOpen}
-                    aria-haspopup="menu"
-                    aria-label="Choose model"
-                    title="Choose model or switch Auto mode"
-                    onClick={() => setModelOpen((v) => !v)}
-                    data-testid="model-chip-btn"
-                  >
-                    <span className="cw-model-chip-dot" aria-hidden="true" />
-                    <span>
-                      {modelSel.loadingModelId !== null
-                        ? 'Loading…'
-                        : modelSel.selectedModelId
-                          ? shortCodeModelLabel(modelSel.selectedModelId)
-                          : 'Auto'}
-                    </span>
-                    {effectiveThinking && <span className="cw-model-think-tag">· Think</span>}
-                    <span className="cw-model-caret" aria-hidden="true">
-                      <ChevronDownIcon size={13} />
-                    </span>
-                  </button>
 
-                  {modelOpen && (
-                    <div
-                      className={`cw-model-popover pos-${modelPopoverPos.vertical} align-${modelPopoverPos.horizontal}`}
-                      style={{ maxHeight: `${modelPopoverPos.maxHeight}px` }}
-                      role="menu"
-                      aria-label="Models"
-                    >
-                      <div className="cw-model-pop-head">Model selection</div>
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={modelSel.selectedModelId === null}
-                        className={`cw-model-opt ${modelSel.selectedModelId === null ? 'active' : ''}`}
-                        onClick={() => {
-                          void modelSel.selectModel(null);
-                          setModelOpen(false);
-                        }}
-                      >
-                        <div className="cw-model-opt-main">
-                          <span className="cw-model-opt-name">Auto</span>
-                          <span className="cw-model-opt-sub">
-                            Uses resident text model unless swapped
-                          </span>
-                        </div>
-                        {modelSel.selectedModelId === null && (
-                          <span className="cw-model-check">
-                            <CheckIcon size={14} />
-                          </span>
-                        )}
-                      </button>
-
-                      <div className="cw-model-pop-sep" />
-
-                      {codeModels.map((m) => {
-                        const isSelected = modelSel.selectedModelId === m.id;
-                        const isResident = modelSel.modelResident === m.id || m.resident;
-                        const isLoading = modelSel.loadingModelId === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={isSelected}
-                            disabled={busy || modelSel.loadingModelId !== null || m.available === false}
-                            className={`cw-model-opt ${isSelected ? 'active' : ''}`}
-                            data-testid={`model-switch-${m.id}`}
-                            onClick={() => {
-                              void modelSel.selectModel(m.id);
-                              setModelOpen(false);
-                            }}
-                          >
-                            <span
-                              className={`composer-model-dot ${
-                                isLoading ? 'loading' : isResident ? 'resident' : ''
-                              }`}
-                              aria-hidden="true"
-                            />
-                            <div className="cw-model-opt-main">
-                              <span className="cw-model-opt-name">{shortCodeModelLabel(m.id)}</span>
-                              <span className="cw-model-opt-sub font-mono">
-                                {m.id} · {m.role}
-                                {isResident ? ' · loaded' : ''}
-                                {m.available === false ? ' · missing' : ''}
-                              </span>
-                            </div>
-                            {isSelected && (
-                              <span className="cw-model-check">
-                                <CheckIcon size={14} />
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-
-                      <div className="cw-model-pop-sep" />
-                      <button
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={effectiveThinking}
-                        aria-disabled={!thinkingSupported}
-                        className={`cw-model-opt ${effectiveThinking ? 'active' : ''}`}
-                        data-testid="thinking-toggle-btn"
-                        disabled={!thinkingSupported || busy || modelSel.loadingModelId !== null}
-                        title={
-                          !thinkingSupported
-                            ? 'Unsupported by the loaded model'
-                            : 'Toggle deeper reasoning'
-                        }
-                        onClick={() => {
-                          if (!thinkingSupported) return;
-                          void modelSel.toggleThinking();
-                          setModelOpen(false);
-                        }}
-                      >
-                        <div className="cw-model-opt-main">
-                          <span className="cw-model-opt-name">Deeper reasoning</span>
-                          <span className="cw-model-opt-sub">
-                            {!thinkingSupported
-                              ? `Unavailable — ${activeCodeModel ? shortCodeModelLabel(activeCodeModel.id) : 'loaded model'} does not support reasoning`
-                              : effectiveThinking
-                                ? 'Enabled (shown inside Steps)'
-                                : 'Enable step-by-step reasoning'}
-                          </span>
-                        </div>
-                        <span className={`cw-switch ${effectiveThinking ? 'on' : ''}`}>
-                          {!thinkingSupported ? 'Unavailable' : effectiveThinking ? 'On' : 'Off'}
-                        </span>
-                      </button>
-                    </div>
-                  )}
-
-                  {modelSel.modelError && (
-                    <span className="composer-model-err" role="status">
-                      {modelSel.modelError}
-                    </span>
-                  )}
-                </div>
-                <span className="code-model-shared-note" data-testid="code-shared-model-note">
-                  Code runs on the resident text model unless explicitly swapped (shared on 8 GB GPUs).
+            <div className="code-status-group">
+              {canUseTerminal && (
+                <button
+                  type="button"
+                  className="code-status-item"
+                  data-testid="code-terminal-toggle-btn"
+                  title="Toggle terminal (Ctrl+`)"
+                  onClick={() => {
+                    updateLayout((prev) => toggleBottomPanel(prev, 'terminal'));
+                    window.setTimeout(() => termInputRef.current?.focus(), 0);
+                  }}
+                >
+                  <TerminalIcon size={12} />
+                  <span>{termBusy ? 'Terminal running…' : 'Terminal (Ctrl+`)'}</span>
+                </button>
+              )}
+              {activeCodeModel && (
+                <span className="code-status-item">
+                  ● {shortCodeModelLabel(activeCodeModel.id)}
                 </span>
-              </div>
-            )}
-          </div>
+              )}
+              {config?.context_window ? (
+                <span className="code-status-item">
+                  ctx {estimatedUsedTokens.toLocaleString()}/{config.context_window.toLocaleString()}
+                </span>
+              ) : null}
+            </div>
+          </footer>
         </>
+      )}
+
+      {/* Ctrl+P Quick Open Modal */}
+      {quickOpenVisible && (
+        <div
+          className="cw-modal-backdrop"
+          onClick={() => setQuickOpenVisible(false)}
+          data-testid="code-quick-open-modal"
+        >
+          <div
+            className="cw-preview-modal"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Go to file"
+          >
+            <div className="cw-preview-head">
+              <input
+                ref={quickOpenInputRef}
+                type="text"
+                className="code-files-search"
+                aria-label="Search file by name"
+                placeholder="Type file name to open…"
+                value={quickOpenQuery}
+                onChange={(e) => setQuickOpenQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setQuickOpenVisible(false);
+                  } else if (e.key === 'ArrowDown' && quickOpenCandidates.length > 0) {
+                    e.preventDefault();
+                    setQuickOpenIdx((i) => (i + 1) % quickOpenCandidates.length);
+                  } else if (e.key === 'ArrowUp' && quickOpenCandidates.length > 0) {
+                    e.preventDefault();
+                    setQuickOpenIdx(
+                      (i) => (i - 1 + quickOpenCandidates.length) % quickOpenCandidates.length,
+                    );
+                  } else if (e.key === 'Enter' && quickOpenCandidates.length > 0) {
+                    e.preventDefault();
+                    const picked = quickOpenCandidates[quickOpenIdx];
+                    if (picked) {
+                      setQuickOpenVisible(false);
+                      void openFileInEditor(picked.path);
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="code-icon-btn"
+                aria-label="Close quick open"
+                onClick={() => setQuickOpenVisible(false)}
+              >
+                <CloseIcon size={14} />
+              </button>
+            </div>
+            <div className="cw-preview-body" role="listbox" aria-label="Files">
+              {quickOpenCandidates.length === 0 ? (
+                <div className="code-file-empty">No matching files</div>
+              ) : (
+                quickOpenCandidates.map((cand, idx) => (
+                  <button
+                    key={cand.path}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === quickOpenIdx}
+                    className={`code-file-opt${idx === quickOpenIdx ? ' active' : ''}`}
+                    onClick={() => {
+                      setQuickOpenVisible(false);
+                      void openFileInEditor(cand.path);
+                    }}
+                    onMouseEnter={() => setQuickOpenIdx(idx)}
+                  >
+                    <span className="code-file-opt-main">
+                      <EvidenceIcon size={13} />
+                      <span className="code-file-opt-name">{fileBaseName(cand.path)}</span>
+                      <span className="code-file-opt-path">{cand.path}</span>
+                    </span>
+                    {cand.isOpen && (
+                      <span className="code-file-opt-tag">
+                        {cand.isActive ? 'active' : 'open'}
+                      </span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ? Keyboard Map Help Modal */}
+      {shortcutsOpen && (
+        <div
+          className="cw-modal-backdrop"
+          onClick={() => setShortcutsOpen(false)}
+          data-testid="code-shortcuts-modal"
+        >
+          <div
+            className="cw-preview-modal"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+          >
+            <div className="cw-preview-head">
+              <span className="cw-preview-title">Code Workspace Shortcuts</span>
+              <button
+                type="button"
+                className="code-icon-btn"
+                aria-label="Close keyboard shortcuts"
+                onClick={() => setShortcutsOpen(false)}
+              >
+                <CloseIcon size={14} />
+              </button>
+            </div>
+            <div className="cw-preview-body">
+              <div className="code-shortcuts-grid">
+                {CODE_SHORTCUTS.map((sc) => (
+                  <div key={sc.id} style={{ display: 'contents' }}>
+                    <span className="code-kbd">{sc.keys}</span>
+                    <span>{sc.description}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

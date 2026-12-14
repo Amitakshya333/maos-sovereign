@@ -18,6 +18,22 @@ export interface CodeSession {
   repo_root: string;
   created_at?: string;
   pinned_file?: string | null;
+  git_branch?: string | null;
+}
+
+export type CodeSessionDetail = CodeSession;
+export type CreateCodeSessionResponse = CodeSession;
+
+export interface CodeSearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  text: string;
+}
+
+export interface CodeSearchResult {
+  matches: CodeSearchMatch[];
+  truncated: boolean;
 }
 
 export interface CodeApprovalDecision {
@@ -194,6 +210,7 @@ export interface CodeSessionListItem {
   repo_root?: string;
   created_at?: string;
   pinned_file?: string | null;
+  git_branch?: string | null;
   active?: boolean;
   [key: string]: unknown;
 }
@@ -238,6 +255,42 @@ export async function listCodeFiles(sessionId: string, relPath?: string): Promis
       .filter((entry) => entry.length > 0);
   } catch (err) {
     if (isCodeDisabled(err)) return [];
+    throw err;
+  }
+}
+
+// GET /api/code/sessions/{id}/search?q=...&case_sensitive=... -> literal file matches.
+export async function searchCodeFiles(
+  sessionId: string,
+  q: string,
+  caseSensitive = false,
+): Promise<CodeSearchResult> {
+  try {
+    const qs = `q=${encodeURIComponent(q)}&case_sensitive=${caseSensitive ? 'true' : 'false'}`;
+    const data = await apiJson<unknown>(
+      `/api/code/sessions/${encodeURIComponent(sessionId)}/search?${qs}`,
+    );
+    const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+    const rawMatches = Array.isArray(obj.matches) ? obj.matches : [];
+    const matches: CodeSearchMatch[] = rawMatches
+      .map((item): CodeSearchMatch | null => {
+        if (!item || typeof item !== 'object') return null;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.path !== 'string' || !rec.path) return null;
+        return {
+          path: rec.path,
+          line: typeof rec.line === 'number' && Number.isFinite(rec.line) ? rec.line : 1,
+          column: typeof rec.column === 'number' && Number.isFinite(rec.column) ? rec.column : 1,
+          text: typeof rec.text === 'string' ? rec.text : '',
+        };
+      })
+      .filter((item): item is CodeSearchMatch => item !== null);
+    return {
+      matches,
+      truncated: Boolean(obj.truncated),
+    };
+  } catch (err) {
+    if (isCodeDisabled(err)) return { matches: [], truncated: false };
     throw err;
   }
 }
@@ -357,6 +410,18 @@ export async function pickCodeFolder(): Promise<string | null> {
 
 export async function pickCodeFile(): Promise<string | null> {
   return invokeDesktopPicker('code_pick_file');
+}
+
+export async function desktopRevealPath(
+  path: string,
+  workspaceRoot?: string,
+): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as TauriWindowBridge;
+  const invoke = w.__TAURI__?.core?.invoke;
+  if (typeof invoke !== 'function') return false;
+  await invoke('code_reveal_path', { path, workspaceRoot });
+  return true;
 }
 
 export function loadRecentCodeFolders(): string[] {
