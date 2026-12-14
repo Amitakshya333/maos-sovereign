@@ -316,7 +316,7 @@ test('strict email, Esc behavior, hub/drop/peek priority, and live activity help
 });
 
 test('Addendum A: markdown strips to plain one-line summary, preserves snake_case, and excludes dev strings', () => {
-  const md = '**Executive Summary:**\n- **Model Change:** Updated `cycle_time_s` metrics in [report](https://local/x). More details follow here.';
+  const md = '**Executive Summary:**\n- **Model Change:** Updated `build_time_s` metrics in [report](https://local/x). More details follow here.';
   const plain = stripMarkdownOneLine(md, 96);
   assert.ok(!plain.includes('**'));
   assert.ok(!plain.includes('`'));
@@ -325,8 +325,8 @@ test('Addendum A: markdown strips to plain one-line summary, preserves snake_cas
   assert.ok(!plain.includes('POST'));
 
   // Preserves snake_case underscores cleanly
-  const snake = stripMarkdownOneLine('Checked `head_temp_c` and `cycle_time_s` metrics.');
-  assert.ok(snake.includes('head_temp_c') && snake.includes('cycle_time_s'));
+  const snake = stripMarkdownOneLine('Checked `cache_hit_pct` and `build_time_s` metrics.');
+  assert.ok(snake.includes('cache_hit_pct') && snake.includes('build_time_s'));
 });
 
 test('Addendum A: live token tail, smart suggestions (max 3), edge glow (>20s), intent chips, and question vs approval isolation', async () => {

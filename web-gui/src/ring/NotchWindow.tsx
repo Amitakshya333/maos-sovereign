@@ -241,7 +241,8 @@ function toNotchRuns(runs: RingRunSummary[], coworkerMap: Map<string, string>): 
 function questionFromInbox(items: InboxItemPayload[], coworkerMap: Map<string, string>): NotchQuestionSummary | null {
   for (const item of items) {
     if (item.tab !== 'needs_you' || item.resolved_at) continue;
-    const refKind = item.ref_json?.kind;
+    const rawItem = item as unknown as { card_kind?: unknown };
+    const refKind = item.ref_json?.kind ?? item.ref_json?.card_kind ?? rawItem.card_kind;
     if (item.card_id && refKind !== 'question') continue;
     const botId = typeof item.ref_json?.bot_id === 'string' ? item.ref_json.bot_id : undefined;
     return {
@@ -769,6 +770,18 @@ export const NotchWindow: React.FC = () => {
             } else if (evt.name === 'approval_resolved') {
               setPending(null);
               setPendingRunId(null);
+            } else if (evt.name === 'question_required' || (evt.name === 'card' && (d.card_kind === 'question' || d.kind === 'question'))) {
+              const qId = String(d.item_id ?? d.card_id ?? 'q_live');
+              const qText = stripMarkdownOneLine(String(d.question ?? d.title ?? d.body ?? 'Coworker needs input'), 110);
+              const qBot = typeof d.bot_id === 'string' ? d.bot_id : active.bot_id ?? undefined;
+              setPendingQuestion({
+                itemId: qId,
+                question: qText,
+                botId: qBot,
+                coworkerName: (qBot && coworkerNameMap.get(qBot)) || 'Coworker',
+                runId: active.run_id,
+                createdAtMs: Date.now(),
+              });
             } else if (evt.name === 'done') {
               const st = (d.status ?? 'completed') as NotchResultSummary['status'];
               const rawSummary = typeof d.summary === 'string' ? d.summary : typeof d.text === 'string' ? d.text : 'Done';
@@ -1311,8 +1324,11 @@ export const NotchWindow: React.FC = () => {
   }, [pending]);
 
   const onApprovalKey = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter' && document.activeElement?.tagName !== 'INPUT') {
+    (e: React.KeyboardEvent | KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isQuestionInput = target?.getAttribute('data-testid') === 'notch-question-input';
+      if (isQuestionInput) return;
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || target?.tagName !== 'INPUT')) {
         e.preventDefault();
         const primary = primaryActionFor(pending);
         if (primary) void decide(primary === 'allow' || primary === 'send');
@@ -1323,6 +1339,20 @@ export const NotchWindow: React.FC = () => {
     },
     [pending, decide, closeOverlayMenus],
   );
+
+  // Allow Ctrl+Enter / Esc even when focus hasn't moved inside the approval card yet.
+  useEffect(() => {
+    if (resolved.visual !== 'needs-you-card' || !pending) return;
+    const onWinKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        onApprovalKey(e);
+      } else if (e.key === 'Escape') {
+        onApprovalKey(e);
+      }
+    };
+    window.addEventListener('keydown', onWinKey);
+    return () => window.removeEventListener('keydown', onWinKey);
+  }, [resolved.visual, pending, onApprovalKey]);
 
   const onHubKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -1724,10 +1754,17 @@ export const NotchWindow: React.FC = () => {
                 <div className="island-cmd-row">
                   <input
                     type="text"
+                    data-testid="notch-question-input"
                     value={questionDraft}
                     onChange={(e) => setQuestionDraft(e.target.value)}
                     placeholder={pendingQuestion.question}
                     aria-label="Reply to coworker question"
+                    style={{
+                      background: 'transparent',
+                      color: 'var(--island-text)',
+                      border: 'none',
+                      boxShadow: 'none',
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
@@ -1960,6 +1997,12 @@ export const NotchWindow: React.FC = () => {
                 onKeyDown={onHubKeyDown}
                 placeholder={`Jump or @${selectedCoworker.name} task… (Ctrl+Enter sends)`}
                 aria-label="Sovereign Hub command and handoff input"
+                style={{
+                  background: 'transparent',
+                  color: 'var(--island-text)',
+                  border: 'none',
+                  boxShadow: 'none',
+                }}
               />
               <button
                 type="button"
@@ -2101,6 +2144,12 @@ export const NotchWindow: React.FC = () => {
                       onChange={(e) => setQuestionDraft(e.target.value)}
                       placeholder={pendingQuestion.question}
                       aria-label="Reply to coworker question"
+                      style={{
+                        background: 'transparent',
+                        color: 'var(--island-text)',
+                        border: 'none',
+                        boxShadow: 'none',
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
