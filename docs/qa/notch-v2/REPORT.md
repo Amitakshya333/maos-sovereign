@@ -77,4 +77,4 @@
   - Pill HWND rect `(885, 10, 1035, 50)`, `centerDiffX = 0.0 px`, `rgnType = 3` (`COMPLEXREGION`), `rgnBox = (0, 0, 149, 39)`, mean pill luminance `0.0322` idle / `0.0962` active (`< 0.15`), corner pixels match exact background (`0` square corners).
   - Hub HWND rect `(685, 10, 1235, 560)`, `centerDiffX = 0.0 px`, `rgnType = 3`, `rgnBox = (0, 0, 549, 549)`.
   - Minimizing main window kept Notch `vis = True`; `8.00 s` idle CPU = **`0%`** across `16` logical cores.
-- **Unautomated / Manual Verification Scope:** `SHDoDragDrop` artifact drag-out path validation is covered by Rust unit tests (`4` confinement tests); live mouse drag into File Explorer + SHA-256 comparison requires interactive desktop pointer input and was not faked.
+- **Drag-Out to Explorer (`SHDoDragDrop`):** **unverified** by hand (path confinement is covered by 4 Rust unit tests; interactive pointer drag of a finished `.docx` into Explorer/Desktop and SHA-256 verification remain unverified until tested manually by the user).
