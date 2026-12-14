@@ -11,12 +11,14 @@ import {
 } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import {
+  HighlightStyle,
   bracketMatching,
   defaultHighlightStyle,
   foldGutter,
   indentOnInput,
   syntaxHighlighting,
 } from '@codemirror/language';
+import { tags } from '@lezer/highlight';
 import {
   highlightSelectionMatches,
   openSearchPanel,
@@ -93,6 +95,43 @@ async function loadLangExtension(lang: EditorLang): Promise<Extension> {
   }
 }
 
+const darkHighlightStyle = HighlightStyle.define([
+  { tag: tags.meta, color: 'rgb(156, 163, 175)' },
+  { tag: tags.link, textDecoration: 'underline', color: 'rgb(147, 197, 253)' },
+  { tag: tags.heading, textDecoration: 'underline', fontWeight: 'bold', color: 'rgb(216, 180, 254)' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+  { tag: tags.strong, fontWeight: 'bold' },
+  { tag: tags.strikethrough, textDecoration: 'line-through' },
+  { tag: [tags.keyword, tags.modifier], color: 'rgb(216, 180, 254)' },
+  {
+    tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.definition(tags.variableName), tags.macroName],
+    color: 'rgb(147, 197, 253)',
+  },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: 'rgb(110, 231, 183)' },
+  { tag: [tags.string, tags.inserted, tags.special(tags.string)], color: 'rgb(134, 239, 172)' },
+  {
+    tag: [tags.number, tags.atom, tags.bool, tags.literal, tags.labelName],
+    color: 'rgb(252, 211, 77)',
+  },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: 'rgb(203, 213, 225)' },
+  { tag: tags.comment, color: 'rgb(156, 163, 175)' },
+  {
+    tag: [
+      tags.variableName,
+      tags.local(tags.variableName),
+      tags.propertyName,
+      tags.definition(tags.propertyName),
+    ],
+    color: 'rgb(229, 231, 235)',
+  },
+  { tag: [tags.invalid, tags.deleted], color: 'rgb(252, 165, 165)' },
+  { tag: [tags.regexp, tags.escape], color: 'rgb(253, 186, 116)' },
+]);
+
+function highlightExtensionForTheme(dark: boolean): Extension {
+  return syntaxHighlighting(dark ? darkHighlightStyle : defaultHighlightStyle, { fallback: true });
+}
+
 function isDocumentDarkTheme(): boolean {
   if (typeof document === 'undefined') return true;
   const theme = document.documentElement.getAttribute('data-theme');
@@ -116,6 +155,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const viewRef = useRef<EditorView | null>(null);
   const langCompRef = useRef(new Compartment());
   const themeCompRef = useRef(new Compartment());
+  const highlightCompRef = useRef(new Compartment());
   const activePathRef = useRef<string | null>(activePath);
   const applyingExternalRef = useRef(false);
   const onChangeRef = useRef(onChangeContent);
@@ -190,7 +230,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         indentOnInput(),
         bracketMatching(),
         highlightSelectionMatches(),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        highlightCompRef.current.of(highlightExtensionForTheme(isDark)),
         themeCompRef.current.of(EditorView.theme({}, { dark: isDark })),
         langCompRef.current.of([]),
         saveKeyBinding,
@@ -213,12 +253,15 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     };
   }, [Boolean(activeTab)]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reconfigure darkTheme flag dynamically when light/dark toggles.
+  // Reconfigure darkTheme flag & syntax HighlightStyle dynamically when light/dark toggles.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: themeCompRef.current.reconfigure(EditorView.theme({}, { dark: isDark })),
+      effects: [
+        themeCompRef.current.reconfigure(EditorView.theme({}, { dark: isDark })),
+        highlightCompRef.current.reconfigure(highlightExtensionForTheme(isDark)),
+      ],
     });
   }, [isDark]);
 

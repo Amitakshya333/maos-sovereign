@@ -1126,3 +1126,126 @@ export function matchCodeShortcut(ev: ShortcutKeyInput): CodeShortcutId | null {
   if (!shift && key === 'enter') return 'approve-change';
   return null;
 }
+
+// ── Hierarchical Explorer Folder Tree ─────────────────────────────────────────
+
+export interface ExplorerFolderNode {
+  kind: 'folder';
+  name: string;
+  path: string;
+  depth: number;
+  children: ExplorerTreeNode[];
+}
+
+export interface ExplorerFileNode {
+  kind: 'file';
+  name: string;
+  path: string;
+  depth: number;
+}
+
+export type ExplorerTreeNode = ExplorerFolderNode | ExplorerFileNode;
+
+export interface VisibleExplorerRow {
+  node: ExplorerTreeNode;
+  expanded: boolean;
+}
+
+interface MutableFolderBucket {
+  name: string;
+  path: string;
+  folders: Map<string, MutableFolderBucket>;
+  files: Map<string, string>;
+}
+
+function compareNamesAZ(a: string, b: string): number {
+  const cmp = a.localeCompare(b, undefined, { sensitivity: 'base' });
+  return cmp !== 0 ? cmp : a.localeCompare(b);
+}
+
+function finalizeBucket(bucket: MutableFolderBucket, depth: number): ExplorerTreeNode[] {
+  const folderNodes: ExplorerFolderNode[] = [...bucket.folders.values()]
+    .sort((a, b) => compareNamesAZ(a.name, b.name))
+    .map((sub) => ({
+      kind: 'folder',
+      name: sub.name,
+      path: sub.path,
+      depth,
+      children: finalizeBucket(sub, depth + 1),
+    }));
+
+  const fileNodes: ExplorerFileNode[] = [...bucket.files.entries()]
+    .sort(([a], [b]) => compareNamesAZ(a, b))
+    .map(([name, fullPath]) => ({
+      kind: 'file',
+      name,
+      path: fullPath,
+      depth,
+    }));
+
+  return [...folderNodes, ...fileNodes];
+}
+
+export function buildExplorerTree(
+  files: readonly string[],
+  filterQuery = '',
+): ExplorerTreeNode[] {
+  const q = filterQuery.trim().toLowerCase();
+  const root: MutableFolderBucket = {
+    name: '',
+    path: '',
+    folders: new Map(),
+    files: new Map(),
+  };
+
+  for (const raw of files) {
+    const clean = normalizeCodePath(raw).replace(/^\/+|\/+$/g, '');
+    if (!clean) continue;
+    if (q && !clean.toLowerCase().includes(q)) continue;
+
+    const parts = clean.split('/').filter(Boolean);
+    if (parts.length === 0) continue;
+
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      const folderPath = cur.path ? `${cur.path}/${seg}` : seg;
+      let next = cur.folders.get(seg);
+      if (!next) {
+        next = { name: seg, path: folderPath, folders: new Map(), files: new Map() };
+        cur.folders.set(seg, next);
+      }
+      cur = next;
+    }
+
+    const fileName = parts[parts.length - 1];
+    cur.files.set(fileName, clean);
+  }
+
+  return finalizeBucket(root, 0);
+}
+
+export function flattenVisibleExplorerTree(
+  nodes: readonly ExplorerTreeNode[],
+  collapsedFolders: ReadonlySet<string>,
+  forceExpandAll = false,
+): VisibleExplorerRow[] {
+  const rows: VisibleExplorerRow[] = [];
+
+  const visit = (list: readonly ExplorerTreeNode[]) => {
+    for (const node of list) {
+      if (node.kind === 'folder') {
+        const expanded = forceExpandAll || !collapsedFolders.has(node.path);
+        rows.push({ node, expanded });
+        if (expanded) {
+          visit(node.children);
+        }
+      } else {
+        rows.push({ node, expanded: false });
+      }
+    }
+  };
+
+  visit(nodes);
+  return rows;
+}

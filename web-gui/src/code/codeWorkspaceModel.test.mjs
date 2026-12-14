@@ -7,10 +7,12 @@ import {
   COMPOSER_SLASH_COMMANDS,
   DEFAULT_CODE_LAYOUT,
   DIFF_MAX_LINES,
+  buildExplorerTree,
   computeLineDiff,
   detectAtMentionTrigger,
   detectSlashTrigger,
   extractAtMentions,
+  flattenVisibleExplorerTree,
   getComposerAvailability,
   insertMentionChip,
   loadCodeLayout,
@@ -313,4 +315,51 @@ test('summarizeToolSteps groups consecutive reads and formats test runs + keyboa
   assert.equal(matchCodeShortcut({ key: 'F', ctrlKey: true, shiftKey: true }), 'search-files');
   assert.equal(matchCodeShortcut({ key: '`', ctrlKey: true }), 'toggle-terminal');
   assert.equal(matchCodeShortcut({ key: 'Enter', ctrlKey: true }), 'approve-change');
+});
+
+test('buildExplorerTree nests folders sorted A-Z ahead of files A-Z and auto-expands when filtered', () => {
+  const files = [
+    'README.md',
+    'Cargo.toml',
+    'web-gui/src/App.tsx',
+    'src/main.rs',
+    'src/lib.rs',
+    'crates/core/mod.rs',
+    'src/nested/helper.rs',
+  ];
+
+  const tree = buildExplorerTree(files, '');
+  // Folders first sorted A-Z: crates, src, web-gui; then files sorted A-Z: Cargo.toml, README.md
+  assert.deepEqual(
+    tree.map((n) => `${n.kind}:${n.name}`),
+    ['folder:crates', 'folder:src', 'folder:web-gui', 'file:Cargo.toml', 'file:README.md'],
+  );
+
+  const srcNode = tree[1];
+  assert.equal(srcNode.kind, 'folder');
+  assert.deepEqual(
+    srcNode.children.map((n) => `${n.kind}:${n.name}`),
+    ['folder:nested', 'file:lib.rs', 'file:main.rs'],
+  );
+
+  // Collapsing 'src' hides its nested children when unfiltered
+  const collapsed = new Set(['src']);
+  const visibleCollapsed = flattenVisibleExplorerTree(tree, collapsed, false);
+  assert.equal(
+    visibleCollapsed.some((row) => row.node.path.startsWith('src/')),
+    false,
+  );
+  assert.equal(
+    visibleCollapsed.some((row) => row.node.path === 'src' && row.expanded === false),
+    true,
+  );
+
+  // Active filter auto-expands matching branches even if collapsed
+  const filteredTree = buildExplorerTree(files, 'helper');
+  const visibleFiltered = flattenVisibleExplorerTree(filteredTree, collapsed, true);
+  assert.deepEqual(
+    visibleFiltered.map((row) => row.node.path),
+    ['src', 'src/nested', 'src/nested/helper.rs'],
+  );
+  assert.equal(visibleFiltered[0].expanded, true);
 });

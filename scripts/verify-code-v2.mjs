@@ -733,6 +733,78 @@ async function main() {
     );
     metrics.checks.push('PASS: Folder open sets exact root and loads real tree');
 
+    // Verify Explorer collapsible folder tree (expanded by default, collapse hides children, filter auto-expands, Pin/@ work)
+    const treeInitialOk = await evalJs(
+      cdp,
+      `(() => {
+        const srcDir = document.querySelector('[data-testid="code-explorer-folder"][data-folder-path="src"]');
+        const mainBtn = document.querySelector('[data-testid="code-drawer-file-open"][data-path="src/main.rs"]');
+        return Boolean(srcDir && srcDir.getAttribute('aria-expanded') === 'true' && mainBtn);
+      })()`,
+    );
+    assert(treeInitialOk, 'Expected src folder expanded with src/main.rs visible by default');
+
+    await evalJs(
+      cdp,
+      `document.querySelector('[data-testid="code-explorer-folder"][data-folder-path="src"]').click()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-explorer-folder"][data-folder-path="src"]')?.getAttribute('aria-expanded') === 'false' && document.querySelector('[data-testid="code-drawer-file-open"][data-path="src/main.rs"]') === null`,
+      3000,
+      'src folder collapsed',
+    );
+
+    // Filter auto-expands collapsed matching branches
+    await evalJs(
+      cdp,
+      `(() => {
+        const inp = document.querySelector('[data-testid="code-files-filter"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'main.rs');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-drawer-file-open"][data-path="src/main.rs"]') !== null`,
+      3000,
+      'filter auto-expanded src/main.rs',
+    );
+    // Clear filter and re-expand src folder
+    await evalJs(
+      cdp,
+      `(() => {
+        const inp = document.querySelector('[data-testid="code-files-filter"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, '');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`,
+    );
+    await evalJs(
+      cdp,
+      `document.querySelector('[data-testid="code-explorer-folder"][data-folder-path="src"]').click()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-drawer-file-open"][data-path="src/main.rs"]') !== null`,
+      3000,
+      'src folder re-expanded',
+    );
+    // Verify Pin and @ buttons exist and toggle cleanly
+    const pinAtOk = await evalJs(
+      cdp,
+      `(() => {
+        const row = document.querySelector('[data-testid="code-drawer-file-open"][data-path="Cargo.toml"]')?.closest('.code-tree-row');
+        if (!row) return false;
+        const atBtn = row.querySelector('[data-testid="code-file-at-btn"]');
+        const pinBtn = row.querySelector('[data-testid="code-file-pin-btn"]');
+        return Boolean(atBtn && pinBtn);
+      })()`,
+    );
+    assert(pinAtOk, 'Expected @ and Pin buttons on Explorer file row');
+    metrics.checks.push('PASS: Explorer folder tree collapse/expand, filter auto-expand & Pin/@ intact');
+
     // Empty state 2: Folder open, no file in editor + agent no session (4 screenshots)
     await waitFor(cdp, `document.querySelector('[data-testid="code-editor-empty"]') !== null`);
     await waitFor(cdp, `document.querySelector('[data-testid="code-agent-empty"]') !== null`);
@@ -792,7 +864,7 @@ async function main() {
         btns[0].click();
         setTimeout(() => {
           const rows = [...document.querySelectorAll('[data-testid="code-drawer-file-open"]')];
-          const bigBtn = rows.find((b) => b.textContent.trim() === 'src/big_file.rs');
+          const bigBtn = rows.find((b) => b.getAttribute('data-path') === 'src/big_file.rs');
           const t0 = performance.now();
           bigBtn.click();
           const check = () => {
@@ -894,6 +966,53 @@ async function main() {
     await waitFor(cdp, `document.querySelector('[data-testid="code-problems-list"] .code-problem-row') !== null`);
     await evalJs(cdp, `document.querySelector('[data-testid="code-problems-list"] .code-problem-row').click()`);
     await waitFor(cdp, `(document.querySelector('[data-testid="code-breadcrumbs"]')?.innerText ?? '').includes('lib.rs')`);
+    await waitFor(
+      cdp,
+      `[...document.querySelectorAll('.cm-content span')].some((s) => s.textContent === 'pub')`,
+      5000,
+      'Rust dark syntax highlighting spans',
+    );
+    const darkSyntaxContrast = await evalJs(
+      cdp,
+      `(() => {
+        const parseRgb = (str) => {
+          const m = String(str).match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+        };
+        const lum = ([r, g, b]) => {
+          const ch = [r, g, b].map((v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+        };
+        const ratio = (c1, c2) => {
+          const l1 = lum(c1);
+          const l2 = lum(c2);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const editorBg = parseRgb(getComputedStyle(document.querySelector('.cm-editor')).backgroundColor);
+        const spans = [...document.querySelectorAll('.cm-content span')];
+        const out = { editorBg, tokens: {} };
+        for (const word of ['pub', 'fn', 'add']) {
+          const el = spans.find((s) => s.textContent.trim() === word);
+          if (!el) continue;
+          const fg = parseRgb(getComputedStyle(el).color);
+          out.tokens[word] = { fg, ratio: fg && editorBg ? Number(ratio(fg, editorBg).toFixed(2)) : 0 };
+        }
+        return out;
+      })()`,
+    );
+    assert(
+      darkSyntaxContrast?.tokens?.pub?.ratio >= 4.5 &&
+        darkSyntaxContrast?.tokens?.fn?.ratio >= 4.5 &&
+        darkSyntaxContrast?.tokens?.add?.ratio >= 4.5,
+      `Dark syntax contrast < 4.5:1: ${JSON.stringify(darkSyntaxContrast)}`,
+    );
+    metrics.darkSyntaxContrast = darkSyntaxContrast;
+    metrics.checks.push(
+      `PASS: Dark syntax contrast >= 4.5:1 (${JSON.stringify(darkSyntaxContrast.tokens)})`,
+    );
     metrics.checks.push('PASS: Bottom terminal under editor only, cargo --version, Output & Problems jump');
 
     // 1d. Composer: Shift+Enter newline, @main.rs chip & send -> Read 3 files + inline diff

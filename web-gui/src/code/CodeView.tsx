@@ -35,7 +35,9 @@ import { CodeComposer } from './CodeComposer';
 import { CodeDiffView } from './CodeDiffView';
 import {
   CODE_SHORTCUTS,
+  buildExplorerTree,
   fileBaseName,
+  flattenVisibleExplorerTree,
   loadCodeLayout,
   matchCodeShortcut,
   normalizeCodePath,
@@ -468,6 +470,7 @@ export function CodeView() {
   const [repoFiles, setRepoFiles] = useState<string[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [drawerFilter, setDrawerFilter] = useState('');
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [workspaceBarOpen, setWorkspaceBarOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<'folder' | 'file'>('folder');
   const [workspacePathInput, setWorkspacePathInput] = useState('');
@@ -1126,6 +1129,7 @@ export function CodeView() {
     (id: string, root?: string, nextPinned?: string | null, branch?: string | null) => {
       if (sessionRef.current !== id) {
         seenSeqRef.current.clear();
+        setCollapsedFolders(new Set());
       }
       sessionRef.current = id;
       setSessionId(id);
@@ -1943,10 +1947,22 @@ export function CodeView() {
     typeof (window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }).__TAURI__?.core
       ?.invoke === 'function';
 
-  const filteredDrawerFiles = useMemo(() => {
-    const q = drawerFilter.trim().toLowerCase();
-    return q ? repoFiles.filter((f) => f.toLowerCase().includes(q)) : repoFiles;
-  }, [drawerFilter, repoFiles]);
+  const explorerTree = useMemo(
+    () => buildExplorerTree(repoFiles, drawerFilter),
+    [repoFiles, drawerFilter],
+  );
+  const visibleExplorerRows = useMemo(
+    () => flattenVisibleExplorerTree(explorerTree, collapsedFolders, Boolean(drawerFilter.trim())),
+    [explorerTree, collapsedFolders, drawerFilter],
+  );
+  const toggleExplorerFolder = useCallback((folderPath: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderPath)) next.delete(folderPath);
+      else next.add(folderPath);
+      return next;
+    });
+  }, []);
 
   const currentTools = useMemo(
     () => (currentTurnId ? tools.filter((t) => !t.turnId || t.turnId === currentTurnId) : tools),
@@ -2370,32 +2386,55 @@ export function CodeView() {
                       onChange={(e) => setDrawerFilter(e.target.value)}
                     />
                   </div>
-                  <div className="code-tree-list">
+                  <div className="code-tree-list" data-testid="code-explorer-tree">
                     {!hasRoot ? (
                       <div className="code-file-empty">Pick a folder to inspect files.</div>
                     ) : filesLoading ? (
                       <div className="code-file-empty">Loading files…</div>
-                    ) : filteredDrawerFiles.length === 0 ? (
+                    ) : visibleExplorerRows.length === 0 ? (
                       <div className="code-file-empty">No files found</div>
                     ) : (
-                      filteredDrawerFiles.map((file) => {
+                      visibleExplorerRows.map(({ node, expanded }) => {
+                        if (node.kind === 'folder') {
+                          return (
+                            <button
+                              key={`dir:${node.path}`}
+                              type="button"
+                              className="code-tree-folder-row"
+                              data-testid="code-explorer-folder"
+                              data-folder-path={node.path}
+                              aria-expanded={expanded}
+                              title={node.path}
+                              style={{ paddingLeft: `${8 + node.depth * 12}px` }}
+                              onClick={() => toggleExplorerFolder(node.path)}
+                            >
+                              <span className="code-tree-chevron" aria-hidden="true">
+                                {expanded ? '▾' : '▸'}
+                              </span>
+                              <span className="code-tree-row-name">{node.name}</span>
+                            </button>
+                          );
+                        }
+                        const file = node.path;
                         const isPinned = pinnedFile === file;
                         const isActive = editorState.activePath === file;
                         return (
                           <div
-                            key={file}
+                            key={`file:${file}`}
                             className={`code-tree-row${isActive ? ' is-active' : ''}${
                               isPinned ? ' is-pinned' : ''
                             }`}
+                            style={{ paddingLeft: `${20 + node.depth * 12}px` }}
                           >
                             <button
                               type="button"
                               className="code-drawer-file-btn"
                               data-testid="code-drawer-file-open"
+                              data-path={file}
                               title={`Open ${file}`}
                               onClick={() => void openFileInEditor(file)}
                             >
-                              {file}
+                              {node.name}
                             </button>
                             <button
                               type="button"
