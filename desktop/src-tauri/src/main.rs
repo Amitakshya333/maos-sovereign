@@ -1661,14 +1661,16 @@ fn recenter_notch(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
     let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) else {
         return;
     };
-    if !w.is_visible().unwrap_or(false) {
-        return;
-    }
+    let visible = w.is_visible().unwrap_or(false);
     let (tw, th) = {
         let g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         (g.target_w, g.target_h)
     };
     let rect = pick_notch_rect(app, ctrl, tw, th);
+    if !visible {
+        apply_notch_region(&w, ctrl, rect.logical_w, rect.logical_h);
+        return;
+    }
     let needs_pos = match w.outer_position() {
         Ok(pos) => (pos.x - rect.physical_x).abs() > 1 || (pos.y - rect.physical_y).abs() > 1,
         Err(_) => true,
@@ -1726,48 +1728,30 @@ fn toggle_notch_composer(app: &tauri::AppHandle) {
 }
 
 fn apply_notch_backdrop(window: &tauri::WebviewWindow) -> serde_json::Value {
-    use tauri::window::{Color, Effect, EffectsBuilder};
+    use tauri::window::Color;
 
     let transparency_enabled = win_platform::is_transparency_enabled();
-    if !transparency_enabled {
-        let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
-        let _ = window.set_background_color(Some(Color(0, 0, 0, 224)));
-        return serde_json::json!({
-            "acrylic": false,
-            "mode": "solid",
-            "transparencyEnabled": false,
-        });
-    }
-
-    let _ = window.set_background_color(None);
-    let acrylic = EffectsBuilder::new()
-        .effect(Effect::Acrylic)
-        .color(Color(10, 10, 12, 140))
-        .build();
-    if window.set_effects(acrylic).is_ok() {
-        return serde_json::json!({
-            "acrylic": true,
-            "mode": "acrylic",
-            "transparencyEnabled": true,
-        });
-    }
-
-    let mica = EffectsBuilder::new().effect(Effect::Mica).build();
-    if window.set_effects(mica).is_ok() {
-        serde_json::json!({
-            "acrylic": false,
-            "mode": "mica",
-            "transparencyEnabled": true,
+    let acrylic_opt_in = std::env::var("MAOS_NOTCH_ACRYLIC").ok().as_deref() == Some("1");
+    let mode = window
+        .hwnd()
+        .ok()
+        .map(|hwnd| {
+            win_platform::apply_notch_native_backdrop(
+                hwnd.0 as isize,
+                transparency_enabled,
+                acrylic_opt_in,
+            )
         })
-    } else {
-        let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
-        let _ = window.set_background_color(Some(Color(0, 0, 0, 224)));
-        serde_json::json!({
-            "acrylic": false,
-            "mode": "solid",
-            "transparencyEnabled": true,
-        })
-    }
+        .unwrap_or(win_platform::NotchBackdropMode::Solid);
+
+    let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
+    // Keep WebView2 transparent; the page paints the solid fallback inside SetWindowRgn.
+    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+    serde_json::json!({
+        "acrylic": mode == win_platform::NotchBackdropMode::Acrylic,
+        "mode": if mode == win_platform::NotchBackdropMode::Acrylic { "acrylic" } else { "solid" },
+        "transparencyEnabled": transparency_enabled,
+    })
 }
 
 fn build_notch_window(
@@ -2261,7 +2245,7 @@ fn notch_backdrop_status(app: tauri::AppHandle) -> serde_json::Value {
         .unwrap_or_else(|| {
             serde_json::json!({
                 "acrylic": false,
-                "mode": "unavailable",
+                "mode": "solid",
                 "transparencyEnabled": win_platform::is_transparency_enabled(),
             })
         })

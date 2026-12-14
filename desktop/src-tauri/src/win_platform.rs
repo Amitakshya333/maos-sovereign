@@ -292,6 +292,164 @@ pub fn is_transparency_enabled() -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+#[cfg(any(windows, test))]
+const ACCENT_FLAGS_ACRYLIC: u32 = 2;
+#[cfg(any(windows, test))]
+const ACCENT_GRADIENT_COLOR: u32 = 0xB80A0A0C;
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct AccentPolicy {
+    state: u32,
+    flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[cfg(any(windows, test))]
+fn acrylic_policy() -> AccentPolicy {
+    AccentPolicy {
+        state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+        flags: ACCENT_FLAGS_ACRYLIC,
+        gradient_color: ACCENT_GRADIENT_COLOR,
+        animation_id: 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotchBackdropMode {
+    Acrylic,
+    Solid,
+}
+
+#[cfg(any(windows, test))]
+fn select_notch_backdrop_mode(
+    transparency_enabled: bool,
+    acrylic_opt_in: bool,
+    attribute_available: bool,
+    acrylic_succeeded: bool,
+) -> NotchBackdropMode {
+    if transparency_enabled && acrylic_opt_in && attribute_available && acrylic_succeeded {
+        NotchBackdropMode::Acrylic
+    } else {
+        NotchBackdropMode::Solid
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attribute: i32,
+    data: *mut std::ffi::c_void,
+    size: usize,
+}
+
+#[cfg(windows)]
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> isize;
+    fn GetProcAddress(module: isize, proc_name: *const u8) -> *mut std::ffi::c_void;
+}
+
+#[cfg(windows)]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        attribute: u32,
+        value: *const std::ffi::c_void,
+        value_size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
+    let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+    // SAFETY: user32 is a valid nul-terminated module name; GetModuleHandleW does not take ownership.
+    let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+    if module == 0 {
+        return None;
+    }
+    let name = b"SetWindowCompositionAttribute\0";
+    // SAFETY: module is a live user32 module handle and name is a nul-terminated export name.
+    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+    if address.is_null() {
+        return None;
+    }
+    // SAFETY: this export has the documented BOOL(HWND, WINDOWCOMPOSITIONATTRIBDATA*) ABI.
+    Some(unsafe {
+        std::mem::transmute::<*mut std::ffi::c_void, SetWindowCompositionAttributeFn>(address)
+    })
+}
+
+#[cfg(windows)]
+fn set_accent_policy(
+    hwnd: isize,
+    set_attribute: SetWindowCompositionAttributeFn,
+    policy: &mut AccentPolicy,
+) -> bool {
+    const WCA_ACCENT_POLICY: i32 = 19;
+    let mut data = WindowCompositionAttribData {
+        attribute: WCA_ACCENT_POLICY,
+        data: (policy as *mut AccentPolicy).cast::<std::ffi::c_void>(),
+        size: std::mem::size_of::<AccentPolicy>(),
+    };
+    // SAFETY: hwnd is the live notch window and data points to a correctly sized policy for this call.
+    unsafe { set_attribute(hwnd, &mut data) != 0 }
+}
+
+#[cfg(windows)]
+fn set_dwm_u32(hwnd: isize, attribute: u32, value: u32) {
+    // SAFETY: value is a valid DWORD input and remains alive for the synchronous DWM call.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            (&value as *const u32).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Applies DWM corner/theme hints and runtime-resolved acrylic; returns solid on every failure.
+pub fn apply_notch_native_backdrop(
+    hwnd: isize,
+    transparency_enabled: bool,
+    acrylic_opt_in: bool,
+) -> NotchBackdropMode {
+    #[cfg(windows)]
+    {
+        if hwnd == 0 {
+            return NotchBackdropMode::Solid;
+        }
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_DONOTROUND: u32 = 1;
+        set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+        set_dwm_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+
+        if transparency_enabled && acrylic_opt_in {
+            let attribute = resolve_set_window_composition_attribute();
+            let succeeded =
+                attribute.is_some_and(|set| set_accent_policy(hwnd, set, &mut acrylic_policy()));
+            select_notch_backdrop_mode(true, true, attribute.is_some(), succeeded)
+        } else {
+            NotchBackdropMode::Solid
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, transparency_enabled, acrylic_opt_in);
+        NotchBackdropMode::Solid
+    }
+}
+
 /// Apply a rounded native window region using physical pixels.
 pub fn apply_rounded_window_region(hwnd: isize, w_px: i32, h_px: i32, radius_px: i32) {
     #[cfg(windows)]
@@ -531,5 +689,39 @@ mod tests {
 
         assert_eq!(result, Err("GetClipboardData failed"));
         assert!(closed.get(), "CloseClipboard must run on early error");
+    }
+
+    #[test]
+    fn acrylic_policy_has_win32_layout_and_expected_values() {
+        let policy = acrylic_policy();
+        assert_eq!(std::mem::size_of::<AccentPolicy>(), 16);
+        assert_eq!(policy.state, ACCENT_ENABLE_ACRYLICBLURBEHIND);
+        assert_eq!(policy.flags, 2);
+        assert_eq!(policy.gradient_color, 0xB80A0A0C);
+        assert_eq!(policy.animation_id, 0);
+    }
+
+    #[test]
+    fn solid_is_default_and_acrylic_requires_explicit_opt_in_and_success() {
+        assert_eq!(
+            select_notch_backdrop_mode(true, false, true, true),
+            NotchBackdropMode::Solid
+        );
+        assert_eq!(
+            select_notch_backdrop_mode(true, true, true, true),
+            NotchBackdropMode::Acrylic
+        );
+        assert_eq!(
+            select_notch_backdrop_mode(false, true, true, true),
+            NotchBackdropMode::Solid
+        );
+        assert_eq!(
+            select_notch_backdrop_mode(true, true, false, false),
+            NotchBackdropMode::Solid
+        );
+        assert_eq!(
+            select_notch_backdrop_mode(true, true, true, false),
+            NotchBackdropMode::Solid
+        );
     }
 }
