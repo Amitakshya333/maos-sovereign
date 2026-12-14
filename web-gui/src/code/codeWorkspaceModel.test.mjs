@@ -13,11 +13,14 @@ import {
   detectSlashTrigger,
   extractAtMentions,
   flattenVisibleExplorerTree,
+  formatCodeModelBadge,
+  getCodeResponsiveMode,
   getComposerAvailability,
   insertMentionChip,
   loadCodeLayout,
   matchCodeShortcut,
   matchSlashCommands,
+  mergeComposerContextFiles,
   openBottomTab,
   parseCargoProblems,
   parseLeadingSlashCommand,
@@ -362,4 +365,40 @@ test('buildExplorerTree nests folders sorted A-Z ahead of files A-Z and auto-exp
     ['src', 'src/nested', 'src/nested/helper.rs'],
   );
   assert.equal(visibleFiltered[0].expanded, true);
+});
+
+test('getCodeResponsiveMode maps all 4 viewport breakpoints accurately', () => {
+  assert.equal(getCodeResponsiveMode(390), 'single-pane');
+  assert.equal(getCodeResponsiveMode(760), 'single-pane');
+  assert.equal(getCodeResponsiveMode(761), 'agent-drawer');
+  assert.equal(getCodeResponsiveMode(1024), 'agent-drawer');
+  assert.equal(getCodeResponsiveMode(1025), 'side-overlay');
+  assert.equal(getCodeResponsiveMode(1280), 'side-overlay');
+  assert.equal(getCodeResponsiveMode(1281), 'desktop');
+  assert.equal(getCodeResponsiveMode(1366), 'desktop');
+  assert.equal(getCodeResponsiveMode(1920), 'desktop');
+});
+
+test('mergeComposerContextFiles merges pinned and @-mentioned same file into one chip cleanly', () => {
+  const merged = mergeComposerContextFiles(
+    ['Cargo.toml', '.\\src\\lib.rs'],
+    ['Cargo.toml', 'src/main.rs', './src/lib.rs'],
+  );
+  assert.deepEqual(merged, [
+    { path: 'Cargo.toml', pinned: true, mentioned: true },
+    { path: 'src/lib.rs', pinned: true, mentioned: true },
+    { path: 'src/main.rs', pinned: false, mentioned: true },
+  ]);
+});
+
+test('formatCodeModelBadge provides consistent single source across Auto and explicit selection', () => {
+  assert.equal(formatCodeModelBadge({ selectedModelId: null, residentModelId: null }), 'Auto');
+  assert.equal(
+    formatCodeModelBadge({ selectedModelId: null, residentModelId: 'qwen2.5-coder-7b-instruct' }),
+    'Auto · Qwen Coder 7B',
+  );
+  assert.equal(
+    formatCodeModelBadge({ selectedModelId: 'gemma-4-27b-it', residentModelId: 'qwen2.5-coder-7b-instruct' }),
+    'Gemma 4 27B',
+  );
 });

@@ -17,16 +17,37 @@ import {
   detectAtMentionTrigger,
   detectSlashTrigger,
   fileBaseName,
+  formatCodeModelBadge,
   getComposerAvailability,
   getContextualComposerHint,
   insertMentionChip,
   matchSlashCommands,
+  mergeComposerContextFiles,
+  normalizeCodePath,
   parseLeadingSlashCommand,
   rankMentionCandidates,
   removeMentionChip,
+  shortCodeModelDisplayName,
   type ComposerSlashCommand,
   type TriggerSpan,
 } from './codeWorkspaceModel';
+
+const PinBadgeIcon: React.FC<{ size?: number }> = ({ size = 11 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12 17v5" />
+    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+  </svg>
+);
 
 export interface CodeSelectionContext {
   path: string;
@@ -83,19 +104,6 @@ export interface CodeComposerProps {
 
 const CONTEXT_RING_R = 7;
 const CONTEXT_RING_C = 2 * Math.PI * CONTEXT_RING_R;
-
-function shortModelName(id: string): string {
-  const low = id.toLowerCase();
-  if (low.includes('qwen')) {
-    const size = low.match(/\d+b/)?.[0]?.toUpperCase();
-    return size ? `Qwen ${size}` : 'Qwen';
-  }
-  if (low.includes('gemma')) {
-    const size = low.match(/e\d+b|\d+b/)?.[0]?.toUpperCase();
-    return size ? `Gemma ${size}` : 'Gemma';
-  }
-  return id.split('/').pop() ?? id;
-}
 
 export const CodeComposer: React.FC<CodeComposerProps> = ({
   value,
@@ -311,11 +319,19 @@ export const CodeComposer: React.FC<CodeComposerProps> = ({
     });
   };
 
+  const mergedChips = useMemo(
+    () => mergeComposerContextFiles(pinnedFiles, chips),
+    [pinnedFiles, chips],
+  );
+  const activeNorm = activeFile ? normalizeCodePath(activeFile) : null;
+  const showActiveFilePill = Boolean(
+    activeFile && activeNorm && !mergedChips.some((c) => c.path === activeNorm),
+  );
+
   const hasContextPills =
-    Boolean(activeFile) ||
+    showActiveFilePill ||
     Boolean(selection && selection.lineCount > 0) ||
-    pinnedFiles.length > 0 ||
-    chips.length > 0;
+    mergedChips.length > 0;
 
   const pct =
     contextWindowTokens > 0
@@ -325,10 +341,10 @@ export const CodeComposer: React.FC<CodeComposerProps> = ({
   const resolvedModelLabel =
     loadingModelId !== null
       ? 'Loading…'
-      : modelLabel ??
-        (selectedModelId ? shortModelName(selectedModelId) : 'Auto');
+      : modelLabel ?? formatCodeModelBadge({ selectedModelId, residentModelId });
 
-  const hasSendableContent = draft.trim().length > 0 || chips.length > 0;
+  const hasSendableContent =
+    draft.trim().length > 0 || chips.length > 0 || pinnedFiles.length > 0;
 
   const hintText = getContextualComposerHint({
     disabledReason: availability.reason,
@@ -424,7 +440,7 @@ export const CodeComposer: React.FC<CodeComposerProps> = ({
 
       {hasContextPills && (
         <div className="code-composer-context-row" data-testid="code-composer-context-row">
-          {activeFile && (
+          {showActiveFilePill && activeFile && (
             <span className="code-ctx-pill is-open" title={`Active file: ${activeFile}`}>
               <button
                 type="button"
@@ -471,55 +487,40 @@ export const CodeComposer: React.FC<CodeComposerProps> = ({
             </span>
           )}
 
-          {pinnedFiles.map((path) => (
-            <span key={`pin:${path}`} className="code-ctx-pill is-pinned" title={path}>
-              <button
-                type="button"
-                className="code-ctx-pill-btn"
-                onClick={() => onOpenFile?.(path)}
+          {mergedChips.map((chip) => {
+            const base = fileBaseName(chip.path);
+            return (
+              <span
+                key={`ctx:${chip.path}`}
+                className={`code-ctx-pill ${chip.pinned ? 'is-pinned' : 'is-mention'}`}
+                title={chip.path}
+                data-testid={
+                  chip.mentioned ? `code-mention-chip-${base}` : `code-pinned-chip-${base}`
+                }
               >
-                <AtSignIcon size={12} />
-                <span>{fileBaseName(path)}</span>
-                <span className="code-ctx-tag">pinned</span>
-              </button>
-              {onRemovePinnedFile && (
+                <button
+                  type="button"
+                  className="code-ctx-pill-btn"
+                  onClick={() => onOpenFile?.(chip.path)}
+                >
+                  {chip.pinned ? <PinBadgeIcon size={11} /> : <AtSignIcon size={12} />}
+                  <span>{base}</span>
+                  {chip.pinned && <span className="code-ctx-tag">pinned</span>}
+                </button>
                 <button
                   type="button"
                   className="code-ctx-remove"
-                  aria-label={`Remove pinned file ${path}`}
-                  onClick={() => onRemovePinnedFile(path)}
+                  aria-label={`Remove ${chip.path}`}
+                  onClick={() => {
+                    if (chip.pinned) onRemovePinnedFile?.(chip.path);
+                    if (chip.mentioned) setChips(removeMentionChip(chips, chip.path));
+                  }}
                 >
                   <CloseIcon size={11} />
                 </button>
-              )}
-            </span>
-          ))}
-
-          {chips.map((path) => (
-            <span
-              key={`chip:${path}`}
-              className="code-ctx-pill is-mention"
-              title={path}
-              data-testid={`code-mention-chip-${fileBaseName(path)}`}
-            >
-              <button
-                type="button"
-                className="code-ctx-pill-btn"
-                onClick={() => onOpenFile?.(path)}
-              >
-                <AtSignIcon size={12} />
-                <span>{fileBaseName(path)}</span>
-              </button>
-              <button
-                type="button"
-                className="code-ctx-remove"
-                aria-label={`Remove ${path}`}
-                onClick={() => setChips(removeMentionChip(chips, path))}
-              >
-                <CloseIcon size={11} />
-              </button>
-            </span>
-          ))}
+              </span>
+            );
+          })}
         </div>
       )}
 
@@ -716,7 +717,7 @@ export const CodeComposer: React.FC<CodeComposerProps> = ({
                           aria-hidden="true"
                         />
                         <div className="cw-model-opt-main">
-                          <span className="cw-model-opt-name">{shortModelName(m.id)}</span>
+                          <span className="cw-model-opt-name">{shortCodeModelDisplayName(m.id)}</span>
                           <span className="cw-model-opt-sub font-mono">
                             {m.id}
                             {isResident ? ' · loaded' : ''}

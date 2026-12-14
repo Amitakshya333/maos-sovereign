@@ -38,6 +38,8 @@ import {
   buildExplorerTree,
   fileBaseName,
   flattenVisibleExplorerTree,
+  formatCodeModelBadge,
+  getCodeResponsiveMode,
   loadCodeLayout,
   matchCodeShortcut,
   normalizeCodePath,
@@ -57,6 +59,7 @@ import {
   toggleBottomPanel,
   toggleLeftSidebar,
   type CodeProblem,
+  type CodeSinglePaneView,
   type CodeWorkspaceLayout,
   type ComposerSlashCommand,
 } from './codeWorkspaceModel';
@@ -232,27 +235,6 @@ function dedupeConsecutiveLines(text: string): string {
     out.push(line);
   }
   return out.join('\n');
-}
-
-function shortCodeModelLabel(id: string): string {
-  const low = id.toLowerCase();
-  if (low.includes('gemma')) {
-    const size = low.match(/e\d+b|\d+b/)?.[0];
-    return size ? `Gemma 4 ${size.toUpperCase()}` : 'Gemma 4';
-  }
-  if (low.includes('qwen2.5-coder')) {
-    const size = low.match(/(\d+b)/)?.[1];
-    return size ? `Qwen Coder ${size.toUpperCase()}` : 'Qwen Coder';
-  }
-  if (low.includes('qwen2.5-vl')) {
-    const size = low.match(/(\d+b)/)?.[1];
-    return size ? `Qwen VL ${size.toUpperCase()}` : 'Qwen VL';
-  }
-  if (low.includes('qwen2.5')) {
-    const size = low.match(/(\d+b)/)?.[1];
-    return size ? `Qwen 2.5 ${size.toUpperCase()}` : 'Qwen 2.5';
-  }
-  return id;
 }
 
 function formatArgsSummary(value: string | Record<string, unknown> | undefined): string | undefined {
@@ -494,10 +476,33 @@ export function CodeView() {
   const [quickOpenIdx, setQuickOpenIdx] = useState(0);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
-  // IDE split layout state (persisted)
+  // IDE split layout state (persisted) & responsive breakpoint overlays/drawers
   const [layout, setLayout] = useState<CodeWorkspaceLayout>(() => loadCodeLayout());
   const [draggingSplit, setDraggingSplit] = useState<'left' | 'right' | 'bottom' | null>(null);
   const [expandedStepGroups, setExpandedStepGroups] = useState<Record<string, boolean>>({});
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  );
+  const [sideOverlayOpen, setSideOverlayOpen] = useState(false);
+  const [agentDrawerOpen, setAgentDrawerOpen] = useState(false);
+  const [singlePane, setSinglePane] = useState<CodeSinglePaneView>('editor');
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const responsiveMode = useMemo(() => getCodeResponsiveMode(viewportWidth), [viewportWidth]);
+
+  useEffect(() => {
+    if (responsiveMode === 'desktop') {
+      setSideOverlayOpen(false);
+      setAgentDrawerOpen(false);
+    } else if (responsiveMode === 'side-overlay') {
+      setAgentDrawerOpen(false);
+    }
+  }, [responsiveMode]);
 
   // Built-in terminal, Output & Editor state
   const [termCwd, setTermCwd] = useState('');
@@ -614,6 +619,18 @@ export function CodeView() {
         ? codeModels.find((m) => m.id === modelSel.selectedModelId)
         : codeModels.find((m) => m.id === modelSel.modelResident || m.resident)) ?? null,
     [codeModels, modelSel.selectedModelId, modelSel.modelResident],
+  );
+  const resolvedResidentId =
+    modelSel.modelResident ??
+    codeModels.find((m) => m.resident)?.id ??
+    null;
+  const modelDisplayText = useMemo(
+    () =>
+      formatCodeModelBadge({
+        selectedModelId: modelSel.selectedModelId,
+        residentModelId: resolvedResidentId,
+      }),
+    [modelSel.selectedModelId, resolvedResidentId],
   );
   const thinkingSupported = Boolean(activeCodeModel?.supports_thinking);
   const effectiveThinking = thinkingSupported && modelSel.enableThinking;
@@ -1264,6 +1281,11 @@ export function CodeView() {
     ) => {
       const rel = toSessionRelPath(rawPath, repoRootRef.current);
       if (!rel) return;
+      if (responsiveMode === 'side-overlay' || responsiveMode === 'agent-drawer') {
+        setSideOverlayOpen(false);
+      } else if (responsiveMode === 'single-pane') {
+        setSinglePane('editor');
+      }
       if (typeof opts?.line === 'number' && opts.line > 0) {
         pendingJumpRef.current = { path: rel, line: opts.line };
         setActiveLineHint(opts.line);
@@ -1289,7 +1311,7 @@ export function CodeView() {
         setEditorLoadingPath((curr) => (curr === rel ? null : curr));
       }
     },
-    [ensureSession, scrollEditorToPendingLine],
+    [ensureSession, responsiveMode, scrollEditorToPendingLine],
   );
 
   const handleSaveEditorTab = useCallback(async (tabPath: string) => {
@@ -1856,6 +1878,19 @@ export function CodeView() {
     setQuickOpenIdx(0);
   }, [quickOpenQuery, quickOpenVisible]);
 
+  // Escape closes active responsive overlay/drawer cleanly.
+  useEffect(() => {
+    if (!sideOverlayOpen && !agentDrawerOpen) return undefined;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSideOverlayOpen(false);
+        setAgentDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [sideOverlayOpen, agentDrawerOpen]);
+
   // All 10 global IDE keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1873,6 +1908,12 @@ export function CodeView() {
         case 'search-files': {
           e.preventDefault();
           updateLayout((prev) => ({ ...prev, activityTab: 'search' }));
+          if (responsiveMode === 'side-overlay' || responsiveMode === 'agent-drawer') {
+            setSideOverlayOpen(true);
+            setAgentDrawerOpen(false);
+          } else if (responsiveMode === 'single-pane') {
+            setSinglePane('explorer');
+          }
           window.setTimeout(() => searchInputRef.current?.focus(), 0);
           return;
         }
@@ -1884,7 +1925,13 @@ export function CodeView() {
         }
         case 'focus-composer': {
           e.preventDefault();
-          textareaRef.current?.focus();
+          if (responsiveMode === 'agent-drawer') {
+            setAgentDrawerOpen(true);
+            setSideOverlayOpen(false);
+          } else if (responsiveMode === 'single-pane') {
+            setSinglePane('agent');
+          }
+          window.setTimeout(() => textareaRef.current?.focus(), 0);
           return;
         }
         case 'new-session': {
@@ -1910,7 +1957,22 @@ export function CodeView() {
         }
         case 'toggle-sidebar': {
           e.preventDefault();
-          updateLayout((prev) => toggleLeftSidebar(prev, 'explorer'));
+          if (responsiveMode === 'side-overlay' || responsiveMode === 'agent-drawer') {
+            setSideOverlayOpen((v) => {
+              const next = !v;
+              if (next) {
+                setAgentDrawerOpen(false);
+                updateLayout((prev) =>
+                  prev.activityTab ? prev : { ...prev, activityTab: 'explorer' },
+                );
+              }
+              return next;
+            });
+          } else if (responsiveMode === 'single-pane') {
+            setSinglePane((p) => (p === 'explorer' ? 'editor' : 'explorer'));
+          } else {
+            updateLayout((prev) => toggleLeftSidebar(prev, 'explorer'));
+          }
           return;
         }
         case 'toggle-bottom': {
@@ -1931,7 +1993,7 @@ export function CodeView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [approval, decide, handleSaveEditorTab, newSession, updateLayout]);
+  }, [approval, decide, handleSaveEditorTab, newSession, responsiveMode, updateLayout]);
 
   const disabled = configChecked && (config?.enabled !== true || adminDenied);
   const canUseTerminal = Boolean(configChecked && config?.enabled === true && !adminDenied);
@@ -2034,8 +2096,348 @@ export function CodeView() {
     }
   }, []);
 
+  const toggleRailTab = useCallback(
+    (tab: 'explorer' | 'search' | 'history') => {
+      if (responsiveMode === 'desktop') {
+        updateLayout((prev) => toggleActivityTab(prev, tab));
+      } else if (responsiveMode === 'side-overlay' || responsiveMode === 'agent-drawer') {
+        if (sideOverlayOpen && (layout.activityTab ?? 'explorer') === tab) {
+          setSideOverlayOpen(false);
+        } else {
+          updateLayout((prev) => ({ ...prev, activityTab: tab }));
+          setSideOverlayOpen(true);
+          setAgentDrawerOpen(false);
+        }
+      } else {
+        updateLayout((prev) => ({ ...prev, activityTab: tab }));
+        setSinglePane('explorer');
+      }
+    },
+    [layout.activityTab, responsiveMode, sideOverlayOpen, updateLayout],
+  );
+
+  const effectiveSideTab = layout.activityTab ?? 'explorer';
+  const sideExpanded =
+    responsiveMode === 'desktop'
+      ? layout.activityTab !== null
+      : responsiveMode === 'single-pane'
+        ? singlePane === 'explorer'
+        : sideOverlayOpen;
+  const centerVisible = responsiveMode !== 'single-pane' || singlePane === 'editor';
+  const agentVisible =
+    responsiveMode === 'desktop' || responsiveMode === 'side-overlay'
+      ? true
+      : responsiveMode === 'agent-drawer'
+        ? agentDrawerOpen
+        : singlePane === 'agent';
+  const scrimVisible =
+    (responsiveMode === 'side-overlay' && sideOverlayOpen) ||
+    (responsiveMode === 'agent-drawer' && (sideOverlayOpen || agentDrawerOpen));
+
+  const bottomPanelBlock =
+    layout.bottomOpen && canUseTerminal ? (
+      <>
+        {!layout.bottomMaximized && responsiveMode !== 'single-pane' && (
+          <div
+            className={`code-splitter-h${draggingSplit === 'bottom' ? ' is-dragging' : ''}`}
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize bottom panel (double-click to reset)"
+            data-testid="code-splitter-bottom"
+            onMouseDown={() => setDraggingSplit('bottom')}
+            onDoubleClick={() => updateLayout(resetBottomHeight)}
+          />
+        )}
+        <section
+          id="code-bottom-panel"
+          className={`code-bottom-panel${layout.bottomMaximized ? ' is-maximized' : ''}${
+            responsiveMode === 'single-pane' ? ' is-single-pane-bottom' : ''
+          }`}
+          style={
+            layout.bottomMaximized || responsiveMode === 'single-pane'
+              ? undefined
+              : { height: `${layout.bottomHeightPct}%` }
+          }
+          aria-label="Bottom workspace panel"
+          data-testid="code-bottom-panel"
+        >
+          <div className="code-bottom-tabs">
+            <div className="code-bottom-tab-list" role="tablist" aria-label="Bottom views">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={layout.bottomTab === 'terminal'}
+                className={`code-bottom-tab${
+                  layout.bottomTab === 'terminal' ? ' is-active' : ''
+                }`}
+                data-testid="code-bottom-tab-terminal"
+                onClick={() => updateLayout((prev) => openBottomTab(prev, 'terminal'))}
+              >
+                Terminal
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={layout.bottomTab === 'output'}
+                className={`code-bottom-tab${layout.bottomTab === 'output' ? ' is-active' : ''}`}
+                data-testid="code-bottom-tab-output"
+                onClick={() => updateLayout((prev) => openBottomTab(prev, 'output'))}
+              >
+                Output
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={layout.bottomTab === 'problems'}
+                className={`code-bottom-tab${
+                  layout.bottomTab === 'problems' ? ' is-active' : ''
+                }`}
+                data-testid="code-bottom-tab-problems"
+                onClick={() => updateLayout((prev) => openBottomTab(prev, 'problems'))}
+              >
+                Problems
+                {problems.length > 0 && (
+                  <span className={`code-bottom-count${errorCount > 0 ? ' has-errors' : ''}`}>
+                    {problems.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            <div className="code-terminal-actions">
+              {responsiveMode !== 'single-pane' && (
+                <button
+                  type="button"
+                  className="code-btn"
+                  aria-label={layout.bottomMaximized ? 'Restore panel size' : 'Maximize panel'}
+                  title={layout.bottomMaximized ? 'Restore panel' : 'Maximize panel'}
+                  onClick={() => updateLayout(toggleBottomMaximized)}
+                >
+                  {layout.bottomMaximized ? 'Restore' : 'Maximize'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="code-icon-btn"
+                aria-label="Hide bottom panel (Ctrl+J)"
+                title="Hide bottom panel (Ctrl+J)"
+                onClick={() => updateLayout((prev) => toggleBottomPanel(prev))}
+              >
+                <CloseIcon size={13} />
+              </button>
+            </div>
+          </div>
+
+          {layout.bottomTab === 'terminal' && (
+            <div
+              className="code-terminal-panel"
+              data-testid="code-terminal-panel"
+              onKeyDown={(e) => {
+                if (!termBusy || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'c') {
+                  return;
+                }
+                const insideOutput =
+                  termScrollRef.current !== null &&
+                  e.target instanceof Node &&
+                  termScrollRef.current.contains(e.target);
+                const selected = insideOutput ? (window.getSelection()?.toString() ?? '') : '';
+                if (!selected) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void cancelTerminalCommand();
+                }
+              }}
+            >
+              <div className="code-terminal-head">
+                <span className="code-terminal-cwd" data-testid="code-terminal-cwd" title={displayTermCwd}>
+                  {displayTermCwd}
+                </span>
+                {(termBusy || termExitCode !== null || termCancelled) && (
+                  <span
+                    className={`code-terminal-badge${
+                      termBusy
+                        ? ' is-running'
+                        : termCancelled
+                          ? ' is-cancelled'
+                          : termExitCode === 0
+                            ? ' is-ok'
+                            : ' is-fail'
+                    }`}
+                    data-testid="code-terminal-exit-badge"
+                  >
+                    {termBusy
+                      ? 'Running…'
+                      : termCancelled
+                        ? `Cancelled${termExitCode !== null ? ` (${termExitCode})` : ''}`
+                        : `Exit ${termExitCode}`}
+                  </span>
+                )}
+                <div className="code-terminal-actions">
+                  <button
+                    type="button"
+                    className="code-btn"
+                    data-testid="code-terminal-send-to-chat-btn"
+                    disabled={!hasTerminalOutput}
+                    onClick={sendTerminalOutputToChat}
+                  >
+                    Send to agent
+                  </button>
+                  <button
+                    type="button"
+                    className="code-btn"
+                    data-testid="code-terminal-clear-btn"
+                    disabled={!hasTerminalOutput && !termError}
+                    onClick={() => {
+                      setTermEntries([]);
+                      setTermExitCode(null);
+                      setTermCancelled(false);
+                      setTermError(null);
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div
+                ref={termScrollRef}
+                className="code-terminal-output"
+                role="log"
+                aria-live="polite"
+                tabIndex={0}
+                data-testid="code-terminal-output"
+              >
+                {termEntries.length === 0 ? (
+                  <div className="code-terminal-empty">
+                    Run a command in {compactRepoLabel(displayTermCwd) || 'workspace'}…
+                  </div>
+                ) : (
+                  termEntries.map((entry) => (
+                    <pre key={entry.id} className={`code-terminal-line is-${entry.kind}`}>
+                      {entry.text}
+                    </pre>
+                  ))
+                )}
+              </div>
+
+              {termError && (
+                <div className="code-terminal-err" role="alert" data-testid="code-terminal-error">
+                  <AlertCircleIcon size={14} />
+                  <span>{termError}</span>
+                </div>
+              )}
+
+              <div className="code-terminal-input-row">
+                <span className="code-terminal-prompt" aria-hidden="true">
+                  $
+                </span>
+                <input
+                  ref={termInputRef}
+                  type="text"
+                  className="code-terminal-input"
+                  data-testid="code-terminal-input"
+                  aria-label="Terminal command"
+                  placeholder="Enter command… (↑/↓ history, Ctrl+C to stop)"
+                  value={termCommand}
+                  readOnly={termBusy}
+                  onChange={(e) => {
+                    setTermCommand(e.target.value);
+                    if (termHistoryIdxRef.current === -1) {
+                      termDraftBeforeHistoryRef.current = e.target.value;
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (termBusy) {
+                      if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                        e.preventDefault();
+                      }
+                      return;
+                    }
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void executeTerminalCommand(termCommand);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp' && termHistory.length > 0) {
+                      e.preventDefault();
+                      if (termHistoryIdxRef.current === -1) {
+                        termDraftBeforeHistoryRef.current = termCommand;
+                      }
+                      const nextIdx = Math.min(termHistoryIdxRef.current + 1, termHistory.length - 1);
+                      termHistoryIdxRef.current = nextIdx;
+                      setTermCommand(termHistory[nextIdx]);
+                      return;
+                    }
+                    if (e.key === 'ArrowDown' && termHistoryIdxRef.current >= 0) {
+                      e.preventDefault();
+                      const nextIdx = termHistoryIdxRef.current - 1;
+                      termHistoryIdxRef.current = nextIdx;
+                      setTermCommand(
+                        nextIdx === -1 ? termDraftBeforeHistoryRef.current : termHistory[nextIdx],
+                      );
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {layout.bottomTab === 'output' && (
+            <div className="code-terminal-output" data-testid="code-output-log">
+              {outputEntries.length === 0 ? (
+                <div className="code-terminal-empty">No session output yet.</div>
+              ) : (
+                outputEntries.map((entry) => (
+                  <pre
+                    key={entry.id}
+                    className={`code-terminal-line${
+                      entry.level === 'error'
+                        ? ' is-stderr'
+                        : entry.level === 'warn'
+                          ? ' is-meta'
+                          : ''
+                    }`}
+                  >
+                    {entry.text}
+                  </pre>
+                ))
+              )}
+            </div>
+          )}
+
+          {layout.bottomTab === 'problems' && (
+            <div className="code-problems-list" data-testid="code-problems-list">
+              {problems.length === 0 ? (
+                <div className="code-terminal-empty">
+                  No compiler or test problems detected in terminal output.
+                </div>
+              ) : (
+                problems.map((prob) => (
+                  <button
+                    key={prob.id}
+                    type="button"
+                    className="code-problem-row"
+                    onClick={() => void openFileInEditor(prob.file, { line: prob.line })}
+                    title={`Open ${prob.file}:${prob.line}:${prob.col}`}
+                  >
+                    <span className={`code-problem-sev is-${prob.severity}`}>
+                      {prob.code || prob.severity}
+                    </span>
+                    <span className="code-problem-msg">{prob.message}</span>
+                    <span className="code-problem-loc">
+                      {prob.file}:{prob.line}:{prob.col}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </section>
+      </>
+    ) : null;
+
   return (
-    <div className="code-view" data-testid="code-view">
+    <div className="code-view" data-testid="code-view" data-responsive={responsiveMode}>
       {/* 32px Single-Row Header */}
       <header className="code-header">
         <div className="code-header-left">
@@ -2189,14 +2591,26 @@ export function CodeView() {
               <span>Go to file</span>
             </button>
           )}
-          <span className={`code-meta-badge${busy ? ' is-accent' : ''}`}>
-            {activeCodeModel
-              ? shortCodeModelLabel(activeCodeModel.id)
-              : busy
-                ? 'Working'
-                : sessionId
-                  ? 'Ready'
-                  : 'No session'}
+          {responsiveMode === 'agent-drawer' && !disabled && (
+            <button
+              type="button"
+              className={`code-btn code-agent-drawer-btn${agentDrawerOpen ? ' is-active' : ''}`}
+              data-testid="code-agent-drawer-btn"
+              aria-expanded={agentDrawerOpen}
+              title="Toggle Agent drawer (Ctrl+L)"
+              onClick={() => {
+                setAgentDrawerOpen((v) => !v);
+                setSideOverlayOpen(false);
+              }}
+            >
+              Agent
+            </button>
+          )}
+          <span
+            className={`code-meta-badge${busy ? ' is-accent' : ''}`}
+            data-testid="code-header-model-badge"
+          >
+            {modelDisplayText}
           </span>
           {config?.context_window ? (
             <span className="code-meta-badge">
@@ -2215,6 +2629,46 @@ export function CodeView() {
           </button>
         </div>
       </header>
+
+      {responsiveMode === 'single-pane' && !disabled && (
+        <div
+          className="code-single-pane-tabs"
+          role="tablist"
+          aria-label="Workspace pane switcher"
+          data-testid="code-single-pane-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={singlePane === 'explorer'}
+            className={`code-bottom-tab${singlePane === 'explorer' ? ' is-active' : ''}`}
+            data-testid="code-pane-tab-explorer"
+            onClick={() => setSinglePane('explorer')}
+          >
+            Explorer
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={singlePane === 'editor'}
+            className={`code-bottom-tab${singlePane === 'editor' ? ' is-active' : ''}`}
+            data-testid="code-pane-tab-editor"
+            onClick={() => setSinglePane('editor')}
+          >
+            Editor
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={singlePane === 'agent'}
+            className={`code-bottom-tab${singlePane === 'agent' ? ' is-active' : ''}`}
+            data-testid="code-pane-tab-agent"
+            onClick={() => setSinglePane('agent')}
+          >
+            Agent
+          </button>
+        </div>
+      )}
 
       {/* Optional manual path bar (browser fallback & direct entry) */}
       {workspaceBarOpen && !disabled && (
@@ -2303,55 +2757,82 @@ export function CodeView() {
       ) : (
         <>
           <div className="code-ide-body">
-            {/* Activity Rail (E / S / H) */}
-            <aside className="code-activity-rail" aria-label="Workspace activity" data-testid="code-activity-rail">
-              <button
-                type="button"
-                className={`code-rail-btn${layout.activityTab === 'explorer' ? ' is-active' : ''}`}
-                data-testid="code-rail-explorer"
-                aria-label="Explorer"
-                aria-pressed={layout.activityTab === 'explorer'}
-                title="Explorer (Ctrl+B)"
-                onClick={() => updateLayout((prev) => toggleActivityTab(prev, 'explorer'))}
-              >
-                <EvidenceIcon size={15} />
-              </button>
-              <button
-                type="button"
-                className={`code-rail-btn${layout.activityTab === 'search' ? ' is-active' : ''}`}
-                data-testid="code-rail-search"
-                aria-label="Search in files"
-                aria-pressed={layout.activityTab === 'search'}
-                title="Search in files (Ctrl+Shift+F)"
+            {scrimVisible && (
+              <div
+                className="code-drawer-scrim"
+                data-testid="code-drawer-scrim"
                 onClick={() => {
-                  updateLayout((prev) => toggleActivityTab(prev, 'search'));
-                  window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                  setSideOverlayOpen(false);
+                  setAgentDrawerOpen(false);
                 }}
-              >
-                <SearchIcon size={15} />
-              </button>
-              <button
-                type="button"
-                className={`code-rail-btn${layout.activityTab === 'history' ? ' is-active' : ''}`}
-                data-testid="code-rail-history"
-                aria-label="Session history"
-                aria-pressed={layout.activityTab === 'history'}
-                title="Session history"
-                onClick={() => updateLayout((prev) => toggleActivityTab(prev, 'history'))}
-              >
-                <ClockIcon size={15} />
-              </button>
-            </aside>
+              />
+            )}
 
-            {/* Collapsible Side Panel */}
+            {/* Activity Rail (E / S / H) */}
+            {(responsiveMode !== 'single-pane' || singlePane === 'explorer') && (
+              <aside className="code-activity-rail" aria-label="Workspace activity" data-testid="code-activity-rail">
+                <button
+                  type="button"
+                  className={`code-rail-btn${
+                    sideExpanded && effectiveSideTab === 'explorer' ? ' is-active' : ''
+                  }`}
+                  data-testid="code-rail-explorer"
+                  aria-label="Explorer"
+                  aria-pressed={sideExpanded && effectiveSideTab === 'explorer'}
+                  title="Explorer (Ctrl+B)"
+                  onClick={() => toggleRailTab('explorer')}
+                >
+                  <EvidenceIcon size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={`code-rail-btn${
+                    sideExpanded && effectiveSideTab === 'search' ? ' is-active' : ''
+                  }`}
+                  data-testid="code-rail-search"
+                  aria-label="Search in files"
+                  aria-pressed={sideExpanded && effectiveSideTab === 'search'}
+                  title="Search in files (Ctrl+Shift+F)"
+                  onClick={() => {
+                    toggleRailTab('search');
+                    window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                  }}
+                >
+                  <SearchIcon size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={`code-rail-btn${
+                    sideExpanded && effectiveSideTab === 'history' ? ' is-active' : ''
+                  }`}
+                  data-testid="code-rail-history"
+                  aria-label="Session history"
+                  aria-pressed={sideExpanded && effectiveSideTab === 'history'}
+                  title="Session history"
+                  onClick={() => toggleRailTab('history')}
+                >
+                  <ClockIcon size={15} />
+                </button>
+              </aside>
+            )}
+
+            {/* Collapsible Side Panel (docked on desktop, overlay <=1280, full pane on <=760 when active) */}
             <aside
               id="code-side-panel"
-              className={`code-side-panel${layout.activityTab === null ? ' is-collapsed' : ''}`}
-              style={{ width: layout.activityTab === null ? 0 : layout.leftWidth }}
+              className={`code-side-panel${!sideExpanded ? ' is-collapsed' : ''}${
+                responsiveMode === 'side-overlay' || responsiveMode === 'agent-drawer'
+                  ? ' is-overlay'
+                  : ''
+              }`}
+              style={
+                responsiveMode === 'single-pane'
+                  ? undefined
+                  : { width: sideExpanded ? layout.leftWidth : 0 }
+              }
               aria-label="Workspace side panel"
               data-testid="code-side-panel"
             >
-              {layout.activityTab === 'explorer' && (
+              {effectiveSideTab === 'explorer' && (
                 <>
                   <div className="code-panel-head">
                     <span className="code-panel-title">Explorer</span>
@@ -2470,7 +2951,7 @@ export function CodeView() {
                 </>
               )}
 
-              {layout.activityTab === 'search' && (
+              {effectiveSideTab === 'search' && (
                 <>
                   <div className="code-panel-head">
                     <span className="code-panel-title">Search</span>
@@ -2543,7 +3024,7 @@ export function CodeView() {
                 </>
               )}
 
-              {layout.activityTab === 'history' && (
+              {effectiveSideTab === 'history' && (
                 <>
                   <div className="code-panel-head">
                     <span className="code-panel-title">History</span>
@@ -2590,7 +3071,7 @@ export function CodeView() {
               )}
             </aside>
 
-            {layout.activityTab !== null && (
+            {responsiveMode === 'desktop' && layout.activityTab !== null && (
               <div
                 className={`code-splitter-v${draggingSplit === 'left' ? ' is-dragging' : ''}`}
                 role="separator"
@@ -2602,8 +3083,11 @@ export function CodeView() {
               />
             )}
 
-            {/* Center Workspace: Editor + Bottom Panel UNDER EDITOR ONLY */}
-            <main ref={centerPaneRef} className="code-center-pane">
+            {/* Center Workspace: Editor + Bottom Panel UNDER EDITOR ONLY (or full-width under active pane <= 760px) */}
+            <main
+              ref={centerPaneRef}
+              className={`code-center-pane${centerVisible ? '' : ' is-hidden'}`}
+            >
               {!hasRoot && configChecked ? (
                 <div className="code-welcome-wrap" data-testid="code-welcome-card">
                   <div className="code-welcome-card">
@@ -2718,322 +3202,35 @@ export function CodeView() {
                 </div>
               )}
 
-              {/* Bottom Panel UNDER EDITOR ONLY (hidden until first used) */}
-              {layout.bottomOpen && canUseTerminal && (
-                <>
-                  {!layout.bottomMaximized && (
-                    <div
-                      className={`code-splitter-h${draggingSplit === 'bottom' ? ' is-dragging' : ''}`}
-                      role="separator"
-                      aria-orientation="horizontal"
-                      aria-label="Resize bottom panel (double-click to reset)"
-                      data-testid="code-splitter-bottom"
-                      onMouseDown={() => setDraggingSplit('bottom')}
-                      onDoubleClick={() => updateLayout(resetBottomHeight)}
-                    />
-                  )}
-                  <section
-                    id="code-bottom-panel"
-                    className={`code-bottom-panel${layout.bottomMaximized ? ' is-maximized' : ''}`}
-                    style={
-                      layout.bottomMaximized ? undefined : { height: `${layout.bottomHeightPct}%` }
-                    }
-                    aria-label="Bottom workspace panel"
-                    data-testid="code-bottom-panel"
-                  >
-                    <div className="code-bottom-tabs">
-                      <div className="code-bottom-tab-list" role="tablist" aria-label="Bottom views">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={layout.bottomTab === 'terminal'}
-                          className={`code-bottom-tab${
-                            layout.bottomTab === 'terminal' ? ' is-active' : ''
-                          }`}
-                          data-testid="code-bottom-tab-terminal"
-                          onClick={() => updateLayout((prev) => openBottomTab(prev, 'terminal'))}
-                        >
-                          Terminal
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={layout.bottomTab === 'output'}
-                          className={`code-bottom-tab${
-                            layout.bottomTab === 'output' ? ' is-active' : ''
-                          }`}
-                          data-testid="code-bottom-tab-output"
-                          onClick={() => updateLayout((prev) => openBottomTab(prev, 'output'))}
-                        >
-                          Output
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={layout.bottomTab === 'problems'}
-                          className={`code-bottom-tab${
-                            layout.bottomTab === 'problems' ? ' is-active' : ''
-                          }`}
-                          data-testid="code-bottom-tab-problems"
-                          onClick={() => updateLayout((prev) => openBottomTab(prev, 'problems'))}
-                        >
-                          Problems
-                          {problems.length > 0 && (
-                            <span
-                              className={`code-bottom-count${errorCount > 0 ? ' has-errors' : ''}`}
-                            >
-                              {problems.length}
-                            </span>
-                          )}
-                        </button>
-                      </div>
-
-                      <div className="code-terminal-actions">
-                        <button
-                          type="button"
-                          className="code-btn"
-                          aria-label={layout.bottomMaximized ? 'Restore panel size' : 'Maximize panel'}
-                          title={layout.bottomMaximized ? 'Restore panel' : 'Maximize panel'}
-                          onClick={() => updateLayout(toggleBottomMaximized)}
-                        >
-                          {layout.bottomMaximized ? 'Restore' : 'Maximize'}
-                        </button>
-                        <button
-                          type="button"
-                          className="code-icon-btn"
-                          aria-label="Hide bottom panel (Ctrl+J)"
-                          title="Hide bottom panel (Ctrl+J)"
-                          onClick={() => updateLayout((prev) => toggleBottomPanel(prev))}
-                        >
-                          <CloseIcon size={13} />
-                        </button>
-                      </div>
-                    </div>
-
-                    {layout.bottomTab === 'terminal' && (
-                      <div
-                        className="code-terminal-panel"
-                        data-testid="code-terminal-panel"
-                        onKeyDown={(e) => {
-                          if (!termBusy || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'c') {
-                            return;
-                          }
-                          const insideOutput =
-                            termScrollRef.current !== null &&
-                            e.target instanceof Node &&
-                            termScrollRef.current.contains(e.target);
-                          const selected = insideOutput ? (window.getSelection()?.toString() ?? '') : '';
-                          if (!selected) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void cancelTerminalCommand();
-                          }
-                        }}
-                      >
-                        <div className="code-terminal-head">
-                          <span className="code-terminal-cwd" data-testid="code-terminal-cwd" title={displayTermCwd}>
-                            {displayTermCwd}
-                          </span>
-                          {(termBusy || termExitCode !== null || termCancelled) && (
-                            <span
-                              className={`code-terminal-badge${
-                                termBusy
-                                  ? ' is-running'
-                                  : termCancelled
-                                    ? ' is-cancelled'
-                                    : termExitCode === 0
-                                      ? ' is-ok'
-                                      : ' is-fail'
-                              }`}
-                              data-testid="code-terminal-exit-badge"
-                            >
-                              {termBusy
-                                ? 'Running…'
-                                : termCancelled
-                                  ? `Cancelled${termExitCode !== null ? ` (${termExitCode})` : ''}`
-                                  : `Exit ${termExitCode}`}
-                            </span>
-                          )}
-                          <div className="code-terminal-actions">
-                            <button
-                              type="button"
-                              className="code-btn"
-                              data-testid="code-terminal-send-to-chat-btn"
-                              disabled={!hasTerminalOutput}
-                              onClick={sendTerminalOutputToChat}
-                            >
-                              Send to agent
-                            </button>
-                            <button
-                              type="button"
-                              className="code-btn"
-                              data-testid="code-terminal-clear-btn"
-                              disabled={!hasTerminalOutput && !termError}
-                              onClick={() => {
-                                setTermEntries([]);
-                                setTermExitCode(null);
-                                setTermCancelled(false);
-                                setTermError(null);
-                              }}
-                            >
-                              Clear
-                            </button>
-                          </div>
-                        </div>
-
-                        <div
-                          ref={termScrollRef}
-                          className="code-terminal-output"
-                          role="log"
-                          aria-live="polite"
-                          tabIndex={0}
-                          data-testid="code-terminal-output"
-                        >
-                          {termEntries.length === 0 ? (
-                            <div className="code-terminal-empty">
-                              Run a command in {compactRepoLabel(displayTermCwd) || 'workspace'}…
-                            </div>
-                          ) : (
-                            termEntries.map((entry) => (
-                              <pre key={entry.id} className={`code-terminal-line is-${entry.kind}`}>
-                                {entry.text}
-                              </pre>
-                            ))
-                          )}
-                        </div>
-
-                        {termError && (
-                          <div className="code-terminal-err" role="alert" data-testid="code-terminal-error">
-                            <AlertCircleIcon size={14} />
-                            <span>{termError}</span>
-                          </div>
-                        )}
-
-                        <div className="code-terminal-input-row">
-                          <span className="code-terminal-prompt" aria-hidden="true">
-                            $
-                          </span>
-                          <input
-                            ref={termInputRef}
-                            type="text"
-                            className="code-terminal-input"
-                            data-testid="code-terminal-input"
-                            aria-label="Terminal command"
-                            placeholder="Enter command… (↑/↓ history, Ctrl+C to stop)"
-                            value={termCommand}
-                            readOnly={termBusy}
-                            onChange={(e) => {
-                              setTermCommand(e.target.value);
-                              if (termHistoryIdxRef.current === -1) {
-                                termDraftBeforeHistoryRef.current = e.target.value;
-                              }
-                            }}
-                            onKeyDown={(e) => {
-                              if (termBusy) {
-                                if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                                  e.preventDefault();
-                                }
-                                return;
-                              }
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void executeTerminalCommand(termCommand);
-                                return;
-                              }
-                              if (e.key === 'ArrowUp' && termHistory.length > 0) {
-                                e.preventDefault();
-                                if (termHistoryIdxRef.current === -1) {
-                                  termDraftBeforeHistoryRef.current = termCommand;
-                                }
-                                const nextIdx = Math.min(termHistoryIdxRef.current + 1, termHistory.length - 1);
-                                termHistoryIdxRef.current = nextIdx;
-                                setTermCommand(termHistory[nextIdx]);
-                                return;
-                              }
-                              if (e.key === 'ArrowDown' && termHistoryIdxRef.current >= 0) {
-                                e.preventDefault();
-                                const nextIdx = termHistoryIdxRef.current - 1;
-                                termHistoryIdxRef.current = nextIdx;
-                                setTermCommand(
-                                  nextIdx === -1 ? termDraftBeforeHistoryRef.current : termHistory[nextIdx],
-                                );
-                              }
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {layout.bottomTab === 'output' && (
-                      <div className="code-terminal-output" data-testid="code-output-log">
-                        {outputEntries.length === 0 ? (
-                          <div className="code-terminal-empty">No session output yet.</div>
-                        ) : (
-                          outputEntries.map((entry) => (
-                            <pre
-                              key={entry.id}
-                              className={`code-terminal-line${
-                                entry.level === 'error'
-                                  ? ' is-stderr'
-                                  : entry.level === 'warn'
-                                    ? ' is-meta'
-                                    : ''
-                              }`}
-                            >
-                              {entry.text}
-                            </pre>
-                          ))
-                        )}
-                      </div>
-                    )}
-
-                    {layout.bottomTab === 'problems' && (
-                      <div className="code-problems-list" data-testid="code-problems-list">
-                        {problems.length === 0 ? (
-                          <div className="code-terminal-empty">
-                            No compiler or test problems detected in terminal output.
-                          </div>
-                        ) : (
-                          problems.map((prob) => (
-                            <button
-                              key={prob.id}
-                              type="button"
-                              className="code-problem-row"
-                              onClick={() => void openFileInEditor(prob.file, { line: prob.line })}
-                              title={`Open ${prob.file}:${prob.line}:${prob.col}`}
-                            >
-                              <span className={`code-problem-sev is-${prob.severity}`}>
-                                {prob.code || prob.severity}
-                              </span>
-                              <span className="code-problem-msg">{prob.message}</span>
-                              <span className="code-problem-loc">
-                                {prob.file}:{prob.line}:{prob.col}
-                              </span>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                    )}
-                  </section>
-                </>
-              )}
+              {/* Bottom Panel UNDER EDITOR ONLY on >760px (hidden until first used) */}
+              {responsiveMode !== 'single-pane' && bottomPanelBlock}
             </main>
 
             {/* Right Splitter */}
-            <div
-              className={`code-splitter-v${draggingSplit === 'right' ? ' is-dragging' : ''}`}
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize agent panel (double-click to reset)"
-              data-testid="code-splitter-right"
-              onMouseDown={() => setDraggingSplit('right')}
-              onDoubleClick={() => updateLayout(resetRightWidth)}
-            />
+            {(responsiveMode === 'desktop' || responsiveMode === 'side-overlay') && (
+              <div
+                className={`code-splitter-v${draggingSplit === 'right' ? ' is-dragging' : ''}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize agent panel (double-click to reset)"
+                data-testid="code-splitter-right"
+                onMouseDown={() => setDraggingSplit('right')}
+                onDoubleClick={() => updateLayout(resetRightWidth)}
+              />
+            )}
 
-            {/* Right Full-Height Agent Panel */}
+            {/* Right Full-Height Agent Panel (docked >1024, slide-over drawer <=1024, pane <=760) */}
             <aside
-              className="code-agent-panel"
-              style={{ width: layout.rightWidth }}
+              className={`code-agent-panel${
+                responsiveMode === 'agent-drawer' ? ' is-drawer' : ''
+              }${agentVisible ? '' : ' is-hidden'}`}
+              style={
+                responsiveMode === 'desktop'
+                  ? { width: layout.rightWidth }
+                  : responsiveMode === 'side-overlay'
+                    ? { width: Math.min(layout.rightWidth, 380) }
+                    : undefined
+              }
               aria-label="Coding agent"
               data-testid="code-agent-panel"
             >
@@ -3056,6 +3253,17 @@ export function CodeView() {
                   >
                     <PlusIcon size={14} />
                   </button>
+                  {responsiveMode === 'agent-drawer' && (
+                    <button
+                      type="button"
+                      className="code-icon-btn"
+                      aria-label="Close agent drawer (Esc)"
+                      title="Close agent drawer (Esc)"
+                      onClick={() => setAgentDrawerOpen(false)}
+                    >
+                      <CloseIcon size={13} />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -3357,9 +3565,7 @@ export function CodeView() {
                 selectedModelId={modelSel.selectedModelId}
                 residentModelId={modelSel.modelResident}
                 loadingModelId={modelSel.loadingModelId}
-                modelLabel={
-                  activeCodeModel ? shortCodeModelLabel(activeCodeModel.id) : 'Auto'
-                }
+                modelLabel={modelDisplayText}
                 modelError={modelSel.modelError}
                 thinkingEnabled={effectiveThinking}
                 thinkingSupported={thinkingSupported}
@@ -3382,6 +3588,8 @@ export function CodeView() {
               />
             </aside>
           </div>
+
+          {responsiveMode === 'single-pane' && bottomPanelBlock}
 
           {/* 24px Status Bar */}
           <footer className="code-status-bar" data-testid="code-status-bar">
@@ -3434,11 +3642,9 @@ export function CodeView() {
                   <span>{termBusy ? 'Terminal running…' : 'Terminal (Ctrl+`)'}</span>
                 </button>
               )}
-              {activeCodeModel && (
-                <span className="code-status-item">
-                  ● {shortCodeModelLabel(activeCodeModel.id)}
-                </span>
-              )}
+              <span className="code-status-item" data-testid="code-status-model">
+                ● {modelDisplayText}
+              </span>
               {config?.context_window ? (
                 <span className="code-status-item">
                   ctx {estimatedUsedTokens.toLocaleString()}/{config.context_window.toLocaleString()}

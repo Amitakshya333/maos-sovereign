@@ -297,6 +297,24 @@ function createMockState() {
         ],
       });
     }
+    if (pathname === '/api/models/load' && req.method === 'POST') {
+      const body = await readBody();
+      const mid = body.model_id ?? 'qwen2.5-coder-7b-instruct';
+      return sendJson(200, {
+        ok: true,
+        model_resident: mid,
+        model_role: 'code',
+        model: {
+          id: mid,
+          role: 'code',
+          has_mmproj: false,
+          resident: true,
+          available: true,
+          supports_thinking: true,
+          size_bytes: 4700000000,
+        },
+      });
+    }
     if (pathname === '/api/bots' || pathname === '/api/ring/bots') return sendJson(200, { bots: [] });
     if (pathname === '/api/artifacts') return sendJson(200, { artifacts: [] });
     if (pathname === '/api/approvals' && req.method === 'GET') return sendJson(200, { pending: [] });
@@ -1132,8 +1150,284 @@ async function main() {
     const clsValues = await evalJs(cdp, `window.__clsEntries || []`);
     metrics.clsScore = Array.isArray(clsValues) ? Number(clsValues.reduce((s, v) => s + v, 0).toFixed(6)) : 0;
     assert(metrics.clsScore === 0, `Unexpected layout shift on panel toggles: CLS=${metrics.clsScore}`);
+    metrics.checks.push(`PASS: Zero layout shift on panel toggles (CLS=${metrics.clsScore})`);
+
+    // 1g. R3-P5-03: Single-source model text across Header badge & Status Bar
+    const autoBadgeText = await evalJs(
+      cdp,
+      `({
+        header: document.querySelector('[data-testid="code-header-model-badge"]')?.textContent?.trim(),
+        status: document.querySelector('[data-testid="code-status-model"]')?.textContent?.replace(/^●\\s*/, '').trim(),
+      })`,
+    );
+    assert(
+      autoBadgeText.header === 'Auto · Qwen Coder 7B' && autoBadgeText.status === 'Auto · Qwen Coder 7B',
+      `Expected identical 'Auto · Qwen Coder 7B' model text, got ${JSON.stringify(autoBadgeText)}`,
+    );
+    await evalJs(cdp, `document.querySelector('[data-testid="model-chip-btn"]').click()`);
+    await waitFor(cdp, `document.querySelector('.cw-model-popover [role="menuitemradio"]') !== null`);
+    await evalJs(
+      cdp,
+      `[...document.querySelectorAll('.cw-model-popover [role="menuitemradio"]')].find((el) => el.textContent.includes('Qwen Coder 7B')).click()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-header-model-badge"]')?.textContent?.trim() === 'Qwen Coder 7B' && document.querySelector('[data-testid="code-status-model"]')?.textContent?.replace(/^●\\s*/, '').trim() === 'Qwen Coder 7B'`,
+      3000,
+      'explicit model badge sync',
+    );
+    await evalJs(cdp, `document.querySelector('[data-testid="model-chip-btn"]').click()`);
+    await waitFor(cdp, `document.querySelector('.cw-model-popover [role="menuitemradio"]') !== null`);
+    await evalJs(
+      cdp,
+      `[...document.querySelectorAll('.cw-model-popover [role="menuitemradio"]')].find((el) => el.querySelector('.cw-model-opt-name')?.textContent?.trim() === 'Auto').click()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-header-model-badge"]')?.textContent?.trim() === 'Auto · Qwen Coder 7B' && document.querySelector('[data-testid="code-status-model"]')?.textContent?.replace(/^●\\s*/, '').trim() === 'Auto · Qwen Coder 7B'`,
+      3000,
+      'auto model badge sync restore',
+    );
+    metrics.checks.push('PASS: R3-P5-03 header badge & status bar read single model display string');
+
+    // 1h. R3-P5-02: One merged pill when file is both pinned and @-mentioned
+    await evalJs(
+      cdp,
+      `(() => {
+        const row = document.querySelector('[data-testid="code-drawer-file-open"][data-path="src/main.rs"]').closest('.code-tree-row');
+        const pinBtn = row.querySelector('[data-testid="code-file-pin-btn"]');
+        const atBtn = row.querySelector('[data-testid="code-file-at-btn"]');
+        if (!pinBtn.classList.contains('is-active')) pinBtn.click();
+        atBtn.click();
+      })()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelectorAll('[data-testid="code-composer-context-row"] .code-ctx-pill[title="src/main.rs"]').length === 1`,
+      3000,
+      'single merged pill for pinned + @mentioned src/main.rs',
+    );
+    const mergedPillInfo = await evalJs(
+      cdp,
+      `(() => {
+        const pills = [...document.querySelectorAll('[data-testid="code-composer-context-row"] .code-ctx-pill')];
+        const mainPills = pills.filter((el) => el.getAttribute('title') === 'src/main.rs');
+        return {
+          mainCount: mainPills.length,
+          hasPinnedClass: mainPills[0]?.classList.contains('is-pinned') ?? false,
+          hasPinnedTag: (mainPills[0]?.textContent ?? '').includes('pinned'),
+          testId: mainPills[0]?.getAttribute('data-testid') ?? null,
+        };
+      })()`,
+    );
+    assert(
+      mergedPillInfo.mainCount === 1 &&
+        mergedPillInfo.hasPinnedClass &&
+        mergedPillInfo.hasPinnedTag &&
+        mergedPillInfo.testId === 'code-mention-chip-main.rs',
+      `Expected merged single pinned+mentioned pill, got ${JSON.stringify(mergedPillInfo)}`,
+    );
+    await evalJs(
+      cdp,
+      `document.querySelector('[data-testid="code-composer-context-row"] button[aria-label="Remove src/main.rs"]').click()`,
+    );
+    await waitFor(
+      cdp,
+      `document.querySelectorAll('[data-testid="code-composer-context-row"] .code-ctx-pill[title="src/main.rs"]').length === 0`,
+      3000,
+      'merged pill removed cleanly',
+    );
+    metrics.checks.push('PASS: R3-P5-02 pinned + @-mentioned file merges into single pill with pin icon');
+
+    // 1i. R3-P5-01: 4-tier responsive matrix & DOM rect intersection audit (1366, 1024, 760, 390)
+    const auditResponsiveGeometry = async (expectedMode) => {
+      return evalJs(
+        cdp,
+        `(() => {
+          const rectOf = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 || r.height <= 1) return null;
+            return {
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+              isOverlay: el.classList.contains('is-overlay') || el.classList.contains('is-drawer'),
+            };
+          };
+          const overlapArea = (a, b) => {
+            if (!a || !b) return 0;
+            const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left) - 1);
+            const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) - 1);
+            return Number((w * h).toFixed(2));
+          };
+          const view = document.querySelector('.code-view');
+          const mode = view?.getAttribute('data-responsive');
+          const header = rectOf('.code-header');
+          const ideBody = rectOf('.code-ide-body');
+          const rail = rectOf('.code-activity-rail');
+          const side = rectOf('.code-side-panel');
+          const center = rectOf('.code-center-pane');
+          const editorSlot = rectOf('.code-center-editor-slot');
+          const bottom = rectOf('[data-testid="code-bottom-panel"]');
+          const agent = rectOf('[data-testid="code-agent-panel"]');
+          const status = rectOf('[data-testid="code-status-bar"]');
+          const dockedPairs = [
+            ['header', header, 'ideBody', ideBody],
+            ['header', header, 'status', status],
+            ['ideBody', ideBody, 'status', status],
+            ['rail', rail, 'center', center],
+            ['editorSlot', editorSlot, 'bottom', bottom],
+          ];
+          if (side && !side.isOverlay) dockedPairs.push(['side', side, 'center', center], ['rail', rail, 'side', side]);
+          if (agent && !agent.isOverlay) {
+            dockedPairs.push(['center', center, 'agent', agent], ['bottom', bottom, 'agent', agent]);
+            if (side && !side.isOverlay) dockedPairs.push(['side', side, 'agent', agent]);
+          }
+          const overlaps = [];
+          for (const [n1, r1, n2, r2] of dockedPairs) {
+            const area = overlapArea(r1, r2);
+            if (area > 0) overlaps.push({ pair: n1 + '<->' + n2, area, r1, r2 });
+          }
+          return {
+            mode,
+            expectedOk: mode === '${expectedMode}',
+            docOverflowX: document.documentElement.scrollWidth - window.innerWidth,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            statusInViewport: Boolean(status && status.bottom <= window.innerHeight + 1 && status.top >= 0 && status.height >= 20),
+            statusRect: status,
+            bottomRect: bottom,
+            centerRect: center,
+            agentRect: agent,
+            sideRect: side,
+            overlaps,
+          };
+        })()`,
+      );
+    };
+
+    const responsiveResults = [];
+    // Ensure bottom terminal panel is closed for initial 1366/1024 checks, then test open at narrow widths
+    if (await evalJs(cdp, `document.querySelector('[data-testid="code-bottom-panel"]') !== null`)) {
+      await pressShortcut(cdp, { key: 'j', code: 'KeyJ', windowsVirtualKeyCode: 74, modifiers: 2 });
+      await waitFor(cdp, `document.querySelector('[data-testid="code-bottom-panel"]') === null`);
+    }
+
+    // Width 1: 1366x768 (desktop 3-pane)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await waitFor(cdp, `document.querySelector('.code-view')?.getAttribute('data-responsive') === 'desktop'`, 3000, 'desktop 1366');
+    await sleep(160);
+    const geo1366 = await auditResponsiveGeometry('desktop');
+    assert(geo1366.expectedOk && geo1366.overlaps.length === 0 && geo1366.statusInViewport && geo1366.docOverflowX <= 0, `1366x768 layout fail: ${JSON.stringify(geo1366)}`);
+    const shot1366 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    await fs.writeFile(path.join(SHOTS_DIR, 'responsive-1366x768.png'), Buffer.from(shot1366.data, 'base64'));
+    metrics.shots.push('responsive-1366x768.png');
+    responsiveResults.push({ width: 1366, ...geo1366 });
+
+    // Width 2: 1024x768 (agent-drawer + collapsed left rail)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+    await waitFor(cdp, `document.querySelector('.code-view')?.getAttribute('data-responsive') === 'agent-drawer'`, 3000, 'agent-drawer 1024');
+    await sleep(160);
+    const geo1024Closed = await auditResponsiveGeometry('agent-drawer');
+    assert(
+      geo1024Closed.expectedOk &&
+        geo1024Closed.agentRect === null &&
+        geo1024Closed.overlaps.length === 0 &&
+        geo1024Closed.statusInViewport &&
+        geo1024Closed.docOverflowX <= 0,
+      `1024x768 closed layout fail: ${JSON.stringify(geo1024Closed)}`,
+    );
+    const shot1024 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    await fs.writeFile(path.join(SHOTS_DIR, 'responsive-1024x768.png'), Buffer.from(shot1024.data, 'base64'));
+    metrics.shots.push('responsive-1024x768.png');
+
+    // Open slide-over Agent drawer via Header toggle -> verify drawer bounds & Esc/scrim close
+    await evalJs(cdp, `document.querySelector('[data-testid="code-agent-drawer-btn"]').click()`);
+    await waitFor(cdp, `getComputedStyle(document.querySelector('[data-testid="code-agent-panel"]')).display !== 'none'`, 3000, 'agent drawer opened');
+    await sleep(160);
+    const geo1024Drawer = await auditResponsiveGeometry('agent-drawer');
+    assert(geo1024Drawer.agentRect !== null && geo1024Drawer.statusInViewport && geo1024Drawer.overlaps.length === 0, `1024x768 open drawer fail: ${JSON.stringify(geo1024Drawer)}`);
+    const shot1024Drawer = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    await fs.writeFile(path.join(SHOTS_DIR, 'responsive-1024x768-drawer.png'), Buffer.from(shot1024Drawer.data, 'base64'));
+    metrics.shots.push('responsive-1024x768-drawer.png');
+    await evalJs(cdp, `document.querySelector('[data-testid="code-drawer-scrim"]').click()`);
+    await waitFor(cdp, `getComputedStyle(document.querySelector('[data-testid="code-agent-panel"]')).display === 'none'`, 3000, 'agent drawer closed via scrim');
+    // Ctrl+L opens drawer, Escape closes it cleanly
+    await pressShortcut(cdp, { key: 'l', code: 'KeyL', windowsVirtualKeyCode: 76, modifiers: 2 });
+    await waitFor(cdp, `getComputedStyle(document.querySelector('[data-testid="code-agent-panel"]')).display !== 'none'`, 3000, 'agent drawer opened via Ctrl+L');
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor(cdp, `getComputedStyle(document.querySelector('[data-testid="code-agent-panel"]')).display === 'none'`, 3000, 'agent drawer closed via Escape');
+    responsiveResults.push({ width: 1024, ...geo1024Closed });
+
+    // Width 3: 760x720 (single-pane + full-width bottom terminal under active pane)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 760, height: 720, deviceScaleFactor: 1, mobile: false });
+    await waitFor(cdp, `document.querySelector('.code-view')?.getAttribute('data-responsive') === 'single-pane'`, 3000, 'single-pane 760');
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pane-tab-editor"]').click()`);
+    // Toggle bottom panel via status bar terminal button so full-width bottom pane is verified at 760 & 390
+    await evalJs(cdp, `document.querySelector('[data-testid="code-terminal-toggle-btn"]').click()`);
+    await waitFor(cdp, `document.querySelector('[data-testid="code-bottom-panel"]') !== null`, 3000, 'single-pane bottom panel opened');
+    await sleep(180);
+    const geo760 = await auditResponsiveGeometry('single-pane');
+    assert(
+      geo760.expectedOk &&
+        geo760.sideRect === null &&
+        geo760.overlaps.length === 0 &&
+        geo760.statusInViewport &&
+        geo760.docOverflowX <= 0 &&
+        geo760.bottomRect &&
+        geo760.bottomRect.width >= 756,
+      `760x720 single-pane fail: ${JSON.stringify(geo760)}`,
+    );
+    const shot760 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    await fs.writeFile(path.join(SHOTS_DIR, 'responsive-760x720.png'), Buffer.from(shot760.data, 'base64'));
+    metrics.shots.push('responsive-760x720.png');
+    // Verify switching Explorer & Agent tabs cleanly at 760
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pane-tab-explorer"]').click()`);
+    await waitFor(
+      cdp,
+      `document.querySelector('[data-testid="code-side-panel"]:not(.is-collapsed)') !== null && document.querySelector('[data-testid="code-explorer-tree"]') !== null && getComputedStyle(document.querySelector('[data-testid="code-agent-panel"]')).display === 'none'`,
+    );
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pane-tab-agent"]').click()`);
+    await waitFor(
+      cdp,
+      `getComputedStyle(document.querySelector('[data-testid="code-agent-panel"]')).display !== 'none' && document.querySelector('[data-testid="code-side-panel"].is-collapsed') !== null`,
+    );
+    await evalJs(cdp, `document.querySelector('[data-testid="code-pane-tab-editor"]').click()`);
+    responsiveResults.push({ width: 760, ...geo760 });
+
+    // Width 4: 390x844 (mobile single-pane + bottom terminal + sticky status bar)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await sleep(180);
+    const geo390 = await auditResponsiveGeometry('single-pane');
+    assert(
+      geo390.expectedOk &&
+        geo390.sideRect === null &&
+        geo390.overlaps.length === 0 &&
+        geo390.statusInViewport &&
+        geo390.docOverflowX <= 0 &&
+        geo390.bottomRect &&
+        geo390.bottomRect.width >= 386,
+      `390x844 single-pane fail: ${JSON.stringify(geo390)}`,
+    );
+    const shot390 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    await fs.writeFile(path.join(SHOTS_DIR, 'responsive-390x844.png'), Buffer.from(shot390.data, 'base64'));
+    metrics.shots.push('responsive-390x844.png');
+    responsiveResults.push({ width: 390, ...geo390 });
+    metrics.responsiveAudit = responsiveResults;
+    metrics.checks.push(
+      'PASS: R3-P5-01 responsive layout verified with 0 rect overlap & sticky status bar at 1366/1024/760/390',
+    );
+
     assert(metrics.consoleErrors.length === 0, `Console errors observed: ${metrics.consoleErrors.join('; ')}`);
-    metrics.checks.push(`PASS: Zero console errors & 0 layout shift on panel toggles (CLS=${metrics.clsScore})`);
+    metrics.checks.push('PASS: Zero console errors across entire Code v2 + responsive sweep');
 
     cdp.close();
   } catch (err) {

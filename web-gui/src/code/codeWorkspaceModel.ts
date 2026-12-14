@@ -1249,3 +1249,93 @@ export function flattenVisibleExplorerTree(
   visit(nodes);
   return rows;
 }
+
+// ── Responsive Mode, Deduplicated Context Chips & Model Badge Helpers ─────────
+
+export type CodeResponsiveMode = 'desktop' | 'side-overlay' | 'agent-drawer' | 'single-pane';
+export type CodeSinglePaneView = 'explorer' | 'editor' | 'agent';
+
+export function getCodeResponsiveMode(viewportWidth: number): CodeResponsiveMode {
+  if (viewportWidth <= 760) return 'single-pane';
+  if (viewportWidth <= 1024) return 'agent-drawer';
+  if (viewportWidth <= 1280) return 'side-overlay';
+  return 'desktop';
+}
+
+export interface MergedContextFileChip {
+  path: string;
+  pinned: boolean;
+  mentioned: boolean;
+}
+
+export function mergeComposerContextFiles(
+  pinnedFiles: readonly string[],
+  mentionedFiles: readonly string[],
+): MergedContextFileChip[] {
+  const order: string[] = [];
+  const map = new Map<string, MergedContextFileChip>();
+
+  for (const raw of pinnedFiles) {
+    const clean = normalizeCodePath(raw);
+    if (!clean) continue;
+    const existing = map.get(clean);
+    if (existing) {
+      existing.pinned = true;
+    } else {
+      const entry: MergedContextFileChip = { path: clean, pinned: true, mentioned: false };
+      map.set(clean, entry);
+      order.push(clean);
+    }
+  }
+
+  for (const raw of mentionedFiles) {
+    const clean = normalizeCodePath(raw);
+    if (!clean) continue;
+    const existing = map.get(clean);
+    if (existing) {
+      existing.mentioned = true;
+    } else {
+      const entry: MergedContextFileChip = { path: clean, pinned: false, mentioned: true };
+      map.set(clean, entry);
+      order.push(clean);
+    }
+  }
+
+  return order.map((p) => map.get(p)!);
+}
+
+export function shortCodeModelDisplayName(id: string): string {
+  const low = id.toLowerCase();
+  if (low.includes('gemma')) {
+    const size = low.match(/e\d+b|\d+b/)?.[0];
+    return size ? `Gemma 4 ${size.toUpperCase()}` : 'Gemma 4';
+  }
+  if (low.includes('qwen2.5-coder')) {
+    const size = low.match(/(\d+b)/)?.[1];
+    return size ? `Qwen Coder ${size.toUpperCase()}` : 'Qwen Coder';
+  }
+  if (low.includes('qwen2.5-vl')) {
+    const size = low.match(/(\d+b)/)?.[1];
+    return size ? `Qwen VL ${size.toUpperCase()}` : 'Qwen VL';
+  }
+  if (low.includes('qwen2.5')) {
+    const size = low.match(/(\d+b)/)?.[1];
+    return size ? `Qwen 2.5 ${size.toUpperCase()}` : 'Qwen 2.5';
+  }
+  return id.split('/').pop() ?? id;
+}
+
+export function formatCodeModelBadge(options: {
+  selectedModelId?: string | null;
+  residentModelId?: string | null;
+}): string {
+  const selected = options.selectedModelId?.trim();
+  const resident = options.residentModelId?.trim();
+  if (selected) {
+    return shortCodeModelDisplayName(selected);
+  }
+  if (resident) {
+    return `Auto · ${shortCodeModelDisplayName(resident)}`;
+  }
+  return 'Auto';
+}
