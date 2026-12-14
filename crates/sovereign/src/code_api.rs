@@ -11,6 +11,9 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sovereign_agent::code_tools::list_code_entries;
+use sovereign_agent::code_tools::{
+    gitignore_skips_dir, gitignore_skips_file, load_gitignore_rules,
+};
 use sovereign_agent::ring::now_utc_rfc3339;
 use sovereign_agent::{
     effective_deny_roots, resolve_confined_dir_with_deny, run_code_turn, AgentAuditSink,
@@ -24,7 +27,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -141,6 +144,8 @@ pub fn router() -> Router<AppState> {
             "/code/sessions",
             get(get_code_sessions).post(post_code_session),
         )
+        .route("/code/sessions/{id}", get(get_code_session))
+        .route("/code/sessions/{id}/search", get(get_code_session_search))
         .route("/code/sessions/{id}/files", get(get_code_session_files))
         .route("/code/sessions/{id}/file", get(get_code_session_file).put(put_code_session_file))
         .route("/code/sessions/{id}/messages", post(post_code_message))
@@ -223,6 +228,75 @@ fn protected_code_roots(data_dir: &std::path::Path) -> ProtectedCodeRoots {
 
 fn canonical_cmp_path(path: &std::path::Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Read at most `cap` bytes from `path`, returning None on any I/O or UTF-8 error.
+fn read_capped_text(path: &std::path::Path, cap: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// Read-only git branch for a repo root: parses `.git/HEAD` (capped at 8 KiB),
+/// follows a worktree `.git` file (`gitdir: <path>` pointer), and reports a
+/// detached HEAD as its short 7-char sha. Returns None when the directory is
+/// not a git repo (or anything unreadable) — never errors, never writes.
+fn read_git_branch(repo_root: &std::path::Path) -> Option<String> {
+    const MAX_HEAD_BYTES: u64 = 8 * 1024;
+    let dotgit = repo_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let head_path = if meta.is_dir() {
+        dotgit.join("HEAD")
+    } else if meta.is_file() {
+        let pointer = read_capped_text(&dotgit, MAX_HEAD_BYTES)?;
+        let target = pointer.lines().next()?.trim();
+        let dir = target.strip_prefix("gitdir:")?.trim();
+        let dir = dir.trim_matches('"');
+        if dir.is_empty() {
+            return None;
+        }
+        let gitdir = std::path::Path::new(dir);
+        let gitdir = if gitdir.is_absolute() {
+            gitdir.to_path_buf()
+        } else {
+            repo_root.join(gitdir)
+        };
+        gitdir.join("HEAD")
+    } else {
+        return None;
+    };
+    let content = read_capped_text(&head_path, MAX_HEAD_BYTES)?;
+    let line = content.lines().next()?.trim().to_owned();
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("ref:") {
+        // Branch names may contain slashes (e.g. `feature/login`), so strip
+        // the known `refs/heads/` prefix instead of taking the last segment.
+        let r = rest.trim();
+        let branch = r
+            .strip_prefix("refs/heads/")
+            .unwrap_or_else(|| r.rsplit('/').next().unwrap_or(r));
+        let branch = branch.trim();
+        if branch.is_empty() || branch == "HEAD" {
+            return None;
+        }
+        Some(branch.to_owned())
+    } else {
+        // Detached HEAD: report the short 7-char sha.
+        let sha: String = line.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if sha.len() >= 7 {
+            Some(sha[..7].to_owned())
+        } else if line.len() >= 7 {
+            Some(line[..7].to_owned())
+        } else {
+            None
+        }
+    }
 }
 
 fn same_or_under_root(candidate: &std::path::Path, root: &std::path::Path, allow_children: bool) -> bool {
@@ -429,6 +503,26 @@ async fn post_code_session(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    // A present-but-blank workspace is rejected outright (only an omitted key
+    // falls back to the default root below).
+    if body.workspace.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return api_error(StatusCode::BAD_REQUEST, "workspace must not be blank");
+    }
+
+    // A relative workspace is only ever a traversal attempt: absolute paths are
+    // required so the picked root can never be silently re-rooted or doubled.
+    // (`..`-shaped input keeps flowing into the confined resolver so it stays 403.)
+    if let Some(raw) = requested_root.as_deref() {
+        let raw_path = std::path::Path::new(raw);
+        if raw_path.is_relative()
+            && !raw_path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return api_error(StatusCode::BAD_REQUEST, "workspace must be an absolute path");
+        }
+    }
+
     let ws_root = state.config.workspace_root.clone();
     let cfg_root = state.config.code.repo_root.clone();
     let deny_roots = state.tool_deps.deny_roots.clone();
@@ -439,9 +533,12 @@ async fn post_code_session(
             let path = std::path::Path::new(raw);
             path.is_relative() && path.components().any(|component| component == std::path::Component::ParentDir)
         });
-        let candidate = requested_root.map(PathBuf::from).unwrap_or_else(|| {
-            cfg_root.unwrap_or_else(|| ws_root.join("maos-workspace"))
-        });
+        // An omitted workspace means the configured default root (or, when no
+        // repo_root is configured, the workspace root itself) — never the
+        // workspace root joined with another segment.
+        let candidate = requested_root
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg_root.unwrap_or_else(|| ws_root.clone()));
         let candidate = if candidate.is_absolute() { candidate } else { ws_root.join(candidate) };
         let protected = protected_code_roots(&data_dir);
         if is_drive_root(&candidate) || is_protected_code_path(&candidate, &protected) {
@@ -495,6 +592,7 @@ async fn post_code_session(
     let session_id = format!("cs_{}", Uuid::new_v4().simple());
     let created_at = now_utc_rfc3339();
     let repo_display = display_clean_path(&repo_root);
+    let git_branch = read_git_branch(&repo_root);
     state.code_sessions.insert(CodeSessionEntry {
         session_id: session_id.clone(),
         repo_root,
@@ -513,6 +611,7 @@ async fn post_code_session(
         "repo_root": repo_display,
         "pinned_file": pinned_file,
         "created_at": created_at,
+        "git_branch": git_branch,
     }))
     .into_response()
 }
@@ -543,9 +642,270 @@ async fn get_code_sessions(
 }
 
 #[derive(Debug, Deserialize)]
+struct CodeSearchQuery {
+    q: Option<String>,
+    #[serde(default)]
+    case_sensitive: Option<bool>,
+}
+
+const CODE_SEARCH_MAX_FILES: usize = 200;
+const CODE_SEARCH_MAX_MATCHES: usize = 500;
+const CODE_SEARCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const CODE_SEARCH_WALL_CLOCK: Duration = Duration::from_secs(3);
+const CODE_SEARCH_TEXT_CAP: usize = 2000;
+
+struct CodeSearchOutput {
+    matches: Vec<Value>,
+    truncated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_code_in_repo(
+    repo_root: &Path,
+    deny: &[PathBuf],
+    needle: &str,
+    case_sensitive: bool,
+) -> CodeSearchOutput {
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let deadline = std::time::Instant::now() + CODE_SEARCH_WALL_CLOCK;
+
+    let canon_deny: Vec<PathBuf> = deny.iter().map(|d| canonical_cmp_path(d)).collect();
+    let under_deny = |p: &Path| {
+        let c = canonical_cmp_path(p);
+        canon_deny.iter().any(|d| c.starts_with(d))
+    };
+
+    let rules = load_gitignore_rules(repo_root);
+
+    let folded = if case_sensitive {
+        None
+    } else {
+        Some(needle.to_lowercase())
+    };
+
+    // Stack of (absolute canonical dir, relative parts).
+    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(repo_root.to_path_buf(), Vec::new())];
+    let mut examined_files: usize = 0;
+
+    'walk: while let Some((dir_abs, rel_parts)) = stack.pop() {
+        if std::time::Instant::now() > deadline {
+            truncated = true;
+            break;
+        }
+        let mut children: Vec<_> = match std::fs::read_dir(&dir_abs) {
+            Ok(rd) => rd.flatten().collect(),
+            Err(_) => continue,
+        };
+        children.sort_by_key(|e| e.file_name());
+        let mut subdirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        for entry in children {
+            if matches.len() >= CODE_SEARCH_MAX_MATCHES {
+                truncated = true;
+                break 'walk;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || under_deny(&path) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if meta.is_dir() {
+                if matches!(name.as_str(), ".git" | "target" | "node_modules")
+                    || gitignore_skips_dir(&rules, &rel_parts, &name)
+                {
+                    continue;
+                }
+                let mut child_rel = rel_parts.clone();
+                child_rel.push(name.clone());
+                subdirs.push((path, child_rel));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if gitignore_skips_file(&rules, &rel_parts, &name) {
+                continue;
+            }
+            examined_files += 1;
+            if examined_files > CODE_SEARCH_MAX_FILES {
+                truncated = true;
+                break 'walk;
+            }
+            if std::time::Instant::now() > deadline {
+                truncated = true;
+                break 'walk;
+            }
+            if meta.len() > CODE_SEARCH_MAX_BYTES {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if file
+                .take(CODE_SEARCH_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if bytes.len() as u64 > CODE_SEARCH_MAX_BYTES || bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let mut display_rel = String::new();
+            for (i, part) in rel_parts.iter().enumerate() {
+                if i > 0 {
+                    display_rel.push('/');
+                }
+                display_rel.push_str(part);
+            }
+            if !display_rel.is_empty() {
+                display_rel.push('/');
+            }
+            display_rel.push_str(&name);
+            for (idx, line) in text.split('\n').enumerate() {
+                if matches.len() >= CODE_SEARCH_MAX_MATCHES {
+                    truncated = true;
+                    break 'walk;
+                }
+                let line_text = line.strip_suffix('\r').unwrap_or(line);
+                let hay = if case_sensitive {
+                    line_text.to_owned()
+                } else {
+                    line_text.to_lowercase()
+                };
+                let query = folded.as_deref().unwrap_or(needle);
+                let mut start = 0;
+                while let Some(pos) = hay[start..].find(query) {
+                    let byte_idx = start + pos;
+                    let shown: String = line_text.chars().take(CODE_SEARCH_TEXT_CAP).collect();
+                    matches.push(json!({
+                        "path": display_rel,
+                        "line": idx + 1,
+                        "column": byte_idx + 1,
+                        "text": shown,
+                    }));
+                    if matches.len() >= CODE_SEARCH_MAX_MATCHES {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    start = byte_idx + query.len().max(1);
+                    if start > hay.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    CodeSearchOutput { matches, truncated }
+}
+
+async fn get_code_session_search(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<CodeSearchQuery>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("session_not_found: {session_id}"),
+        );
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden: code session belongs to another user",
+        );
+    }
+    let needle = query.q.as_deref().map(str::trim).unwrap_or("");
+    if needle.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "search query must not be empty");
+    }
+    let case_sensitive = query.case_sensitive.unwrap_or(false);
+    let repo_root = session.repo_root.clone();
+    let base_deny = state.tool_deps.deny_roots.clone();
+    let needle_owned = needle.to_owned();
+    let searched = tokio::task::spawn_blocking(move || {
+        // Re-validate the session root through the same confined resolver
+        // used everywhere else before walking it.
+        let deny = effective_deny_roots(&repo_root, &base_deny);
+        let canon_root = match resolve_confined_dir_with_deny(&repo_root, &deny, ".") {
+            Ok(root) => root,
+            Err(err) => {
+                return Err(err);
+            }
+        };
+        Ok(search_code_in_repo(&canon_root, &deny, &needle_owned, case_sensitive))
+    })
+    .await;
+    match searched {
+        Ok(Ok(result)) => Json(json!({
+            "matches": result.matches,
+            "truncated": result.truncated,
+        }))
+        .into_response(),
+        Ok(Err(err)) => {
+            let status = match err {
+                sovereign_types::SovereignError::PolicyDenied(_) => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            api_error(status, err.to_string())
+        }
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("code search failed: {err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct CodeFilesQuery {
     path: Option<String>,
     depth: Option<usize>,
+}
+
+async fn get_code_session(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    if !state.config.code.enabled {
+        return api_error(StatusCode::NOT_FOUND, "code_disabled: [code] is disabled");
+    }
+    let Some(session) = state.code_sessions.get(&session_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("session_not_found: {session_id}"),
+        );
+    };
+    if session.owner_user_id != caller.user_id && !caller.is_admin() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden: code session belongs to another user",
+        );
+    }
+    Json(json!({
+        "session_id": session.session_id,
+        "repo_root": display_clean_path(&session.repo_root),
+        "pinned_file": session.pinned_file,
+        "created_at": session.created_at,
+        "git_branch": read_git_branch(&session.repo_root),
+    }))
+    .into_response()
 }
 
 async fn get_code_session_files(
@@ -1020,7 +1380,7 @@ async fn post_code_cancel(
 
 #[cfg(test)]
 mod tests {
-    use super::display_clean_path;
+    use super::{display_clean_path, read_git_branch};
     use std::path::Path;
 
     #[test]
@@ -1037,5 +1397,61 @@ mod tests {
             display_clean_path(Path::new(r"C:\Users\demo\repo")),
             r"C:\Users\demo\repo"
         );
+    }
+
+    fn unique_git_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_git_branch_{label}_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_git_branch_normal_branch() {
+        let repo = unique_git_dir("normal");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/login\n").unwrap();
+        assert_eq!(read_git_branch(&repo).as_deref(), Some("feature/login"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_git_branch_detached_head_returns_short_sha() {
+        let repo = unique_git_dir("detached");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_branch(&repo).as_deref(), Some("0123456"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_git_branch_follows_worktree_gitdir_pointer() {
+        let main = unique_git_dir("linked_main");
+        let linked = main.join(".git/worktrees/w1");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join("HEAD"), "ref: refs/heads/hotfix\n").unwrap();
+        let repo = unique_git_dir("worktree");
+        let pointer = format!("gitdir: {}\n", linked.display());
+        std::fs::write(repo.join(".git"), pointer).unwrap();
+        assert_eq!(read_git_branch(&repo).as_deref(), Some("hotfix"));
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_git_branch_non_git_dir_returns_none() {
+        let repo = unique_git_dir("plain");
+        assert_eq!(read_git_branch(&repo), None);
+        std::fs::write(repo.join(".git"), "not a gitdir pointer\n").unwrap();
+        assert_eq!(read_git_branch(&repo), None);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

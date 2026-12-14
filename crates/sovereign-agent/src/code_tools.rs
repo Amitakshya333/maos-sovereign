@@ -322,6 +322,143 @@ fn should_skip_walk_dir(name: &str) -> bool {
     matches!(name, ".git" | "target" | "node_modules")
 }
 
+/// Basic `.gitignore` support shared by tree listing and file search.
+///
+/// Supported patterns: `name/` (any directory with that basename),
+/// `name` (any file or directory with that basename), `*.ext` (any file with
+/// that extension), and `a/b` or `a/b/` (repo-root-anchored prefix; a trailing
+/// `/` matches directories only). Blank lines, `#` comments and `!`
+/// negations are ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitignoreRule {
+    DirName(String),
+    BaseName(String),
+    Extension(String),
+    Anchored { prefix: String, dir_only: bool },
+}
+
+pub fn parse_gitignore(content: &str) -> Vec<GitignoreRule> {
+    let mut rules = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        if let Some(dir) = line.strip_suffix('/') {
+            let dir = dir.trim_matches('/');
+            if dir.is_empty() || dir.contains('*') {
+                continue;
+            }
+            if dir.contains('/') {
+                rules.push(GitignoreRule::Anchored {
+                    prefix: dir.to_owned(),
+                    dir_only: true,
+                });
+            } else {
+                rules.push(GitignoreRule::DirName(dir.to_owned()));
+            }
+            continue;
+        }
+        if let Some(ext) = line.strip_prefix("*.") {
+            if !ext.is_empty() && !ext.contains('/') && !ext.contains('*') {
+                rules.push(GitignoreRule::Extension(ext.to_owned()));
+            }
+            continue;
+        }
+        if line.contains('/') {
+            rules.push(GitignoreRule::Anchored {
+                prefix: line.trim_matches('/').to_owned(),
+                dir_only: false,
+            });
+            continue;
+        }
+        if line.contains('*') {
+            continue;
+        }
+        rules.push(GitignoreRule::BaseName(line.to_owned()));
+    }
+    rules
+}
+
+pub fn load_gitignore_rules(repo_root: &Path) -> Vec<GitignoreRule> {
+    std::fs::read_to_string(repo_root.join(".gitignore"))
+        .map(|content| parse_gitignore(&content))
+        .unwrap_or_default()
+}
+
+fn anchored_matches(rel_parts: &[String], prefix: &str) -> bool {
+    let rel = rel_parts.join("/");
+    rel == *prefix || rel.starts_with(&format!("{prefix}/"))
+}
+
+/// `parent_parts` are the repo-relative components of the entry's parent dir.
+pub fn gitignore_skips_dir(
+    rules: &[GitignoreRule],
+    parent_parts: &[String],
+    name: &str,
+) -> bool {
+    let mut rel_parts: Vec<String> = parent_parts.to_vec();
+    rel_parts.push(name.to_owned());
+    for rule in rules {
+        match rule {
+            GitignoreRule::DirName(n) if n == name => return true,
+            GitignoreRule::BaseName(n) if n == name => return true,
+            GitignoreRule::Anchored { prefix, .. } if anchored_matches(&rel_parts, prefix) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    // Nested beneath an ignored directory: the walker prunes the parent, but
+    // direct queries must agree.
+    parent_parts.iter().any(|p| {
+        rules
+            .iter()
+            .any(|r| matches!(r, GitignoreRule::DirName(n) if n == p))
+    })
+}
+
+/// `parent_parts` are the repo-relative components of the entry's parent dir.
+pub fn gitignore_skips_file(
+    rules: &[GitignoreRule],
+    parent_parts: &[String],
+    name: &str,
+) -> bool {
+    let mut rel = String::new();
+    for (i, part) in parent_parts.iter().enumerate() {
+        if i > 0 {
+            rel.push('/');
+        }
+        rel.push_str(part);
+    }
+    if !rel.is_empty() {
+        rel.push('/');
+    }
+    rel.push_str(name);
+    for rule in rules {
+        match rule {
+            GitignoreRule::BaseName(n) if n == name => return true,
+            GitignoreRule::Extension(ext)
+                if name.contains('.') && name.rsplit('.').next().is_some_and(|e| e == ext) =>
+            {
+                return true;
+            }
+            GitignoreRule::Anchored { prefix, .. }
+                if rel == **prefix || rel.starts_with(&format!("{prefix}/")) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    // Contents of an ignored directory are ignored too.
+    parent_parts.iter().any(|p| {
+        rules
+            .iter()
+            .any(|r| matches!(r, GitignoreRule::DirName(n) if n == p))
+    })
+}
+
 /// Confined directory listing shared between `code_list` and `GET /api/code/sessions/{id}/files`.
 #[derive(Debug, Clone)]
 pub struct CodeListOutput {
@@ -344,12 +481,14 @@ pub fn list_code_entries(
     let depth = depth.clamp(1, 3);
     let target_dir = resolve_confined_dir_with_deny(repo_root, deny, raw_path)?;
 
+    let rules = load_gitignore_rules(repo_root);
     let mut entries = Vec::new();
     let mut truncated = false;
     collect_dir_entries(
         repo_root,
         &target_dir,
         deny,
+        &rules,
         1,
         depth,
         &mut entries,
@@ -398,10 +537,12 @@ fn exec_code_list(repo_root: &Path, deny: &[PathBuf], args: &Value) -> CodeToolR
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_dir_entries(
     repo_root: &Path,
     dir: &Path,
     deny: &[PathBuf],
+    rules: &[GitignoreRule],
     cur_depth: usize,
     max_depth: usize,
     out: &mut Vec<String>,
@@ -416,6 +557,14 @@ fn collect_dir_entries(
     };
     let mut children: Vec<_> = read_dir.flatten().collect();
     children.sort_by_key(|e| e.file_name());
+    let parent_rel: Vec<String> = dir
+        .strip_prefix(repo_root)
+        .map(|r| {
+            r.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
 
     for entry in children {
         if out.len() >= MAX_CODE_LIST_ENTRIES {
@@ -431,7 +580,13 @@ fn collect_dir_entries(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if meta.is_dir() && should_skip_walk_dir(&name_str) {
+        if meta.is_dir() {
+            if should_skip_walk_dir(&name_str)
+                || gitignore_skips_dir(rules, &parent_rel, &name_str)
+            {
+                continue;
+            }
+        } else if gitignore_skips_file(rules, &parent_rel, &name_str) {
             continue;
         }
         let mut disp = relative_display_path(repo_root, &path);
@@ -444,6 +599,7 @@ fn collect_dir_entries(
                 repo_root,
                 &path,
                 deny,
+                rules,
                 cur_depth + 1,
                 max_depth,
                 out,
@@ -1982,5 +2138,40 @@ mod tests {
         let seen = deny_task.await.unwrap();
         assert_eq!(seen[0], json!(["cargo", "check"]));
         assert_eq!(seen[1], json!(["cargo", "run"]));
+    }
+
+    #[test]
+    fn gitignore_rules_match_basics() {
+        let rules = parse_gitignore(
+            "# comment\n\nignored.log\nbuild/\n*.tmp\nsrc/generated/\n!keep.log\nweird*card\n",
+        );
+        // Basename file rule at any depth.
+        assert!(gitignore_skips_file(&rules, &[], "ignored.log"));
+        assert!(gitignore_skips_file(
+            &rules,
+            &["sub".to_owned()],
+            "ignored.log"
+        ));
+        assert!(!gitignore_skips_file(&rules, &[], "kept.log"));
+        // Directory rule hides the dir and everything beneath it.
+        assert!(gitignore_skips_dir(&rules, &[], "build"));
+        assert!(gitignore_skips_dir(
+            &rules,
+            &["build".to_owned()],
+            "out"
+        ));
+        assert!(!gitignore_skips_dir(&rules, &[], "src"));
+        // Extension rule applies to files only.
+        assert!(gitignore_skips_file(&rules, &[], "a.tmp"));
+        assert!(!gitignore_skips_dir(&rules, &[], "a.tmp"));
+        // Anchored rule only matches under its prefix.
+        assert!(gitignore_skips_file(
+            &rules,
+            &["src".to_owned(), "generated".to_owned()],
+            "x.txt"
+        ));
+        assert!(!gitignore_skips_file(&rules, &["other".to_owned()], "x.txt"));
+        // Negations and unhandled globs are ignored, never crash.
+        assert!(!gitignore_skips_file(&rules, &[], "keep.log"));
     }
 }
