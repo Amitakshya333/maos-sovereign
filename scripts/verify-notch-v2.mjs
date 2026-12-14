@@ -549,13 +549,31 @@ results.e2e.e2e3 = {
   approvalStillPresent,
 };
 
-// ==================== E2E 4: Hub <100ms + 'rout' rank + '@Analyst summarize Downloads' ====================
-resetScenario({ runs: [] });
-await openNotch({ theme: 'dark' });
-await waitForSelector('[data-testid="notch-idle-pill"]');
+// ==================== E2E 4: Hub <100ms + 5 sections order + pinned footer + ArrowDown scroll + 'rout' + '@Analyst summarize Downloads' ====================
+resetScenario({
+  runs: [
+    { run_id: 'rr_hub_w1', bot_id: 'analyst', prompt: 'Checking quarterly metrics', status: 'running', created_at: new Date().toISOString() },
+    { run_id: 'rr_hub_r1', bot_id: 'writer', prompt: 'Prepared team summary', status: 'completed', created_at: new Date(Date.now() - 120_000).toISOString(), thread_id: 'th_mock_done' },
+  ],
+  inboxItems: [
+    {
+      item_id: 'inb_q_hub',
+      tab: 'needs_you',
+      source: 'run',
+      run_id: 'rr_hub_w1',
+      card_kind: 'question',
+      title: 'Include charts in weekly digest?',
+      summary: 'Waiting for reply',
+      ref_json: { bot_id: 'analyst', kind: 'question' },
+      created_at: new Date().toISOString(),
+    },
+  ],
+});
+await openNotch({ theme: 'dark', h: 480 });
+await waitForSelector('[data-testid="notch-working"]');
 const hubPaintMs = await evalJs(`new Promise(resolve => {
   const t0 = performance.now();
-  document.querySelector('[data-testid="notch-idle-pill"]').click();
+  document.querySelector('[data-testid="notch-working"]').click();
   const poll = () => {
     if (document.querySelector('[data-testid="notch-hub"]')) {
       requestAnimationFrame(() => resolve(Number((performance.now() - t0).toFixed(2))));
@@ -566,6 +584,59 @@ const hubPaintMs = await evalJs(`new Promise(resolve => {
   requestAnimationFrame(poll);
 })`);
 assert.ok(hubPaintMs < 100, `Hub click-to-paint exceeded 100ms: ${hubPaintMs}ms`);
+await waitForSelector('[data-testid="notch-clipboard-chip"]');
+await sleep(180);
+
+// Assert all 5 middle sections appear in exact order + footer pinned inside Hub bounds
+const hubLayoutCheck = await evalJs(`(() => {
+  const hub = document.querySelector('[data-testid="notch-hub"]');
+  const scroll = document.querySelector('[data-testid="notch-hub-scroll"]');
+  const footer = document.querySelector('[data-testid="notch-hub-footer"]');
+  const sections = [...scroll.querySelectorAll('[data-testid^="notch-section-"]')].map(el => el.getAttribute('data-testid'));
+  const hr = hub.getBoundingClientRect();
+  const fr = footer.getBoundingClientRect();
+  return {
+    sections,
+    scrollTopBefore: scroll.scrollTop,
+    scrollHeight: scroll.scrollHeight,
+    clientHeight: scroll.clientHeight,
+    footerBottom: Math.round(fr.bottom),
+    hubBottom: Math.round(hr.bottom),
+    footerInsideHub: fr.top >= hr.top && fr.bottom <= hr.bottom + 1,
+  };
+})()`);
+assert.deepEqual(hubLayoutCheck.sections, [
+  'notch-section-needs-you',
+  'notch-section-working',
+  'notch-section-suggestions',
+  'notch-section-jump-actions',
+  'notch-section-recent',
+]);
+assert.equal(hubLayoutCheck.footerInsideHub, true, 'Hub footer clipped outside Hub bounds');
+assert.ok(hubLayoutCheck.scrollHeight > hubLayoutCheck.clientHeight, 'Expected scrollable middle container when all 5 sections populated');
+
+// Press ArrowDown 8 times to navigate down into lower rows inside [data-testid='notch-hub-scroll']
+await evalJs(`document.querySelector('[data-testid="notch-handoff-input"]').focus()`);
+for (let i = 0; i < 8; i++) {
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+  await sleep(30);
+}
+await sleep(80);
+const hubScrollAfterArrowDown = await evalJs(`(() => {
+  const scroll = document.querySelector('[data-testid="notch-hub-scroll"]');
+  const selected = scroll.querySelector('[data-hub-idx][aria-selected="true"]');
+  const sr = scroll.getBoundingClientRect();
+  const er = selected?.getBoundingClientRect();
+  return {
+    scrollTopAfter: Math.round(scroll.scrollTop),
+    selectedIdx: selected?.getAttribute('data-hub-idx'),
+    selectedVisible: er ? er.top >= sr.top - 1 && er.bottom <= sr.bottom + 1 : false,
+  };
+})()`);
+assert.ok(hubScrollAfterArrowDown.scrollTopAfter > hubLayoutCheck.scrollTopBefore, 'ArrowDown did not scroll [data-testid="notch-hub-scroll"]');
+assert.equal(hubScrollAfterArrowDown.selectedVisible, true, 'ArrowDown target row not scrolled cleanly into view');
+
 await waitForSelector('[data-testid="notch-handoff-input"]');
 await evalJs(`document.querySelector('[data-testid="notch-handoff-input"]').focus()`);
 await cdp('Input.insertText', { text: 'rout' });
@@ -590,6 +661,8 @@ assert.ok(scenario.calls.runsCreated[0].prompt.includes('summarize Downloads'));
 results.e2e.e2e4 = {
   pass: true,
   hubPaintMs,
+  hubLayoutCheck,
+  hubScrollAfterArrowDown,
   firstMatchForRout: firstMatchForRout.replace(/\s+/g, ' ').trim(),
   runCall: scenario.calls.runsCreated[0],
 };
@@ -685,7 +758,7 @@ async function setupVisualState(stateName, theme, dpr) {
     await waitForSelector('[data-testid="notch-drop"]');
   } else if (stateName === 'hub') {
     resetScenario({ runs: [] });
-    await openNotch({ theme, dpr });
+    await openNotch({ theme, dpr, w: 520, h: 480 });
     await evalJs(`document.querySelector('[data-testid="notch-idle-pill"]').click()`);
     await waitForSelector('[data-testid="notch-hub"]');
     await sleep(150);

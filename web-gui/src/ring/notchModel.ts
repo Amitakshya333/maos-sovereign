@@ -66,6 +66,25 @@ export interface NotchWindowGeometry {
   padBottom: number;
 }
 
+export const HUB_SECTION_ORDER = [
+  'needs-you',
+  'working',
+  'suggestions',
+  'jump-actions',
+  'recent',
+] as const;
+
+export type HubSectionId = (typeof HUB_SECTION_ORDER)[number];
+
+export function visibleHubSections(presence: Record<HubSectionId, boolean>): HubSectionId[] {
+  return HUB_SECTION_ORDER.filter((id) => Boolean(presence[id]));
+}
+
+export function hubTargetHeight(workAreaHeight: number): number {
+  if (!Number.isFinite(workAreaHeight)) return 360;
+  return Math.min(440, Math.max(280, Math.floor(workAreaHeight - 24)));
+}
+
 export function windowSizeForNotch(visual: NotchVisual, isMorphing = false): NotchWindowGeometry {
   const pill = NOTCH_SIZES[visual];
   const m = isMorphing ? MORPH_WINDOW_MARGIN : RESTING_WINDOW_MARGIN;

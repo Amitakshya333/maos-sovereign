@@ -40,6 +40,7 @@ import {
   concurrentBadgeCount,
   formatChipHandoffPrompt,
   formatElapsedClock,
+  hubTargetHeight,
   isStrictEmailApproval,
   nextReconnectDelayMs,
   primaryActionFor,
@@ -402,6 +403,7 @@ export const NotchWindow: React.FC = () => {
   const prevVisualRef = useRef<NotchVisual>('idle');
   const prevAreaRef = useRef<number>(120 * 32);
   const cmdInputRef = useRef<HTMLInputElement | null>(null);
+  const hubScrollRef = useRef<HTMLDivElement | null>(null);
   const sseAbortRef = useRef<AbortController | null>(null);
   const reconnectAttemptRef = useRef(0);
   const doneTimerRef = useRef<number | null>(null);
@@ -935,10 +937,19 @@ export const NotchWindow: React.FC = () => {
     hiddenUntilMs,
   ]);
 
+  const hubHeight = hubTargetHeight(
+    typeof window !== 'undefined' ? window.screen?.availHeight || 864 : 864,
+  );
+  const targetWindowH = resolved.visual === 'hub' ? hubHeight : resolved.size.h;
+  const hubRenderHeight =
+    typeof window !== 'undefined' && window.innerHeight > 80
+      ? Math.min(hubHeight, window.innerHeight - 16)
+      : hubHeight;
+
   // Pulse once on needs-you entry & resize Win32 SetWindowRgn cleanly via notch_set_state.
   useEffect(() => {
     const prev = prevVisualRef.current;
-    const nextArea = resolved.size.w * resolved.size.h;
+    const nextArea = resolved.size.w * targetWindowH;
     const growFirst = nextArea >= prevAreaRef.current;
     prevAreaRef.current = nextArea;
 
@@ -946,12 +957,12 @@ export const NotchWindow: React.FC = () => {
       setPulse(true);
       const t = window.setTimeout(() => setPulse(false), 650);
       prevVisualRef.current = resolved.visual;
-      void pushWindowState(resolved.visual, resolved.size.w, resolved.size.h, growFirst, resolved.hidden, resolved.forceVisible);
+      void pushWindowState(resolved.visual, resolved.size.w, targetWindowH, growFirst, resolved.hidden, resolved.forceVisible);
       return () => window.clearTimeout(t);
     }
     prevVisualRef.current = resolved.visual;
-    void pushWindowState(resolved.visual, resolved.size.w, resolved.size.h, growFirst, resolved.hidden, resolved.forceVisible);
-  }, [resolved.visual, resolved.size.w, resolved.size.h, resolved.hidden, resolved.forceVisible, contextMenu, notchPrefs.enabled]);
+    void pushWindowState(resolved.visual, resolved.size.w, targetWindowH, growFirst, resolved.hidden, resolved.forceVisible);
+  }, [resolved.visual, resolved.size.w, targetWindowH, resolved.hidden, resolved.forceVisible, contextMenu, notchPrefs.enabled]);
 
   async function pushWindowState(
     visual: NotchVisual,
@@ -1214,6 +1225,80 @@ export const NotchWindow: React.FC = () => {
     [runs],
   );
 
+  const recentHubItems = useMemo(() => {
+    const completed: Array<{
+      id: string;
+      label: string;
+      hint: string;
+      threadId: string;
+      botId?: string;
+    }> = runs
+      .filter((r) => ['completed', 'partial', 'failed', 'cancelled'].includes(r.status))
+      .slice(0, 3)
+      .map((r) => ({
+        id: `recent-run-${r.run_id}`,
+        label: stripMarkdownOneLine(r.summary ?? r.prompt, 56),
+        hint: String(r.status),
+        threadId: r.thread_id ?? '',
+        botId: r.bot_id ?? undefined,
+      }));
+    const seenThreads = new Set(completed.map((c) => c.threadId).filter(Boolean));
+    for (const t of threads) {
+      if (completed.length >= 4) break;
+      if (seenThreads.has(t.thread_id)) continue;
+      seenThreads.add(t.thread_id);
+      completed.push({
+        id: `recent-thread-${t.thread_id}`,
+        label: stripMarkdownOneLine(t.title ?? 'Recent thread', 56),
+        hint: 'Thread',
+        threadId: t.thread_id,
+        botId: t.bot_id ?? undefined,
+      });
+    }
+    return completed;
+  }, [runs, threads]);
+
+  const hubNavActions = useMemo(() => {
+    const actionsList: Array<() => void> = [];
+    if (!cmdQuery.trim()) {
+      for (const s of smartSuggestions) {
+        actionsList.push(() => {
+          if (s.prompt) {
+            void launchPrompt(s.prompt, selectedCoworker.id);
+          } else if (s.targetView) {
+            setHubOpen(false);
+            void emitMainAction({ action: 'open-view', view: s.targetView });
+          }
+        });
+      }
+    }
+    for (const item of visiblePalette) {
+      actionsList.push(() => item.run());
+    }
+    if (!cmdQuery.trim()) {
+      for (const rec of recentHubItems) {
+        actionsList.push(() => {
+          setHubOpen(false);
+          void emitMainAction({
+            action: 'select-thread',
+            threadId: rec.threadId,
+            botId: rec.botId,
+          });
+        });
+      }
+    }
+    return actionsList;
+  }, [cmdQuery, smartSuggestions, visiblePalette, recentHubItems, launchPrompt, selectedCoworker.id]);
+
+  const scrollHubItemIntoView = useCallback((idx: number) => {
+    window.requestAnimationFrame(() => {
+      const container = hubScrollRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(`[data-hub-idx="${idx}"]`);
+      el?.scrollIntoView({ block: 'nearest' });
+    });
+  }, []);
+
   const activeRun = resolved.activeRun;
   const secondaryRun = resolved.secondaryRun;
   const badge = concurrentBadgeCount(toNotchRuns(runs, coworkerNameMap));
@@ -1358,13 +1443,21 @@ export const NotchWindow: React.FC = () => {
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        if (visiblePalette.length > 0) {
-          setActiveIndex((prev) => (prev + 1) % visiblePalette.length);
+        if (hubNavActions.length > 0) {
+          setActiveIndex((prev) => {
+            const next = (prev + 1) % hubNavActions.length;
+            scrollHubItemIntoView(next);
+            return next;
+          });
         }
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        if (visiblePalette.length > 0) {
-          setActiveIndex((prev) => (prev - 1 + visiblePalette.length) % visiblePalette.length);
+        if (hubNavActions.length > 0) {
+          setActiveIndex((prev) => {
+            const next = (prev - 1 + hubNavActions.length) % hubNavActions.length;
+            scrollHubItemIntoView(next);
+            return next;
+          });
         }
       } else if (e.key === 'Tab' && contacts.length > 1) {
         e.preventDefault();
@@ -1392,8 +1485,8 @@ export const NotchWindow: React.FC = () => {
           void launchPrompt(cmdQuery, handoff.botId);
           return;
         }
-        if (visiblePalette[activeIndex]) {
-          visiblePalette[activeIndex].run();
+        if (hubNavActions[activeIndex]) {
+          hubNavActions[activeIndex]();
           return;
         }
         if (cmdQuery.trim()) {
@@ -1408,7 +1501,8 @@ export const NotchWindow: React.FC = () => {
       }
     },
     [
-      visiblePalette,
+      hubNavActions,
+      scrollHubItemIntoView,
       activeIndex,
       contacts,
       selectedCoworker.id,
@@ -1454,7 +1548,10 @@ export const NotchWindow: React.FC = () => {
         data-backdrop={backdrop}
         role="region"
         aria-label={`Sovereign Island, ${resolved.visual}`}
-        style={{ width: resolved.size.w, minHeight: resolved.size.h }}
+        style={{
+          width: resolved.size.w,
+          ...(resolved.visual === 'hub' ? { height: hubRenderHeight } : { minHeight: resolved.size.h }),
+        }}
         onMouseEnter={onShellMouseEnter}
         onMouseLeave={onShellMouseLeave}
         onDragOver={onShellDragOver}
@@ -1984,194 +2081,244 @@ export const NotchWindow: React.FC = () => {
           </div>
         )}
 
-        {/* HUB (440x360, <100ms local open, palette search + @handoff + chips + smart suggestions) */}
-        {resolved.visual === 'hub' && (
-          <div className="island-hub" data-testid="notch-hub">
-            <div className="island-cmd-row">
-              <input
-                id="notch-handoff-input"
-                ref={cmdInputRef}
-                data-testid="notch-handoff-input"
-                value={cmdQuery}
-                onChange={(e) => setCmdQuery(e.target.value)}
-                onKeyDown={onHubKeyDown}
-                placeholder={`Jump or @${selectedCoworker.name} task… (Ctrl+Enter sends)`}
-                aria-label="Sovereign Hub command and handoff input"
-                style={{
-                  background: 'transparent',
-                  color: 'var(--island-text)',
-                  border: 'none',
-                  boxShadow: 'none',
-                }}
-              />
-              <button
-                type="button"
-                className="notch-btn notch-btn-primary"
-                disabled={busy || !cmdQuery.trim()}
-                onClick={() =>
-                  void launchPrompt(
-                    parseCoworkerHandoff(cmdQuery, contacts)
-                      ? cmdQuery
-                      : formatChipHandoffPrompt(selectedCoworker.name, selectedIntent ?? 'Ask', cmdQuery),
-                    selectedCoworker.id,
-                  )
-                }
-                data-testid="notch-hub-send"
-                aria-label="Send to coworker"
-              >
-                Send
-              </button>
-              <button
-                type="button"
-                className="notch-btn notch-btn-quiet"
-                onClick={closeOverlayMenus}
-                aria-label="Close Hub (Esc)"
-              >
-                Esc
-              </button>
-            </div>
+        {/* HUB (440x[280..440], <100ms open, pinned header+footer, single middle scroll, exact section order) */}
+        {resolved.visual === 'hub' && (() => {
+          const suggestionsOffset = 0;
+          const paletteOffset = !cmdQuery.trim() ? smartSuggestions.length : 0;
+          const recentOffset = paletteOffset + visiblePalette.length;
+          const showNeedsYou = Boolean(pending || pendingQuestion);
+          const showWorking = activeRuns.length > 0;
+          const showSuggestions = !cmdQuery.trim() && smartSuggestions.length > 0;
+          const showJumpActions = visiblePalette.length > 0;
+          const showRecent = !cmdQuery.trim() && recentHubItems.length > 0;
 
-            {/* Coworker chips + INTENT_CHIPS + optional Clipboard chip (ZERO <select> dropdowns) */}
-            <div className="island-chips-row" role="group" aria-label="Coworker and intent chips">
-              {contacts.slice(0, 4).map((c) => {
-                const selected = c.id === selectedCoworker.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className="notch-mention-opt"
-                    aria-pressed={selected}
-                    onClick={() => setSelectedCoworkerId(c.id)}
-                    style={selected ? { borderColor: 'var(--island-teal)' } : undefined}
-                    data-testid={`notch-cw-chip-${c.id}`}
-                  >
-                    <span className="island-avatar" style={{ marginRight: 4 }} aria-hidden="true">
-                      {initialsForName(c.name)}
-                    </span>
-                    {c.name}
-                  </button>
-                );
-              })}
-              {INTENT_CHIPS.map((chip) => {
-                const active = selectedIntent === chip;
-                return (
-                  <button
-                    key={chip}
-                    type="button"
-                    className="notch-mention-opt"
-                    aria-pressed={active}
-                    onClick={() => {
-                      const next = active ? null : chip;
-                      setSelectedIntent(next);
-                      if (next && cmdQuery.trim() && !cmdQuery.trim().startsWith('@')) {
-                        setCmdQuery(formatChipHandoffPrompt(selectedCoworker.name, next, cmdQuery));
-                      }
-                      cmdInputRef.current?.focus();
-                    }}
-                    style={active ? { borderColor: 'var(--island-teal)' } : undefined}
-                    data-testid={`notch-intent-${chip.toLowerCase()}`}
-                  >
-                    {chip}
-                  </button>
-                );
-              })}
-              {notchPrefs.showClipboardChip && clipboardInfo && clipboardInfo.totalChars > 0 && (
+          return (
+          <div className="island-hub" data-testid="notch-hub">
+            <div className="island-hub-header">
+              <div className="island-cmd-row">
+                <input
+                  id="notch-handoff-input"
+                  ref={cmdInputRef}
+                  data-testid="notch-handoff-input"
+                  value={cmdQuery}
+                  onChange={(e) => setCmdQuery(e.target.value)}
+                  onKeyDown={onHubKeyDown}
+                  placeholder={`Jump or @${selectedCoworker.name} task… (Ctrl+Enter sends)`}
+                  aria-label="Sovereign Hub command and handoff input"
+                  style={{
+                    background: 'transparent',
+                    color: 'var(--island-text)',
+                    border: 'none',
+                    boxShadow: 'none',
+                  }}
+                />
                 <button
                   type="button"
-                  className="island-clipboard-chip"
-                  data-testid="notch-clipboard-chip"
-                  onClick={() => {
-                    const snippet = clipboardInfo.text.slice(0, 400);
-                    setCmdQuery(
-                      formatChipHandoffPrompt(selectedCoworker.name, selectedIntent ?? 'Summarize', snippet),
-                    );
-                    cmdInputRef.current?.focus();
-                  }}
+                  className="notch-btn notch-btn-primary"
+                  disabled={busy || !cmdQuery.trim()}
+                  onClick={() =>
+                    void launchPrompt(
+                      parseCoworkerHandoff(cmdQuery, contacts)
+                        ? cmdQuery
+                        : formatChipHandoffPrompt(selectedCoworker.name, selectedIntent ?? 'Ask', cmdQuery),
+                      selectedCoworker.id,
+                    )
+                  }
+                  data-testid="notch-hub-send"
+                  aria-label="Send to coworker"
                 >
-                  Clipboard · {clipboardInfo.totalChars} chars
+                  Send
                 </button>
-              )}
-            </div>
-
-            {mentionMatches.length > 0 && (
-              <div className="notch-mentions" role="listbox" aria-label="Coworker autocomplete">
-                {mentionMatches.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    role="option"
-                    aria-selected={false}
-                    className="notch-mention-opt"
-                    onClick={() =>
-                      setCmdQuery((prev) =>
-                        prev.replace(/(?:^|\s)@([A-Za-z0-9_ -]*)$/, (m, _g, offset) =>
-                          `${offset > 0 && m.startsWith(' ') ? ' ' : ''}@${c.name} `,
-                        ),
-                      )
-                    }
-                  >
-                    @{c.name}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  className="notch-btn notch-btn-quiet"
+                  onClick={closeOverlayMenus}
+                  aria-label="Close Hub (Esc)"
+                >
+                  Esc
+                </button>
               </div>
-            )}
 
-            {attachments.length > 0 && (
-              <div className="notch-attachments" aria-label="Attached files">
-                {attachments.map((a) => (
-                  <span key={a} className="notch-chip">
-                    {a}
+              {/* Coworker chips + INTENT_CHIPS + optional Clipboard chip (ZERO <select> dropdowns) */}
+              <div className="island-chips-row" role="group" aria-label="Coworker and intent chips">
+                {contacts.slice(0, 4).map((c) => {
+                  const selected = c.id === selectedCoworker.id;
+                  return (
                     <button
+                      key={c.id}
                       type="button"
-                      aria-label={`Remove ${a}`}
-                      onClick={() => setAttachments((p) => p.filter((x) => x !== a))}
+                      className="notch-mention-opt"
+                      aria-pressed={selected}
+                      onClick={() => setSelectedCoworkerId(c.id)}
+                      style={selected ? { borderColor: 'var(--island-teal)' } : undefined}
+                      data-testid={`notch-cw-chip-${c.id}`}
                     >
-                      ×
+                      <span className="island-avatar" style={{ marginRight: 4 }} aria-hidden="true">
+                        {initialsForName(c.name)}
+                      </span>
+                      {c.name}
                     </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            <div className="island-cmd-list" role="listbox" aria-label="Commands and quick jumps">
-              {pendingQuestion && (
-                <div className="island-section" data-testid="notch-hub-question">
-                  <div className="island-section-title">{pendingQuestion.coworkerName} asks</div>
-                  <div className="island-cmd-row">
-                    <input
-                      type="text"
-                      value={questionDraft}
-                      onChange={(e) => setQuestionDraft(e.target.value)}
-                      placeholder={pendingQuestion.question}
-                      aria-label="Reply to coworker question"
-                      style={{
-                        background: 'transparent',
-                        color: 'var(--island-text)',
-                        border: 'none',
-                        boxShadow: 'none',
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          void submitQuestionReply();
+                  );
+                })}
+                {INTENT_CHIPS.map((chip) => {
+                  const active = selectedIntent === chip;
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      className="notch-mention-opt"
+                      aria-pressed={active}
+                      onClick={() => {
+                        const next = active ? null : chip;
+                        setSelectedIntent(next);
+                        if (next && cmdQuery.trim() && !cmdQuery.trim().startsWith('@')) {
+                          setCmdQuery(formatChipHandoffPrompt(selectedCoworker.name, next, cmdQuery));
                         }
+                        cmdInputRef.current?.focus();
                       }}
-                    />
-                    <button
-                      type="button"
-                      className="notch-btn"
-                      disabled={busy || !questionDraft.trim()}
-                      onClick={() => void submitQuestionReply()}
+                      style={active ? { borderColor: 'var(--island-teal)' } : undefined}
+                      data-testid={`notch-intent-${chip.toLowerCase()}`}
                     >
-                      Reply
+                      {chip}
                     </button>
-                  </div>
+                  );
+                })}
+                {notchPrefs.showClipboardChip && clipboardInfo && clipboardInfo.totalChars > 0 && (
+                  <button
+                    type="button"
+                    className="island-clipboard-chip"
+                    data-testid="notch-clipboard-chip"
+                    onClick={() => {
+                      const snippet = clipboardInfo.text.slice(0, 400);
+                      setCmdQuery(
+                        formatChipHandoffPrompt(selectedCoworker.name, selectedIntent ?? 'Summarize', snippet),
+                      );
+                      cmdInputRef.current?.focus();
+                    }}
+                  >
+                    Clipboard · {clipboardInfo.totalChars} chars
+                  </button>
+                )}
+              </div>
+
+              {mentionMatches.length > 0 && (
+                <div className="notch-mentions" role="listbox" aria-label="Coworker autocomplete">
+                  {mentionMatches.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      role="option"
+                      aria-selected={false}
+                      className="notch-mention-opt"
+                      onClick={() =>
+                        setCmdQuery((prev) =>
+                          prev.replace(/(?:^|\s)@([A-Za-z0-9_ -]*)$/, (m, _g, offset) =>
+                            `${offset > 0 && m.startsWith(' ') ? ' ' : ''}@${c.name} `,
+                          ),
+                        )
+                      }
+                    >
+                      @{c.name}
+                    </button>
+                  ))}
                 </div>
               )}
 
-              {activeRuns.length > 0 && (
-                <div className="island-section">
-                  <div className="island-section-title">Active</div>
+              {attachments.length > 0 && (
+                <div className="notch-attachments" aria-label="Attached files">
+                  {attachments.map((a) => (
+                    <span key={a} className="notch-chip">
+                      {a}
+                      <button
+                        type="button"
+                        aria-label={`Remove ${a}`}
+                        onClick={() => setAttachments((p) => p.filter((x) => x !== a))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div
+              ref={hubScrollRef}
+              className="island-hub-scroll"
+              data-testid="notch-hub-scroll"
+              role="listbox"
+              aria-label="Hub sections and quick jumps"
+            >
+              {/* 1. Needs you */}
+              {showNeedsYou && (
+                <div className="island-section" data-testid="notch-section-needs-you">
+                  <div className="island-section-title">Needs you</div>
+                  {pending && (
+                    <div className="island-hub-item">
+                      <span className="island-label">{pending.summary}</span>
+                      <span className="island-trailing">
+                        <button
+                          type="button"
+                          className="notch-btn notch-btn-primary"
+                          disabled={busy}
+                          onClick={() => void decide(true)}
+                        >
+                          {strictEmail ? 'Send' : 'Allow'}
+                        </button>
+                        <button
+                          type="button"
+                          className="notch-btn"
+                          disabled={busy}
+                          onClick={() => void decide(false)}
+                        >
+                          {strictEmail ? 'Keep draft' : 'Deny'}
+                        </button>
+                      </span>
+                    </div>
+                  )}
+                  {pendingQuestion && (
+                    <div data-testid="notch-hub-question">
+                      <div className="island-sublabel" style={{ marginBottom: 4 }}>
+                        {pendingQuestion.coworkerName} asks: {pendingQuestion.question}
+                      </div>
+                      <div className="island-cmd-row">
+                        <input
+                          type="text"
+                          value={questionDraft}
+                          onChange={(e) => setQuestionDraft(e.target.value)}
+                          placeholder="Reply to coworker…"
+                          aria-label="Reply to coworker question"
+                          style={{
+                            background: 'transparent',
+                            color: 'var(--island-text)',
+                            border: 'none',
+                            boxShadow: 'none',
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void submitQuestionReply();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="notch-btn"
+                          disabled={busy || !questionDraft.trim()}
+                          onClick={() => void submitQuestionReply()}
+                        >
+                          Reply
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 2. Working */}
+              {showWorking && (
+                <div className="island-section" data-testid="notch-section-working">
+                  <div className="island-section-title">Working</div>
                   {activeRuns.slice(0, 3).map((r) => (
                     <div key={r.run_id} className="island-hub-item">
                       <span className="island-label">{stripMarkdownOneLine(r.summary ?? r.prompt, 54)}</span>
@@ -2189,56 +2336,103 @@ export const NotchWindow: React.FC = () => {
                 </div>
               )}
 
-              {!cmdQuery.trim() && smartSuggestions.length > 0 && (
-                <div className="island-section">
-                  <div className="island-section-title">Suggested</div>
+              {/* 3. Suggestions */}
+              {showSuggestions && (
+                <div className="island-section" data-testid="notch-section-suggestions">
+                  <div className="island-section-title">Suggestions</div>
                   <div className="island-suggestions">
-                    {smartSuggestions.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className="island-hub-item"
-                        onClick={() => {
-                          if (s.prompt) {
-                            void launchPrompt(s.prompt, selectedCoworker.id);
-                          } else if (s.targetView) {
-                            setHubOpen(false);
-                            void emitMainAction({ action: 'open-view', view: s.targetView });
-                          }
-                        }}
-                      >
-                        <span>{s.label}</span>
-                        <span className="island-sublabel">{s.actionLabel}</span>
-                      </button>
-                    ))}
+                    {smartSuggestions.map((s, sIdx) => {
+                      const hubIdx = suggestionsOffset + sIdx;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          role="option"
+                          data-hub-idx={hubIdx}
+                          aria-selected={hubIdx === activeIndex}
+                          className="island-hub-item"
+                          onMouseEnter={() => setActiveIndex(hubIdx)}
+                          onClick={() => {
+                            if (s.prompt) {
+                              void launchPrompt(s.prompt, selectedCoworker.id);
+                            } else if (s.targetView) {
+                              setHubOpen(false);
+                              void emitMainAction({ action: 'open-view', view: s.targetView });
+                            }
+                          }}
+                        >
+                          <span className="island-label">{s.label}</span>
+                          <span className="island-sublabel">{s.actionLabel}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
-              {visiblePalette.length > 0 && (
-                <div className="island-section">
+              {/* 4. Jump & Actions */}
+              {showJumpActions && (
+                <div className="island-section" data-testid="notch-section-jump-actions">
                   <div className="island-section-title">{cmdQuery.trim() ? 'Matches' : 'Jump & Actions'}</div>
-                  {visiblePalette.map((item, idx) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="option"
-                      aria-selected={idx === activeIndex}
-                      className="island-hub-item"
-                      onMouseEnter={() => setActiveIndex(idx)}
-                      onClick={() => item.run()}
-                    >
-                      <span className="island-label">{item.label}</span>
-                      {item.hint && <span className="island-sublabel">{item.hint}</span>}
-                    </button>
-                  ))}
+                  <div className="island-cmd-list">
+                    {visiblePalette.map((item, idx) => {
+                      const hubIdx = paletteOffset + idx;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="option"
+                          data-hub-idx={hubIdx}
+                          aria-selected={hubIdx === activeIndex}
+                          className="island-hub-item"
+                          onMouseEnter={() => setActiveIndex(hubIdx)}
+                          onClick={() => item.run()}
+                        >
+                          <span className="island-label">{item.label}</span>
+                          {item.hint && <span className="island-sublabel">{item.hint}</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 5. Recent */}
+              {showRecent && (
+                <div className="island-section" data-testid="notch-section-recent">
+                  <div className="island-section-title">Recent</div>
+                  {recentHubItems.map((rec, rIdx) => {
+                    const hubIdx = recentOffset + rIdx;
+                    return (
+                      <button
+                        key={rec.id}
+                        type="button"
+                        role="option"
+                        data-hub-idx={hubIdx}
+                        aria-selected={hubIdx === activeIndex}
+                        className="island-hub-item"
+                        onMouseEnter={() => setActiveIndex(hubIdx)}
+                        onClick={() => {
+                          setHubOpen(false);
+                          void emitMainAction({
+                            action: 'select-thread',
+                            threadId: rec.threadId,
+                            botId: rec.botId,
+                          });
+                        }}
+                      >
+                        <span className="island-label">{rec.label}</span>
+                        <span className="island-sublabel">{rec.hint}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
 
             {error && <div className="notch-error" role="alert">{error}</div>}
 
-            <div className="island-footer">
+            <div className="island-footer" data-testid="notch-hub-footer">
               <span className="island-leading" style={{ gap: 6 }}>
                 <span className={`notch-dot notch-dot--${netDot}`} aria-hidden="true" />
                 <span>
@@ -2250,7 +2444,8 @@ export const NotchWindow: React.FC = () => {
               <span className="island-sublabel">↑↓ · Enter · Tab · Esc</span>
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Context menu (Open app, Pause/Resume routines, Hide for 1h, Settings) */}

@@ -4,10 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   NOTCH_SIZES,
+  HUB_SECTION_ORDER,
   DONE_AUTO_COLLAPSE_MS,
   APPROVAL_TIMEOUT_MS,
   ROUTINE_COUNTDOWN_WINDOW_MS,
   RESTING_WINDOW_MARGIN,
+  hubTargetHeight,
+  visibleHubSections,
   resolveNotchState,
   shouldAutoCollapse,
   shouldPulseOnNeedsYou,
@@ -374,4 +377,30 @@ test('Addendum A: live token tail, smart suggestions (max 3), edge glow (>20s), 
   assert.equal(aprCalls.length, 0);
   assert.equal(next.pendingQuestion, null);
   assert.equal(next.pendingApproval?.id, 'apr_pending_1');
+
+  // Q2 Hub target height clamping across monitor work-area heights
+  assert.equal(hubTargetHeight(1080), 440);
+  assert.equal(hubTargetHeight(864), 440);
+  assert.equal(hubTargetHeight(720), 440);
+  assert.equal(hubTargetHeight(400), 376);
+  assert.equal(hubTargetHeight(260), 280);
+
+  // Q2 Hub exact section order (hiding empty sections)
+  assert.deepEqual(HUB_SECTION_ORDER, [
+    'needs-you',
+    'working',
+    'suggestions',
+    'jump-actions',
+    'recent',
+  ]);
+  assert.deepEqual(
+    visibleHubSections({
+      'needs-you': false,
+      working: true,
+      suggestions: false,
+      'jump-actions': true,
+      recent: true,
+    }),
+    ['working', 'jump-actions', 'recent'],
+  );
 });
