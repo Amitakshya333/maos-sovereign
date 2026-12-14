@@ -1,18 +1,20 @@
 # Code Workspace v2 Acceptance Report
 
 - **Worktree:** `C:\maos-sovereign-wt\code-v2`
-- **Branch:** `feat/code-workspace-v2`
+- **Branch:** `feat/code-workspace-v2` (rebased cleanly onto `main` `917f6b4`)
 - **Harness:** [verify-code-v2.mjs](file:///C:/maos-sovereign-wt/code-v2/scripts/verify-code-v2.mjs) (zero npm deps, Node `24.11.0`, headless Microsoft Edge CDP against built `web-gui/dist` + mocked `/api/code/*`, `/api/approvals/*`, and `/api/models` SSE endpoints)
 
 ## 1. Automated Gate Summary
 
 | Gate | Command | Result | Observed Details |
 |---|---|---|---|
-| Production build & lazy split | `npm --prefix C:\maos-sovereign-wt\code-v2\web-gui run build` | PASS (`0`) | `130 modules transformed`, built in `4.90s`; lazy `CodeEditor-DnVLTyTZ.js` `334.66 kB` (`gzip: 108.42 kB`), `CodeEditor-CjBTpfoE.css` `4.41 kB`; main `index-Ci29RXwm.js` `742.78 kB` (`gzip: 208.95 kB`) |
-| Unit tests | `node --test C:\maos-sovereign-wt\code-v2\web-gui\src\code\editorModel.test.mjs C:\maos-sovereign-wt\code-v2\web-gui\src\code\codeWorkspaceModel.test.mjs` | PASS (`0`) | `10/10` passed (`0` failed, `0` skipped, `240.31ms`) |
+| Production build & lazy split | `npm --prefix C:\maos-sovereign-wt\code-v2\web-gui run build` | PASS (`0`) | `131 modules transformed`, built in `2.90s`; lazy `CodeEditor-DvdYX9O5.js` `334.66 kB` (`gzip: 108.42 kB`), `CodeEditor-CjBTpfoE.css` `4.41 kB`; main `index-DMTwwIbP.js` `784.21 kB` (`gzip: 220.86 kB`) |
+| Unit tests (combined Code + Notch) | `node --test C:\maos-sovereign-wt\code-v2\web-gui\src\code\editorModel.test.mjs C:\maos-sovereign-wt\code-v2\web-gui\src\code\codeWorkspaceModel.test.mjs C:\maos-sovereign-wt\code-v2\web-gui\src\ring\notchModel.test.mjs C:\maos-sovereign-wt\code-v2\web-gui\src\components\commandPaletteData.test.mjs` | PASS (`0`) | `23/23` passed (`0` failed, `0` skipped, `189.76ms`) |
+| Workspace + desktop Clippy | `cargo clippy --workspace` & `cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings` (`-j 2 --offline --locked`) | PASS (`0`) | Zero warnings across all crates and Tauri targets (`Cargo.toml` / `Cargo.lock` untouched) |
+| Backend & desktop Rust tests | `cargo test --manifest-path desktop/src-tauri/Cargo.toml` + `sovereign-agent --lib` + `code_api_tests` + `code_redteam` | PASS (`0`) | `48/48` desktop, `50/50` `sovereign-agent`, `17/17` `code_api_tests`, `7/7` `code_redteam` |
 | Industry-word scan | `powershell -NoProfile -ExecutionPolicy Bypass -File C:\maos-sovereign-wt\code-v2\scripts\check-industry-words.ps1` | PASS (`0`) | Clean across `crates, bots, recipes, web-gui/src, desktop/src-tauri/src, connectors` |
-| Zero hard-coded `#hex` check | `rg -n '#[0-9a-fA-F]{3,8}\b' C:\maos-sovereign-wt\code-v2\web-gui\src\code\code.css` | PASS (`1` exit = `0` matches) | `0` hex color literals in `code.css` |
-| E2E, Perf & Visual CDP | `node C:\maos-sovereign-wt\code-v2\scripts\verify-code-v2.mjs` | PASS (`0`) | `11/11` E2E/Perf assertions passed, `16` screenshots captured, `0` console errors |
+| Zero hard-coded `#hex` check | `rg -n '#[0-9a-fA-F]{3,8}\b' C:\maos-sovereign-wt\code-v2\web-gui\src\code\` | PASS (`1` exit = `0` matches) | `0` hex color literals in `web-gui/src/code/` |
+| E2E, Perf & Visual CDP | `node C:\maos-sovereign-wt\code-v2\scripts\verify-code-v2.mjs` | PASS (`0`) | `11/11` E2E/Perf assertions passed, `16` IDE screenshots + `2` native picker screenshots captured, `0` console errors |
 
 ## 2. E2E Acceptance Checks (`verify-code-v2.mjs`)
 
@@ -29,18 +31,19 @@
 
 | Metric | Observed | Threshold | Result |
 |---|---|---|---|
-| Switch side panel: Search | `4.8 ms` | `< 50 ms` | PASS |
-| Switch side panel: History | `5.8 ms` | `< 50 ms` | PASS |
-| Switch side panel: Explorer | `3.5 ms` | `< 50 ms` | PASS |
-| Switch bottom panel: Problems | `4.1 ms` | `< 50 ms` | PASS |
-| Open `2,050`-line file (`src/big_file.rs`) | `58.5 ms` | `< 300 ms` | PASS |
+| Switch side panel: Search | `4.2 ms` | `< 50 ms` | PASS |
+| Switch side panel: History | `6.1 ms` | `< 50 ms` | PASS |
+| Switch side panel: Explorer | `5.1 ms` | `< 50 ms` | PASS |
+| Switch bottom panel: Problems | `6.6 ms` | `< 50 ms` | PASS |
+| Open `2,050`-line file (`src/big_file.rs`) | `40.4 ms` | `< 300 ms` | PASS |
 | Layout shift on `Ctrl+B` / `Ctrl+J` toggles | `CLS = 0` (`0 px` chrome shift) | `0` | PASS |
 | Browser console/page errors | `0` | `0` | PASS |
 
 ## 4. Screenshots Captured (`docs/qa/code-v2/shots/`)
 
-All 16 screenshots captured at `1920x1080` and `1366x768` in both `dark` and `light` themes:
+All 16 IDE screenshots captured at `1920x1080` and `1366x768` in both `dark` and `light` themes plus both modern Windows 11 `IFileOpenDialog` pickers:
 - No folder empty state: `empty-no-folder.{dark,light}.{1920x1080,1366x768}.png`
 - Folder open, no file / agent empty starter prompts: `empty-folder-no-file.{dark,light}.{1920x1080,1366x768}.png`
 - Bottom terminal open (`cargo --version`): `terminal-open.{dark,light}.{1920x1080,1366x768}.png`
 - Active session with inline diff (`CodeDiffView`) & parsed Problem: `active-diff.{dark,light}.{1920x1080,1366x768}.png`
+- Modern `IFileOpenDialog` pickers (`960×600`, STA C# COM interop): `picker-folder-modern.png` (`Select Folder` via `FOS_PICKFOLDERS`), `picker-file-modern.png` (`Open` file dialog)
