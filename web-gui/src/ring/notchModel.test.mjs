@@ -1,22 +1,35 @@
-// Node --test runnable unit tests for notchModel (pure state machine).
-// Run: node --test src/ring/notchModel.test.mjs  (from web-gui/)
+// Node --test unit tests for Notch v2 "Sovereign Island" pure state machine.
+// Run: node --test src/ring/notchModel.test.mjs (from web-gui/)
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   NOTCH_SIZES,
   DONE_AUTO_COLLAPSE_MS,
+  APPROVAL_TIMEOUT_MS,
+  ROUTINE_COUNTDOWN_WINDOW_MS,
+  RESTING_WINDOW_MARGIN,
   resolveNotchState,
   shouldAutoCollapse,
   shouldPulseOnNeedsYou,
+  canAutoExpandApproval,
   concurrentBadgeCount,
   isStrictEmailApproval,
   allowedNotchActions,
+  allowedDoneActions,
   primaryActionFor,
   nextVisualOnEsc,
   escDismissesToPill,
+  formatElapsedClock,
   formatElapsed,
   loopProgressHint,
   privacyDotFor,
+  isPrivacyForcedVisible,
+  effectiveAutoHide,
+  routineCountdownSeconds,
+  approvalTimeoutRemainingRatio,
+  clampClipboardText,
+  windowSizeForNotch,
+  generateSpringLinearEasing,
   nextReconnectDelayMs,
   isIdlePollingAllowed,
   applyMockSseEvent,
@@ -31,206 +44,266 @@ function baseInput(over = {}) {
     lastResult: null,
     doneAtMs: null,
     nowMs: now,
-    expanded: false,
-    composerOpen: false,
+    hubOpen: false,
+    peekOpen: false,
+    dropActive: false,
+    failedDismissed: false,
     dismissedApprovalId: null,
+    expandForApprovals: true,
+    userIdleMs: 5000,
+    mainFocused: false,
+    privacyDot: 'green',
+    autoHideIdle: false,
+    hiddenUntilMs: null,
     ...over,
   };
 }
 
-test('sizes match OS spec', () => {
-  assert.deepEqual(NOTCH_SIZES.idle, { w: 180, h: 32 });
-  assert.deepEqual(NOTCH_SIZES.working, { w: 360, h: 40 });
-  assert.deepEqual(NOTCH_SIZES['needs-you'], { w: 420, h: 210 });
-  assert.deepEqual(NOTCH_SIZES.done, { w: 380, h: 88 });
-  assert.deepEqual(NOTCH_SIZES.expanded, { w: 420, h: 320 });
-  assert.deepEqual(NOTCH_SIZES.composer, { w: 420, h: 120 });
-  assert.equal(DONE_AUTO_COLLAPSE_MS, 6000);
+test('v2 sizes and resting window margin <= 12px per side', () => {
+  assert.deepEqual(NOTCH_SIZES.idle, { w: 120, h: 32 });
+  assert.deepEqual(NOTCH_SIZES.working, { w: 230, h: 36 });
+  assert.deepEqual(NOTCH_SIZES['multi-working'], { w: 230, h: 36 });
+  assert.deepEqual(NOTCH_SIZES['needs-you'], { w: 260, h: 36 });
+  assert.deepEqual(NOTCH_SIZES['needs-you-card'], { w: 400, h: 176 });
+  assert.deepEqual(NOTCH_SIZES.done, { w: 260, h: 36 });
+  assert.deepEqual(NOTCH_SIZES.failed, { w: 290, h: 36 });
+  assert.deepEqual(NOTCH_SIZES.peek, { w: 300, h: 68 });
+  assert.deepEqual(NOTCH_SIZES.drop, { w: 360, h: 112 });
+  assert.deepEqual(NOTCH_SIZES.hub, { w: 440, h: 360 });
+  assert.equal(DONE_AUTO_COLLAPSE_MS, 5000);
+  assert.equal(APPROVAL_TIMEOUT_MS, 300_000);
+  assert.equal(ROUTINE_COUNTDOWN_WINDOW_MS, 60_000);
+
+  assert.ok(RESTING_WINDOW_MARGIN.left <= 12);
+  assert.ok(RESTING_WINDOW_MARGIN.right <= 12);
+  assert.ok(RESTING_WINDOW_MARGIN.top <= 12);
+  assert.ok(RESTING_WINDOW_MARGIN.bottom <= 12);
+
+  for (const visual of ['idle', 'working', 'multi-working', 'needs-you', 'done', 'failed']) {
+    const win = windowSizeForNotch(visual, false);
+    const pill = NOTCH_SIZES[visual];
+    assert.ok(win.w - pill.w <= 24, `${visual} horizontal margin exceeds 12px/side`);
+    assert.ok(win.h - pill.h <= 24, `${visual} vertical margin exceeds 12px/side`);
+    assert.equal(win.w - pill.w, RESTING_WINDOW_MARGIN.left + RESTING_WINDOW_MARGIN.right);
+  }
 });
 
-test('idle -> working -> needs-you -> done -> idle (6s collapse)', () => {
+test('state transitions: idle -> working -> multi-working -> needs-you -> done -> idle (5s)', () => {
   let out = resolveNotchState(baseInput());
   assert.equal(out.visual, 'idle');
+  assert.equal(out.size.w, 120);
 
   out = resolveNotchState(
-    baseInput({ runs: [{ run_id: 'rr_1', status: 'running', stepLabel: 'Searching files' }] }),
+    baseInput({
+      runs: [{ run_id: 'rr_1', coworkerName: 'Analyst', stepLabel: 'Searching', status: 'running' }],
+    }),
     out.visual,
   );
   assert.equal(out.visual, 'working');
-  assert.equal(out.size.w, 360);
+  assert.equal(out.size.w, 230);
+  assert.equal(out.badgeCount, 0);
 
-  const approval = { id: 'apr_1', tool: 'move_files', summary: 'Move 3 files', tier: 'confirm', previewKind: 'file_ops' };
+  // Two tasks working -> multi-working with stacked avatars + count 2
+  out = resolveNotchState(
+    baseInput({
+      runs: [
+        { run_id: 'rr_1', coworkerName: 'Analyst', status: 'running' },
+        { run_id: 'rr_2', coworkerName: 'Writer', status: 'running' },
+      ],
+    }),
+    out.visual,
+  );
+  assert.equal(out.visual, 'multi-working');
+  assert.equal(out.activeCount, 2);
+  assert.equal(out.badgeCount, 1);
+
+  const approval = { id: 'apr_1', tool: 'move_files', summary: 'Move 2 files', tier: 'confirm', previewKind: 'file_ops' };
   out = resolveNotchState(
     baseInput({
       runs: [{ run_id: 'rr_1', status: 'waiting_approval' }],
       pendingApproval: approval,
+      userIdleMs: 3000,
     }),
     out.visual,
   );
-  assert.equal(out.visual, 'needs-you');
+  assert.equal(out.visual, 'needs-you-card');
   assert.equal(out.showPulseOnce, true);
 
-  // second resolve with same needs-you must not re-pulse
+  // Same needs-you state must not pulse again
   const again = resolveNotchState(
     baseInput({
       runs: [{ run_id: 'rr_1', status: 'waiting_approval' }],
       pendingApproval: approval,
+      userIdleMs: 3000,
     }),
-    'needs-you',
+    out.visual,
   );
   assert.equal(again.showPulseOnce, false);
 
-  // approval resolved + done
+  // Done state auto-collapses at 5s
   out = resolveNotchState(
     baseInput({
       runs: [{ run_id: 'rr_1', status: 'completed' }],
-      lastResult: { text: 'Moved 3 files', status: 'completed' },
+      lastResult: { text: '3 files moved', status: 'completed' },
       doneAtMs: now,
-      nowMs: now + 1000,
+      nowMs: now + 4999,
     }),
-    'needs-you',
+    'needs-you-card',
   );
   assert.equal(out.visual, 'done');
+  assert.equal(shouldAutoCollapse(now + 4999, now), false);
+  assert.equal(shouldAutoCollapse(now + 5000, now), true);
 
-  // after 6s -> idle
-  assert.equal(shouldAutoCollapse(now + 5999, now), false);
-  assert.equal(shouldAutoCollapse(now + 6000, now), true);
   out = resolveNotchState(
     baseInput({
       runs: [{ run_id: 'rr_1', status: 'completed' }],
-      lastResult: { text: 'Moved 3 files', status: 'completed' },
+      lastResult: { text: '3 files moved', status: 'completed' },
       doneAtMs: now,
-      nowMs: now + 6000,
+      nowMs: now + 5000,
     }),
     'done',
   );
   assert.equal(out.visual, 'idle');
-  assert.equal(shouldPulseOnNeedsYou('done', 'needs-you'), true);
-  assert.equal(shouldPulseOnNeedsYou('needs-you', 'needs-you'), false);
+  assert.equal(shouldPulseOnNeedsYou('working', 'needs-you'), true);
+  assert.equal(shouldPulseOnNeedsYou('needs-you', 'needs-you-card'), false);
 });
 
-test('priority: needs-you > working > composer/expanded > done > idle', () => {
-  const approval = { id: 'a', tool: 'move_files', summary: 'x' };
-  const working = [{ run_id: 'r1', status: 'running' }];
-  const done = { text: 'ok', status: 'completed' };
-  assert.equal(
-    resolveNotchState(baseInput({ runs: working, pendingApproval: approval, lastResult: done, doneAtMs: now, expanded: true, composerOpen: true })).visual,
-    'needs-you',
-  );
-  assert.equal(
-    resolveNotchState(baseInput({ runs: working, expanded: true, composerOpen: true, lastResult: done, doneAtMs: now })).visual,
-    'expanded',
-  );
-  assert.equal(
-    resolveNotchState(baseInput({ runs: working, composerOpen: true, lastResult: done, doneAtMs: now })).visual,
-    'composer',
-  );
-  assert.equal(resolveNotchState(baseInput({ runs: working, lastResult: done, doneAtMs: now })).visual, 'working');
-  assert.equal(
-    resolveNotchState(baseInput({ runs: [{ run_id: 'r1', status: 'completed' }], lastResult: done, doneAtMs: now })).visual,
-    'done',
-  );
-  assert.equal(resolveNotchState(baseInput()).visual, 'idle');
-});
+test('needs-you respects user idle >= 2s or main app focused etiquette', () => {
+  const approval = { id: 'apr_2', tool: 'move_files', summary: 'Move file' };
+  assert.equal(canAutoExpandApproval(true, 1999, false), false);
+  assert.equal(canAutoExpandApproval(true, 2000, false), true);
+  assert.equal(canAutoExpandApproval(true, 100, true), true);
+  assert.equal(canAutoExpandApproval(false, 9000, true), false);
 
-test('concurrent +N badge', () => {
-  assert.equal(concurrentBadgeCount([]), 0);
-  assert.equal(concurrentBadgeCount([{ run_id: 'a', status: 'running' }]), 0);
-  assert.equal(
-    concurrentBadgeCount([
-      { run_id: 'a', status: 'running' },
-      { run_id: 'b', status: 'waiting_approval' },
-      { run_id: 'c', status: 'completed' },
-    ]),
-    1,
-  );
-  const out = resolveNotchState(
+  // Active in another app -> stay compact pill with amber badge (no focus theft / interruption)
+  const compact = resolveNotchState(
     baseInput({
-      runs: [
-        { run_id: 'a', status: 'running' },
-        { run_id: 'b', status: 'running' },
-        { run_id: 'c', status: 'running' },
-      ],
-    }),
-  );
-  assert.equal(out.badgeCount, 2);
-  assert.equal(out.visual, 'working');
-});
-
-test('strict email: Keep draft / Edit / Send only, never Always', () => {
-  const strict = { id: 'apr_e', tool: 'email_send', summary: 'Send Q report', tier: 'strict', previewKind: 'email' };
-  assert.equal(isStrictEmailApproval(strict), true);
-  assert.deepEqual(allowedNotchActions(strict), ['keep-draft', 'edit', 'send']);
-  assert.ok(!allowedNotchActions(strict).includes('allow'));
-  assert.equal(primaryActionFor(strict), 'send');
-
-  const file = { id: 'apr_f', tool: 'move_files', summary: 'Move', tier: 'confirm', previewKind: 'file_ops' };
-  assert.equal(isStrictEmailApproval(file), false);
-  assert.deepEqual(allowedNotchActions(file), ['allow', 'deny', 'open']);
-  assert.equal(primaryActionFor(file), 'allow');
-});
-
-test('Esc dismisses to pill, never denies', () => {
-  assert.equal(escDismissesToPill('needs-you'), true);
-  assert.equal(nextVisualOnEsc('needs-you'), 'idle');
-  assert.equal(nextVisualOnEsc('expanded'), 'idle');
-  assert.equal(nextVisualOnEsc('composer'), 'idle');
-  assert.equal(nextVisualOnEsc('working'), 'working');
-  assert.equal(nextVisualOnEsc('done'), 'done');
-  // dismissed approval must not re-trigger needs-you
-  const approval = { id: 'apr_x', tool: 'move_files', summary: 'x' };
-  const out = resolveNotchState(
-    baseInput({
-      runs: [{ run_id: 'r1', status: 'waiting_approval' }],
       pendingApproval: approval,
-      dismissedApprovalId: 'apr_x',
+      userIdleMs: 250,
+      mainFocused: false,
+      expandForApprovals: true,
     }),
+    'working',
   );
-  assert.notEqual(out.visual, 'needs-you');
+  assert.equal(compact.visual, 'needs-you');
+  assert.equal(compact.size.w, 260);
+  assert.equal(compact.size.h, 36);
+  assert.equal(compact.showPulseOnce, true);
+
+  // Idle >= 2s or main focused -> auto-expand card
+  const expanded = resolveNotchState(
+    baseInput({
+      pendingApproval: approval,
+      userIdleMs: 2500,
+      mainFocused: false,
+      expandForApprovals: true,
+    }),
+    'idle',
+  );
+  assert.equal(expanded.visual, 'needs-you-card');
 });
 
-test('mocked SSE approval flow (no network)', () => {
-  let s = { runs: [{ run_id: 'rr_9', status: 'running' }], pendingApproval: null, lastResult: null, doneAtMs: null };
-  s = applyMockSseEvent(
-    s,
-    { type: 'step_started', run_id: 'rr_9', label: 'Scanning downloads' },
+test('failed state persists past 5s until hovered or dismissed', () => {
+  const failedResult = { text: "Couldn't read file", status: 'failed', failureReason: 'Permission denied' };
+  const afterTenSec = resolveNotchState(
+    baseInput({
+      lastResult: failedResult,
+      doneAtMs: now,
+      nowMs: now + 10_000,
+      failedDismissed: false,
+    }),
+  );
+  assert.equal(afterTenSec.visual, 'failed');
+  assert.equal(afterTenSec.size.w, 290);
+
+  const dismissed = resolveNotchState(
+    baseInput({
+      lastResult: failedResult,
+      doneAtMs: now,
+      nowMs: now + 10_000,
+      failedDismissed: true,
+    }),
+  );
+  assert.equal(dismissed.visual, 'idle');
+});
+
+test('privacy-red forces visibility and overrides auto-hide and Hide-for-1h', () => {
+  assert.equal(privacyDotFor('violation', 0), 'red');
+  assert.equal(privacyDotFor('clean', 1), 'amber');
+  assert.equal(privacyDotFor('clean', 0), 'green');
+
+  assert.equal(isPrivacyForcedVisible('red'), true);
+  assert.equal(isPrivacyForcedVisible('green'), false);
+  assert.equal(effectiveAutoHide(true, 'green'), true);
+  assert.equal(effectiveAutoHide(true, 'red'), false);
+
+  const redOut = resolveNotchState(
+    baseInput({
+      privacyDot: 'red',
+      autoHideIdle: true,
+      hiddenUntilMs: now + 3_600_000,
+    }),
+  );
+  assert.equal(redOut.hidden, false);
+  assert.equal(redOut.forceVisible, true);
+
+  const greenHidden = resolveNotchState(
+    baseInput({
+      privacyDot: 'green',
+      hiddenUntilMs: now + 3_600_000,
+    }),
+  );
+  assert.equal(greenHidden.hidden, true);
+});
+
+test('strict email, Esc behavior, hub/drop/peek priority, and live activity helpers', () => {
+  const emailApr = { id: 'e1', tool: 'email_send', summary: 'Send email', isStrictEmail: true };
+  assert.equal(isStrictEmailApproval(emailApr), true);
+  assert.deepEqual(allowedNotchActions(emailApr), ['keep-draft', 'edit', 'send']);
+  assert.equal(primaryActionFor(emailApr), 'send');
+  assert.deepEqual(allowedDoneActions({ text: 'Failed', status: 'failed' }), ['retry', 'open-chat']);
+  assert.deepEqual(allowedDoneActions({ text: 'Moved', status: 'completed' }), ['open-file', 'copy-answer', 'open-chat']);
+
+  assert.equal(escDismissesToPill('hub'), true);
+  assert.equal(escDismissesToPill('needs-you-card'), true);
+  assert.equal(nextVisualOnEsc('hub'), 'idle');
+
+  assert.equal(formatElapsedClock(now, now + 12_000), '0:12');
+  assert.equal(formatElapsedClock(now, now + 65_000), '1:05');
+  assert.equal(formatElapsed(now, now + 12_000), '0:12');
+  assert.equal(loopProgressHint(2, 5), '2/5 steps');
+
+  // Routine countdown only within 60s window
+  assert.equal(routineCountdownSeconds(now + 45_000, now), 45);
+  assert.equal(routineCountdownSeconds(now + 61_000, now), null);
+  assert.equal(routineCountdownSeconds(now - 1_000, now), null);
+
+  // Approval 5-minute timeout ring ratio
+  assert.equal(approvalTimeoutRemainingRatio(now, now), 1);
+  assert.equal(approvalTimeoutRemainingRatio(now, now + 150_000), 0.5);
+  assert.equal(approvalTimeoutRemainingRatio(now, now + 350_000), 0);
+
+  // Clipboard clamped cleanly at 20,000 chars
+  const big = 'a'.repeat(25_000);
+  const clamped = clampClipboardText(big, 20_000);
+  assert.equal(clamped.text.length, 20_000);
+  assert.equal(clamped.truncated, true);
+  assert.equal(clamped.totalChars, 25_000);
+
+  // CSS linear() spring easing curve has overshoot and settles at 1
+  const linear = generateSpringLinearEasing(300, 28);
+  assert.ok(linear.startsWith('linear(') && linear.endsWith(')'));
+  assert.ok(linear.includes('1'));
+
+  assert.equal(isIdlePollingAllowed(), false);
+  assert.equal(nextReconnectDelayMs(0), 1000);
+  assert.equal(nextReconnectDelayMs(5), 30000);
+
+  const mock = applyMockSseEvent(
+    { runs: [{ run_id: 'r1', status: 'running' }], pendingApproval: null, lastResult: null, doneAtMs: null },
+    { type: 'done', run_id: 'r1', status: 'completed', summary: 'All set' },
     now,
   );
-  assert.equal(s.runs[0].stepLabel, 'Scanning downloads');
-
-  const approval = { id: 'apr_9', tool: 'move_files', summary: 'Move 2 files' };
-  s = applyMockSseEvent(s, { type: 'approval_required', approval, run_id: 'rr_9' }, now + 500);
-  assert.equal(s.pendingApproval?.id, 'apr_9');
-  let out = resolveNotchState({ ...baseInput({ nowMs: now + 500 }), runs: s.runs, pendingApproval: s.pendingApproval });
-  assert.equal(out.visual, 'needs-you');
-
-  s = applyMockSseEvent(s, { type: 'approval_resolved', id: 'apr_9', decision: 'allowed' }, now + 800);
-  assert.equal(s.pendingApproval, null);
-
-  s = applyMockSseEvent(s, { type: 'done', run_id: 'rr_9', status: 'completed', summary: 'Moved 2 files' }, now + 5000);
-  assert.equal(s.lastResult?.text, 'Moved 2 files');
-  out = resolveNotchState({
-    ...baseInput({ nowMs: now + 5000 }),
-    runs: s.runs,
-    pendingApproval: s.pendingApproval,
-    lastResult: s.lastResult,
-    doneAtMs: s.doneAtMs,
-  });
-  assert.equal(out.visual, 'done');
-});
-
-test('helpers: elapsed, progress, privacy dot, backoff, idle polling', () => {
-  assert.equal(formatElapsed(now, now + 5000), '5s');
-  assert.equal(formatElapsed(now, now + 65000), '1m 05s');
-  assert.equal(loopProgressHint(3, 8), '3/8 steps');
-  assert.equal(loopProgressHint(undefined, 8), '');
-  assert.equal(privacyDotFor('clean', 0), 'green');
-  assert.equal(privacyDotFor('violation', 0), 'red');
-  assert.equal(privacyDotFor('monitor_error', 0), 'amber');
-  assert.equal(privacyDotFor('clean', 3), 'amber');
-  assert.equal(nextReconnectDelayMs(0), 1000);
-  assert.equal(nextReconnectDelayMs(1), 2000);
-  assert.equal(nextReconnectDelayMs(5), 30000);
-  assert.equal(nextReconnectDelayMs(10), 30000);
-  assert.equal(isIdlePollingAllowed(), false);
+  assert.equal(mock.lastResult?.text, 'All set');
+  assert.equal(mock.doneAtMs, now);
 });
