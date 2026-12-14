@@ -465,12 +465,17 @@ export const COMPOSER_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
 export function matchSlashCommands(query: string): ComposerSlashCommand[] {
   const clean = query.trim().replace(/^\//, '').toLowerCase();
   if (!clean) return [...COMPOSER_SLASH_COMMANDS];
-  return COMPOSER_SLASH_COMMANDS.filter(
-    (cmd) =>
-      cmd.id.startsWith(clean) ||
-      cmd.command.slice(1).includes(clean) ||
-      cmd.description.toLowerCase().includes(clean),
-  );
+  const score = (cmd: ComposerSlashCommand): number => {
+    if (cmd.id === clean) return 4;
+    if (cmd.id.startsWith(clean)) return 3;
+    if (cmd.command.slice(1).includes(clean)) return 2;
+    if (cmd.description.toLowerCase().includes(clean)) return 1;
+    return 0;
+  };
+  return COMPOSER_SLASH_COMMANDS.map((cmd, idx) => ({ cmd, idx, s: score(cmd) }))
+    .filter((entry) => entry.s > 0)
+    .sort((a, b) => (b.s !== a.s ? b.s - a.s : a.idx - b.idx))
+    .map((entry) => entry.cmd);
 }
 
 export function parseLeadingSlashCommand(

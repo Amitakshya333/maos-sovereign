@@ -115,6 +115,9 @@ test('/command detection, filtering, parsing, and disabled composer reasons', ()
   const matched = matchSlashCommands('ex');
   assert.equal(matched[0].id, 'explain');
 
+  const clearMatched = matchSlashCommands('cl');
+  assert.equal(clearMatched[0].id, 'clear');
+
   const parsed = parseLeadingSlashCommand('/run cargo test --offline');
   assert.equal(parsed?.command.id, 'run');
   assert.equal(parsed?.rest, 'cargo test --offline');
