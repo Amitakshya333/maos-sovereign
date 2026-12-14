@@ -8,6 +8,7 @@ import { CheckIcon } from '../components/icons';
 import { useTheme } from '../components/ThemeContext';
 import { useSession } from '../api/sessionStore';
 import { useDisplayPrefs, useNotchPrefs } from './displayPrefs';
+import { NOTCH_SIZES, hubTargetHeight } from './notchModel';
 import {
   confirmDiscoveryDomain,
   getDiscoveryStatus,
@@ -102,6 +103,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const { theme, setTheme } = useTheme();
   const [prefs, setPrefs] = useDisplayPrefs();
   const [notch, setNotch] = useNotchPrefs();
+  const hubHeight = hubTargetHeight(
+    typeof window !== 'undefined' ? window.screen?.availHeight || 864 : 864,
+  );
+  const hubSizeLabel = `${NOTCH_SIZES.hub.w}×${hubHeight}`;
   const { refreshModels } = useSession();
 
   const [orgName, setOrgName] = useState(() => window.localStorage.getItem('maos:org:name') || 'Local Workspace');
@@ -522,12 +527,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="cw-settings-cards">
               {renderSettingRow(
                 'Floating status pill',
-                'Top-center Sovereign Island pill (120×32 idle) and Hub (440×360) appear cleanly when working, waiting on you, or summoned.',
+                `Top-center Sovereign Island pill (120×32 idle) and Hub (${hubSizeLabel}) appear cleanly when working, waiting on you, or summoned.`,
                 <span className="cw-inbox-badge">Auto</span>,
               )}
               {renderSettingRow(
                 'OS notch overlay',
-                'Desktop Sovereign Island pill (Idle 120×32, Hub 440×360). Persists via display prefs and updates Tauri notch_set_config.',
+                `Desktop Sovereign Island pill (Idle 120×32, Hub ${hubSizeLabel}). Persists via display prefs and updates Tauri notch_set_config.`,
                 <label className="cw-settings-toggle">
                   <input
                     type="checkbox"
@@ -553,7 +558,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
               {renderSettingRow(
                 'Notch hotkey',
-                'Global keyboard shortcut to summon or dismiss the 440×360 Hub.',
+                `Global keyboard shortcut to summon or dismiss the ${hubSizeLabel} Hub.`,
                 <input
                   type="text"
                   className="input"
@@ -609,7 +614,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
               {renderSettingRow(
                 'Show clipboard chip',
-                'Offer a one-click clipboard summary chip inside the 440×360 Hub when opened.',
+                `Offer a one-click clipboard summary chip inside the ${hubSizeLabel} Hub when opened.`,
                 <label className="cw-settings-toggle">
                   <input
                     type="checkbox"
@@ -639,7 +644,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   className="cw-btn"
-                  onClick={() => window.open('#/notch', '_blank', 'width=440,height=360')}
+                  data-testid="settings-preview-notch"
+                  onClick={() => window.open('#/notch', '_blank', `width=${NOTCH_SIZES.hub.w},height=${hubHeight}`)}
                 >
                   Preview notch
                 </button>,

@@ -486,7 +486,14 @@
   background: var(--island-surface);
 }
 
-.island-cmd-row input {
+.island-cmd-row:focus-within {
+  outline: 2px solid var(--island-focus);
+  outline-offset: 2px;
+}
+
+.island-cmd-row input,
+.island-shell .island-cmd-row input:focus,
+.island-shell .island-cmd-row input:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   border: none;

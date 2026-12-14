@@ -156,6 +156,49 @@ const server = http.createServer(async (req, res) => {
       }),
     );
   }
+  if (p === '/api/ring/config') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(
+      JSON.stringify({
+        agents: [
+          { id: 'lead', name: 'Ring Lead', description: 'Front desk', avatar_color: 'teal', avatar_glyph: 'monogram' },
+          { id: 'analyst', name: 'Analyst', description: 'Analyses tables', avatar_color: 'indigo', avatar_glyph: 'analyst' },
+        ],
+      }),
+    );
+  }
+  if (p === '/api/models') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(
+      JSON.stringify({
+        models: [
+          { id: 'qwen2.5-7b-instruct', role: 'reasoning', has_mmproj: false, resident: true, size_bytes: null },
+        ],
+      }),
+    );
+  }
+  if (p === '/api/inbox/brief') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(
+      JSON.stringify({
+        date: '2026-12-14',
+        llm_used: false,
+        sections: [{ title: 'Highlights', bullets: [{ text: 'No open blockers.' }] }],
+      }),
+    );
+  }
+  if (p === '/api/discovery/status') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ status: 'idle', domain: null }));
+  }
+  if (p === '/api/vault/sources') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ sources: [] }));
+  }
+  if (p === '/api/audit') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ events: [] }));
+  }
   if (p === '/api/ring/routines') {
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ routines: scenario.routines }));
@@ -637,6 +680,29 @@ const hubScrollAfterArrowDown = await evalJs(`(() => {
 assert.ok(hubScrollAfterArrowDown.scrollTopAfter > hubLayoutCheck.scrollTopBefore, 'ArrowDown did not scroll [data-testid="notch-hub-scroll"]');
 assert.equal(hubScrollAfterArrowDown.selectedVisible, true, 'ArrowDown target row not scrolled cleanly into view');
 
+// R3-P7-01: Single focus ring on .island-cmd-row only (zero inner outline on input)
+await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: 8, windowsVirtualKeyCode: 9 });
+await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', modifiers: 8, windowsVirtualKeyCode: 9 });
+await evalJs(`document.querySelector('[data-testid="notch-handoff-input"]').focus()`);
+await sleep(60);
+const focusRingCheck = await evalJs(`(() => {
+  const row = document.querySelector('.island-cmd-row');
+  const inp = document.querySelector('[data-testid="notch-handoff-input"]');
+  const rcs = getComputedStyle(row);
+  const ics = getComputedStyle(inp);
+  return {
+    rowOutlineStyle: rcs.outlineStyle,
+    rowOutlineWidth: rcs.outlineWidth,
+    inputOutlineStyle: ics.outlineStyle,
+    inputOutlineWidth: ics.outlineWidth,
+  };
+})()`);
+assert.equal(focusRingCheck.inputOutlineStyle, 'none', 'Inner Hub <input> should not render its own outline');
+assert.notEqual(focusRingCheck.rowOutlineStyle, 'none', 'Outer .island-cmd-row should carry :focus-within outline');
+await captureNotch('r3-hub-focus-dark.png');
+
 await waitForSelector('[data-testid="notch-handoff-input"]');
 await evalJs(`document.querySelector('[data-testid="notch-handoff-input"]').focus()`);
 await cdp('Input.insertText', { text: 'rout' });
@@ -938,6 +1004,73 @@ if frames:
 ]);
 results.perf.gifPath = gifPath;
 results.perf.gifBytes = fs.statSync(gifPath).size;
+
+// ==================== Round 3 Fixes Verification: Settings Island + Inbox 390x844 ====================
+results.round3 = { hubFocus: focusRingCheck, inbox390: {} };
+
+// R3-P7-02: Settings -> Island sizing copy & Preview notch popup dimensions match hubTargetHeight
+await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+await cdp('Page.navigate', { url: `${BASE_URL}/?token=mocktok#/settings` });
+await waitForSelector('.cw-settings-nav');
+await sleep(300);
+await evalJs(`([...document.querySelectorAll('.cw-settings-nav button')].find(b => /Island/i.test(b.innerText)))?.click()`);
+await sleep(250);
+const settingsCheck = await evalJs(`(() => {
+  const cardsText = document.querySelector('.cw-settings-cards')?.innerText ?? '';
+  const availH = window.screen?.availHeight || 864;
+  const expectedH = Math.min(440, Math.max(280, Math.floor(availH - 24)));
+  let openedArgs = null;
+  const origOpen = window.open;
+  window.open = (...a) => { openedArgs = a; return null; };
+  document.querySelector('[data-testid="settings-preview-notch"]')?.click();
+  window.open = origOpen;
+  return {
+    expectedLabel: '440×' + expectedH,
+    hasExpectedLabel: cardsText.includes('440×' + expectedH),
+    hasStale360: /440\\s*[×x]\\s*360/i.test(cardsText),
+    previewFeatures: openedArgs?.[2] ?? null,
+    expectedFeatures: 'width=440,height=' + expectedH,
+  };
+})()`);
+assert.equal(settingsCheck.hasExpectedLabel, true, 'Settings Island copy missing live Hub size');
+assert.equal(settingsCheck.hasStale360, false, 'Settings Island copy still mentions stale 440x360');
+assert.equal(settingsCheck.previewFeatures, settingsCheck.expectedFeatures, 'Preview notch window height mismatch');
+results.round3.settingsIsland = settingsCheck;
+
+// R3-P7-03: Inbox @ 390x844 (Dark & Light) composer wrap + Daily brief header layout
+for (const theme of ['dark', 'light']) {
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await cdp('Page.navigate', { url: `${BASE_URL}/?token=mocktok#/inbox` });
+  await waitForSelector('[data-testid="inbox-handoff-input"]');
+  await evalJs(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);
+  await sleep(350);
+  const inboxMetrics = await evalJs(`(() => {
+    const meta = document.querySelector('.cw-inbox-composer-meta');
+    const inp = document.querySelector('[data-testid="inbox-handoff-input"]');
+    const briefTitle = document.querySelector('.cw-brief-title');
+    const briefMeta = document.querySelector('.cw-brief-meta');
+    const mr = meta?.getBoundingClientRect();
+    const ir = inp?.getBoundingClientRect();
+    const tr = briefTitle?.getBoundingClientRect();
+    const br = briefMeta?.getBoundingClientRect();
+    return {
+      vw: window.innerWidth,
+      docOverflowX: document.documentElement.scrollWidth > window.innerWidth,
+      metaBottom: mr ? Math.round(mr.bottom) : null,
+      inputTop: ir ? Math.round(ir.top) : null,
+      inputWidth: ir ? Math.round(ir.width) : null,
+      inputStackedBelowMeta: (mr && ir) ? ir.top >= mr.bottom - 2 : null,
+      briefTitleH: tr ? Math.round(tr.height) : null,
+      briefMetaH: br ? Math.round(br.height) : null,
+    };
+  })()`);
+  assert.equal(inboxMetrics.docOverflowX, false, `Inbox 390 horizontal overflow (${theme})`);
+  assert.equal(inboxMetrics.inputStackedBelowMeta, true, `Inbox composer input not stacked below coworker/model meta (${theme})`);
+  assert.ok(inboxMetrics.inputWidth >= 240, `Inbox composer input too narrow at 390px (${inboxMetrics.inputWidth}px)`);
+  assert.ok(inboxMetrics.briefTitleH <= 32, `Daily brief title wrapped excessively (${inboxMetrics.briefTitleH}px)`);
+  await captureNotch(`r3-inbox-390-${theme}.png`, true);
+  results.round3.inbox390[theme] = inboxMetrics;
+}
 
 assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join('; ')}`);
 assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join('; ')}`);

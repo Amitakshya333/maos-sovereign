@@ -3926,6 +3926,21 @@
   transition: border-color 140ms ease;
 }
 
+.cw-inbox-composer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-shrink: 0;
+}
+
+.cw-inbox-composer-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .cw-inbox-composer:hover {
   border-color: var(--border-bright);
 }
@@ -5802,6 +5817,45 @@
 
   .cw-feed {
     padding: var(--space-16) var(--space-12);
+  }
+}
+
+@media (max-width: 560px) {
+  .cw-inbox-composer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-6);
+  }
+
+  .cw-inbox-composer-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-6);
+  }
+
+  .cw-inbox-composer-entry {
+    width: 100%;
+  }
+
+  .cw-brief-head-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-6);
+    padding: var(--space-12);
+  }
+
+  .cw-brief-head {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: var(--space-4) var(--space-8);
+    padding: 0;
+    text-align: left;
+  }
+
+  .cw-brief-head-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 }
 

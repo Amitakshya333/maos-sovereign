@@ -533,89 +533,93 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
 
           {/* Handoff Composer with Coworker Picker (D5) */}
           <form className="cw-inbox-composer" onSubmit={(e) => void handleHandoff(e)}>
-            <div className="cw-inbox-picker-anchor">
-              <button
-                type="button"
-                className="cw-inbox-picker-btn"
-                onClick={() => setPickerOpen((v) => !v)}
-                aria-expanded={pickerOpen}
-                aria-label="Choose coworker"
-                data-testid="inbox-coworker-picker"
-              >
-                <CoworkerAvatar
-                  name={selectedCoworker.name}
-                  initials={selectedCoworker.avatar}
-                  color={selectedCoworker.avatarColor}
-                  glyph={selectedCoworker.avatarGlyph}
-                  size={20}
-                />
-                <span>{selectedCoworker.name}</span>
-                <ChevronDownIcon size={13} />
-              </button>
+            <div className="cw-inbox-composer-meta">
+              <div className="cw-inbox-picker-anchor">
+                <button
+                  type="button"
+                  className="cw-inbox-picker-btn"
+                  onClick={() => setPickerOpen((v) => !v)}
+                  aria-expanded={pickerOpen}
+                  aria-label="Choose coworker"
+                  data-testid="inbox-coworker-picker"
+                >
+                  <CoworkerAvatar
+                    name={selectedCoworker.name}
+                    initials={selectedCoworker.avatar}
+                    color={selectedCoworker.avatarColor}
+                    glyph={selectedCoworker.avatarGlyph}
+                    size={20}
+                  />
+                  <span>{selectedCoworker.name}</span>
+                  <ChevronDownIcon size={13} />
+                </button>
 
-              {pickerOpen && (
-                <div className="cw-inbox-picker-menu" role="listbox" aria-label="Coworkers">
-                  {roster.map((cw) => (
-                    <button
-                      key={cw.id}
-                      type="button"
-                      role="option"
-                      aria-selected={cw.id === selectedCoworker.id}
-                      className={`cw-inbox-picker-opt ${cw.id === selectedCoworker.id ? 'active' : ''}`}
-                      onClick={() => {
-                        setSelectedBotId(cw.id);
-                        setPickerOpen(false);
-                      }}
-                    >
-                      <CoworkerAvatar
-                        name={cw.name}
-                        initials={cw.avatar}
-                        color={cw.avatarColor}
-                        glyph={cw.avatarGlyph}
-                        size={20}
-                      />
-                      <span className="cw-inbox-picker-name">{cw.name}</span>
-                      <span className="cw-inbox-picker-role">{cw.role}</span>
-                    </button>
-                  ))}
-                </div>
+                {pickerOpen && (
+                  <div className="cw-inbox-picker-menu" role="listbox" aria-label="Coworkers">
+                    {roster.map((cw) => (
+                      <button
+                        key={cw.id}
+                        type="button"
+                        role="option"
+                        aria-selected={cw.id === selectedCoworker.id}
+                        className={`cw-inbox-picker-opt ${cw.id === selectedCoworker.id ? 'active' : ''}`}
+                        onClick={() => {
+                          setSelectedBotId(cw.id);
+                          setPickerOpen(false);
+                        }}
+                      >
+                        <CoworkerAvatar
+                          name={cw.name}
+                          initials={cw.avatar}
+                          color={cw.avatarColor}
+                          glyph={cw.avatarGlyph}
+                          size={20}
+                        />
+                        <span className="cw-inbox-picker-name">{cw.name}</span>
+                        <span className="cw-inbox-picker-role">{cw.role}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {modelSel.models.length > 0 && (
+                <ComposerModelControls
+                  models={modelSel.models}
+                  modelResident={modelSel.modelResident}
+                  selectedModelId={modelSel.selectedModelId}
+                  loadingModelId={modelSel.loadingModelId}
+                  enableThinking={modelSel.enableThinking}
+                  onSelectModel={(id) => void modelSel.selectModel(id)}
+                  onToggleThinking={() => void modelSel.toggleThinking()}
+                  disabled={submitting}
+                  modelError={modelSel.modelError}
+                />
               )}
             </div>
 
-            {modelSel.models.length > 0 && (
-              <ComposerModelControls
-                models={modelSel.models}
-                modelResident={modelSel.modelResident}
-                selectedModelId={modelSel.selectedModelId}
-                loadingModelId={modelSel.loadingModelId}
-                enableThinking={modelSel.enableThinking}
-                onSelectModel={(id) => void modelSel.selectModel(id)}
-                onToggleThinking={() => void modelSel.toggleThinking()}
-                disabled={submitting}
-                modelError={modelSel.modelError}
+            <div className="cw-inbox-composer-entry">
+              <input
+                type="text"
+                className="cw-inbox-composer-input"
+                placeholder="What do you want done?"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                aria-label="What do you want done?"
+                data-testid="inbox-handoff-input"
               />
-            )}
 
-            <input
-              type="text"
-              className="cw-inbox-composer-input"
-              placeholder="What do you want done?"
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              aria-label="What do you want done?"
-              data-testid="inbox-handoff-input"
-            />
-
-            <button
-              type="submit"
-              className={prompt.trim() && !submitting ? 'cw-circle-send-btn ready' : 'cw-circle-send-btn'}
-              disabled={!prompt.trim() || submitting}
-              aria-label="Hand off task"
-              title="Hand off task"
-              data-testid="inbox-handoff-submit"
-            >
-              <SendArrowIcon size={16} />
-            </button>
+              <button
+                type="submit"
+                className={prompt.trim() && !submitting ? 'cw-circle-send-btn ready' : 'cw-circle-send-btn'}
+                disabled={!prompt.trim() || submitting}
+                aria-label="Hand off task"
+                title="Hand off task"
+                data-testid="inbox-handoff-submit"
+              >
+                <SendArrowIcon size={16} />
+              </button>
+            </div>
           </form>
         </header>
 
