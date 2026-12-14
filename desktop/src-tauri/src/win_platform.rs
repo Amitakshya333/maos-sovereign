@@ -66,6 +66,19 @@ fn with_clipboard_guard<T, F: FnOnce() -> T, C: FnOnce()>(close: C, read: F) -> 
     read()
 }
 
+/// Window-style bits that draw a Win32 caption (`N`, `_`, `[]`, `X`) behind a
+/// frameless surface: WS_CAPTION (0x00C00000) | WS_THICKFRAME (0x00040000) |
+/// WS_MINIMIZEBOX (0x00020000) | WS_MAXIMIZEBOX (0x00010000) | WS_SYSMENU
+/// (0x00080000).
+const FRAMELESS_CAPTION_BITS: u32 = 0x00CF_0000;
+
+/// Returns `style` with all caption/chrome bits cleared so a frameless window
+/// never paints caption buttons behind the WebView. Visibility, clip and all
+/// other bits pass through untouched (`style & !0x00CF_0000`).
+fn strip_frameless_caption_style(style: u32) -> u32 {
+    style & !FRAMELESS_CAPTION_BITS
+}
+
 #[cfg(windows)]
 #[repr(C)]
 struct LastInputInfo {
@@ -82,6 +95,17 @@ extern "system" {
     fn GetClipboardData(format: u32) -> isize;
     fn SetWindowRgn(hwnd: isize, region: isize, redraw: i32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, data: *mut u8, flags: u32) -> i32;
+    fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+    fn SetWindowLongW(hwnd: isize, index: i32, style: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        insert_after: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[cfg(windows)]
@@ -428,6 +452,39 @@ pub fn apply_notch_native_backdrop(
         if hwnd == 0 {
             return NotchBackdropMode::Solid;
         }
+        // Strip any residual caption/chrome bits (Win11 paints N/_/[]/X behind
+        // transparent WebView2 when WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX |
+        // WS_MAXIMIZEBOX linger on a frameless window).
+        const GWL_STYLE: i32 = -16;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        // SAFETY: hwnd is the live Tauri notch window (checked non-zero above);
+        // GetWindowLongW with GWL_STYLE is a side-effect-free style read.
+        let current = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+        let stripped = strip_frameless_caption_style(current as u32) as i32;
+        if stripped != current {
+            // SAFETY: same live hwnd; SetWindowLongW only clears caption/chrome
+            // bits, preserving visibility, clip and all other style flags.
+            unsafe { SetWindowLongW(hwnd, GWL_STYLE, stripped) };
+            // SAFETY: same live hwnd; zero rect with NOZORDER/NOMOVE/NOSIZE/
+            // NOACTIVATE leaves position, size, Z-order and activation
+            // untouched, while FRAMECHANGED forces the non-client area to
+            // recalculate without the caption buttons.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         const DWMWCP_DONOTROUND: u32 = 1;
@@ -656,6 +713,19 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn strip_frameless_caption_style_clears_live_caption_bits() {
+        // Live Notch HWND observed on Win11 Build 26300 (PID 34360):
+        // GWL_STYLE = 0x14CB0000 with WS_CAPTION | WS_SYSMENU |
+        // WS_MINIMIZEBOX | WS_MAXIMIZEBOX still set behind the WebView2 pill.
+        assert_eq!(strip_frameless_caption_style(0x14CB_0000), 0x1400_0000);
+        // Already-frameless styles are untouched (visibility + clip flags kept).
+        assert_eq!(strip_frameless_caption_style(0x1400_0000), 0x1400_0000);
+        assert_eq!(strip_frameless_caption_style(0x16CB_0000), 0x1600_0000);
+        // Zero stays zero.
+        assert_eq!(strip_frameless_caption_style(0), 0);
+    }
 
     #[test]
     fn is_fullscreen_from_quns_matches_busy_d3d_and_presentation_only() {
