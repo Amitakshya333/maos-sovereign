@@ -7,6 +7,7 @@ import { VIEW_NAV_ITEMS } from './ActivityBar';
 import { BrandMark } from './BrandMark';
 import { useTheme } from './ThemeContext';
 import { MoonIcon, SearchIcon, SettingsIcon, SunIcon, TerminalIcon } from './icons';
+import { headerSearchPlacement, resolveNotchClearancePayload } from './headerLayoutModel';
 import { WindowControls } from './WindowControls';
 
 interface HeaderProps {
@@ -25,6 +26,18 @@ function isTauriDesktopShell(): boolean {
   }
 }
 
+function readInitialNotchClearance(): boolean {
+  try {
+    const w = window as unknown as { __MAOS_TEST_NOTCH_CLEARANCE__?: unknown };
+    if (typeof w.__MAOS_TEST_NOTCH_CLEARANCE__ === 'boolean') {
+      return w.__MAOS_TEST_NOTCH_CLEARANCE__;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
 export const Header: React.FC<HeaderProps> = ({
   activeView,
   onSelectView,
@@ -37,8 +50,67 @@ export const Header: React.FC<HeaderProps> = ({
   const island = useIslandState();
   const [sovOpen, setSovOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [compactSearch, setCompactSearch] = useState<boolean>(readInitialNotchClearance);
   const sovRef = useRef<HTMLDivElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onTestClearance = (ev: Event) => {
+      const next = resolveNotchClearancePayload((ev as CustomEvent<unknown>).detail);
+      if (next !== null) setCompactSearch(next);
+    };
+    window.addEventListener('maos:test-notch-clearance', onTestClearance);
+
+    if (!isTauriDesktopShell()) {
+      return () => {
+        window.removeEventListener('maos:test-notch-clearance', onTestClearance);
+      };
+    }
+
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const w = window as unknown as {
+      __TAURI__?: {
+        core?: { invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+        event?: {
+          listen?: (event: string, cb: (ev: { payload: unknown }) => void) => Promise<() => void>;
+        };
+      };
+    };
+
+    const core = w.__TAURI__?.core;
+    if (core?.invoke) {
+      void core
+        .invoke<boolean>('notch_header_clearance')
+        .then((res) => {
+          if (!disposed && typeof res === 'boolean') {
+            setCompactSearch(res);
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    const evtListen = w.__TAURI__?.event?.listen;
+    if (evtListen) {
+      void evtListen('notch-header-clearance', (msg) => {
+        const next = resolveNotchClearancePayload(msg?.payload);
+        if (!disposed && next !== null) {
+          setCompactSearch(next);
+        }
+      })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('maos:test-notch-clearance', onTestClearance);
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     const onOpenSov = () => {
@@ -116,9 +188,14 @@ export const Header: React.FC<HeaderProps> = ({
   const badgeText = hasViolation
     ? 'on-device · attention needed'
     : `on-device · 0 external · ${status?.audit_ok === false ? 'audit alert' : 'audited'}`;
+  const searchPlacement = headerSearchPlacement(compactSearch);
 
   return (
-    <header className="app-header cw-topbar" role="banner" data-tauri-drag-region="deep">
+    <header
+      className={`app-header cw-topbar${searchPlacement.compact ? ' is-notch-cleared' : ''}`}
+      role="banner"
+      data-tauri-drag-region="deep"
+    >
       <div className="header-brand" data-tauri-drag-region="deep">
         <div className="brand-lockup">
           <BrandMark size={18} />
@@ -139,7 +216,7 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="cw-topbar-center" data-tauri-drag-region="false">
-        {!isTauriDesktopShell() && (
+        {!isTauriDesktopShell() && !searchPlacement.compact && (
           <FloatingIsland
             workingCoworker={island.workingCoworker}
             needsYouCount={island.needsYouCount}
@@ -152,17 +229,19 @@ export const Header: React.FC<HeaderProps> = ({
         )}
         <button
           type="button"
-          className="quick-switcher-chip"
+          className={searchPlacement.className}
           data-testid="quick-switcher-chip"
-          title="Switch or search (Ctrl+K)"
-          aria-label="Quick switcher (Ctrl+K)"
+          title={searchPlacement.title}
+          aria-label={searchPlacement.ariaLabel}
           data-tauri-drag-region="false"
           onClick={() => window.dispatchEvent(new CustomEvent('maos:open-switcher'))}
         >
           <SearchIcon size={13} />
-          <span>
-            Ctrl+K<span className="quick-switcher-chip-extra"> · Switch or Search</span>
-          </span>
+          {searchPlacement.showText && (
+            <span>
+              Ctrl+K<span className="quick-switcher-chip-extra"> · Switch or Search</span>
+            </span>
+          )}
         </button>
       </div>
 
