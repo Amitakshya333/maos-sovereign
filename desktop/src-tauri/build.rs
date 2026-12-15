@@ -10,6 +10,7 @@ fn main() {
             "code_reveal_path",
             "notch_set_state",
             "notch_set_config",
+            "notch_header_clearance",
             "notch_set_ignore_cursor",
             "notch_toggle_composer",
             "notch_can_auto_expand",

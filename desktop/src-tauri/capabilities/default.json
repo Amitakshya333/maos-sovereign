@@ -8,6 +8,7 @@
     "allow-code-pick-folder",
     "allow-code-pick-file",
     "allow-code-reveal-path",
+    "allow-notch-header-clearance",
     "core:window:allow-start-dragging",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",

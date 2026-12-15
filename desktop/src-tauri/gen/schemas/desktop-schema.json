@@ -207,6 +207,12 @@
           "markdownDescription": "Enables the notch_can_auto_expand command without any pre-configured scope."
         },
         {
+          "description": "Enables the notch_header_clearance command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notch-header-clearance",
+          "markdownDescription": "Enables the notch_header_clearance command without any pre-configured scope."
+        },
+        {
           "description": "Enables the notch_open_main command without any pre-configured scope.",
           "type": "string",
           "const": "allow-notch-open-main",
@@ -301,6 +307,12 @@
           "type": "string",
           "const": "deny-notch-can-auto-expand",
           "markdownDescription": "Denies the notch_can_auto_expand command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notch_header_clearance command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notch-header-clearance",
+          "markdownDescription": "Denies the notch_header_clearance command without any pre-configured scope."
         },
         {
           "description": "Denies the notch_open_main command without any pre-configured scope.",

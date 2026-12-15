@@ -727,6 +727,64 @@ mod tests {
         assert_eq!(strip_frameless_caption_style(0), 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_backdrop_restrips_caption_bits_after_focusable_style_resets() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(
+                ex_style: u32,
+                class_name: *const u16,
+                window_name: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: isize,
+                menu: isize,
+                instance: isize,
+                param: *mut std::ffi::c_void,
+            ) -> isize;
+            fn DestroyWindow(hwnd: isize) -> i32;
+        }
+
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: STATIC is a system window class; null handles create an offscreen hidden test window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0x00CF_0000,
+                -32000,
+                -32000,
+                120,
+                32,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(hwnd, 0, "hidden static test HWND should be created");
+
+        // SAFETY: hwnd is the live test window; emulate tao restoring its framed style on focusable=true.
+        unsafe { SetWindowLongW(hwnd, -16, 0x14CB_0000u32 as i32) };
+        apply_notch_native_backdrop(hwnd, false, false);
+        // SAFETY: hwnd remains live and GWL_STYLE is a side-effect-free style read.
+        assert_eq!(unsafe { GetWindowLongW(hwnd, -16) } as u32 & 0x00CF_0000, 0);
+
+        // SAFETY: hwnd is the live test window; emulate tao restoring style on focusable=false.
+        unsafe { SetWindowLongW(hwnd, -16, 0x14CB_0000u32 as i32) };
+        apply_notch_native_backdrop(hwnd, false, false);
+        // SAFETY: hwnd remains live and GWL_STYLE is a side-effect-free style read.
+        assert_eq!(unsafe { GetWindowLongW(hwnd, -16) } as u32 & 0x00CF_0000, 0);
+
+        // SAFETY: hwnd is owned by this test and is destroyed exactly once.
+        assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
+    }
+
     #[test]
     fn is_fullscreen_from_quns_matches_busy_d3d_and_presentation_only() {
         assert!(!is_fullscreen_from_quns(-1));

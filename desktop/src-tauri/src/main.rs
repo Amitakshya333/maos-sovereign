@@ -1424,6 +1424,110 @@ fn notch_can_expand(expand_for_approvals: bool, idle_ms: u64, main_focused: bool
     expand_for_approvals && (idle_ms >= 2_000 || main_focused)
 }
 
+fn notch_occludes_header(
+    notch_enabled: bool,
+    same_monitor: bool,
+    main_visible: bool,
+    main_minimized: bool,
+    main_y_phys: i32,
+    work_top_phys: i32,
+    scale: f64,
+) -> bool {
+    notch_enabled
+        && same_monitor
+        && main_visible
+        && !main_minimized
+        && (main_y_phys as i64 - work_top_phys as i64) as f64 <= 48.0 * sanitize_scale_factor(scale)
+}
+
+fn pick_notch_monitor(app: &tauri::AppHandle, ctrl: &NotchController) -> Option<tauri::Monitor> {
+    let mode = ctrl
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .monitor_mode
+        .clone();
+    match mode.as_str() {
+        "primary" => app.primary_monitor().ok().flatten(),
+        "cursor" => app
+            .cursor_position()
+            .ok()
+            .zip(app.available_monitors().ok())
+            .and_then(|(cursor, monitors)| {
+                monitors.into_iter().find(|monitor| {
+                    let pos = monitor.position();
+                    let size = monitor.size();
+                    cursor.x >= pos.x as f64
+                        && cursor.x < pos.x as f64 + size.width as f64
+                        && cursor.y >= pos.y as f64
+                        && cursor.y < pos.y as f64 + size.height as f64
+                })
+            })
+            .or_else(|| {
+                app.get_webview_window("main")
+                    .and_then(|window| window.current_monitor().ok().flatten())
+            }),
+        _ => app
+            .get_webview_window("main")
+            .and_then(|window| window.current_monitor().ok().flatten())
+            .or_else(|| {
+                app.get_webview_window(NOTCH_WINDOW_LABEL)
+                    .and_then(|window| window.current_monitor().ok().flatten())
+            })
+            .or_else(|| app.primary_monitor().ok().flatten()),
+    }
+}
+
+fn same_monitor(left: &tauri::Monitor, right: &tauri::Monitor) -> bool {
+    (left.position() == right.position() && left.size() == right.size())
+        || (left.name().is_some() && left.name() == right.name() && left.size() == right.size())
+}
+
+fn compute_notch_header_clearance(app: &tauri::AppHandle, ctrl: &NotchController) -> bool {
+    let Some(main) = app.get_webview_window("main") else {
+        return false;
+    };
+    let Some(main_monitor) = main.current_monitor().ok().flatten() else {
+        return false;
+    };
+    let Some(notch_monitor) = pick_notch_monitor(app, ctrl) else {
+        return false;
+    };
+    let Ok(main_pos) = main.outer_position() else {
+        return false;
+    };
+    let (work_top, scale) = {
+        let work_area = main_monitor.work_area();
+        let scale = sanitize_scale_factor(main_monitor.scale_factor());
+        let top = if work_area.size.height > 0 {
+            work_area.position.y
+        } else {
+            main_monitor.position().y
+        };
+        (top, scale)
+    };
+    let notch_enabled = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner()).enabled;
+    notch_occludes_header(
+        notch_enabled,
+        same_monitor(&main_monitor, &notch_monitor),
+        main.is_visible().unwrap_or(false),
+        main.is_minimized().unwrap_or(true),
+        main_pos.y,
+        work_top,
+        scale,
+    )
+}
+
+fn emit_notch_header_clearance(app: &tauri::AppHandle, ctrl: &NotchController) {
+    if let Some(main) = app.get_webview_window("main") {
+        let compact_search = compute_notch_header_clearance(app, ctrl);
+        let _ = main.emit(
+            "notch-header-clearance",
+            serde_json::json!({"compactSearch": compact_search}),
+        );
+    }
+}
+
 fn monitor_work_area_for_notch(
     app: &tauri::AppHandle,
     ctrl: &NotchController,
@@ -1534,6 +1638,7 @@ fn apply_notch_rect(
         }
         let _ = window.set_size(tauri::LogicalSize::new(rect.logical_w, rect.logical_h));
     }
+    let _ = apply_notch_backdrop(window);
     apply_notch_region(window, ctrl, rect.logical_w, rect.logical_h);
     ctrl.repositioning.store(false, Ordering::SeqCst);
 }
@@ -1561,6 +1666,36 @@ fn apply_notch_region(
     }
     #[cfg(not(windows))]
     let _ = (window, ctrl, logical_w, logical_h);
+}
+
+fn sync_notch_window_presentation(
+    window: &tauri::WebviewWindow,
+    ctrl: &NotchController,
+    focusable: bool,
+    show_window: Option<bool>,
+) {
+    let (tw, th) = {
+        let state = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (state.target_w, state.target_h)
+    };
+    if focusable {
+        let _ = window.set_ignore_cursor_events(false);
+    }
+    let _ = window.set_focusable(focusable);
+    match show_window {
+        Some(true) => {
+            let _ = window.show();
+        }
+        Some(false) => {
+            let _ = window.hide();
+        }
+        None => {}
+    }
+    let _ = apply_notch_backdrop(window);
+    apply_notch_region(window, ctrl, tw, th);
+    if focusable && show_window == Some(true) {
+        let _ = window.set_focus();
+    }
 }
 
 fn start_fullscreen_poller(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
@@ -1622,14 +1757,7 @@ fn show_notch_window(app: &tauri::AppHandle, ctrl: &Arc<NotchController>, grow_f
     };
     let rect = pick_notch_rect(app, ctrl, tw, th);
     apply_notch_rect(&w, ctrl, rect, grow_first);
-    if focusable {
-        let _ = w.set_ignore_cursor_events(false);
-    }
-    let _ = w.set_focusable(focusable);
-    let _ = w.show();
-    if focusable {
-        let _ = w.set_focus();
-    }
+    sync_notch_window_presentation(&w, ctrl, focusable, Some(true));
     start_fullscreen_poller(app, ctrl);
 }
 
@@ -1649,8 +1777,7 @@ fn hide_notch_window(app: &tauri::AppHandle, ctrl: &Arc<NotchController>, for_fu
         }
     }
     if let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
-        let _ = w.set_focusable(false);
-        let _ = w.hide();
+        sync_notch_window_presentation(&w, ctrl, false, Some(false));
     }
 }
 
@@ -1668,6 +1795,7 @@ fn recenter_notch(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
     };
     let rect = pick_notch_rect(app, ctrl, tw, th);
     if !visible {
+        let _ = apply_notch_backdrop(&w);
         apply_notch_region(&w, ctrl, rect.logical_w, rect.logical_h);
         return;
     }
@@ -1678,6 +1806,7 @@ fn recenter_notch(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
     if needs_pos {
         apply_notch_rect(&w, ctrl, rect, false);
     } else {
+        let _ = apply_notch_backdrop(&w);
         apply_notch_region(&w, ctrl, rect.logical_w, rect.logical_h);
     }
 }
@@ -1718,10 +1847,11 @@ fn toggle_notch_composer(app: &tauri::AppHandle) {
         let _ = w.emit("notch-toggle-composer", true);
         eprintln!("[notch] composer opened");
     } else {
-        let _ = w.set_focusable(false);
         let _ = w.emit("notch-toggle-composer", false);
         if notch_auto_hide_enabled(auto_hide, privacy_breach) {
             hide_notch_window(app, &ctrl, false);
+        } else {
+            sync_notch_window_presentation(&w, &ctrl, false, None);
         }
         eprintln!("[notch] composer closed");
     }
@@ -1779,11 +1909,9 @@ fn build_notch_window(
         notch_builder.additional_browser_args("--disable-features=msSmartScreenProtection");
     let window = notch_builder.build()?;
     apply_notch_rect(&window, ctrl, rect, true);
-    let _ = apply_notch_backdrop(&window);
 
     let app_handle = app.clone();
     let ctrl_ref = Arc::clone(ctrl);
-    let backdrop_window = window.clone();
     window.on_window_event(move |event| match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -1795,7 +1923,7 @@ fn build_notch_window(
             recenter_notch(&app_handle, &ctrl_ref);
         }
         tauri::WindowEvent::ThemeChanged(_) => {
-            let _ = apply_notch_backdrop(&backdrop_window);
+            recenter_notch(&app_handle, &ctrl_ref);
         }
         _ => {}
     });
@@ -2235,7 +2363,7 @@ fn notch_set_config(
     privacy_breach: Option<bool>,
 ) -> Result<(), String> {
     let ctrl_arc = Arc::clone(&*ctrl);
-    let (should_show, focusable) = {
+    let should_show = {
         let mut g = ctrl_arc.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.enabled = enabled;
         g.monitor_mode = normalize_monitor_mode(&monitor_mode);
@@ -2249,21 +2377,18 @@ fn notch_set_config(
         if let Some(value) = privacy_breach {
             g.privacy_breach = value;
         }
-        let show = notch_should_show(
+        notch_should_show(
             enabled,
             auto_hide_when_idle,
             g.composer_open,
             g.privacy_breach,
-        );
-        (show, g.focusable)
+        )
     };
 
     if let Some(hotkey) = hotkey {
         update_composer_hotkey(&app, &composer_hotkey_with_override(&hotkey, None));
     }
-    if let Some(window) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
-        let _ = apply_notch_backdrop(&window);
-    }
+    emit_notch_header_clearance(&app, &ctrl_arc);
 
     if !should_show {
         hide_notch_window(&app, &ctrl_arc, false);
@@ -2274,21 +2399,16 @@ fn notch_set_config(
         return Ok(());
     }
 
-    if let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) {
-        let (tw, th) = {
-            let g = ctrl_arc.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (g.target_w, g.target_h)
-        };
-        let rect = pick_notch_rect(&app, &ctrl_arc, tw, th);
-        apply_notch_rect(&w, &ctrl_arc, rect, false);
-        let _ = w.set_focusable(focusable);
-        let _ = w.show();
-        if focusable {
-            let _ = w.set_focus();
-        }
-        start_fullscreen_poller(&app, &ctrl_arc);
-    }
+    show_notch_window(&app, &ctrl_arc, false);
     Ok(())
+}
+
+#[tauri::command]
+fn notch_header_clearance(
+    app: tauri::AppHandle,
+    ctrl: tauri::State<'_, Arc<NotchController>>,
+) -> bool {
+    compute_notch_header_clearance(&app, ctrl.inner())
 }
 
 fn update_composer_hotkey(app: &tauri::AppHandle, hotkey: &str) {
@@ -2496,13 +2616,16 @@ fn main() {
                     }
                     tauri::WindowEvent::Moved(_)
                     | tauri::WindowEvent::Resized(_)
-                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        emit_notch_header_clearance(&main_app, &main_notch);
                         if !main_handle.is_minimized().unwrap_or(false)
-                            && main_handle.is_visible().unwrap_or(false) =>
-                    {
-                        recenter_notch(&main_app, &main_notch);
+                            && main_handle.is_visible().unwrap_or(false)
+                        {
+                            recenter_notch(&main_app, &main_notch);
+                        }
                     }
                     tauri::WindowEvent::Focused(true) => {
+                        emit_notch_header_clearance(&main_app, &main_notch);
                         let should_restore = {
                             let g = main_notch.inner.lock().unwrap_or_else(|e| e.into_inner());
                             g.hidden_for_fullscreen && g.enabled && !g.auto_hide_when_idle
@@ -2578,6 +2701,7 @@ fn main() {
             } else {
                 eprintln!("[ring] disabled: no overlay window, tray item or hotkey");
             }
+            emit_notch_header_clearance(app.app_handle(), &notch_for_setup);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2590,6 +2714,7 @@ fn main() {
             code_reveal_path,
             notch_set_state,
             notch_set_config,
+            notch_header_clearance,
             notch_set_ignore_cursor,
             notch_toggle_composer,
             notch_can_auto_expand,
@@ -3390,6 +3515,30 @@ mod tests {
     }
 
     #[test]
+    fn notch_header_clearance_tracks_top_edge_dpi_and_visibility_gates() {
+        for (main_y, scale) in [(100, 1.0), (120, 1.0), (172, 1.5)] {
+            assert!(notch_occludes_header(
+                true, true, true, false, main_y, 100, scale
+            ));
+        }
+        assert!(!notch_occludes_header(
+            true, true, true, false, 200, 100, 1.0
+        ));
+        assert!(!notch_occludes_header(
+            false, true, true, false, 100, 100, 1.0
+        ));
+        assert!(!notch_occludes_header(
+            true, false, true, false, 100, 100, 1.0
+        ));
+        assert!(!notch_occludes_header(
+            true, true, false, false, 100, 100, 1.0
+        ));
+        assert!(!notch_occludes_header(
+            true, true, true, true, 100, 100, 1.0
+        ));
+    }
+
+    #[test]
     fn notch_rect_for_monitor_clamps_oversized_target() {
         let r = notch_rect_for_monitor(0, 40, 800, 560, 1.0, 1200.0, 900.0);
         assert_eq!(r.logical_w, 800.0);
@@ -3639,5 +3788,18 @@ mod tests {
                 "notch.json must grant {perm}"
             );
         }
+    }
+
+    #[test]
+    fn header_clearance_command_is_granted_to_main_only() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join("default.json");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(value["windows"], serde_json::json!(["main"]));
+        assert!(capability_permissions("default.json")
+            .iter()
+            .any(|permission| permission == "allow-notch-header-clearance"));
     }
 }
