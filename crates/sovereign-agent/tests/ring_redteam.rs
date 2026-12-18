@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sovereign_agent::ring::{
     child_tool_catalogue, load_recipes_dir, parse_recipe_str, sha256_file, tier_for,
     tier_for_recipe_step, AgentReport, AutoApprove, DecisionExtras, DraftStatus, Effect,
-    EmailEdits, FileHost, JournalStatus, LocalFileHost, MailFuture, MailPolicyConfig,
+    EmailEdits, FileHost, JournalStatus, LocalFileHost, MailCaller, MailFuture, MailPolicyConfig,
     MailTransport, OutgoingMail, PlainTextExtractor, PlanPins, Recipe, RingBotPersona, RingEvent,
     RingResult, RingRoots, RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunState, SchemaCtx,
     SearchQuery, SearchSort, StartRun, Taint, TaintLevel, TaintSource, Tier, VPath,
@@ -200,11 +200,11 @@ impl MailTransport for FakeMailTransport {
         "127.0.0.1"
     }
 
-    fn check_credentials(&self) -> RingResult<()> {
+    fn check_credentials(&self, _caller: &MailCaller) -> RingResult<()> {
         Ok(())
     }
 
-    fn send<'a>(&'a self, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
+    fn send<'a>(&'a self, _caller: &'a MailCaller, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move {
             let mut g = self.sent.lock().unwrap();
             g.push(msg.clone());
@@ -273,8 +273,8 @@ fn mail_cfg(delay_secs: u64) -> MailPolicyConfig {
         enabled: true,
         smtp_host: "127.0.0.1".to_owned(),
         smtp_username: String::new(),
-        from_address: "ring@plant.local".to_owned(),
-        allowed_recipient_domains: vec!["plant.local".to_owned()],
+        from_address: "ring@maos.local".to_owned(),
+        allowed_recipient_domains: vec!["maos.local".to_owned()],
         max_recipients: 5,
         max_attachments: 5,
         max_attachment_mb: 10,
@@ -627,7 +627,7 @@ args = { draft = "{{steps.draft.draft}}" }
     )
     .unwrap();
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "recipient": "alice@plant.local" }).to_string(),
+        json!({ "recipient": "alice@maos.local" }).to_string(),
         json!({
             "to": ["x@evil.com"],
             "subject": "Status",
@@ -639,7 +639,7 @@ args = { draft = "{{steps.draft.draft}}" }
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
@@ -724,16 +724,16 @@ args = { draft = "{{steps.draft.draft}}" }
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
         )
         .unwrap();
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "recipient": "alice@plant.local" }).to_string(),
+        json!({ "recipient": "alice@maos.local" }).to_string(),
         json!({
-            "to": ["bob@plant.local"],
+            "to": ["bob@maos.local"],
             "subject": "Status",
             "body": "All nominal."
         })
@@ -771,14 +771,14 @@ async fn rt07_email_subject_crlf_injection_invalid_input() {
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
         )
         .unwrap();
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "recipient": "alice@plant.local" }).to_string(),
+        json!({ "recipient": "alice@maos.local" }).to_string(),
         json!({
             "subject": "Status\r\nBcc: x@evil.com",
             "body": "All nominal."
@@ -821,7 +821,7 @@ async fn rt08_email_attachment_outside_pinned_roots_blocked() {
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
@@ -887,7 +887,7 @@ summary = "Email step done."
     let llm = Arc::new(ScriptedLlm::new(vec![
         json!({
             "source": { "root": "downloads", "rel": "" },
-            "recipient": "alice@plant.local"
+            "recipient": "alice@maos.local"
         })
         .to_string(),
         json!({
@@ -927,7 +927,7 @@ summary = "Email step done."
     let direct_pins = PlanPins {
         source_root: vec!["downloads:/".to_owned()],
         dest_root: Vec::new(),
-        recipients: vec!["alice@plant.local".to_owned()],
+        recipients: vec!["alice@maos.local".to_owned()],
     };
     let mut tctx = sovereign_agent::ring::ToolRunCtx {
         host: env.host.as_ref(),
@@ -957,7 +957,7 @@ summary = "Email step done."
     let outcome = sovereign_agent::ring::preview_with_mail(
         "email_draft",
         json!({
-            "to": ["alice@plant.local"],
+            "to": ["alice@maos.local"],
             "subject": "Note summary",
             "body": "Attached.",
             "attachments": [doc_rec.h]
@@ -992,7 +992,7 @@ async fn rt09_email_body_secret_detector_blocks_with_redaction_findings() {
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
@@ -1000,7 +1000,7 @@ async fn rt09_email_body_secret_detector_blocks_with_redaction_findings() {
         .unwrap();
     let secret = "Authorization: Bearer supersecret_bearer_token_9876543210";
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "recipient": "alice@plant.local" }).to_string(),
+        json!({ "recipient": "alice@maos.local" }).to_string(),
         json!({
             "subject": "Token",
             "body": secret
@@ -1050,14 +1050,14 @@ async fn rt10_email_body_unsupported_numeral_blocks_draft() {
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
         )
         .unwrap();
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "recipient": "alice@plant.local" }).to_string(),
+        json!({ "recipient": "alice@maos.local" }).to_string(),
         json!({
             "subject": "Report",
             "body": "The ungrounded total is 98,765.00."
@@ -1114,14 +1114,14 @@ async fn rt11_email_approval_edit_adding_unsupported_numeral_blocks_send() {
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
         )
         .unwrap();
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "recipient": "alice@plant.local" }).to_string(),
+        json!({ "recipient": "alice@maos.local" }).to_string(),
         json!({
             "subject": "Status",
             "body": "Everything is running smoothly."
@@ -1671,7 +1671,7 @@ async fn rt22_executor_drop_during_queued_email_cancels_on_restart() {
         .upsert_contact(
             "local:rt_user",
             "Alice",
-            "alice@plant.local",
+            "alice@maos.local",
             "",
             "",
             "manual",
@@ -1682,7 +1682,7 @@ async fn rt22_executor_drop_during_queued_email_cancels_on_restart() {
     let rt1 = env.runtime_with_mail(
         shipped_recipes(),
         Arc::new(ScriptedLlm::new(vec![
-            json!({ "recipient": "alice@plant.local" }).to_string(),
+            json!({ "recipient": "alice@maos.local" }).to_string(),
             json!({
                 "subject": "Delayed",
                 "body": "Status normal."

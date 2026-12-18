@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import { formatSovereigntyStatus } from '../ring/mailModel';
 import { requestActivateIsland, useDisplayPrefs, useIslandState } from '../ring/displayPrefs';
 import { FloatingIsland } from '../ring/FloatingIsland';
 import type { ActiveView } from '../types';
@@ -148,22 +149,15 @@ export const Header: React.FC<HeaderProps> = ({
   const apiTone = apiOnline === true ? 'green' : apiOnline === false ? 'red' : 'amber';
 
   const netStatus = status?.net_status.status;
-  const netLabel =
-    netStatus === 'clean'
-      ? '0 external connections'
-      : netStatus === 'violation'
-        ? 'External egress detected'
-        : netStatus === 'monitor_error'
-          ? 'Egress monitor error'
-          : 'Egress checking';
-  const netTone =
-    netStatus === 'clean'
-      ? 'green'
-      : netStatus === 'violation'
-        ? 'red'
-        : netStatus === 'monitor_error'
-          ? 'amber'
-          : 'muted';
+  const sov = formatSovereigntyStatus({
+    netStatus: status?.net_status ?? null,
+    apiOnline,
+    auditOk: status?.audit_ok ?? null,
+    hasToken: Boolean(token),
+    authNeeded,
+  });
+  const netLabel = sov.netLabel;
+  const netTone = sov.netTone;
 
   const modelLabel = status?.model_resident ? status.model_resident : 'Model Idle';
   const modelTone = status?.model_resident ? 'green' : 'muted';
@@ -182,12 +176,9 @@ export const Header: React.FC<HeaderProps> = ({
   const queueDepth = status?.gpu_queue_depth ?? 0;
 
   // Single calm sovereignty badge summary (P1.1)
-  const hasViolation = netStatus === 'violation' || status?.audit_ok === false || apiOnline === false;
-  const hasWarn = !hasViolation && (apiOnline == null || netStatus === 'monitor_error' || !token || authNeeded);
-  const badgeTone = hasViolation ? 'red' : hasWarn ? 'amber' : 'green';
-  const badgeText = hasViolation
-    ? 'on-device · attention needed'
-    : `on-device · 0 external · ${status?.audit_ok === false ? 'audit alert' : 'audited'}`;
+  const hasViolation = sov.hasViolation;
+  const badgeTone = sov.badgeTone;
+  const badgeText = sov.badgeText;
   const searchPlacement = headerSearchPlacement(compactSearch);
 
   return (
@@ -269,6 +260,10 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="sov-badge-text">
               {hasViolation ? (
                 badgeText
+              ) : netStatus === 'lan_scoped' && sov.badgeMidText ? (
+                <>
+                  on-device<span className="sov-badge-mid">{sov.badgeMidText}</span>
+                </>
               ) : (
                 <>
                   on-device<span className="sov-badge-mid"> · 0 external</span> ·{' '}

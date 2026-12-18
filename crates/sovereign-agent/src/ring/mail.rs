@@ -38,8 +38,8 @@ impl Default for MailPolicyConfig {
             enabled: false,
             smtp_host: "127.0.0.1".to_owned(),
             smtp_username: String::new(),
-            from_address: "ring@plant.local".to_owned(),
-            allowed_recipient_domains: vec!["plant.local".to_owned()],
+            from_address: "ring@maos.local".to_owned(),
+            allowed_recipient_domains: vec!["maos.local".to_owned()],
             max_recipients: 5,
             max_attachments: 5,
             max_attachment_mb: 10,
@@ -99,20 +99,45 @@ pub struct MailMessage {
 
 pub type MailFuture<'a, T> = Pin<Box<dyn Future<Output = RingResult<T>> + Send + 'a>>;
 
+/// Per-caller mail identity. Every transport/reader call carries this so a
+/// backend can scope reads/sends to exactly one user. `is_admin` is
+/// deliberately NOT a data-access bypass: mailbox ACLs key on `user_id`
+/// only (see `LocalMailboxBackend`), so an admin caller for user A still
+/// cannot read user B's mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailCaller {
+    pub user_id: String,
+    pub is_admin: bool,
+}
+
+impl MailCaller {
+    pub fn new(user_id: &str, is_admin: bool) -> Self {
+        Self {
+            user_id: user_id.trim().to_owned(),
+            is_admin,
+        }
+    }
+}
+
 pub trait MailTransport: Send + Sync {
-    fn send<'a>(&'a self, msg: &'a OutgoingMail) -> MailFuture<'a, String>;
+    fn send<'a>(&'a self, caller: &'a MailCaller, msg: &'a OutgoingMail) -> MailFuture<'a, String>;
 
     fn smtp_host(&self) -> &str;
 
     /// Pre-approval credential check (PLATFORMS P5, CONTRACTS C12 `mail_unavailable`).
-    fn check_credentials(&self) -> RingResult<()> {
+    fn check_credentials(&self, caller: &MailCaller) -> RingResult<()> {
+        let _ = caller;
         Ok(())
     }
 }
 
 pub trait MailReader: Send + Sync {
-    fn search<'a>(&'a self, query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>>;
-    fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage>;
+    fn search<'a>(
+        &'a self,
+        caller: &'a MailCaller,
+        query: &'a MailSearchQuery,
+    ) -> MailFuture<'a, Vec<MailSearchItem>>;
+    fn read<'a>(&'a self, caller: &'a MailCaller, backend_id: &'a str) -> MailFuture<'a, MailMessage>;
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +360,50 @@ pub fn validate_header_text(field: &str, s: &str) -> RingResult<()> {
     Ok(())
 }
 
+/// Validate + normalize inbound (local/peer-delivered) headers for reuse by
+/// every ingestion path (RT07): CR anywhere is header injection and rejects;
+/// subject whitespace collapses via [`sanitize_header_text`]; addresses are
+/// reduced to bare normalized form via [`extract_bare_email_from_header`]
+/// (which itself rejects control chars in display names). Returns
+/// `(from_bare, to_bare, cc_bare, subject_clean)`.
+pub fn sanitize_or_validate_inbound_headers(
+    from: &str,
+    to: &[String],
+    cc: &[String],
+    subject: &str,
+) -> RingResult<(String, Vec<String>, Vec<String>, String)> {
+    for (field, value) in [
+        ("from", from.as_bytes().to_vec()),
+        ("subject", subject.as_bytes().to_vec()),
+    ] {
+        if value.contains(&b'\r') {
+            return Err(RingError::invalid_input(format!(
+                "inbound header '{field}' must not contain CR"
+            )));
+        }
+    }
+    for addr in to.iter().chain(cc.iter()) {
+        if addr.as_bytes().contains(&b'\r') {
+            return Err(RingError::invalid_input(
+                "inbound header 'address' must not contain CR",
+            ));
+        }
+    }
+    validate_header_text("subject", subject)?;
+    let subject_clean = sanitize_header_text(subject);
+    validate_header_text("subject", &subject_clean)?;
+    let from_bare = extract_bare_email_from_header(from)?;
+    let mut to_bare = Vec::with_capacity(to.len());
+    for addr in to {
+        to_bare.push(extract_bare_email_from_header(addr)?);
+    }
+    let mut cc_bare = Vec::with_capacity(cc.len());
+    for addr in cc {
+        cc_bare.push(extract_bare_email_from_header(addr)?);
+    }
+    Ok((from_bare, to_bare, cc_bare, subject_clean))
+}
+
 /// Strict pre-approval email validation: ASCII only, no control chars or whitespace,
 /// single `@`, non-empty local and domain parts, returns `(normalized_addr, lower_domain)`.
 pub fn parse_strict_email_address(raw: &str) -> RingResult<(String, String)> {
@@ -389,7 +458,7 @@ pub fn parse_strict_email_address(raw: &str) -> RingResult<(String, String)> {
     Ok((format!("{local}@{domain}").to_ascii_lowercase(), domain))
 }
 
-/// Extract the bare email address from a header like `"Priya Nair <priya@plant.local>"` or `"priya@plant.local"`,
+/// Extract the bare email address from a header like `"Priya Nair <priya@maos.local>"` or `"priya@maos.local"`,
 /// rejecting any CR/LF/NUL/control characters in display names too.
 pub fn extract_bare_email_from_header(header: &str) -> RingResult<String> {
     validate_header_text("header_address", header)?;

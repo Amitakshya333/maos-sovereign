@@ -10,12 +10,35 @@ import { useSession } from '../api/sessionStore';
 import { useDisplayPrefs, useNotchPrefs } from './displayPrefs';
 import { NOTCH_SIZES, hubTargetHeight } from './notchModel';
 import {
+  addMailPeer,
   confirmDiscoveryDomain,
+  deleteMailAccount,
+  deleteMailPeer,
   getDiscoveryStatus,
+  getRingConfig,
+  listMailAccounts,
+  listMailPeers,
   listVaultSources,
   runVaultDigest,
+  testMailConnection,
+  upsertMailAccount,
 } from './ringClient';
-import type { DiscoveryStatusResponse, VaultSourceRow } from './ringTypes';
+import { ContactsView } from './ContactsView';
+import {
+  DEMO_IDENTITIES_KEY,
+  activateDemoIdentity,
+  parseDemoIdentities,
+  removeDemoIdentity,
+  upsertDemoIdentity,
+} from './mailModel';
+import type { DemoIdentityEntry } from './mailModel';
+import type {
+  DiscoveryStatusResponse,
+  MailAccount,
+  MailPeer,
+  RingConfig,
+  VaultSourceRow,
+} from './ringTypes';
 
 type SettingsSection =
   | 'org-general'
@@ -29,6 +52,8 @@ type SettingsSection =
   | 'data-vault'
   | 'data-retention'
   | 'people-members'
+  | 'people-mail'
+  | 'people-contacts'
   | 'people-clearances'
   | 'people-audit'
   | 'pc-appearance'
@@ -70,6 +95,8 @@ const NAV_GROUPS: Array<{
     title: 'People',
     items: [
       { id: 'people-members', label: 'Members' },
+      { id: 'people-mail', label: 'Mail & Members' },
+      { id: 'people-contacts', label: 'Contacts' },
       { id: 'people-clearances', label: 'Groups and clearances' },
       { id: 'people-audit', label: 'Audit log' },
     ],
@@ -107,7 +134,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     typeof window !== 'undefined' ? window.screen?.availHeight || 864 : 864,
   );
   const hubSizeLabel = `${NOTCH_SIZES.hub.w}×${hubHeight}`;
-  const { refreshModels } = useSession();
+  const { refreshModels, saveToken, refreshCore } = useSession();
 
   const [orgName, setOrgName] = useState(() => window.localStorage.getItem('maos:org:name') || 'Local Workspace');
   const [hotkeyDraft, setHotkeyDraft] = useState(() => notch.hotkey);
@@ -123,6 +150,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
   const [confirmingDiscovery, setConfirmingDiscovery] = useState(false);
+  const [mailCfg, setMailCfg] = useState<RingConfig | null>(null);
+  const [mailAccounts, setMailAccounts] = useState<MailAccount[]>([]);
+  const [mailPeers, setMailPeers] = useState<MailPeer[]>([]);
+  const [mailBusy, setMailBusy] = useState(false);
+  const [accountDrafts, setAccountDrafts] = useState<
+    Record<string, { email_address: string; display_name: string; smtp_username: string; enabled: boolean; password: string }>
+  >({});
+  const [newMember, setNewMember] = useState({ user_id: '', email_address: '', display_name: '', smtp_username: '', password: '' });
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [confirmDeletePeerId, setConfirmDeletePeerId] = useState<string | null>(null);
+  const [newPeer, setNewPeer] = useState({ name: '', host: '', port: '587', tls_mode: 'starttls' });
+  const [identities, setIdentities] = useState<DemoIdentityEntry[]>(() =>
+    parseDemoIdentities(window.sessionStorage.getItem(DEMO_IDENTITIES_KEY)),
+  );
+  const [newIdentity, setNewIdentity] = useState({ label: '', email: '', token: '' });
 
   useEffect(() => {
     void Promise.all([
@@ -136,6 +178,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       fetchAudit(0).then(setAuditEvents).catch((err: unknown) => setStatusNote(`Audit ledger unavailable: ${err instanceof Error ? err.message : 'request failed'}`)),
     ]);
   }, []);
+
+  useEffect(() => {
+    if (section !== 'people-mail') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [cfg, accounts, peers] = await Promise.all([
+          getRingConfig().catch(() => null),
+          listMailAccounts().catch(() => [] as MailAccount[]),
+          listMailPeers().catch(() => [] as MailPeer[]),
+        ]);
+        if (cancelled) return;
+        setMailCfg(cfg);
+        setMailAccounts(accounts);
+        setMailPeers(peers);
+        setAccountDrafts(
+          Object.fromEntries(
+            accounts.map((a) => [
+              a.user_id,
+              {
+                email_address: a.email_address,
+                display_name: a.display_name,
+                smtp_username: a.smtp_username,
+                enabled: a.enabled,
+                password: '',
+              },
+            ]),
+          ),
+        );
+      } catch (err: unknown) {
+        if (!cancelled) setStatusNote(err instanceof Error ? err.message : 'Mail settings could not be loaded.');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [section]);
 
   const renderSettingRow = (
     title: string,
@@ -428,6 +507,311 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 'Single-user workstation token maps to local admin.',
                 <span className="cw-inbox-badge">Workstation Admin</span>,
               )}
+            </div>
+          )}
+
+          {section === 'people-mail' && (
+            <div className="cw-settings-cards">
+              {renderSettingRow(
+                'Your mailbox',
+                mailCfg?.current_mail_address
+                  ? `Signed in as ${mailCfg.current_user_id ?? 'this user'} — ${mailCfg.current_mail_address}.`
+                  : 'No mailbox address is assigned to the signed-in user yet.',
+                <span className="cw-inbox-badge">{mailCfg?.mail?.reader ?? 'local'}</span>,
+              )}
+              {renderSettingRow(
+                'Mail reader & relay',
+                `Reader: ${mailCfg?.mail?.reader ?? 'local'} · Relay: ${mailCfg?.mail?.relay_enabled ? 'on' : 'off'}`,
+                <button
+                  type="button"
+                  className="cw-btn"
+                  disabled={mailBusy}
+                  onClick={() =>
+                    void (async () => {
+                      setMailBusy(true);
+                      try {
+                        const r = await testMailConnection({});
+                        setStatusNote(r.ok ? `Mail server test passed: ${r.message}` : `Mail server test failed: ${r.message}`);
+                      } catch (err: unknown) {
+                        setStatusNote(err instanceof Error ? err.message : 'Mail server test failed.');
+                      } finally {
+                        setMailBusy(false);
+                      }
+                    })()
+                  }
+                >
+                  Test mail server
+                </button>,
+              )}
+              {renderSettingRow(
+                'Approved host ranges',
+                mailCfg?.mail?.allowed_host_cidrs?.length
+                  ? mailCfg.mail.allowed_host_cidrs.join(', ')
+                  : 'None — loopback only.',
+                <span className="cw-inbox-badge">{mailCfg?.mail?.ca_cert_path ?? 'System trust store'}</span>,
+              )}
+
+              <div className="cw-mem-val">Member mailboxes</div>
+              <div className="cw-mem-quote">
+                Assign each member a mailbox address. Passwords are sealed per member and never shown back after saving.
+              </div>
+              {mailAccounts.length === 0 && <div className="cw-mail-empty">No member mailboxes yet.</div>}
+              {mailAccounts.map((a) => {
+                const d = accountDrafts[a.user_id] ?? {
+                  email_address: a.email_address,
+                  display_name: a.display_name,
+                  smtp_username: a.smtp_username,
+                  enabled: a.enabled,
+                  password: '',
+                };
+                const patch = (p2: Partial<typeof d>) =>
+                  setAccountDrafts((prev) => ({ ...prev, [a.user_id]: { ...(prev[a.user_id] ?? d), ...p2 } }));
+                return (
+                  <div key={a.user_id} className="cw-contacts-row" data-testid={`mail-account-${a.user_id}`}>
+                    <span className="cw-mail-chip">{a.user_id}</span>
+                    <input className="cw-mail-input" type="email" value={d.email_address} onChange={(e) => patch({ email_address: e.target.value })} placeholder="name@maos.local" aria-label={`Mailbox address for ${a.user_id}`} />
+                    <input className="cw-mail-input" type="text" value={d.display_name} onChange={(e) => patch({ display_name: e.target.value })} placeholder="Display name" aria-label={`Display name for ${a.user_id}`} />
+                    <input className="cw-mail-input" type="text" value={d.smtp_username} onChange={(e) => patch({ smtp_username: e.target.value })} placeholder="Server username" aria-label={`Server username for ${a.user_id}`} />
+                    <input className="cw-mail-input" type="password" value={d.password} onChange={(e) => patch({ password: e.target.value })} placeholder={a.has_password ? 'Saved — leave blank to keep' : 'Password (sealed)'} aria-label={`Mailbox password for ${a.user_id}`} autoComplete="off" />
+                    <select className="cw-mail-input" value={d.enabled ? 'enabled' : 'disabled'} onChange={(e) => patch({ enabled: e.target.value === 'enabled' })} aria-label={`Mailbox state for ${a.user_id}`}>
+                      <option value="enabled">Enabled</option>
+                      <option value="disabled">Disabled</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="cw-btn cw-btn-primary"
+                      disabled={mailBusy}
+                      onClick={() =>
+                        void (async () => {
+                          setMailBusy(true);
+                          try {
+                            const saved = await upsertMailAccount(a.user_id, { ...d, password: d.password || undefined });
+                            setMailAccounts((prev) => prev.map((x) => (x.user_id === a.user_id ? saved : x)));
+                            setAccountDrafts((prev) => ({ ...prev, [a.user_id]: { ...saved, password: '' } }));
+                            setStatusNote('Mailbox saved.');
+                          } catch (err: unknown) {
+                            setStatusNote(err instanceof Error ? err.message : 'Could not save mailbox.');
+                          } finally {
+                            setMailBusy(false);
+                          }
+                        })()
+                      }
+                    >
+                      Save
+                    </button>
+                    {confirmDeleteUserId === a.user_id ? (
+                      <button
+                        type="button"
+                        className="cw-btn cw-btn-primary"
+                        disabled={mailBusy}
+                        onClick={() =>
+                          void (async () => {
+                            setMailBusy(true);
+                            try {
+                              await deleteMailAccount(a.user_id);
+                              setMailAccounts((prev) => prev.filter((x) => x.user_id !== a.user_id));
+                              setConfirmDeleteUserId(null);
+                              setStatusNote('Mailbox deleted.');
+                            } catch (err: unknown) {
+                              setStatusNote(err instanceof Error ? err.message : 'Could not delete mailbox.');
+                            } finally {
+                              setMailBusy(false);
+                            }
+                          })()
+                        }
+                      >
+                        Confirm delete
+                      </button>
+                    ) : (
+                      <button type="button" className="cw-btn" disabled={mailBusy} onClick={() => setConfirmDeleteUserId(a.user_id)}>
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              <div className="cw-mail-form-row" data-testid="mail-add-member-form">
+                <input className="cw-mail-input" type="text" value={newMember.user_id} onChange={(e) => setNewMember((m) => ({ ...m, user_id: e.target.value }))} placeholder="Member id" aria-label="New member id" />
+                <input className="cw-mail-input" type="email" value={newMember.email_address} onChange={(e) => setNewMember((m) => ({ ...m, email_address: e.target.value }))} placeholder="name@maos.local" aria-label="New member mailbox address" />
+                <input className="cw-mail-input" type="text" value={newMember.display_name} onChange={(e) => setNewMember((m) => ({ ...m, display_name: e.target.value }))} placeholder="Display name" aria-label="New member display name" />
+                <input className="cw-mail-input" type="text" value={newMember.smtp_username} onChange={(e) => setNewMember((m) => ({ ...m, smtp_username: e.target.value }))} placeholder="Server username" aria-label="New member server username" />
+                <input className="cw-mail-input" type="password" value={newMember.password} onChange={(e) => setNewMember((m) => ({ ...m, password: e.target.value }))} placeholder="Password (sealed)" aria-label="New member password" autoComplete="off" />
+                <button
+                  type="button"
+                  className="cw-btn cw-btn-primary"
+                  disabled={mailBusy || !newMember.user_id.trim()}
+                  onClick={() =>
+                    void (async () => {
+                      setMailBusy(true);
+                      try {
+                        const saved = await upsertMailAccount(newMember.user_id.trim(), {
+                          email_address: newMember.email_address,
+                          display_name: newMember.display_name,
+                          smtp_username: newMember.smtp_username,
+                          enabled: true,
+                          password: newMember.password || undefined,
+                        });
+                        setMailAccounts((prev) => [...prev.filter((x) => x.user_id !== saved.user_id), saved]);
+                        setAccountDrafts((prev) => ({ ...prev, [saved.user_id]: { ...saved, password: '' } }));
+                        setNewMember({ user_id: '', email_address: '', display_name: '', smtp_username: '', password: '' });
+                        setStatusNote('Mailbox saved.');
+                      } catch (err: unknown) {
+                        setStatusNote(err instanceof Error ? err.message : 'Could not save mailbox.');
+                      } finally {
+                        setMailBusy(false);
+                      }
+                    })()
+                  }
+                >
+                  Add mailbox
+                </button>
+              </div>
+
+              <div className="cw-mem-val">LAN peers</div>
+              <div className="cw-mem-quote">Pinned peers on the approved host ranges above. Configure the same link ID and shared key on both paired PCs; remove a peer to stop relaying to it.</div>
+              {mailPeers.map((peer) => (
+                <div key={peer.id} className="cw-contacts-row" data-testid={`mail-peer-${peer.id}`}>
+                  <div className="cw-contacts-main">
+                    <span className="cw-contacts-name">{peer.name}</span>
+                    <span className="cw-contacts-email">
+                      {peer.host}:{peer.port} · {peer.tls_mode ?? 'starttls'}
+                    </span>
+                  </div>
+                  {confirmDeletePeerId === peer.id ? (
+                    <button
+                      type="button"
+                      className="cw-btn cw-btn-primary"
+                      disabled={mailBusy}
+                      onClick={() =>
+                        void (async () => {
+                          setMailBusy(true);
+                          try {
+                            await deleteMailPeer(peer.id);
+                            setMailPeers((prev) => prev.filter((x) => x.id !== peer.id));
+                            setConfirmDeletePeerId(null);
+                            setStatusNote('Peer removed.');
+                          } catch (err: unknown) {
+                            setStatusNote(err instanceof Error ? err.message : 'Could not remove peer.');
+                          } finally {
+                            setMailBusy(false);
+                          }
+                        })()
+                      }
+                    >
+                      Confirm remove
+                    </button>
+                  ) : (
+                    <button type="button" className="cw-btn" disabled={mailBusy} onClick={() => setConfirmDeletePeerId(peer.id)}>
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
+              <div className="cw-mail-form-row" data-testid="mail-add-peer-form">
+                <input className="cw-mail-input" type="text" value={newPeer.name} onChange={(e) => setNewPeer((m) => ({ ...m, name: e.target.value }))} placeholder="Peer name" aria-label="New peer name" />
+                <input className="cw-mail-input" type="text" value={newPeer.host} onChange={(e) => setNewPeer((m) => ({ ...m, host: e.target.value }))} placeholder="192.168.1.50" aria-label="New peer host" />
+                <input className="cw-mail-input" type="number" value={newPeer.port} onChange={(e) => setNewPeer((m) => ({ ...m, port: e.target.value }))} placeholder="587" aria-label="New peer port" />
+                <select className="cw-mail-input" value={newPeer.tls_mode} onChange={(e) => setNewPeer((m) => ({ ...m, tls_mode: e.target.value }))} aria-label="New peer TLS mode">
+                  <option value="starttls">STARTTLS</option>
+                  <option value="tls">TLS</option>
+                  <option value="plain">Plain (loopback only)</option>
+                </select>
+                <button
+                  type="button"
+                  className="cw-btn cw-btn-primary"
+                  disabled={mailBusy || !newPeer.host.trim()}
+                  onClick={() =>
+                    void (async () => {
+                      setMailBusy(true);
+                      try {
+                        const saved = await addMailPeer({
+                          name: newPeer.name.trim() || newPeer.host.trim(),
+                          host: newPeer.host.trim(),
+                          port: Number(newPeer.port) || 587,
+                          tls_mode: newPeer.tls_mode,
+                          enabled: true,
+                        });
+                        setMailPeers((prev) => [...prev, saved]);
+                        setNewPeer({ name: '', host: '', port: '587', tls_mode: 'starttls' });
+                        setStatusNote('Peer added.');
+                      } catch (err: unknown) {
+                        setStatusNote(err instanceof Error ? err.message : 'Could not add peer.');
+                      } finally {
+                        setMailBusy(false);
+                      }
+                    })()
+                  }
+                >
+                  Add peer
+                </button>
+              </div>
+
+              <div className="cw-mem-val">Demo member switcher</div>
+              <div className="cw-mem-quote">
+                Session-only helper for shared workstations: saved member tokens stay in this browser session.
+                Switching swaps the active token and refreshes account data right away. Tokens are never sent in the URL.
+              </div>
+              {identities.map((idn) => (
+                <div key={idn.id} className="cw-contacts-row" data-testid={`demo-identity-${idn.id}`}>
+                  <div className="cw-contacts-main">
+                    <span className="cw-contacts-name">{idn.label}</span>
+                    {idn.email && <span className="cw-contacts-email">{idn.email}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="cw-btn cw-btn-primary"
+                    onClick={() => {
+                      const found = activateDemoIdentity(window.sessionStorage, idn.id);
+                      if (found) {
+                        saveToken(found.token);
+                        void refreshCore();
+                        setStatusNote(`Switched to ${found.label}. Open Mail to see that mailbox.`);
+                      }
+                    }}
+                  >
+                    Switch to {idn.label}
+                  </button>
+                  <button
+                    type="button"
+                    className="cw-btn"
+                    onClick={() => setIdentities(removeDemoIdentity(window.sessionStorage, idn.id))}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              <div className="cw-mail-form-row" data-testid="demo-identity-add-form">
+                <input className="cw-mail-input" type="text" value={newIdentity.label} onChange={(e) => setNewIdentity((m) => ({ ...m, label: e.target.value }))} placeholder="Label (e.g. Priya)" aria-label="Demo identity label" />
+                <input className="cw-mail-input" type="email" value={newIdentity.email} onChange={(e) => setNewIdentity((m) => ({ ...m, email: e.target.value }))} placeholder="name@maos.local (optional)" aria-label="Demo identity email" />
+                <input className="cw-mail-input" type="password" value={newIdentity.token} onChange={(e) => setNewIdentity((m) => ({ ...m, token: e.target.value }))} placeholder="Member token" aria-label="Demo identity token" autoComplete="off" />
+                <button
+                  type="button"
+                  className="cw-btn"
+                  disabled={!newIdentity.label.trim() || !newIdentity.token.trim()}
+                  onClick={() => {
+                    try {
+                      const next = upsertDemoIdentity(window.sessionStorage, {
+                        label: newIdentity.label,
+                        email: newIdentity.email || undefined,
+                        token: newIdentity.token,
+                      });
+                      setIdentities(next);
+                      setNewIdentity({ label: '', email: '', token: '' });
+                      setStatusNote('Demo identity saved in this session.');
+                    } catch (err: unknown) {
+                      setStatusNote(err instanceof Error ? err.message : 'Could not save demo identity.');
+                    }
+                  }}
+                >
+                  Save identity
+                </button>
+              </div>
+            </div>
+          )}
+
+          {section === 'people-contacts' && (
+            <div className="cw-settings-cards">
+              <ContactsView embedded />
             </div>
           )}
 

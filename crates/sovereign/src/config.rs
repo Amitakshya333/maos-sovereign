@@ -60,6 +60,30 @@ impl IpCidr {
             _ => false,
         }
     }
+
+    pub fn is_loopback_only(&self) -> bool {
+        match self.network {
+            IpAddr::V4(v4) => self.prefix >= 8 && v4.is_loopback(),
+            IpAddr::V6(v6) => self.prefix == 128 && v6.is_loopback(),
+        }
+    }
+
+    /// Canonical `addr/prefix` text (network is already masked at parse).
+    pub fn to_cidr_string(&self) -> String {
+        format!("{}/{}", self.network, self.prefix)
+    }
+}
+
+/// Returns true when `ip` (including IPv4-mapped IPv6 addresses) matches any CIDR in `cidrs`.
+pub fn ip_in_cidrs(ip: IpAddr, cidrs: &[IpCidr]) -> bool {
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    cidrs.iter().any(|cidr| cidr.contains(normalized))
 }
 
 fn mask_ip(ip: IpAddr, prefix: u8) -> IpAddr {
@@ -153,6 +177,11 @@ pub struct RingMailConfig {
     pub smtp_username: String,
     pub from_address: String,
     pub allowed_recipient_domains: Vec<String>,
+    pub allowed_host_cidrs: Vec<IpCidr>,
+    pub ca_cert_path: Option<PathBuf>,
+    pub relay_enabled: bool,
+    pub peers: Vec<RingMailPeerConfig>,
+    pub local_domains: Vec<String>,
     pub max_recipients: usize,
     pub max_attachments: usize,
     pub max_attachment_mb: usize,
@@ -160,6 +189,40 @@ pub struct RingMailConfig {
     pub reader: String,
     pub mailpit_api: String,
     pub demo_server: Option<RingMailDemoServerConfig>,
+}
+
+impl RingMailConfig {
+    /// Distinct ports used by configured SMTP and enabled relay peers.
+    pub fn mail_target_ports(&self) -> Vec<u16> {
+        let mut ports = std::collections::BTreeSet::new();
+        if self.smtp_port != 0 {
+            ports.insert(self.smtp_port);
+        }
+        if self.relay_enabled {
+            for peer in &self.peers {
+                if peer.enabled {
+                    if let Some((_, _, port)) = extract_url_scheme_host_port(&peer.base_url) {
+                        if port != 0 {
+                            ports.insert(port);
+                        }
+                    }
+                }
+            }
+        }
+        ports.into_iter().collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingMailPeerConfig {
+    pub peer_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub cidr: IpCidr,
+    pub ca_cert_path: Option<PathBuf>,
+    pub tls_fingerprint: Option<String>,
+    pub domain: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +285,12 @@ struct RawRingMail {
     smtp_username: Option<String>,
     from_address: Option<String>,
     allowed_recipient_domains: Option<Vec<String>>,
+    allowed_host_cidrs: Option<Vec<String>>,
+    ca_cert_path: Option<String>,
+    relay_enabled: Option<bool>,
+    #[serde(default)]
+    peers: Vec<RawRingMailPeer>,
+    local_domains: Option<Vec<String>>,
     max_recipients: Option<usize>,
     max_attachments: Option<usize>,
     max_attachment_mb: Option<usize>,
@@ -230,6 +299,18 @@ struct RawRingMail {
     mailpit_api: Option<String>,
     #[serde(default)]
     demo_server: RawRingMailDemoServer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRingMailPeer {
+    peer_id: Option<String>,
+    name: Option<String>,
+    base_url: Option<String>,
+    cidr: Option<String>,
+    ca_cert_path: Option<String>,
+    tls_fingerprint: Option<String>,
+    domain: Option<String>,
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1141,6 +1222,244 @@ fn parse_and_validate_ring(
     })
 }
 
+fn default_mail_host_cidrs() -> Result<Vec<IpCidr>> {
+    Ok(vec![
+        IpCidr::parse("127.0.0.0/8")?,
+        IpCidr::parse("::1/128")?,
+    ])
+}
+
+fn is_rfc1918_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_rfc4193_ula(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn validate_single_mail_cidr(raw: &str) -> Result<IpCidr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SovereignError::InvalidInput(
+            "ring.mail.allowed_host_cidrs entries must not be empty".to_owned(),
+        ));
+    }
+    let addr_part = trimmed
+        .split_once('/')
+        .map_or(trimmed, |(a, _)| a.trim())
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(IpAddr::V6(v6)) = addr_part.parse::<IpAddr>() {
+        if v6.to_ipv4_mapped().is_some() {
+            return Err(SovereignError::PolicyDenied(format!(
+                "IPv4-mapped IPv6 CIDR '{trimmed}' is not allowed in ring.mail"
+            )));
+        }
+    }
+
+    let cidr = IpCidr::parse(trimmed)?;
+    if cidr.prefix == 0 {
+        return Err(SovereignError::PolicyDenied(format!(
+            "wildcard CIDR '{trimmed}' is not allowed in ring.mail"
+        )));
+    }
+
+    match cidr.network {
+        IpAddr::V4(v4) => {
+            let first = u32::from(v4);
+            let mask = !0u32 << (32 - u32::from(cidr.prefix));
+            let last = first | !mask;
+            let first_ip = Ipv4Addr::from(first);
+            let last_ip = Ipv4Addr::from(last);
+
+            if cidr.prefix >= 8 && first_ip.is_loopback() && last_ip.is_loopback() {
+                return Ok(cidr);
+            }
+            if first_ip.octets()[0] == 0 {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "unspecified CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            if first_ip.is_link_local() || last_ip.is_link_local() {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "link-local CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            if first_ip.is_multicast() || last_ip.is_multicast() {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "multicast CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            if cidr.prefix < 16 {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "IPv4 CIDR '{trimmed}' prefix /{} is shorter than /16 minimum in ring.mail",
+                    cidr.prefix
+                )));
+            }
+            if !(is_rfc1918_v4(first_ip) && is_rfc1918_v4(last_ip)) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "non-private IPv4 CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            Ok(cidr)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if v6.to_ipv4_mapped().is_some()
+                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0xffff)
+            {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "IPv4-mapped IPv6 CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            let first = u128::from(v6);
+            let mask = !0u128 << (128 - u32::from(cidr.prefix));
+            let last = first | !mask;
+            let first_ip = Ipv6Addr::from(first);
+            let last_ip = Ipv6Addr::from(last);
+
+            if cidr.prefix == 128 && first_ip.is_loopback() {
+                return Ok(cidr);
+            }
+            if first_ip.is_unspecified() {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "unspecified IPv6 CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            if first_ip.is_multicast() || last_ip.is_multicast() {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "multicast IPv6 CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            if is_ipv6_link_local(first_ip) || is_ipv6_link_local(last_ip) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "link-local IPv6 CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            if cidr.prefix < 48 {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "IPv6 CIDR '{trimmed}' prefix /{} is shorter than /48 minimum in ring.mail",
+                    cidr.prefix
+                )));
+            }
+            if !(is_rfc4193_ula(first_ip) && is_rfc4193_ula(last_ip)) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "non-ULA IPv6 CIDR '{trimmed}' is not allowed in ring.mail"
+                )));
+            }
+            Ok(cidr)
+        }
+    }
+}
+
+/// Atomically parses and validates `[ring.mail].allowed_host_cidrs`.
+/// Any invalid, wildcard, public, link-local, multicast, unspecified, or IPv4-mapped CIDR fails the entire list.
+pub fn validate_mail_host_cidrs(raw_cidrs: &[String]) -> Result<Vec<IpCidr>> {
+    if raw_cidrs.is_empty() {
+        return Err(SovereignError::InvalidInput(
+            "ring.mail.allowed_host_cidrs must not be empty".to_owned(),
+        ));
+    }
+    let mut parsed = Vec::with_capacity(raw_cidrs.len());
+    for raw in raw_cidrs {
+        parsed.push(validate_single_mail_cidr(raw)?);
+    }
+    Ok(parsed)
+}
+
+fn parse_and_validate_mail_peer(
+    raw: &RawRingMailPeer,
+    base_dir: &Path,
+) -> Result<RingMailPeerConfig> {
+    let enabled = raw.enabled.unwrap_or(true);
+    let peer_id = clean_opt(raw.peer_id.clone()).unwrap_or_default();
+    let name = clean_opt(raw.name.clone()).unwrap_or_else(|| peer_id.clone());
+    let base_url = clean_opt(raw.base_url.clone()).unwrap_or_default();
+    let domain = clean_opt(raw.domain.clone())
+        .map(|d| d.to_ascii_lowercase())
+        .unwrap_or_default();
+    let ca_cert_path = resolve_optional(base_dir, raw.ca_cert_path.as_deref());
+    let tls_fingerprint = clean_opt(raw.tls_fingerprint.clone());
+
+    if enabled {
+        if peer_id.is_empty() {
+            return Err(SovereignError::InvalidInput(
+                "ring.mail.peers entry must specify a non-empty peer_id".to_owned(),
+            ));
+        }
+        if domain.is_empty() || domain.contains('@') || domain.chars().any(char::is_whitespace) {
+            return Err(SovereignError::InvalidInput(format!(
+                "ring.mail.peers '{peer_id}' has invalid domain '{domain}'"
+            )));
+        }
+        let raw_cidr = clean_opt(raw.cidr.clone()).ok_or_else(|| {
+            SovereignError::InvalidInput(format!(
+                "ring.mail.peers '{peer_id}' must specify cidr"
+            ))
+        })?;
+        let cidr = validate_single_mail_cidr(&raw_cidr)?;
+        let (scheme, host, port) = extract_url_scheme_host_port(&base_url).ok_or_else(|| {
+            SovereignError::InvalidInput(format!(
+                "ring.mail.peers '{peer_id}' has invalid base_url '{base_url}'"
+            ))
+        })?;
+        if port == 0 {
+            return Err(SovereignError::InvalidInput(format!(
+                "ring.mail.peers '{peer_id}' base_url port must be non-zero"
+            )));
+        }
+        if scheme == "http" && !is_loopback_host_name(&host) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "ring.mail.peers '{peer_id}' must use https:// for non-loopback base_url '{base_url}'"
+            )));
+        }
+        if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+            if let IpAddr::V6(v6) = ip {
+                if v6.to_ipv4_mapped().is_some() {
+                    return Err(SovereignError::PolicyDenied(format!(
+                        "ring.mail.peers '{peer_id}' rejects IPv4-mapped IPv6 host"
+                    )));
+                }
+            }
+            if !cidr.contains(ip) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "ring.mail.peers '{peer_id}' base_url IP '{ip}' is outside its cidr"
+                )));
+            }
+        }
+        Ok(RingMailPeerConfig {
+            peer_id,
+            name,
+            base_url,
+            cidr,
+            ca_cert_path,
+            tls_fingerprint,
+            domain,
+            enabled,
+        })
+    } else {
+        let cidr = match clean_opt(raw.cidr.clone()) {
+            Some(c) => validate_single_mail_cidr(&c)?,
+            None => IpCidr::parse("127.0.0.1/32")?,
+        };
+        Ok(RingMailPeerConfig {
+            peer_id,
+            name,
+            base_url,
+            cidr,
+            ca_cert_path,
+            tls_fingerprint,
+            domain,
+            enabled,
+        })
+    }
+}
+
 fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<RingMailConfig> {
     let enabled = raw.enabled.unwrap_or(false);
     let smtp_host = non_empty_or(raw.smtp_host.clone(), "127.0.0.1");
@@ -1151,37 +1470,100 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
             "invalid ring.mail.smtp_tls '{smtp_tls}'"
         )));
     }
-    if smtp_tls == "none" && !is_loopback_host_name(&smtp_host) {
+
+    let allowed_host_cidrs = match raw.allowed_host_cidrs {
+        Some(ref raw_list) => validate_mail_host_cidrs(raw_list)?,
+        None => default_mail_host_cidrs()?,
+    };
+    let ca_cert_path = resolve_optional(base_dir, raw.ca_cert_path.as_deref());
+    let relay_enabled = raw.relay_enabled.unwrap_or(false);
+
+    let mut peers = Vec::with_capacity(raw.peers.len());
+    let mut seen_peer_ids = std::collections::HashSet::new();
+    for raw_peer in &raw.peers {
+        let peer = parse_and_validate_mail_peer(raw_peer, base_dir)?;
+        if peer.enabled && !seen_peer_ids.insert(peer.peer_id.clone()) {
+            return Err(SovereignError::InvalidInput(format!(
+                "duplicate peer_id '{}' in ring.mail.peers",
+                peer.peer_id
+            )));
+        }
+        peers.push(peer);
+    }
+
+    let has_non_loopback_peer = relay_enabled
+        && peers.iter().any(|p| {
+            p.enabled
+                && (!p.cidr.is_loopback_only()
+                    || extract_url_host(&p.base_url)
+                        .is_some_and(|h| !is_loopback_host_name(&h)))
+        });
+
+    if smtp_tls == "none" && (!is_loopback_host_name(&smtp_host) || has_non_loopback_peer) {
         return Err(SovereignError::PolicyDenied(
-            "ring.mail.smtp_tls \"none\" is only allowed for a loopback smtp_host".to_owned(),
+            "ring.mail.smtp_tls \"none\" is only allowed when smtp_host and enabled peers are loopback; use \"starttls\" or \"tls\""
+                .to_owned(),
         ));
     }
 
+    let smtp_host_clean = smtp_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if !is_loopback_host_name(&smtp_host) {
+        if let Ok(ip) = smtp_host_clean.parse::<IpAddr>() {
+            if let IpAddr::V6(v6) = ip {
+                if v6.to_ipv4_mapped().is_some() {
+                    return Err(SovereignError::PolicyDenied(format!(
+                        "ring.mail host '{smtp_host}' cannot use IPv4-mapped IPv6"
+                    )));
+                }
+            }
+            if !ip_in_cidrs(ip, &allowed_host_cidrs) {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "ring.mail host '{smtp_host}' must be a loopback host or inside ring.mail.allowed_host_cidrs"
+                )));
+            }
+        } else if !allowed_host_cidrs.iter().any(|c| !c.is_loopback_only()) {
+            return Err(SovereignError::PolicyDenied(format!(
+                "ring.mail host '{smtp_host}' must be a loopback host unless a private CIDR is set in ring.mail.allowed_host_cidrs"
+            )));
+        }
+    }
+
     let smtp_username = raw.smtp_username.clone().unwrap_or_default();
-    let from_address = non_empty_or(raw.from_address.clone(), "ring@plant.local");
-    let allowed_recipient_domains = raw
+    let from_address = non_empty_or(raw.from_address.clone(), "ring@maos.local");
+    let allowed_recipient_domains: Vec<String> = raw
         .allowed_recipient_domains
         .clone()
-        .unwrap_or_else(|| vec!["plant.local".to_owned()])
+        .unwrap_or_else(|| vec!["maos.local".to_owned()])
         .into_iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let local_domains: Vec<String> = match raw.local_domains {
+        Some(ref list) => list
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => {
+            if allowed_recipient_domains.is_empty() {
+                vec!["maos.local".to_owned()]
+            } else {
+                allowed_recipient_domains.clone()
+            }
+        }
+    };
 
-    if !is_loopback_host_name(&smtp_host) {
-        return Err(SovereignError::PolicyDenied(format!(
-            "ring.mail host '{smtp_host}' must be a loopback host (external mail is disabled)"
-        )));
-    }
-
-    let reader = non_empty_or(raw.reader.clone(), "mailpit");
+    let reader = non_empty_or(raw.reader.clone(), "local");
     if reader == "imap" {
         return Err(SovereignError::InvalidInput(
-            "ring.mail.reader \"imap\" is not implemented yet (post-SIH); use \"mailpit\" or \"none\""
+            "ring.mail.reader='imap' is deferred; use reader='local' with LAN peer relay or mailpit"
                 .to_owned(),
         ));
     }
-    if !matches!(reader.as_str(), "mailpit" | "none") {
+    if !matches!(reader.as_str(), "local" | "mailpit" | "none") {
         return Err(SovereignError::InvalidInput(format!(
             "invalid ring.mail.reader '{reader}'"
         )));
@@ -1262,6 +1644,11 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
         smtp_username,
         from_address,
         allowed_recipient_domains,
+        allowed_host_cidrs,
+        ca_cert_path,
+        relay_enabled,
+        peers,
+        local_domains,
         max_recipients: raw.max_recipients.unwrap_or(5),
         max_attachments: raw.max_attachments.unwrap_or(5),
         max_attachment_mb: raw.max_attachment_mb.unwrap_or(10),
@@ -1283,19 +1670,42 @@ fn is_loopback_host_name(host: &str) -> bool {
     false
 }
 
-fn extract_url_host(url: &str) -> Option<String> {
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))?;
+fn extract_url_scheme_host_port(url: &str) -> Option<(&'static str, String, u16)> {
+    let trimmed = url.trim();
+    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", 80u16, r)
+    } else {
+        ("https", 443u16, trimmed.strip_prefix("https://")?)
+    };
     let authority = rest.split('/').next()?;
-    let host_port = authority.rsplit('@').next()?;
-    if let Some(bracketed) = host_port.strip_prefix('[') {
-        let addr = bracketed.split(']').next()?;
-        return (!addr.is_empty()).then(|| addr.to_owned());
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
+        return None;
     }
-    let host = host_port.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_owned())
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (addr, after) = bracketed.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            after.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        return Some((scheme, addr.to_owned(), port));
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((scheme, host.to_owned(), port));
+    }
+    Some((scheme, authority.to_owned(), default_port))
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    extract_url_scheme_host_port(url).map(|(_, host, _)| host)
 }
 
 #[cfg(test)]
@@ -1488,7 +1898,7 @@ mod tests {
     }
 
     #[test]
-    fn non_loopback_mail_host_is_always_rejected_even_with_tls() {
+    fn non_loopback_mail_host_rejected_on_defaults_and_wildcard_cidrs() {
         let root = std::env::temp_dir().join(format!(
             "sovereign_cfg_mail_loopback_{}_{}",
             std::process::id(),
@@ -1496,21 +1906,199 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let cfg = root.join("sovereign.toml");
+
+        // Default allowed_host_cidrs is loopback-only, so non-loopback fails even with TLS.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"mail.example.com\"\nsmtp_tls = \"starttls\"\nreader = \"none\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "err={err}");
+
+        // Explicit wildcard cidrs are rejected by validate_mail_host_cidrs directly.
         std::fs::write(
             &cfg,
             "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"mail.example.com\"\nsmtp_tls = \"starttls\"\nallowed_host_cidrs = [\"0.0.0.0/0\", \"::/0\"]\nreader = \"none\"\n",
         )
         .unwrap();
         let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
-        assert!(err.to_string().contains("loopback"), "err={err}");
+        assert!(err.to_string().contains("wildcard CIDR"), "err={err}");
 
+        // mailpit_api remains strictly loopback even when private mail host CIDRs exist.
         std::fs::write(
             &cfg,
-            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"127.0.0.1\"\nsmtp_tls = \"none\"\nreader = \"mailpit\"\nmailpit_api = \"http://10.0.0.5:8025\"\n",
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"127.0.0.1\"\nsmtp_tls = \"none\"\nallowed_host_cidrs = [\"10.0.0.0/24\"]\nreader = \"mailpit\"\nmailpit_api = \"http://10.0.0.5:8025\"\n",
         )
         .unwrap();
         let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
         assert!(err.to_string().contains("loopback"), "err={err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ring_mail_defaults_are_neutral_and_legacy_explicit_domains_parse() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_mail_defaults_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let cfg = root.join("sovereign.toml");
+
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap();
+        assert_eq!(loaded.ring.mail.from_address, "ring@maos.local");
+        assert_eq!(
+            loaded.ring.mail.allowed_recipient_domains,
+            vec!["maos.local".to_owned()]
+        );
+        assert_eq!(loaded.ring.mail.local_domains, vec!["maos.local".to_owned()]);
+        assert_eq!(loaded.ring.mail.reader, "local");
+        assert_eq!(
+            loaded.ring.mail.allowed_host_cidrs,
+            vec![
+                IpCidr::parse("127.0.0.0/8").unwrap(),
+                IpCidr::parse("::1/128").unwrap()
+            ]
+        );
+        assert!(!loaded.ring.mail.relay_enabled);
+        assert!(loaded.ring.mail.peers.is_empty());
+        assert!(loaded.ring.mail.ca_cert_path.is_none());
+
+        // Legacy explicit domain config parses without regression.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nfrom_address = \"ring@plant.local\"\nallowed_recipient_domains = [\"plant.local\"]\nreader = \"mailpit\"\n",
+        )
+        .unwrap();
+        let legacy = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap();
+        assert_eq!(legacy.ring.mail.from_address, "ring@plant.local");
+        assert_eq!(
+            legacy.ring.mail.allowed_recipient_domains,
+            vec!["plant.local".to_owned()]
+        );
+        assert_eq!(legacy.ring.mail.reader, "mailpit");
+
+        // IMAP reader remains explicitly deferred.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nreader = \"imap\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("reader='imap' is deferred"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ring_mail_cidrs_validate_strictly_and_atomically() {
+        let valid = validate_mail_host_cidrs(&[
+            "127.0.0.0/8".to_owned(),
+            "::1/128".to_owned(),
+            "192.168.10.0/24".to_owned(),
+            "10.0.0.5/32".to_owned(),
+            "172.16.4.0/24".to_owned(),
+            "fd00:1234:5678::/48".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(valid.len(), 6);
+        assert!(ip_in_cidrs("192.168.10.44".parse().unwrap(), &valid));
+        assert!(ip_in_cidrs("::ffff:192.168.10.44".parse().unwrap(), &valid));
+        assert!(ip_in_cidrs("fd00:1234:5678::1".parse().unwrap(), &valid));
+        assert!(!ip_in_cidrs("8.8.8.8".parse().unwrap(), &valid));
+
+        for bad in [
+            vec![],
+            vec!["".to_owned()],
+            vec!["not-a-cidr".to_owned()],
+            vec!["10.0.0.0/8".to_owned()],
+            vec!["172.16.0.0/12".to_owned()],
+            vec!["169.254.169.254/32".to_owned()],
+            vec!["fe80::/64".to_owned()],
+            vec!["fd00:1234::/32".to_owned()],
+            vec!["224.0.0.0/24".to_owned()],
+            vec!["ff02::/64".to_owned()],
+            vec!["0.0.0.0/24".to_owned()],
+            vec!["8.8.8.0/24".to_owned()],
+            vec!["2001:db8::/48".to_owned()],
+            vec!["::ffff:192.168.1.0/120".to_owned()],
+            // Atomic failure when mixed with a valid entry:
+            vec!["192.168.1.0/24".to_owned(), "8.8.8.8/32".to_owned()],
+        ] {
+            let res = validate_mail_host_cidrs(&bad);
+            assert!(res.is_err(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn ring_mail_lan_policy_isolates_server_lan_cidrs_enforces_tls_and_validates_peers() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign_cfg_mail_lan_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let cfg = root.join("sovereign.toml");
+
+        // [server].lan_allowed_cidrs MUST NOT grant [ring.mail] permission.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\nlan_allowed_cidrs = [\"192.168.1.0/24\"]\n[ring.mail]\nsmtp_host = \"192.168.1.50\"\nsmtp_tls = \"starttls\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("allowed_host_cidrs"), "err={err}");
+
+        // Non-loopback SMTP with smtp_tls = "none" MUST fail even when CIDR matches.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"192.168.1.50\"\nsmtp_tls = \"none\"\nallowed_host_cidrs = [\"192.168.1.0/24\"]\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("smtp_tls"), "err={err}");
+
+        // Valid RFC1918 /24 with starttls + TLS LAN peer + ca_cert_path parses cleanly.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nenabled = true\nsmtp_host = \"192.168.1.50\"\nsmtp_port = 587\nsmtp_tls = \"starttls\"\nallowed_host_cidrs = [\"192.168.1.0/24\"]\nca_cert_path = \"./certs/lan-ca.pem\"\nrelay_enabled = true\nlocal_domains = [\"maos.local\", \"branch.local\"]\n[[ring.mail.peers]]\npeer_id = \"branch-a\"\nname = \"Branch A\"\nbase_url = \"https://192.168.1.60:7341\"\ncidr = \"192.168.1.0/24\"\ndomain = \"branch.local\"\n",
+        )
+        .unwrap();
+        let loaded = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap();
+        assert_eq!(loaded.ring.mail.mail_target_ports(), vec![587, 7341]);
+        assert!(loaded
+            .ring
+            .mail
+            .ca_cert_path
+            .as_ref()
+            .is_some_and(|p| p.ends_with("certs/lan-ca.pem") || p.ends_with("certs\\lan-ca.pem")));
+        assert_eq!(loaded.ring.mail.peers.len(), 1);
+        assert_eq!(loaded.ring.mail.peers[0].peer_id, "branch-a");
+
+        // Enabled peer using http:// on non-loopback fails cleanly.
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nrelay_enabled = true\nsmtp_tls = \"tls\"\n[[ring.mail.peers]]\npeer_id = \"branch-a\"\nbase_url = \"http://192.168.1.60:7341\"\ncidr = \"192.168.1.0/24\"\ndomain = \"branch.local\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("https://"), "err={err}");
+
+        // Enabled relay peer with non-loopback host still rejects smtp_tls = "none".
+        std::fs::write(
+            &cfg,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nrelay_enabled = true\nsmtp_host = \"127.0.0.1\"\nsmtp_tls = \"none\"\n[[ring.mail.peers]]\npeer_id = \"branch-a\"\nbase_url = \"https://192.168.1.60:7341\"\ncidr = \"192.168.1.0/24\"\ndomain = \"branch.local\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("smtp_tls"), "err={err}");
+
         let _ = std::fs::remove_dir_all(root);
     }
 

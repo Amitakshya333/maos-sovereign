@@ -770,7 +770,7 @@ async fn inbox_api_routes_list_resolve_enforce_strict_and_unknown_api_404s() {
             &json!({
                 "tier": "strict",
                 "tool": "email_send",
-                "preview": { "kind": "email", "to": "ops@plant.local", "subject": "Status" }
+                "preview": { "kind": "email", "to": "ops@maos.local", "subject": "Status" }
             })
             .to_string(),
         )

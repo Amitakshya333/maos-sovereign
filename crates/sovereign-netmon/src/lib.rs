@@ -8,7 +8,8 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use sovereign_types::{
-    NetMonitor, NetStatus, Result, Sandbox, SandboxLimits, SandboxOutput, SovereignError,
+    NetMonitor, NetStatus, Result, Sandbox, SandboxLimits, SandboxOutput, SocketObservation,
+    SovereignError,
 };
 
 #[cfg(any(target_os = "linux", test))]
@@ -23,14 +24,24 @@ pub fn netmon_stub_version() -> &'static str {
 }
 
 /// OS-backed process-tree socket monitor implementing [`NetMonitor`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SovereignNetMonitor;
+#[derive(Debug, Default, Clone)]
+pub struct SovereignNetMonitor {
+    allowed: Vec<LanMailTarget>,
+}
 
 impl SovereignNetMonitor {
-    /// Creates a new [`SovereignNetMonitor`].
+    /// Creates a new [`SovereignNetMonitor`] with no LAN mail targets
+    /// (zero behavioral change: any non-loopback remote is external).
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Creates a [`SovereignNetMonitor`] that classifies sockets matching
+    /// `allowed` LAN mail targets as [`NetStatus::LanScoped`].
+    #[must_use]
+    pub fn new_with_allowed(allowed: Vec<LanMailTarget>) -> Self {
+        Self { allowed }
     }
 }
 
@@ -38,11 +49,11 @@ impl NetMonitor for SovereignNetMonitor {
     fn snapshot(&self, root_pid: u32) -> NetStatus {
         #[cfg(windows)]
         {
-            windows::snapshot_process_tree(root_pid)
+            windows::snapshot_process_tree(root_pid, &self.allowed)
         }
         #[cfg(target_os = "linux")]
         {
-            linux::snapshot_process_tree(root_pid)
+            linux::snapshot_process_tree(root_pid, &self.allowed)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -127,8 +138,173 @@ pub(crate) fn is_unspecified_ip(ip: IpAddr) -> bool {
 /// Returns `true` when a remote peer endpoint constitutes a non-loopback
 /// external network observation.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[allow(dead_code)] // compatibility shim; platform snapshots use classify_remote
 pub(crate) fn is_external_remote(remote_ip: IpAddr, remote_port: u16) -> bool {
-    remote_port != 0 && !is_unspecified_ip(remote_ip) && !is_loopback_ip(remote_ip)
+    classify_remote(remote_ip, remote_port, &[]) == RemoteKind::External
+}
+
+/// How a remote socket endpoint is classified for netmon purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    /// Loopback, unspecified, or port 0: ignored (part of `Clean`).
+    Loopback,
+    /// Matches an admin-approved LAN mail target (CIDR + port).
+    LanScoped,
+    /// Anything else off-loopback.
+    External,
+}
+
+/// An admin-approved LAN mail target: a strict LAN CIDR plus exact ports.
+///
+/// Only loopback, RFC1918, and RFC4193 ULA networks are accepted; public,
+/// multicast, link-local, and over-broad prefixes are rejected at parse time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanMailTarget {
+    network: IpAddr,
+    prefix_len: u32,
+    ports: Vec<u16>,
+}
+
+impl LanMailTarget {
+    /// Parse and validate a CIDR (`addr/prefix`) plus non-empty nonzero ports.
+    pub fn parse(cidr: &str, ports: Vec<u16>) -> std::result::Result<Self, String> {
+        if ports.is_empty() {
+            return Err("LAN mail target ports must not be empty".into());
+        }
+        if ports.contains(&0) {
+            return Err("LAN mail target ports must not contain port 0".into());
+        }
+        let cidr = cidr.trim();
+        let (addr_text, prefix_text) = cidr
+            .split_once('/')
+            .ok_or_else(|| format!("LAN mail target '{cidr}' is missing '/'"))?;
+        let mut ip: IpAddr = addr_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("LAN mail target '{cidr}' has an invalid address"))?;
+        let mut prefix_len: u32 = prefix_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("LAN mail target '{cidr}' has an invalid prefix length"))?;
+        if let IpAddr::V6(v6) = ip {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let Some(v4_prefix) = prefix_len.checked_sub(96) else {
+                    return Err(format!(
+                        "IPv4-mapped LAN mail target '{cidr}' prefix must be at least /112"
+                    ));
+                };
+                ip = IpAddr::V4(v4);
+                prefix_len = v4_prefix;
+            }
+        }
+        let network = match ip {
+            IpAddr::V4(v4) => {
+                // Loopback keeps its natural /8; RFC1918 targets need >= /16.
+                let min_prefix = if v4.is_loopback() { 8 } else { 16 };
+                if prefix_len < min_prefix || prefix_len > 32 {
+                    return Err(format!(
+                        "IPv4 LAN mail target '{cidr}' prefix /{prefix_len} is shorter than /{min_prefix}"
+                    ));
+                }
+                if !is_allowed_ipv4(v4) {
+                    return Err(format!(
+                        "IPv4 LAN mail target '{cidr}' is not loopback or RFC1918"
+                    ));
+                }
+                IpAddr::V4(mask_ipv4(v4, prefix_len))
+            }
+            IpAddr::V6(v6) => {
+                if !(48..=128).contains(&prefix_len) {
+                    return Err(format!(
+                        "IPv6 LAN mail target '{cidr}' prefix /{prefix_len} is shorter than /48"
+                    ));
+                }
+                if !is_allowed_ipv6(v6) {
+                    return Err(format!(
+                        "IPv6 LAN mail target '{cidr}' is not loopback or RFC4193 ULA"
+                    ));
+                }
+                IpAddr::V6(mask_ipv6(v6, prefix_len))
+            }
+        };
+        Ok(Self {
+            network,
+            prefix_len,
+            ports,
+        })
+    }
+
+    /// True when `ip` (IPv4-mapped forms unmapped first) is inside this target.
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+        match (unmap_ip(ip), self.network) {
+            (IpAddr::V4(v4), IpAddr::V4(net)) => mask_ipv4(v4, self.prefix_len) == net,
+            (IpAddr::V6(v6), IpAddr::V6(net)) => mask_ipv6(v6, self.prefix_len) == net,
+            _ => false,
+        }
+    }
+
+    /// True when `ip` is inside this target and `port` is an approved port.
+    pub(crate) fn matches(&self, ip: IpAddr, port: u16) -> bool {
+        self.ports.contains(&port) && self.contains(ip)
+    }
+}
+
+/// Classify a remote endpoint against approved LAN mail targets.
+///
+/// Loopback, unspecified, and port-0 endpoints are `Loopback` (ignored);
+/// endpoints matching an allowed target are `LanScoped`; everything else
+/// off-loopback is `External`. With an empty `allowed` slice this is exactly
+/// the legacy `is_external_remote` behavior.
+pub fn classify_remote(ip: IpAddr, port: u16, allowed: &[LanMailTarget]) -> RemoteKind {
+    let ip = unmap_ip(ip);
+    if port == 0 || is_unspecified_ip(ip) || is_loopback_ip(ip) {
+        return RemoteKind::Loopback;
+    }
+    if allowed.iter().any(|target| target.matches(ip, port)) {
+        return RemoteKind::LanScoped;
+    }
+    RemoteKind::External
+}
+
+/// Aggregate lan/violations observations with precedence
+/// `Violation > LanScoped > Clean`.
+pub(crate) fn aggregate_status(
+    lan_obs: Vec<SocketObservation>,
+    viol_obs: Vec<SocketObservation>,
+) -> NetStatus {
+    if !viol_obs.is_empty() {
+        NetStatus::Violation(viol_obs)
+    } else if !lan_obs.is_empty() {
+        NetStatus::LanScoped(lan_obs)
+    } else {
+        NetStatus::Clean
+    }
+}
+
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn is_allowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback() || a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn is_allowed_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn mask_ipv4(ip: std::net::Ipv4Addr, prefix_len: u32) -> std::net::Ipv4Addr {
+    let mask = u32::MAX.checked_shl(32 - prefix_len).unwrap_or(0);
+    std::net::Ipv4Addr::from(u32::from(ip) & mask)
+}
+
+fn mask_ipv6(ip: std::net::Ipv6Addr, prefix_len: u32) -> std::net::Ipv6Addr {
+    let mask = u128::MAX.checked_shl(128 - prefix_len).unwrap_or(0);
+    std::net::Ipv6Addr::from(u128::from(ip) & mask)
 }
 
 #[cfg(test)]
@@ -375,5 +551,113 @@ mod tests {
             isolation_tier: "windows_appcontainer".into(),
         };
         assert!(!is_canary_blocked(&timed_out_probe));
+    }
+
+    fn obs(pid: u32) -> sovereign_types::SocketObservation {
+        sovereign_types::SocketObservation {
+            pid,
+            protocol: "tcp4".into(),
+            local_addr: "192.168.1.10:51111".into(),
+            remote_addr: "192.168.1.50:587".into(),
+        }
+    }
+
+    #[test]
+    fn lan_target_validator_rejects_unsafe_cidrs_and_ports() {
+        for cidr in [
+            "0.0.0.0/0",
+            "8.8.8.8/32",
+            "192.168.0.0/15",
+            "169.254.1.0/24",
+            "fe80::/64",
+            "224.0.0.0/24",
+            "::/0",
+            "2001:db8::/32",
+        ] {
+            assert!(
+                LanMailTarget::parse(cidr, vec![587]).is_err(),
+                "must reject {cidr}"
+            );
+        }
+        assert!(LanMailTarget::parse("192.168.1.50/32", vec![]).is_err());
+        assert!(LanMailTarget::parse("192.168.1.50/32", vec![0]).is_err());
+        assert!(LanMailTarget::parse("192.168.1.50", vec![587]).is_err());
+        assert!(LanMailTarget::parse("not-an-ip/24", vec![587]).is_err());
+        assert!(LanMailTarget::parse("192.168.1.50/33", vec![587]).is_err());
+        assert!(LanMailTarget::parse("fd12:3456::/47", vec![587]).is_err());
+    }
+
+    #[test]
+    fn lan_target_validator_accepts_lan_cidrs() {
+        assert!(LanMailTarget::parse("192.168.1.50/32", vec![587]).is_ok());
+        assert!(LanMailTarget::parse("10.20.0.0/16", vec![465, 8443]).is_ok());
+        assert!(LanMailTarget::parse("fd12:3456::/48", vec![587]).is_ok());
+        assert!(LanMailTarget::parse("127.0.0.0/8", vec![1025]).is_ok());
+        assert!(LanMailTarget::parse("::1/128", vec![1025]).is_ok());
+        assert!(LanMailTarget::parse("172.20.0.0/16", vec![587]).is_ok());
+    }
+
+    #[test]
+    fn classify_remote_lan_scoped_and_external() {
+        let allowed = vec![
+            LanMailTarget::parse("192.168.1.50/32", vec![587]).expect("target v4 host"),
+            LanMailTarget::parse("fd12:3456::/48", vec![587]).expect("target ula"),
+            LanMailTarget::parse("10.20.0.0/16", vec![465, 8443]).expect("target rfc1918"),
+        ];
+        assert_eq!(
+            classify_remote("192.168.1.50".parse().unwrap(), 587, &allowed),
+            RemoteKind::LanScoped
+        );
+        assert_eq!(
+            classify_remote("fd12:3456::99".parse().unwrap(), 587, &allowed),
+            RemoteKind::LanScoped
+        );
+        assert_eq!(
+            classify_remote("::ffff:192.168.1.50".parse().unwrap(), 587, &allowed),
+            RemoteKind::LanScoped
+        );
+        assert_eq!(
+            classify_remote("10.20.9.9".parse().unwrap(), 465, &allowed),
+            RemoteKind::LanScoped
+        );
+        assert_eq!(
+            classify_remote("192.168.1.50".parse().unwrap(), 22, &allowed),
+            RemoteKind::External
+        );
+        assert_eq!(
+            classify_remote("192.168.1.51".parse().unwrap(), 587, &allowed),
+            RemoteKind::External
+        );
+        assert_eq!(
+            classify_remote("127.0.0.1".parse().unwrap(), 587, &allowed),
+            RemoteKind::Loopback
+        );
+        assert_eq!(
+            classify_remote("8.8.8.8".parse().unwrap(), 587, &allowed),
+            RemoteKind::External
+        );
+        for (ip, port) in [("8.8.8.8", 443), ("127.0.0.1", 443), ("192.168.1.50", 587)] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(
+                classify_remote(ip, port, &[]) == RemoteKind::External,
+                is_external_remote(ip, port),
+                "{ip}:{port}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_status_precedence() {
+        let lan = vec![obs(1)];
+        let viol = vec![obs(2)];
+        assert_eq!(
+            aggregate_status(lan.clone(), viol.clone()),
+            NetStatus::Violation(viol)
+        );
+        assert_eq!(
+            aggregate_status(lan.clone(), vec![]),
+            NetStatus::LanScoped(lan)
+        );
+        assert_eq!(aggregate_status(vec![], vec![]), NetStatus::Clean);
     }
 }

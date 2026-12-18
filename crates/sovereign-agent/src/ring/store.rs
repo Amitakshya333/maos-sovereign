@@ -9,10 +9,14 @@ use crate::ring::types::{
     RunStatus, TelemetryEntry, ThreadDocRow, UpsertThreadDocInput, VPath, ABOUT_ME_CAP_CHARS,
     DEFAULT_MEMORY_CAP_CHARS, ROUTINE_CARD_TTL_HOURS,
 };
+use crate::ring::mail::{
+    parse_strict_email_address, sanitize_or_validate_inbound_headers, MailCaller, MailFuture,
+    MailMessage, MailReader, MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE ring_runs (
@@ -302,6 +306,65 @@ CREATE INDEX IF NOT EXISTS idx_ring_routine_runs_rtn
   ON ring_routine_runs(routine_id, triggered_at DESC);
 "#;
 
+const MIGRATION_MAIL_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ring_mail_accounts (
+  user_id        TEXT PRIMARY KEY,
+  email_address  TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name   TEXT NOT NULL DEFAULT '',
+  smtp_username  TEXT NOT NULL DEFAULT '',
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  updated_at     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ring_mail_messages (
+  msg_id           TEXT PRIMARY KEY,
+  owner_user_id    TEXT NOT NULL,
+  folder           TEXT NOT NULL CHECK(folder IN ('inbox','sent')),
+  from_addr        TEXT NOT NULL,
+  from_user_id     TEXT,
+  to_json          TEXT NOT NULL,
+  cc_json          TEXT NOT NULL DEFAULT '[]',
+  subject          TEXT NOT NULL,
+  body_text        TEXT NOT NULL,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  in_reply_to      TEXT,
+  message_id       TEXT NOT NULL,
+  source           TEXT NOT NULL DEFAULT 'local',
+  is_read          INTEGER NOT NULL DEFAULT 0,
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ring_mail_owner
+  ON ring_mail_messages(owner_user_id, folder, created_at DESC);
+CREATE TABLE IF NOT EXISTS ring_mail_peers (
+  peer_id         TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  base_url        TEXT NOT NULL,
+  cidr            TEXT NOT NULL,
+  ca_pem_path     TEXT NOT NULL DEFAULT '',
+  tls_fingerprint TEXT NOT NULL DEFAULT '',
+  domain          TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ring_mail_relay_queue (
+  queue_id        TEXT PRIMARY KEY,
+  peer_id         TEXT NOT NULL,
+  sender_user_id  TEXT NOT NULL,
+  envelope_json   TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_retry_at   TEXT NOT NULL,
+  last_error      TEXT,
+  state           TEXT NOT NULL CHECK(state IN ('queued','delivered','failed')),
+  created_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ring_mail_nonces (
+  key_id   TEXT NOT NULL,
+  nonce    TEXT NOT NULL,
+  seen_at  TEXT NOT NULL,
+  PRIMARY KEY(key_id, nonce)
+);
+"#;
+
 pub struct RingStore {
     conn: Mutex<Connection>,
 }
@@ -431,6 +494,12 @@ impl RingStore {
         {
             let tx = conn.transaction().map_err(sql_err)?;
             tx.execute_batch(MIGRATION_CW08_SQL).map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+        {
+            // Per-user mailbox tables (Wave 1 mail store; idempotent).
+            let tx = conn.transaction().map_err(sql_err)?;
+            tx.execute_batch(MIGRATION_MAIL_SQL).map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
         }
         ensure_column_exists(
@@ -2514,6 +2583,31 @@ impl RingStore {
         Ok(n > 0)
     }
 
+    /// Owner-scoped contact update for `PATCH /api/ring/contacts/{id}`.
+    /// Returns `false` when the row does not exist or belongs to another
+    /// user (no cross-user oracle).
+    pub fn update_contact(
+        &self,
+        user_id: &str,
+        id: i64,
+        name: &str,
+        email: &str,
+        role: &str,
+        aliases: &str,
+    ) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let email_norm = email.trim().to_ascii_lowercase();
+        let aliases_norm = aliases.trim().to_ascii_lowercase();
+        let n = conn
+            .execute(
+                "UPDATE ring_contacts SET name = ?3, email = ?4, role = ?5, aliases = ?6
+                 WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id, name.trim(), email_norm, role.trim(), aliases_norm],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
     pub fn bump_contact_use_count(&self, user_id: &str, email: &str) -> RingResult<()> {
         let conn = self.lock()?;
         let email_norm = email.trim().to_ascii_lowercase();
@@ -2523,6 +2617,494 @@ impl RingStore {
         )
         .map_err(sql_err)?;
         Ok(())
+    }
+
+    // ---- Per-user mailbox (Wave 1 mail store) ----
+    // Every method is owner-scoped by `user_id`. There is deliberately no
+    // admin bypass anywhere in this section: `is_admin` never widens a query.
+
+    pub fn upsert_mail_account(
+        &self,
+        user_id: &str,
+        email_address: &str,
+        display_name: &str,
+        smtp_username: &str,
+        enabled: bool,
+    ) -> RingResult<()> {
+        let (addr, _) = parse_strict_email_address(email_address)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_mail_accounts (user_id, email_address, display_name, smtp_username, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(user_id) DO UPDATE SET
+               email_address = excluded.email_address,
+               display_name = excluded.display_name,
+               smtp_username = excluded.smtp_username,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                user_id,
+                addr,
+                display_name.trim(),
+                smtp_username.trim(),
+                i64::from(enabled),
+                now_utc_rfc3339()
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn get_mail_account(&self, user_id: &str) -> RingResult<Option<MailAccountRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT user_id, email_address, display_name, smtp_username, enabled
+             FROM ring_mail_accounts WHERE user_id = ?1",
+            params![user_id],
+            |row| {
+                Ok(MailAccountRow {
+                    user_id: row.get(0)?,
+                    email_address: row.get(1)?,
+                    display_name: row.get(2)?,
+                    smtp_username: row.get(3)?,
+                    enabled: row.get::<_, i64>(4)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn get_mail_account_by_email(
+        &self,
+        email_address: &str,
+    ) -> RingResult<Option<MailAccountRow>> {
+        let (addr, _) = parse_strict_email_address(email_address)?;
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT user_id, email_address, display_name, smtp_username, enabled
+             FROM ring_mail_accounts WHERE email_address = ?1 COLLATE NOCASE",
+            params![addr],
+            |row| {
+                Ok(MailAccountRow {
+                    user_id: row.get(0)?,
+                    email_address: row.get(1)?,
+                    display_name: row.get(2)?,
+                    smtp_username: row.get(3)?,
+                    enabled: row.get::<_, i64>(4)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn list_mail_accounts(&self) -> RingResult<Vec<MailAccountRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, email_address, display_name, smtp_username, enabled
+                 FROM ring_mail_accounts ORDER BY user_id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(MailAccountRow {
+                    user_id: row.get(0)?,
+                    email_address: row.get(1)?,
+                    display_name: row.get(2)?,
+                    smtp_username: row.get(3)?,
+                    enabled: row.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mail_account(&self, user_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_mail_accounts WHERE user_id = ?1",
+                params![user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    /// Server-side sender derivation (anti-spoofing):
+    /// - account row exists + disabled → `policy_denied`;
+    /// - account row exists + `explicit` From ≠ account address → `policy_denied`;
+    /// - account row exists → the account address, always;
+    /// - no account row → `fallback` (legacy Mailpit/eval compatibility only).
+    pub fn derive_from_address(
+        &self,
+        user_id: &str,
+        explicit: Option<&str>,
+        fallback: &str,
+    ) -> RingResult<String> {
+        match self.get_mail_account(user_id)? {
+            Some(account) => {
+                if !account.enabled {
+                    return Err(RingError::policy_denied(format!(
+                        "mail account for '{user_id}' is disabled"
+                    )));
+                }
+                if let Some(exp) = explicit {
+                    let (norm, _) = parse_strict_email_address(exp)?;
+                    if norm != account.email_address {
+                        return Err(RingError::policy_denied(format!(
+                            "conflicting From '{norm}': caller '{user_id}' may only send as '{}'",
+                            account.email_address
+                        )));
+                    }
+                }
+                Ok(account.email_address)
+            }
+            None => Ok(fallback.trim().to_owned()),
+        }
+    }
+
+    pub fn put_mail_message(&self, row: &MailMessageRow) -> RingResult<()> {
+        let to_json = serde_json::to_string(&row.to).map_err(|e| {
+            RingError::internal(format!("failed serializing mail.to: {e}"))
+        })?;
+        let cc_json = serde_json::to_string(&row.cc).map_err(|e| {
+            RingError::internal(format!("failed serializing mail.cc: {e}"))
+        })?;
+        let att_json = serde_json::to_string(&row.attachments).map_err(|e| {
+            RingError::internal(format!("failed serializing mail.attachments: {e}"))
+        })?;
+        let conn = self.lock()?;
+        // Per-owner caps: count + approximate bytes, enforced before insert.
+        let (count, bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(body_text) + length(subject) + length(to_json) + length(attachments_json)), 0)
+                 FROM ring_mail_messages WHERE owner_user_id = ?1",
+                params![row.owner_user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sql_err)?;
+        let new_bytes = (row.body_text.len() + row.subject.len() + to_json.len() + att_json.len()) as i64;
+        if count >= MAIL_MAX_MESSAGES_PER_USER as i64
+            || bytes + new_bytes > MAIL_MAX_BYTES_PER_USER as i64
+        {
+            return Err(RingError::new(
+                "resource_exhausted",
+                format!(
+                    "mailbox cap reached for '{}' ({} messages, {} bytes)",
+                    row.owner_user_id, count, bytes
+                ),
+            ));
+        }
+        conn.execute(
+            "INSERT INTO ring_mail_messages
+             (msg_id, owner_user_id, folder, from_addr, from_user_id, to_json, cc_json, subject, body_text, attachments_json, in_reply_to, message_id, source, is_read, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                row.msg_id,
+                row.owner_user_id,
+                row.folder,
+                row.from_addr,
+                row.from_user_id,
+                to_json,
+                cc_json,
+                row.subject,
+                row.body_text,
+                att_json,
+                row.in_reply_to,
+                row.message_id,
+                row.source,
+                i64::from(row.is_read),
+                row.created_at
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn count_mail_messages(&self, user_id: &str) -> RingResult<usize> {
+        let conn = self.lock()?;
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ring_mail_messages WHERE owner_user_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn search_mail_messages(
+        &self,
+        user_id: &str,
+        query: &str,
+        from_filter: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> RingResult<Vec<MailMessageRow>> {
+        let conn = self.lock()?;
+        let q = query.trim();
+        let from_f = from_filter.unwrap_or("").trim();
+        let since_f = since.unwrap_or("").trim();
+        let mut stmt = conn
+            .prepare(
+                "SELECT msg_id, owner_user_id, folder, from_addr, from_user_id, to_json, cc_json, subject, body_text, attachments_json, in_reply_to, message_id, source, is_read, created_at
+                 FROM ring_mail_messages
+                 WHERE owner_user_id = ?1
+                   AND (?2 = '' OR instr(lower(subject), lower(?2)) > 0 OR instr(lower(body_text), lower(?2)) > 0 OR instr(lower(from_addr), lower(?2)) > 0)
+                   AND (?3 = '' OR instr(lower(from_addr), lower(?3)) > 0)
+                   AND (?4 = '' OR created_at >= ?4)
+                 ORDER BY created_at DESC, msg_id DESC
+                 LIMIT ?5",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![user_id, q, from_f, since_f, limit.max(1) as i64],
+                mail_message_row_from_sqlite,
+            )
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Owner-scoped single read. Cross-user ids return `not_found` —
+    /// indistinguishable from a nonexistent id (zero existence oracle).
+    pub fn get_mail_message(&self, user_id: &str, msg_id: &str) -> RingResult<MailMessageRow> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT msg_id, owner_user_id, folder, from_addr, from_user_id, to_json, cc_json, subject, body_text, attachments_json, in_reply_to, message_id, source, is_read, created_at
+             FROM ring_mail_messages WHERE msg_id = ?1 AND owner_user_id = ?2",
+            params![msg_id, user_id],
+            mail_message_row_from_sqlite,
+        )
+        .optional()
+        .map_err(sql_err)?
+        .ok_or_else(|| {
+            RingError::not_found("not_found", format!("message '{msg_id}' not found"))
+        })
+    }
+
+    pub fn mark_mail_read(&self, user_id: &str, msg_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE ring_mail_messages SET is_read = 1 WHERE msg_id = ?1 AND owner_user_id = ?2",
+                params![msg_id, user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn upsert_mail_peer(&self, peer: &MailPeerRow) -> RingResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ring_mail_peers (peer_id, name, base_url, cidr, ca_pem_path, tls_fingerprint, domain, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(peer_id) DO UPDATE SET
+               name = excluded.name, base_url = excluded.base_url, cidr = excluded.cidr,
+               ca_pem_path = excluded.ca_pem_path, tls_fingerprint = excluded.tls_fingerprint,
+               domain = excluded.domain, enabled = excluded.enabled",
+            params![
+                peer.peer_id,
+                peer.name,
+                peer.base_url,
+                peer.cidr,
+                peer.ca_pem_path,
+                peer.tls_fingerprint,
+                peer.domain,
+                i64::from(peer.enabled),
+                peer.created_at
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_mail_peers(&self) -> RingResult<Vec<MailPeerRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT peer_id, name, base_url, cidr, ca_pem_path, tls_fingerprint, domain, enabled, created_at
+                 FROM ring_mail_peers ORDER BY peer_id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(MailPeerRow {
+                    peer_id: row.get(0)?,
+                    name: row.get(1)?,
+                    base_url: row.get(2)?,
+                    cidr: row.get(3)?,
+                    ca_pem_path: row.get(4)?,
+                    tls_fingerprint: row.get(5)?,
+                    domain: row.get(6)?,
+                    enabled: row.get::<_, i64>(7)? != 0,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mail_peer(&self, peer_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_mail_peers WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    /// Idempotent enqueue: re-enqueueing the same `idempotency_key` returns
+    /// the existing queue id without inserting a duplicate.
+    pub fn enqueue_relay(
+        &self,
+        peer_id: &str,
+        sender_user_id: &str,
+        envelope_json: &str,
+        idempotency_key: &str,
+        next_retry_at: &str,
+    ) -> RingResult<String> {
+        let conn = self.lock()?;
+        let queue_id = generate_prefixed_id("mrq_", 12);
+        conn.execute(
+            "INSERT INTO ring_mail_relay_queue (queue_id, peer_id, sender_user_id, envelope_json, idempotency_key, attempts, next_retry_at, last_error, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, NULL, 'queued', ?7)
+             ON CONFLICT(idempotency_key) DO NOTHING",
+            params![
+                queue_id,
+                peer_id,
+                sender_user_id,
+                envelope_json,
+                idempotency_key,
+                next_retry_at,
+                now_utc_rfc3339()
+            ],
+        )
+        .map_err(sql_err)?;
+        let existing: String = conn
+            .query_row(
+                "SELECT queue_id FROM ring_mail_relay_queue WHERE idempotency_key = ?1",
+                params![idempotency_key],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(existing)
+    }
+
+    pub fn due_relays(&self, now: &str, limit: usize) -> RingResult<Vec<RelayQueueRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT queue_id, peer_id, sender_user_id, envelope_json, idempotency_key, attempts, next_retry_at, last_error, state, created_at
+                 FROM ring_mail_relay_queue
+                 WHERE state = 'queued' AND next_retry_at <= ?1
+                 ORDER BY next_retry_at ASC, created_at ASC
+                 LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![now, limit.max(1) as i64], |row| {
+                Ok(RelayQueueRow {
+                    queue_id: row.get(0)?,
+                    peer_id: row.get(1)?,
+                    sender_user_id: row.get(2)?,
+                    envelope_json: row.get(3)?,
+                    idempotency_key: row.get(4)?,
+                    attempts: row.get::<_, i64>(5)?,
+                    next_retry_at: row.get(6)?,
+                    last_error: row.get(7)?,
+                    state: row.get(8)?,
+                    created_at: row.get(9)?,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_relay_delivered(&self, queue_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE ring_mail_relay_queue SET state = 'delivered' WHERE queue_id = ?1",
+                params![queue_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_relay_failed(
+        &self,
+        queue_id: &str,
+        error: &str,
+        next_retry_at: &str,
+    ) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE ring_mail_relay_queue SET state = 'queued', attempts = attempts + 1, last_error = ?2, next_retry_at = ?3 WHERE queue_id = ?1",
+                params![queue_id, error, next_retry_at],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    /// Records a peer-relay nonce. Returns `true` when newly recorded,
+    /// `false` when this `(key_id, nonce)` was already seen (replay).
+    pub fn record_mail_nonce(&self, key_id: &str, nonce: &str, seen_at: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO ring_mail_nonces (key_id, nonce, seen_at) VALUES (?1, ?2, ?3)",
+            params![key_id, nonce, seen_at],
+        )
+        .map_err(sql_err)?;
+        Ok(conn.changes() > 0)
+    }
+
+    /// Deletes nonces older than `older_than`, then trims to the newest
+    /// `max_rows` rows. Returns total rows removed.
+    pub fn prune_mail_nonces(&self, older_than: &str, max_rows: usize) -> RingResult<usize> {
+        let conn = self.lock()?;
+        let mut removed = conn
+            .execute(
+                "DELETE FROM ring_mail_nonces WHERE seen_at < ?1",
+                params![older_than],
+            )
+            .map_err(sql_err)?;
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ring_mail_nonces", [], |r| r.get(0))
+            .map_err(sql_err)?;
+        let excess = total - max_rows as i64;
+        if excess > 0 {
+            removed += conn
+                .execute(
+                    "DELETE FROM ring_mail_nonces WHERE rowid IN (
+                       SELECT rowid FROM ring_mail_nonces ORDER BY seen_at ASC, rowid ASC LIMIT ?1
+                     )",
+                    params![excess],
+                )
+                .map_err(sql_err)?;
+        }
+        Ok(removed)
     }
 
     pub fn insert_draft(&self, draft: &DraftRow) -> RingResult<()> {
@@ -4224,6 +4806,275 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
         sent_at: row.get(12)?,
         message_id: row.get(13)?,
     })
+}
+
+/// Hard per-owner mailbox caps enforced in `put_mail_message`.
+pub const MAIL_MAX_MESSAGES_PER_USER: usize = 2_000;
+pub const MAIL_MAX_BYTES_PER_USER: usize = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailAccountRow {
+    pub user_id: String,
+    pub email_address: String,
+    pub display_name: String,
+    pub smtp_username: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MailMessageRow {
+    pub msg_id: String,
+    pub owner_user_id: String,
+    pub folder: String,
+    pub from_addr: String,
+    pub from_user_id: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub attachments: Vec<EmailAttachmentMeta>,
+    pub in_reply_to: Option<String>,
+    pub message_id: String,
+    pub source: String,
+    pub is_read: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailPeerRow {
+    pub peer_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub cidr: String,
+    pub ca_pem_path: String,
+    pub tls_fingerprint: String,
+    pub domain: String,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayQueueRow {
+    pub queue_id: String,
+    pub peer_id: String,
+    pub sender_user_id: String,
+    pub envelope_json: String,
+    pub idempotency_key: String,
+    pub attempts: i64,
+    pub next_retry_at: String,
+    pub last_error: Option<String>,
+    pub state: String,
+    pub created_at: String,
+}
+
+fn mail_message_row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessageRow> {
+    let to_json: String = row.get(5)?;
+    let cc_json: String = row.get(6)?;
+    let att_json: String = row.get(9)?;
+    Ok(MailMessageRow {
+        msg_id: row.get(0)?,
+        owner_user_id: row.get(1)?,
+        folder: row.get(2)?,
+        from_addr: row.get(3)?,
+        from_user_id: row.get(4)?,
+        to: serde_json::from_str(&to_json).unwrap_or_default(),
+        cc: serde_json::from_str(&cc_json).unwrap_or_default(),
+        subject: row.get(7)?,
+        body_text: row.get(8)?,
+        attachments: serde_json::from_str(&att_json).unwrap_or_default(),
+        in_reply_to: row.get(10)?,
+        message_id: row.get(11)?,
+        source: row.get(12)?,
+        is_read: row.get::<_, i64>(13)? != 0,
+        created_at: row.get(14)?,
+    })
+}
+
+/// Built-in per-user mailbox backend over `RingStore`: implements both mail
+/// traits with strict owner ACLs (every query is `owner_user_id = caller`;
+/// `is_admin` never widens access). Local-domain recipients must have an
+/// account — unknown local recipients reject the whole send with zero
+/// partial writes (no catch-all). External-domain recipients get only the
+/// sender's `sent` copy here; SMTP relay remains the daemon transport's job.
+pub struct LocalMailboxBackend {
+    store: Arc<RingStore>,
+    local_domains: Vec<String>,
+}
+
+impl LocalMailboxBackend {
+    pub fn new(store: Arc<RingStore>) -> Self {
+        Self::with_local_domains(store, vec!["maos.local".to_owned()])
+    }
+
+    pub fn with_local_domains(store: Arc<RingStore>, local_domains: Vec<String>) -> Self {
+        Self {
+            store,
+            local_domains: local_domains
+                .into_iter()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect(),
+        }
+    }
+
+    fn validate_caller(caller: &MailCaller) -> RingResult<()> {
+        if caller.user_id.trim().is_empty() {
+            return Err(RingError::invalid_input("caller user_id must not be empty"));
+        }
+        Ok(())
+    }
+}
+
+impl MailTransport for LocalMailboxBackend {
+    fn smtp_host(&self) -> &str {
+        "local"
+    }
+
+    fn check_credentials(&self, caller: &MailCaller) -> RingResult<()> {
+        Self::validate_caller(caller)?;
+        if let Some(account) = self.store.get_mail_account(&caller.user_id)? {
+            if !account.enabled {
+                return Err(RingError::new(
+                    "mail_unavailable",
+                    format!("mail account for '{}' is disabled", caller.user_id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn send<'a>(
+        &'a self,
+        caller: &'a MailCaller,
+        msg: &'a OutgoingMail,
+    ) -> MailFuture<'a, String> {
+        Box::pin(async move {
+            Self::validate_caller(caller)?;
+            let (from_bare, to_bare, cc_bare, subject_clean) =
+                sanitize_or_validate_inbound_headers(&msg.from, &msg.to, &msg.cc, &msg.subject)?;
+            // Server-derived sender authority (conflict → policy_denied;
+            // no account row → caller's From preserved for legacy paths).
+            let derived_from = self
+                .store
+                .derive_from_address(&caller.user_id, Some(&from_bare), &from_bare)?;
+            let sender_account = self.store.get_mail_account(&caller.user_id)?;
+            let from_user_id = sender_account
+                .as_ref()
+                .map(|_| caller.user_id.clone());
+
+            // Resolve every recipient and plan inserts BEFORE writing, so an
+            // unknown local recipient rejects with zero partial writes.
+            let mut inbox_owners: Vec<String> = Vec::new();
+            let mut self_delivery = false;
+            for addr in to_bare.iter().chain(cc_bare.iter()) {
+                let domain = addr.rsplit('@').next().unwrap_or("");
+                if self.local_domains.iter().any(|d| d == domain) {
+                    let account = self.store.get_mail_account_by_email(addr)?.ok_or_else(|| {
+                        RingError::new(
+                            "mail_policy",
+                            format!("unknown local recipient '{addr}'"),
+                        )
+                    })?;
+                    if account.user_id == caller.user_id {
+                        self_delivery = true;
+                    } else if !inbox_owners.contains(&account.user_id) {
+                        inbox_owners.push(account.user_id.clone());
+                    }
+                }
+            }
+
+            let created_at = now_utc_rfc3339();
+            let rfc_message_id = format!("<{}@maos.local>", generate_prefixed_id("", 32));
+            let make_row = |owner: &str, folder: &str| MailMessageRow {
+                msg_id: generate_prefixed_id("lm_", 12),
+                owner_user_id: owner.to_owned(),
+                folder: folder.to_owned(),
+                from_addr: derived_from.clone(),
+                from_user_id: from_user_id.clone(),
+                to: to_bare.clone(),
+                cc: cc_bare.clone(),
+                subject: subject_clean.clone(),
+                body_text: msg.body.clone(),
+                attachments: msg.attachments.clone(),
+                in_reply_to: msg.in_reply_to.clone(),
+                message_id: rfc_message_id.clone(),
+                source: "local".to_owned(),
+                is_read: false,
+                created_at: created_at.clone(),
+            };
+
+            if self_delivery {
+                // Exactly one copy: the inbox row IS the sent record.
+                self.store.put_mail_message(&make_row(&caller.user_id, "inbox"))?;
+            } else {
+                self.store.put_mail_message(&make_row(&caller.user_id, "sent"))?;
+                for owner in &inbox_owners {
+                    self.store.put_mail_message(&make_row(owner, "inbox"))?;
+                }
+            }
+            Ok(rfc_message_id)
+        })
+    }
+}
+
+impl MailReader for LocalMailboxBackend {
+    fn search<'a>(
+        &'a self,
+        caller: &'a MailCaller,
+        query: &'a MailSearchQuery,
+    ) -> MailFuture<'a, Vec<MailSearchItem>> {
+        Box::pin(async move {
+            Self::validate_caller(caller)?;
+            let rows = self.store.search_mail_messages(
+                &caller.user_id,
+                &query.query,
+                query.from.as_deref(),
+                query.since.as_deref(),
+                query.limit.clamp(1, 100),
+            )?;
+            Ok(rows
+                .into_iter()
+                .map(|row| MailSearchItem {
+                    snippet: row.body_text.chars().take(80).collect(),
+                    has_attachments: !row.attachments.is_empty(),
+                    backend_id: row.msg_id,
+                    from: row.from_addr,
+                    to: row.to,
+                    subject: row.subject,
+                    date: row.created_at,
+                })
+                .collect())
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        caller: &'a MailCaller,
+        backend_id: &'a str,
+    ) -> MailFuture<'a, MailMessage> {
+        Box::pin(async move {
+            Self::validate_caller(caller)?;
+            let row = self.store.get_mail_message(&caller.user_id, backend_id)?;
+            Ok(MailMessage {
+                backend_id: row.msg_id,
+                from: row.from_addr,
+                to: row.to,
+                cc: row.cc,
+                subject: row.subject,
+                date: row.created_at,
+                body_text: Some(row.body_text),
+                body_html: None,
+                attachments: row
+                    .attachments
+                    .into_iter()
+                    .map(|a| crate::ring::mail::MailAttachmentInfo {
+                        name: a.name,
+                        size: a.size,
+                    })
+                    .collect(),
+            })
+        })
+    }
 }
 
 fn sql_err(err: rusqlite::Error) -> RingError {

@@ -1064,12 +1064,12 @@ async fn fill_args_rejects_angle_placeholder_root_and_retries_cleanly() {
 async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading() {
     let env = ExtractEnv::new("docx_sanitize");
     fs::write(env.documents.join("source.txt"), b"Pump output stable.").unwrap();
-    let domains = vec!["plant.local".to_owned()];
+    let domains = vec!["maos.local".to_owned()];
     create_contact(
         &env.store,
         "local:test",
         "Priya Nair",
-        "priya@plant.local",
+        "priya@maos.local",
         "supervisor",
         "",
         "manual",
@@ -1093,7 +1093,7 @@ async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading()
 
     let llm = Arc::new(ScriptedLlm::new(vec![
         // Phase-1 pinned slots: source, recipient
-        json!({ "source": { "root": "documents", "rel": "" }, "recipient": "priya@plant.local" })
+        json!({ "source": { "root": "documents", "rel": "" }, "recipient": "priya@maos.local" })
             .to_string(),
         // Phase-2 other slots: name_filter
         json!({ "name_filter": "source" }).to_string(),
@@ -1134,7 +1134,7 @@ async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading()
         .with_extractor(Arc::new(PlainTextExtractor))
         .with_mail(
             MailPolicyConfig {
-                allowed_recipient_domains: vec!["plant.local".to_owned()],
+                allowed_recipient_domains: vec!["maos.local".to_owned()],
                 ..MailPolicyConfig::default()
             },
             None,
@@ -1144,7 +1144,7 @@ async fn make_docx_sanitizes_unknown_placeholder_and_unsupported_title_heading()
 
     let run_id = runtime
         .start_run(StartRun {
-            prompt: "Create weekly report from Documents for priya@plant.local".to_owned(),
+            prompt: "Create weekly report from Documents for priya@maos.local".to_owned(),
             attachments: Vec::new(),
             mode: RunMode::DryRun,
             auto_approve: AutoApprove::None,
@@ -1278,12 +1278,12 @@ async fn archive_failure_before_trash_leaves_originals_intact() {
 async fn make_docx_sanitizes_unclosed_placeholder() {
     let env = ExtractEnv::new("docx_unclosed_ph");
     fs::write(env.documents.join("source.txt"), b"Pump output stable.").unwrap();
-    let domains = vec!["plant.local".to_owned()];
+    let domains = vec!["maos.local".to_owned()];
     create_contact(
         &env.store,
         "local:test",
         "Priya Nair",
-        "priya@plant.local",
+        "priya@maos.local",
         "supervisor",
         "",
         "manual",
@@ -1306,7 +1306,7 @@ async fn make_docx_sanitizes_unclosed_placeholder() {
     .to_string();
 
     let llm = Arc::new(ScriptedLlm::new(vec![
-        json!({ "source": { "root": "documents", "rel": "" }, "recipient": "priya@plant.local" })
+        json!({ "source": { "root": "documents", "rel": "" }, "recipient": "priya@maos.local" })
             .to_string(),
         json!({ "name_filter": "source" }).to_string(),
         json!({ "file": "f1" }).to_string(),
@@ -1339,7 +1339,7 @@ async fn make_docx_sanitizes_unclosed_placeholder() {
         .with_extractor(Arc::new(PlainTextExtractor))
         .with_mail(
             MailPolicyConfig {
-                allowed_recipient_domains: vec!["plant.local".to_owned()],
+                allowed_recipient_domains: vec!["maos.local".to_owned()],
                 ..MailPolicyConfig::default()
             },
             None,
@@ -1349,7 +1349,7 @@ async fn make_docx_sanitizes_unclosed_placeholder() {
 
     let run_id = runtime
         .start_run(StartRun {
-            prompt: "Create weekly report from Documents for priya@plant.local".to_owned(),
+            prompt: "Create weekly report from Documents for priya@maos.local".to_owned(),
             attachments: Vec::new(),
             mode: RunMode::DryRun,
             auto_approve: AutoApprove::None,

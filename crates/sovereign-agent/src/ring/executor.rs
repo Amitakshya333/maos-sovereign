@@ -24,7 +24,7 @@ use crate::ring::llmcalls::{
 };
 use crate::ring::mail::{
     extract_bare_email_from_header, neutralize_evidence_markers, verify_and_read_attachment_bytes,
-    wrap_evidence, MailPolicyConfig, MailReader, MailTransport, OutgoingMail,
+    wrap_evidence, MailCaller, MailPolicyConfig, MailReader, MailTransport, OutgoingMail,
     ALLOWED_ATTACHMENT_EXTENSIONS, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 use crate::ring::memory::{
@@ -8665,8 +8665,67 @@ impl RingRuntime {
             return Ok(EmailSendOutcome::UserUndone);
         }
 
+        // Post-delay re-verification (TOCTOU): account may have been disabled
+        // or rebound during the send delay, and recipient domains are
+        // re-checked against current policy before anything is sent.
+        let fail_queued_send = |this: &Self, err: RingError| -> RingResult<EmailSendOutcome> {
+            let _ = this.store.mark_draft_failed(draft_id);
+            let _ = this
+                .store
+                .finalize_journal_status(&journal_id, JournalStatus::Expired, None);
+            let code = if err.code == "policy_denied" {
+                "mail_policy"
+            } else {
+                err.code
+            };
+            Err(RingError::new(code, err.message))
+        };
+        if let Some(ref resolver) = self.caller_resolver {
+            if resolver.resolve_caller(&draft.user_id).is_none() {
+                return fail_queued_send(
+                    self,
+                    RingError::new(
+                        "mail_policy",
+                        format!(
+                            "sender '{}' is disabled or unknown (post-delay re-check)",
+                            draft.user_id
+                        ),
+                    ),
+                );
+            }
+        }
+        let derived_from = match self.store.derive_from_address(
+            &draft.user_id,
+            None,
+            &self.mail_config.from_address,
+        ) {
+            Ok(f) => f,
+            Err(e) => return fail_queued_send(self, e),
+        };
+        let domain_violation = draft
+            .to
+            .iter()
+            .chain(draft.cc.iter())
+            .any(|raw| {
+                let domain = raw.rsplit('@').next().unwrap_or("").trim().to_ascii_lowercase();
+                !self
+                    .mail_config
+                    .allowed_recipient_domains
+                    .iter()
+                    .any(|d| d.trim().eq_ignore_ascii_case(&domain))
+            });
+        if domain_violation {
+            return fail_queued_send(
+                self,
+                RingError::new(
+                    "mail_policy",
+                    "recipient domain is not allowed (post-delay re-check)",
+                ),
+            );
+        }
+
         let outgoing = OutgoingMail {
-            from: self.mail_config.from_address.clone(),
+            from: derived_from,
             to: draft.to.clone(),
             cc: draft.cc.clone(),
             subject: draft.subject.clone(),
@@ -8675,8 +8734,9 @@ impl RingRuntime {
             in_reply_to: draft.in_reply_to.clone(),
         };
 
+        let mail_caller = MailCaller::new(&req.user_id, false);
         let send_res = match self.verify_draft_attachments_before_send(&draft) {
-            Ok(()) => transport.send(&outgoing).await,
+            Ok(()) => transport.send(&mail_caller, &outgoing).await,
             Err(e) => Err(e),
         };
 

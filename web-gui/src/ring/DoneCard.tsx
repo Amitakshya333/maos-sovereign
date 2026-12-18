@@ -94,6 +94,15 @@ function UndoRow({
       <div className="ring-undo-row">
         <span>{journal.label}</span>
         <span className="ring-muted">send window passed</span>
+        <button
+          type="button"
+          className="ring-btn"
+          onClick={() => {
+            window.location.hash = '#/mail';
+          }}
+        >
+          View in Mail
+        </button>
       </div>
     );
   }

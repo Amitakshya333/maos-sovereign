@@ -2,7 +2,9 @@ use crate::audit::AuditStore;
 use crate::bots::{load_agent_personas, load_ring_bots, BotPublic};
 use crate::config::{find_git_metadata, SovereignConfig, VaultConfig};
 use crate::ring_extract::RingExtract;
-use crate::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
+use crate::ring_mail::{
+    spawn_relay_retry_loop, HybridMailBackend, LettreTransport, MailpitReader, MailpitSupervisor,
+};
 use crate::server::{generate_session_token, AppServices};
 use sovereign_agent::ring::{
     load_recipes_dir, CallerResolver, DocExtractor, LocalFileHost, MailPolicyConfig, MailReader,
@@ -832,7 +834,11 @@ pub fn build_app_services_with_ring_extractor(
             send_delay_secs: cfg.ring.mail.send_delay_secs,
         };
         let (mail_transport, mail_reader) = if cfg.ring.mail.enabled {
-            let supervisor = if cfg.ring.mail.demo_server.is_some() {
+            // The demo Mailpit supervisor only starts for the explicit
+            // mailpit reader; local/hybrid mode never dials or spawns it.
+            let supervisor = if cfg.ring.mail.reader == "mailpit"
+                && cfg.ring.mail.demo_server.is_some()
+            {
                 match MailpitSupervisor::start(&cfg.ring.mail, &cfg.data_dir) {
                     Ok(sup) => Some(Arc::new(sup)),
                     Err(err) => {
@@ -843,19 +849,42 @@ pub fn build_app_services_with_ring_extractor(
             } else {
                 None
             };
-            if cfg.ring.mail.demo_server.is_some() && supervisor.is_none() {
+            if cfg.ring.mail.reader == "mailpit"
+                && cfg.ring.mail.demo_server.is_some()
+                && supervisor.is_none()
+            {
                 (None, None)
+            } else if cfg.ring.mail.reader == "local" {
+                let hybrid = Arc::new(HybridMailBackend::new(
+                    Arc::clone(&store),
+                    cfg.ring.mail.clone(),
+                    cfg.data_dir.clone(),
+                ));
+                if cfg.ring.mail.relay_enabled {
+                    spawn_relay_retry_loop(Arc::clone(&hybrid));
+                }
+                (
+                    Some(Arc::clone(&hybrid) as Arc<dyn MailTransport>),
+                    Some(hybrid as Arc<dyn MailReader>),
+                )
             } else {
                 let secret_path = default_mail_secret_path(&cfg.data_dir);
                 let transport = Arc::new(
                     LettreTransport::new(cfg.ring.mail.clone(), secret_path)
-                        .with_supervisor(supervisor.clone()),
+                        .with_supervisor(supervisor.clone())
+                        .with_store_and_data_dir(
+                            Some(Arc::clone(&store)),
+                            cfg.data_dir.clone(),
+                        ),
                 ) as Arc<dyn MailTransport>;
                 let reader = if cfg.ring.mail.reader == "mailpit" {
                     match MailpitReader::new(cfg.ring.mail.clone()) {
-                        Ok(r) => {
-                            Some(Arc::new(r.with_supervisor(supervisor)) as Arc<dyn MailReader>)
-                        }
+                        Ok(r) => Some(
+                            Arc::new(
+                                r.with_supervisor(supervisor)
+                                    .with_store(Some(Arc::clone(&store))),
+                            ) as Arc<dyn MailReader>,
+                        ),
                         Err(err) => {
                             tracing::warn!(error = %err, "MailpitReader unavailable");
                             None

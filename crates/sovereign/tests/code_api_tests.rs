@@ -1561,8 +1561,11 @@ async fn code_pty_ctrl_c_interrupts_ping() {
         std::time::Duration::from_secs(15),
     )
     .await;
-    let combined = pty_combined_text(&frames, &pty_id);
-    assert!(combined.contains("AFTER_CTRLC_13579"), "shell did not recover after Ctrl+C; ping was not interrupted: {combined:?}");
+    let combined = strip_ansi_codes(&pty_combined_text(&frames, &pty_id));
+    assert!(
+        combined.contains("AFTER_CTRLC_13579"),
+        "shell did not recover after Ctrl+C; ping was not interrupted: {combined:?}"
+    );
 
     let del = client
         .delete(format!("{}/api/code/sessions/{sid}/pty/{pty_id}", srv.base_url))

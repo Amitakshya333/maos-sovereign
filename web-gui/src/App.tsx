@@ -17,6 +17,8 @@ import { CompanyVaultView } from './ring/CompanyVaultView';
 import { CreateCoworkerView } from './ring/CreateCoworkerView';
 import { InboxView } from './ring/InboxView';
 import { LibraryView } from './ring/LibraryView';
+import { ContactsView } from './ring/ContactsView';
+import { MailView } from './ring/MailView';
 import { MemoryView } from './ring/MemoryView';
 import { OnboardingWizardView } from './ring/OnboardingWizardView';
 import { RingWorkspaceView } from './ring/RingWorkspaceView';
@@ -424,6 +426,15 @@ export function App() {
                   }}
                 />
               )}
+              {activeView === 'mail' && (
+                <MailView
+                  onGoCoworkers={(prompt) => {
+                    window.localStorage.setItem('maos:cw:draft-prompt', prompt);
+                    selectView('ring');
+                  }}
+                />
+              )}
+              {activeView === 'contacts' && <ContactsView />}
               {activeView === 'memory' && (
                 <MemoryView
                   initialScope={memoryScope}
