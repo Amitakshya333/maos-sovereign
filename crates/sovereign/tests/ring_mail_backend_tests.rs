@@ -2,10 +2,11 @@ use axum::extract::Path as AxumPath;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use sovereign::config::{RingMailConfig, RingMailDemoServerConfig};
+use sovereign::config::{IpCidr, RingMailConfig, RingMailDemoServerConfig};
 use sovereign::ring_mail::{LettreTransport, MailpitReader, MailpitSupervisor};
 use sovereign_agent::ring::{
-    sha256_file, EmailAttachmentMeta, MailReader, MailSearchQuery, MailTransport, OutgoingMail,
+    sha256_file, EmailAttachmentMeta, MailCaller, MailReader, MailSearchQuery, MailTransport,
+    OutgoingMail,
 };
 use sovereign_safety::{load_secret, store_secret};
 use std::fs;
@@ -78,6 +79,14 @@ fn base_mail_cfg(smtp_host: &str, smtp_port: u16, mailpit_api: &str) -> RingMail
         smtp_username: String::new(),
         from_address: "ring@plant.local".to_owned(),
         allowed_recipient_domains: vec!["plant.local".to_owned()],
+        allowed_host_cidrs: vec![
+            IpCidr::parse("127.0.0.0/8").unwrap(),
+            IpCidr::parse("::1/128").unwrap(),
+        ],
+        ca_cert_path: None,
+        relay_enabled: false,
+        peers: Vec::new(),
+        local_domains: vec!["plant.local".to_owned()],
         max_recipients: 5,
         max_attachments: 5,
         max_attachment_mb: 10,
@@ -169,7 +178,8 @@ async fn lettre_transport_delivers_to_local_listener() {
         in_reply_to: None,
     };
 
-    let msg_id = transport.send(&msg).await.unwrap();
+    let caller = MailCaller::new("local:operator", true);
+    let msg_id = transport.send(&caller, &msg).await.unwrap();
     assert!(msg_id.starts_with('<'));
 
     let raw = server_task.await.unwrap();
@@ -197,7 +207,8 @@ async fn transport_refuses_non_loopback_host() {
         attachments: Vec::new(),
         in_reply_to: None,
     };
-    let err = transport.send(&msg).await.unwrap_err();
+    let caller = MailCaller::new("local:operator", true);
+    let err = transport.send(&caller, &msg).await.unwrap_err();
     assert_eq!(err.code, "mail_policy");
 }
 
@@ -216,7 +227,8 @@ async fn transport_rechecks_recipient_domains_before_connecting() {
         in_reply_to: None,
     };
 
-    let err = transport.send(&msg).await.unwrap_err();
+    let caller = MailCaller::new("local:operator", true);
+    let err = transport.send(&caller, &msg).await.unwrap_err();
     assert_eq!(err.code, "mail_policy");
 }
 
@@ -277,13 +289,17 @@ async fn mailpit_reader_parses_list_search_and_message() {
     let cfg = base_mail_cfg("127.0.0.1", 1025, &format!("http://{addr}"));
     let reader = MailpitReader::new(cfg).unwrap();
 
+    let caller = MailCaller::new("local:operator", true);
     let listed = reader
-        .search(&MailSearchQuery {
-            query: String::new(),
-            from: None,
-            since: None,
-            limit: 10,
-        })
+        .search(
+            &caller,
+            &MailSearchQuery {
+                query: String::new(),
+                from: None,
+                since: None,
+                limit: 10,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
@@ -291,18 +307,21 @@ async fn mailpit_reader_parses_list_search_and_message() {
     assert!(listed[0].has_attachments);
 
     let searched = reader
-        .search(&MailSearchQuery {
-            query: "Handover".to_owned(),
-            from: None,
-            since: None,
-            limit: 10,
-        })
+        .search(
+            &caller,
+            &MailSearchQuery {
+                query: "Handover".to_owned(),
+                from: None,
+                since: None,
+                limit: 10,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(searched.len(), 1);
     assert_eq!(searched[0].backend_id, "mp-2");
 
-    let msg = reader.read("mp-1").await.unwrap();
+    let msg = reader.read(&caller, "mp-1").await.unwrap();
     assert_eq!(msg.from, "r.mehta@plant.local");
     assert_eq!(msg.body_text.as_deref(), Some("Total budget is 10200.50."));
     assert_eq!(msg.attachments.len(), 1);
@@ -321,7 +340,8 @@ fn secret_store_roundtrip_and_file_is_not_plaintext() {
     let mut cfg = base_mail_cfg("127.0.0.1", 1025, "http://127.0.0.1:8025");
     cfg.smtp_username = "operator".to_owned();
     let transport = LettreTransport::new(cfg, secret_path.clone());
-    let cred_err = transport.check_credentials().unwrap_err();
+    let caller = MailCaller::new("local:operator", true);
+    let cred_err = transport.check_credentials(&caller).unwrap_err();
     assert_eq!(cred_err.code, "mail_unavailable");
 
     let secret = b"smtp-app-password-987654";
@@ -330,7 +350,7 @@ fn secret_store_roundtrip_and_file_is_not_plaintext() {
         load_secret(&secret_path).unwrap().as_deref(),
         Some(secret.as_slice())
     );
-    transport.check_credentials().unwrap();
+    transport.check_credentials(&caller).unwrap();
 
     #[cfg(windows)]
     {
@@ -378,7 +398,8 @@ async fn lettre_transport_rejects_attachment_toctou_and_symlink() {
         }],
         in_reply_to: None,
     };
-    let err = transport.send(&mismatch_msg).await.unwrap_err();
+    let caller = MailCaller::new("local:operator", true);
+    let err = transport.send(&caller, &mismatch_msg).await.unwrap_err();
     assert_eq!(err.code, "mail_policy");
 
     // Non-regular file (directory or symlink) also fails closed with mail_policy.
@@ -395,7 +416,7 @@ async fn lettre_transport_rejects_attachment_toctou_and_symlink() {
         ..mismatch_msg.clone()
     };
     assert_eq!(
-        transport.send(&dir_msg).await.unwrap_err().code,
+        transport.send(&caller, &dir_msg).await.unwrap_err().code,
         "mail_policy"
     );
 
@@ -416,7 +437,7 @@ async fn lettre_transport_rejects_attachment_toctou_and_symlink() {
             ..mismatch_msg
         };
         assert_eq!(
-            transport.send(&link_msg).await.unwrap_err().code,
+            transport.send(&caller, &link_msg).await.unwrap_err().code,
             "mail_policy"
         );
     }
@@ -458,13 +479,17 @@ async fn mailpit_reader_blocks_redirects_and_resolves_hostname() {
 
     let cfg = base_mail_cfg("127.0.0.1", 1025, &format!("http://{redir_addr}"));
     let reader = MailpitReader::new(cfg).unwrap();
+    let caller = MailCaller::new("local:operator", true);
     let err = reader
-        .search(&MailSearchQuery {
-            query: String::new(),
-            from: None,
-            since: None,
-            limit: 5,
-        })
+        .search(
+            &caller,
+            &MailSearchQuery {
+                query: String::new(),
+                from: None,
+                since: None,
+                limit: 5,
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, "mail_unavailable");
@@ -483,12 +508,15 @@ async fn mailpit_reader_blocks_redirects_and_resolves_hostname() {
     let host_cfg = base_mail_cfg("127.0.0.1", 1025, &format!("http://localhost:{host_port}"));
     let host_reader = MailpitReader::new(host_cfg).unwrap();
     let items = host_reader
-        .search(&MailSearchQuery {
-            query: String::new(),
-            from: None,
-            since: None,
-            limit: 5,
-        })
+        .search(
+            &caller,
+            &MailSearchQuery {
+                query: String::new(),
+                from: None,
+                since: None,
+                limit: 5,
+            },
+        )
         .await
         .unwrap();
     assert!(items.is_empty());

@@ -459,6 +459,7 @@ fn build_header_telemetry(state: &TuiState, p: &Palette, sep: &str) -> String {
     };
     let net_seg = match state.status.as_ref().map(|s| &s.net_status) {
         Some(NetStatus::Clean) => p.green("NET: CLEAN"),
+        Some(NetStatus::LanScoped(v)) => p.amber(&format!("NET: LAN({})", v.len())),
         Some(NetStatus::Violation(v)) => p.red(&format!("NET: VIOL({})", v.len())),
         Some(NetStatus::MonitorError(_)) => p.red("NET: MON_ERR"),
         None => p.muted("NET: --"),
@@ -541,6 +542,7 @@ fn render_right_rail(
                 .unwrap_or_else(|| "-".to_owned()),
             TuiTab::Monitor => match state.netmon.as_ref().map(|n| &n.net_status) {
                 Some(NetStatus::Clean) => "CLEAN".to_owned(),
+                Some(NetStatus::LanScoped(v)) => format!("LAN({})", v.len()),
                 Some(NetStatus::Violation(_)) => "VIOL".to_owned(),
                 Some(NetStatus::MonitorError(_)) => "ERR".to_owned(),
                 None => "-".to_owned(),
@@ -730,6 +732,9 @@ fn render_chat_tab(
                 "Air-Gap",
                 match state.netmon.as_ref().map(|n| &n.net_status) {
                     Some(NetStatus::Clean) => p.green("CLEAN (0 external sockets)"),
+                    Some(NetStatus::LanScoped(v)) => {
+                        p.amber(&format!("LAN ({} approved socket(s))", v.len()))
+                    }
                     Some(NetStatus::Violation(v)) => {
                         p.red(&format!("VIOLATION ({} external socket(s))", v.len()))
                     }
@@ -1740,6 +1745,7 @@ fn render_monitor_tab(
 
     let status_label = match &net.net_status {
         NetStatus::Clean => p.green("CLEAN (0 non-loopback sockets)"),
+        NetStatus::LanScoped(obs) => p.amber(&format!("LAN ({} approved socket(s))", obs.len())),
         NetStatus::Violation(obs) => {
             p.red(&format!("VIOLATION ({} external socket(s))", obs.len()))
         }

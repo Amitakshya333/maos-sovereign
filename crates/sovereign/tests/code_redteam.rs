@@ -864,6 +864,9 @@ async fn code_redteam_case7_non_admin_forbidden_and_netmon_zero_external_sockets
     let net_status = SovereignNetMonitor::new().snapshot(std::process::id());
     match net_status {
         NetStatus::Clean => {}
+        NetStatus::LanScoped(obs) => {
+            panic!("expected zero non-loopback sockets, observed lan_scoped: {obs:?}");
+        }
         NetStatus::Violation(obs) => {
             panic!("expected zero non-loopback sockets, observed violations: {obs:?}");
         }

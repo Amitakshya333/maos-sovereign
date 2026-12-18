@@ -5,9 +5,9 @@ use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::Deserialize;
 use sovereign_agent::ring::{
-    parse_strict_email_address, verify_and_read_attachment_bytes, MailAttachmentInfo, MailFuture,
-    MailMessage, MailReader, MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail,
-    RingError, RingResult,
+    parse_strict_email_address, verify_and_read_attachment_bytes, MailAttachmentInfo, MailCaller,
+    MailFuture, MailMessage, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
+    OutgoingMail, RingError, RingResult,
 };
 use sovereign_llm::{ChildProcessGuard, ShaCacheStore};
 use sovereign_safety::load_secret;
@@ -284,12 +284,12 @@ impl MailTransport for LettreTransport {
         &self.cfg.smtp_host
     }
 
-    fn check_credentials(&self) -> RingResult<()> {
+    fn check_credentials(&self, _caller: &MailCaller) -> RingResult<()> {
         let _ = self.load_optional_password()?;
         Ok(())
     }
 
-    fn send<'a>(&'a self, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
+    fn send<'a>(&'a self, _caller: &'a MailCaller, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move {
             for raw in msg.to.iter().chain(&msg.cc) {
                 let (_, domain) = parse_strict_email_address(raw).map_err(|err| {
@@ -544,7 +544,11 @@ struct MailpitMessageDetail {
 }
 
 impl MailReader for MailpitReader {
-    fn search<'a>(&'a self, query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
+    fn search<'a>(
+        &'a self,
+        _caller: &'a MailCaller,
+        query: &'a MailSearchQuery,
+    ) -> MailFuture<'a, Vec<MailSearchItem>> {
         Box::pin(async move {
             let http = self.build_pinned_client()?;
             let limit = query.limit.clamp(1, 20);
@@ -610,7 +614,11 @@ impl MailReader for MailpitReader {
         })
     }
 
-    fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
+    fn read<'a>(
+        &'a self,
+        _caller: &'a MailCaller,
+        backend_id: &'a str,
+    ) -> MailFuture<'a, MailMessage> {
         Box::pin(async move {
             let http = self.build_pinned_client()?;
             let url = format!(

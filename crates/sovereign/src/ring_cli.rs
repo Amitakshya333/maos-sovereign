@@ -1790,6 +1790,9 @@ async fn handle_human_event(
             let net_str = match http.fetch_netmon().await {
                 Some(info) => match info.net_status {
                     NetStatus::Clean => "0 external connections".to_owned(),
+                    NetStatus::LanScoped(ref list) => {
+                        format!("{} LAN-scoped mail connection(s)", list.len())
+                    }
                     NetStatus::Violation(_) => {
                         format!("{} external connections", info.observations.len())
                     }

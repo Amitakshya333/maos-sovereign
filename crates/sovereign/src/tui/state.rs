@@ -2384,6 +2384,9 @@ impl TuiState {
                 self.ring.pending_approval = None;
                 let net_desc = match self.netmon.as_ref().map(|n| &n.net_status) {
                     Some(NetStatus::Clean) => "0 external connections".to_owned(),
+                    Some(NetStatus::LanScoped(v)) => {
+                        format!("{} LAN-scoped connections", v.len())
+                    }
                     Some(NetStatus::Violation(v)) => {
                         format!("{} external connections", v.len())
                     }

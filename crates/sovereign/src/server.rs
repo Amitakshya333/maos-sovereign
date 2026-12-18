@@ -1092,7 +1092,7 @@ async fn shutdown_signal() {
 
 fn extract_observations(status: &NetStatus) -> Vec<SocketObservation> {
     match status {
-        NetStatus::Violation(list) => list.clone(),
+        NetStatus::Violation(list) | NetStatus::LanScoped(list) => list.clone(),
         NetStatus::Clean | NetStatus::MonitorError(_) => Vec::new(),
     }
 }
