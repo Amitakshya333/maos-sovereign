@@ -154,6 +154,7 @@ pub struct SocketObservation {
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum NetStatus {
     Clean,
+    LanScoped(Vec<SocketObservation>),
     Violation(Vec<SocketObservation>),
     MonitorError(String),
 }
@@ -326,4 +327,42 @@ pub trait Sandbox: Send + Sync {
 
 pub trait NetMonitor: Send + Sync {
     fn snapshot(&self, root_pid: u32) -> NetStatus;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netstatus_lan_scoped_serde_round_trip() {
+        let obs = vec![SocketObservation {
+            pid: 42,
+            protocol: "tcp4".into(),
+            local_addr: "192.168.1.10:51111".into(),
+            remote_addr: "192.168.1.50:587".into(),
+        }];
+        let status = NetStatus::LanScoped(obs);
+        let json = serde_json::to_string(&status).expect("serialize LanScoped");
+        assert!(json.contains("\"lan_scoped\""), "json={json}");
+        let back: NetStatus = serde_json::from_str(&json).expect("deserialize LanScoped");
+        assert_eq!(back, status);
+
+        let clean = serde_json::to_string(&NetStatus::Clean).expect("serialize Clean");
+        assert_eq!(
+            serde_json::from_str::<NetStatus>(&clean).expect("deserialize Clean"),
+            NetStatus::Clean
+        );
+        let violation = NetStatus::Violation(vec![SocketObservation {
+            pid: 7,
+            protocol: "tcp4".into(),
+            local_addr: "192.168.1.10:51112".into(),
+            remote_addr: "8.8.8.8:443".into(),
+        }]);
+        let vjson = serde_json::to_string(&violation).expect("serialize Violation");
+        assert!(vjson.contains("\"violation\""), "json={vjson}");
+        assert_eq!(
+            serde_json::from_str::<NetStatus>(&vjson).expect("deserialize Violation"),
+            violation
+        );
+    }
 }

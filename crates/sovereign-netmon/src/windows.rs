@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::{is_external_remote, is_loopback_ip};
+use crate::{aggregate_status, classify_remote, is_loopback_ip, LanMailTarget, RemoteKind};
 
 const MAX_TABLE_ATTEMPTS: usize = 4;
 
@@ -38,7 +38,7 @@ impl Drop for HandleGuard {
     }
 }
 
-pub(crate) fn snapshot_process_tree(root_pid: u32) -> NetStatus {
+pub(crate) fn snapshot_process_tree(root_pid: u32, allowed: &[LanMailTarget]) -> NetStatus {
     let allowed_pids = match collect_process_tree(root_pid) {
         Ok(pids) => pids,
         Err(err) => {
@@ -47,30 +47,27 @@ pub(crate) fn snapshot_process_tree(root_pid: u32) -> NetStatus {
         }
     };
 
-    let mut observations = Vec::new();
+    let mut lan_obs = Vec::new();
+    let mut viol_obs = Vec::new();
 
-    if let Err(err) = scan_tcp_v4(&allowed_pids, &mut observations) {
+    if let Err(err) = scan_tcp_v4(&allowed_pids, allowed, &mut lan_obs, &mut viol_obs) {
         warn!(error = %err, "netmon TCPv4 scan failed");
         return NetStatus::MonitorError(err);
     }
-    if let Err(err) = scan_tcp_v6(&allowed_pids, &mut observations) {
+    if let Err(err) = scan_tcp_v6(&allowed_pids, allowed, &mut lan_obs, &mut viol_obs) {
         warn!(error = %err, "netmon TCPv6 scan failed");
         return NetStatus::MonitorError(err);
     }
-    if let Err(err) = scan_udp_v4(&allowed_pids, &mut observations) {
+    if let Err(err) = scan_udp_v4(&allowed_pids, allowed, &mut lan_obs, &mut viol_obs) {
         warn!(error = %err, "netmon UDPv4 scan failed");
         return NetStatus::MonitorError(err);
     }
-    if let Err(err) = scan_udp_v6(&allowed_pids, &mut observations) {
+    if let Err(err) = scan_udp_v6(&allowed_pids, allowed, &mut lan_obs, &mut viol_obs) {
         warn!(error = %err, "netmon UDPv6 scan failed");
         return NetStatus::MonitorError(err);
     }
 
-    if observations.is_empty() {
-        NetStatus::Clean
-    } else {
-        NetStatus::Violation(observations)
-    }
+    aggregate_status(lan_obs, viol_obs)
 }
 
 fn collect_process_tree(root_pid: u32) -> Result<HashSet<u32>, String> {
@@ -252,7 +249,9 @@ fn port_from_dw(dw_port: u32) -> u16 {
 
 fn scan_tcp_v4(
     allowed_pids: &HashSet<u32>,
-    observations: &mut Vec<SocketObservation>,
+    allowed: &[LanMailTarget],
+    lan_obs: &mut Vec<SocketObservation>,
+    viol_obs: &mut Vec<SocketObservation>,
 ) -> Result<(), String> {
     // SAFETY: `fetch_iphlp_table` supplies a valid buffer and `valid_bytes` populated by
     // `GetExtendedTcpTable`, and `table_rows` validates all bounds before slicing.
@@ -274,13 +273,16 @@ fn scan_tcp_v4(
             let local_port = port_from_dw(row.dwLocalPort);
             let remote_ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(row.dwRemoteAddr)));
             let remote_port = port_from_dw(row.dwRemotePort);
-            if is_external_remote(remote_ip, remote_port) {
-                observations.push(SocketObservation {
-                    pid: row.dwOwningPid,
-                    protocol: "tcp4".into(),
-                    local_addr: SocketAddr::new(local_ip, local_port).to_string(),
-                    remote_addr: SocketAddr::new(remote_ip, remote_port).to_string(),
-                });
+            let obs = SocketObservation {
+                pid: row.dwOwningPid,
+                protocol: "tcp4".into(),
+                local_addr: SocketAddr::new(local_ip, local_port).to_string(),
+                remote_addr: SocketAddr::new(remote_ip, remote_port).to_string(),
+            };
+            match classify_remote(remote_ip, remote_port, allowed) {
+                RemoteKind::LanScoped => lan_obs.push(obs),
+                RemoteKind::External => viol_obs.push(obs),
+                RemoteKind::Loopback => {}
             }
         }
     }
@@ -289,7 +291,9 @@ fn scan_tcp_v4(
 
 fn scan_tcp_v6(
     allowed_pids: &HashSet<u32>,
-    observations: &mut Vec<SocketObservation>,
+    allowed: &[LanMailTarget],
+    lan_obs: &mut Vec<SocketObservation>,
+    viol_obs: &mut Vec<SocketObservation>,
 ) -> Result<(), String> {
     // SAFETY: `fetch_iphlp_table` supplies a valid buffer and `valid_bytes` populated by
     // `GetExtendedTcpTable`, and `table_rows` validates all bounds before slicing.
@@ -311,13 +315,16 @@ fn scan_tcp_v6(
             let local_port = port_from_dw(row.dwLocalPort);
             let remote_ip = IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr));
             let remote_port = port_from_dw(row.dwRemotePort);
-            if is_external_remote(remote_ip, remote_port) {
-                observations.push(SocketObservation {
-                    pid: row.dwOwningPid,
-                    protocol: "tcp6".into(),
-                    local_addr: SocketAddr::new(local_ip, local_port).to_string(),
-                    remote_addr: SocketAddr::new(remote_ip, remote_port).to_string(),
-                });
+            let obs = SocketObservation {
+                pid: row.dwOwningPid,
+                protocol: "tcp6".into(),
+                local_addr: SocketAddr::new(local_ip, local_port).to_string(),
+                remote_addr: SocketAddr::new(remote_ip, remote_port).to_string(),
+            };
+            match classify_remote(remote_ip, remote_port, allowed) {
+                RemoteKind::LanScoped => lan_obs.push(obs),
+                RemoteKind::External => viol_obs.push(obs),
+                RemoteKind::Loopback => {}
             }
         }
     }
@@ -326,7 +333,9 @@ fn scan_tcp_v6(
 
 fn scan_udp_v4(
     allowed_pids: &HashSet<u32>,
-    observations: &mut Vec<SocketObservation>,
+    allowed: &[LanMailTarget],
+    lan_obs: &mut Vec<SocketObservation>,
+    viol_obs: &mut Vec<SocketObservation>,
 ) -> Result<(), String> {
     // Windows `MIB_UDPROW_OWNER_PID` exposes only the bound local address/port (no remote peer).
     // Any UDP socket bound outside loopback (`127.0.0.1`) can transmit to external hosts and is
@@ -350,12 +359,20 @@ fn scan_udp_v4(
             let local_ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(row.dwLocalAddr)));
             let local_port = port_from_dw(row.dwLocalPort);
             if local_port != 0 && !is_loopback_ip(local_ip) {
-                observations.push(SocketObservation {
+                let obs = SocketObservation {
                     pid: row.dwOwningPid,
                     protocol: "udp4".into(),
                     local_addr: SocketAddr::new(local_ip, local_port).to_string(),
                     remote_addr: "0.0.0.0:0".into(),
-                });
+                };
+                if allowed
+                    .iter()
+                    .any(|target| target.matches(local_ip, local_port))
+                {
+                    lan_obs.push(obs);
+                } else {
+                    viol_obs.push(obs);
+                }
             }
         }
     }
@@ -364,7 +381,9 @@ fn scan_udp_v4(
 
 fn scan_udp_v6(
     allowed_pids: &HashSet<u32>,
-    observations: &mut Vec<SocketObservation>,
+    allowed: &[LanMailTarget],
+    lan_obs: &mut Vec<SocketObservation>,
+    viol_obs: &mut Vec<SocketObservation>,
 ) -> Result<(), String> {
     // SAFETY: `fetch_iphlp_table` supplies a valid buffer and `valid_bytes` populated by
     // `GetExtendedUdpTable`, and `table_rows` validates all bounds before slicing.
@@ -385,12 +404,20 @@ fn scan_udp_v6(
             let local_ip = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
             let local_port = port_from_dw(row.dwLocalPort);
             if local_port != 0 && !is_loopback_ip(local_ip) {
-                observations.push(SocketObservation {
+                let obs = SocketObservation {
                     pid: row.dwOwningPid,
                     protocol: "udp6".into(),
                     local_addr: SocketAddr::new(local_ip, local_port).to_string(),
                     remote_addr: "[::]:0".into(),
-                });
+                };
+                if allowed
+                    .iter()
+                    .any(|target| target.matches(local_ip, local_port))
+                {
+                    lan_obs.push(obs);
+                } else {
+                    viol_obs.push(obs);
+                }
             }
         }
     }
@@ -410,7 +437,7 @@ mod tests {
         let udp = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
         udp.connect("192.0.2.1:9999").expect("connect udp");
 
-        let status = snapshot_process_tree(std::process::id());
+        let status = snapshot_process_tree(std::process::id(), &[]);
         match status {
             NetStatus::Violation(obs) => {
                 assert!(obs
