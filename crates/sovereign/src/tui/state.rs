@@ -2457,3 +2457,43 @@ pub fn format_role_tag(role: ModelRole) -> &'static str {
         ModelRole::Vision => "vision",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::client::NetmonInfo;
+    use sovereign_types::SocketObservation;
+
+    #[test]
+    fn ring_done_event_reports_lan_scoped_connections() {
+        let mut state = TuiState::new("http://127.0.0.1:7341", false, "lead", false);
+        state.netmon = Some(NetmonInfo {
+            root_pid: 99,
+            net_status: NetStatus::LanScoped(vec![SocketObservation {
+                pid: 99,
+                protocol: "tcp".to_owned(),
+                local_addr: "10.0.0.2:55000".to_owned(),
+                remote_addr: "10.0.0.5:587".to_owned(),
+            }]),
+            observations: Vec::new(),
+        });
+
+        let actions = state.apply_ring_update(RingStreamUpdate::Event(RingStreamEvent::Done {
+            run_id: "run_1".to_owned(),
+            status: "completed".to_owned(),
+            summary: "Sent report".to_owned(),
+            model_used: "lead".to_owned(),
+            audit_seq: 1,
+            remaining: Vec::new(),
+            undo: Vec::new(),
+            duration_ms: 1200,
+            model_calls: 1,
+        }));
+        assert!(!actions.is_empty());
+        assert!(state
+            .ring
+            .feed
+            .iter()
+            .any(|l| l.text.contains("1 LAN-scoped connections")));
+    }
+}

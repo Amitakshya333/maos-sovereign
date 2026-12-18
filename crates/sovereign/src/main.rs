@@ -157,6 +157,30 @@ enum UserAction {
         /// Comma-separated clearances (e.g. confidential,pii).
         #[arg(long, value_delimiter = ',')]
         clear: Vec<String>,
+        /// Optional mailbox email address to provision in ring_mail_accounts.
+        #[arg(long)]
+        email: Option<String>,
+        /// Optional SMTP authentication username (used when --email is provided).
+        #[arg(long)]
+        smtp_username: Option<String>,
+    },
+    /// Bind or update a user's mailbox account in ring_mail_accounts.
+    MailSet {
+        /// Target user id (e.g. usr_... or local:<name>).
+        #[arg(long)]
+        user: String,
+        /// Sender/mailbox email address for this user.
+        #[arg(long)]
+        email: String,
+        /// Display name for mail headers (defaults to user record display_name or user id).
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Optional SMTP authentication username.
+        #[arg(long)]
+        smtp_username: Option<String>,
+        /// Disable this mail account instead of enabling it.
+        #[arg(long)]
+        disabled: bool,
     },
 }
 
@@ -267,7 +291,29 @@ async fn main() -> ExitCode {
                 user_id,
                 groups,
                 clear,
-            } => match cmd_user_add(&cfg, name, user_id, groups, clear) {
+                email,
+                smtp_username,
+            } => match cmd_user_add(&cfg, name, user_id, groups, clear, email, smtp_username) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("User error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            UserAction::MailSet {
+                user,
+                email,
+                display_name,
+                smtp_username,
+                disabled,
+            } => match cmd_user_mail_set(
+                &cfg,
+                &user,
+                &email,
+                display_name.as_deref(),
+                smtp_username.as_deref(),
+                !disabled,
+            ) {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("User error: {err}");
@@ -553,7 +599,20 @@ fn cmd_user_add(
     user_id: Option<String>,
     groups: Vec<String>,
     clear: Vec<String>,
+    email: Option<String>,
+    smtp_username: Option<String>,
 ) -> sovereign_types::Result<ExitCode> {
+    let validated_email = email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            sovereign_agent::ring::parse_strict_email_address(raw)
+                .map(|(addr, _)| addr)
+                .map_err(|e| e.to_sovereign_error())
+        })
+        .transpose()?;
+
     let created = sovereign::services::run_user_add(
         cfg,
         sovereign::services::UserAddSpec {
@@ -563,12 +622,93 @@ fn cmd_user_add(
             clearances: clear,
         },
     )?;
+
+    if let Some(ref addr) = validated_email {
+        let store = sovereign_agent::ring::RingStore::open(
+            sovereign_kb::vault::UserStore::ring_db_path(&cfg.data_dir),
+        )
+        .map_err(|e| e.to_sovereign_error())?;
+        store
+            .upsert_mail_account(
+                &created.user_id,
+                addr,
+                &created.display_name,
+                smtp_username.as_deref().unwrap_or(""),
+                true,
+            )
+            .map_err(|e| e.to_sovereign_error())?;
+    }
+
     println!("user_id: {}", created.user_id);
     println!("display_name: {}", created.display_name);
     println!("groups: {}", created.groups.join(","));
     println!("clearances: {}", created.clearances.join(","));
+    if let Some(ref addr) = validated_email {
+        println!("email: {addr}");
+    }
     println!("token: {}", created.token);
     println!("(token printed once; store it now)");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_user_mail_set(
+    cfg: &SovereignConfig,
+    user_id: &str,
+    email: &str,
+    display_name: Option<&str>,
+    smtp_username: Option<&str>,
+    enabled: bool,
+) -> sovereign_types::Result<ExitCode> {
+    let uid = user_id.trim();
+    if uid.is_empty() || uid.len() > 128 || uid.bytes().any(|b| b.is_ascii_control()) {
+        return Err(sovereign_types::SovereignError::InvalidInput(
+            "user id must be 1..=128 non-control characters".to_owned(),
+        ));
+    }
+    let db_path = sovereign_kb::vault::UserStore::ring_db_path(&cfg.data_dir);
+    let resolved_display_name = match display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => {
+            let users = sovereign_kb::vault::UserStore::open(&db_path)?;
+            users
+                .find_by_id(uid)?
+                .map(|u| u.display_name)
+                .unwrap_or_else(|| uid.to_owned())
+        }
+    };
+    let store =
+        sovereign_agent::ring::RingStore::open(&db_path).map_err(|e| e.to_sovereign_error())?;
+    store
+        .upsert_mail_account(
+            uid,
+            email,
+            &resolved_display_name,
+            smtp_username.unwrap_or(""),
+            enabled,
+        )
+        .map_err(|e| e.to_sovereign_error())?;
+    let account = store
+        .get_mail_account(uid)
+        .map_err(|e| e.to_sovereign_error())?
+        .ok_or_else(|| {
+            sovereign_types::SovereignError::Internal("mail account missing after upsert".to_owned())
+        })?;
+
+    let audit = AuditStore::open(&cfg.data_dir)?;
+    audit.append(serde_json::json!({
+        "kind": "user_mail_set",
+        "user_id": account.user_id,
+        "email_address": account.email_address,
+        "display_name": account.display_name,
+        "enabled": account.enabled,
+        "by": sovereign::services::workstation_user_id(),
+    }))?;
+
+    println!("user_id: {}", account.user_id);
+    println!("email: {}", account.email_address);
+    println!("display_name: {}", account.display_name);
+    println!("smtp_username: {}", account.smtp_username);
+    println!("enabled: {}", account.enabled);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -705,6 +845,8 @@ async fn cmd_status(cfg: &SovereignConfig, watch: bool) -> sovereign_types::Resu
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn workspace_links_all_crates() {
         assert!(!sovereign_safety::safety_stub_version().is_empty());
@@ -715,5 +857,123 @@ mod tests {
         assert!(!sovereign_office::office_stub_version().is_empty());
         assert!(!sovereign_sandbox::sandbox_stub_version().is_empty());
         assert!(!sovereign_netmon::netmon_stub_version().is_empty());
+    }
+
+    #[test]
+    fn cli_parses_user_mail_and_ring_mail_subcommands() {
+        let parsed_add = Cli::try_parse_from([
+            "sovereign",
+            "user",
+            "add",
+            "--user-id",
+            "usr_priya",
+            "--name",
+            "Priya",
+            "--email",
+            "priya@maos.local",
+            "--smtp-username",
+            "priya",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_add.command,
+            Some(Commands::User {
+                action: UserAction::Add { .. }
+            })
+        ));
+
+        let parsed_set = Cli::try_parse_from([
+            "sovereign",
+            "user",
+            "mail-set",
+            "--user",
+            "usr_priya",
+            "--email",
+            "priya@maos.local",
+            "--display-name",
+            "Priya Nair",
+            "--smtp-username",
+            "priya",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_set.command,
+            Some(Commands::User {
+                action: UserAction::MailSet { .. }
+            })
+        ));
+
+        let parsed_pw = Cli::try_parse_from([
+            "sovereign",
+            "ring",
+            "mail-password",
+            "--user",
+            "usr_priya",
+            "--stdin",
+        ])
+        .unwrap();
+        assert!(matches!(parsed_pw.command, Some(Commands::Ring(_))));
+
+        let parsed_doc =
+            Cli::try_parse_from(["sovereign", "ring", "mail-doctor", "--user", "usr_priya"])
+                .unwrap();
+        assert!(matches!(parsed_doc.command, Some(Commands::Ring(_))));
+    }
+
+    #[test]
+    fn user_add_with_email_and_mail_set_persist_to_ring_mail_accounts() {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign-user-mail-cli-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("sovereign.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let cfg = SovereignConfig::load(Some(&config_path), None).unwrap();
+
+        let code = cmd_user_add(
+            &cfg,
+            Some("Priya Nair".to_owned()),
+            Some("usr_priya".to_owned()),
+            vec!["ops".to_owned()],
+            vec!["internal".to_owned()],
+            Some("priya@maos.local".to_owned()),
+            Some("priya".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let store = sovereign_agent::ring::RingStore::open(
+            sovereign_kb::vault::UserStore::ring_db_path(&cfg.data_dir),
+        )
+        .unwrap();
+        let acct = store.get_mail_account("usr_priya").unwrap().unwrap();
+        assert_eq!(acct.email_address, "priya@maos.local");
+        assert_eq!(acct.display_name, "Priya Nair");
+        assert_eq!(acct.smtp_username, "priya");
+        assert!(acct.enabled);
+
+        let code2 = cmd_user_mail_set(
+            &cfg,
+            "usr_priya",
+            "priya.nair@maos.local",
+            None,
+            Some("priya.nair"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(code2, ExitCode::SUCCESS);
+        let updated = store.get_mail_account("usr_priya").unwrap().unwrap();
+        assert_eq!(updated.email_address, "priya.nair@maos.local");
+        assert_eq!(updated.display_name, "Priya Nair");
+        assert_eq!(updated.smtp_username, "priya.nair");
+        assert!(updated.enabled);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

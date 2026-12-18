@@ -115,9 +115,21 @@ pub enum RingAction {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Store SMTP password securely without echo.
-    #[command(hide = true)]
-    MailPassword,
+    /// Store SMTP password securely without echo (scoped per user).
+    MailPassword {
+        /// Target user id (defaults to current workstation user id).
+        #[arg(long)]
+        user: Option<String>,
+        /// Read password from stdin instead of prompting interactively.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Run deterministic offline diagnostics for [ring.mail] and user mailbox provisioning.
+    MailDoctor {
+        /// Target user id to inspect (defaults to current workstation user id).
+        #[arg(long)]
+        user: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -368,8 +380,14 @@ fn resolve_cli_token(cfg: &SovereignConfig, explicit: Option<&str>) -> String {
 }
 
 pub async fn run_ring_cli(cfg: SovereignConfig, args: RingArgs) -> ExitCode {
-    if matches!(args.action, Some(RingAction::MailPassword)) {
-        return run_mail_password(&cfg);
+    match &args.action {
+        Some(RingAction::MailPassword { user, stdin }) => {
+            return run_mail_password(&cfg, user.as_deref(), *stdin);
+        }
+        Some(RingAction::MailDoctor { user }) => {
+            return run_mail_doctor(&cfg, user.as_deref());
+        }
+        _ => {}
     }
 
     let tui_opts = TuiOptions {
@@ -873,34 +891,481 @@ async fn dispatch_subcommand(
                 }
             }
         }
-        RingAction::MailPassword => unreachable!("handled before daemon connection"),
+        RingAction::MailPassword { .. } | RingAction::MailDoctor { .. } => {
+            unreachable!("handled before daemon connection")
+        }
     }
 }
 
-fn run_mail_password(cfg: &SovereignConfig) -> ExitCode {
-    eprint!("SMTP password: ");
-    let _ = io::stderr().flush();
-    let secret = match Term::stderr().read_secure_line() {
-        Ok(line) => line,
-        Err(e) => {
-            eprintln!("Failed reading SMTP password: {e}");
+fn resolve_mail_cli_user(user: Option<&str>) -> String {
+    user.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::services::workstation_user_id)
+}
+
+fn store_mail_password_for_user(
+    cfg: &SovereignConfig,
+    user_id: &str,
+    secret: &str,
+) -> Result<PathBuf, String> {
+    if secret.is_empty() {
+        return Err("SMTP password must not be empty.".to_owned());
+    }
+    let path = sovereign_safety::default_user_mail_secret_path(&cfg.data_dir, user_id);
+    sovereign_safety::store_secret_scoped(&path, secret, user_id)
+        .map_err(|e| format!("Failed storing SMTP password: {e}"))?;
+    Ok(path)
+}
+
+fn run_mail_password(cfg: &SovereignConfig, user: Option<&str>, from_stdin: bool) -> ExitCode {
+    let user_id = resolve_mail_cli_user(user);
+    let secret = if from_stdin {
+        let mut buf = String::new();
+        if let Err(e) = io::stdin().lock().read_to_string(&mut buf) {
+            eprintln!("Failed reading SMTP password from stdin: {e}");
             return ExitCode::from(1);
+        }
+        buf.trim_end_matches(&['\r', '\n'][..]).to_owned()
+    } else {
+        eprint!("SMTP password for {user_id}: ");
+        let _ = io::stderr().flush();
+        match Term::stderr().read_secure_line() {
+            Ok(line) => line,
+            Err(e) => {
+                eprintln!("Failed reading SMTP password: {e}");
+                return ExitCode::from(1);
+            }
         }
     };
     if secret.is_empty() {
         eprintln!("SMTP password must not be empty.");
         return ExitCode::from(2);
     }
-    let path = sovereign_safety::default_mail_secret_path(&cfg.data_dir);
-    match sovereign_safety::store_secret(&path, secret.as_bytes()) {
-        Ok(()) => {
-            println!("Stored SMTP password in {}", path.display());
+    match store_mail_password_for_user(cfg, &user_id, &secret) {
+        Ok(path) => {
+            println!(
+                "Stored scoped SMTP password for {user_id} in {}",
+                path.display()
+            );
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("Failed storing SMTP password: {e}");
+        Err(msg) => {
+            eprintln!("{msg}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailDoctorCheck {
+    pub name: &'static str,
+    pub status: DoctorStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailDoctorReport {
+    pub user_id: String,
+    pub checks: Vec<MailDoctorCheck>,
+}
+
+impl MailDoctorReport {
+    pub fn fail_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Fail)
+            .count()
+    }
+
+    pub fn warn_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Warn)
+            .count()
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn extract_host_from_url(url: &str) -> Option<String> {
+    let after_scheme = url.trim().split_once("://")?.1;
+    let authority = after_scheme.split('/').next()?.split('@').next_back()?;
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(rest[..end].to_owned());
+    }
+    Some(authority.split(':').next()?.to_owned())
+}
+
+fn validate_cidr_entry(cidr: &crate::config::IpCidr) -> Result<(), String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let forbidden_samples: [IpAddr; 11] = [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+        IpAddr::V6("fe80::1".parse().unwrap()),
+        IpAddr::V6("ff02::1".parse().unwrap()),
+        IpAddr::V6("fc00::".parse().unwrap()),
+        IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+    ];
+    if cidr.is_loopback_only() {
+        return Ok(());
+    }
+    for sample in forbidden_samples {
+        if cidr.contains(sample) && sample != IpAddr::V6("fc00::".parse().unwrap()) {
+            return Err(format!(
+                "CIDR {cidr:?} permits disallowed non-private/wildcard address {sample}"
+            ));
+        }
+    }
+    // Reject IPv4 prefixes shorter than /16 (which span distinct /16 blocks in RFC1918).
+    let wide_v4_pairs: [(Ipv4Addr, Ipv4Addr); 3] = [
+        (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 1, 0, 1)),
+        (Ipv4Addr::new(172, 16, 0, 1), Ipv4Addr::new(172, 17, 0, 1)),
+        (Ipv4Addr::new(192, 168, 0, 1), Ipv4Addr::new(192, 169, 0, 1)),
+    ];
+    for (a, b) in wide_v4_pairs {
+        if cidr.contains(IpAddr::V4(a)) && cidr.contains(IpAddr::V4(b)) {
+            return Err(format!(
+                "CIDR {cidr:?} is broader than the /16 minimum"
+            ));
+        }
+    }
+    // Reject IPv6 ULA prefixes shorter than /48 (spanning distinct /48s).
+    let wide_v6_a: IpAddr = "fd00:0000:0000::1".parse().unwrap();
+    let wide_v6_b: IpAddr = "fd00:0000:0001::1".parse().unwrap();
+    if cidr.contains(wide_v6_a) && cidr.contains(wide_v6_b) {
+        return Err(format!(
+            "IPv6 CIDR {cidr:?} is broader than the /48 minimum"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pem_cert_file(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed reading CA cert '{}': {e}", path.display()))?;
+    reqwest::Certificate::from_pem(&bytes)
+        .map(|_| ())
+        .map_err(|e| format!("invalid PEM certificate in '{}': {e}", path.display()))
+}
+
+/// Run deterministic offline `[ring.mail]` + per-user mailbox diagnostics without sending mail.
+pub fn run_mail_doctor_checks(cfg: &SovereignConfig, user_id: &str) -> MailDoctorReport {
+    let mail = &cfg.ring.mail;
+    let mut checks = Vec::new();
+
+    checks.push(MailDoctorCheck {
+        name: "mail_enabled",
+        status: if mail.enabled {
+            DoctorStatus::Pass
+        } else {
+            DoctorStatus::Warn
+        },
+        detail: if mail.enabled {
+            format!("ring.mail enabled (reader={})", mail.reader)
+        } else {
+            "ring.mail is disabled in config (offline check only)".to_owned()
+        },
+    });
+
+    // 1a. Validate allowed_host_cidrs & smtp_host containment.
+    let cidr_check = if mail.allowed_host_cidrs.is_empty() {
+        Err("ring.mail.allowed_host_cidrs must not be empty".to_owned())
+    } else {
+        let mut err = None;
+        for cidr in &mail.allowed_host_cidrs {
+            if let Err(e) = validate_cidr_entry(cidr) {
+                err = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = err {
+            Err(e)
+        } else {
+            let host_clean = mail
+                .smtp_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if is_loopback_host(host_clean) {
+                Ok(format!(
+                    "smtp_host '{}' is loopback; {} CIDR(s) valid",
+                    mail.smtp_host,
+                    mail.allowed_host_cidrs.len()
+                ))
+            } else if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+                if crate::config::ip_in_cidrs(ip, &mail.allowed_host_cidrs) {
+                    Ok(format!(
+                        "smtp_host '{}' matches allowed_host_cidrs ({} CIDR(s))",
+                        mail.smtp_host,
+                        mail.allowed_host_cidrs.len()
+                    ))
+                } else {
+                    Err(format!(
+                        "smtp_host '{}' is outside ring.mail.allowed_host_cidrs",
+                        mail.smtp_host
+                    ))
+                }
+            } else if mail.allowed_host_cidrs.iter().any(|c| !c.is_loopback_only()) {
+                Ok(format!(
+                    "smtp_host '{}' permitted with {} non-loopback CIDR(s)",
+                    mail.smtp_host,
+                    mail.allowed_host_cidrs
+                        .iter()
+                        .filter(|c| !c.is_loopback_only())
+                        .count()
+                ))
+            } else {
+                Err(format!(
+                    "smtp_host '{}' requires a private CIDR in ring.mail.allowed_host_cidrs",
+                    mail.smtp_host
+                ))
+            }
+        }
+    };
+    checks.push(match cidr_check {
+        Ok(detail) => MailDoctorCheck {
+            name: "allowed_host_cidrs",
+            status: DoctorStatus::Pass,
+            detail,
+        },
+        Err(detail) => MailDoctorCheck {
+            name: "allowed_host_cidrs",
+            status: DoctorStatus::Fail,
+            detail,
+        },
+    });
+
+    // 1b. TLS off-loopback rule (including enabled relay peers).
+    let has_non_loopback_peer = mail.relay_enabled
+        && mail.peers.iter().any(|p| {
+            p.enabled
+                && (!p.cidr.is_loopback_only()
+                    || extract_host_from_url(&p.base_url).is_some_and(|h| !is_loopback_host(&h)))
+        });
+    let smtp_is_loopback = is_loopback_host(&mail.smtp_host);
+    let tls_check = if !matches!(mail.smtp_tls.as_str(), "none" | "starttls" | "tls") {
+        Err(format!("unsupported smtp_tls '{}'", mail.smtp_tls))
+    } else if mail.smtp_tls == "none" && (!smtp_is_loopback || has_non_loopback_peer) {
+        Err(
+            "smtp_tls='none' is forbidden off-loopback or with non-loopback peers; use 'starttls' or 'tls'"
+                .to_owned(),
+        )
+    } else {
+        Ok(format!(
+            "smtp_tls='{}' valid for smtp_host='{}'",
+            mail.smtp_tls, mail.smtp_host
+        ))
+    };
+    checks.push(match tls_check {
+        Ok(detail) => MailDoctorCheck {
+            name: "tls_policy",
+            status: DoctorStatus::Pass,
+            detail,
+        },
+        Err(detail) => MailDoctorCheck {
+            name: "tls_policy",
+            status: DoctorStatus::Fail,
+            detail,
+        },
+    });
+
+    // 1c. ca_cert_path PEM load (plus any enabled peer CA cert).
+    let mut ca_errors = Vec::new();
+    let mut ca_loaded = 0usize;
+    if let Some(ref ca_path) = mail.ca_cert_path {
+        match validate_pem_cert_file(ca_path) {
+            Ok(()) => ca_loaded += 1,
+            Err(e) => ca_errors.push(e),
+        }
+    }
+    for peer in mail.peers.iter().filter(|p| p.enabled) {
+        if let Some(ref peer_ca) = peer.ca_cert_path {
+            match validate_pem_cert_file(peer_ca) {
+                Ok(()) => ca_loaded += 1,
+                Err(e) => ca_errors.push(format!("peer '{}': {e}", peer.peer_id)),
+            }
+        }
+    }
+    checks.push(if !ca_errors.is_empty() {
+        MailDoctorCheck {
+            name: "ca_cert_pem",
+            status: DoctorStatus::Fail,
+            detail: ca_errors.join("; "),
+        }
+    } else if ca_loaded > 0 {
+        MailDoctorCheck {
+            name: "ca_cert_pem",
+            status: DoctorStatus::Pass,
+            detail: format!("loaded {ca_loaded} PEM CA certificate(s)"),
+        }
+    } else {
+        MailDoctorCheck {
+            name: "ca_cert_pem",
+            status: DoctorStatus::Pass,
+            detail: "no custom ca_cert_path configured (using system trust store)".to_owned(),
+        }
+    });
+
+    // 2a. Check ring_mail_accounts row for target user_id.
+    let db_path = sovereign_kb::vault::UserStore::ring_db_path(&cfg.data_dir);
+    let mut account_row = None;
+    let account_check = if !db_path.exists() {
+        MailDoctorCheck {
+            name: "mail_account",
+            status: DoctorStatus::Warn,
+            detail: format!(
+                "no ring.sqlite at '{}'; run `sovereign user mail-set --user {user_id} --email <addr>`",
+                db_path.display()
+            ),
+        }
+    } else {
+        match sovereign_agent::ring::RingStore::open(&db_path) {
+            Ok(store) => match store.get_mail_account(user_id) {
+                Ok(Some(acct)) => {
+                    let enabled = acct.enabled;
+                    let email = acct.email_address.clone();
+                    let smtp_u = acct.smtp_username.clone();
+                    account_row = Some(acct);
+                    if enabled {
+                        MailDoctorCheck {
+                            name: "mail_account",
+                            status: DoctorStatus::Pass,
+                            detail: format!(
+                                "account '{user_id}' -> {email} (smtp_username={})",
+                                if smtp_u.is_empty() { "<none>" } else { &smtp_u }
+                            ),
+                        }
+                    } else {
+                        MailDoctorCheck {
+                            name: "mail_account",
+                            status: DoctorStatus::Warn,
+                            detail: format!("account '{user_id}' ({email}) is disabled"),
+                        }
+                    }
+                }
+                Ok(None) => MailDoctorCheck {
+                    name: "mail_account",
+                    status: DoctorStatus::Warn,
+                    detail: format!(
+                        "no ring_mail_accounts row for '{user_id}'; run `sovereign user mail-set --user {user_id} --email <addr>`"
+                    ),
+                },
+                Err(e) => MailDoctorCheck {
+                    name: "mail_account",
+                    status: DoctorStatus::Fail,
+                    detail: format!("failed querying ring_mail_accounts for '{user_id}': {e}"),
+                },
+            },
+            Err(e) => MailDoctorCheck {
+                name: "mail_account",
+                status: DoctorStatus::Fail,
+                detail: format!("failed opening '{}': {e}", db_path.display()),
+            },
+        }
+    };
+    checks.push(account_check);
+
+    // 2b. Check per-user secret existence and unsealability.
+    let secret_path = sovereign_safety::default_user_mail_secret_path(&cfg.data_dir, user_id);
+    let needs_password = account_row
+        .as_ref()
+        .is_some_and(|a| !a.smtp_username.trim().is_empty())
+        || !mail.smtp_username.trim().is_empty();
+    let secret_check = match sovereign_safety::load_secret_scoped(&secret_path, user_id) {
+        Ok(Some(pw)) if !pw.is_empty() => MailDoctorCheck {
+            name: "mail_secret",
+            status: DoctorStatus::Pass,
+            detail: format!(
+                "scoped secret for '{user_id}' present and unsealable ({})",
+                secret_path.display()
+            ),
+        },
+        Ok(Some(_)) => MailDoctorCheck {
+            name: "mail_secret",
+            status: DoctorStatus::Fail,
+            detail: format!("scoped secret for '{user_id}' is empty"),
+        },
+        Ok(None) if needs_password => MailDoctorCheck {
+            name: "mail_secret",
+            status: DoctorStatus::Fail,
+            detail: format!(
+                "SMTP username configured but secret missing at '{}'; run `sovereign ring mail-password --user {user_id}`",
+                secret_path.display()
+            ),
+        },
+        Ok(None) => MailDoctorCheck {
+            name: "mail_secret",
+            status: DoctorStatus::Warn,
+            detail: format!(
+                "no per-user secret at '{}' (optional while smtp_username is empty)",
+                secret_path.display()
+            ),
+        },
+        Err(e) => MailDoctorCheck {
+            name: "mail_secret",
+            status: DoctorStatus::Fail,
+            detail: format!(
+                "failed unsealing scoped secret for '{user_id}' at '{}': {e}",
+                secret_path.display()
+            ),
+        },
+    };
+    checks.push(secret_check);
+
+    MailDoctorReport {
+        user_id: user_id.to_owned(),
+        checks,
+    }
+}
+
+fn run_mail_doctor(cfg: &SovereignConfig, user: Option<&str>) -> ExitCode {
+    let user_id = resolve_mail_cli_user(user);
+    let report = run_mail_doctor_checks(cfg, &user_id);
+    println!("mail-doctor report for user '{}':", report.user_id);
+    for check in &report.checks {
+        let tag = match check.status {
+            DoctorStatus::Pass => "PASS",
+            DoctorStatus::Warn => "WARN",
+            DoctorStatus::Fail => "FAIL",
+        };
+        println!("  [{tag}] {}: {}", check.name, check.detail);
+    }
+    let fails = report.fail_count();
+    let warns = report.warn_count();
+    println!("summary: {} check(s), {warns} warning(s), {fails} failure(s)", report.checks.len());
+    if fails == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -2526,8 +2991,8 @@ mod tests {
         assert!(!res_line.contains('\x1b'));
 
         let email = format_email_preview(&json!({
-            "from": "ring@plant.local",
-            "to": ["priya@plant.local"],
+            "from": "ring@maos.local",
+            "to": ["priya@maos.local"],
             "cc": [],
             "subject": "Totals",
             "body": "Total is 42.",
@@ -2536,9 +3001,129 @@ mod tests {
             "verifier": { "ok": true },
             "send_delay_secs": 10
         }));
-        assert!(email.contains("From     ring@plant.local"));
+        assert!(email.contains("From     ring@maos.local"));
         assert!(email.contains("Subject  Totals"));
         assert!(email.contains("Sends after 10 s"));
         assert!(!email.contains('\x1b'));
+    }
+
+    const TEST_CA_CERT_PEM: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIICrzCCAZegAwIBAgIJAJ3KQvRIvbqtMA0GCSqGSIb3DQEBCwUAMBcxFTATBgNV\n",
+        "BAMTDG1hb3MtdGVzdC1jYTAeFw0yNjEyMTcwODE3MDZaFw0zNjEyMTgwODE3MDZa\n",
+        "MBcxFTATBgNVBAMTDG1hb3MtdGVzdC1jYTCCASIwDQYJKoZIhvcNAQEBBQADggEP\n",
+        "ADCCAQoCggEBAM+NQn7x9ZaVlsSwRNTeTaC+n9YJtdXXdiOGsGTFkU8UqkjrtnZc\n",
+        "EpGExmoEUDBUHgMTO+0vRvRCPPNDxFC5oemQiG8XUiCxNabfnfL29kpKsklU0EC\n",
+        "PHa6hx2sQeFKm6uEwIAvy7ZL1YvK1dKDxN4Zfn73R2/3SbP78VCFihebWJfRxgzK\n",
+        "o4e4FDdo90cCOlfsZruSzAuVthZyYJYxymrVqc8SbstLLuN+vCY0BIQ5tS/on119\n",
+        "gSCRp7W3MuH9aYkTY/wtZLTFDNh0+e7uwHAAgB088Rq681uMElM2opiX0dDnPiGI\n",
+        "UU9n7YqTqxs+/9QmewnqcxTOE81/egkCd/xkCAwEAATANBgkqhkiG9w0BAQsFAAOC\n",
+        "AQEAazTdnVlFK/Z0fx7x/12hSbOK+/Z6zrl/FO3quN3Z8Y5gobZXHrKzF4i2Re9R\n",
+        "dzThMvEsSiVlapkeRJ/nN8I3htmyp62J/b6EJpMFKGG2JL6WyrO/eLw+v/wwbu6T\n",
+        "DQ5sflzSFRuz/D0Qlr5oUH2zOyy24Gn/BKPq5Sfmy6++NpfnZEhULIg+S53o4rF6\n",
+        "PRmS0wwsIUOy1A9GLDP78foDRxqm1Y0VrlibFZJunc90J1WJsrTtUj1E/MTi8NYm\n",
+        "0ztfapaOsCOmeyb/HaeKZKRautrDWYYXm1zioPW9BW9lfM2MoyWoJ+hdmjktT8gF\n",
+        "GFFDYE4S7yFVKQhT7gLBHj2ilg==\n",
+        "-----END CERTIFICATE-----\n"
+    );
+
+    fn temp_doctor_cfg(label: &str) -> (PathBuf, SovereignConfig) {
+        let root = std::env::temp_dir().join(format!(
+            "sovereign-mail-cli-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("sovereign.toml");
+        std::fs::write(
+            &cfg_path,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let cfg = SovereignConfig::load(Some(&cfg_path), None).unwrap();
+        (root, cfg)
+    }
+
+    #[test]
+    fn mail_password_stores_scoped_per_user_secret() {
+        let (root, cfg) = temp_doctor_cfg("pw");
+        let path_a = store_mail_password_for_user(&cfg, "usr_alice", "alpha-pass").unwrap();
+        let path_b = store_mail_password_for_user(&cfg, "local:bob", "beta-pass").unwrap();
+        assert_ne!(path_a, path_b);
+        assert_eq!(
+            sovereign_safety::load_secret_scoped(&path_a, "usr_alice")
+                .unwrap()
+                .as_deref(),
+            Some("alpha-pass")
+        );
+        assert_eq!(
+            sovereign_safety::load_secret_scoped(&path_b, "local:bob")
+                .unwrap()
+                .as_deref(),
+            Some("beta-pass")
+        );
+        assert!(store_mail_password_for_user(&cfg, "usr_alice", "").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mail_doctor_passes_with_valid_lan_tls_pem_account_and_secret() {
+        let (root, mut cfg) = temp_doctor_cfg("doctor_ok");
+        let ca_path = root.join("lan-ca.pem");
+        std::fs::write(&ca_path, TEST_CA_CERT_PEM).unwrap();
+
+        cfg.ring.mail.enabled = true;
+        cfg.ring.mail.smtp_host = "192.168.1.50".to_owned();
+        cfg.ring.mail.smtp_port = 587;
+        cfg.ring.mail.smtp_tls = "starttls".to_owned();
+        cfg.ring.mail.allowed_host_cidrs = vec![crate::config::IpCidr::parse("192.168.1.0/24").unwrap()];
+        cfg.ring.mail.ca_cert_path = Some(ca_path);
+
+        let store = sovereign_agent::ring::RingStore::open(
+            sovereign_kb::vault::UserStore::ring_db_path(&cfg.data_dir),
+        )
+        .unwrap();
+        store
+            .upsert_mail_account("usr_priya", "priya@maos.local", "Priya", "priya", true)
+            .unwrap();
+        store_mail_password_for_user(&cfg, "usr_priya", "smtp-secret").unwrap();
+
+        let report = run_mail_doctor_checks(&cfg, "usr_priya");
+        assert_eq!(report.fail_count(), 0, "checks: {:?}", report.checks);
+        assert_eq!(report.warn_count(), 0, "checks: {:?}", report.checks);
+        assert_eq!(run_mail_doctor(&cfg, Some("usr_priya")), ExitCode::SUCCESS);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mail_doctor_reports_failures_for_bad_tls_cidr_pem_and_secret() {
+        let (root, mut cfg) = temp_doctor_cfg("doctor_fail");
+        let bad_ca = root.join("bad-ca.pem");
+        std::fs::write(&bad_ca, "not a valid pem").unwrap();
+
+        cfg.ring.mail.enabled = true;
+        cfg.ring.mail.smtp_host = "10.0.0.5".to_owned();
+        cfg.ring.mail.smtp_tls = "none".to_owned();
+        cfg.ring.mail.allowed_host_cidrs = vec![crate::config::IpCidr::parse("0.0.0.0/0").unwrap()];
+        cfg.ring.mail.ca_cert_path = Some(bad_ca);
+        cfg.ring.mail.smtp_username = "operator".to_owned();
+
+        // Corrupt secret file
+        let bad_secret = sovereign_safety::default_user_mail_secret_path(&cfg.data_dir, "usr_bad");
+        std::fs::create_dir_all(bad_secret.parent().unwrap()).unwrap();
+        std::fs::write(&bad_secret, b"corrupted-secret-blob").unwrap();
+
+        let report = run_mail_doctor_checks(&cfg, "usr_bad");
+        assert!(report.fail_count() >= 4, "checks: {:?}", report.checks);
+        let by_name: HashMap<&str, DoctorStatus> =
+            report.checks.iter().map(|c| (c.name, c.status)).collect();
+        assert_eq!(by_name["allowed_host_cidrs"], DoctorStatus::Fail);
+        assert_eq!(by_name["tls_policy"], DoctorStatus::Fail);
+        assert_eq!(by_name["ca_cert_pem"], DoctorStatus::Fail);
+        assert_eq!(by_name["mail_secret"], DoctorStatus::Fail);
+        assert_eq!(run_mail_doctor(&cfg, Some("usr_bad")), ExitCode::FAILURE);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

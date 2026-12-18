@@ -2024,13 +2024,42 @@ async fn extra_only_model_config_initializes_gpu_coordinator() {
 async fn daemon_rejects_non_loopback_mail_and_omits_warning_from_status() {
     let tmp = TempDirGuard::new("mail_reject_non_loopback");
     let cfg_path = tmp.path().join("sovereign.toml");
+
+    // 1. Non-loopback smtp_host without a matching private CIDR in allowed_host_cidrs fails closed.
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"10.0.0.5\"\nsmtp_tls = \"starttls\"\nreader = \"none\"\n",
+    )
+    .unwrap();
+    let err = SovereignConfig::load(Some(&cfg_path), None).unwrap_err();
+    assert!(err.to_string().contains("loopback"), "err={err}");
+
+    // 2. Overly broad /8 CIDR in allowed_host_cidrs is rejected (< /16 minimum).
     fs::write(
         &cfg_path,
         "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"10.0.0.5\"\nsmtp_tls = \"starttls\"\nallowed_host_cidrs = [\"127.0.0.0/8\", \"10.0.0.0/8\"]\nreader = \"none\"\n",
     )
     .unwrap();
     let err = SovereignConfig::load(Some(&cfg_path), None).unwrap_err();
-    assert!(err.to_string().contains("loopback"), "err={err}");
+    assert!(err.to_string().contains("/16 minimum"), "err={err}");
+
+    // 3. Non-loopback smtp_host inside allowed_host_cidrs with smtp_tls = "none" fails TLS policy.
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"10.0.0.5\"\nsmtp_tls = \"none\"\nallowed_host_cidrs = [\"10.0.0.0/24\"]\nreader = \"none\"\n",
+    )
+    .unwrap();
+    let err = SovereignConfig::load(Some(&cfg_path), None).unwrap_err();
+    assert!(err.to_string().contains("smtp_tls"), "err={err}");
+
+    // 4. Non-loopback RFC1918 /24 inside allowed_host_cidrs with starttls loads cleanly.
+    fs::write(
+        &cfg_path,
+        "[server]\nbind_host = \"127.0.0.1\"\nport = 0\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[ring.mail]\nsmtp_host = \"10.0.0.5\"\nsmtp_tls = \"starttls\"\nallowed_host_cidrs = [\"10.0.0.0/24\"]\nreader = \"none\"\n",
+    )
+    .unwrap();
+    let lan_cfg = SovereignConfig::load(Some(&cfg_path), None).unwrap();
+    assert_eq!(lan_cfg.ring.mail.smtp_host, "10.0.0.5");
 
     let (_tmp, base, token, handle) = spawn_test_daemon("mail_loopback_default", false, false).await;
     let client = reqwest::Client::new();
