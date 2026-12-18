@@ -13,13 +13,14 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use tracing::warn;
 
-use crate::is_external_remote;
+#[cfg(target_os = "linux")]
+use crate::aggregate_status;
+use crate::{classify_remote, LanMailTarget, RemoteKind};
 
 #[cfg(target_os = "linux")]
-pub(crate) fn snapshot_process_tree(root_pid: u32) -> NetStatus {
-    match snapshot_proc(root_pid) {
-        Ok(obs) if obs.is_empty() => NetStatus::Clean,
-        Ok(obs) => NetStatus::Violation(obs),
+pub(crate) fn snapshot_process_tree(root_pid: u32, allowed: &[LanMailTarget]) -> NetStatus {
+    match snapshot_proc(root_pid, allowed) {
+        Ok((lan_obs, viol_obs)) => aggregate_status(lan_obs, viol_obs),
         Err(err) => {
             warn!(error = %err, root_pid, "linux netmon failed");
             NetStatus::MonitorError(err)
@@ -28,12 +29,16 @@ pub(crate) fn snapshot_process_tree(root_pid: u32) -> NetStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn snapshot_proc(root_pid: u32) -> Result<Vec<SocketObservation>, String> {
+fn snapshot_proc(
+    root_pid: u32,
+    allowed: &[LanMailTarget],
+) -> Result<(Vec<SocketObservation>, Vec<SocketObservation>), String> {
     let pairs = collect_proc_pid_ppid(Path::new("/proc"))?;
     let allowed_pids = build_process_tree(root_pid, &pairs);
     let inode_to_pid = collect_socket_inodes(Path::new("/proc"), &allowed_pids)?;
 
-    let mut observations = Vec::new();
+    let mut lan_obs = Vec::new();
+    let mut viol_obs = Vec::new();
     let tables = [
         ("tcp4", "/proc/net/tcp", false),
         ("tcp6", "/proc/net/tcp6", true),
@@ -43,10 +48,18 @@ fn snapshot_proc(root_pid: u32) -> Result<Vec<SocketObservation>, String> {
 
     for (proto, path, is_v6) in tables {
         let content = fs::read_to_string(path).map_err(|e| format!("read {path} failed: {e}"))?;
-        parse_proc_net_table(proto, &content, is_v6, &inode_to_pid, &mut observations)?;
+        parse_proc_net_table(
+            proto,
+            &content,
+            is_v6,
+            &inode_to_pid,
+            allowed,
+            &mut lan_obs,
+            &mut viol_obs,
+        )?;
     }
 
-    Ok(observations)
+    Ok((lan_obs, viol_obs))
 }
 
 #[cfg(target_os = "linux")]
@@ -168,7 +181,9 @@ pub(crate) fn parse_proc_net_table(
     content: &str,
     is_v6: bool,
     inode_to_pid: &HashMap<u64, u32>,
-    observations: &mut Vec<SocketObservation>,
+    allowed: &[LanMailTarget],
+    lan_obs: &mut Vec<SocketObservation>,
+    viol_obs: &mut Vec<SocketObservation>,
 ) -> Result<(), String> {
     let mut lines = content.lines();
     let header = lines
@@ -206,13 +221,16 @@ pub(crate) fn parse_proc_net_table(
             continue;
         }
         if let Some(&pid) = inode_to_pid.get(&inode) {
-            if is_external_remote(remote.ip(), remote.port()) {
-                observations.push(SocketObservation {
-                    pid,
-                    protocol: protocol.to_string(),
-                    local_addr: local.to_string(),
-                    remote_addr: remote.to_string(),
-                });
+            let obs = SocketObservation {
+                pid,
+                protocol: protocol.to_string(),
+                local_addr: local.to_string(),
+                remote_addr: remote.to_string(),
+            };
+            match classify_remote(remote.ip(), remote.port(), allowed) {
+                RemoteKind::LanScoped => lan_obs.push(obs),
+                RemoteKind::External => viol_obs.push(obs),
+                RemoteKind::Loopback => {}
             }
         }
     }
@@ -299,7 +317,18 @@ mod tests {
    1: 0A000002:A123 010200C0:0050 02 00000000:00000000 00:00000000 00000000  1000        0 55502 1\n";
 
         let mut obs = Vec::new();
-        parse_proc_net_table("tcp4", tcp_table, false, &inodes, &mut obs).expect("parse tcp4");
+        let mut lan_obs = Vec::new();
+        parse_proc_net_table(
+            "tcp4",
+            tcp_table,
+            false,
+            &inodes,
+            &[],
+            &mut lan_obs,
+            &mut obs,
+        )
+        .expect("parse tcp4");
+        assert!(lan_obs.is_empty());
         assert_eq!(obs.len(), 1);
         assert_eq!(obs[0].pid, 200);
         assert_eq!(obs[0].protocol, "tcp4");
@@ -313,16 +342,38 @@ mod tests {
   sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 00000000000000000000000001000000:1F90 B80D0120000000000000000001000000:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 77701 1\n";
         let mut obs6 = Vec::new();
-        parse_proc_net_table("tcp6", tcp6_table, true, &inodes6, &mut obs6).expect("parse tcp6");
+        let mut lan_obs6 = Vec::new();
+        parse_proc_net_table(
+            "tcp6",
+            tcp6_table,
+            true,
+            &inodes6,
+            &[],
+            &mut lan_obs6,
+            &mut obs6,
+        )
+        .expect("parse tcp6");
+        assert!(lan_obs6.is_empty());
         assert_eq!(obs6.len(), 1);
         assert_eq!(obs6[0].remote_addr, "[2001:db8::1]:443");
 
-        assert!(parse_proc_net_table("tcp4", "bad header\n", false, &inodes, &mut obs).is_err());
+        assert!(parse_proc_net_table(
+            "tcp4",
+            "bad header\n",
+            false,
+            &inodes,
+            &[],
+            &mut lan_obs,
+            &mut obs
+        )
+        .is_err());
         assert!(parse_proc_net_table(
             "tcp4",
             "sl local_address rem_address\n0: bad\n",
             false,
             &inodes,
+            &[],
+            &mut lan_obs,
             &mut obs
         )
         .is_err());
