@@ -1,5 +1,8 @@
+use crate::config::{IpCidr, RingMailConfig};
+use crate::ring_mail_relay::probe_mail_endpoint;
 use crate::server::{parse_approval_edits, AppState};
-use crate::services::{agent_caller_from_caller, workstation_user_id};
+use sovereign_safety::{default_user_mail_secret_path, store_secret_scoped};
+use crate::services::agent_caller_from_caller;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -18,7 +21,8 @@ use sovereign_agent::ring::{
     upsert_memory, AutoApprove, CreateMemoryV2Input, CreateRoutineInput, DecisionExtras,
     InsertTelemetryInput, JournalKind, PatchRoutineInput, Plan, RingError, RingEvent, RingInboxRow,
     RingRuntime, RoutineMissedPolicy, RoutineOverlapPolicy, RoutineRunLocation, RunMode, RunRow,
-    RunStatus, StartRun, ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
+    RunStatus, StartRun, MailAccountRow, MailMessageRow, MailPeerRow, RingStore,
+    validate_contact_email, ABOUT_ME_CAP_CHARS, DEFAULT_MEMORY_CAP_CHARS,
 };
 use sovereign_kb::vault::Caller;
 use std::convert::Infallible;
@@ -54,7 +58,21 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/memory", get(get_memory).post(post_memory))
         .route("/memory/{id}", delete(delete_memory_route))
         .route("/contacts", get(get_contacts).post(post_contacts))
-        .route("/contacts/{id}", delete(delete_contact_route))
+        .route(
+            "/contacts/{id}",
+            delete(delete_contact_route).patch(patch_contact_route),
+        )
+        .route("/mail/messages", get(get_mail_messages))
+        .route("/mail/messages/{msg_id}", get(get_mail_message_detail))
+        .route("/mail/messages/{msg_id}/read", post(post_mail_read))
+        .route("/mail/accounts", get(get_mail_accounts))
+        .route(
+            "/mail/accounts/{user_id}",
+            axum::routing::put(put_mail_account).delete(delete_mail_account_route),
+        )
+        .route("/mail/peers", get(get_mail_peers).post(post_mail_peer))
+        .route("/mail/peers/{peer_id}", delete(delete_mail_peer_route))
+        .route("/mail/test", post(post_mail_test))
         .fallback(fallback_not_found)
         .layer(middleware::from_fn_with_state(state, require_ring_enabled))
 }
@@ -106,17 +124,21 @@ async fn fallback_not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
 }
 
-fn ring_err_response(err: RingError) -> Response {
-    let status = match err.code {
-        "ring_disabled" | "not_found" | "run_not_found" | "thread_not_found"
+fn ring_error_status(code: &str) -> StatusCode {
+    match code {
+        "ring_disabled" | "not_found" | "mail_not_found" | "run_not_found" | "thread_not_found"
         | "journal_not_found" => StatusCode::NOT_FOUND,
         "run_active" | "not_resumable" | "run_finished" | "step_not_pending" | "plan_changed"
         | "not_undoable" | "memory_full" => StatusCode::CONFLICT,
         "invalid_input" | "root_unavailable" => StatusCode::BAD_REQUEST,
-        "policy_denied" | "pin_violation" => StatusCode::FORBIDDEN,
+        "policy_denied" | "pin_violation" | "mail_policy" => StatusCode::FORBIDDEN,
         "unavailable" | "mail_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
+    }
+}
+
+fn ring_error_pair(err: RingError) -> (StatusCode, Value) {
+    let status = ring_error_status(err.code);
     let mut body = serde_json::Map::new();
     body.insert(
         "error".into(),
@@ -127,7 +149,12 @@ fn ring_err_response(err: RingError) -> Response {
             body.insert("run_id".into(), Value::String(id.to_owned()));
         }
     }
-    (status, Json(Value::Object(body))).into_response()
+    (status, Value::Object(body))
+}
+
+fn ring_err_response(err: RingError) -> Response {
+    let (status, body) = ring_error_pair(err);
+    (status, Json(body)).into_response()
 }
 
 fn extract_active_run_id(msg: &str) -> Option<&str> {
@@ -164,13 +191,15 @@ fn require_caller(caller: Option<Extension<Caller>>) -> Result<Caller, Box<Respo
     }
 }
 
-async fn get_config(State(state): State<AppState>) -> Response {
+async fn get_config(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let ring = match require_ring(&state) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
     let cfg = &state.config.ring;
-    let user = workstation_user_id();
     let roots = ring.roots.root_infos();
     let missing_roots = ring.roots.missing().to_vec();
 
@@ -179,6 +208,13 @@ async fn get_config(State(state): State<AppState>) -> Response {
     } else {
         None
     };
+
+    let current_mail_address = ring
+        .store
+        .get_mail_account(&caller.user_id)
+        .ok()
+        .flatten()
+        .map(|account| account.email_address);
 
     let agents: Vec<Value> = state
         .bots
@@ -199,11 +235,12 @@ async fn get_config(State(state): State<AppState>) -> Response {
         })
         .collect();
 
-    Json(json!({
+    let mut body = json!({
         "enabled": cfg.enabled,
         "mode": cfg.mode,
         "hotkey": cfg.hotkey,
-        "user": user,
+        "user": caller.user_id.clone(),
+        "current_user_id": caller.user_id.clone(),
         "roots": roots,
         "missing_roots": missing_roots,
         "mail": {
@@ -213,14 +250,29 @@ async fn get_config(State(state): State<AppState>) -> Response {
             "send_delay_secs": cfg.mail.send_delay_secs,
             "reader": cfg.mail.reader,
             "inbox_url": inbox_url,
+            "allowed_host_cidrs": cfg
+                .mail
+                .allowed_host_cidrs
+                .iter()
+                .map(|c| c.to_cidr_string())
+                .collect::<Vec<_>>(),
+            "ca_cert_path": cfg
+                .mail
+                .ca_cert_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            "relay_enabled": cfg.mail.relay_enabled,
         },
         "agents": agents,
         "limits": {
             "max_plan_steps": cfg.max_plan_steps,
             "max_delegation_depth": cfg.max_delegation_depth,
         },
-    }))
-    .into_response()
+    });
+    if let Some(address) = current_mail_address {
+        body["current_mail_address"] = json!(address);
+    }
+    Json(body).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1898,6 +1950,845 @@ async fn delete_contact_route(
     }
 }
 
+// ---- Mail REST (Wave 2, caller-scoped) ----
+// Every core takes the authenticated `Caller` and queries strictly by
+// `caller.user_id`. `is_admin` NEVER widens mailbox reads (no admin body
+// access, no admin mark-read); the admin gate applies only to account /
+// peer / test administration.
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UpsertMailAccountBody {
+    email_address: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    smtp_username: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpsertPeerBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    tls_mode: Option<String>,
+    #[serde(default)]
+    allowed_domains: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    cidr: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    ca_cert_path: Option<String>,
+    #[serde(default)]
+    ca_pem_path: Option<String>,
+    #[serde(default)]
+    tls_fingerprint: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    shared_key: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    generate_key: Option<bool>,
+    #[serde(default)]
+    return_key: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PatchContactBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    aliases: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MailListQuery {
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MailTestBody {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+fn admin_only_pair() -> (StatusCode, Value) {
+    ring_error_pair(RingError::policy_denied("admin_required"))
+}
+
+fn mail_account_json(data_dir: &Path, account: &MailAccountRow) -> Value {
+    json!({
+        "user_id": account.user_id,
+        "email_address": account.email_address,
+        "display_name": account.display_name,
+        "smtp_username": account.smtp_username,
+        "enabled": account.enabled,
+        "has_password": default_user_mail_secret_path(data_dir, &account.user_id).exists(),
+    })
+}
+
+fn mail_snippet(body: &str) -> String {
+    let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(140).collect()
+}
+
+fn mail_summary_json(row: &MailMessageRow) -> Value {
+    json!({
+        "id": row.msg_id,
+        "folder": row.folder,
+        "from_address": row.from_addr,
+        "to_addresses": row.to,
+        "cc_addresses": row.cc,
+        "subject": row.subject,
+        "snippet": mail_snippet(&row.body_text),
+        "source": row.source,
+        "unread": !row.is_read,
+        "sent_at": row.created_at,
+        "created_at": row.created_at,
+        "has_attachments": !row.attachments.is_empty(),
+    })
+}
+
+fn mail_detail_json(row: &MailMessageRow) -> Value {
+    let mut value = mail_summary_json(row);
+    value["body_text"] = json!(row.body_text);
+    value["body_html"] = Value::Null;
+    value["attachments"] = Value::Array(
+        row.attachments
+            .iter()
+            .map(|a| json!({ "name": a.name, "size": a.size }))
+            .collect(),
+    );
+    value["run_id"] = Value::Null;
+    value["reply_to_id"] = match &row.in_reply_to {
+        Some(v) => json!(v),
+        None => Value::Null,
+    };
+    value
+}
+
+fn mail_list_messages(
+    store: &RingStore,
+    mail_cfg: &RingMailConfig,
+    data_dir: &Path,
+    caller: &Caller,
+    folder: &str,
+    q: &str,
+    limit: usize,
+) -> (StatusCode, Value) {
+    if !matches!(folder, "inbox" | "sent") {
+        return ring_error_pair(RingError::invalid_input(format!(
+            "invalid folder '{folder}'"
+        )));
+    }
+    let account = match store.get_mail_account(&caller.user_id) {
+        Ok(a) => a.map(|row| mail_account_json(data_dir, &row)),
+        Err(e) => return ring_error_pair(e),
+    };
+    if mail_cfg.reader == "none" {
+        return (
+            StatusCode::OK,
+            json!({ "reader": mail_cfg.reader, "account": account, "messages": [] }),
+        );
+    }
+    // `search_mail_messages` has no folder predicate: over-fetch newest
+    // rows, then filter by folder here (owner scoping stays in the store).
+    let rows = match store.search_mail_messages(&caller.user_id, q, None, None, 500) {
+        Ok(r) => r,
+        Err(e) => return ring_error_pair(e),
+    };
+    let limit = limit.clamp(1, 500);
+    let messages: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| r.folder == folder)
+        .take(limit)
+        .map(|r| mail_summary_json(&r))
+        .collect();
+    (
+        StatusCode::OK,
+        json!({ "reader": mail_cfg.reader, "account": account, "messages": messages }),
+    )
+}
+
+fn mail_get_message(store: &RingStore, caller: &Caller, msg_id: &str) -> (StatusCode, Value) {
+    match store.get_mail_message(&caller.user_id, msg_id) {
+        Ok(row) => (StatusCode::OK, json!({ "message": mail_detail_json(&row) })),
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+fn mail_mark_read(store: &RingStore, caller: &Caller, msg_id: &str) -> (StatusCode, Value) {
+    match store.mark_mail_read(&caller.user_id, msg_id) {
+        Ok(true) => (StatusCode::OK, json!({ "ok": true })),
+        Ok(false) => ring_error_pair(RingError::not_found(
+            "not_found",
+            format!("mail message '{msg_id}' not found"),
+        )),
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+fn mail_list_accounts(
+    store: &RingStore,
+    data_dir: &Path,
+    caller: &Caller,
+) -> (StatusCode, Value) {
+    let rows = if caller.is_admin() {
+        match store.list_mail_accounts() {
+            Ok(r) => r,
+            Err(e) => return ring_error_pair(e),
+        }
+    } else {
+        match store.get_mail_account(&caller.user_id) {
+            Ok(Some(one)) => vec![one],
+            Ok(None) => Vec::new(),
+            Err(e) => return ring_error_pair(e),
+        }
+    };
+    (
+        StatusCode::OK,
+        json!({
+            "accounts": rows.iter().map(|r| mail_account_json(data_dir, r)).collect::<Vec<_>>()
+        }),
+    )
+}
+
+fn mail_upsert_account(
+    store: &RingStore,
+    data_dir: &Path,
+    caller: &Caller,
+    user_id: &str,
+    body: &UpsertMailAccountBody,
+) -> (StatusCode, Value) {
+    if !caller.is_admin() {
+        return admin_only_pair();
+    }
+    if user_id.trim().is_empty() {
+        return ring_error_pair(RingError::invalid_input("user_id must not be empty"));
+    }
+    if let Err(e) = store.upsert_mail_account(
+        user_id,
+        &body.email_address,
+        &body.display_name,
+        &body.smtp_username,
+        body.enabled,
+    ) {
+        return ring_error_pair(e);
+    }
+    if let Some(password) = body.password.as_deref().filter(|p| !p.is_empty()) {
+        let path = default_user_mail_secret_path(data_dir, user_id);
+        if let Err(e) = store_secret_scoped(&path, password, user_id) {
+            tracing::error!("failed to seal mail password for {user_id}: {e}");
+            return ring_error_pair(RingError::new("internal", "failed to seal password"));
+        }
+    }
+    match store.get_mail_account(user_id) {
+        Ok(Some(row)) => (
+            StatusCode::OK,
+            json!({ "account": mail_account_json(data_dir, &row) }),
+        ),
+        Ok(None) => ring_error_pair(RingError::not_found(
+            "not_found",
+            format!("mail account '{user_id}' not found"),
+        )),
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+fn mail_delete_account(store: &RingStore, caller: &Caller, user_id: &str) -> (StatusCode, Value) {
+    if !caller.is_admin() {
+        return admin_only_pair();
+    }
+    match store.delete_mail_account(user_id) {
+        Ok(true) => (StatusCode::OK, json!({ "ok": true })),
+        Ok(false) => ring_error_pair(RingError::not_found(
+            "not_found",
+            format!("mail account '{user_id}' not found"),
+        )),
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+fn parse_peer_base_url(base_url: &str) -> (String, u16, String) {
+    let (scheme, rest) = match base_url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => (String::new(), base_url),
+    };
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((h, tail)) => (
+                h.to_owned(),
+                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+            ),
+            None => (hostport.to_owned(), None),
+        }
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h.to_owned(), Some(port)),
+            Err(_) => (hostport.to_owned(), None),
+        }
+    } else {
+        (hostport.to_owned(), None)
+    };
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    let tls_mode = match scheme.as_str() {
+        "http" => "plain".to_owned(),
+        _ => "tls".to_owned(),
+    };
+    (host, port.unwrap_or(default_port), tls_mode)
+}
+
+fn mail_peer_json(
+    peer_id: &str,
+    name: &str,
+    base_url: &str,
+    domain: &str,
+    enabled: bool,
+    created_at: &str,
+) -> Value {
+    let (host, port, tls_mode) = parse_peer_base_url(base_url);
+    json!({
+        "id": peer_id,
+        "name": name,
+        "host": host,
+        "port": port,
+        "tls_mode": tls_mode,
+        "allowed_domains": if domain.is_empty() {
+            Vec::<String>::new()
+        } else {
+            vec![domain.to_owned()]
+        },
+        "enabled": enabled,
+        "created_at": if created_at.is_empty() {
+            Value::Null
+        } else {
+            json!(created_at)
+        },
+    })
+}
+
+/// `(peer_id, name, base_url, domain, enabled, created_at)` merged over
+/// config peers (store rows shadow config entries with the same id).
+type MergedPeer = (String, String, String, String, bool, String);
+
+fn merged_mail_peers(
+    store: &RingStore,
+    mail_cfg: &RingMailConfig,
+) -> Result<Vec<MergedPeer>, RingError> {
+    let mut by_id: std::collections::BTreeMap<String, (String, String, String, bool, String)> =
+        std::collections::BTreeMap::new();
+    for p in &mail_cfg.peers {
+        by_id.insert(
+            p.peer_id.clone(),
+            (
+                p.name.clone(),
+                p.base_url.clone(),
+                p.domain.clone(),
+                p.enabled,
+                String::new(),
+            ),
+        );
+    }
+    for row in store.list_mail_peers()? {
+        by_id.insert(
+            row.peer_id.clone(),
+            (row.name, row.base_url, row.domain, row.enabled, row.created_at),
+        );
+    }
+    Ok(by_id
+        .into_iter()
+        .map(|(id, (n, b, d, e, c))| (id, n, b, d, e, c))
+        .collect())
+}
+
+fn mail_list_peers(
+    store: &RingStore,
+    mail_cfg: &RingMailConfig,
+    caller: &Caller,
+) -> (StatusCode, Value) {
+    if !caller.is_admin() {
+        return admin_only_pair();
+    }
+    match merged_mail_peers(store, mail_cfg) {
+        Ok(peers) => (
+            StatusCode::OK,
+            json!({
+                "peers": peers
+                    .iter()
+                    .map(|(id, n, b, d, e, c)| mail_peer_json(id, n, b, d, *e, c))
+                    .collect::<Vec<_>>()
+            }),
+        ),
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+fn peer_fingerprint(secret: &str) -> String {
+    sovereign_agent::code_tools::sha256_hex(secret.as_bytes())[..16].to_owned()
+}
+
+fn mail_upsert_peer(
+    store: &RingStore,
+    data_dir: &Path,
+    caller: &Caller,
+    body: &UpsertPeerBody,
+) -> (StatusCode, Value) {
+    if !caller.is_admin() {
+        return admin_only_pair();
+    }
+    let invalid = |m: String| ring_error_pair(RingError::invalid_input(m));
+    let peer_id = body
+        .peer_id
+        .clone()
+        .or_else(|| body.id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("peer_{}", uuid::Uuid::new_v4().simple()));
+    let name = body.name.clone().unwrap_or_default();
+    if name.trim().is_empty() {
+        return invalid("peer name must not be empty".to_owned());
+    }
+    let tls_mode = body.tls_mode.clone().unwrap_or_else(|| "tls".to_owned());
+    let scheme = if tls_mode.eq_ignore_ascii_case("plain")
+        || tls_mode.eq_ignore_ascii_case("http")
+    {
+        "http"
+    } else {
+        "https"
+    };
+    let (base_url, host_for_cidr) = match body
+        .base_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(url) => {
+            let host = parse_peer_base_url(&url).0;
+            (url, host)
+        }
+        None => {
+            let host = body.host.clone().unwrap_or_default();
+            if host.trim().is_empty() {
+                return invalid("peer host must not be empty".to_owned());
+            }
+            let port = body.port.unwrap_or(if scheme == "http" { 80 } else { 443 });
+            let host_disp = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            (format!("{scheme}://{host_disp}:{port}"), host)
+        }
+    };
+    let (_, port, _) = parse_peer_base_url(&base_url);
+    let cidr_text = match body.cidr.clone().filter(|s| !s.trim().is_empty()) {
+        Some(c) => c,
+        None => match host_for_cidr.parse::<std::net::IpAddr>() {
+            Ok(ip) if ip.is_ipv4() => format!("{ip}/32"),
+            Ok(ip) => format!("{ip}/128"),
+            Err(_) => {
+                return invalid("peer cidr is required for non-IP hosts".to_owned());
+            }
+        },
+    };
+    let cidr = match IpCidr::parse(&cidr_text) {
+        Ok(c) => c,
+        Err(e) => return invalid(format!("invalid peer cidr: {e}")),
+    };
+    if sovereign_netmon::LanMailTarget::parse(&cidr.to_cidr_string(), vec![port]).is_err() {
+        return invalid("peer cidr must be a loopback/RFC1918/ULA network".to_owned());
+    }
+    let domain = body
+        .domain
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.allowed_domains
+                .as_ref()
+                .and_then(|d| d.first().cloned())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+    if domain.is_empty() {
+        return invalid("peer domain is required".to_owned());
+    }
+    let row = MailPeerRow {
+        peer_id: peer_id.clone(),
+        name,
+        base_url,
+        cidr: cidr.to_cidr_string(),
+        ca_pem_path: body
+            .ca_pem_path
+            .clone()
+            .or_else(|| body.ca_cert_path.clone())
+            .unwrap_or_default(),
+        tls_fingerprint: body.tls_fingerprint.clone().unwrap_or_default(),
+        domain,
+        enabled: body.enabled.unwrap_or(true),
+        created_at: now_utc_rfc3339(),
+    };
+    if let Err(e) = store.upsert_mail_peer(&row) {
+        return ring_error_pair(e);
+    }
+    // Secret handling: an explicit secret wins; `generate_key` /
+    // `return_key` asks us to mint one. Returned exactly once, only on
+    // generation; an operator-supplied secret is never echoed back.
+    let explicit_secret = body
+        .secret
+        .clone()
+        .or_else(|| body.shared_key.clone())
+        .or_else(|| body.key.clone())
+        .filter(|s| !s.is_empty());
+    let want_generate = body.generate_key == Some(true) || body.return_key == Some(true);
+    let scope = format!("peer:{peer_id}");
+    let seal = |secret: &str| -> Result<(), RingError> {
+        store_secret_scoped(
+            &default_user_mail_secret_path(data_dir, &scope),
+            secret,
+            &scope,
+        )
+        .map_err(|e| RingError::new("internal", format!("failed to seal peer secret: {e}")))
+    };
+    let mut extra = serde_json::Map::new();
+    match explicit_secret {
+        Some(secret) => {
+            if let Err(e) = seal(&secret) {
+                return ring_error_pair(e);
+            }
+            extra.insert("key_id".into(), json!(peer_id));
+            extra.insert("fingerprint".into(), json!(peer_fingerprint(&secret)));
+        }
+        None if want_generate => {
+            let secret_hex = hex::encode(rand::random::<[u8; 32]>());
+            if let Err(e) = seal(&secret_hex) {
+                return ring_error_pair(e);
+            }
+            extra.insert("key_id".into(), json!(peer_id));
+            extra.insert("fingerprint".into(), json!(peer_fingerprint(&secret_hex)));
+            extra.insert("secret".into(), json!(secret_hex));
+        }
+        None => {}
+    }
+    let mut peer_json = mail_peer_json(
+        &row.peer_id,
+        &row.name,
+        &row.base_url,
+        &row.domain,
+        row.enabled,
+        &row.created_at,
+    );
+    if let Value::Object(map) = &mut peer_json {
+        map.extend(extra);
+    }
+    (StatusCode::OK, json!({ "peer": peer_json }))
+}
+
+fn mail_delete_peer(store: &RingStore, caller: &Caller, peer_id: &str) -> (StatusCode, Value) {
+    if !caller.is_admin() {
+        return admin_only_pair();
+    }
+    match store.delete_mail_peer(peer_id) {
+        Ok(true) => (StatusCode::OK, json!({ "ok": true })),
+        Ok(false) => ring_error_pair(RingError::not_found(
+            "not_found",
+            format!("mail peer '{peer_id}' not found"),
+        )),
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+async fn mail_test_endpoint(
+    mail_cfg: &RingMailConfig,
+    caller: &Caller,
+    host: Option<String>,
+    port: Option<u16>,
+) -> (StatusCode, Value) {
+    if !caller.is_admin() {
+        return admin_only_pair();
+    }
+    let host = host
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| mail_cfg.smtp_host.clone());
+    let port = port.unwrap_or(mail_cfg.smtp_port);
+    if port == 0 {
+        return ring_error_pair(RingError::invalid_input("port must not be 0"));
+    }
+    match probe_mail_endpoint(mail_cfg, &host, port).await {
+        Ok(_) => (StatusCode::OK, json!({ "ok": true, "message": "reachable" })),
+        Err(_) => (
+            StatusCode::OK,
+            json!({ "ok": false, "message": "mail_unavailable" }),
+        ),
+    }
+}
+
+fn contact_patch(
+    store: &RingStore,
+    user_id: &str,
+    id: i64,
+    body: &PatchContactBody,
+    allowed_domains: &[String],
+) -> (StatusCode, Value) {
+    let not_found = || {
+        ring_error_pair(RingError::not_found(
+            "not_found",
+            format!("contact '{id}' not found"),
+        ))
+    };
+    let existing = match store.list_contacts(user_id) {
+        Ok(rows) => rows.into_iter().find(|r| r.id == id),
+        Err(e) => return ring_error_pair(e),
+    };
+    let Some(existing) = existing else {
+        return not_found();
+    };
+    let name = body.name.clone().unwrap_or(existing.name.clone());
+    if name.trim().is_empty() {
+        return ring_error_pair(RingError::invalid_input(
+            "contact name must not be empty",
+        ));
+    }
+    // Only a changed email is re-validated (existing rows predate the
+    // allow-list in legacy configs and must stay patchable).
+    let email = match &body.email {
+        Some(raw) => match validate_contact_email(raw, allowed_domains) {
+            Ok(e) => e,
+            Err(e) => return ring_error_pair(e),
+        },
+        None => existing.email.clone(),
+    };
+    let role = body.role.clone().unwrap_or(existing.role.clone());
+    let aliases = body.aliases.clone().unwrap_or(existing.aliases.clone());
+    match store.update_contact(user_id, id, &name, &email, &role, &aliases) {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(e) => return ring_error_pair(e),
+    }
+    match store.list_contacts(user_id) {
+        Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+            Some(row) => (StatusCode::OK, json!({ "contact": row })),
+            None => not_found(),
+        },
+        Err(e) => ring_error_pair(e),
+    }
+}
+
+async fn patch_contact_route(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(id): AxumPath<i64>,
+    body: Result<Json<PatchContactBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match body {
+        Ok(v) => v,
+        Err(e) => {
+            return ring_err_response(RingError::invalid_input(format!("invalid json body: {e}")));
+        }
+    };
+    let (status, value) = contact_patch(
+        &ring.store,
+        &caller.user_id,
+        id,
+        &body,
+        &state.config.ring.mail.allowed_recipient_domains,
+    );
+    (status, Json(value)).into_response()
+}
+
+async fn get_mail_messages(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<MailListQuery>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let folder = q.folder.as_deref().unwrap_or("inbox");
+    let (status, value) = mail_list_messages(
+        &ring.store,
+        &state.config.ring.mail,
+        &state.config.data_dir,
+        &caller,
+        folder,
+        q.q.as_deref().unwrap_or(""),
+        q.limit.unwrap_or(50),
+    );
+    (status, Json(value)).into_response()
+}
+
+async fn get_mail_message_detail(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(msg_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (status, value) = mail_get_message(&ring.store, &caller, &msg_id);
+    (status, Json(value)).into_response()
+}
+
+async fn post_mail_read(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(msg_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (status, value) = mail_mark_read(&ring.store, &caller, &msg_id);
+    (status, Json(value)).into_response()
+}
+
+async fn get_mail_accounts(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (status, value) = mail_list_accounts(&ring.store, &state.config.data_dir, &caller);
+    (status, Json(value)).into_response()
+}
+
+async fn put_mail_account(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(user_id): AxumPath<String>,
+    body: Result<Json<UpsertMailAccountBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match body {
+        Ok(v) => v,
+        Err(e) => {
+            return ring_err_response(RingError::invalid_input(format!("invalid json body: {e}")));
+        }
+    };
+    let (status, value) =
+        mail_upsert_account(&ring.store, &state.config.data_dir, &caller, &user_id, &body);
+    (status, Json(value)).into_response()
+}
+
+async fn delete_mail_account_route(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(user_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (status, value) = mail_delete_account(&ring.store, &caller, &user_id);
+    (status, Json(value)).into_response()
+}
+
+async fn get_mail_peers(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (status, value) = mail_list_peers(&ring.store, &state.config.ring.mail, &caller);
+    (status, Json(value)).into_response()
+}
+
+async fn post_mail_peer(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<UpsertPeerBody>, JsonRejection>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Json(body) = match body {
+        Ok(v) => v,
+        Err(e) => {
+            return ring_err_response(RingError::invalid_input(format!("invalid json body: {e}")));
+        }
+    };
+    let (status, value) =
+        mail_upsert_peer(&ring.store, &state.config.data_dir, &caller, &body);
+    (status, Json(value)).into_response()
+}
+
+async fn delete_mail_peer_route(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    AxumPath(peer_id): AxumPath<String>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (status, value) = mail_delete_peer(&ring.store, &caller, &peer_id);
+    (status, Json(value)).into_response()
+}
+
+async fn post_mail_test(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<MailTestBody>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_ring(&state) {
+        return *resp;
+    }
+    let body = match body {
+        Ok(Json(v)) => v,
+        Err(e) => {
+            return ring_err_response(RingError::invalid_input(format!("invalid json body: {e}")));
+        }
+    };
+    let (status, value) =
+        mail_test_endpoint(&state.config.ring.mail, &caller, body.host, body.port).await;
+    (status, Json(value)).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct InboxQuery {
     #[serde(default)]
@@ -2044,6 +2935,26 @@ async fn post_inbox_resolve(
                 || p.pointer("/preview/kind").and_then(|v| v.as_str()) == Some("email")
                 || p.get("tool").and_then(|v| v.as_str()) == Some("email_send")
         });
+    if is_strict {
+        // Strict email drafts: only the draft owner may resolve them — the
+        // admin bypass above deliberately does not apply to mailbox sends.
+        if item.user_id != caller.user_id {
+            return ring_err_response(RingError::policy_denied(
+                "email draft belongs to another user",
+            ));
+        }
+        if matches!(action, "approve_once" | "approve_always") {
+            // Server-derived From must still resolve for the owner before
+            // the send is released (approval edits cannot change From).
+            if let Err(e) = ring.store.derive_from_address(
+                &item.user_id,
+                None,
+                &state.config.ring.mail.from_address,
+            ) {
+                return ring_err_response(e);
+            }
+        }
+    }
     if action == "approve_always" && is_strict {
         return ring_err_response(RingError::policy_denied(
             "always_allow is not allowed on strict actions",
@@ -2353,5 +3264,403 @@ mod cw01_stage_tests {
         assert_eq!(sum["stage"]["label"], json!("ANALYST"));
         assert_eq!(sum["stage"]["status"], json!("COMPLETED"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w2_mail_api_tests {
+    use super::*;
+    use crate::config::RingMailConfig;
+    use sovereign_agent::ring::{MailMessageRow, MailPeerRow, RingStore};
+    use sovereign_safety::default_user_mail_secret_path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn caller(id: &str, admin: bool) -> Caller {
+        Caller::new(
+            id,
+            vec![if admin { "admin" } else { "member" }.to_owned()],
+            vec![],
+        )
+    }
+
+    fn mail_cfg(reader: &str) -> RingMailConfig {
+        use crate::config::IpCidr;
+        RingMailConfig {
+            enabled: true,
+            smtp_host: "127.0.0.1".to_owned(),
+            smtp_port: 587,
+            smtp_tls: "starttls".to_owned(),
+            smtp_username: String::new(),
+            from_address: "daemon@maos.local".to_owned(),
+            allowed_recipient_domains: vec!["maos.local".to_owned()],
+            allowed_host_cidrs: vec![IpCidr::parse("127.0.0.0/8").unwrap()],
+            ca_cert_path: None,
+            relay_enabled: true,
+            peers: vec![],
+            local_domains: vec!["maos.local".to_owned()],
+            max_recipients: 10,
+            max_attachments: 0,
+            max_attachment_mb: 0,
+            send_delay_secs: 0,
+            reader: reader.to_owned(),
+            mailpit_api: String::new(),
+            demo_server: None,
+        }
+    }
+
+    fn store_with_accounts(tag: &str) -> (std::path::PathBuf, RingStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_w2_{tag}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = RingStore::open(dir.join("ring.sqlite")).unwrap();
+        store
+            .upsert_mail_account("usr_alice", "alice@maos.local", "Alice", "alice", true)
+            .unwrap();
+        store
+            .upsert_mail_account("usr_bob", "bob@maos.local", "Bob", "bob", true)
+            .unwrap();
+        (dir, store)
+    }
+
+    fn msg(id: &str, owner: &str, folder: &str, subject: &str, body: &str) -> MailMessageRow {
+        MailMessageRow {
+            msg_id: id.to_owned(),
+            owner_user_id: owner.to_owned(),
+            folder: folder.to_owned(),
+            from_addr: "sender@maos.local".to_owned(),
+            from_user_id: None,
+            to: vec!["rcpt@maos.local".to_owned()],
+            cc: vec![],
+            subject: subject.to_owned(),
+            body_text: body.to_owned(),
+            attachments: vec![],
+            in_reply_to: None,
+            message_id: format!("<{id}@maos.local>"),
+            source: "local".to_owned(),
+            is_read: false,
+            created_at: "2026-12-18T10:00:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn w2_err_response_maps_mail_codes() {
+        assert_eq!(
+            ring_err_response(RingError::new("mail_policy", "x")).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            ring_err_response(RingError::new("mail_not_found", "x")).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ring_err_response(RingError::not_found("not_found", "x")).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn w2_get_message_cross_user_404_and_admin_no_bypass() {
+        let (dir, store) = store_with_accounts("get404");
+        store
+            .put_mail_message(&msg("lm_bob_1", "usr_bob", "inbox", "For Bob", "secret-bob"))
+            .unwrap();
+        let (status, _) = mail_get_message(&store, &caller("usr_alice", false), "lm_bob_1");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Admin gets NO body access to another user's mailbox either.
+        let (status, _) = mail_get_message(&store, &caller("usr_root", true), "lm_bob_1");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, value) = mail_get_message(&store, &caller("usr_bob", false), "lm_bob_1");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["message"]["id"], json!("lm_bob_1"));
+        assert_eq!(value["message"]["body_text"], json!("secret-bob"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_mark_read_owner_only() {
+        let (dir, store) = store_with_accounts("read");
+        store
+            .put_mail_message(&msg("lm_bob_2", "usr_bob", "inbox", "Unread", "body"))
+            .unwrap();
+        let (status, _) = mail_mark_read(&store, &caller("usr_alice", false), "lm_bob_2");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = mail_mark_read(&store, &caller("usr_root", true), "lm_bob_2");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, value) = mail_mark_read(&store, &caller("usr_bob", false), "lm_bob_2");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["ok"], json!(true));
+        assert!(store.get_mail_message("usr_bob", "lm_bob_2").unwrap().is_read);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_list_messages_folder_reader_and_scope() {
+        let (dir, store) = store_with_accounts("list");
+        store
+            .put_mail_message(&msg("lm_a_in", "usr_alice", "inbox", "Report one", "b1"))
+            .unwrap();
+        store
+            .put_mail_message(&msg("lm_a_sent", "usr_alice", "sent", "Report two", "b2"))
+            .unwrap();
+        store
+            .put_mail_message(&msg("lm_b_in", "usr_bob", "inbox", "Report three", "b3"))
+            .unwrap();
+        let alice = caller("usr_alice", false);
+        let cfg = mail_cfg("local");
+        let (status, value) = mail_list_messages(
+            &store,
+            &cfg,
+            &dir,
+            &alice,
+            "inbox",
+            "Report",
+            50,
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["reader"], json!("local"));
+        assert_eq!(value["account"]["email_address"], json!("alice@maos.local"));
+        let ids: Vec<&str> = value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["lm_a_in"]);
+        let (status, value) =
+            mail_list_messages(&store, &cfg, &dir, &alice, "sent", "", 50);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["messages"][0]["id"], json!("lm_a_sent"));
+        let (status, _) = mail_list_messages(&store, &cfg, &dir, &alice, "all", "", 50);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // reader=none surfaces an empty mailbox, never other users' rows.
+        let cfg_none = mail_cfg("none");
+        let (status, value) =
+            mail_list_messages(&store, &cfg_none, &dir, &alice, "inbox", "", 50);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["messages"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_accounts_admin_gates_and_password_seal() {
+        let (dir, store) = store_with_accounts("accounts");
+        let alice = caller("usr_alice", false);
+        let admin = caller("usr_root", true);
+        let body = UpsertMailAccountBody {
+            email_address: "bob@maos.local".to_owned(),
+            display_name: "Bob".to_owned(),
+            smtp_username: "bob".to_owned(),
+            enabled: true,
+            password: Some("s3cret-bob-pw".to_owned()),
+        };
+        let (status, _) = mail_upsert_account(&store, &dir, &alice, "usr_bob", &body);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, value) = mail_upsert_account(&store, &dir, &admin, "usr_bob", &body);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["account"]["has_password"], json!(true));
+        assert!(!value.to_string().contains("s3cret-bob-pw"));
+        assert!(default_user_mail_secret_path(&dir, "usr_bob").exists());
+        // Non-admin list is strictly the caller's own account.
+        let (status, value) = mail_list_accounts(&store, &dir, &alice);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(value["accounts"][0]["user_id"], json!("usr_alice"));
+        let (status, value) = mail_list_accounts(&store, &dir, &admin);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["accounts"].as_array().unwrap().len(), 2);
+        // Delete gates.
+        let (status, _) = mail_delete_account(&store, &alice, "usr_bob");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let bad = UpsertMailAccountBody {
+            email_address: "not-an-email".to_owned(),
+            ..body.clone()
+        };
+        let (status, _) = mail_upsert_account(&store, &dir, &admin, "usr_bob", &bad);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, value) = mail_delete_account(&store, &admin, "usr_bob");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["ok"], json!(true));
+        assert!(store.get_mail_account("usr_bob").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_peers_admin_gates_and_crud() {
+        let (dir, store) = store_with_accounts("peers");
+        let alice = caller("usr_alice", false);
+        let admin = caller("usr_root", true);
+        let cfg = mail_cfg("local");
+        let create = UpsertPeerBody {
+            name: Some("Branch".to_owned()),
+            host: Some("192.168.1.9".to_owned()),
+            port: Some(7341),
+            tls_mode: Some("tls".to_owned()),
+            allowed_domains: Some(vec!["branch.local".to_owned()]),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let (status, _) = mail_upsert_peer(&store, &dir, &alice, &create);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = mail_list_peers(&store, &cfg, &alice);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, value) = mail_upsert_peer(&store, &dir, &admin, &create);
+        assert_eq!(status, StatusCode::OK);
+        let peer = &value["peer"];
+        let peer_id = peer["id"].as_str().unwrap().to_owned();
+        assert!(peer_id.starts_with("peer_"));
+        assert_eq!(peer["host"], json!("192.168.1.9"));
+        assert_eq!(peer["port"], json!(7341));
+        assert_eq!(peer["tls_mode"], json!("tls"));
+        assert_eq!(peer["allowed_domains"], json!(["branch.local"]));
+        let (status, value) = mail_list_peers(&store, &cfg, &admin);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(value["peers"][0]["id"], json!(peer_id.clone()));
+        // Key generation seals a secret and returns it exactly once.
+        let gen = UpsertPeerBody {
+            name: Some("Gen".to_owned()),
+            host: Some("10.0.0.5".to_owned()),
+            port: Some(8443),
+            tls_mode: Some("tls".to_owned()),
+            allowed_domains: Some(vec!["gen.local".to_owned()]),
+            generate_key: Some(true),
+            ..Default::default()
+        };
+        let (status, value) = mail_upsert_peer(&store, &dir, &admin, &gen);
+        assert_eq!(status, StatusCode::OK);
+        let gen_id = value["peer"]["id"].as_str().unwrap().to_owned();
+        let secret = value["peer"]["secret"].as_str().unwrap().to_owned();
+        assert_eq!(secret.len(), 64);
+        assert!(value["peer"]["fingerprint"].as_str().is_some());
+        assert!(default_user_mail_secret_path(&dir, &format!("peer:{gen_id}")).exists());
+        // A DNS host with no derivable CIDR/domain fails closed.
+        let bad = UpsertPeerBody {
+            name: Some("Bad".to_owned()),
+            host: Some("example.com".to_owned()),
+            port: Some(443),
+            ..Default::default()
+        };
+        let (status, _) = mail_upsert_peer(&store, &dir, &admin, &bad);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Delete: ok once, then 404.
+        let (status, _) = mail_delete_peer(&store, &alice, &peer_id);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = mail_delete_peer(&store, &admin, &peer_id);
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = mail_delete_peer(&store, &admin, &peer_id);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_store_helpers_roundtrip() {
+        let (dir, store) = store_with_accounts("storehelpers");
+        let accounts = store.list_mail_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(store.delete_mail_account("usr_bob").unwrap());
+        assert!(!store.delete_mail_account("usr_bob").unwrap());
+        assert_eq!(store.list_mail_accounts().unwrap().len(), 1);
+        store
+            .upsert_mail_peer(&MailPeerRow {
+                peer_id: "peer_x".to_owned(),
+                name: "X".to_owned(),
+                base_url: "https://10.0.0.2:7341".to_owned(),
+                cidr: "10.0.0.0/24".to_owned(),
+                ca_pem_path: String::new(),
+                tls_fingerprint: String::new(),
+                domain: "x.local".to_owned(),
+                enabled: true,
+                created_at: "2026-12-18T10:00:00Z".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(store.list_mail_peers().unwrap().len(), 1);
+        assert!(store.delete_mail_peer("peer_x").unwrap());
+        assert!(!store.delete_mail_peer("peer_x").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_contact_patch_owner_scoped() {
+        let (dir, store) = store_with_accounts("contactpatch");
+        let id = store
+            .upsert_contact(
+                "usr_alice",
+                "Carol",
+                "carol@maos.local",
+                "client",
+                "carol,c",
+                "manual",
+            )
+            .unwrap();
+        let patch = PatchContactBody {
+            name: None,
+            email: None,
+            role: Some("partner".to_owned()),
+            aliases: None,
+        };
+        let (status, value) = contact_patch(
+            &store,
+            "usr_alice",
+            id,
+            &patch,
+            &["maos.local".to_owned()],
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["contact"]["role"], json!("partner"));
+        assert_eq!(value["contact"]["email"], json!("carol@maos.local"));
+        let (status, _) = contact_patch(
+            &store,
+            "usr_bob",
+            id,
+            &patch,
+            &["maos.local".to_owned()],
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = contact_patch(
+            &store,
+            "usr_alice",
+            999_999,
+            &patch,
+            &["maos.local".to_owned()],
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let evil = PatchContactBody {
+            email: Some("mallory@evil.example".to_owned()),
+            ..patch.clone()
+        };
+        let (status, _) = contact_patch(
+            &store,
+            "usr_alice",
+            id,
+            &evil,
+            &["maos.local".to_owned()],
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w2_mail_test_admin_gate() {
+        let cfg = mail_cfg("local");
+        let alice = caller("usr_alice", false);
+        let admin = caller("usr_root", true);
+        let (status, _) =
+            mail_test_endpoint(&cfg, &alice, Some("127.0.0.1".to_owned()), Some(1)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, value) =
+            mail_test_endpoint(&cfg, &admin, Some("127.0.0.1".to_owned()), Some(1)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["message"], json!("mail_unavailable"));
+        // Outside the allow-list: generic failure, no connection attempted.
+        let (status, value) =
+            mail_test_endpoint(&cfg, &admin, Some("8.8.8.8".to_owned()), Some(587)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["ok"], json!(false));
     }
 }

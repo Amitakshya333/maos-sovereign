@@ -67,6 +67,11 @@ impl IpCidr {
             IpAddr::V6(v6) => self.prefix == 128 && v6.is_loopback(),
         }
     }
+
+    /// Canonical `addr/prefix` text (network is already masked at parse).
+    pub fn to_cidr_string(&self) -> String {
+        format!("{}/{}", self.network, self.prefix)
+    }
 }
 
 /// Returns true when `ip` (including IPv4-mapped IPv6 addresses) matches any CIDR in `cidrs`.
