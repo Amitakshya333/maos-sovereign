@@ -2699,6 +2699,43 @@ impl RingStore {
         .map_err(sql_err)
     }
 
+    pub fn list_mail_accounts(&self) -> RingResult<Vec<MailAccountRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, email_address, display_name, smtp_username, enabled
+                 FROM ring_mail_accounts ORDER BY user_id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(MailAccountRow {
+                    user_id: row.get(0)?,
+                    email_address: row.get(1)?,
+                    display_name: row.get(2)?,
+                    smtp_username: row.get(3)?,
+                    enabled: row.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mail_account(&self, user_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_mail_accounts WHERE user_id = ?1",
+                params![user_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
     /// Server-side sender derivation (anti-spoofing):
     /// - account row exists + disabled → `policy_denied`;
     /// - account row exists + `explicit` From ≠ account address → `policy_denied`;
@@ -2920,6 +2957,17 @@ impl RingStore {
             out.push(r.map_err(sql_err)?);
         }
         Ok(out)
+    }
+
+    pub fn delete_mail_peer(&self, peer_id: &str) -> RingResult<bool> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "DELETE FROM ring_mail_peers WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
     }
 
     /// Idempotent enqueue: re-enqueueing the same `idempotency_key` returns

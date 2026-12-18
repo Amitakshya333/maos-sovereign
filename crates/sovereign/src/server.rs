@@ -1,6 +1,6 @@
 use crate::audit::AuditStore;
 use crate::bots::BotPublic;
-use crate::config::{IpCidr, SovereignConfig};
+use crate::config::{IpCidr, RingMailConfig, SovereignConfig};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, HOST, ORIGIN};
@@ -24,7 +24,7 @@ use sovereign_kb::{
     SqliteKbStore,
 };
 use sovereign_llm::{ConfiguredModelInfo, GpuCoordinator, VramCache};
-use sovereign_netmon::SovereignNetMonitor;
+use sovereign_netmon::{LanMailTarget, SovereignNetMonitor};
 use sovereign_types::{ModelRole, NetMonitor, NetStatus, SocketObservation, SovereignError};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -820,6 +820,10 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(get_health))
         .route("/health", get(get_health))
+        .route(
+            "/api/ring/mail/relay",
+            post(crate::ring_mail_relay::relay_receiver),
+        )
         .nest("/api", api_protected)
         .with_state(state.clone());
 
@@ -839,9 +843,67 @@ pub fn build_router(state: AppState) -> Router {
         ))
 }
 
-fn spawn_netmon_task(net_state: Arc<RwLock<NetmonSnapshot>>) -> tokio::task::JoinHandle<()> {
+fn parse_mail_peer_port(base_url: &str) -> u16 {
+    let default_port = if base_url.starts_with("http://") {
+        80
+    } else {
+        443
+    };
+    let rest = base_url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(base_url);
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let port_text = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped
+            .split_once(']')
+            .and_then(|(_, tail)| tail.strip_prefix(':'))
+    } else {
+        hostport.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_text
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(default_port)
+}
+
+/// Build netmon LAN mail targets from `[ring.mail]` config: the allowed
+/// host CIDRs (with every configured mail port) plus each enabled peer's
+/// CIDR/port. Entries LanMailTarget rejects (public / over-broad) are
+/// skipped with a warning — config load already rejects the dangerous
+/// shapes, so this is defense in depth.
+fn lan_mail_targets(mail_cfg: &RingMailConfig) -> Vec<LanMailTarget> {
+    let mut targets = Vec::new();
+    let ports = mail_cfg.mail_target_ports();
+    if !ports.is_empty() {
+        for cidr in &mail_cfg.allowed_host_cidrs {
+            match LanMailTarget::parse(&cidr.to_cidr_string(), ports.clone()) {
+                Ok(target) => targets.push(target),
+                Err(e) => tracing::warn!(
+                    "skipping ring.mail.allowed_host_cidrs entry {}: {e}",
+                    cidr.to_cidr_string()
+                ),
+            }
+        }
+    }
+    for peer in &mail_cfg.peers {
+        if !peer.enabled {
+            continue;
+        }
+        let port = parse_mail_peer_port(&peer.base_url);
+        if let Ok(target) = LanMailTarget::parse(&peer.cidr.to_cidr_string(), vec![port]) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+fn spawn_netmon_task(
+    net_state: Arc<RwLock<NetmonSnapshot>>,
+    lan_targets: Vec<LanMailTarget>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let monitor = SovereignNetMonitor::new();
+        let monitor = SovereignNetMonitor::new_with_allowed(lan_targets);
         let pid = std::process::id();
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -934,7 +996,10 @@ pub async fn start_embedded_daemon(
     let vault_audit = services.audit.clone();
 
     let state = build_app_state(config, token.clone(), false, actual_addr.port(), services);
-    let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
+    let netmon_task = spawn_netmon_task(
+        state.netmon_snapshot.clone(),
+        lan_mail_targets(&state.config.ring.mail),
+    );
     let vault_scheduler = crate::services::maybe_start_vault_scheduler(&vault_cfg, vault_audit);
 
     let shutdown_gpu = state.gpu.clone();
@@ -1035,7 +1100,10 @@ pub async fn run_daemon(
         services,
     );
 
-    let netmon_task = spawn_netmon_task(state.netmon_snapshot.clone());
+    let netmon_task = spawn_netmon_task(
+        state.netmon_snapshot.clone(),
+        lan_mail_targets(&state.config.ring.mail),
+    );
     let vault_scheduler = crate::services::maybe_start_vault_scheduler(&vault_cfg, vault_audit);
 
     let display_host = if lan_mode {
@@ -1101,11 +1169,42 @@ pub fn check_lan_client_ip(cidrs: &[IpCidr], ip: IpAddr) -> bool {
     !cidrs.is_empty() && cidrs.iter().any(|cidr| cidr.contains(ip))
 }
 
+/// Relay-receiver bypass for `enforce_host_and_origin`: a peer source
+/// inside any enabled peer CIDR may reach `POST /api/ring/mail/relay`
+/// even when LAN mode is off (the listener is loopback/LAN-bound either
+/// way). Every other route keeps the strict host/origin + LAN checks,
+/// and the receiver itself re-verifies CIDR + HMAC before delivering.
+pub(crate) fn relay_peer_source_allowed(
+    mail_cfg: &RingMailConfig,
+    source_ip: Option<IpAddr>,
+) -> bool {
+    if !mail_cfg.relay_enabled {
+        return false;
+    }
+    let Some(ip) = source_ip else {
+        return false;
+    };
+    mail_cfg
+        .peers
+        .iter()
+        .filter(|p| p.enabled)
+        .any(|p| p.cidr.contains(ip))
+}
+
 async fn enforce_host_and_origin(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    if req.uri().path() == "/api/ring/mail/relay" {
+        let client_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        if relay_peer_source_allowed(&state.config.ring.mail, client_ip) {
+            return next.run(req).await;
+        }
+    }
     if state.lan_mode {
         let client_ip = req
             .extensions()
@@ -2468,5 +2567,110 @@ mod bind_address_tests {
             "http://127.0.0.1:7341/"
         );
         assert!(format_daemon_url("127.0.0.1", 7341, "secret", true).contains("?token=secret"));
+    }
+}
+
+#[cfg(test)]
+mod w2_netmon_wiring_tests {
+    use super::*;
+    use sovereign_netmon::{classify_remote, RemoteKind};
+
+    fn mail_cfg() -> RingMailConfig {
+        RingMailConfig {
+            enabled: true,
+            smtp_host: "192.168.1.50".to_owned(),
+            smtp_port: 587,
+            smtp_tls: "starttls".to_owned(),
+            smtp_username: String::new(),
+            from_address: "daemon@maos.local".to_owned(),
+            allowed_recipient_domains: vec!["maos.local".to_owned()],
+            allowed_host_cidrs: vec![IpCidr::parse("192.168.1.0/24").unwrap()],
+            ca_cert_path: None,
+            relay_enabled: true,
+            peers: vec![
+                crate::config::RingMailPeerConfig {
+                    peer_id: "peer1".to_owned(),
+                    name: "Branch".to_owned(),
+                    base_url: "https://10.0.0.9:8443".to_owned(),
+                    cidr: IpCidr::parse("10.0.0.0/24").unwrap(),
+                    ca_cert_path: None,
+                    tls_fingerprint: None,
+                    domain: "branch.local".to_owned(),
+                    enabled: true,
+                },
+                crate::config::RingMailPeerConfig {
+                    peer_id: "peer2".to_owned(),
+                    name: "Disabled".to_owned(),
+                    base_url: "https://10.0.1.9:8443".to_owned(),
+                    cidr: IpCidr::parse("10.0.1.0/24").unwrap(),
+                    ca_cert_path: None,
+                    tls_fingerprint: None,
+                    domain: "disabled.local".to_owned(),
+                    enabled: false,
+                },
+            ],
+            local_domains: vec!["maos.local".to_owned()],
+            max_recipients: 10,
+            max_attachments: 0,
+            max_attachment_mb: 0,
+            send_delay_secs: 0,
+            reader: "local".to_owned(),
+            mailpit_api: String::new(),
+            demo_server: None,
+        }
+    }
+
+    #[test]
+    fn w2_lan_mail_targets_cover_allowed_cidrs_and_peers() {
+        let cfg = mail_cfg();
+        let targets = lan_mail_targets(&cfg);
+        assert_eq!(
+            classify_remote("192.168.1.5".parse().unwrap(), 587, &targets),
+            RemoteKind::LanScoped
+        );
+        assert_eq!(
+            classify_remote("10.0.0.5".parse().unwrap(), 8443, &targets),
+            RemoteKind::LanScoped
+        );
+        assert_eq!(
+            classify_remote("192.168.1.5".parse().unwrap(), 25, &targets),
+            RemoteKind::External
+        );
+        assert_eq!(
+            classify_remote("8.8.8.8".parse().unwrap(), 587, &targets),
+            RemoteKind::External
+        );
+        assert_eq!(
+            classify_remote("127.0.0.1".parse().unwrap(), 587, &targets),
+            RemoteKind::Loopback
+        );
+        // Disabled peer contributes no target.
+        assert_eq!(
+            classify_remote("10.0.1.5".parse().unwrap(), 8443, &targets),
+            RemoteKind::External
+        );
+    }
+
+    #[test]
+    fn w2_relay_peer_source_allowed_gate() {
+        let mut cfg = mail_cfg();
+        assert!(relay_peer_source_allowed(
+            &cfg,
+            Some("10.0.0.9".parse().unwrap())
+        ));
+        assert!(!relay_peer_source_allowed(
+            &cfg,
+            Some("192.168.1.9".parse().unwrap())
+        ));
+        assert!(!relay_peer_source_allowed(
+            &cfg,
+            Some("10.0.1.9".parse().unwrap())
+        ));
+        assert!(!relay_peer_source_allowed(&cfg, None));
+        cfg.relay_enabled = false;
+        assert!(!relay_peer_source_allowed(
+            &cfg,
+            Some("10.0.0.9".parse().unwrap())
+        ));
     }
 }
