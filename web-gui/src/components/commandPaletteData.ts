@@ -15,6 +15,8 @@ export const APP_DESTINATIONS: readonly AppDestination[] = [
   { id: 'code', label: 'Code', shortLabel: 'Code', group: 'Operations', shortcut: '', keywords: 'editor ide terminal files' },
   { id: 'routines', label: 'Routines', shortLabel: 'Routines', group: 'Operations', shortcut: 'Alt+2', keywords: 'schedule cron automations' },
   { id: 'inbox', label: 'Inbox', shortLabel: 'Inbox', group: 'Operations', shortcut: 'Alt+3', keywords: 'approvals messages triage' },
+  { id: 'mail', label: 'Mail', shortLabel: 'Mail', group: 'Operations', shortcut: '', keywords: 'email messages folders inbox sent' },
+  { id: 'contacts', label: 'Contacts', shortLabel: 'Contacts', group: 'Operations', shortcut: '', keywords: 'address book people email addresses' },
   { id: 'audit', label: 'Activity', shortLabel: 'Activity', group: 'Governance', shortcut: 'Alt+4', keywords: 'audit ledger verify chain' },
   { id: 'library', label: 'Library', shortLabel: 'Library', group: 'Intelligence', shortcut: 'Alt+5', keywords: 'files deliverables documents' },
   { id: 'vault', label: 'Company vault', shortLabel: 'Vault', group: 'Intelligence', shortcut: 'Alt+6', keywords: 'notes wiki obsidian graph' },

@@ -1,0 +1,292 @@
+/* Multi-user mail + contacts views. Design tokens only (GUI.md G6). */
+
+.cw-mail-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  padding: var(--space-24);
+  min-height: 0;
+  flex: 1;
+}
+
+.cw-mail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+.cw-mail-head h1 {
+  margin: 0;
+  font-size: var(--text-2xl);
+  line-height: var(--lh-2xl);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-mail-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+}
+
+.cw-mail-warn-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--status-amber);
+  border-radius: var(--radius-pill);
+  color: var(--status-amber);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--weight-label);
+}
+
+.cw-mail-tabs {
+  display: flex;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.cw-mail-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+  gap: var(--space-16);
+  align-items: start;
+  min-height: 0;
+  flex: 1;
+}
+
+.cw-mail-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.cw-mail-search {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.cw-mail-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+}
+
+.cw-mail-input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.cw-mail-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  padding: var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.cw-mail-row:hover {
+  background: var(--surface-elevated);
+}
+
+.cw-mail-row.selected {
+  border-color: var(--border-bright);
+  background: var(--surface-elevated);
+}
+
+.cw-mail-row.unread .cw-mail-row-subject {
+  font-weight: var(--weight-title);
+}
+
+.cw-mail-row-subject {
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cw-mail-row-meta {
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cw-mail-unread-dot {
+  display: inline-block;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex: none;
+}
+
+.cw-mail-reader {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  padding: var(--space-24);
+  min-width: 0;
+}
+
+.cw-mail-reader-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: var(--space-16);
+  margin-bottom: var(--space-16);
+}
+
+.cw-mail-reader-subject {
+  margin: 0;
+  font-size: var(--text-xl);
+  line-height: var(--lh-xl);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-mail-meta-line {
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  color: var(--text-muted);
+}
+
+.cw-mail-meta-line strong {
+  color: var(--text);
+  font-weight: var(--weight-label);
+}
+
+.cw-mail-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-2) var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+.cw-mail-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  color: var(--text);
+}
+
+.cw-mail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  margin-top: var(--space-16);
+}
+
+.cw-mail-empty {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-24);
+  color: var(--text-muted);
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  text-align: center;
+}
+
+.cw-mail-error {
+  border: 1px solid var(--status-red);
+  border-radius: var(--radius-panel);
+  padding: var(--space-12) var(--space-16);
+  color: var(--status-red);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+}
+
+.cw-mail-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  align-items: center;
+}
+
+.cw-mail-form-row .cw-mail-input {
+  flex: 1 1 160px;
+  width: auto;
+}
+
+.cw-contacts-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.cw-contacts-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.cw-contacts-name {
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  font-weight: var(--weight-label);
+  color: var(--text);
+}
+
+.cw-contacts-email {
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.ring-email-from {
+  font-weight: var(--weight-title);
+  color: var(--text);
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: var(--space-4);
+}
+
+@media (max-width: 760px) {
+  .cw-mail-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cw-mail-page {
+    padding: var(--space-16);
+  }
+}

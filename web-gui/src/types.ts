@@ -3,6 +3,8 @@ export type ActiveView =
   | 'code'
   | 'routines'
   | 'inbox'
+  | 'mail'
+  | 'contacts'
   | 'library'
   | 'vault'
   | 'memory'
@@ -23,6 +25,7 @@ export type ModelRole = 'reasoning' | 'code' | 'vision';
 
 export type NetStatus =
   | { status: 'clean' }
+  | { status: 'lan_scoped'; detail: SocketObservation[] }
   | { status: 'violation'; detail: SocketObservation[] }
   | { status: 'monitor_error'; detail: string };
 

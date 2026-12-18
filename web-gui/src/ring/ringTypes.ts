@@ -11,8 +11,11 @@ export interface RingMailConfig {
   from_address: string;
   allowed_recipient_domains: string[];
   send_delay_secs: number;
-  reader: string;
+  reader: 'local' | 'mailpit' | 'none' | string;
   inbox_url: string | null;
+  allowed_host_cidrs?: string[];
+  ca_cert_path?: string | null;
+  relay_enabled?: boolean;
 }
 
 export type AvatarGlyph = 'analyst' | 'monitor' | 'writer' | 'librarian' | 'specialist' | 'monogram';
@@ -46,6 +49,8 @@ export interface RingConfig {
   mode: string;
   hotkey: string;
   user: string;
+  current_user_id?: string;
+  current_mail_address?: string;
   roots: RingRootStatus[];
   missing_roots: string[];
   mail: RingMailConfig;
@@ -542,7 +547,17 @@ export interface RingContact {
   name: string;
   email: string;
   role: string;
+  aliases?: string;
   source: string;
+  use_count?: number;
+  created_at?: string;
+}
+
+export interface PatchContactRequest {
+  name?: string;
+  email?: string;
+  role?: string;
+  aliases?: string;
 }
 
 export interface EditPlanRequest {
@@ -917,4 +932,79 @@ export type InboxResolveAction =
 export interface InboxResolveResponse {
   item: InboxItemPayload;
   card_status: 'pending' | 'resolved' | 'expired' | 'denied' | 'inactive' | string;
+}
+
+// --- Multi-user LAN & Local Mail (wave-1 contract) ---
+
+export interface MailAccount {
+  user_id: string;
+  email_address: string;
+  display_name: string;
+  smtp_username: string;
+  enabled: boolean;
+  has_password?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UpsertMailAccountRequest {
+  email_address: string;
+  display_name: string;
+  smtp_username: string;
+  enabled: boolean;
+  password?: string;
+}
+
+export interface MailMessageSummary {
+  id: string;
+  folder: 'inbox' | 'sent' | string;
+  from_address: string;
+  to_addresses: string[];
+  cc_addresses?: string[];
+  subject: string;
+  snippet?: string;
+  source: 'local' | 'peer' | 'smtp' | 'mailpit' | string;
+  unread: boolean;
+  sent_at: string;
+  created_at?: string;
+  has_attachments?: boolean;
+}
+
+export interface MailMessageDetail extends MailMessageSummary {
+  body_text: string;
+  body_html?: string | null;
+  attachments?: { name: string; size?: number; content_type?: string }[];
+  run_id?: string | null;
+  reply_to_id?: string | null;
+}
+
+export interface MailMessagesResponse {
+  reader: 'local' | 'mailpit' | 'none' | string;
+  account: MailAccount | null;
+  messages: MailMessageSummary[];
+}
+
+export interface MailPeer {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  tls_mode?: 'starttls' | 'tls' | 'plain' | string;
+  allowed_domains?: string[];
+  enabled?: boolean;
+  created_at?: string;
+}
+
+export interface AddMailPeerRequest {
+  name: string;
+  host: string;
+  port: number;
+  tls_mode?: string;
+  allowed_domains?: string[];
+  enabled?: boolean;
+}
+
+export interface MailTestResponse {
+  ok: boolean;
+  message: string;
 }
