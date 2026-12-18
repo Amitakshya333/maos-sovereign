@@ -10,8 +10,8 @@ use crate::ring::llmcalls::{call_extract_fields, ExtractFieldClaimSpec, Extracte
 use crate::ring::mail::{
     build_email_preview, extract_bare_email_from_header, normalize_thread_key,
     sanitize_header_text, strip_html_to_text, wrap_evidence, DraftAttachmentCheck, DraftCheckInput,
-    MailPolicy, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
-    EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
+    MailCaller, MailPolicy, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery,
+    MailTransport, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 use crate::ring::memory::lookup_contacts;
 use crate::ring::policy::{check_op_dest_pin, check_pins, vpath_matches_pin};
@@ -2429,7 +2429,7 @@ async fn preview_email_search(
         since: parsed.since,
         limit: parsed.limit.clamp(1, 20),
     };
-    let mut items = reader.search(&query).await?;
+    let mut items = reader.search(&MailCaller::new(ctx.user_id, false), &query).await?;
     // Empty query alone means "latest one"; with `since` it is a window
     // listing (e.g. "emails this week") and must keep every match.
     if query.query.trim().is_empty() && query.since.is_none() {
@@ -2483,7 +2483,7 @@ async fn preview_email_read(
             RingError::invalid_input(format!("unknown message handle '{}'", parsed.message))
         })?;
 
-    let msg = reader.read(&backend_id).await?;
+    let msg = reader.read(&MailCaller::new(ctx.user_id, false), &backend_id).await?;
     let raw_text = match msg.body_text.as_deref() {
         Some(t) if !t.trim().is_empty() => t.to_owned(),
         _ => msg
@@ -2692,9 +2692,13 @@ async fn preview_email_draft(
 
     let verifier_text = format!("{subject}\n{body}");
     let verifier = check_numerals(&verifier_text, mctx.evidence);
+    // Server-derived sender: account address when a mailbox binding exists,
+    // configured fallback otherwise (legacy Mailpit/eval compatibility).
+    let from_address =
+        ctx.store.derive_from_address(ctx.user_id, None, &mctx.mail_config.from_address)?;
 
     let check_input = DraftCheckInput {
-        from: mctx.mail_config.from_address.clone(),
+        from: from_address.clone(),
         to: to.clone(),
         cc: cc.clone(),
         subject: subject.clone(),
@@ -2732,7 +2736,7 @@ async fn preview_email_draft(
 
     let preview_json = build_email_preview(
         &draft_id,
-        &mctx.mail_config.from_address,
+        &from_address,
         &to,
         &cc,
         &subject,
@@ -2773,7 +2777,7 @@ async fn preview_email_send(
     let transport = mctx
         .mail_transport
         .ok_or_else(|| RingError::new("mail_unavailable", "mail transport is unavailable"))?;
-    transport.check_credentials()?;
+    transport.check_credentials(&MailCaller::new(ctx.user_id, false))?;
 
     let draft = ctx
         .store
@@ -2808,8 +2812,10 @@ async fn preview_email_send(
             source_allowed: true,
         })
         .collect();
+    let from_address =
+        ctx.store.derive_from_address(ctx.user_id, None, &mctx.mail_config.from_address)?;
     let check_input = DraftCheckInput {
-        from: mctx.mail_config.from_address.clone(),
+        from: from_address.clone(),
         to: draft.to.clone(),
         cc: draft.cc.clone(),
         subject: draft.subject.clone(),
@@ -2837,7 +2843,7 @@ async fn preview_email_send(
 
     let preview_json = build_email_preview(
         &draft.draft_id,
-        &mctx.mail_config.from_address,
+        &from_address,
         &draft.to,
         &draft.cc,
         &draft.subject,

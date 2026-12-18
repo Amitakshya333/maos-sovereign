@@ -198,6 +198,104 @@ pub fn load_secret(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Per-user mail secret path: `<data_dir>/secrets/mail/<hex(sha256(user_id))>.secret`.
+/// The raw `user_id` never appears in the path (it may contain `:` — an NTFS
+/// alternate-data-stream separator — or traversal-shaped characters).
+pub fn default_user_mail_secret_path(data_dir: &Path, user_id: &str) -> PathBuf {
+    let digest = hex::encode(Sha256::digest(user_id.as_bytes()));
+    data_dir
+        .join("secrets")
+        .join("mail")
+        .join(format!("{digest}.secret"))
+}
+
+/// DPAPI entropy binding a scoped secret blob to one logical scope
+/// (e.g. `"local:<user_id>"`), so a swapped file fails to unseal. Note DPAPI
+/// still trusts the Windows OS account running the daemon; per-user isolation
+/// additionally relies on `Caller` scoping at the API layer.
+fn scoped_mail_entropy(scope: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"maos-mail-v1:");
+    hasher.update(scope.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Seal a text secret scoped to `scope` (see `scoped_mail_entropy`). On
+/// Windows the blob uses `MAGIC_SECRET_DPAPI_V1` with scoped DPAPI entropy,
+/// so neither `load_secret` nor a different scope can open it. Elsewhere the
+/// existing raw format is used and scope cannot be enforced (documented
+/// limitation, matching `store_secret`). Parent dir creation inherits the
+/// owner-only permissions of `write_key_file_atomic`.
+pub fn store_secret_scoped(path: &Path, plaintext: &str, scope: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let entropy = scoped_mail_entropy(scope);
+        let encrypted = dpapi_protect_bytes_with_entropy(
+            plaintext.as_bytes(),
+            "MAOS Sovereign Ring Mail Secret\0",
+            &entropy,
+        )?;
+        let mut out = Vec::with_capacity(MAGIC_SECRET_DPAPI_V1.len() + encrypted.len());
+        out.extend_from_slice(MAGIC_SECRET_DPAPI_V1);
+        out.extend_from_slice(&encrypted);
+        write_key_file_atomic(path, &out)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = MAGIC_SECRET_DPAPI_V1;
+        let mut out = Vec::with_capacity(MAGIC_SECRET_RAW_V1.len() + plaintext.len());
+        out.extend_from_slice(MAGIC_SECRET_RAW_V1);
+        out.extend_from_slice(plaintext.as_bytes());
+        write_key_file_atomic(path, &out)
+    }
+}
+
+/// Unseal a secret written by `store_secret_scoped` for the same `scope`.
+/// `Ok(None)` when the file does not exist; `Err` on wrong scope/corruption.
+pub fn load_secret_scoped(path: &Path, scope: &str) -> Result<Option<String>> {
+    let blob = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SovereignError::Io(format!(
+                "failed reading sealed secret '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        let Some(cipher) = blob.strip_prefix(MAGIC_SECRET_DPAPI_V1) else {
+            return Err(SovereignError::Internal(
+                "unrecognized or corrupted DPAPI secret header".into(),
+            ));
+        };
+        let entropy = scoped_mail_entropy(scope);
+        let plain =
+            dpapi_unprotect_bytes_with_entropy(cipher, &entropy).map_err(SovereignError::Internal)?;
+        let text = String::from_utf8(plain).map_err(|_| {
+            SovereignError::Internal("scoped secret is not valid UTF-8".into())
+        })?;
+        Ok(Some(text))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = scope;
+        let Some(raw) = blob.strip_prefix(MAGIC_SECRET_RAW_V1) else {
+            return Err(SovereignError::Internal(
+                "unrecognized or corrupted secret header".into(),
+            ));
+        };
+        let text = String::from_utf8(raw.to_vec()).map_err(|_| {
+            SovereignError::Internal("scoped secret is not valid UTF-8".into())
+        })?;
+        Ok(Some(text))
+    }
+}
+
 pub fn create_and_store_key(key_path: &Path) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     rand::rng().fill_bytes(&mut key);
@@ -338,6 +436,16 @@ fn dpapi_protect(plain: &[u8; 32]) -> Result<Vec<u8>> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn dpapi_protect_bytes(plain: &[u8], description: &str) -> Result<Vec<u8>> {
+    dpapi_protect_bytes_with_entropy(plain, description, DPAPI_ENTROPY)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn dpapi_protect_bytes_with_entropy(
+    plain: &[u8],
+    description: &str,
+    entropy: &[u8],
+) -> Result<Vec<u8>> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree, FALSE};
     use windows_sys::Win32::Security::Cryptography::{
@@ -349,7 +457,7 @@ fn dpapi_protect_bytes(plain: &[u8], description: &str) -> Result<Vec<u8>> {
         cbData: in_buf.len() as u32,
         pbData: in_buf.as_mut_ptr(),
     };
-    let mut entropy_buf = DPAPI_ENTROPY.to_vec();
+    let mut entropy_buf = entropy.to_vec();
     let entropy_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy_buf.len() as u32,
         pbData: entropy_buf.as_mut_ptr(),
@@ -414,6 +522,15 @@ fn dpapi_unprotect(cipher: &[u8]) -> std::result::Result<[u8; 32], String> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn dpapi_unprotect_bytes(cipher: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    dpapi_unprotect_bytes_with_entropy(cipher, DPAPI_ENTROPY)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn dpapi_unprotect_bytes_with_entropy(
+    cipher: &[u8],
+    entropy: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree, FALSE};
     use windows_sys::Win32::Security::Cryptography::{
@@ -428,7 +545,7 @@ fn dpapi_unprotect_bytes(cipher: &[u8]) -> std::result::Result<Vec<u8>, String> 
         cbData: cipher_buf.len() as u32,
         pbData: cipher_buf.as_mut_ptr(),
     };
-    let mut entropy_buf = DPAPI_ENTROPY.to_vec();
+    let mut entropy_buf = entropy.to_vec();
     let entropy_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy_buf.len() as u32,
         pbData: entropy_buf.as_mut_ptr(),
@@ -574,6 +691,43 @@ mod tests {
             !raw.windows(secret.len()).any(|w| w == secret),
             "DPAPI sealed file must not contain plaintext secret bytes"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_secret_roundtrip_and_path_hides_user_id() {
+        let (dir, _file) = temp_secret_path("scoped");
+        let path = default_user_mail_secret_path(&dir, "local:priya");
+        let text = path.to_string_lossy().into_owned();
+        assert!(text.ends_with(".secret"), "path={text}");
+        assert!(!text.contains("priya"), "raw user_id must never appear in path: {text}");
+        assert!(text.contains("secrets"), "path={text}");
+        assert!(text.contains("mail"), "path={text}");
+
+        store_secret_scoped(&path, "s3cret-priya", "local:priya").unwrap();
+        assert_eq!(
+            load_secret_scoped(&path, "local:priya").unwrap(),
+            Some("s3cret-priya".to_owned())
+        );
+        // Missing file is None, not an error.
+        let missing = default_user_mail_secret_path(&dir, "local:nobody");
+        assert_eq!(load_secret_scoped(&missing, "local:nobody").unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_secret_cross_scope_fails_to_unseal() {
+        let (dir, _file) = temp_secret_path("scopedswap");
+        let path = default_user_mail_secret_path(&dir, "local:priya");
+        store_secret_scoped(&path, "s3cret-priya", "local:priya").unwrap();
+        // DPAPI entropy binds the blob to its scope: another user's scope fails.
+        assert!(
+            load_secret_scoped(&path, "local:rahul").is_err(),
+            "blob sealed for local:priya must not unseal under local:rahul"
+        );
+        // And the legacy unscoped reader must not open a scoped blob either.
+        assert!(load_secret(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

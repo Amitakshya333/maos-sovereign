@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sovereign_agent::ring::{
     apply_with_artifacts, child_tool_catalogue, load_recipes_dir, now_utc_rfc3339,
     parse_at_mentions, preview_with_extra, AutoApprove, DraftRow, DraftStatus, LocalFileHost,
-    MailFuture, MailPolicyConfig, MailToolCtx, MailTransport, OutgoingMail, PlainTextExtractor,
+    MailCaller, MailFuture, MailPolicyConfig, MailToolCtx, MailTransport, OutgoingMail, PlainTextExtractor,
     PlanPins, PreviewOutcome, RingBotPersona, RingError, RingEvent, RingExecutorMode, RingRoots,
     RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunRow, RunState, RunStatus, SchemaCtx,
     StartRun, ToolRunCtx,
@@ -202,13 +202,13 @@ impl LoopMailTransport {
 impl MailTransport for LoopMailTransport {
     fn smtp_host(&self) -> &str { "127.0.0.1" }
 
-    fn send<'a>(&'a self, message: &'a OutgoingMail) -> MailFuture<'a, String> {
+    fn send<'a>(&'a self, _caller: &'a MailCaller, message: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move {
             if self.fail {
                 return Err(RingError::internal("simulated mail transport failure"));
             }
             self.sent.lock().unwrap().push(message.clone());
-            Ok("<f1@plant.local>".to_owned())
+            Ok("<f1@maos.local>".to_owned())
         })
     }
 }
@@ -938,12 +938,12 @@ fn email_send_fixture(name: &str, fail: bool) -> (
         Arc::new(MemAuditSink::default()),
         Some(Arc::clone(&transport) as Arc<dyn MailTransport>),
     );
-    let rid = rt.start_run(loop_req("Send an email to ops@plant.local with report.txt from Downloads")).unwrap();
+    let rid = rt.start_run(loop_req("Send an email to ops@maos.local with report.txt from Downloads")).unwrap();
     rt.store.insert_draft(&DraftRow {
         draft_id: "draft_f1".to_owned(),
         run_id: rid.clone(),
         user_id: "local:test".to_owned(),
-        to: vec!["ops@plant.local".to_owned()],
+        to: vec!["ops@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Status".to_owned(),
         body: "Ready.".to_owned(),

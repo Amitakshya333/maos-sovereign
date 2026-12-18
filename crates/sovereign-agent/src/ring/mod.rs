@@ -45,11 +45,12 @@ pub use llmcalls::{
 pub use mail::{
     build_email_preview, extract_bare_email_from_header, is_wrapped_evidence,
     neutralize_evidence_markers, normalize_thread_key, parse_strict_email_address,
-    sanitize_header_text, strip_html_to_text, validate_header_text,
-    verify_and_read_attachment_bytes, wrap_email_context_value, wrap_evidence,
-    DraftAttachmentCheck, DraftCheckInput, MailAttachmentInfo, MailFuture, MailMessage, MailPolicy,
-    MailPolicyConfig, MailPolicyReport, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
-    OutgoingMail, ALLOWED_ATTACHMENT_EXTENSIONS, EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
+    sanitize_header_text, sanitize_or_validate_inbound_headers, strip_html_to_text,
+    validate_header_text, verify_and_read_attachment_bytes, wrap_email_context_value,
+    wrap_evidence, DraftAttachmentCheck, DraftCheckInput, MailAttachmentInfo, MailCaller,
+    MailFuture, MailMessage, MailPolicy, MailPolicyConfig, MailPolicyReport, MailReader,
+    MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail, ALLOWED_ATTACHMENT_EXTENSIONS,
+    EVIDENCE_PREFIX, EVIDENCE_SUFFIX,
 };
 pub use memory::{
     create_contact, delete_contact, delete_memory, list_contacts, list_memory, lookup_contacts,
@@ -71,7 +72,10 @@ pub use router::{
     all_coworker_tool_names, has_external_destination, merge_vpath_slot_pin,
     pin_explicit_slot_values, route, Route,
 };
-pub use store::RingStore;
+pub use store::{
+    LocalMailboxBackend, MailAccountRow, MailMessageRow, MailPeerRow, RelayQueueRow, RingStore,
+    MAIL_MAX_BYTES_PER_USER, MAIL_MAX_MESSAGES_PER_USER,
+};
 pub use tools::{
     apply, apply_with_artifacts, find_tool, format_tool_output_for_model, preview,
     preview_with_extra, preview_with_extract, preview_with_mail, validate_folder_vpath, DocToolCtx,

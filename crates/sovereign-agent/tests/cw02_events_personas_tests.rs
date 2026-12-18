@@ -6,7 +6,7 @@ use sovereign_agent::ring::persona::{
 };
 use sovereign_agent::ring::{
     load_recipes_dir, upsert_memory, AutoApprove, DocExtractor, ExtractFuture, ExtractedText,
-    LocalFileHost, MailFuture, MailPolicyConfig, MailTransport, OutgoingMail, Recipe,
+    LocalFileHost, MailCaller, MailFuture, MailPolicyConfig, MailTransport, OutgoingMail, Recipe,
     RingBotPersona, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig, RingStore,
     StartRun,
 };
@@ -183,10 +183,10 @@ impl MailTransport for StubMailTransport {
     fn smtp_host(&self) -> &str {
         "127.0.0.1"
     }
-    fn check_credentials(&self) -> RingResult<()> {
+    fn check_credentials(&self, _caller: &MailCaller) -> RingResult<()> {
         Ok(())
     }
-    fn send<'a>(&'a self, _msg: &'a OutgoingMail) -> MailFuture<'a, String> {
+    fn send<'a>(&'a self, _caller: &'a MailCaller, _msg: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move { Ok("<stub@company.local>".to_owned()) })
     }
 }
