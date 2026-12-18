@@ -4149,6 +4149,9 @@ fn check_netmon_result(netmon: &Value, os: &str) -> Result<&'static str, String>
     if net_status == "clean" {
         return Ok("clean");
     }
+    if net_status == "lan_scoped" {
+        return Ok("lan_scoped");
+    }
     if net_status == "monitor_error" && os == "macos" && detail.contains("unavailable on this OS") {
         return Ok("skipped");
     }
@@ -4227,6 +4230,21 @@ fn netmon_monitor_error_fails_on_windows_and_linux_allows_macos_unsupported() {
 
     let clean = serde_json::json!({ "net_status": { "status": "clean" } });
     assert_eq!(check_netmon_result(&clean, "windows").unwrap(), "clean");
+
+    let lan_scoped = serde_json::to_value(sovereign_types::NetStatus::LanScoped(vec![
+        sovereign_types::SocketObservation {
+            pid: 4242,
+            protocol: "tcp".to_owned(),
+            local_addr: "192.168.1.10:51234".to_owned(),
+            remote_addr: "192.168.1.50:587".to_owned(),
+        },
+    ]))
+    .unwrap();
+    let lan_payload = serde_json::json!({ "net_status": lan_scoped });
+    assert_eq!(
+        check_netmon_result(&lan_payload, "windows").unwrap(),
+        "lan_scoped"
+    );
 }
 
 fn resolve_mailpit_override(env_opt: Option<&std::ffi::OsStr>) -> Result<Option<PathBuf>, String> {

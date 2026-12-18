@@ -1773,6 +1773,7 @@ fn render_monitor_tab(
             p.green("Zero external TCP/UDP sockets observed across daemon process tree.")
         ));
     } else {
+        let obs_is_lan = matches!(net.net_status, NetStatus::LanScoped(_));
         out.push(p.muted("   PID     Proto  Local Address              Remote Address"));
         for obs in &net.observations {
             if out.len() >= body_rows {
@@ -1785,7 +1786,12 @@ fn render_monitor_tab(
                 sanitize_terminal_text(&obs.local_addr),
                 sanitize_terminal_text(&obs.remote_addr)
             );
-            out.push(fit_line(&p.red(&line), w, b.ellipsis));
+            let styled = if obs_is_lan {
+                p.amber(&line)
+            } else {
+                p.red(&line)
+            };
+            out.push(fit_line(&styled, w, b.ellipsis));
         }
     }
 }
@@ -1980,4 +1986,49 @@ fn tail_fit(s: &str, max_cols: usize) -> String {
     }
     chars.reverse();
     chars.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::client::{DaemonStatusInfo, NetmonInfo};
+    use sovereign_types::SocketObservation;
+
+    #[test]
+    fn render_lan_scoped_status_and_monitor_tab() {
+        let mut state = TuiState::new("http://127.0.0.1:7341", false, "lead", false);
+        let obs = SocketObservation {
+            pid: 1234,
+            protocol: "tcp".to_owned(),
+            local_addr: "192.168.1.10:51234".to_owned(),
+            remote_addr: "192.168.1.50:587".to_owned(),
+        };
+        state.status = Some(DaemonStatusInfo {
+            model_resident: None,
+            model_role: None,
+            gpu_queue_depth: 0,
+            vram_used_mb: None,
+            vram_total_mb: None,
+            net_status: NetStatus::LanScoped(vec![obs.clone()]),
+            audit_ok: true,
+            sandbox_tier: Some("restricted".to_owned()),
+            kb_mode: Some("fts".to_owned()),
+        });
+        state.netmon = Some(NetmonInfo {
+            root_pid: 1234,
+            net_status: NetStatus::LanScoped(vec![obs.clone()]),
+            observations: vec![obs],
+        });
+        state.active_tab = TuiTab::Monitor;
+        let caps = TerminalCaps {
+            width: 120,
+            height: 30,
+            color: false,
+            unicode: false,
+        };
+        let frame = render_frame(&mut state, caps);
+        assert!(frame.contains("NET: LAN(1)"), "frame:\n{frame}");
+        assert!(frame.contains("LAN (1 approved socket(s))"), "frame:\n{frame}");
+        assert!(frame.contains("192.168.1.50:587"), "frame:\n{frame}");
+    }
 }
