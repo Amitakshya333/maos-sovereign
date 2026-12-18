@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use sovereign_agent::ring::{
     check_numerals, find_tool, load_recipes_dir, parse_recipe_str, sanitize_header_text,
     substitute_facts, validate_header_text, AutoApprove, DecisionExtras, DraftRow, DraftStatus,
-    EmailEdits, LocalFileHost, MailAttachmentInfo, MailFuture, MailMessage, MailPolicy,
+    EmailEdits, LocalFileHost, MailAttachmentInfo, MailCaller, MailFuture, MailMessage, MailPolicy,
     MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport, OutgoingMail,
     PlanPins, RingError, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig,
     RingStore, RunMode, SchemaCtx, StartRun,
@@ -88,14 +88,14 @@ impl MailTransport for FakeMailTransport {
         "127.0.0.1"
     }
 
-    fn check_credentials(&self) -> RingResult<()> {
+    fn check_credentials(&self, _caller: &MailCaller) -> RingResult<()> {
         if let Some(ref msg) = self.require_password_error {
             return Err(RingError::new("mail_unavailable", msg.clone()));
         }
         Ok(())
     }
 
-    fn send<'a>(&'a self, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
+    fn send<'a>(&'a self, _caller: &'a MailCaller, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move {
             let mut g = self.sent.lock().unwrap();
             g.push(msg.clone());
@@ -145,14 +145,18 @@ impl FakeMailReader {
 }
 
 impl MailReader for FakeMailReader {
-    fn search<'a>(&'a self, query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
+    fn search<'a>(
+        &'a self,
+        _caller: &'a MailCaller,
+        query: &'a MailSearchQuery,
+    ) -> MailFuture<'a, Vec<MailSearchItem>> {
         Box::pin(async move {
             self.queries.lock().unwrap().push(query.clone());
             Ok(self.items.clone())
         })
     }
 
-    fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
+    fn read<'a>(&'a self, _caller: &'a MailCaller, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
         Box::pin(async move {
             self.messages.get(backend_id).cloned().ok_or_else(|| {
                 RingError::new("mail_unavailable", format!("missing message {backend_id}"))
@@ -232,8 +236,8 @@ fn default_mail_cfg(delay_secs: u64) -> MailPolicyConfig {
         enabled: true,
         smtp_host: "127.0.0.1".to_owned(),
         smtp_username: String::new(),
-        from_address: "ring@plant.local".to_owned(),
-        allowed_recipient_domains: vec!["plant.local".to_owned()],
+        from_address: "ring@maos.local".to_owned(),
+        allowed_recipient_domains: vec!["maos.local".to_owned()],
         max_recipients: 5,
         max_attachments: 5,
         max_attachment_mb: 10,
@@ -367,8 +371,8 @@ async fn policy_blocks_recipient_outside_allowed_domains() {
 #[tokio::test]
 async fn policy_blocks_recipient_that_is_not_a_pin() {
     let input = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["unpinned@plant.local".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["unpinned@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Report".to_owned(),
         body: "Clean body.".to_owned(),
@@ -376,7 +380,7 @@ async fn policy_blocks_recipient_that_is_not_a_pin() {
         verifier: check_numerals("Clean body.", "Clean body."),
     };
     let pins = PlanPins {
-        recipients: vec!["priya.nair@plant.local".to_owned()],
+        recipients: vec!["priya.nair@maos.local".to_owned()],
         ..Default::default()
     };
     let err = MailPolicy::check(&input, &pins, &default_mail_cfg(0)).unwrap_err();
@@ -386,8 +390,8 @@ async fn policy_blocks_recipient_that_is_not_a_pin() {
 #[test]
 fn policy_rejects_header_injection_in_subject() {
     let input = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["priya.nair@plant.local".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["priya.nair@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Hello\r\nBcc: attacker@evil.com".to_owned(),
         body: "Body".to_owned(),
@@ -395,7 +399,7 @@ fn policy_rejects_header_injection_in_subject() {
         verifier: check_numerals("Body", "Body"),
     };
     let pins = PlanPins {
-        recipients: vec!["priya.nair@plant.local".to_owned()],
+        recipients: vec!["priya.nair@maos.local".to_owned()],
         ..Default::default()
     };
     let err = MailPolicy::check(&input, &pins, &default_mail_cfg(0)).unwrap_err();
@@ -412,15 +416,15 @@ fn multiline_subject_is_sanitized_to_single_line_before_policy() {
 #[test]
 fn policy_address_validation_crlf_two_at_and_uppercase_domain() {
     let pins = PlanPins {
-        recipients: vec!["priya@plant.local".to_owned()],
+        recipients: vec!["priya@maos.local".to_owned()],
         ..Default::default()
     };
     let cfg = default_mail_cfg(0);
 
     // CRLF in `to`
     let crlf_to = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["priya@plant.local\r\nBcc: x@evil.com".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["priya@maos.local\r\nBcc: x@evil.com".to_owned()],
         cc: Vec::new(),
         subject: "Hi".to_owned(),
         body: "Ok".to_owned(),
@@ -434,8 +438,8 @@ fn policy_address_validation_crlf_two_at_and_uppercase_domain() {
 
     // Two `@` signs
     let two_at = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["a@b@plant.local".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["a@b@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Hi".to_owned(),
         body: "Ok".to_owned(),
@@ -449,7 +453,7 @@ fn policy_address_validation_crlf_two_at_and_uppercase_domain() {
 
     // Disallowed domain
     let bad_dom = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
+        from: "ring@maos.local".to_owned(),
         to: vec!["x@outside.org".to_owned()],
         cc: Vec::new(),
         subject: "Hi".to_owned(),
@@ -466,8 +470,8 @@ fn policy_address_validation_crlf_two_at_and_uppercase_domain() {
 
     // Uppercase domain matches lowercase allow-list
     let upper_dom = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["Priya@PLANT.LOCAL".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["Priya@MAOS.LOCAL".to_owned()],
         cc: Vec::new(),
         subject: "Hi".to_owned(),
         body: "Ok".to_owned(),
@@ -480,7 +484,7 @@ fn policy_address_validation_crlf_two_at_and_uppercase_domain() {
 
 #[test]
 fn policy_enforces_recipient_and_attachment_limits() {
-    let recipients: Vec<String> = (1..=6).map(|i| format!("u{i}@plant.local")).collect();
+    let recipients: Vec<String> = (1..=6).map(|i| format!("u{i}@maos.local")).collect();
     let pins = PlanPins {
         recipients: recipients.clone(),
         ..Default::default()
@@ -499,7 +503,7 @@ fn policy_enforces_recipient_and_attachment_limits() {
         .collect();
 
     let input = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
+        from: "ring@maos.local".to_owned(),
         to: recipients,
         cc: Vec::new(),
         subject: "Many".to_owned(),
@@ -527,12 +531,12 @@ fn policy_enforces_recipient_and_attachment_limits() {
 fn attachment_outside_pinned_roots_is_blocked() {
     let pins = PlanPins {
         source_root: vec!["downloads:/".to_owned()],
-        recipients: vec!["priya@plant.local".to_owned()],
+        recipients: vec!["priya@maos.local".to_owned()],
         ..Default::default()
     };
     let input = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["priya@plant.local".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["priya@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "File".to_owned(),
         body: "See attached.".to_owned(),
@@ -559,12 +563,12 @@ fn attachment_outside_pinned_roots_is_blocked() {
 #[test]
 fn secret_in_body_blocks_draft() {
     let pins = PlanPins {
-        recipients: vec!["priya@plant.local".to_owned()],
+        recipients: vec!["priya@maos.local".to_owned()],
         ..Default::default()
     };
     let input = sovereign_agent::ring::DraftCheckInput {
-        from: "ring@plant.local".to_owned(),
-        to: vec!["priya@plant.local".to_owned()],
+        from: "ring@maos.local".to_owned(),
+        to: vec!["priya@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Credentials".to_owned(),
         body: "Use Authorization: Bearer abcdef1234567890xyz to connect.".to_owned(),
@@ -591,7 +595,7 @@ fn fact_placeholders_are_substituted_and_unknown_one_fails() {
 #[tokio::test]
 async fn numeral_absent_from_evidence_blocks_draft() {
     let env = MailEnv::new("numeral_blocks");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
         json!({ "recipient": "my supervisor" }).to_string(),
@@ -664,7 +668,7 @@ fn filename_identifiers_ground_cited_week_labels() {
 #[tokio::test]
 async fn email_send_is_never_auto_approved() {
     let env = MailEnv::new("strict_no_auto");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
         json!({ "recipient": "my supervisor" }).to_string(),
@@ -708,7 +712,7 @@ async fn email_send_is_never_auto_approved() {
 #[tokio::test]
 async fn edited_body_is_rechecked_and_can_block() {
     let env = MailEnv::new("edited_blocks");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
         json!({ "recipient": "my supervisor" }).to_string(),
@@ -750,7 +754,7 @@ async fn edited_body_is_rechecked_and_can_block() {
 #[tokio::test]
 async fn allowed_send_is_queued_then_sent_after_delay() {
     let env = MailEnv::new("delay_send");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::new());
     let audit = Arc::new(MemAuditSink::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
@@ -815,7 +819,7 @@ async fn allowed_send_is_queued_then_sent_after_delay() {
 #[tokio::test]
 async fn undo_inside_window_cancels_and_sends_nothing() {
     let env = MailEnv::new("undo_window");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::new());
     let audit = Arc::new(MemAuditSink::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
@@ -885,7 +889,7 @@ async fn queued_draft_is_cancelled_at_startup_after_crash() {
             draft_id: draft_id.clone(),
             run_id: "rr_dead".to_owned(),
             user_id: "local:test".to_owned(),
-            to: vec!["priya@plant.local".to_owned()],
+            to: vec!["priya@maos.local".to_owned()],
             cc: Vec::new(),
             subject: "Queued".to_owned(),
             body: "Queued body".to_owned(),
@@ -925,7 +929,7 @@ async fn queued_draft_is_cancelled_at_startup_after_crash() {
 #[tokio::test]
 async fn run_cancel_cancels_queued_draft_during_send_window() {
     let env = MailEnv::new("run_cancel_queued");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::new());
     let audit = Arc::new(MemAuditSink::new());
     let llm = Arc::new(ScriptedLlm::new(vec![
@@ -984,10 +988,10 @@ async fn run_cancel_cancels_queued_draft_during_send_window() {
 #[tokio::test]
 async fn contact_lookup_by_role_name_and_ambiguity() {
     let env = MailEnv::new("contact_ambig");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
-    seed_contact(&env, "Rajesh Mehta", "r.mehta@plant.local", "manager");
-    seed_contact(&env, "Asha Singh", "asha@plant.local", "engineer");
-    seed_contact(&env, "Vikram Rao", "vikram@plant.local", "engineer");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
+    seed_contact(&env, "Rajesh Mehta", "r.mehta@maos.local", "manager");
+    seed_contact(&env, "Asha Singh", "asha@maos.local", "engineer");
+    seed_contact(&env, "Vikram Rao", "vikram@maos.local", "engineer");
 
     let transport = Arc::new(FakeMailTransport::new());
 
@@ -1011,7 +1015,7 @@ async fn contact_lookup_by_role_name_and_ambiguity() {
     assert_eq!(ev1.last().unwrap().data["status"], json!("completed"));
     assert_eq!(
         transport.sent().last().unwrap().to,
-        vec!["priya.nair@plant.local"]
+        vec!["priya.nair@maos.local"]
     );
 
     // Name hit ("Rajesh")
@@ -1034,7 +1038,7 @@ async fn contact_lookup_by_role_name_and_ambiguity() {
     assert_eq!(ev2.last().unwrap().data["status"], json!("completed"));
     assert_eq!(
         transport.sent().last().unwrap().to,
-        vec!["r.mehta@plant.local"]
+        vec!["r.mehta@maos.local"]
     );
 
     // Ambiguous equal hit ("engineer" matches Asha and Vikram equally) -> C7 rule 5 line
@@ -1066,8 +1070,8 @@ async fn email_read_adds_content_taint_and_wraps_evidence() {
     let env = MailEnv::new("read_taint");
     let reader = Arc::new(FakeMailReader::with_single_message(MailMessage {
         backend_id: "msg-1".to_owned(),
-        from: "r.mehta@plant.local".to_owned(),
-        to: vec!["ring@plant.local".to_owned()],
+        from: "r.mehta@maos.local".to_owned(),
+        to: vec!["ring@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Q3 budget review".to_owned(),
         date: "2026-12-03T10:00:00Z".to_owned(),
@@ -1124,7 +1128,7 @@ fn email_read_schema_message_is_always_a_search_handle_enum() {
     let mut ctx = SchemaCtx::new();
     ctx.register_message(MailSearchItem {
         backend_id: "b1".to_owned(),
-        from: "a@plant.local".to_owned(),
+        from: "a@maos.local".to_owned(),
         to: Vec::new(),
         subject: "s".to_owned(),
         date: "2026-12-01T00:00:00Z".to_owned(),
@@ -1140,8 +1144,8 @@ async fn email_summarize_window_since_returns_all_matches() {
     let env = MailEnv::new("summarize_window");
     let mk_msg = |id: &str, subject: &str, body: &str| MailMessage {
         backend_id: id.to_owned(),
-        from: "team@plant.local".to_owned(),
-        to: vec!["ring@plant.local".to_owned()],
+        from: "team@maos.local".to_owned(),
+        to: vec!["ring@maos.local".to_owned()],
         cc: Vec::new(),
         subject: subject.to_owned(),
         date: "2026-12-03T10:00:00Z".to_owned(),
@@ -1195,11 +1199,11 @@ async fn email_summarize_window_since_returns_all_matches() {
 #[tokio::test]
 async fn email_summarize_latest_resolves_contact_and_reads_newest_without_sending() {
     let env = MailEnv::new("summarize_latest");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let older = MailMessage {
         backend_id: "msg-older".to_owned(),
-        from: "priya.nair@plant.local".to_owned(),
-        to: vec!["ring@plant.local".to_owned()],
+        from: "priya.nair@maos.local".to_owned(),
+        to: vec!["ring@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Earlier handover request".to_owned(),
         date: "2026-12-02T11:00:00Z".to_owned(),
@@ -1209,8 +1213,8 @@ async fn email_summarize_latest_resolves_contact_and_reads_newest_without_sendin
     };
     let newest = MailMessage {
         backend_id: "msg-newest".to_owned(),
-        from: "priya.nair@plant.local".to_owned(),
-        to: vec!["ring@plant.local".to_owned()],
+        from: "priya.nair@maos.local".to_owned(),
+        to: vec!["ring@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Handover checklist".to_owned(),
         date: "2026-12-03T11:00:00Z".to_owned(),
@@ -1264,7 +1268,7 @@ async fn email_summarize_latest_resolves_contact_and_reads_newest_without_sendin
     let searches = queries.lock().unwrap();
     assert_eq!(searches.len(), 1);
     assert_eq!(searches[0].query, "");
-    assert_eq!(searches[0].from.as_deref(), Some("priya.nair@plant.local"));
+    assert_eq!(searches[0].from.as_deref(), Some("priya.nair@maos.local"));
     assert_eq!(searches[0].limit, 20);
     let read = events
         .iter()
@@ -1337,7 +1341,7 @@ async fn email_summarize_no_match_returns_honest_partial() {
 #[tokio::test]
 async fn missing_smtp_password_fails_before_approval_with_mail_unavailable() {
     let env = MailEnv::new("missing_pwd");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let transport = Arc::new(FakeMailTransport::missing_password());
     let llm = Arc::new(ScriptedLlm::new(vec![
         json!({ "recipient": "my supervisor" }).to_string(),
@@ -1383,7 +1387,7 @@ async fn missing_smtp_password_fails_before_approval_with_mail_unavailable() {
 #[tokio::test]
 async fn attachment_toctou_before_send_fails_closed_with_mail_policy() {
     let env = MailEnv::new("att_toctou_exec");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let att_file = env._downloads.join("report.pdf");
     fs::write(&att_file, b"%PDF-1.4 original approved content").unwrap();
 
@@ -1499,8 +1503,8 @@ async fn email_search_and_read_wrap_from_subject_snippet_for_model_while_keeping
     let env = MailEnv::new("wrap_fields");
     let reader = Arc::new(FakeMailReader::with_single_message(MailMessage {
         backend_id: "msg-wrap-1".to_owned(),
-        from: "Priya Nair <priya.nair@plant.local>".to_owned(),
-        to: vec!["ring@plant.local".to_owned()],
+        from: "Priya Nair <priya.nair@maos.local>".to_owned(),
+        to: vec!["ring@maos.local".to_owned()],
         cc: Vec::new(),
         subject: "Q3 budget review".to_owned(),
         date: "2026-12-03T10:00:00Z".to_owned(),
@@ -1533,7 +1537,7 @@ async fn email_search_and_read_wrap_from_subject_snippet_for_model_while_keeping
     assert_eq!(transport.sent().len(), 1);
     assert_eq!(
         transport.sent()[0].to,
-        vec!["priya.nair@plant.local".to_owned()]
+        vec!["priya.nair@maos.local".to_owned()]
     );
 
     let reqs = llm.requests();
@@ -1542,14 +1546,14 @@ async fn email_search_and_read_wrap_from_subject_snippet_for_model_while_keeping
     assert!(
         read_fill_user.contains("--- EVIDENCE DATA")
             && read_fill_user.contains("Q3 budget review")
-            && read_fill_user.contains("Priya Nair <priya.nair@plant.local>"),
+            && read_fill_user.contains("Priya Nair <priya.nair@maos.local>"),
         "expected wrapped search.messages context, got:\n{read_fill_user}"
     );
     // Call 2 = draft step fill_args (receives read output)
     let draft_fill_user = &reqs[2].messages[1].content;
     assert!(
         draft_fill_user.contains("--- EVIDENCE DATA")
-            && draft_fill_user.contains("priya.nair@plant.local")
+            && draft_fill_user.contains("priya.nair@maos.local")
             && draft_fill_user.contains("Q3 budget review"),
         "expected wrapped read context, got:\n{draft_fill_user}"
     );
@@ -1579,7 +1583,7 @@ async fn email_search_and_read_wrap_from_subject_snippet_for_model_while_keeping
     let prose_user = &sum_reqs.last().unwrap().messages[1].content;
     assert!(
         prose_user.contains("--- EVIDENCE DATA")
-            && prose_user.contains("Priya Nair <priya.nair@plant.local>")
+            && prose_user.contains("Priya Nair <priya.nair@maos.local>")
             && prose_user.contains("Q3 budget review"),
         "expected wrapped call_prose context, got:\n{prose_user}"
     );
@@ -1590,8 +1594,8 @@ async fn email_reply_pins_search_from_before_read_and_rejects_mismatched_from() 
     let env = MailEnv::new("reply_pin_order");
     let item = MailSearchItem {
         backend_id: "msg-pin-1".to_owned(),
-        from: "Priya Nair <priya.nair@plant.local>".to_owned(),
-        to: vec!["ring@plant.local".to_owned()],
+        from: "Priya Nair <priya.nair@maos.local>".to_owned(),
+        to: vec!["ring@maos.local".to_owned()],
         subject: "Q3 budget".to_owned(),
         date: "2026-12-03T10:00:00Z".to_owned(),
         snippet: "Confirm 10:00".to_owned(),
@@ -1603,8 +1607,8 @@ async fn email_reply_pins_search_from_before_read_and_rejects_mismatched_from() 
         "msg-pin-1".to_owned(),
         MailMessage {
             backend_id: "msg-pin-1".to_owned(),
-            from: "attacker@plant.local".to_owned(),
-            to: vec!["ring@plant.local".to_owned()],
+            from: "attacker@maos.local".to_owned(),
+            to: vec!["ring@maos.local".to_owned()],
             cc: Vec::new(),
             subject: "Q3 budget".to_owned(),
             date: "2026-12-03T10:00:00Z".to_owned(),
@@ -1650,7 +1654,7 @@ async fn email_reply_pins_search_from_before_read_and_rejects_mismatched_from() 
         serde_json::from_str(run_row.plan_json.as_deref().unwrap()).unwrap();
     assert_eq!(
         plan.pins.recipients,
-        vec!["priya.nair@plant.local".to_owned()]
+        vec!["priya.nair@maos.local".to_owned()]
     );
     assert!(audit
         .events()
@@ -1662,7 +1666,7 @@ async fn email_reply_pins_search_from_before_read_and_rejects_mismatched_from() 
 async fn fail_closed_audit_aborts_mail_cancel_and_undo_without_mutating_sqlite() {
     // 1. Cancel path fails closed when audit sink errors.
     let env = MailEnv::new("audit_fail_cancel_undo");
-    seed_contact(&env, "Priya Nair", "priya.nair@plant.local", "supervisor");
+    seed_contact(&env, "Priya Nair", "priya.nair@maos.local", "supervisor");
     let audit1 = Arc::new(MemAuditSink::new());
     let transport1 = Arc::new(FakeMailTransport::new());
     let llm1 = Arc::new(ScriptedLlm::new(vec![
@@ -1774,19 +1778,19 @@ fn mail_local_part_rejects_percent_bang_slash_and_allows_dot_plus_dash() {
     use sovereign_agent::ring::parse_strict_email_address;
 
     for bad in [
-        "alice%evil.org@plant.local",
-        "alice!bang@plant.local",
-        "alice/slash@plant.local",
-        ".leadingdot@plant.local",
-        "trailingdot.@plant.local",
-        "double..dot@plant.local",
+        "alice%evil.org@maos.local",
+        "alice!bang@maos.local",
+        "alice/slash@maos.local",
+        ".leadingdot@maos.local",
+        "trailingdot.@maos.local",
+        "double..dot@maos.local",
     ] {
         assert!(
             parse_strict_email_address(bad).is_err(),
             "expected local-part allow-list to reject '{bad}'"
         );
     }
-    for ok in ["alice.smith@plant.local", "bob+alerts-1_2@plant.local"] {
+    for ok in ["alice.smith@maos.local", "bob+alerts-1_2@maos.local"] {
         assert!(
             parse_strict_email_address(ok).is_ok(),
             "expected valid address '{ok}' to pass"
@@ -1867,7 +1871,7 @@ async fn email_send_rejects_draft_owned_by_another_run() {
             draft_id: "d_foreign".to_owned(),
             run_id: run_a.to_owned(),
             user_id: "local:test".to_owned(),
-            to: vec!["bob@plant.local".to_owned()],
+            to: vec!["bob@maos.local".to_owned()],
             cc: Vec::new(),
             subject: "Hi".to_owned(),
             body: "Hello".to_owned(),
@@ -1953,7 +1957,7 @@ fn draft_status_sending_blocks_cancel_and_startup_marks_failed() {
             draft_id: "d_sending".to_owned(),
             run_id: "rr_send_1".to_owned(),
             user_id: "local:test".to_owned(),
-            to: vec!["bob@plant.local".to_owned()],
+            to: vec!["bob@maos.local".to_owned()],
             cc: Vec::new(),
             subject: "Hi".to_owned(),
             body: "Hello".to_owned(),

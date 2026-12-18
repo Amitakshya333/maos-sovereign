@@ -604,7 +604,7 @@ fn row1_weekly_report_draft_renders_without_model_fill() {
     let draft = weekly.steps.iter().find(|s| s.id == "draft").unwrap();
     assert!(draft.fill.is_empty(), "draft must not need model fill");
     let slots: BTreeMap<String, Value> =
-        BTreeMap::from([("recipient".to_owned(), json!("priya.nair@plant.local"))]);
+        BTreeMap::from([("recipient".to_owned(), json!("priya.nair@maos.local"))]);
     let slot_defs: BTreeMap<String, SlotDef> = BTreeMap::new();
     let step_outputs: BTreeMap<String, Value> = BTreeMap::from([(
         "doc".to_owned(),
@@ -629,7 +629,7 @@ fn row1_weekly_report_draft_renders_without_model_fill() {
         rendered["attachments"],
         json!(["artifact:/art_docx_test123"])
     );
-    assert_eq!(rendered["to"], json!(["priya.nair@plant.local"]));
+    assert_eq!(rendered["to"], json!(["priya.nair@maos.local"]));
 }
 
 #[test]
@@ -645,20 +645,20 @@ fn row1_supervisor_role_resolves_to_seeded_contact() {
     fs::create_dir_all(&dir).unwrap();
     let store = RingStore::open(dir.join("ring.sqlite")).unwrap();
     for (name, email, role) in [
-        ("Priya Nair", "priya.nair@plant.local", "supervisor"),
-        ("R. Mehta", "r.mehta@plant.local", "manager"),
-        ("Accounts Team", "accounts@plant.local", "accounts"),
+        ("Priya Nair", "priya.nair@maos.local", "supervisor"),
+        ("R. Mehta", "r.mehta@maos.local", "manager"),
+        ("Accounts Team", "accounts@maos.local", "accounts"),
     ] {
         store
             .upsert_contact("local:test", name, email, role, "", "manual")
             .unwrap();
     }
     match resolve_contact_words(&store, "local:test", "supervisor").unwrap() {
-        ContactResolution::One(c) => assert_eq!(c.email, "priya.nair@plant.local"),
+        ContactResolution::One(c) => assert_eq!(c.email, "priya.nair@maos.local"),
         other => panic!("expected One(priya), got {other:?}"),
     }
     match resolve_contact_words(&store, "local:test", "my supervisor").unwrap() {
-        ContactResolution::One(c) => assert_eq!(c.email, "priya.nair@plant.local"),
+        ContactResolution::One(c) => assert_eq!(c.email, "priya.nair@maos.local"),
         other => panic!("expected One(priya), got {other:?}"),
     }
     let _ = fs::remove_dir_all(&dir);

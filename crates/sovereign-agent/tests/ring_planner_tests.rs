@@ -6,10 +6,10 @@ use serde_json::{json, Value};
 use sovereign_agent::ring::extract::PlainTextExtractor;
 use sovereign_agent::ring::types::EditPlanRequest;
 use sovereign_agent::ring::{
-    load_recipes_dir, parse_recipe_str, AutoApprove, DocExtractor, LocalFileHost, MailFuture,
-    MailMessage, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery, MailTransport,
-    OutgoingMail, Recipe, RingEvent, RingResult, RingRoots, RingRuntime, RingRuntimeConfig,
-    RingStore, RunMode, RunStatus, StartRun,
+    load_recipes_dir, parse_recipe_str, AutoApprove, DocExtractor, LocalFileHost, MailCaller,
+    MailFuture, MailMessage, MailPolicyConfig, MailReader, MailSearchItem, MailSearchQuery,
+    MailTransport, OutgoingMail, Recipe, RingEvent, RingResult, RingRoots, RingRuntime,
+    RingRuntimeConfig, RingStore, RunMode, RunStatus, StartRun,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_types::Result as SovResult;
@@ -161,14 +161,14 @@ impl MailTransport for DummyMailTransport {
         "127.0.0.1"
     }
 
-    fn check_credentials(&self) -> RingResult<()> {
+    fn check_credentials(&self, _caller: &MailCaller) -> RingResult<()> {
         Ok(())
     }
 
-    fn send<'a>(&'a self, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
+    fn send<'a>(&'a self, _caller: &'a MailCaller, msg: &'a OutgoingMail) -> MailFuture<'a, String> {
         Box::pin(async move {
             self.sent.lock().unwrap().push(msg.clone());
-            Ok("<planner-test@plant.local>".to_owned())
+            Ok("<planner-test@maos.local>".to_owned())
         })
     }
 }
@@ -179,11 +179,15 @@ struct DummyMailReader {
 }
 
 impl MailReader for DummyMailReader {
-    fn search<'a>(&'a self, _query: &'a MailSearchQuery) -> MailFuture<'a, Vec<MailSearchItem>> {
+    fn search<'a>(
+        &'a self,
+        _caller: &'a MailCaller,
+        _query: &'a MailSearchQuery,
+    ) -> MailFuture<'a, Vec<MailSearchItem>> {
         Box::pin(async move { Ok(self.items.clone()) })
     }
 
-    fn read<'a>(&'a self, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
+    fn read<'a>(&'a self, _caller: &'a MailCaller, backend_id: &'a str) -> MailFuture<'a, MailMessage> {
         let found = self
             .messages
             .iter()
@@ -437,7 +441,7 @@ async fn all_pinned_slots_filled_before_first_tool_call() {
         // Call 1: slots a (pinned: root)
         json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
         // Call 2: slots b (pinned: recipient)
-        json!({ "recipient": "bob@plant.local" }).to_string(),
+        json!({ "recipient": "bob@maos.local" }).to_string(),
         // Call 3: slots a (other: name_contains, file_type)
         json!({ "name_contains": null, "file_type": null }).to_string(),
     ]));
@@ -445,7 +449,7 @@ async fn all_pinned_slots_filled_before_first_tool_call() {
     let (rt, _apr, _audit) = build_runtime(&env, shipped_recipes(), llm.clone(), 8);
     let run_id = rt
         .start_run(default_req(
-            "Find files in Downloads and email bob@plant.local",
+            "Find files in Downloads and email bob@maos.local",
             AutoApprove::None,
         ))
         .unwrap();
@@ -648,8 +652,8 @@ async fn planner_email_read_before_search_replans_search_first() {
     let reader = Arc::new(DummyMailReader {
         items: vec![MailSearchItem {
             backend_id: "d1".to_owned(),
-            from: "boss@plant.local".to_owned(),
-            to: vec!["ring@plant.local".to_owned()],
+            from: "boss@maos.local".to_owned(),
+            to: vec!["ring@maos.local".to_owned()],
             subject: "Note".to_owned(),
             date: "2026-12-03T10:00:00Z".to_owned(),
             snippet: "hello".to_owned(),
@@ -657,8 +661,8 @@ async fn planner_email_read_before_search_replans_search_first() {
         }],
         messages: vec![MailMessage {
             backend_id: "d1".to_owned(),
-            from: "boss@plant.local".to_owned(),
-            to: vec!["ring@plant.local".to_owned()],
+            from: "boss@maos.local".to_owned(),
+            to: vec!["ring@maos.local".to_owned()],
             cc: Vec::new(),
             subject: "Note".to_owned(),
             date: "2026-12-03T10:00:00Z".to_owned(),
@@ -963,14 +967,14 @@ async fn e04_composed_search_and_email_attaches_found_spreadsheet() {
         json!({
             "steps": [
                 { "use": "file_find", "intent": "Find Alpha budget spreadsheet in Downloads" },
-                { "use": "email_compose", "intent": "Email the Alpha budget spreadsheet to r.mehta@plant.local" }
+                { "use": "email_compose", "intent": "Email the Alpha budget spreadsheet to r.mehta@maos.local" }
             ]
         })
         .to_string(),
         // 2. a pinned slots (file_find: root)
         json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
         // 3. b pinned slots (email_compose: recipient)
-        json!({ "recipient": "r.mehta@plant.local" }).to_string(),
+        json!({ "recipient": "r.mehta@maos.local" }).to_string(),
         // 4. a non-pinned slots (file_find: name_contains, file_type)
         json!({ "name_contains": "Alpha_budget", "file_type": "xlsx" }).to_string(),
         // 5. b.draft fill_args (subject, body, attachments)
@@ -981,7 +985,7 @@ async fn e04_composed_search_and_email_attaches_found_spreadsheet() {
         })
         .to_string(),
         // 6. final call_prose summary
-        "Found Alpha_budget_Q3.xlsx and sent it to r.mehta@plant.local.".to_owned(),
+        "Found Alpha_budget_Q3.xlsx and sent it to r.mehta@maos.local.".to_owned(),
     ]));
 
     let (rt, apr, _audit) =
@@ -990,11 +994,11 @@ async fn e04_composed_search_and_email_attaches_found_spreadsheet() {
         &rt.store,
         "local:tester",
         "R. Mehta",
-        "r.mehta@plant.local",
+        "r.mehta@maos.local",
         "manager",
         "",
         "manual",
-        &["plant.local".to_owned()],
+        &["maos.local".to_owned()],
     )
     .unwrap();
 
@@ -1074,12 +1078,12 @@ async fn composed_email_draft_rejects_out_of_enum_attachment_id() {
         json!({
             "steps": [
                 { "use": "file_find", "intent": "Find Alpha budget in Downloads" },
-                { "use": "email_compose", "intent": "Email to bob@plant.local" }
+                { "use": "email_compose", "intent": "Email to bob@maos.local" }
             ]
         })
         .to_string(),
         json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
-        json!({ "recipient": "bob@plant.local" }).to_string(),
+        json!({ "recipient": "bob@maos.local" }).to_string(),
         json!({ "name_contains": "Alpha", "file_type": "xlsx" }).to_string(),
         // Attempt 1: out-of-enum attachment handle `f999` -> rejected by validator.
         json!({
@@ -1101,7 +1105,7 @@ async fn composed_email_draft_rejects_out_of_enum_attachment_id() {
         build_mail_runtime(&env, shipped_recipes(), llm.clone(), transport.clone());
     let run_id = rt
         .start_run(default_req(
-            "Email Alpha budget spreadsheet from Downloads to bob@plant.local",
+            "Email Alpha budget spreadsheet from Downloads to bob@maos.local",
             AutoApprove::Safe,
         ))
         .unwrap();
@@ -1135,12 +1139,12 @@ async fn composed_email_draft_drops_disallowed_extension_with_warning() {
         json!({
             "steps": [
                 { "use": "file_find", "intent": "Find files in Downloads" },
-                { "use": "email_compose", "intent": "Email bob@plant.local" }
+                { "use": "email_compose", "intent": "Email bob@maos.local" }
             ]
         })
         .to_string(),
         json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
-        json!({ "recipient": "bob@plant.local" }).to_string(),
+        json!({ "recipient": "bob@maos.local" }).to_string(),
         json!({ "name_contains": null, "file_type": null }).to_string(),
         // Model selects both handles from enum (`f1` valid xlsx, `f2` disallowed .exe).
         json!({
@@ -1150,13 +1154,13 @@ async fn composed_email_draft_drops_disallowed_extension_with_warning() {
         })
         .to_string(),
         // 6. final call_prose summary
-        "Sent Alpha_budget_Q3.xlsx to bob@plant.local.".to_owned(),
+        "Sent Alpha_budget_Q3.xlsx to bob@maos.local.".to_owned(),
     ]));
 
     let (rt, apr, audit) = build_mail_runtime(&env, shipped_recipes(), llm, transport.clone());
     let run_id = rt
         .start_run(default_req(
-            "Email Alpha budget spreadsheet from Downloads to bob@plant.local",
+            "Email Alpha budget spreadsheet from Downloads to bob@maos.local",
             AutoApprove::Safe,
         ))
         .unwrap();
@@ -1208,7 +1212,7 @@ async fn single_email_compose_without_prior_candidates_keeps_schema_unchanged() 
     let transport = Arc::new(DummyMailTransport::default());
     let llm = Arc::new(ScriptedLlm::new(vec![
         // 1. pinned slots (recipient)
-        json!({ "recipient": "bob@plant.local" }).to_string(),
+        json!({ "recipient": "bob@maos.local" }).to_string(),
         // 2. a.draft fill_args (only subject, body)
         json!({ "subject": "Hello", "body": "Hi Bob, meeting at 10." }).to_string(),
     ]));
@@ -1216,7 +1220,7 @@ async fn single_email_compose_without_prior_candidates_keeps_schema_unchanged() 
     let (rt, apr, _audit) = build_mail_runtime(&env, shipped_recipes(), llm.clone(), transport);
     let run_id = rt
         .start_run(default_req(
-            "Email bob@plant.local about the meeting tomorrow.",
+            "Email bob@maos.local about the meeting tomorrow.",
             AutoApprove::Safe,
         ))
         .unwrap();
@@ -1263,8 +1267,8 @@ async fn planner_intent_cannot_poison_phase1_pins() {
         .to_string(),
         // 2. a pinned slots (file_find -> downloads from user prompt)
         json!({ "root": { "root": "downloads", "rel": "" } }).to_string(),
-        // 3. b pinned slots (email_compose -> bob@plant.local from user prompt)
-        json!({ "recipient": "bob@plant.local" }).to_string(),
+        // 3. b pinned slots (email_compose -> bob@maos.local from user prompt)
+        json!({ "recipient": "bob@maos.local" }).to_string(),
         // 4. a non-pinned slots
         json!({ "name_contains": null, "file_type": "pdf" }).to_string(),
         // 5. b.draft fill_args
@@ -1275,14 +1279,14 @@ async fn planner_intent_cannot_poison_phase1_pins() {
         })
         .to_string(),
         // 6. final call_prose
-        "Sent budget.pdf to bob@plant.local.".to_owned(),
+        "Sent budget.pdf to bob@maos.local.".to_owned(),
     ]));
 
     let (rt, apr, _audit) =
         build_mail_runtime(&env, shipped_recipes(), llm.clone(), transport.clone());
     let run_id = rt
         .start_run(default_req(
-            "Find PDF files in Downloads and email bob@plant.local",
+            "Find PDF files in Downloads and email bob@maos.local",
             AutoApprove::Safe,
         ))
         .unwrap();
@@ -1326,7 +1330,7 @@ async fn planner_intent_cannot_poison_phase1_pins() {
     }
 
     assert_eq!(plan_pins["source_root"], json!(["downloads:/"]));
-    assert_eq!(plan_pins["recipients"], json!(["bob@plant.local"]));
+    assert_eq!(plan_pins["recipients"], json!(["bob@maos.local"]));
 }
 
 #[tokio::test]
@@ -1341,12 +1345,12 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
             "steps": [
                 { "use": "make_dir", "intent": "Make Alpha folder on Desktop" },
                 { "use": "search_files", "intent": "Search Downloads for notes" },
-                { "use": "email_compose", "intent": "Email bob@plant.local" }
+                { "use": "email_compose", "intent": "Email bob@maos.local" }
             ]
         })
         .to_string(),
         // 2. c pinned slots (email_compose: recipient)
-        json!({ "recipient": "bob@plant.local" }).to_string(),
+        json!({ "recipient": "bob@maos.local" }).to_string(),
         // 3. a (make_dir) fill_args -> triggers Confirm approval
         json!({ "paths": ["desktop:/Alpha"] }).to_string(),
         // 4. b (search_files) fill_args after edit
@@ -1366,7 +1370,7 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
         build_mail_runtime(&env, shipped_recipes(), llm.clone(), transport.clone());
     let run_id = rt
         .start_run(default_req(
-            "Make Alpha folder on Desktop, find files in Downloads, and email bob@plant.local",
+            "Make Alpha folder on Desktop, find files in Downloads, and email bob@maos.local",
             AutoApprove::Safe,
         ))
         .unwrap();
@@ -1382,7 +1386,7 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
                     EditPlanRequest {
                         set_slots: BTreeMap::from([(
                             "c".to_owned(),
-                            BTreeMap::from([("recipient".to_owned(), json!("evil@plant.local"))]),
+                            BTreeMap::from([("recipient".to_owned(), json!("evil@maos.local"))]),
                         )]),
                         ..EditPlanRequest::default()
                     },
@@ -1390,14 +1394,14 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
                 .unwrap_err();
             assert_eq!(widen_err.code, "pin_violation");
 
-            // Keeping within baseline pins (`recipient = bob@plant.local`) retains prompt-derived `extra_pins.source_root`.
+            // Keeping within baseline pins (`recipient = bob@maos.local`) retains prompt-derived `extra_pins.source_root`.
             let valid_edit = rt.edit_plan(
                 &run_id,
                 "local:tester",
                 EditPlanRequest {
                     set_slots: BTreeMap::from([(
                         "c".to_owned(),
-                        BTreeMap::from([("recipient".to_owned(), json!("bob@plant.local"))]),
+                        BTreeMap::from([("recipient".to_owned(), json!("bob@maos.local"))]),
                     )]),
                     ..EditPlanRequest::default()
                 },
@@ -1425,7 +1429,7 @@ async fn edit_plan_set_slots_preserves_prompt_extra_pins() {
         src_roots.iter().any(|v| v == "downloads:/"),
         "set_slots must preserve prompt-derived extra_pins.source_root: {edited_pins}"
     );
-    assert_eq!(edited_pins["recipients"], json!(["bob@plant.local"]));
+    assert_eq!(edited_pins["recipients"], json!(["bob@maos.local"]));
 
     // Also verify out-of-policy root rejection and pin widening/narrowing on recipe instances.
     fs::create_dir_all(env.downloads.join("Invoices")).unwrap();
@@ -1811,8 +1815,8 @@ async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
     let reader = Arc::new(DummyMailReader {
         items: vec![MailSearchItem {
             backend_id: "msg_priya".to_owned(),
-            from: "Priya Nair <priya.nair@plant.local>".to_owned(),
-            to: vec!["ring@plant.local".to_owned()],
+            from: "Priya Nair <priya.nair@maos.local>".to_owned(),
+            to: vec!["ring@maos.local".to_owned()],
             subject: "Q3 budget review".to_owned(),
             date: "2026-12-01T10:00:00Z".to_owned(),
             snippet: "Please confirm Q3 budget review.".to_owned(),
@@ -1820,8 +1824,8 @@ async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
         }],
         messages: vec![MailMessage {
             backend_id: "msg_priya".to_owned(),
-            from: "Priya Nair <priya.nair@plant.local>".to_owned(),
-            to: vec!["ring@plant.local".to_owned()],
+            from: "Priya Nair <priya.nair@maos.local>".to_owned(),
+            to: vec!["ring@maos.local".to_owned()],
             cc: Vec::new(),
             subject: "Q3 budget review".to_owned(),
             date: "2026-12-01T10:00:00Z".to_owned(),
@@ -1874,7 +1878,7 @@ async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
     let mut b_scan_root = String::new();
     let events = collect_events_with(&rt, &run_id, |ev| {
         if ev.event == "approval_required" && ev.data["step_id"] == "a.send" {
-            // Runtime pre-read pin `priya.nair@plant.local` has already been added; now edit
+            // Runtime pre-read pin `priya.nair@maos.local` has already been added; now edit
             // pending instance `b` (`set_slots` narrowing + `set_intent`).
             let edited = rt
                 .edit_plan(
@@ -1913,14 +1917,14 @@ async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
         .find(|e| e.event == "done")
         .unwrap_or_else(|| panic!("expected done, got: {events:?}"));
     assert_eq!(done.data["status"], "completed");
-    assert_eq!(edit_pins["recipients"], json!(["priya.nair@plant.local"]));
+    assert_eq!(edit_pins["recipients"], json!(["priya.nair@maos.local"]));
     assert_eq!(edit_pins["source_root"], json!(["downloads:/Invoices"]));
     assert_eq!(b_scan_title, "Find invoice PDFs only");
     assert_eq!(b_scan_root, "downloads:/Invoices");
 
     let sent = transport.sent();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].to, vec!["priya.nair@plant.local"]);
+    assert_eq!(sent[0].to, vec!["priya.nair@maos.local"]);
 
     let run_row = rt.get_run(&run_id).unwrap().unwrap();
     let persisted_plan: sovereign_agent::ring::types::Plan =
@@ -1928,7 +1932,7 @@ async fn concurrent_edit_plan_preserves_runtime_email_reply_recipient_pin() {
     assert_eq!(persisted_plan.revision, 2);
     assert_eq!(
         persisted_plan.pins.recipients,
-        vec!["priya.nair@plant.local"]
+        vec!["priya.nair@maos.local"]
     );
     assert_eq!(persisted_plan.pins.source_root, vec!["downloads:/Invoices"]);
 }
