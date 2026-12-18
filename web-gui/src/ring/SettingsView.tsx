@@ -668,7 +668,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               <div className="cw-mem-val">LAN peers</div>
-              <div className="cw-mem-quote">Pinned peers on the approved host ranges above. Remove a peer to stop relaying to it.</div>
+              <div className="cw-mem-quote">Pinned peers on the approved host ranges above. Configure the same link ID and shared key on both paired PCs; remove a peer to stop relaying to it.</div>
               {mailPeers.map((peer) => (
                 <div key={peer.id} className="cw-contacts-row" data-testid={`mail-peer-${peer.id}`}>
                   <div className="cw-contacts-main">

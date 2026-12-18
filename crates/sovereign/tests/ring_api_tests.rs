@@ -957,7 +957,7 @@ async fn contacts_and_memory_routes_crud() {
         .header(AUTHORIZATION, format!("Bearer {}", srv.token))
         .json(&json!({
             "name": "Priya Nair",
-            "email": "priya.nair@plant.local",
+            "email": "priya.nair@maos.local",
             "role": "supervisor"
         }))
         .send()
@@ -979,7 +979,7 @@ async fn contacts_and_memory_routes_crud() {
         .await
         .unwrap();
     assert_eq!(listed_c["contacts"].as_array().unwrap().len(), 1);
-    assert_eq!(listed_c["contacts"][0]["email"], "priya.nair@plant.local");
+    assert_eq!(listed_c["contacts"][0]["email"], "priya.nair@maos.local");
 
     let del_c = client
         .delete(format!("{}/api/ring/contacts/{cid}", srv.base))

@@ -1499,6 +1499,13 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
                         .is_some_and(|h| !is_loopback_host_name(&h)))
         });
 
+    if smtp_tls == "none" && (!is_loopback_host_name(&smtp_host) || has_non_loopback_peer) {
+        return Err(SovereignError::PolicyDenied(
+            "ring.mail.smtp_tls \"none\" is only allowed when smtp_host and enabled peers are loopback; use \"starttls\" or \"tls\""
+                .to_owned(),
+        ));
+    }
+
     let smtp_host_clean = smtp_host
         .trim()
         .trim_start_matches('[')
@@ -1522,13 +1529,6 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
                 "ring.mail host '{smtp_host}' must be a loopback host unless a private CIDR is set in ring.mail.allowed_host_cidrs"
             )));
         }
-    }
-
-    if smtp_tls == "none" && (!is_loopback_host_name(&smtp_host) || has_non_loopback_peer) {
-        return Err(SovereignError::PolicyDenied(
-            "ring.mail.smtp_tls \"none\" is only allowed when smtp_host and enabled peers are loopback; use \"starttls\" or \"tls\""
-                .to_owned(),
-        ));
     }
 
     let smtp_username = raw.smtp_username.clone().unwrap_or_default();
@@ -1559,7 +1559,7 @@ fn parse_and_validate_ring_mail(raw: &RawRingMail, base_dir: &Path) -> Result<Ri
     let reader = non_empty_or(raw.reader.clone(), "local");
     if reader == "imap" {
         return Err(SovereignError::InvalidInput(
-            "IMAP reader is deferred; use reader='local' with LAN peer relay or mailpit"
+            "ring.mail.reader='imap' is deferred; use reader='local' with LAN peer relay or mailpit"
                 .to_owned(),
         ));
     }
@@ -1991,7 +1991,7 @@ mod tests {
         )
         .unwrap();
         let err = SovereignConfig::load_with_env(Some(&cfg), None, None, None).unwrap_err();
-        assert!(err.to_string().contains("IMAP reader is deferred"), "err={err}");
+        assert!(err.to_string().contains("reader='imap' is deferred"), "err={err}");
 
         let _ = std::fs::remove_dir_all(root);
     }

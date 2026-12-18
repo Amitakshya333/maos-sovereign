@@ -8680,6 +8680,20 @@ impl RingRuntime {
             };
             Err(RingError::new(code, err.message))
         };
+        if let Some(ref resolver) = self.caller_resolver {
+            if resolver.resolve_caller(&draft.user_id).is_none() {
+                return fail_queued_send(
+                    self,
+                    RingError::new(
+                        "mail_policy",
+                        format!(
+                            "sender '{}' is disabled or unknown (post-delay re-check)",
+                            draft.user_id
+                        ),
+                    ),
+                );
+            }
+        }
         let derived_from = match self.store.derive_from_address(
             &draft.user_id,
             None,

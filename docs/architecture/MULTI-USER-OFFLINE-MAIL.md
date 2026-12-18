@@ -30,7 +30,7 @@ Today every mail operation collapses into one global identity and one shared cat
 - **Local Delivery (Same Daemon):** Inserting Sent copy (owner = sender) + Inbox copy (owner = recipient) directly in SQLite — zero network sockets.
 - **MAOS-to-MAOS Offline LAN (`PC1 <-> PC2`):** Store-and-forward **HTTPS + JSON Peer Relay** (`POST /api/ring/mail/relay`) using existing `reqwest` + `axum` + `sovereign_safety::hmac_sha256` + `sha2` + `rusqlite`:
   - Signed canonical tuple `{key_id, daemon_id, author_user_id, from_addr, to_json, ts, nonce, body_hash, idempotency_key}` using per-peer 32-byte sealed secret.
-  - Replay defense: `(key_id, nonce)` TTL/max-row bounded table + idempotency dedupe + timestamp skew audit warning (tolerating minor offline CMOS clock drift while bounded against stale replay).
+  - Replay defense: `(key_id, nonce)` TTL/max-row bounded table + idempotency dedupe + fail-closed ±300s timestamp window check + store-and-forward queue table for offline peer retry.
   - Sender domain check: relayed mail cannot claim `local_domains` from an external peer (`From` domain must match peer's configured domain), and recipient must exist & be enabled in `ring_mail_accounts`.
   - Background/retry queue persists across daemon restarts (`ring_mail_relay_queue`) and re-validates recipient/owner/CIDR on every retry attempt.
 - **Enterprise LAN SMTP Relay (Outbound):** Existing `lettre` (`tokio1-native-tls`) sends outbound over mandatory `starttls`/`tls` to admin-approved RFC1918/ULA CIDRs.
