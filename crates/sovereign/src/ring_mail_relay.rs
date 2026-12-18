@@ -65,7 +65,7 @@ fn signature_header_name() -> axum::http::HeaderName {
 }
 
 /// Signed relay envelope posted by a peer daemon.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct PeerRelayEnvelope {
     pub key_id: String,
     pub daemon_id: String,
@@ -142,7 +142,7 @@ fn verify_signature(secret: &[u8], env: &PeerRelayEnvelope, signature_hex: &str)
 
 /// Peer secrets are sealed as hex text of the raw key; a non-hex secret
 /// falls back to its raw bytes so operator-supplied passphrases still work.
-fn peer_key_bytes(secret: &str) -> Vec<u8> {
+pub fn peer_key_bytes(secret: &str) -> Vec<u8> {
     let trimmed = secret.trim();
     if trimmed.len() == 64 {
         if let Ok(bytes) = hex::decode(trimmed) {

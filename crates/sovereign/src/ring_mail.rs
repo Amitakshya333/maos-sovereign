@@ -12,8 +12,7 @@ use sovereign_agent::ring::{
 };
 use sovereign_llm::{ChildProcessGuard, ShaCacheStore};
 use sovereign_safety::{
-    default_mail_secret_path, default_user_mail_secret_path, hmac_sha256, load_secret,
-    load_secret_scoped,
+    default_mail_secret_path, default_user_mail_secret_path, load_secret, load_secret_scoped,
 };
 use std::fs::OpenOptions;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -1149,12 +1148,22 @@ impl HybridMailBackend {
         let client = builder.build().map_err(|e| {
             RingError::new("mail_unavailable", format!("relay client init failed: {e}"))
         })?;
-        let signature = hex::encode(hmac_sha256(secret.as_bytes(), envelope_json.as_bytes()));
+        let parsed: crate::ring_mail_relay::PeerRelayEnvelope = serde_json::from_str(envelope_json)
+            .map_err(|e| {
+                RingError::new(
+                    "mail_send_failed",
+                    format!("invalid stored relay envelope: {e}"),
+                )
+            })?;
+        let signature = crate::ring_mail_relay::sign_relay(
+            &crate::ring_mail_relay::peer_key_bytes(&secret),
+            &parsed,
+        );
         let url = format!("{}/api/ring/mail/relay", peer.base_url.trim_end_matches('/'));
         let resp = client
             .post(&url)
             .header("content-type", "application/json")
-            .header("x-maos-key-id", peer.peer_id.clone())
+            .header("x-maos-peer-id", peer.peer_id.clone())
             .header("x-maos-signature", signature)
             .body(envelope_json.to_owned())
             .send()
@@ -1186,41 +1195,34 @@ impl HybridMailBackend {
         msg: &OutgoingMail,
         to: &[String],
         cc: &[String],
-        message_id: &str,
+        _message_id: &str,
     ) -> RingResult<(String, String)> {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let ts = now_utc_rfc3339();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let from_addr = self.store.derive_from_address(
             &caller.user_id,
             Some(&msg.from),
             &msg.from,
         )?;
-        let body_hash = sovereign_safety::hash_data(&serde_json::json!(msg.body));
         let idempotency_key = sovereign_safety::hash_data(&serde_json::json!([
             from_addr, to, cc, msg.subject, nonce
         ]));
-        let attachments: Vec<serde_json::Value> = msg
-            .attachments
-            .iter()
-            .map(|a| serde_json::json!({ "name": a.name, "size": a.size }))
-            .collect();
-        let envelope = serde_json::json!({
-            "key_id": peer_id,
-            "daemon_id": daemon_id(),
-            "author_user_id": caller.user_id,
-            "from_addr": from_addr,
-            "to": to,
-            "cc": cc,
-            "subject": msg.subject,
-            "body_text": msg.body,
-            "attachments": attachments,
-            "in_reply_to": msg.in_reply_to,
-            "message_id": message_id,
-            "ts": ts,
-            "nonce": nonce,
-            "body_hash": body_hash,
-            "idempotency_key": idempotency_key,
-        });
+        let envelope = crate::ring_mail_relay::PeerRelayEnvelope {
+            key_id: peer_id.to_owned(),
+            daemon_id: daemon_id(),
+            author_user_id: caller.user_id.clone(),
+            from_addr,
+            to: to.to_vec(),
+            cc: cc.to_vec(),
+            subject: msg.subject.clone(),
+            body_text: msg.body.clone(),
+            ts,
+            nonce,
+            idempotency_key: idempotency_key.clone(),
+        };
         let text = serde_json::to_string(&envelope).map_err(|e| {
             RingError::new("mail_send_failed", format!("failed serializing relay envelope: {e}"))
         })?;
@@ -1471,8 +1473,7 @@ mod tests {
     use crate::config::{IpCidr, RingMailConfig, RingMailPeerConfig};
     use sovereign_agent::ring::{LocalMailboxBackend, RingStore};
     use sovereign_safety::{
-        default_user_mail_secret_path, hmac_sha256, load_secret_scoped, store_secret,
-        store_secret_scoped,
+        default_user_mail_secret_path, load_secret_scoped, store_secret, store_secret_scoped,
     };
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1845,14 +1846,25 @@ vdcqLxhnpKv5E3+6w/yLwaVczw==\n\
         assert!(raw.starts_with("POST /api/ring/mail/relay"), "request line: {}", raw.lines().next().unwrap_or(""));
         let body_start = raw.find("\r\n\r\n").unwrap() + 4;
         let body = &raw[body_start..];
-        let envelope: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(envelope["author_user_id"], "priya");
-        assert_eq!(envelope["to"][0], "bob@peer.local");
-        assert!(envelope["idempotency_key"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(envelope["body_hash"].as_str().is_some_and(|s| !s.is_empty()));
-        let sig_line = raw.lines().find(|l| l.to_ascii_lowercase().starts_with("x-maos-signature:")).unwrap();
+        let envelope: crate::ring_mail_relay::PeerRelayEnvelope =
+            serde_json::from_str(body).unwrap();
+        assert_eq!(envelope.author_user_id, "priya");
+        assert_eq!(envelope.to[0], "bob@peer.local");
+        assert!(!envelope.idempotency_key.is_empty());
+        let peer_hdr = raw
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("x-maos-peer-id:"))
+            .unwrap();
+        assert_eq!(peer_hdr.split(':').nth(1).unwrap().trim(), "pc2");
+        let sig_line = raw
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("x-maos-signature:"))
+            .unwrap();
         let sig = sig_line.split(':').nth(1).unwrap().trim();
-        let expected = hex::encode(hmac_sha256(b"peer-secret-value-0123456789", body.as_bytes()));
+        let expected = crate::ring_mail_relay::sign_relay(
+            &crate::ring_mail_relay::peer_key_bytes("peer-secret-value-0123456789"),
+            &envelope,
+        );
         assert_eq!(sig, expected);
         // Delivered live: nothing queued for retry.
         assert!(store.due_relays("2999-01-01T00:00:00Z", 10).unwrap().is_empty());
