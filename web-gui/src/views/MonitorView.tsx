@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
 import { AlertCircleIcon, MonitorIcon, RefreshIcon, ShieldIcon } from '../components/icons';
+import { formatSovereigntyStatus } from '../ring/mailModel';
 
 export const MonitorView: React.FC = () => {
   const {
@@ -33,17 +34,15 @@ export const MonitorView: React.FC = () => {
   const error = localError ?? netmonError;
   const loading = refreshing || (!telemetryLoaded && netmon === null && !error);
   const monitorErrored = netmon?.net_status.status === 'monitor_error';
+  const sov = formatSovereigntyStatus({
+    netStatus: netmon?.net_status ?? null,
+    apiOnline: true,
+    auditOk: status?.audit_ok ?? null,
+    hasToken: true,
+    authNeeded: false,
+  });
 
-  const netStatusLabel =
-    netmon?.net_status.status === 'clean'
-      ? 'AIR-GAP CLEAN'
-      : netmon?.net_status.status === 'violation'
-        ? 'VIOLATION DETECTED'
-        : monitorErrored
-          ? 'MONITOR ERROR'
-          : error
-            ? 'UNAVAILABLE'
-            : 'CHECKING';
+  const netStatusLabel = error ? 'UNAVAILABLE' : netmon ? sov.monitorTag : 'CHECKING';
 
   const netStatusClass =
     netmon?.net_status.status === 'clean'
@@ -52,7 +51,9 @@ export const MonitorView: React.FC = () => {
         ? 'status-failed'
         : 'status-pending';
 
-  const obsCount = !netmon || error || monitorErrored ? '--' : netmon.observations.length;
+  const effectiveSockets =
+    netmon && netmon.observations.length > 0 ? netmon.observations : sov.sockets;
+  const obsCount = !netmon || error || monitorErrored ? '--' : effectiveSockets.length;
 
   return (
     <div className="view-container" role="tabpanel" aria-label="Network Monitor View" data-testid="monitor-view">
@@ -157,7 +158,9 @@ export const MonitorView: React.FC = () => {
         </div>
 
         <p className="bot-desc" style={{ marginTop: 10 }}>
-          Measured scope: MAOS inspects sockets owned by the daemon process tree and child workers (<code className="inline-code">llama-server</code>, sandbox subprocesses), verifying process isolation rather than claiming total host-wide OS silence.
+          {netmon?.net_status.status === 'lan_scoped'
+            ? sov.monitorExplanation
+            : 'Measured scope: MAOS inspects sockets owned by the daemon process tree and child workers (llama-server, sandbox subprocesses), verifying process isolation rather than claiming total host-wide OS silence.'}
         </p>
         {netmon?.net_status.status === 'monitor_error' && (
           <div className="inline-card approval" style={{ marginTop: 10 }}>
@@ -200,7 +203,7 @@ export const MonitorView: React.FC = () => {
               Process socket inspection failed on this host (<code className="inline-code">monitor_error</code>). Non-loopback socket silence cannot be confirmed from an unmeasured state.
             </p>
           </div>
-        ) : netmon && netmon.observations.length > 0 ? (
+        ) : netmon && effectiveSockets.length > 0 ? (
           <div className="table-responsive">
             <table className="data-table">
               <thead>
@@ -212,7 +215,7 @@ export const MonitorView: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {netmon.observations.map((obs, idx) => (
+                {effectiveSockets.map((obs, idx) => (
                   <tr key={`${obs.pid}-${obs.local_addr}-${obs.remote_addr}-${idx}`}>
                     <td className="font-mono num tabular">{obs.pid}</td>
                     <td className="font-mono">{obs.protocol}</td>

@@ -170,6 +170,7 @@ export interface NotchOutput {
 
 export function privacyDotFor(netStatus: string | null | undefined, externalCount: number): PrivacyDot {
   if (netStatus === 'violation') return 'red';
+  if (netStatus === 'lan_scoped') return 'amber';
   if (netStatus === 'monitor_error') return 'amber';
   if ((externalCount ?? 0) > 0) return 'amber';
   if (netStatus === 'clean') return 'green';

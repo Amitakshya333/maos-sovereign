@@ -2,6 +2,7 @@
 // Uses getSessionToken() because authHeaders() is not exported from api/client.ts.
 import { getSessionToken } from '../api/client';
 import type {
+  AddMailPeerRequest,
   BriefResponse,
   DiscoveryConfirmResponse,
   DiscoveryDraftResponse,
@@ -13,10 +14,16 @@ import type {
   InboxResolveResponse,
   InsertTelemetryInput,
   JournalSummary,
+  MailAccount,
+  MailMessageDetail,
+  MailMessagesResponse,
+  MailPeer,
+  MailTestResponse,
   MemoryGetResponse,
   MemoryInclusion,
   MemoryJournalEntry,
   MemoryV2Item,
+  PatchContactRequest,
   ProfileEntry,
   RingConfig,
   RingContact,
@@ -37,6 +44,7 @@ import type {
   TelemetryEntry,
   ThreadFileItem,
   UndoResult,
+  UpsertMailAccountRequest,
   VaultBacklinkRow,
   VaultCalendarResponse,
   VaultGraphResponse,
@@ -360,16 +368,120 @@ export async function listContacts(q?: string): Promise<RingContact[]> {
   return data.contacts ?? [];
 }
 
-export async function addContact(name: string, email: string, role: string): Promise<{ ok: boolean; id: number }> {
+export async function addContact(
+  name: string,
+  email: string,
+  role: string,
+  aliases?: string,
+): Promise<{ ok: boolean; id: number; contact?: RingContact }> {
   return apiJson('/api/ring/contacts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, role }),
+    body: JSON.stringify(aliases !== undefined ? { name, email, role, aliases } : { name, email, role }),
   });
+}
+
+export async function patchContact(
+  id: number,
+  req: PatchContactRequest,
+): Promise<RingContact> {
+  const data = await apiJson<RingContact | { contact: RingContact }>(
+    `/api/ring/contacts/${encodeURIComponent(String(id))}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    },
+  );
+  return 'contact' in data ? data.contact : data;
 }
 
 export async function deleteContact(id: number): Promise<{ ok: boolean }> {
   return apiJson(`/api/ring/contacts/${id}`, { method: 'DELETE' });
+}
+
+// --- Multi-user LAN & Local Mail APIs ---
+
+export async function listMailMessages(opts?: {
+  folder?: 'inbox' | 'sent';
+  q?: string;
+  limit?: number;
+}): Promise<MailMessagesResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.folder) qs.set('folder', opts.folder);
+  if (opts?.q) qs.set('q', opts.q);
+  qs.set('limit', String(opts?.limit ?? 50));
+  return apiJson<MailMessagesResponse>(`/api/ring/mail/messages?${qs.toString()}`);
+}
+
+export async function getMailMessage(msgId: string): Promise<MailMessageDetail> {
+  const data = await apiJson<{ message: MailMessageDetail }>(
+    `/api/ring/mail/messages/${encodeURIComponent(msgId)}`,
+  );
+  return data.message;
+}
+
+export async function markMailMessageRead(msgId: string): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/mail/messages/${encodeURIComponent(msgId)}/read`, {
+    method: 'POST',
+  });
+}
+
+export async function listMailAccounts(): Promise<MailAccount[]> {
+  const data = await apiJson<{ accounts: MailAccount[] }>('/api/ring/mail/accounts');
+  return data.accounts ?? [];
+}
+
+export async function upsertMailAccount(
+  userId: string,
+  req: UpsertMailAccountRequest,
+): Promise<MailAccount> {
+  const data = await apiJson<MailAccount | { account: MailAccount }>(
+    `/api/ring/mail/accounts/${encodeURIComponent(userId)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    },
+  );
+  return 'account' in data ? data.account : data;
+}
+
+export async function deleteMailAccount(userId: string): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/mail/accounts/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function listMailPeers(): Promise<MailPeer[]> {
+  const data = await apiJson<{ peers: MailPeer[] }>('/api/ring/mail/peers');
+  return data.peers ?? [];
+}
+
+export async function addMailPeer(req: AddMailPeerRequest): Promise<MailPeer> {
+  const data = await apiJson<MailPeer | { peer: MailPeer }>('/api/ring/mail/peers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return 'peer' in data ? data.peer : data;
+}
+
+export async function deleteMailPeer(peerId: string): Promise<{ ok: boolean }> {
+  return apiJson(`/api/ring/mail/peers/${encodeURIComponent(peerId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function testMailConnection(req?: {
+  host?: string;
+  port?: number;
+}): Promise<MailTestResponse> {
+  return apiJson<MailTestResponse>('/api/ring/mail/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req ?? {}),
+  });
 }
 
 export async function getThreadFiles(thread_id: string): Promise<ThreadFileItem[]> {

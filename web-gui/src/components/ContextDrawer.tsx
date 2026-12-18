@@ -186,12 +186,18 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
                             : 'status-pending'
                       }`}
                     >
-                      {netmon ? netmon.net_status.status.toUpperCase() : 'UNAVAILABLE'}
+                      {netmon
+                        ? netmon.net_status.status === 'lan_scoped'
+                          ? 'APPROVED LAN'
+                          : netmon.net_status.status.toUpperCase()
+                        : 'UNAVAILABLE'}
                     </span>
                   </td>
                   <td className="font-mono">
                     {netmon
-                      ? `root_pid=${netmon.root_pid}, observations=${netmon.observations.length}`
+                      ? netmon.net_status.status === 'lan_scoped'
+                        ? `Approved offline LAN mail connections only (${netmon.net_status.detail.length}); internet blocked · root_pid=${netmon.root_pid}`
+                        : `root_pid=${netmon.root_pid}, observations=${netmon.observations.length}`
                       : 'Waiting for daemon netmon snapshot'}
                   </td>
                 </tr>

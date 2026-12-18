@@ -10,6 +10,7 @@ import type {
 } from './ringTypes';
 import { AlertCircleIcon, CheckIcon, CloseIcon, PaperclipIcon } from '../components/icons';
 import { addContact } from './ringClient';
+import './mail.css';
 
 function baseName(vpath: string): string {
   const i = vpath.lastIndexOf('/');
@@ -132,7 +133,7 @@ function EmailPreviewView({
 }) {
   return (
     <div className="ring-email">
-      <div className="ring-email-row">
+      <div className="ring-email-row ring-email-from">
         <span className="ring-email-label">From</span> {preview.from}
       </div>
       <div className="ring-email-row">
@@ -207,8 +208,8 @@ export function selfCheckEmailSendGate(): { ok: boolean; diff: string } {
   const email = {
     kind: 'email',
     draft_id: 'd_selfcheck',
-    from: 'ring@plant.local',
-    to: ['priya.nair@plant.local'],
+    from: 'ring@maos.local',
+    to: ['priya.nair@maos.local'],
     cc: [],
     subject: 'Report 2026-13-45',
     body: 'Total 42',

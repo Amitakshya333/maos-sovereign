@@ -4,6 +4,7 @@ import { useDisplayPrefs } from '../ring/displayPrefs';
 import { RingMark } from '../ring/RingMark';
 import {
   ApprovalsIcon,
+  AtSignIcon,
   ArtifactsIcon,
   AuditIcon,
   ChatIcon,
@@ -34,6 +35,8 @@ export const VIEW_NAV_ITEMS: readonly ViewNavItem[] = [
   { id: 'code', label: 'Code', shortLabel: 'Code', group: 'Operations', shortcut: '', icon: <TerminalIcon size={18} /> },
   { id: 'routines', label: 'Routines', shortLabel: 'Routines', group: 'Operations', shortcut: 'Alt+2', icon: <RoutinesIcon size={18} /> },
   { id: 'inbox', label: 'Inbox', shortLabel: 'Inbox', group: 'Operations', shortcut: 'Alt+3', icon: <InboxIcon size={18} /> },
+  { id: 'mail', label: 'Mail', shortLabel: 'Mail', group: 'Operations', shortcut: '', icon: <AtSignIcon size={18} /> },
+  { id: 'contacts', label: 'Contacts', shortLabel: 'Contacts', group: 'Operations', shortcut: '', icon: <KnowledgeIcon size={18} /> },
   { id: 'audit', label: 'Activity', shortLabel: 'Activity', group: 'Governance', shortcut: 'Alt+4', icon: <AuditIcon size={18} /> },
   { id: 'library', label: 'Library', shortLabel: 'Library', group: 'Intelligence', shortcut: 'Alt+5', icon: <LibraryIcon size={18} /> },
   { id: 'vault', label: 'Company vault', shortLabel: 'Vault', group: 'Intelligence', shortcut: 'Alt+6', icon: <KnowledgeIcon size={18} /> },
