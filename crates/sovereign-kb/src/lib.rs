@@ -17,6 +17,7 @@ pub mod fts;
 pub mod store;
 pub mod tags;
 
+pub use ort;
 pub use sovereign_vault as vault;
 pub use chunker::{chunk_text, ChunkConfig, TextChunk, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE};
 pub use embedder::{
