@@ -494,11 +494,33 @@ fn find_canonical_config() -> Option<PathBuf> {
     )
 }
 
+fn desktop_data_dir_from(
+    maos_data_dir_env: Option<&str>,
+    canonical_config: Option<&Path>,
+) -> PathBuf {
+    if let Some(env_dir) = maos_data_dir_env
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(env_dir);
+    }
+    if let Some(cfg) = canonical_config {
+        if let Some(parsed) = parse_data_dir_from_toml(cfg) {
+            return parsed;
+        }
+        // Installed configs (e.g. %LOCALAPPDATA%\MAOS-Sovereign\sovereign.toml)
+        // omit `data_dir` and store daemon state beside `sovereign.toml`.
+        if let Some(parent) = cfg.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return parent.to_path_buf();
+        }
+    }
+    PathBuf::from("data")
+}
+
 fn desktop_data_dir() -> PathBuf {
-    std::env::var_os("MAOS_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| find_canonical_config().and_then(|path| parse_data_dir_from_toml(&path)))
-        .unwrap_or_else(|| PathBuf::from("data"))
+    let env_dir = non_empty_env_var("MAOS_DATA_DIR");
+    let cfg = find_canonical_config();
+    desktop_data_dir_from(env_dir.as_deref(), cfg.as_deref())
 }
 
 fn build_daemon_command(bin: &Path, daemon_args: &[String]) -> Command {
@@ -1674,6 +1696,10 @@ fn apply_notch_rect(
     ctrl.repositioning.store(false, Ordering::SeqCst);
 }
 
+fn notch_acrylic_opt_in() -> bool {
+    std::env::var("MAOS_NOTCH_ACRYLIC").ok().as_deref() == Some("1")
+}
+
 fn apply_notch_region(
     window: &tauri::WebviewWindow,
     ctrl: &NotchController,
@@ -1682,6 +1708,8 @@ fn apply_notch_region(
 ) {
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
+        // Always clip to the rounded native region on Windows so transparent
+        // WebView2 never reveals Win11's white top non-client corners behind the pill.
         let scale = sanitize_scale_factor(window.scale_factor().unwrap_or(1.0));
         let radius = ctrl
             .inner
@@ -1769,7 +1797,12 @@ fn start_fullscreen_poller(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) 
             break;
         }
 
-        if win_platform::is_foreground_fullscreen() {
+        let composer_open = ctrl_ref
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .composer_open;
+        if !composer_open && win_platform::is_foreground_fullscreen() {
             eprintln!("[notch] fullscreen foreground detected; hiding notch and stopping poller");
             hide_notch_window(&app_handle, &ctrl_ref, true);
             break;
@@ -1842,6 +1875,10 @@ fn recenter_notch(app: &tauri::AppHandle, ctrl: &Arc<NotchController>) {
     }
 }
 
+fn next_composer_open_state(composer_open: bool, window_visible: bool) -> bool {
+    !(composer_open && window_visible)
+}
+
 fn toggle_notch_composer(app: &tauri::AppHandle) {
     let Some(ctrl) = app.try_state::<Arc<NotchController>>() else {
         return;
@@ -1850,30 +1887,24 @@ fn toggle_notch_composer(app: &tauri::AppHandle) {
     let Some(w) = app.get_webview_window(NOTCH_WINDOW_LABEL) else {
         return;
     };
+    let currently_visible = w.is_visible().unwrap_or(false);
 
     let (enabled, auto_hide, privacy_breach, next_open) = {
         let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.enabled {
             return;
         }
-        g.composer_open = !g.composer_open;
-        g.focusable = g.composer_open;
-        (
-            g.enabled,
-            g.auto_hide_when_idle,
-            g.privacy_breach,
-            g.composer_open,
-        )
+        let open = next_composer_open_state(g.composer_open, currently_visible);
+        g.composer_open = open;
+        g.focusable = open;
+        (g.enabled, g.auto_hide_when_idle, g.privacy_breach, open)
     };
     if !enabled {
         return;
     }
 
     if next_open {
-        if win_platform::is_foreground_fullscreen() {
-            hide_notch_window(app, &ctrl, true);
-            return;
-        }
+        // Explicit hotkey always reveals the Hub, even if another window appears fullscreen.
         show_notch_window(app, &ctrl, true);
         let _ = w.emit("notch-toggle-composer", true);
         eprintln!("[notch] composer opened");
@@ -1892,7 +1923,7 @@ fn apply_notch_backdrop(window: &tauri::WebviewWindow) -> serde_json::Value {
     use tauri::window::Color;
 
     let transparency_enabled = win_platform::is_transparency_enabled();
-    let acrylic_opt_in = std::env::var("MAOS_NOTCH_ACRYLIC").ok().as_deref() == Some("1");
+    let acrylic_opt_in = notch_acrylic_opt_in();
     let mode = window
         .hwnd()
         .ok()
@@ -2372,8 +2403,9 @@ fn notch_set_state(
         g.composer_open = focus;
         g.enabled
     };
-    if !enabled || win_platform::is_foreground_fullscreen() {
-        hide_notch_window(&app, &ctrl_arc, win_platform::is_foreground_fullscreen());
+    let fullscreen = !focus && win_platform::is_foreground_fullscreen();
+    if !enabled || fullscreen {
+        hide_notch_window(&app, &ctrl_arc, fullscreen);
         return Ok(());
     }
     show_notch_window(&app, &ctrl_arc, grow_first);
@@ -2544,7 +2576,10 @@ fn notch_open_main(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn notch_start_artifact_drag(app: tauri::AppHandle, artifact_id: String) -> Result<(), String> {
+async fn notch_start_artifact_drag(
+    app: tauri::AppHandle,
+    artifact_id: String,
+) -> Result<(), String> {
     let window = app
         .get_webview_window(NOTCH_WINDOW_LABEL)
         .ok_or_else(|| "notch window is unavailable".to_owned())?;
@@ -2555,9 +2590,20 @@ fn notch_start_artifact_drag(app: tauri::AppHandle, artifact_id: String) -> Resu
         .0 as isize;
     #[cfg(not(windows))]
     let hwnd = 0isize;
-    let path =
-        resolve_confined_artifact_path(&desktop_data_dir(), &artifact_id, "local:admin", true)?;
-    win_platform::start_artifact_file_drag(hwnd, &path)
+    let data_dir = desktop_data_dir();
+    let path = resolve_confined_artifact_path(&data_dir, &artifact_id, "local:admin", true)
+        .map_err(|e| {
+            eprintln!("[notch] artifact drag rejected for '{artifact_id}': {e}");
+            e
+        })?;
+    // Run SHDoDragDrop off the UI thread so the main Win32 message pump stays responsive.
+    tauri::async_runtime::spawn_blocking(move || win_platform::start_artifact_file_drag(hwnd, &path))
+        .await
+        .map_err(|e| format!("artifact drag task failed: {e}"))?
+        .map_err(|e| {
+            eprintln!("[notch] artifact drag failed: {e}");
+            e
+        })
 }
 
 fn main() {
@@ -3672,6 +3718,38 @@ mod tests {
             classify_hotkey_action(&ring_sc, Some(&ring_sc), Some(&comp_sc)),
             HotkeyDispatch::ToggleRing
         );
+
+        assert!(next_composer_open_state(false, true));
+        assert!(next_composer_open_state(false, false));
+        assert!(next_composer_open_state(true, false));
+        assert!(!next_composer_open_state(true, true));
+    }
+
+    #[test]
+    fn desktop_data_dir_falls_back_to_config_parent_when_toml_omits_data_dir() {
+        let dir = unique_test_dir("cfg_parent");
+        let cfg = dir.join("sovereign.toml");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&cfg, "[server]\nport = 7341\n").unwrap();
+
+        assert_eq!(desktop_data_dir_from(None, Some(&cfg)), dir);
+        assert_eq!(
+            desktop_data_dir_from(Some("C:\\override-data"), Some(&cfg)),
+            PathBuf::from("C:\\override-data")
+        );
+
+        let custom = dir.join("custom-state");
+        fs::write(
+            &cfg,
+            format!(
+                "[server]\ndata_dir = \"{}\"\n",
+                custom.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        assert_eq!(desktop_data_dir_from(None, Some(&cfg)), custom);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

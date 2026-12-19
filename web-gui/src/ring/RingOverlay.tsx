@@ -383,6 +383,8 @@ export function RingOverlay() {
         <MaosVisi
           mood={RING_MOOD[visual]}
           framing="face"
+          coworkerId="lead"
+          sizeHint={32}
           label={`Ring: ${STATUS_WORD[visual]}`}
           style={{ width: 32, height: 32 }}
           fallback={<RingMark state={visual} size={32} />}
@@ -541,6 +543,7 @@ export function RingOverlay() {
           {(replyMd || (active && state.live_text)) && (
             <div className="cw-msg cw-msg-bot">
               <CoworkerAvatar
+                coworkerId="lead"
                 name="Ring"
                 initials="RG"
                 color="teal"

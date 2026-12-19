@@ -34,6 +34,10 @@ export type MountOptions = {
   still?: boolean;
   /** Settings of the look, over the defaults. */
   params?: Partial<Params>;
+  /** Explicit CSS logical size fallback when the canvas is offscreen (`clientWidth`/`clientHeight` are 0). */
+  logicalSize?: Size;
+  /** Keep the render loop running while visible so lively agents keep blinking, breathing, and tracking the cursor. */
+  keepAlive?: boolean;
 };
 
 export type Mounted = {
@@ -41,6 +45,8 @@ export type Mounted = {
   update: (options: MountOptions) => void;
   /** Restarts drawing after an idle/hidden/still stop (MAOS DV-05b patch). */
   wake: () => void;
+  /** Draws one frame synchronously (used for offscreen snapshot capture). */
+  renderNow: () => void;
   /** Stops drawing and lets go of the pointer. */
   destroy: () => void;
 };
@@ -212,10 +218,14 @@ export function mount(canvas: HTMLCanvasElement, visi: { readonly state: VisiSta
     const moving = dt * (1 - paused);
     if (!still) clock += moving;
 
-    const size = { width: canvas.clientWidth, height: canvas.clientHeight };
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const size = {
+      width: canvas.clientWidth || live.logicalSize?.width || 0,
+      height: canvas.clientHeight || live.logicalSize?.height || 0,
+    };
+    const dpr = canvas.clientWidth || canvas.clientHeight ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     const width = Math.round(size.width * dpr);
     const height = Math.round(size.height * dpr);
+    if (!width || !height) return;
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
@@ -423,7 +433,7 @@ export function mount(canvas: HTMLCanvasElement, visi: { readonly state: VisiSta
     return [
       s.head, s.body, s.activity, s.form, s.spikiness.toFixed(3),
       f.pleasure.toFixed(3), f.arousal.toFixed(3), f.dominance.toFixed(3), until,
-      canvas.clientWidth, canvas.clientHeight, live.framing ?? "", live.still ? 1 : 0,
+      canvas.clientWidth || live.logicalSize?.width || 0, canvas.clientHeight || live.logicalSize?.height || 0, live.framing ?? "", live.still ? 1 : 0,
     ].join("|");
   };
 
@@ -455,7 +465,7 @@ export function mount(canvas: HTMLCanvasElement, visi: { readonly state: VisiSta
         running = false;
         return;
       }
-    } else if (!active && nowMs - lastActivityAt > IDLE_SETTLE_MS) {
+    } else if (!live.keepAlive && !active && nowMs - lastActivityAt > IDLE_SETTLE_MS) {
       // Settled idle: no state change, no pointer, no pending accent for a while.
       running = false;
       return;
@@ -495,6 +505,9 @@ export function mount(canvas: HTMLCanvasElement, visi: { readonly state: VisiSta
       wake();
     },
     wake,
+    renderNow() {
+      if (!destroyed) step(0);
+    },
     destroy() {
       destroyed = true;
       stopLoop();

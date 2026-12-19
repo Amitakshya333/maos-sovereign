@@ -4771,9 +4771,9 @@
 }
 
 .cw-suggestions-strip {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
   gap: var(--space-12);
-  overflow-x: auto;
   padding-bottom: var(--space-6);
 }
 

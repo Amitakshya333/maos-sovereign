@@ -413,6 +413,7 @@ export const NotchWindow: React.FC = () => {
   const peekTimerRef = useRef<number | null>(null);
   const edgeGlowTimerRef = useRef<number | null>(null);
   const draggingArtifactOutRef = useRef(false);
+  const artifactDragCleanupRef = useRef<(() => void) | null>(null);
   const lastApprovedIdRef = useRef<string | null>(null);
   const runStartMsMapRef = useRef<Map<string, number>>(new Map());
   const streamTextRef = useRef('');
@@ -1390,14 +1391,71 @@ export const NotchWindow: React.FC = () => {
     setPeekOpen(false);
   }, [cmdQuery]);
 
-  const startArtifactDragOut = useCallback((e: React.DragEvent, artifact: ArtifactSummary) => {
-    draggingArtifactOutRef.current = true;
-    e.dataTransfer.setData('text/plain', artifact.name);
-    e.dataTransfer.effectAllowed = 'copy';
-    const core = tauriCore();
-    if (core) {
-      void core.invoke('notch_start_artifact_drag', { artifactId: artifact.id }).catch(() => undefined);
-    }
+  useEffect(() => {
+    return () => {
+      artifactDragCleanupRef.current?.();
+      artifactDragCleanupRef.current = null;
+    };
+  }, []);
+
+  const startArtifactPointerDrag = useCallback((e: React.PointerEvent, artifact: ArtifactSummary) => {
+    // Only start native Win32 SHDoDragDrop on primary button; avoid HTML5 drag so
+    // WebView2 never acquires its own competing OLE drag loop / mouse capture.
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    artifactDragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      artifactDragCleanupRef.current = null;
+    };
+
+    const launch = () => {
+      if (started) return;
+      started = true;
+      cleanup();
+      draggingArtifactOutRef.current = true;
+      setError(null);
+      const core = tauriCore();
+      if (!core) {
+        draggingArtifactOutRef.current = false;
+        setError('Drag-out requires the desktop app.');
+        return;
+      }
+      void core
+        .invoke('notch_start_artifact_drag', { artifactId: artifact.id })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setError(`Could not drag file: ${msg}`);
+          setLiveStatusMsg(`Could not drag ${artifact.name}`);
+        })
+        .finally(() => {
+          draggingArtifactOutRef.current = false;
+        });
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 5) {
+        launch();
+      }
+    };
+
+    const onUp = () => {
+      cleanup();
+      draggingArtifactOutRef.current = false;
+    };
+
+    artifactDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }, []);
 
   const onShellContextMenu = useCallback((e: React.MouseEvent) => {
@@ -1602,13 +1660,18 @@ export const NotchWindow: React.FC = () => {
             onClick={() => setHubOpen(true)}
           >
             <span className="island-leading">
-              <MaosVisi
-                mood={pending ? 'needsYou' : 'idle'}
-                framing="face"
-                label="Sovereign"
-                style={{ width: 20, height: 20 }}
-                fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
-              />
+              <span className="island-idle-avatar" aria-hidden="true">
+                <MaosVisi
+                  mood={pending ? 'needsYou' : 'idle'}
+                  framing="face"
+                  coworkerId="lead"
+                  sizeHint={22}
+                  preferSnapshot
+                  label="Sovereign"
+                  style={{ width: 22, height: 22 }}
+                  fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
+                />
+              </span>
               {pending && <span className="notch-needs" aria-label="Approval waiting">1</span>}
             </span>
             <span className="island-trailing">
@@ -1651,7 +1714,11 @@ export const NotchWindow: React.FC = () => {
               <span className={`island-avatar${isStreaming ? ' island-avatar-orbit' : ''}`} aria-hidden="true">
                 <MaosVisi
                   mood="working"
+                  form="ball"
                   framing="face"
+                  coworkerId={activeRun.botId ?? 'lead'}
+                  sizeHint={20}
+                  preferSnapshot
                   label=""
                   style={{ width: 20, height: 20 }}
                   fallback={initialsForName(activeRun.coworkerName ?? 'Ring')}
@@ -1700,7 +1767,11 @@ export const NotchWindow: React.FC = () => {
                 <span className={`island-avatar${isStreaming ? ' island-avatar-orbit' : ''}`}>
                   <MaosVisi
                     mood="working"
+                    form="ball"
                     framing="face"
+                    coworkerId={activeRun.botId ?? 'lead'}
+                    sizeHint={20}
+                    preferSnapshot
                     label=""
                     style={{ width: 20, height: 20 }}
                     fallback={initialsForName(activeRun.coworkerName ?? 'R1')}
@@ -1746,6 +1817,9 @@ export const NotchWindow: React.FC = () => {
                 <MaosVisi
                   mood="needsYou"
                   framing="face"
+                  coworkerId="lead"
+                  sizeHint={20}
+                  preferSnapshot
                   label=""
                   style={{ width: 20, height: 20 }}
                   fallback={initialsForName(pending.coworkerName ?? 'R')}
@@ -1785,6 +1859,8 @@ export const NotchWindow: React.FC = () => {
               <MaosVisi
                 mood="needsYou"
                 framing="face"
+                coworkerId="lead"
+                sizeHint={28}
                 label="Sovereign"
                 style={{ width: 28, height: 28 }}
                 fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
@@ -1937,6 +2013,9 @@ export const NotchWindow: React.FC = () => {
               <MaosVisi
                 mood="done"
                 framing="face"
+                coworkerId="lead"
+                sizeHint={20}
+                preferSnapshot
                 label=""
                 style={{ width: 20, height: 20 }}
                 fallback={<span className="notch-dot notch-dot--green" aria-hidden="true" />}
@@ -2081,15 +2160,15 @@ export const NotchWindow: React.FC = () => {
             ) : lastArtifact ? (
               <div className="island-chips-row">
                 <span
-                  className="notch-chip"
-                  draggable
-                  onDragStart={(e) => startArtifactDragOut(e, lastArtifact)}
-                  onDragEnd={() => {
-                    draggingArtifactOutRef.current = false;
-                  }}
-                  title="Drag file onto any target"
+                  className="notch-chip notch-chip--drag"
+                  role="button"
+                  tabIndex={0}
+                  draggable={false}
+                  onPointerDown={(e) => startArtifactPointerDrag(e, lastArtifact)}
+                  title="Drag file onto Desktop or any app"
                   data-testid="notch-artifact-drag-chip"
                 >
+                  <span className="notch-chip-grip" aria-hidden="true">⋮⋮</span>
                   {lastArtifact.name}
                 </span>
               </div>
@@ -2151,7 +2230,7 @@ export const NotchWindow: React.FC = () => {
                   value={cmdQuery}
                   onChange={(e) => setCmdQuery(e.target.value)}
                   onKeyDown={onHubKeyDown}
-                  placeholder={`Jump or @${selectedCoworker.name} task… (Ctrl+Enter sends)`}
+                  placeholder={`Jump or @${selectedCoworker.name} task…`}
                   aria-label="Sovereign Hub command and handoff input"
                   style={{
                     background: 'transparent',
@@ -2453,15 +2532,15 @@ export const NotchWindow: React.FC = () => {
                     {hubArtifacts.map((art) => (
                       <span
                         key={art.id}
-                        className="notch-chip"
-                        draggable
-                        onDragStart={(e) => startArtifactDragOut(e, art)}
-                        onDragEnd={() => {
-                          draggingArtifactOutRef.current = false;
-                        }}
+                        className="notch-chip notch-chip--drag"
+                        role="button"
+                        tabIndex={0}
+                        draggable={false}
+                        onPointerDown={(e) => startArtifactPointerDrag(e, art)}
                         title={`Drag ${art.name} to Desktop or another app`}
                         data-testid="notch-hub-artifact-chip"
                       >
+                        <span className="notch-chip-grip" aria-hidden="true">⋮⋮</span>
                         {art.name}
                       </span>
                     ))}
