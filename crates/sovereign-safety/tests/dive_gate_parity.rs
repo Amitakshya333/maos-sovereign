@@ -19,9 +19,17 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 fn fixture() -> Value {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/dive_gate/gate_cases.json");
-    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+        .join("tests/fixtures/dive_gate/gate_cases.json.gz");
+    let gz = std::fs::File::open(&p).expect("open gate_cases.json.gz");
+    let mut raw = String::new();
+    GzDecoder::new(gz)
+        .read_to_string(&mut raw)
+        .expect("decompress gate_cases.json.gz");
+    serde_json::from_str(&raw).unwrap()
 }
 
 fn strings(v: &Value) -> Vec<String> {

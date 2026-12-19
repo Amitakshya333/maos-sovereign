@@ -3,8 +3,8 @@
 These JSON files are byte-identical copies from Freefall (MIT License,
 Copyright (c) 2026 Freefall contributors):
 
-- `gate_cases.json` — ported from `freefall@67d375713405aab12cea4bc5eadab121d822af71:clients/brain/gate/tests/fixtures/gate_cases.json`
-  (SHA-256 `8ABD0DB29FCFB3C796EAA9961B73CCFDCEBE1F2A2420C242942452B379D0AE4A`).
+- `gate_cases.json.gz` — gzip-compressed (stored under Git's 5 MB limit) byte-identical copy of `freefall@67d375713405aab12cea4bc5eadab121d822af71:clients/brain/gate/tests/fixtures/gate_cases.json`
+  (decompressed SHA-256 `8ABD0DB29FCFB3C796EAA9961B73CCFDCEBE1F2A2420C242942452B379D0AE4A`).
   Differential corpus: the Python gate's verdicts for every rule-layer input
   of its test suite, mutations, key-combination sweeps, code-point sweeps in
   deny templates, and Python case-folding tables. Sections used by
