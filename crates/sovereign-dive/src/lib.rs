@@ -9,6 +9,8 @@ pub mod command;
 pub mod desktop;
 pub mod fake;
 pub mod types;
+#[cfg(windows)]
+pub mod win;
 
 pub use command::{ClickButton, Command, OpenTarget, ScrollDir, ScrollTarget, MAX_WAIT_MS};
 pub use desktop::{Desktop, DiveError, DiveResult};
