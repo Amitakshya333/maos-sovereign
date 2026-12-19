@@ -81,7 +81,7 @@ function motionAt(wanted: Feeling, settleAt?: number | null) {
  * a readable `state`. Throws when WebGL is missing or the shader fails.
  */
 export function mount(canvas: HTMLCanvasElement, visi: { readonly state: VisiState }, options: MountOptions = {}): Mounted {
-  const gl = canvas.getContext("webgl", { antialias: false, premultipliedAlpha: true });
+  const gl = canvas.getContext("webgl", { antialias: true, premultipliedAlpha: true });
   if (!gl) throw new Error("visi: WebGL is not available");
   const program = createProgram(gl);
   const made = madeOf(visi);

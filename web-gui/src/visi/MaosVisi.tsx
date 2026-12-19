@@ -199,6 +199,8 @@ export interface MaosVisiProps {
   freeLife?: boolean;
   /** Optional callback fired with short live reaction text (e.g. "Happy!", "Stop poking!"). */
   onReactionLabel?: (label: string | null) => void;
+  /** Allow live WebGL rendering even at small avatar sizes (e.g. 24px Notch buddy). */
+  forceLive?: boolean;
   preferSnapshot?: boolean;
   sizeHint?: number;
   label?: string;
@@ -223,6 +225,7 @@ export function MaosVisi({
   interactive = true,
   freeLife = true,
   onReactionLabel,
+  forceLive = false,
   preferSnapshot = false,
   sizeHint,
   label,
@@ -253,7 +256,7 @@ export function MaosVisi({
   const rx = reactionMeta(effectiveLook.reaction);
   const useSnapshotOnly =
     preferSnapshot ||
-    (sizeHint !== undefined && sizeHint <= 24) ||
+    (!forceLive && sizeHint !== undefined && sizeHint <= 24) ||
     rx.still;
 
   const [allowed, setAllowed] = useState(false);
