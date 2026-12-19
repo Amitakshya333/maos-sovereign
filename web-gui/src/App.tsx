@@ -33,6 +33,7 @@ import { EvidenceView } from './views/EvidenceView';
 import { KnowledgeView } from './views/KnowledgeView';
 import { ModelsView } from './views/ModelsView';
 import { MonitorView } from './views/MonitorView';
+import { DiveIslandHost } from './dive/DiveIsland';
 
 const VALID_VIEWS: readonly ActiveView[] = VIEW_NAV_ITEMS.map((v) => v.id);
 
@@ -500,6 +501,8 @@ export function App() {
 
         {displayPrefs.developerMode && <StatusBar />}
       </div>
+
+      <DiveIslandHost />
 
       {overlayMode && (
         <CommandOverlay
