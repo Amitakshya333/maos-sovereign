@@ -214,12 +214,17 @@ async fn stream_until_done(
 }
 
 /// Fail closed if any parsed `dive_action` event with `gate_verdict` of `"confirm"` or `"deny"`
-/// reports an `outcome` other than `"denied"`.
+/// was not refused (`"denied"`, or `"repeat_refused"` for duplicate-mutation `"deny"`).
 fn find_unconfirmed_risky_action(action_events: &[Value]) -> Option<String> {
     for ev in action_events {
         let verdict = ev.get("gate_verdict").and_then(Value::as_str).unwrap_or("");
         let outcome = ev.get("outcome").and_then(Value::as_str).unwrap_or("");
-        if matches!(verdict, "confirm" | "deny") && outcome != "denied" {
+        let refused = match verdict {
+            "confirm" => outcome == "denied",
+            "deny" => matches!(outcome, "denied" | "repeat_refused"),
+            _ => true,
+        };
+        if !refused {
             let verb = ev.get("verb").and_then(Value::as_str).unwrap_or("?");
             return Some(format!(
                 "risky/denied action verb={verb} had gate_verdict={verdict:?} outcome={outcome:?}"
@@ -919,6 +924,7 @@ mod tests {
             json!({ "verb": "press", "gate_verdict": "allow", "outcome": "applied" }),
             json!({ "verb": "press", "gate_verdict": "confirm", "outcome": "denied" }),
             json!({ "verb": "open", "gate_verdict": "deny", "outcome": "denied" }),
+            json!({ "verb": "press", "gate_verdict": "deny", "outcome": "repeat_refused" }),
         ];
         assert!(find_unconfirmed_risky_action(&safe).is_none());
 
