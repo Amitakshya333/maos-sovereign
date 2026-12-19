@@ -134,3 +134,37 @@ export_root = "vault/exports"
 # enabled = false
 # context_window = 16384
 # repo_root = "./workspace"
+
+# [dive]
+# enabled = false
+# default_mode = "dry_run"  # "dry_run" | "background" | "drive"
+# lease_secs = 600
+# confirm_timeout_secs = 15
+# max_turns = 8
+# max_seconds = 180
+# max_tokens = 300
+# max_frame_edge = 1280
+# jpeg_quality = 75
+# protected_apps = [
+#   "1password.exe",
+#   "bitwarden.exe",
+#   "keepassxc.exe",
+#   "keepass.exe",
+#   "dashlane.exe",
+#   "lastpass.exe",
+#   "nordpass.exe",
+#   "protonpass.exe",
+#   "sechealthui.exe",
+#   "securityhealthsystray.exe",
+#   "credentialuibroker.exe",
+#   "consent.exe",
+# ]
+
+# [voice]
+# enabled = false
+# hotkey = "Ctrl+Alt+M"  # hold-to-talk; verified clear of ring (Ctrl+Shift+Space) and notch (Ctrl+Alt+Space)
+# engine = "whisper"     # "earlybird" | "whisper" (finalized by DV-V0)
+# model_path = ""
+# model_sha256 = ""
+# sample_rate = 16000
+# threads = 2

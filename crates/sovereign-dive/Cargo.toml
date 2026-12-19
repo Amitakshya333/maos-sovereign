@@ -1,0 +1,24 @@
+[package]
+name = "sovereign-dive"
+description = "OS-facing desktop observation, action, and fixture crate for MAOS Dive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal.workspace = true
+hex.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sovereign-types.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
