@@ -692,7 +692,14 @@ pub fn focus_window(hwnd: usize) -> bool {
 
 /// Close a window we own via `WM_CLOSE`, waiting up to `grace` before terminating
 /// its owning PID (only safe for windows confirmed newly created by the caller).
-pub fn close_owned_window(hwnd: usize, fallback_pid: Option<u32>, grace: Duration) {
+/// Prefers the real window app PID (`window_app_pid(hwnd)`) when it matches `expected_app`,
+/// and NEVER terminates `explorer.exe` or `ApplicationFrameHost.exe`.
+pub fn close_owned_window(
+    hwnd: usize,
+    expected_app: Option<&str>,
+    fallback_pid: Option<u32>,
+    grace: Duration,
+) {
     if hwnd != 0 {
         let h = hwnd_from_usize(hwnd);
         // SAFETY: Sending WM_CLOSE to an owned top-level window.
@@ -706,13 +713,26 @@ pub fn close_owned_window(hwnd: usize, fallback_pid: Option<u32>, grace: Duratio
             thread::sleep(Duration::from_millis(100));
         }
     }
-    let pid = fallback_pid
-        .filter(|p| *p != 0)
-        .or_else(|| (hwnd != 0).then(|| window_app_pid(hwnd)).filter(|p| *p != 0));
-    if let Some(pid) = pid {
-        // Never terminate the Windows shell host (`explorer.exe`) — WM_CLOSE only.
-        if process_exe_basename(pid).is_some_and(|b| b.eq_ignore_ascii_case("explorer.exe")) {
+    let app_pid = (hwnd != 0).then(|| window_app_pid(hwnd)).filter(|p| *p != 0);
+    let candidate = app_pid.or_else(|| fallback_pid.filter(|p| *p != 0));
+    if let Some(pid) = candidate {
+        let Some(base) = process_exe_basename(pid) else {
             return;
+        };
+        let lower = base.to_ascii_lowercase();
+        let stem = lower.trim_end_matches(".exe");
+        // Never terminate shared Windows shell/UWP frame hosts.
+        if matches!(stem, "explorer" | "applicationframehost") {
+            return;
+        }
+        if let Some(want) = expected_app {
+            let want_lower = want.trim().to_ascii_lowercase();
+            let want_stem = want_lower.trim_end_matches(".exe");
+            let calc_alias = matches!(want_stem, "calculatorapp" | "calc" | "calculator")
+                && matches!(stem, "calculatorapp" | "calc" | "calculator");
+            if stem != want_stem && !calc_alias {
+                return;
+            }
         }
         // SAFETY: Limited terminate handle on an eval-owned child process, closed via ProcessHandle drop.
         if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
