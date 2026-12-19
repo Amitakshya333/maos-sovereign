@@ -17,7 +17,6 @@ pub use grammar::{parse_line, parse_reply, LineParse, ParsedReply};
 pub use instant::match_instant;
 pub use prompt::{build_user_message, build_verify_prompt, TurnContext, SYSTEM_PROMPT};
 pub use sovereign_dive::{
-    ActOutcome, AxElement, ClickButton, Command, Desktop, DiveError, DiveResult, FakeDesktop,
-    Mode, ObsId, Observation, OpenTarget, Rect, ScrollDir, ScrollTarget, Settle, Target,
-    MAX_WAIT_MS,
+    ActOutcome, AxElement, ClickButton, Command, Desktop, DiveError, DiveResult, FakeDesktop, Mode,
+    ObsId, Observation, OpenTarget, Rect, ScrollDir, ScrollTarget, Settle, Target, MAX_WAIT_MS,
 };
