@@ -329,16 +329,35 @@ mod win_eyes_tests {
                 unsafe {
                     SetForegroundWindow(eh as *mut c_void);
                 }
-                thread::sleep(Duration::from_millis(1200));
                 let et = uia::target_from_hwnd(eh).expect("edge target");
-                let eobs = observe_target(
-                    et,
-                    &[],
-                    capture::DEFAULT_MAX_EDGE,
-                    capture::DEFAULT_JPEG_QUALITY,
-                    Duration::from_secs(3),
-                )
-                .expect("observe edge password.html");
+                // Bounded poll waiting for Chromium to paint and expose the password UIA node.
+                let mut eobs = None;
+                let mut last_err = None;
+                for attempt in 0..6 {
+                    match observe_target(
+                        et,
+                        &[],
+                        capture::DEFAULT_MAX_EDGE,
+                        capture::DEFAULT_JPEG_QUALITY,
+                        Duration::from_secs(3),
+                    ) {
+                        Ok(obs) if obs.password_rects_redacted >= 1 => {
+                            eobs = Some(obs);
+                            break;
+                        }
+                        Ok(obs) => {
+                            eobs = Some(obs);
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                    if attempt < 5 {
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                }
+                let eobs = eobs
+                    .unwrap_or_else(|| panic!("observe edge password.html failed: {:?}", last_err));
                 eprintln!(
                     "win_eyes edge: {}x{}, elements={}, redacted={}",
                     eobs.frame_width,
