@@ -9,6 +9,8 @@ import {
   CoworkerAvatar,
 } from './CoworkerAvatar';
 import { getDiscoveryStatus } from './ringClient';
+import { VisiFacePicker } from '../visi/VisiFacePicker';
+import { defaultVisiLook, setVisiLook, type VisiLook } from '../visi/visiPrefs';
 import type { AvatarGlyph, DomainModel } from './ringTypes';
 import { useModelSelector } from './useModelSelector';
 
@@ -100,6 +102,7 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
   const [purpose, setPurpose] = useState('');
   const [color, setColor] = useState('teal');
   const [glyph, setGlyph] = useState<AvatarGlyph>('specialist');
+  const [draftLook, setDraftLook] = useState<VisiLook>(() => defaultVisiLook());
   const [selectedModel, setSelectedModel] = useState('');
   const [showD7Intro, setShowD7Intro] = useState(emptyWorkspace);
 
@@ -165,6 +168,7 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
     } catch {
       // storage optional
     }
+    setVisiLook(newCoworker.id, draftLook);
     onCreated(newCoworker);
   };
 
@@ -225,47 +229,12 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
         </div>
 
         <form className="cw-create-form-card" onSubmit={handleSubmit}>
-          <div className="cw-create-avatar-preview">
-            <CoworkerAvatar
-              name={name || 'New Coworker'}
-              initials={initials}
-              color={color}
-              glyph={glyph}
-              size={96}
-            />
-          </div>
-
-          {/* 16 canonical colour swatches + 5 glyphs/monogram (D4) */}
-          <div className="cw-create-look-block">
-            <div className="cw-swatch-grid cw-swatch-grid-centered" role="group" aria-label="Chat colour">
-              {AVATAR_SWATCHES.map((sw) => (
-                <button
-                  key={sw}
-                  type="button"
-                  className={`cw-swatch-btn cw-swatch-${sw} ${color === sw ? 'active' : ''}`}
-                  aria-label={`Color ${sw}`}
-                  title={sw}
-                  aria-pressed={color === sw}
-                  onClick={() => setColor(sw)}
-                />
-              ))}
-            </div>
-            <div className="cw-glyph-row cw-glyph-row-centered" role="group" aria-label="Avatar icon">
-              {AVATAR_GLYPHS.map((gl) => (
-                <button
-                  key={gl}
-                  type="button"
-                  className={`cw-glyph-btn ${glyph === gl ? 'active' : ''}`}
-                  aria-label={gl}
-                  title={gl}
-                  aria-pressed={glyph === gl}
-                  onClick={() => setGlyph(gl)}
-                >
-                  <AvatarGlyphButtonIcon glyph={gl} initials={initials} size={15} />
-                </button>
-              ))}
-            </div>
-          </div>
+          <VisiFacePicker
+            value={draftLook}
+            onChange={(patch) => setDraftLook((current) => ({ ...current, ...patch }))}
+            onReset={() => setDraftLook(defaultVisiLook())}
+            coworkerName={name.trim() || 'New Coworker'}
+          />
 
           <label className="cw-form-field">
             <span className="cw-form-label">Name *</span>
@@ -306,6 +275,49 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
             </select>
           </label>
 
+          <details className="cw-visi-fallback-details">
+            <summary>Fallback badge style</summary>
+            <div className="cw-create-avatar-preview">
+              <CoworkerAvatar
+                name={name || 'New Coworker'}
+                initials={initials}
+                color={color}
+                glyph={glyph}
+                size={96}
+              />
+            </div>
+            <div className="cw-create-look-block">
+              <div className="cw-swatch-grid cw-swatch-grid-centered" role="group" aria-label="Chat colour">
+                {AVATAR_SWATCHES.map((sw) => (
+                  <button
+                    key={sw}
+                    type="button"
+                    className={`cw-swatch-btn cw-swatch-${sw} ${color === sw ? 'active' : ''}`}
+                    aria-label={`Color ${sw}`}
+                    title={sw}
+                    aria-pressed={color === sw}
+                    onClick={() => setColor(sw)}
+                  />
+                ))}
+              </div>
+              <div className="cw-glyph-row cw-glyph-row-centered" role="group" aria-label="Avatar icon">
+                {AVATAR_GLYPHS.map((gl) => (
+                  <button
+                    key={gl}
+                    type="button"
+                    className={`cw-glyph-btn ${glyph === gl ? 'active' : ''}`}
+                    aria-label={gl}
+                    title={gl}
+                    aria-pressed={glyph === gl}
+                    onClick={() => setGlyph(gl)}
+                  >
+                    <AvatarGlyphButtonIcon glyph={gl} initials={initials} size={15} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          </details>
+
           <div className="cw-create-submit-row">
             <button type="button" className="cw-btn" onClick={onCancel}>
               Cancel
@@ -335,10 +347,12 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
                   setPurpose(sug.persona);
                   setColor(sug.color);
                   setGlyph(sug.glyph);
+                  setDraftLook(defaultVisiLook(sug.id));
                 }}
                 data-testid={`suggestion-card-${sug.id}`}
               >
                 <CoworkerAvatar
+                  coworkerId={sug.id}
                   name={sug.name}
                   initials={computeInitials(sug.name)}
                   color={sug.color}

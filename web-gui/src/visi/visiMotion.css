@@ -11,6 +11,12 @@
   flex: none;
 }
 
+.maos-visi-interactive {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .maos-visi-fallback {
   display: inline-flex;
   align-items: center;

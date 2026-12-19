@@ -1,8 +1,11 @@
-// DESIGN.md D4: Coworker "ring token" avatar — rounded square, soft radial gradient
-// across 16 palette swatches, clean 1px inner border (pulses when working),
-// 5 crisp role glyphs or 2-letter monogram fallback, and list badges.
-import React from 'react';
+// DESIGN.md D4: Coworker avatar — renders the 128x128 supersampled head-only
+// VISI face snapshot over a soft transparent radial glow, with badge dots for
+// working / needsYou / unread. Falls back to the MAOS rounded-square ring token
+// only when WebGL snapshots are unavailable.
+import React, { type CSSProperties } from 'react';
 import type { AvatarGlyph } from './ringTypes';
+import { useVisiLook, visiColorToken } from '../visi/visiPrefs';
+import { useVisiSnapshot } from '../visi/visiSnapshots';
 
 export const AVATAR_SWATCHES = [
   'teal',
@@ -37,6 +40,7 @@ export const AVATAR_GLYPHS: readonly AvatarGlyph[] = [
 export type AvatarSize = 20 | 28 | 44 | 96;
 
 export interface CoworkerAvatarProps {
+  coworkerId?: string;
   name: string;
   initials: string;
   color?: string;
@@ -119,7 +123,16 @@ export function AvatarGlyphButtonIcon({
   return <GlyphSvg glyph={glyph} size={size} />;
 }
 
+const FACE_IMG_STYLE: CSSProperties = {
+  width: '100%',
+  height: '100%',
+  objectFit: 'contain',
+  display: 'block',
+  pointerEvents: 'none',
+};
+
 export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
+  coworkerId,
   name,
   initials,
   color,
@@ -130,6 +143,12 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
   needsYou = false,
   className = '',
 }) => {
+  const effectiveId = coworkerId ?? name.toLowerCase().trim();
+  const look = useVisiLook(effectiveId);
+  const snapshotUrl = useVisiSnapshot(
+    working && look.reaction !== 'still' ? { ...look, form: 'ball' } : look,
+  );
+
   const swatch = normalizeSwatch(color);
   const iconSize = size === 20 ? 11 : size === 28 ? 14 : size === 44 ? 20 : 40;
   const sizeClass =
@@ -140,6 +159,59 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
         : size === 96
           ? 'cw-rt-96'
           : 'cw-rt-44';
+
+  const badges = (
+    <>
+      {working && (
+        <span className="cw-avatar-working-dots" aria-hidden="true">
+          <i />
+          <i />
+          <i />
+        </span>
+      )}
+      {!working && needsYou && (
+        <span className="cw-avatar-dot cw-dot-needs-you" aria-hidden="true" />
+      )}
+      {!working && !needsYou && unread && (
+        <span className="cw-avatar-dot cw-dot-unread" aria-hidden="true" />
+      )}
+    </>
+  );
+
+  if (snapshotUrl) {
+    const glowToken = visiColorToken(look.color);
+    const wrapStyle: CSSProperties = {
+      position: 'relative',
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+      width: size,
+      height: size,
+      borderRadius: '999px',
+      background: glowToken
+        ? `radial-gradient(circle, color-mix(in srgb, ${glowToken} 18%, transparent) 0%, transparent 72%)`
+        : 'transparent',
+      userSelect: 'none',
+    };
+    return (
+      <span
+        className={`cw-visi-avatar ${sizeClass} ${working ? 'is-working' : ''} ${className}`.trim()}
+        style={wrapStyle}
+        aria-label={`${name} avatar`}
+        data-visi-avatar="true"
+      >
+        <img
+          src={snapshotUrl}
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          style={FACE_IMG_STYLE}
+        />
+        {badges}
+      </span>
+    );
+  }
 
   return (
     <span
@@ -154,19 +226,7 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
           <span className="cw-ring-monogram">{initials}</span>
         )}
       </span>
-      {working && (
-        <span className="cw-avatar-working-dots" aria-hidden="true">
-          <i />
-          <i />
-          <i />
-        </span>
-      )}
-      {!working && needsYou && (
-        <span className="cw-avatar-dot cw-dot-needs-you" aria-hidden="true" />
-      )}
-      {!working && !needsYou && unread && (
-        <span className="cw-avatar-dot cw-dot-unread" aria-hidden="true" />
-      )}
+      {badges}
     </span>
   );
 };

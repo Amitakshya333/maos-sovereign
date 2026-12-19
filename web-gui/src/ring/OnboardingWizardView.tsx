@@ -210,7 +210,9 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
           </div>
           <MaosVisi
             mood="idle"
-            framing="bust"
+            framing="face"
+            coworkerId="lead"
+            sizeHint={72}
             label="Welcome"
             style={{ width: 72, height: 72 }}
             fallback={<span aria-hidden="true">◆</span>}

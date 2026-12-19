@@ -37,6 +37,7 @@ import {
 } from './CoworkerAvatar';
 import { CUSTOM_COWORKERS_KEY, type StoredCustomCoworker } from './CreateCoworkerView';
 import { MaosVisi } from '../visi/MaosVisi';
+import { VisiFacePicker } from '../visi/VisiFacePicker';
 import {
   buildCoworkerRoster,
   buildPlainActivitySteps,
@@ -2034,6 +2035,7 @@ export function RingWorkspaceView() {
                       data-testid={`contact-row-${row.cw.id}`}
                     >
                       <CoworkerAvatar
+                        coworkerId={row.cw.id}
                         name={row.cw.name}
                         initials={row.cw.avatar}
                         color={row.cw.avatarColor}
@@ -2121,6 +2123,7 @@ export function RingWorkspaceView() {
             )}
             <div className="cw-header-coworker-chip">
               <CoworkerAvatar
+                coworkerId={activeCoworker.id}
                 name={activeCoworker.name}
                 initials={activeCoworker.avatar}
                 color={activeCoworker.avatarColor}
@@ -2266,21 +2269,49 @@ export function RingWorkspaceView() {
           {/* D7 New Chat Empty State */}
           {!hasCurrentTurn && priorTurns.length === 0 && (
             <div className="cw-empty-greeting" data-testid="cw-empty-greeting">
-              <MaosVisi
-                mood="idle"
-                framing="bust"
-                label={`${activeCoworker.name} is ready`}
-                style={{ width: 96, height: 96 }}
-                fallback={
-                  <CoworkerAvatar
-                    name={activeCoworker.name}
-                    initials={activeCoworker.avatar}
-                    color={activeCoworker.avatarColor}
-                    glyph={activeCoworker.avatarGlyph}
-                    size={96}
-                  />
-                }
-              />
+              <button
+                type="button"
+                className="cw-visi-greeting-btn"
+                aria-label={`Customize ${activeCoworker.name} face`}
+                title="Customize face"
+                onClick={() => {
+                  setInspectorOpen(false);
+                  setRightOpen(true);
+                  setRightTab('settings');
+                }}
+              >
+                <MaosVisi
+                  mood="idle"
+                  framing="face"
+                  coworkerId={activeCoworker.id}
+                  preferSnapshot={false}
+                  sizeHint={96}
+                  label={`${activeCoworker.name} is ready`}
+                  style={{ width: 96, height: 96 }}
+                  fallback={
+                    <CoworkerAvatar
+                      coworkerId={activeCoworker.id}
+                      name={activeCoworker.name}
+                      initials={activeCoworker.avatar}
+                      color={activeCoworker.avatarColor}
+                      glyph={activeCoworker.avatarGlyph}
+                      size={96}
+                    />
+                  }
+                />
+              </button>
+              <button
+                type="button"
+                className="cw-visi-greeting-hint"
+                onClick={() => {
+                  setInspectorOpen(false);
+                  setRightOpen(true);
+                  setRightTab('settings');
+                }}
+                data-testid="cw-customize-face-btn"
+              >
+                Customize face
+              </button>
               <h2 className="cw-greeting-name">{activeCoworker.name} is ready.</h2>
               <p className="cw-greeting-text">Ask, then watch it work.</p>
               <div className="cw-ghost-activity" aria-hidden="true">
@@ -2320,6 +2351,7 @@ export function RingWorkspaceView() {
 
                 <div className="cw-msg cw-msg-bot">
                   <CoworkerAvatar
+                    coworkerId={turnBot.id}
                     name={turnBot.name}
                     initials={turnBot.avatar}
                     color={turnBot.avatarColor}
@@ -2409,6 +2441,7 @@ export function RingWorkspaceView() {
 
               <div className="cw-msg cw-msg-bot">
                 <CoworkerAvatar
+                  coworkerId={activeCoworker.id}
                   name={activeCoworker.name}
                   initials={activeCoworker.avatar}
                   color={activeCoworker.avatarColor}
@@ -2872,6 +2905,7 @@ export function RingWorkspaceView() {
                   onClick={() => insertMention(cw)}
                 >
                   <CoworkerAvatar
+                    coworkerId={cw.id}
                     name={cw.name}
                     initials={cw.avatar}
                     color={cw.avatarColor}
@@ -3416,54 +3450,62 @@ export function RingWorkspaceView() {
                   </label>
                 </section>
 
-                {/* Look card (16 swatches + 5 glyphs + monogram) */}
+                {/* Look card (VISI head-only face & reaction customizer + fallback badge style) */}
                 <section className="cw-ctx-card">
                   <div className="cw-ctx-title">Look</div>
-                  <div className="cw-settings-preview-row">
-                    <CoworkerAvatar
-                      name={activeCoworker.name}
-                      initials={activeCoworker.avatar}
-                      color={activeCoworker.avatarColor}
-                      glyph={activeCoworker.avatarGlyph}
-                      size={44}
-                    />
-                    <div>
-                      <div className="cw-ctx-coworker-name">{activeCoworker.name}</div>
-                      <div className="cw-ctx-coworker-role">{activeCoworker.role}</div>
-                    </div>
-                  </div>
-                  <div className="cw-swatch-grid" role="group" aria-label="Chat colour">
-                    {AVATAR_SWATCHES.map((sw) => (
-                      <button
-                        key={sw}
-                        type="button"
-                        className={`cw-swatch-btn cw-swatch-${sw} ${activeCoworker.avatarColor === sw ? 'active' : ''}`}
-                        aria-label={`Color ${sw}`}
-                        aria-pressed={activeCoworker.avatarColor === sw}
-                        title={sw}
-                        onClick={() => updateCoworkerLook({ color: sw })}
+                  <VisiFacePicker
+                    coworkerId={activeCoworker.id}
+                    coworkerName={activeCoworker.name}
+                  />
+                  <details className="cw-visi-fallback-details">
+                    <summary>Fallback badge style</summary>
+                    <div className="cw-settings-preview-row">
+                      <CoworkerAvatar
+                        coworkerId={activeCoworker.id}
+                        name={activeCoworker.name}
+                        initials={activeCoworker.avatar}
+                        color={activeCoworker.avatarColor}
+                        glyph={activeCoworker.avatarGlyph}
+                        size={44}
                       />
-                    ))}
-                  </div>
-                  <div className="cw-glyph-row" role="group" aria-label="Avatar glyph">
-                    {AVATAR_GLYPHS.map((gl) => (
-                      <button
-                        key={gl}
-                        type="button"
-                        className={`cw-glyph-btn ${activeCoworker.avatarGlyph === gl ? 'active' : ''}`}
-                        aria-label={gl}
-                        title={gl}
-                        aria-pressed={activeCoworker.avatarGlyph === gl}
-                        onClick={() => updateCoworkerLook({ glyph: gl })}
-                      >
-                        <AvatarGlyphButtonIcon
-                          glyph={gl}
-                          initials={activeCoworker.avatar}
-                          size={15}
+                      <div>
+                        <div className="cw-ctx-coworker-name">{activeCoworker.name}</div>
+                        <div className="cw-ctx-coworker-role">{activeCoworker.role}</div>
+                      </div>
+                    </div>
+                    <div className="cw-swatch-grid" role="group" aria-label="Chat colour">
+                      {AVATAR_SWATCHES.map((sw) => (
+                        <button
+                          key={sw}
+                          type="button"
+                          className={`cw-swatch-btn cw-swatch-${sw} ${activeCoworker.avatarColor === sw ? 'active' : ''}`}
+                          aria-label={`Color ${sw}`}
+                          aria-pressed={activeCoworker.avatarColor === sw}
+                          title={sw}
+                          onClick={() => updateCoworkerLook({ color: sw })}
                         />
-                      </button>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                    <div className="cw-glyph-row" role="group" aria-label="Avatar glyph">
+                      {AVATAR_GLYPHS.map((gl) => (
+                        <button
+                          key={gl}
+                          type="button"
+                          className={`cw-glyph-btn ${activeCoworker.avatarGlyph === gl ? 'active' : ''}`}
+                          aria-label={gl}
+                          title={gl}
+                          aria-pressed={activeCoworker.avatarGlyph === gl}
+                          onClick={() => updateCoworkerLook({ glyph: gl })}
+                        >
+                          <AvatarGlyphButtonIcon
+                            glyph={gl}
+                            initials={activeCoworker.avatar}
+                            size={15}
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  </details>
                 </section>
 
                 {/* Knows card (Instructions > · Memories n saved > · Skills >) */}
@@ -3730,6 +3772,7 @@ export function RingWorkspaceView() {
             </div>
             <div className="cw-preview-body cw-create-placeholder">
               <CoworkerAvatar
+                coworkerId="new"
                 name="New"
                 initials="CW"
                 color="teal"

@@ -314,6 +314,8 @@ export function DiveIslandHost({ defaultOpen = false, embedded = false, onClose 
           <MaosVisi
             mood={diveMood(state.phase)}
             framing="face"
+            coworkerId="dive"
+            sizeHint={28}
             label="Dive figure"
             style={{ width: 28, height: 28 }}
             fallback={<span aria-hidden="true">◆</span>}

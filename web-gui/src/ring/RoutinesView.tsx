@@ -644,6 +644,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                   <div className="cw-inbox-card-top">
                     <div className="cw-inbox-card-who">
                       <CoworkerAvatar
+                        coworkerId={cw.id}
                         name={cw.name}
                         initials={cw.avatar}
                         color={cw.avatarColor}
@@ -876,6 +877,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                             >
                               <div className="cw-week-event-top">
                                 <CoworkerAvatar
+                                  coworkerId={cw.id}
                                   name={cw.name}
                                   initials={cw.avatar}
                                   color={cw.avatarColor}
