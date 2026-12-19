@@ -3896,6 +3896,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sovereign-dive",
  "sovereign-kb",
  "sovereign-llm",
  "sovereign-office",
@@ -4020,6 +4021,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sovereign-dive",
  "sovereign-types",
  "windows-sys 0.59.0",
 ]
