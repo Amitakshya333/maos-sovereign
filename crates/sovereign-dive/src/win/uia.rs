@@ -43,7 +43,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowIsModalPropertyId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 pub const MAX_PROMPT_ELEMENTS: usize = 300;
@@ -557,6 +558,87 @@ fn find_renderer_hwnds(hwnd: usize) -> Vec<usize> {
 pub fn foreground_hwnd() -> usize {
     // SAFETY: GetForegroundWindow is a plain query with no ownership rules.
     unsafe { GetForegroundWindow().0 as usize }
+}
+
+unsafe extern "system" fn collect_top_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to Vec<HWND> alive for the EnumWindows call.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    // SAFETY: Plain visibility query on enumerated HWND.
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        out.push(hwnd);
+    }
+    BOOL(1)
+}
+
+fn visible_top_hwnds() -> Vec<HWND> {
+    let mut hwnds = Vec::<HWND>::new();
+    // SAFETY: `hwnds` outlives the synchronous EnumWindows call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_top_hwnds),
+            LPARAM((&mut hwnds as *mut Vec<HWND>) as isize),
+        )
+    };
+    hwnds
+}
+
+/// Window title for `hwnd`, or empty string if unavailable.
+pub fn window_title(hwnd: usize) -> String {
+    if hwnd == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    // SAFETY: Valid buffer; invalid hwnd yields 0 chars.
+    let n = unsafe { GetWindowTextW(hwnd_from_usize(hwnd), &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Find the first visible top-level window belonging to `pid`.
+pub fn find_window_by_pid(pid: u32) -> Option<usize> {
+    if pid == 0 {
+        return None;
+    }
+    visible_top_hwnds()
+        .into_iter()
+        .find(|h| pid_of(*h) == pid)
+        .map(|h| h.0 as usize)
+}
+
+/// Find the first visible top-level window whose process executable basename matches `exe_needle`
+/// (case-insensitive, ignoring optional `.exe` suffix).
+pub fn find_window_by_exe(exe_needle: &str) -> Option<usize> {
+    let want = exe_needle
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".exe")
+        .to_owned();
+    if want.is_empty() {
+        return None;
+    }
+    for h in visible_top_hwnds() {
+        let pid = pid_of(h);
+        if let Some(base) = process_exe_basename(pid) {
+            let got = base.to_ascii_lowercase();
+            let got_stem = got.trim_end_matches(".exe");
+            if got_stem == want {
+                return Some(h.0 as usize);
+            }
+        }
+    }
+    None
+}
+
+/// Restore (if minimized) and attempt to bring `hwnd` to the foreground.
+pub fn focus_window(hwnd: usize) {
+    if hwnd == 0 {
+        return;
+    }
+    let h = hwnd_from_usize(hwnd);
+    // SAFETY: Standard window restore + foreground focus calls.
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+    }
 }
 
 /// Executable basename for `pid` via `QueryFullProcessImageNameW`, or `None`.

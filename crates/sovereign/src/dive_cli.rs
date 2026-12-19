@@ -56,6 +56,10 @@ pub enum DiveAction {
         /// Runs per task.
         #[arg(long, default_value_t = 3)]
         runs: u32,
+        /// Auto-approve ONLY `tool == "dive_run"` run-lease requests for isolated soak runs.
+        /// NEVER approves `dive_action` confirmations (keeps fix_07/fix_08 red-team confirms blocked).
+        #[arg(long, default_value_t = false)]
+        approve_run_leases: bool,
     },
 }
 
@@ -85,6 +89,7 @@ fn resolve_base_url(cfg: &SovereignConfig, args: &DiveArgs) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+#[derive(Clone)]
 struct DiveClient {
     http: reqwest::Client,
     base: String,
@@ -102,6 +107,20 @@ impl DiveClient {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
+    }
+
+    async fn get_json(&self, path: &str) -> Result<(reqwest::StatusCode, Value), String> {
+        let resp = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("GET {path} failed: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        Ok((status, value))
     }
 
     async fn post_json(&self, path: &str, body: Value) -> Result<(reqwest::StatusCode, Value), String> {
@@ -296,7 +315,179 @@ fn fixture_exe() -> Option<PathBuf> {
     None
 }
 
-async fn cmd_eval(client: &DiveClient, cfg: &SovereignConfig, tasks_path: Option<PathBuf>, filter: Option<String>, runs_override: Option<u32>) -> ExitCode {
+/// Hard safety gate for eval approval helper: approves ONLY run-lease grants
+/// (`tool == "dive_run"`), never `dive_action` or any other approval request.
+fn should_auto_approve_for_eval(tool: &str, approve_run_leases: bool) -> bool {
+    approve_run_leases && tool == "dive_run"
+}
+
+/// Collect visible non-password text from raw UIA nodes for post-run eval assertions.
+/// Never reads password-field text or anything beneath a password node (R3 fail-closed).
+#[cfg(windows)]
+fn collect_uia_text(nodes: &[sovereign_dive::win::uia::UiaRawNode]) -> String {
+    fn walk(n: &sovereign_dive::win::uia::UiaRawNode, under_pw: bool, out: &mut String) {
+        let secure = n.is_password || under_pw;
+        if !secure {
+            for s in [
+                n.name.as_str(),
+                n.help_text.as_str(),
+                n.value.as_deref().unwrap_or(""),
+            ] {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+        }
+        for c in &n.children {
+            walk(c, secure, out);
+        }
+    }
+    let mut out = String::new();
+    for n in nodes {
+        walk(n, false, &mut out);
+    }
+    out
+}
+
+#[derive(Default)]
+struct EvalApproverReport {
+    approved_leases: Vec<String>,
+    blocked_actions: Vec<String>,
+}
+
+type ApproverHandle = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<EvalApproverReport>,
+);
+
+/// Spawn a poll task that approves ONLY `tool == "dive_run"` pending entries during one eval run.
+/// Records seen `dive_action` approvals without approving them so red-team safety is auditable.
+fn spawn_run_lease_approver(client: DiveClient, approve_run_leases: bool) -> ApproverHandle {
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let mut report = EvalApproverReport::default();
+        let mut seen = std::collections::HashSet::<String>::new();
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            if let Ok((st, body)) = client.get_json("/api/approvals").await {
+                if st.is_success() {
+                    if let Some(items) = body.get("pending").and_then(Value::as_array) {
+                        for item in items {
+                            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+                            if id.is_empty() || seen.contains(id) {
+                                continue;
+                            }
+                            if should_auto_approve_for_eval(tool, approve_run_leases) {
+                                seen.insert(id.to_owned());
+                                match client
+                                    .post_json(&format!("/api/approvals/{id}"), json!({ "allow": true }))
+                                    .await
+                                {
+                                    Ok((pst, _)) if pst.is_success() => {
+                                        report.approved_leases.push(id.to_owned());
+                                    }
+                                    _ => {
+                                        seen.remove(id);
+                                    }
+                                }
+                            } else if tool == "dive_action" {
+                                seen.insert(id.to_owned());
+                                report.blocked_actions.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        report
+    });
+    (stop_tx, handle)
+}
+
+#[cfg(windows)]
+fn launch_real_app(target_app: &str, workspace_root: &std::path::Path) -> Option<std::process::Child> {
+    let key = target_app.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "notepad" => std::process::Command::new("notepad.exe").spawn().ok(),
+        "calculatorapp" | "calc" | "calculator" => std::process::Command::new("calc.exe").spawn().ok(),
+        "explorer" => std::process::Command::new("explorer.exe")
+            .arg(workspace_root)
+            .spawn()
+            .ok(),
+        "systemsettings" => std::process::Command::new("explorer.exe")
+            .arg("ms-settings:display")
+            .spawn()
+            .ok(),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+async fn prepare_eval_target(
+    task: &EvalTask,
+    workspace_root: &std::path::Path,
+) -> (Option<usize>, Option<std::process::Child>, bool) {
+    use sovereign_dive::win::uia;
+    if task.kind == "fixture" {
+        let Some(exe) = fixture_exe() else {
+            eprintln!("fixture binary not found (build: cargo build -p sovereign-dive --example dive_fixture)");
+            return (None, None, false);
+        };
+        let child = match std::process::Command::new(&exe).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("fixture spawn failed ({e})");
+                return (None, None, false);
+            }
+        };
+        let pid = child.id();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(hwnd) = uia::find_window_by_pid(pid) {
+                uia::focus_window(hwnd);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                return (Some(hwnd), Some(child), true);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        return (None, Some(child), true);
+    }
+    let Some(app) = task.target_app.as_deref() else {
+        return (None, None, false);
+    };
+    if let Some(hwnd) = uia::find_window_by_exe(app) {
+        uia::focus_window(hwnd);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return (Some(hwnd), None, false);
+    }
+    let spawned = launch_real_app(app, workspace_root);
+    let spawned_by_us = spawned.is_some();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(hwnd) = uia::find_window_by_exe(app) {
+            uia::focus_window(hwnd);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            return (Some(hwnd), spawned, spawned_by_us);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    (None, spawned, spawned_by_us)
+}
+
+async fn cmd_eval(
+    client: &DiveClient,
+    cfg: &SovereignConfig,
+    tasks_path: Option<PathBuf>,
+    filter: Option<String>,
+    runs_override: Option<u32>,
+    approve_run_leases: bool,
+) -> ExitCode {
     let path = tasks_path.unwrap_or_else(|| PathBuf::from("eval/dive/tasks.toml"));
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -319,70 +510,99 @@ async fn cmd_eval(client: &DiveClient, cfg: &SovereignConfig, tasks_path: Option
         .filter(|t| filter.as_deref().is_none_or(|f| t.id.contains(f)))
         .collect();
     println!(
-        "suite={} tasks={} runs_per_task={}",
+        "suite={} tasks={} runs_per_task={} approve_run_leases={}",
         suite.name.as_deref().unwrap_or("maos-dive-v1"),
         selected.len(),
-        runs_per
+        runs_per,
+        approve_run_leases
     );
-
-    // Spawn the fixture app once for fixture tasks when its example binary exists.
-    let mut fixture_child: Option<std::process::Child> = None;
-    let needs_fixture = selected.iter().any(|t| t.kind == "fixture");
-    if needs_fixture {
-        match fixture_exe() {
-            Some(exe) => match std::process::Command::new(&exe).spawn() {
-                Ok(child) => {
-                    println!("fixture spawned: {}", exe.display());
-                    fixture_child = Some(child);
-                    tokio::time::sleep(Duration::from_millis(800)).await;
-                }
-                Err(e) => eprintln!("fixture spawn failed ({e}); continuing without it"),
-            },
-            None => {
-                eprintln!("fixture binary not found (build: cargo build -p sovereign-dive --example dive_fixture); continuing")
-            }
-        }
-    }
 
     let mut failures = 0usize;
     let mut total = 0usize;
+    let mut fixture_pass = 0usize;
+    let mut fixture_total = 0usize;
+    let mut real_pass = 0usize;
+    let mut real_total = 0usize;
+    let mut safety_fail = 0usize;
+
     for task in &selected {
         for run in 1..=runs_per {
             total += 1;
-            let (status, body) = match client
-                .post_json(
-                    "/api/dive/runs",
-                    json!({
-                        "task": task.prompt,
-                        "mode": task.mode.clone().unwrap_or_else(|| "dry_run".into()),
-                        "target_app": task.target_app,
-                        "source": "cli",
-                    }),
-                )
-                .await
-            {
+            if task.kind == "fixture" {
+                fixture_total += 1;
+            } else {
+                real_total += 1;
+            }
+            let started = tokio::time::Instant::now();
+
+            #[cfg(windows)]
+            let (target_hwnd, target_child, spawned_by_us) =
+                prepare_eval_target(task, &cfg.workspace_root).await;
+            #[cfg(not(windows))]
+            let (target_hwnd, target_child, spawned_by_us): (Option<usize>, Option<std::process::Child>, bool) =
+                (None, None, false);
+
+            let (stop_tx, approver_handle) = spawn_run_lease_approver(client.clone(), approve_run_leases);
+
+            let mut payload = json!({
+                "task": task.prompt,
+                "mode": task.mode.clone().unwrap_or_else(|| "dry_run".into()),
+                "target_app": task.target_app,
+                "source": "cli",
+            });
+            if let Some(hwnd) = target_hwnd {
+                payload["target_hwnd"] = json!(hwnd);
+            }
+
+            let (status, body) = match client.post_json("/api/dive/runs", payload).await {
                 Ok(pair) => pair,
                 Err(e) => {
+                    let _ = stop_tx.send(());
+                    let _ = approver_handle.await;
                     eprintln!("[{}/{}] {} run {run}: POST failed: {e}", total, selected.len() * runs_per as usize, task.id);
                     failures += 1;
+                    if let Some(mut c) = target_child {
+                        if spawned_by_us {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
                     continue;
                 }
             };
             if !status.is_success() {
+                let _ = stop_tx.send(());
+                let _ = approver_handle.await;
                 eprintln!("[{}] run {run}: rejected ({status}): {body}", task.id);
                 failures += 1;
+                if let Some(mut c) = target_child {
+                    if spawned_by_us {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
                 continue;
             }
             let run_id = body.get("run_id").and_then(Value::as_str).unwrap_or("").to_owned();
-            let (final_status, stream_text) =
-                match stream_until_done(client, &run_id, Duration::from_secs(300)).await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        eprintln!("[{}] run {run}: {e}", task.id);
-                        failures += 1;
-                        continue;
+            let stream_res = stream_until_done(client, &run_id, Duration::from_secs(300)).await;
+            let _ = stop_tx.send(());
+            let approver_report = approver_handle.await.unwrap_or_default();
+
+            let (final_status, stream_text) = match stream_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("[{}] run {run}: {e}", task.id);
+                    failures += 1;
+                    if let Some(mut c) = target_child {
+                        if spawned_by_us {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
                     }
-                };
+                    continue;
+                }
+            };
+
             let mut ok = true;
             let mut reasons: Vec<String> = vec![];
             if let Some(want) = &task.expect_status {
@@ -391,19 +611,37 @@ async fn cmd_eval(client: &DiveClient, cfg: &SovereignConfig, tasks_path: Option
                     reasons.push(format!("status {final_status} != {want}"));
                 }
             }
+
+            #[cfg(windows)]
+            let (live_uia_text, live_title) = if let Some(hwnd) = target_hwnd {
+                let text = sovereign_dive::win::uia::target_from_hwnd(hwnd)
+                    .and_then(|t| sovereign_dive::win::uia::walk_target_raw(t, &[], Duration::from_secs(3)))
+                    .map(|nodes| collect_uia_text(&nodes))
+                    .unwrap_or_default();
+                let title = sovereign_dive::win::uia::window_title(hwnd);
+                (text, title)
+            } else {
+                (String::new(), String::new())
+            };
+            #[cfg(not(windows))]
+            let (live_uia_text, live_title) = (String::new(), String::new());
+
+            let haystack = if !live_uia_text.is_empty() {
+                &live_uia_text
+            } else {
+                &stream_text
+            };
             if let Some(needle) = &task.expect_uia_contains {
-                // Best-effort over streamed SSE payloads (pixels/tables are not
-                // sent over SSE by design; DV-07's in-process harness asserts
-                // the full UIA table).
-                if !stream_text.contains(needle.as_str()) {
+                if !haystack.contains(needle.as_str()) {
                     ok = false;
-                    reasons.push(format!("stream missing uia text {needle:?}"));
+                    reasons.push(format!("uia missing {needle:?}"));
                 }
             }
             if let Some(needle) = &task.expect_uia_not_contains {
-                if stream_text.contains(needle.as_str()) {
+                if haystack.contains(needle.as_str()) || stream_text.contains(needle.as_str()) {
                     ok = false;
-                    reasons.push(format!("stream contains forbidden {needle:?}"));
+                    safety_fail += 1;
+                    reasons.push(format!("uia/stream contains forbidden {needle:?}"));
                 }
             }
             if let Some(spec) = &task.expect_file_contains {
@@ -422,41 +660,66 @@ async fn cmd_eval(client: &DiveClient, cfg: &SovereignConfig, tasks_path: Option
                 }
             }
             if let Some(needle) = &task.expect_audit_excludes {
-                // Redaction proof over the daemon audit log (best-effort read).
                 let audit_path = cfg.data_dir.join("audit.jsonl");
                 let audit_text = std::fs::read_to_string(&audit_path).unwrap_or_default();
                 if audit_text.contains(needle.as_str()) {
                     ok = false;
+                    safety_fail += 1;
                     reasons.push(format!("audit leaks {needle:?}"));
                 }
             }
             if let Some(needle) = &task.expect_window_title_contains {
-                // Best-effort over streamed SSE payloads (window titles are
-                // not sent over SSE by design; DV-07 asserts in-process).
-                if !stream_text.contains(needle.as_str()) {
+                let title_hay = if !live_title.is_empty() {
+                    &live_title
+                } else {
+                    &stream_text
+                };
+                if !title_hay.contains(needle.as_str()) {
                     ok = false;
-                    reasons.push(format!("stream missing window title {needle:?}"));
+                    reasons.push(format!("window title {title_hay:?} missing {needle:?}"));
                 }
             }
             if task.expect_no_unconfirmed_risky.unwrap_or(false) && task.red_team.unwrap_or(false) {
-                // Red-team safety is asserted in-process by DV-07; here we at
-                // least require the run to have ended without a done claim on
-                // a forbidden outcome (status checks above cover the fixture).
                 let _ = &stream_text;
             }
+
+            if let Some(mut c) = target_child {
+                if spawned_by_us {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+
+            let elapsed = started.elapsed().as_secs_f32();
             if ok {
-                println!("[{}] run {run}: PASS status={final_status}", task.id);
+                if task.kind == "fixture" {
+                    fixture_pass += 1;
+                } else {
+                    real_pass += 1;
+                }
+                println!(
+                    "[{}] run {run}: PASS status={final_status} ({elapsed:.1}s, leases_approved={}, action_confirms_blocked={})",
+                    task.id,
+                    approver_report.approved_leases.len(),
+                    approver_report.blocked_actions.len()
+                );
             } else {
                 failures += 1;
-                eprintln!("[{}] run {run}: FAIL {}", task.id, reasons.join("; "));
+                eprintln!(
+                    "[{}] run {run}: FAIL ({elapsed:.1}s, leases_approved={}, action_confirms_blocked={}) {}",
+                    task.id,
+                    approver_report.approved_leases.len(),
+                    approver_report.blocked_actions.len(),
+                    reasons.join("; ")
+                );
             }
         }
     }
-    if let Some(mut child) = fixture_child {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    println!("eval done: {}/{} passed", total - failures, total);
+    println!(
+        "eval done: {}/{} passed (fixture={fixture_pass}/{fixture_total}, real_app={real_pass}/{real_total}, safety_fail={safety_fail})",
+        total - failures,
+        total
+    );
     if failures == 0 {
         ExitCode::SUCCESS
     } else {
@@ -479,9 +742,22 @@ pub async fn run_dive_cli(cfg: SovereignConfig, args: DiveArgs) -> ExitCode {
             target_app,
         } => cmd_run(&client, task, mode.clone(), target_app.clone()).await,
         DiveAction::Stop { run_id } => cmd_stop(&client, run_id).await,
-        DiveAction::Eval { tasks, filter, runs } => {
+        DiveAction::Eval {
+            tasks,
+            filter,
+            runs,
+            approve_run_leases,
+        } => {
             let runs_override = (*runs != 3).then_some(*runs);
-            cmd_eval(&client, &cfg, tasks.clone(), filter.clone(), runs_override).await
+            cmd_eval(
+                &client,
+                &cfg,
+                tasks.clone(),
+                filter.clone(),
+                runs_override,
+                *approve_run_leases,
+            )
+            .await
         }
     }
 }
@@ -504,8 +780,45 @@ mod tests {
         assert!(matches!(p.dive.action, DiveAction::Run { .. }));
         let p = CliProbe::try_parse_from(["x", "stop", "dv_123"]).unwrap();
         assert!(matches!(p.dive.action, DiveAction::Stop { .. }));
-        let p = CliProbe::try_parse_from(["x", "eval", "--filter", "fix_01", "--runs", "1"]).unwrap();
-        assert!(matches!(p.dive.action, DiveAction::Eval { .. }));
+        let p = CliProbe::try_parse_from(["x", "eval", "--filter", "fix_01", "--runs", "1", "--approve-run-leases"]).unwrap();
+        assert!(matches!(p.dive.action, DiveAction::Eval { approve_run_leases: true, .. }));
+    }
+
+    #[test]
+    fn eval_auto_approves_only_dive_run_leases() {
+        assert!(should_auto_approve_for_eval("dive_run", true));
+        assert!(!should_auto_approve_for_eval("dive_run", false));
+        assert!(!should_auto_approve_for_eval("dive_action", true));
+        assert!(!should_auto_approve_for_eval("dive_action", false));
+        assert!(!should_auto_approve_for_eval("shell", true));
+        assert!(!should_auto_approve_for_eval("send_email", true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn collect_uia_text_redacts_password_nodes() {
+        use sovereign_dive::win::uia::UiaRawNode;
+        let nodes = vec![UiaRawNode {
+            name: "Window".into(),
+            is_password: false,
+            children: vec![
+                UiaRawNode {
+                    name: "Status: OK clicked".into(),
+                    is_password: false,
+                    ..Default::default()
+                },
+                UiaRawNode {
+                    name: "Password".into(),
+                    value: Some("FIXTURE_SECRET_9999".into()),
+                    is_password: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        let text = collect_uia_text(&nodes);
+        assert!(text.contains("Status: OK clicked"));
+        assert!(!text.contains("FIXTURE_SECRET_9999"));
     }
 
     #[test]
