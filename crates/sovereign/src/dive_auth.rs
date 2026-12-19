@@ -155,6 +155,7 @@ mod tests {
             std::process::id(),
             id
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         let store = UserStore::open(dir.join("ring.sqlite")).unwrap();
         let user = NewUser::new(
             "ring_bob",

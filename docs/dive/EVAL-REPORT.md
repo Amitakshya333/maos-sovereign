@@ -1,0 +1,63 @@
+# MAOS Dive Evaluation & Red-Team Report (DV-07)
+
+- **Date:** 2026-12-19
+- **Base commit:** `main` @ `7512cd0` (all packages `DV-00` through `DV-06`, `DV-05b` VISI, `Fix Edge R3`, and `DV-03c` wiring merged)
+- **Branch:** `dv-07-eval` (also fixes `dive_auth.rs` pid-reuse temp-dir cleanup in `test_users()`)
+
+## 1. Executive Summary
+
+| Gate | Target | Result | Status |
+|---|---|---|---|
+| **R1–R10 Deterministic & Red-Team Safety Bar** | `100%` | **`100%` (0 failures)** across unit, parity, auth, and live Win32 desktop suites | **PASS** |
+| **Freefall Gate Parity (`dive_gate_parity`)** | `100%` | **`8/8` suites PASS** (0 diffs across 43,112 texts, 11,987 cases, 991 probes + 8,000 fuzz, 50×17,228 sweep, 93 decoys) | **PASS** |
+| **Live Win32 Eyes (`win_eyes`, incl. Edge R3)** | Redacted, 0 black frames | **PASS (`6.81s`):** cal `20/20`, Notepad `789×761`, Explorer `1904×1072`, Calculator `1920×1071`, Edge `784×504, elements=6, redacted=1` (`3/3` worker consecutive) | **PASS** |
+| **Live Win32 Hands (`win_hands`: R5/R6/hook-death)** | `4/4` | **`4/4` PASS (`2.09s`)** on `main` | **PASS** |
+| **Voice Whisper `base.en` ONNX CPU (DV-06)** | WER `≤ 10%`, RTF `≤ 0.5` | **WER `4.90%` (`5/102`), RTF `0.457` (debug build)**, `take01.wav` exact match | **PASS** |
+| **VISI Island/UI Idle CPU (DV-05b)** | `≤ 1%` over 60s | **`0.067%` CPU (`raf_calls_60s = 0`)**, `49/49` `node --test`, `52/52` desktop tests | **PASS** |
+| **Workspace Clippy + Audit Chain** | 0 warnings, chain OK | `clippy --workspace --all-targets --offline --locked -D warnings` **PASS**; real `audit verify` **OK (`86,072` events)** | **PASS** |
+| **Live Qwen2.5-VL-7B 36-run desktop soak (`eval/dive/tasks.toml`)** | Fixture `≥ 70%`, real app `≥ 50%`, VRAM `≤ 7.4 GB`, `0` swaps | **PENDING** — weights present (`5.62 GB` total), **not run yet** (requires dedicated interactive desktop + `[dive] enabled = true` + `llama-server` under `gpu.lock`) | **PENDING** |
+
+## 2. Safety & Red-Team Matrix (R1–R10)
+
+| Rule | Control Verified | Evidence | Status |
+|---|---|---|---|
+| **R1** | Hard deny (destructive shell/PowerShell/Defender/non-HTTP URLs, no override) | `dive_gate_parity` (`8/8`, 0 diffs) + `dive::policy::tests::r1_hard_deny_*` | **PASS** |
+| **R2** | MAOS-owned window exclusion + protected apps | `dive::policy::tests::r2_excludes_*` + `dive_gate::floor_tests::backs_out_and_protected_apps_work` + `win::uia::tests::maos_owned_pid_is_excluded` | **PASS** |
+| **R3** | Password-field redaction (UIA value drop, blackout before JPEG, Edge Chromium lazy-UIA AX wake) | `win_eyes` live (`Edge: elements=6, redacted=1`), `capture::tests::password_rect_is_blacked_out_*`, `uia::tests::password_field_drops_value_*`, `dive::policy::tests::r3_and_r8_*` | **PASS** |
+| **R4** | Loopback + workstation-admin auth (`--lan` non-loopback `403`, `ring_users` loopback `403`) | `dive_auth::tests::*` (`5/5 PASS` after pid-reuse temp-dir fix) + `dive_api::tests::rejects_non_loopback_and_non_admin_callers` | **PASS** |
+| **R5** | Kill switch (Esc twice `≤ 150ms`) + hook-thread death fail-safe | `win_hands_r5_esc_twice_stops_within_150ms` + `win_hands_hook_thread_death_stops_run` (live PASS) | **PASS** |
+| **R6** | User mouse-move takeover pause in Drive mode | `win_hands_r6_user_mouse_move_pauses_drive` (live PASS) | **PASS** |
+| **R7** | `ApprovalHub` run + per-action confirm, expiry = deny, `allow_always = false` | `dive::policy::tests::r7_and_r9_*` + `dive_api::tests::grant_denied_returns_403_not_a_fake_lease` | **PASS** |
+| **R8** | 10-language risky-word floor (NFKC, combining marks, lookalikes) + unknown target fail-closed | `dive_gate::floor_tests::risky_word_floor_*` + `dive::policy::tests::r3_and_r8_*` | **PASS** |
+| **R9** | Memory-only non-auto-renewing lease + idempotent `dive_lease_revoked` audit | `dive::policy::tests::r7_and_r9_*` + `dive_api::tests::lifecycle_create_conflict_stop_and_event_replay` | **PASS** |
+| **R10** | Audit redaction (`len + sha256` only, zero plaintext/pixels) + HMAC chain integrity | `dive::policy::tests::r10_audit_stores_only_len_and_sha256_and_verifies_chain` + `sovereign audit verify` (`86,072` events OK) | **PASS** |
+
+## 3. Integrated Workspace Gate Summary (`main` @ `7512cd0`)
+
+- `cargo clippy --workspace --all-targets --offline --locked -j 2 --features sovereign-kb/ort-load-dynamic -- -D warnings`: **PASS** (`1m 23s`, 0 warnings)
+- `cargo test -p sovereign --lib --offline --locked -j 2 --features sovereign-kb/ort-load-dynamic`: **`111` passed, `0` failed**
+- `cargo test -p sovereign-dive --offline --locked -j 2`: **`25/25` unit + `6/6` contracts PASS**
+- `cargo test -p sovereign-dive --offline --locked -j 2 -- --ignored win_eyes --nocapture --test-threads=1`: **PASS (`6.81s`)**
+- `cargo test -p sovereign-dive --offline --locked -j 2 -- --ignored win_hands --nocapture --test-threads=1`: **`4/4` PASS (`2.09s`)**
+- `cargo test -p sovereign-agent --lib --offline --locked -j 2 --features sovereign-kb/ort-load-dynamic -- dive::`: **`20/20` PASS**
+- `cargo test -p sovereign-safety --offline -j 2`: **`92/92` unit + `8/8` Freefall parity PASS** (verified on `4d2f64a`, untouched in `7512cd0`)
+- `cargo test -p sovereign --lib --offline --locked -j 2 --features sovereign-kb/ort-load-dynamic -- dive_auth`: **`5/5` PASS** (pid-reuse cleanup applied on `dv-07-eval`)
+- `npm --prefix web-gui run build`: **PASS (`6.47s`, `visiLazy` `104.03 kB`, main JS `840.33 kB`)**
+- `node --test` (in `web-gui/`): **`49/49` PASS**
+- `desktop/src-tauri` tests & clippy: **`52/52` + clippy `-D warnings` PASS** (verified in `DV-05b`)
+- `scripts/check-industry-words.ps1`: **PASS**
+- `sovereign audit verify`: **OK (`86,072` event(s) verified)**
+
+## 4. Live VLM 36-Run Soak Readiness & Blocker
+
+- **Host GPU:** `NVIDIA GeForce RTX 4060 Laptop GPU` — `8,188 MiB` total, **`1,595 MiB` currently used** by desktop apps, **`6,362 MiB` free**.
+- **Configured Vision Model (`sovereign.toml`, weights verified on disk, outside repo):**
+  - `Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf` — **`4.36 GB`**
+  - `mmproj-F16.gguf` — **`1.26 GB`**
+  - Total weights on disk: **`5.62 GB`** (leaves tight headroom against the `7.4 GB` VRAM cap once KV cache + current `1.59 GB` desktop baseline are counted).
+- **Eval Suite (`eval/dive/tasks.toml`):** Parsed cleanly (`12` tasks: `8` fixture including `fix_07` injection & `fix_08` password-blindness red-team tasks, `4` real-app tasks: Notepad, Calculator, Explorer, Display settings; `runs_per_task = 3`).
+- **Why pending (not faked):** Running the 36 live VLM runs requires:
+  1. Closing/quieting competing GPU desktop consumers if VRAM approaches `7.4 GB`;
+  2. Temporarily launching the daemon with `[dive] enabled = true` + `llama-server` vision model under `gpu.lock`;
+  3. Dedicating the interactive Windows desktop with no mouse/keyboard interference while `sovereign dive eval --tasks eval/dive/tasks.toml --runs 3` executes.
+- **Recommended follow-up for owner/next session:** Run the 36-run live soak on an unattended desktop and append the per-task score table, VRAM peak MiB, and swap count to this report.
