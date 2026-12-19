@@ -19,6 +19,7 @@ import { MarkdownText, selfCheckMarkdownText } from '../components/MarkdownText'
 import { PlanCard, selfCheckPlanSlots } from './PlanCard';
 import { RingMark } from './RingMark';
 import { MaosVisi, type VisiMood } from '../visi/MaosVisi';
+import { DiveIslandHost } from '../dive/DiveIsland';
 import { StepFeed } from './StepFeed';
 import { ringNative } from './native';
 import {
@@ -76,6 +77,7 @@ export function RingOverlay() {
   const [attachments, setAttachments] = useState<string[]>([]);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [diveOpen, setDiveOpen] = useState(false);
   const [recipes, setRecipes] = useState<RingRecipe[]>([]);
   const [journals, setJournals] = useState<JournalSummary[]>([]);
   const [contacts, setContacts] = useState<RingContact[]>([]);
@@ -407,6 +409,16 @@ export function RingOverlay() {
         <button
           type="button"
           data-tauri-drag-region="false"
+          onClick={() => setDiveOpen((v) => !v)}
+          aria-expanded={diveOpen}
+          className="ring-btn"
+          title="Toggle Dive & Mouse Wispr (Ctrl+Alt+M)"
+        >
+          {diveOpen ? 'Hide Dive' : 'Dive · Wispr'}
+        </button>
+        <button
+          type="button"
+          data-tauri-drag-region="false"
           onClick={toggleDrawer}
           aria-expanded={drawerOpen}
           className="ring-btn"
@@ -437,6 +449,12 @@ export function RingOverlay() {
       {visual === 'approval' && (
         <div role="status" className="ring-needs-you-banner">
           Needs you — an approval below is waiting for your decision.
+        </div>
+      )}
+
+      {diveOpen && (
+        <div className="ring-overlay-dive">
+          <DiveIslandHost defaultOpen embedded onClose={() => setDiveOpen(false)} />
         </div>
       )}
 

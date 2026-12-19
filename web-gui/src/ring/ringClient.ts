@@ -285,6 +285,18 @@ export async function deleteProfile(id: number): Promise<{ deleted: boolean }> {
   return apiJson(`/api/ring/profile/${id}`, { method: 'DELETE' });
 }
 
+export interface ArtifactItem {
+  id: string;
+  kind: string;
+  path: string;
+  sha256?: string;
+}
+
+export async function listArtifacts(): Promise<ArtifactItem[]> {
+  const data = await apiJson<{ artifacts?: ArtifactItem[] }>('/api/artifacts');
+  return Array.isArray(data.artifacts) ? data.artifacts : [];
+}
+
 export async function fetchArtifactTextPreview(
   id: string,
   maxChars = 12000,

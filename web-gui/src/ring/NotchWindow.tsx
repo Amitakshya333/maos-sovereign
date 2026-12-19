@@ -65,6 +65,7 @@ import {
   decideRingApproval,
   getRun,
   getVaultTree,
+  listArtifacts,
   listInbox,
   listLibraryFiles,
   listRoutines,
@@ -379,6 +380,7 @@ export const NotchWindow: React.FC = () => {
   const [routines, setRoutines] = useState<RoutineRow[]>([]);
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRef[]>([]);
   const [recentFiles, setRecentFiles] = useState<RecentFileRef[]>([]);
+  const [hubArtifacts, setHubArtifacts] = useState<ArtifactSummary[]>([]);
   const [pausedRoutineIds, setPausedRoutineIds] = useState<string[]>(readPausedRoutineIds);
 
   const [cmdQuery, setCmdQuery] = useState('');
@@ -692,6 +694,14 @@ export const NotchWindow: React.FC = () => {
         if (!cancelled) {
           setRecentFiles(files.slice(0, 10).map((f) => ({ path: f.vpath, name: f.name })));
         }
+      }),
+      listArtifacts().then((items) => {
+        if (cancelled) return;
+        const mapped = items.slice(-6).reverse().map((a) => {
+          const base = a.path.split(/[\\/]/).pop() || a.id;
+          return { id: a.id, name: base };
+        });
+        setHubArtifacts(mapped);
       }),
       fetchStatus().then((st) => {
         if (!cancelled) setStatus(st);
@@ -2431,6 +2441,30 @@ export const NotchWindow: React.FC = () => {
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+              )}
+
+              {/* 4b. Draggable Artifacts (.docx / deliverables) */}
+              {!cmdQuery.trim() && hubArtifacts.length > 0 && (
+                <div className="island-section" data-testid="notch-section-artifacts">
+                  <div className="island-section-title">Artifacts (drag out)</div>
+                  <div className="island-chips-row">
+                    {hubArtifacts.map((art) => (
+                      <span
+                        key={art.id}
+                        className="notch-chip"
+                        draggable
+                        onDragStart={(e) => startArtifactDragOut(e, art)}
+                        onDragEnd={() => {
+                          draggingArtifactOutRef.current = false;
+                        }}
+                        title={`Drag ${art.name} to Desktop or another app`}
+                        data-testid="notch-hub-artifact-chip"
+                      >
+                        {art.name}
+                      </span>
+                    ))}
                   </div>
                 </div>
               )}
