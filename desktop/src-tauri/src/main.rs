@@ -622,6 +622,8 @@ const NOTCH_DEFAULT_CORNER_RADIUS: f64 = 16.0;
 const NOTCH_TOP_MARGIN: f64 = 8.0;
 const NOTCH_FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_COMPOSER_HOTKEY: &str = "Ctrl+Alt+Space";
+/// Dive hold-to-talk (CONTRACTS [dive].hotkey default; config wiring in DV-02).
+const DEFAULT_DIVE_HOTKEY: &str = "Ctrl+Alt+M";
 const COMPOSER_HOTKEY_ENV: &str = "MAOS_NOTCH_HOTKEY";
 const COMPOSER_HOTKEY_ALT_ENV: &str = "MAOS_COMPOSER_HOTKEY";
 
@@ -1205,6 +1207,7 @@ fn composer_hotkey_with_override(config_hotkey: &str, env: Option<String>) -> St
 struct HotkeyBindings {
     ring: Option<Shortcut>,
     composer: Option<Shortcut>,
+    dive: Option<Shortcut>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1276,6 +1279,34 @@ fn focus_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+fn register_dive_hotkey(
+    app: &tauri::AppHandle,
+    shortcut_str: &str,
+    ring_shortcut: Option<Shortcut>,
+    composer_shortcut: Option<Shortcut>,
+) -> Option<Shortcut> {
+    let shortcut = match ring_hotkey_or_tray(shortcut_str) {
+        Ok(s) => s,
+        Err(HotkeyFallback::TrayOnly { reason }) => {
+            eprintln!("[dive] warning: voice hotkey parse failed: {reason}");
+            return None;
+        }
+    };
+    if ring_shortcut == Some(shortcut) || composer_shortcut == Some(shortcut) {
+        eprintln!(
+            "[dive] warning: voice hotkey '{shortcut_str}' matches another hotkey; skipping duplicate registration"
+        );
+        return None;
+    }
+    if let Err(e) = app.global_shortcut().register(shortcut) {
+        eprintln!("[dive] warning: voice hotkey '{shortcut_str}' failed: {e}");
+        None
+    } else {
+        eprintln!("[dive] voice hotkey registered: {shortcut_str}");
+        Some(shortcut)
     }
 }
 
@@ -2570,11 +2601,24 @@ fn main() {
             .plugin(
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(|app, shortcut, event| {
+                        let bindings = app
+                            .try_state::<Mutex<HotkeyBindings>>()
+                            .and_then(|m| m.lock().ok().map(|b| (b.ring, b.composer, b.dive)));
+                        if let Some((_, _, Some(dive))) = bindings {
+                            if *shortcut == dive {
+                                let payload = match event.state {
+                                    ShortcutState::Pressed => "pressed",
+                                    ShortcutState::Released => "released",
+                                };
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.emit("dive-voice-hotkey", payload);
+                                }
+                                return;
+                            }
+                        }
                         if event.state == ShortcutState::Pressed {
-                            let dispatch = app
-                                .try_state::<Mutex<HotkeyBindings>>()
-                                .and_then(|m| m.lock().ok().map(|b| (b.ring, b.composer)))
-                                .map(|(r, c)| {
+                            let dispatch = bindings
+                                .map(|(r, c, _)| {
                                     classify_hotkey_action(shortcut, r.as_ref(), c.as_ref())
                                 })
                                 .unwrap_or(HotkeyDispatch::ToggleRing);
@@ -2689,10 +2733,17 @@ fn main() {
                             &composer_hotkey_string(&ring.composer_hotkey),
                             ring_shortcut,
                         );
+                        let dive_shortcut = register_dive_hotkey(
+                            app.app_handle(),
+                            DEFAULT_DIVE_HOTKEY,
+                            ring_shortcut,
+                            composer_shortcut,
+                        );
                         if let Some(bindings) = app.try_state::<Mutex<HotkeyBindings>>() {
                             if let Ok(mut guard) = bindings.lock() {
                                 guard.ring = ring_shortcut;
                                 guard.composer = composer_shortcut;
+                                guard.dive = dive_shortcut;
                             }
                         }
                     }
