@@ -31,20 +31,168 @@
   box-shadow: none;
 }
 
+/* Sit cleanly above the bottom composer line so the pill never overlaps Send. */
+.dv-root-pill {
+  bottom: calc(var(--space-32) + var(--space-24) + var(--space-12));
+}
+
+@keyframes dvPillGreet {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.92);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.03);
+  }
+  32% {
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dvPillHalo {
+  0%,
+  100% {
+    box-shadow: var(--shadow-float), 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+  30% {
+    box-shadow: var(--shadow-float), 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  65% {
+    box-shadow: var(--shadow-float), 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+}
+
 .dv-pill {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: var(--space-8);
-  padding: var(--space-6) var(--space-12);
+  gap: 0;
+  padding: 5px 8px 5px 6px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-bright);
-  background: var(--surface-raised);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--surface-raised) 92%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: var(--text);
   font-size: var(--text-sm);
   font-weight: 600;
   box-shadow: var(--shadow-float);
   cursor: pointer;
+  transition:
+    transform var(--dur-state) var(--ease-standard),
+    border-color var(--dur-state) var(--ease-standard),
+    box-shadow var(--dur-state) var(--ease-standard),
+    padding var(--dur-chunk) var(--ease-standard);
+}
+
+.dv-pill-intro {
+  animation:
+    dvPillGreet 650ms var(--ease-standard) 1 both,
+    dvPillHalo 2.6s ease-out 2;
+}
+
+.dv-pill:hover {
+  transform: translateY(-2px) scale(1.02);
+  border-color: var(--accent);
+  box-shadow:
+    var(--shadow-float),
+    0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.dv-pill:active {
+  transform: translateY(0) scale(0.98);
+}
+
+.dv-pill:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.dv-pill-orb {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent) 22%, transparent) 0%,
+    transparent 74%
+  );
+  flex: none;
+}
+
+.dv-pill-fallback {
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+}
+
+.dv-pill-meta {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.1;
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  margin-left: 0;
+  transition:
+    max-width 280ms var(--ease-standard),
+    opacity 220ms ease,
+    margin-left 280ms var(--ease-standard);
+}
+
+.dv-pill-meta.is-open {
+  max-width: 120px;
+  opacity: 1;
+  margin-left: var(--space-8);
+}
+
+.dv-pill-name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dv-pill-hint {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.dv-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  margin-left: var(--space-6);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+  flex: none;
+}
+
+:root[data-visi-paused='true'] .dv-pill-intro {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dv-pill,
+  .dv-pill-meta {
+    transition: none;
+  }
+  .dv-pill-intro {
+    animation: none;
+  }
+  .dv-pill:hover,
+  .dv-pill:active {
+    transform: none;
+  }
 }
 
 .dv-card {
