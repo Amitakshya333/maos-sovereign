@@ -25,6 +25,7 @@ import {
 } from '../components/commandPaletteData';
 import type { BotPersona, DaemonStatus, NetmonSnapshot } from '../types';
 import { useNotchPrefs } from './displayPrefs';
+import { MaosVisi } from '../visi/MaosVisi';
 import {
   APPROVAL_TIMEOUT_MS,
   DONE_AUTO_COLLAPSE_MS,
@@ -1591,7 +1592,13 @@ export const NotchWindow: React.FC = () => {
             onClick={() => setHubOpen(true)}
           >
             <span className="island-leading">
-              <span className="notch-mark" aria-hidden="true">◆</span>
+              <MaosVisi
+                mood={pending ? 'needsYou' : 'idle'}
+                framing="face"
+                label="Sovereign"
+                style={{ width: 20, height: 20 }}
+                fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
+              />
               {pending && <span className="notch-needs" aria-label="Approval waiting">1</span>}
             </span>
             <span className="island-trailing">
@@ -1632,7 +1639,13 @@ export const NotchWindow: React.FC = () => {
           >
             <span className="island-leading">
               <span className={`island-avatar${isStreaming ? ' island-avatar-orbit' : ''}`} aria-hidden="true">
-                {initialsForName(activeRun.coworkerName ?? 'Ring')}
+                <MaosVisi
+                  mood="working"
+                  framing="face"
+                  label=""
+                  style={{ width: 20, height: 20 }}
+                  fallback={initialsForName(activeRun.coworkerName ?? 'Ring')}
+                />
               </span>
               <span className="island-label">{activeRun.stepLabel || activeRun.coworkerName || 'Working…'}</span>
             </span>
@@ -1675,7 +1688,13 @@ export const NotchWindow: React.FC = () => {
             <span className="island-leading">
               <span className="island-avatar-stack" aria-hidden="true">
                 <span className={`island-avatar${isStreaming ? ' island-avatar-orbit' : ''}`}>
-                  {initialsForName(activeRun.coworkerName ?? 'R1')}
+                  <MaosVisi
+                    mood="working"
+                    framing="face"
+                    label=""
+                    style={{ width: 20, height: 20 }}
+                    fallback={initialsForName(activeRun.coworkerName ?? 'R1')}
+                  />
                 </span>
                 {secondaryRun && (
                   <span className="island-avatar">{initialsForName(secondaryRun.coworkerName ?? 'R2')}</span>
@@ -1714,7 +1733,13 @@ export const NotchWindow: React.FC = () => {
           >
             <span className="island-leading">
               <span className="island-avatar" aria-hidden="true">
-                {initialsForName(pending.coworkerName ?? 'R')}
+                <MaosVisi
+                  mood="needsYou"
+                  framing="face"
+                  label=""
+                  style={{ width: 20, height: 20 }}
+                  fallback={initialsForName(pending.coworkerName ?? 'R')}
+                />
               </span>
               <span className="island-label">{pending.summary}</span>
             </span>
@@ -1747,6 +1772,13 @@ export const NotchWindow: React.FC = () => {
             tabIndex={-1}
           >
             <div className="notch-approval-head">
+              <MaosVisi
+                mood="needsYou"
+                framing="face"
+                label="Sovereign"
+                style={{ width: 28, height: 28 }}
+                fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
+              />
               <strong>
                 {strictEmail ? 'Send email — leaves this computer' : `Approve · ${pending.tool.replace(/_/g, ' ')}`}
               </strong>
@@ -1892,7 +1924,13 @@ export const NotchWindow: React.FC = () => {
         {resolved.visual === 'done' && lastResult && (
           <div className="island-row" role="status" data-testid="notch-done">
             <span className="island-leading">
-              <span className="notch-dot notch-dot--green" aria-hidden="true" />
+              <MaosVisi
+                mood="done"
+                framing="face"
+                label=""
+                style={{ width: 20, height: 20 }}
+                fallback={<span className="notch-dot notch-dot--green" aria-hidden="true" />}
+              />
               <span className="island-label">{stripMarkdownOneLine(lastResult.text, 64)}</span>
             </span>
             <span className="island-trailing">

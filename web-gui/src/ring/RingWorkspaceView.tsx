@@ -36,6 +36,7 @@ import {
   CoworkerAvatar,
 } from './CoworkerAvatar';
 import { CUSTOM_COWORKERS_KEY, type StoredCustomCoworker } from './CreateCoworkerView';
+import { MaosVisi } from '../visi/MaosVisi';
 import {
   buildCoworkerRoster,
   buildPlainActivitySteps,
@@ -2265,12 +2266,20 @@ export function RingWorkspaceView() {
           {/* D7 New Chat Empty State */}
           {!hasCurrentTurn && priorTurns.length === 0 && (
             <div className="cw-empty-greeting" data-testid="cw-empty-greeting">
-              <CoworkerAvatar
-                name={activeCoworker.name}
-                initials={activeCoworker.avatar}
-                color={activeCoworker.avatarColor}
-                glyph={activeCoworker.avatarGlyph}
-                size={96}
+              <MaosVisi
+                mood="idle"
+                framing="bust"
+                label={`${activeCoworker.name} is ready`}
+                style={{ width: 96, height: 96 }}
+                fallback={
+                  <CoworkerAvatar
+                    name={activeCoworker.name}
+                    initials={activeCoworker.avatar}
+                    color={activeCoworker.avatarColor}
+                    glyph={activeCoworker.avatarGlyph}
+                    size={96}
+                  />
+                }
               />
               <h2 className="cw-greeting-name">{activeCoworker.name} is ready.</h2>
               <p className="cw-greeting-text">Ask, then watch it work.</p>

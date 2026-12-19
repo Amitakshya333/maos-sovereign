@@ -18,6 +18,7 @@ import { DelegationTree } from './DelegationTree';
 import { MarkdownText, selfCheckMarkdownText } from '../components/MarkdownText';
 import { PlanCard, selfCheckPlanSlots } from './PlanCard';
 import { RingMark } from './RingMark';
+import { MaosVisi, type VisiMood } from '../visi/MaosVisi';
 import { StepFeed } from './StepFeed';
 import { ringNative } from './native';
 import {
@@ -36,6 +37,19 @@ import './ring.css';
 const EXPAND_KEY = 'maos:ring:expand-run';
 
 let selfChecked = false;
+
+const RING_MOOD: Record<RingVisualState, VisiMood> = {
+  idle: 'idle',
+  thinking: 'thinking',
+  plan: 'thinking',
+  running: 'working',
+  approval: 'needsYou',
+  done: 'done',
+  partial: 'failed',
+  error: 'failed',
+  interrupted: 'failed',
+  disabled: 'idle',
+};
 
 const STATUS_WORD: Record<RingVisualState, string> = {
   idle: 'Idle',
@@ -364,7 +378,13 @@ export function RingOverlay() {
             <circle cx="7.5" cy="13" r="1.25" />
           </svg>
         </span>
-        <RingMark state={visual} size={32} />
+        <MaosVisi
+          mood={RING_MOOD[visual]}
+          framing="face"
+          label={`Ring: ${STATUS_WORD[visual]}`}
+          style={{ width: 32, height: 32 }}
+          fallback={<RingMark state={visual} size={32} />}
+        />
         <div className="ring-title-block">
           <div className="ring-title">Ring{elapsed && active ? ` · ${elapsed}` : ''}</div>
           <div className="ring-subtitle">local · 0 external</div>
