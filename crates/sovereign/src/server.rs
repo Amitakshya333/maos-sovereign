@@ -67,6 +67,7 @@ pub struct AppState {
     pub brief_cache: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub code_sessions: Arc<crate::code_api::CodeSessionStore>,
     pub chat_sessions: Arc<ChatSessionStore>,
+    pub dive: Arc<crate::dive_api::DiveRuntime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -751,6 +752,13 @@ pub fn build_app_state(
         .artifacts_dir()
         .parent()
         .map(|data_dir| data_dir.join("chat_sessions.json"));
+    let dive = Arc::new(crate::dive_api::DiveRuntime::build(
+        &config.dive,
+        &config.voice,
+        services.gpu.clone(),
+        services.approvals.clone(),
+        Some(Arc::new(services.audit.log())),
+    ));
     AppState {
         config: Arc::new(config),
         token,
@@ -782,6 +790,7 @@ pub fn build_app_state(
         brief_cache: Arc::new(Mutex::new(HashMap::new())),
         code_sessions: Arc::new(crate::code_api::CodeSessionStore::default()),
         chat_sessions: Arc::new(ChatSessionStore::open_or_memory(chat_persist_path)),
+        dive,
     }
 }
 
@@ -814,6 +823,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::ring_api::coworker_router(state.clone()))
         .merge(crate::vault_api::router())
         .merge(crate::code_api::router())
+        .merge(crate::dive_api::router(state.clone()))
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 

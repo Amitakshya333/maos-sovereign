@@ -144,6 +144,7 @@ pub struct SovereignConfig {
     pub vault: VaultConfig,
     pub code: CodeConfig,
     pub voice: VoiceConfig,
+    pub dive: DiveConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +176,63 @@ impl Default for VoiceConfig {
             tokenizer_sha256: None,
             sample_rate: 16_000,
             threads: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiveConfig {
+    /// Dive is off by default (`[dive].enabled = false`).
+    pub enabled: bool,
+    /// `"dry_run" | "background" | "drive"` (first-run default `dry_run`).
+    pub default_mode: String,
+    /// Memory-only lease TTL seconds, clamped to `60..=1800`.
+    pub lease_secs: u64,
+    /// Per-action confirm card countdown; expiry = deny (default `15`).
+    pub confirm_timeout_secs: u64,
+    pub max_turns: u32,
+    pub max_seconds: u64,
+    pub max_tokens: u32,
+    pub max_frame_edge: u32,
+    pub jpeg_quality: u8,
+    /// Case-insensitive executable names refused for Dive control.
+    pub protected_apps: Vec<String>,
+}
+
+impl Default for DiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_mode: "dry_run".to_owned(),
+            lease_secs: sovereign_agent::dive::policy::DEFAULT_LEASE_SECS,
+            confirm_timeout_secs: sovereign_agent::dive::policy::DEFAULT_CONFIRM_TIMEOUT_SECS,
+            max_turns: 8,
+            max_seconds: 180,
+            max_tokens: 300,
+            max_frame_edge: 1280,
+            jpeg_quality: 75,
+            protected_apps: sovereign_agent::dive::policy::DEFAULT_PROTECTED_APPS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl DiveConfig {
+    /// Convert to the policy crate's `DivePolicyConfig` (single source for
+    /// lease/confirm/protected defaults lives in `sovereign-agent` policy.rs).
+    pub fn to_policy_config(&self) -> sovereign_agent::dive::policy::DivePolicyConfig {
+        sovereign_agent::dive::policy::DivePolicyConfig {
+            enabled: self.enabled,
+            lease_secs: self.lease_secs,
+            confirm_timeout: std::time::Duration::from_secs(self.confirm_timeout_secs),
+            run_approval_timeout: std::time::Duration::from_secs(
+                sovereign_agent::dive::policy::DEFAULT_RUN_APPROVAL_TIMEOUT_SECS,
+            ),
+            protected_apps: self.protected_apps.clone(),
+            excluded_pids: vec![std::process::id()],
+            platform: sovereign_safety::dive_gate::DivePlatform::Windows,
         }
     }
 }
@@ -285,6 +343,22 @@ struct RawConfig {
     code: RawCode,
     #[serde(default)]
     voice: RawVoice,
+    #[serde(default)]
+    dive: RawDive,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawDive {
+    enabled: Option<bool>,
+    default_mode: Option<String>,
+    lease_secs: Option<u64>,
+    confirm_timeout_secs: Option<u64>,
+    max_turns: Option<u32>,
+    max_seconds: Option<u64>,
+    max_tokens: Option<u32>,
+    max_frame_edge: Option<u32>,
+    jpeg_quality: Option<u32>,
+    protected_apps: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -565,6 +639,60 @@ fn parse_voice_config(raw: &RawVoice, base_dir: &Path) -> Result<VoiceConfig> {
         tokenizer_sha256,
         sample_rate,
         threads,
+    })
+}
+
+/// Parse the `[dive]` section (`docs/dive/CONTRACTS.md` §5).
+fn parse_dive_config(raw: &RawDive) -> Result<DiveConfig> {
+    let d = DiveConfig::default();
+    let enabled = raw.enabled.unwrap_or(d.enabled);
+    let default_mode = raw
+        .default_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&d.default_mode)
+        .to_ascii_lowercase();
+    if !matches!(default_mode.as_str(), "dry_run" | "background" | "drive") {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid [dive].default_mode '{default_mode}': expected 'dry_run', 'background' or 'drive'"
+        )));
+    }
+    let lease_secs = raw
+        .lease_secs
+        .unwrap_or(d.lease_secs)
+        .clamp(
+            sovereign_agent::dive::policy::MIN_LEASE_SECS,
+            sovereign_agent::dive::policy::MAX_LEASE_SECS,
+        );
+    let confirm_timeout_secs = raw.confirm_timeout_secs.unwrap_or(d.confirm_timeout_secs);
+    let max_turns = raw.max_turns.unwrap_or(d.max_turns);
+    let max_seconds = raw.max_seconds.unwrap_or(d.max_seconds);
+    let max_tokens = raw.max_tokens.unwrap_or(d.max_tokens);
+    let max_frame_edge = raw.max_frame_edge.unwrap_or(d.max_frame_edge);
+    let jpeg_quality = raw
+        .jpeg_quality
+        .unwrap_or(u32::from(d.jpeg_quality))
+        .clamp(1, 100) as u8;
+    let protected_apps = match &raw.protected_apps {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => d.protected_apps.clone(),
+    };
+    Ok(DiveConfig {
+        enabled,
+        default_mode,
+        lease_secs,
+        confirm_timeout_secs,
+        max_turns,
+        max_seconds,
+        max_tokens,
+        max_frame_edge,
+        jpeg_quality,
+        protected_apps,
     })
 }
 
@@ -921,6 +1049,7 @@ impl SovereignConfig {
             context_window: raw.code.context_window,
         };
         let voice = parse_voice_config(&raw.voice, &base_dir)?;
+        let dive = parse_dive_config(&raw.dive)?;
         let mut protected_paths = vec![
             data_dir.clone(),
             web_gui_dist.clone(),
@@ -994,6 +1123,7 @@ impl SovereignConfig {
             vault,
             code,
             voice,
+            dive,
         })
     }
 
@@ -2483,6 +2613,58 @@ mod tests {
         let ok = SovereignConfig::load_with_env(Some(&cfg_good), None, None, None).unwrap();
         assert!(ok.voice.enabled);
         assert_eq!(ok.voice.model_sha256.as_deref(), Some(good_sha.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dive_config_defaults_clamps_and_rejects_bad_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_dive_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        // Omitted [dive]: disabled, dry_run default, CONTRACTS defaults.
+        let omitted = dir.join("omitted.toml");
+        std::fs::write(
+            &omitted,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded = SovereignConfig::load_with_env(Some(&omitted), None, None, None).unwrap();
+        assert!(!loaded.dive.enabled);
+        assert_eq!(loaded.dive.default_mode, "dry_run");
+        assert_eq!(loaded.dive.lease_secs, 600);
+        assert_eq!(loaded.dive.confirm_timeout_secs, 15);
+        assert_eq!(loaded.dive.max_turns, 8);
+        assert!(!loaded.dive.protected_apps.is_empty());
+        let pc = loaded.dive.to_policy_config();
+        assert_eq!(pc.lease_secs, 600);
+        assert!(!pc.enabled);
+        assert_eq!(pc.protected_apps.len(), loaded.dive.protected_apps.len());
+
+        // lease_secs clamps into 60..=1800; bad mode is an error.
+        let huge = dir.join("huge.toml");
+        std::fs::write(
+            &huge,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n[dive]\nenabled = true\nlease_secs = 99999\n",
+        )
+        .unwrap();
+        let loaded = SovereignConfig::load_with_env(Some(&huge), None, None, None).unwrap();
+        assert!(loaded.dive.enabled);
+        assert_eq!(loaded.dive.lease_secs, 1800);
+
+        let bad = dir.join("bad.toml");
+        std::fs::write(
+            &bad,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n[dive]\ndefault_mode = \"yolo\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&bad), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("default_mode"), "unexpected: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
