@@ -6,7 +6,9 @@ use crate::dive::events::{
 };
 use crate::dive::grammar::parse_reply;
 use crate::dive::instant::match_instant;
-use crate::dive::prompt::{build_user_message, build_verify_prompt, TurnContext, SYSTEM_PROMPT};
+use crate::dive::prompt::{
+    build_user_message, build_verify_prompt_with_uia, TurnContext, SYSTEM_PROMPT,
+};
 use crate::dive::seam::{DivePolicy, GateVerdict, Lease, PolicyError, RevokeReason, RunRequest};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -624,6 +626,22 @@ pub async fn run_dive(
                     .any(|(t, k)| turns.saturating_sub(*t) < REPEAT_WINDOW_TURNS && k == &key);
 
             if is_repeat {
+                // If the model repeats a `type #N "text"` on a non-password field that
+                // already holds that exact value, route straight to the independent verifier
+                // instead of burning 3 repeat refusals until `could_not`.
+                if let Command::TypeEl { text, .. } = &cmd {
+                    if let Some(target_el) = el {
+                        if !target_el.is_password
+                            && target_el.value_preview.as_deref() == Some(text.as_str())
+                        {
+                            done_requested = Some(format!(
+                                "Field '{}' already contains the requested text",
+                                target_el.name
+                            ));
+                            break;
+                        }
+                    }
+                }
                 os_refused += 1;
                 let msg = format!(
                     "repeat guard blocked `{}` (already ran — do NOT repeat it; if the task looks complete, reply: done \"summary\")",
@@ -830,7 +848,7 @@ pub async fn run_dive(
             } else {
                 model_claim = ModelClaim::Done;
                 model_summary = Some(summary);
-                let (v_sys, v_user) = build_verify_prompt(&req.task);
+                let (v_sys, v_user) = build_verify_prompt_with_uia(&req.task, &obs.elements);
                 match vlm
                     .verify_completion(&v_sys, &v_user, &obs.frame_jpeg)
                     .await
