@@ -79,13 +79,39 @@ impl DiveAuthReject {
 /// `peer` is the `ConnectInfo<SocketAddr>` peer address (`None` fails
 /// closed). `bearer` is the raw `Authorization` header value.
 pub fn check_dive_owner(
-    _users: &UserStore,
-    _daemon_token: &str,
-    _peer: Option<SocketAddr>,
-    _bearer: Option<&str>,
+    users: &UserStore,
+    daemon_token: &str,
+    peer: Option<SocketAddr>,
+    bearer: Option<&str>,
 ) -> Result<Caller, DiveAuthReject> {
-    // STUB (TDD red): always allows. Replaced by the real check next.
-    Ok(Caller::workstation_admin())
+    // The loopback check runs first: it is the real guard in `--lan` mode,
+    // where the daemon token is distributed to LAN clients (CONTRACTS §4).
+    let Some(peer) = peer else {
+        return Err(DiveAuthReject::MissingPeer);
+    };
+    if !is_loopback_peer(peer.ip()) {
+        return Err(DiveAuthReject::NonLoopback);
+    }
+    let provided = bearer
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    match resolve_caller_from_token(users, daemon_token, provided) {
+        Some(caller) if caller == Caller::workstation_admin() => Ok(caller),
+        Some(_) => Err(DiveAuthReject::NotOwner),
+        None => Err(DiveAuthReject::Unauthorized),
+    }
+}
+
+/// Loopback test that also accepts IPv4-mapped IPv6 loopback (`::ffff:127.0.0.1`)
+/// from dual-stack listeners. Everything else must be an exact loopback address.
+fn is_loopback_peer(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        IpAddr::V4(_) => false,
+    }
 }
 
 /// Axum middleware enforcing [`check_dive_owner`] on Dive routes.
@@ -112,11 +138,6 @@ pub async fn require_dive_owner(
         }
         Err(reject) => reject.into_response(),
     }
-}
-
-#[allow(dead_code)]
-fn _loopback(_ip: IpAddr) -> bool {
-    false
 }
 
 #[cfg(test)]
