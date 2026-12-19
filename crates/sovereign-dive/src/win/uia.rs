@@ -27,8 +27,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -43,7 +43,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowIsModalPropertyId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetWindowThreadProcessId,
+    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
 };
 
 pub const MAX_PROMPT_ELEMENTS: usize = 300;
@@ -550,6 +550,37 @@ fn find_renderer_hwnds(hwnd: usize) -> Vec<usize> {
         .filter(|c| class_name_of(*c).contains(RENDERER_CLASS_MARKER))
         .map(|c| c.0 as usize)
         .collect()
+}
+
+/// Current foreground top-level HWND (0 when none). Safe wrapper for
+/// callers in `forbid(unsafe_code)` crates.
+pub fn foreground_hwnd() -> usize {
+    // SAFETY: GetForegroundWindow is a plain query with no ownership rules.
+    unsafe { GetForegroundWindow().0 as usize }
+}
+
+/// Executable basename for `pid` via `QueryFullProcessImageNameW`, or `None`.
+pub fn process_exe_basename(pid: u32) -> Option<String> {
+    // SAFETY: limited handle closed once via ProcessHandle drop.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .ok()
+        .map(ProcessHandle)?;
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: valid out buffer/len pointers for the query.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle.0,
+            windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(|s| s.to_string())
 }
 
 /// Build a [`Target`] binding `(pid, start_time_100ns, hwnd)` from a live HWND.

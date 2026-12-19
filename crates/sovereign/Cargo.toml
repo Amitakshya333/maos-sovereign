@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 console.workspace = true
@@ -35,6 +36,7 @@ sovereign-kb = { path = "../sovereign-kb" }
 sovereign-ingest = { path = "../sovereign-ingest" }
 sovereign-office = { path = "../sovereign-office" }
 sovereign-sandbox = { path = "../sovereign-sandbox" }
+sovereign-dive = { path = "../sovereign-dive" }
 sovereign-netmon = { path = "../sovereign-netmon" }
 lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 

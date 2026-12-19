@@ -15,6 +15,13 @@ impl AuditStore {
         AuditLog::open(data_dir).map(Self)
     }
 
+    /// Shared single-writer ledger handle (AuditLog enforces an exclusive
+    /// lock file, so a second `AuditLog::open` on the same dir must never be
+    /// attempted; policy components clone this handle instead).
+    pub fn log(&self) -> AuditLog {
+        self.0.clone()
+    }
+
     /// Path to external OS-protected HMAC key file.
     pub fn key_path(&self) -> &Path {
         self.0.key_path()

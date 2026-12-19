@@ -133,6 +133,8 @@ enum Commands {
     },
     /// Run the MAOS Ring autonomous agent (plan, act, approve, undo) against the local daemon.
     Ring(RingArgs),
+    /// MAOS Dive: run/stop/eval computer-use runs against the local daemon.
+    Dive(sovereign::dive_cli::DiveArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -365,6 +367,7 @@ async fn main() -> ExitCode {
             }
         }
         Commands::Ring(args) => run_ring_cli(cfg, args).await,
+        Commands::Dive(args) => sovereign::dive_cli::run_dive_cli(cfg, args).await,
         Commands::VerifyPack { .. } => unreachable!("handled above"),
     }
 }
