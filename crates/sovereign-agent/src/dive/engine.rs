@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const REFUSED_TURNS_LIMIT: u32 = 3;
-const REPEAT_WINDOW_TURNS: u32 = 2;
+const REPEAT_WINDOW_TURNS: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct DiveLoopConfig {
@@ -625,7 +625,10 @@ pub async fn run_dive(
 
             if is_repeat {
                 os_refused += 1;
-                let msg = format!("repeat guard blocked `{}`", format_raw_redacted(&cmd));
+                let msg = format!(
+                    "repeat guard blocked `{}` (already ran — do NOT repeat it; if the task looks complete, reply: done \"summary\")",
+                    format_raw_redacted(&cmd)
+                );
                 feedback.push(msg.clone());
                 action_seq += 1;
                 emit(DiveSseEvent::DiveAction(DiveActionEvent {
@@ -768,9 +771,16 @@ pub async fn run_dive(
                     }));
                     break 'run;
                 }
-                Ok(ActOutcome::Refused { reason, .. }) => {
+                Ok(ActOutcome::Refused { code, reason }) => {
                     os_refused += 1;
-                    feedback.push(format!("refused: {reason}"));
+                    if code == "no_value_pattern" && el.is_some_and(|e| e.role == "button") {
+                        feedback.push(format!(
+                            "refused: buttons cannot accept text input — use press #{} instead",
+                            el.map(|e| e.id).unwrap_or(0)
+                        ));
+                    } else {
+                        feedback.push(format!("refused: {reason}"));
+                    }
                     "refused".to_string()
                 }
                 Ok(_) => "ok".to_string(),
