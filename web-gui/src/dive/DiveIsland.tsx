@@ -67,11 +67,17 @@ function tauriEventApi(): TauriEventApi | null {
   }
 }
 
-export function DiveIslandHost() {
+export interface DiveIslandHostProps {
+  defaultOpen?: boolean;
+  embedded?: boolean;
+  onClose?: () => void;
+}
+
+export function DiveIslandHost({ defaultOpen = false, embedded = false, onClose }: DiveIslandHostProps = {}) {
   const [state, setState] = useState<DiveIslandState>(() => initialDiveState());
   const [mode, setMode] = useState<DiveMode>('dry_run');
   const [task, setTask] = useState('');
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [consentPending, setConsentPending] = useState(() => {
     try {
       return !window.localStorage.getItem(CONSENT_KEY);
@@ -291,6 +297,7 @@ export function DiveIslandHost() {
   const captionShown = state.captionText || state.captionFinal;
 
   if (!visible) {
+    if (embedded) return null;
     return (
       <div className="dv-root">
         <button type="button" className="dv-pill" onClick={() => setOpen(true)} data-testid="dive-open">
@@ -301,7 +308,7 @@ export function DiveIslandHost() {
   }
 
   return (
-    <div className="dv-root">
+    <div className={embedded ? 'dv-root dv-root-embedded' : 'dv-root'}>
       <section className="dv-card" aria-label="Dive" data-testid="dive-island">
         <div className="dv-header">
           <MaosVisi
@@ -313,7 +320,15 @@ export function DiveIslandHost() {
           />
           <span className="dv-title">Dive</span>
           <span className="dv-phase" role="status">{divePhaseLabel(state)}</span>
-          <button type="button" className="dv-close" aria-label="Hide Dive panel" onClick={() => setOpen(false)}>
+          <button
+            type="button"
+            className="dv-close"
+            aria-label="Hide Dive panel"
+            onClick={() => {
+              setOpen(false);
+              onClose?.();
+            }}
+          >
             ×
           </button>
         </div>
@@ -390,7 +405,7 @@ export function DiveIslandHost() {
               if (e.key === ' ' || e.key === 'Enter') void voiceRelease();
             }}
           >
-            {talking ? 'Listening… release to send' : 'Hold to talk'}
+            {talking ? 'Mouse Wispr listening… release to send' : 'Mouse Wispr · Ctrl+Alt+M'}
           </button>
           {(state.runId || mockRef.current) && (
             <button type="button" className="dv-btn dv-btn-danger" onClick={() => void handleStop()}>
