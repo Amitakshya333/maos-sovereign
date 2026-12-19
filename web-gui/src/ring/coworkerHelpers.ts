@@ -154,6 +154,23 @@ export function buildCoworkerRoster(
     }
   }
 
+  // MAOS Dive (DV-05): synthetic roster entry so @Dive works in mentions.
+  // Dive is not a bot persona; it drives the desktop (see dive/DiveIsland).
+  if (!byId.has('dive')) {
+    byId.set('dive', {
+      id: 'dive',
+      name: 'Dive',
+      role: 'Desktop helper',
+      avatar: 'DV',
+      avatarColor: 'teal',
+      avatarGlyph: 'specialist' as AvatarGlyph,
+      colorIndex: hashIndex('dive'),
+      greeting: 'Tell me what to do on this computer.',
+      persona: 'Looks at the screen and carries out tasks step by step.',
+      skills: ['look at the screen', 'click', 'type', 'scroll'],
+    });
+  }
+
   return [...byId.values()];
 }
 
