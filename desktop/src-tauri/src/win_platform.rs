@@ -2,13 +2,16 @@
 
 //! Windows-specific platform helpers; unsafe Win32/COM code stays in this module.
 
-/// Windows `QUERY_USER_NOTIFICATION_STATE` values that indicate a fullscreen
-/// foreground application, game, or presentation is active:
-/// - `2`: `QUNS_BUSY`
+/// Windows `QUERY_USER_NOTIFICATION_STATE` values that indicate a genuine
+/// fullscreen game or presentation is active:
 /// - `3`: `QUNS_RUNNING_D3D_FULL_SCREEN`
 /// - `4`: `QUNS_PRESENTATION_MODE`
+///
+/// Deliberately excludes `2` (`QUNS_BUSY`): Windows reports `QUNS_BUSY` for
+/// Snipping Tool (`Win+Shift+S`), overlay windows, and maximized borderless
+/// apps, which caused the Notch to vanish during screenshots and overlays.
 pub fn is_fullscreen_from_quns(quns: i32) -> bool {
-    matches!(quns, 2..=4)
+    matches!(quns, 3..=4)
 }
 
 #[cfg(windows)]
@@ -508,6 +511,8 @@ pub fn apply_notch_native_backdrop(
 }
 
 /// Apply a rounded native window region using physical pixels.
+/// Uses `w_px + 1` / `h_px + 1` because Win32 `CreateRoundRectRgn` treats
+/// `right` and `bottom` as exclusive bounds.
 pub fn apply_rounded_window_region(hwnd: isize, w_px: i32, h_px: i32, radius_px: i32) {
     #[cfg(windows)]
     {
@@ -515,8 +520,8 @@ pub fn apply_rounded_window_region(hwnd: isize, w_px: i32, h_px: i32, radius_px:
             return;
         }
         let diameter = radius_px.max(0).saturating_mul(2).min(w_px.min(h_px));
-        // SAFETY: CreateRoundRectRgn is called with finite, non-negative window dimensions.
-        let region = unsafe { CreateRoundRectRgn(0, 0, w_px, h_px, diameter, diameter) };
+        // SAFETY: CreateRoundRectRgn is called with finite, positive window dimensions.
+        let region = unsafe { CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, diameter, diameter) };
         if region == 0 {
             return;
         }
@@ -559,8 +564,8 @@ struct Unknown {
 #[cfg(windows)]
 #[link(name = "ole32")]
 extern "system" {
-    fn CoInitializeEx(reserved: *mut std::ffi::c_void, flags: u32) -> i32;
-    fn CoUninitialize();
+    fn OleInitialize(reserved: *mut std::ffi::c_void) -> i32;
+    fn OleUninitialize();
 }
 
 #[cfg(windows)]
@@ -589,13 +594,13 @@ extern "system" {
 }
 
 #[cfg(windows)]
-struct ComApartment;
+struct OleApartment;
 
 #[cfg(windows)]
-impl Drop for ComApartment {
+impl Drop for OleApartment {
     fn drop(&mut self) {
-        // SAFETY: this guard exists only after successful CoInitializeEx on this same thread.
-        unsafe { CoUninitialize() };
+        // SAFETY: this guard exists only after successful OleInitialize on this same thread.
+        unsafe { OleUninitialize() };
     }
 }
 
@@ -637,12 +642,12 @@ pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<(
         std::thread::Builder::new()
             .name("maos-artifact-drag-sta".to_owned())
             .spawn(move || {
-                // SAFETY: called on this dedicated thread before any COM calls; null reserved and STA flag are valid.
-                let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+                // SAFETY: SHDoDragDrop requires OLE drag-and-drop initialization on this dedicated STA thread; null reserved is valid.
+                let hr = unsafe { OleInitialize(std::ptr::null_mut()) };
                 if hr < 0 {
-                    return Err(format!("CoInitializeEx failed: 0x{:08X}", hr as u32));
+                    return Err(format!("OleInitialize failed: 0x{:08X}", hr as u32));
                 }
-                let _apartment = ComApartment;
+                let _apartment = OleApartment;
                 let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
                 wide.push(0);
                 // SAFETY: wide is a valid nul-terminated path for the duration of the call.
@@ -786,11 +791,11 @@ mod tests {
     }
 
     #[test]
-    fn is_fullscreen_from_quns_matches_busy_d3d_and_presentation_only() {
+    fn is_fullscreen_from_quns_matches_d3d_and_presentation_only() {
         assert!(!is_fullscreen_from_quns(-1));
         assert!(!is_fullscreen_from_quns(0));
         assert!(!is_fullscreen_from_quns(1)); // QUNS_NOT_PRESENT
-        assert!(is_fullscreen_from_quns(2)); // QUNS_BUSY
+        assert!(!is_fullscreen_from_quns(2)); // QUNS_BUSY (Snipping Tool / overlays / maximized apps)
         assert!(is_fullscreen_from_quns(3)); // QUNS_RUNNING_D3D_FULL_SCREEN
         assert!(is_fullscreen_from_quns(4)); // QUNS_PRESENTATION_MODE
         assert!(!is_fullscreen_from_quns(5)); // QUNS_ACCEPTS_NOTIFICATIONS
