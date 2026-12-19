@@ -9,6 +9,8 @@ pub mod calculation;
 #[forbid(unsafe_code)]
 mod csv_reader;
 #[forbid(unsafe_code)]
+pub mod dive_gate;
+#[forbid(unsafe_code)]
 pub mod evidence;
 mod key_protect;
 #[forbid(unsafe_code)]
