@@ -23,6 +23,7 @@ use std::thread;
 use std::time::Duration;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -561,11 +562,25 @@ pub fn foreground_hwnd() -> usize {
     unsafe { GetForegroundWindow().0 as usize }
 }
 
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: Plain DWM attribute query with valid stack u32 output buffer.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
 unsafe extern "system" fn collect_top_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` points to Vec<HWND> alive for the EnumWindows call.
     let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
     // SAFETY: Plain visibility query on enumerated HWND.
-    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() && !is_window_cloaked(hwnd) {
         out.push(hwnd);
     }
     BOOL(1)

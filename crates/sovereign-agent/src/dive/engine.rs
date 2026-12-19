@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const REFUSED_TURNS_LIMIT: u32 = 3;
-const REPEAT_WINDOW_TURNS: u32 = 2;
+const REPEAT_WINDOW_TURNS: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct DiveLoopConfig {
@@ -625,7 +625,10 @@ pub async fn run_dive(
 
             if is_repeat {
                 os_refused += 1;
-                let msg = format!("repeat guard blocked `{}`", format_raw_redacted(&cmd));
+                let msg = format!(
+                    "repeat guard blocked `{}` (already ran — do NOT repeat it; if the task looks complete, reply: done \"summary\")",
+                    format_raw_redacted(&cmd)
+                );
                 feedback.push(msg.clone());
                 action_seq += 1;
                 emit(DiveSseEvent::DiveAction(DiveActionEvent {
@@ -768,9 +771,16 @@ pub async fn run_dive(
                     }));
                     break 'run;
                 }
-                Ok(ActOutcome::Refused { reason, .. }) => {
+                Ok(ActOutcome::Refused { code, reason }) => {
                     os_refused += 1;
-                    feedback.push(format!("refused: {reason}"));
+                    if code == "no_value_pattern" && el.is_some_and(|e| e.role == "button") {
+                        feedback.push(format!(
+                            "refused: buttons cannot accept text input — use press #{} instead",
+                            el.map(|e| e.id).unwrap_or(0)
+                        ));
+                    } else {
+                        feedback.push(format!("refused: {reason}"));
+                    }
                     "refused".to_string()
                 }
                 Ok(_) => "ok".to_string(),
@@ -847,7 +857,7 @@ pub async fn run_dive(
         if os_attempted > 0 && os_refused == os_attempted {
             consecutive_refused_turns += 1;
             if consecutive_refused_turns >= REFUSED_TURNS_LIMIT {
-                final_status = DiveRunStatus::Stuck;
+                final_status = DiveRunStatus::CouldNot;
                 verify_reason = Some("every command was refused for 3 consecutive turns".into());
                 break 'run;
             }
@@ -1129,7 +1139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn three_consecutive_all_refused_turns_end_as_stuck() {
+    async fn three_consecutive_all_refused_turns_end_as_could_not() {
         let desktop = Arc::new(FakeDesktop::default_fixture());
         let policy = Arc::new(StubPolicy {
             verdict: GateVerdict::Deny {
@@ -1168,7 +1178,7 @@ mod tests {
             |_| {},
         )
         .await;
-        assert_eq!(res.status, DiveRunStatus::Stuck);
+        assert_eq!(res.status, DiveRunStatus::CouldNot);
         assert_eq!(res.turns, 3);
     }
 
