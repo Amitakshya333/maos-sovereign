@@ -913,6 +913,8 @@ fn uia_worker(rx: std::sync::mpsc::Receiver<UiaReq>) {
         }
     }
 
+    // SAFETY: Release COM interfaces before CoUninitialize tears down COM.
+    drop(uia);
     if should_uninit {
         // SAFETY: Balanced with successful CoInitializeEx on this thread.
         unsafe { CoUninitialize() };
@@ -1021,6 +1023,7 @@ fn exec_open(target: &OpenTarget) -> ActOutcome {
 /// a tagged `SendInput` injector, and single-use `ObsId` tracking.
 pub struct WinHands {
     uia_tx: Sender<UiaReq>,
+    uia_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     input: Mutex<WinInput>,
     observations: Mutex<HashMap<ObsId, StoredObs>>,
     hooks: Option<Arc<HookMonitor>>,
@@ -1029,12 +1032,13 @@ pub struct WinHands {
 impl WinHands {
     pub fn new(hooks: Option<Arc<HookMonitor>>) -> DiveResult<Self> {
         let (uia_tx, uia_rx) = channel();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("maos-dive-uia".into())
             .spawn(move || uia_worker(uia_rx))
             .map_err(|e| DiveError::Internal(format!("failed to spawn UIA thread: {e}")))?;
         Ok(Self {
             uia_tx,
+            uia_thread: Mutex::new(Some(handle)),
             input: Mutex::new(WinInput::new()),
             observations: Mutex::new(HashMap::new()),
             hooks,
@@ -1368,6 +1372,11 @@ impl Drop for WinHands {
     fn drop(&mut self) {
         let _ = self.release_all();
         let _ = self.uia_tx.send(UiaReq::Shutdown);
+        if let Ok(mut slot) = self.uia_thread.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
