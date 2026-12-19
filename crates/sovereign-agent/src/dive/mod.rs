@@ -2,6 +2,7 @@ pub mod engine;
 pub mod events;
 pub mod grammar;
 pub mod instant;
+pub mod policy;
 pub mod prompt;
 pub mod seam;
 pub mod vlm;
