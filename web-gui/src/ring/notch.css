@@ -158,8 +158,20 @@
 }
 
 .island-shell--interactive:hover {
-  border-color: rgba(255, 255, 255, 0.28);
-  filter: brightness(1.08);
+  border-color: rgba(255, 255, 255, 0.30);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 0 14px rgba(45, 212, 191, 0.14);
+}
+
+.island-shell--interactive:hover .island-idle-avatar {
+  background: radial-gradient(
+    circle at 50% 45%,
+    rgba(45, 212, 191, 0.26),
+    rgba(255, 255, 255, 0.04) 68%,
+    transparent
+  );
+  transform: scale(1.08);
 }
 
 .island-shell--interactive:active {
@@ -294,18 +306,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 9999px;
   background: radial-gradient(circle at 50% 40%, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.01));
   overflow: hidden;
   flex-shrink: 0;
+  transition: transform 220ms var(--island-spring), background 220ms ease;
 }
 
-.island-idle-avatar img {
+.island-idle-avatar img,
+.island-idle-avatar canvas {
   display: block;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   object-fit: contain;
 }
 

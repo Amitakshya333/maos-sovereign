@@ -363,6 +363,7 @@ export const NotchWindow: React.FC = () => {
   const [failedDismissed, setFailedDismissed] = useState(false);
 
   const [hubOpen, setHubOpen] = useState(false);
+  const [idleHovered, setIdleHovered] = useState(false);
   const [peekOpen, setPeekOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [dismissedId, setDismissedId] = useState<string | null>(null);
@@ -1328,6 +1329,7 @@ export const NotchWindow: React.FC = () => {
 
   // Hover Peek timing (400ms delay).
   const onShellMouseEnter = useCallback(() => {
+    setIdleHovered(true);
     if (
       resolved.visual === 'working' ||
       resolved.visual === 'multi-working' ||
@@ -1342,6 +1344,7 @@ export const NotchWindow: React.FC = () => {
   }, [resolved.visual]);
 
   const onShellMouseLeave = useCallback(() => {
+    setIdleHovered(false);
     if (peekTimerRef.current !== null) {
       window.clearTimeout(peekTimerRef.current);
       peekTimerRef.current = null;
@@ -1663,12 +1666,16 @@ export const NotchWindow: React.FC = () => {
               <span className="island-idle-avatar" aria-hidden="true">
                 <MaosVisi
                   mood={pending ? 'needsYou' : 'idle'}
+                  feelingOverride={!pending && idleHovered ? 'curious' : null}
                   framing="face"
                   coworkerId="lead"
-                  sizeHint={22}
-                  preferSnapshot
+                  sizeHint={24}
+                  forceLive
+                  preferSnapshot={false}
+                  interactive
+                  freeLife
                   label="Sovereign"
-                  style={{ width: 22, height: 22 }}
+                  style={{ width: 24, height: 24 }}
                   fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
                 />
               </span>
@@ -1717,10 +1724,11 @@ export const NotchWindow: React.FC = () => {
                   form="ball"
                   framing="face"
                   coworkerId={activeRun.botId ?? 'lead'}
-                  sizeHint={20}
-                  preferSnapshot
+                  sizeHint={22}
+                  forceLive
+                  preferSnapshot={false}
                   label=""
-                  style={{ width: 20, height: 20 }}
+                  style={{ width: 22, height: 22 }}
                   fallback={initialsForName(activeRun.coworkerName ?? 'Ring')}
                 />
               </span>
@@ -1770,10 +1778,11 @@ export const NotchWindow: React.FC = () => {
                     form="ball"
                     framing="face"
                     coworkerId={activeRun.botId ?? 'lead'}
-                    sizeHint={20}
-                    preferSnapshot
+                    sizeHint={22}
+                    forceLive
+                    preferSnapshot={false}
                     label=""
-                    style={{ width: 20, height: 20 }}
+                    style={{ width: 22, height: 22 }}
                     fallback={initialsForName(activeRun.coworkerName ?? 'R1')}
                   />
                 </span>

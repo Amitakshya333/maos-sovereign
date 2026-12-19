@@ -12,8 +12,8 @@ export interface VisiReactionCue {
 export const POKE_WINDOW_MS = 2200;
 export const HOVER_COOLDOWN_MS = 2600;
 export const FAST_SWIPE_PX_PER_SEC = 900;
-export const AUTONOMOUS_MIN_DELAY_MS = 7000;
-export const AUTONOMOUS_MAX_DELAY_MS = 14500;
+export const AUTONOMOUS_MIN_DELAY_MS = 4500;
+export const AUTONOMOUS_MAX_DELAY_MS = 9500;
 
 /** Trim poke timestamps to those inside the rolling window and append `nowMs`. */
 export function recordPokeTimestamps(
