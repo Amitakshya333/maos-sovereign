@@ -622,7 +622,7 @@ const NOTCH_DEFAULT_CORNER_RADIUS: f64 = 16.0;
 const NOTCH_TOP_MARGIN: f64 = 8.0;
 const NOTCH_FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_COMPOSER_HOTKEY: &str = "Ctrl+Alt+Space";
-/// Dive hold-to-talk (CONTRACTS [dive].hotkey default; config wiring in DV-02).
+/// Dive hold-to-talk (CONTRACTS [voice].hotkey default; config wiring in DV-06).
 const DEFAULT_DIVE_HOTKEY: &str = "Ctrl+Alt+M";
 const COMPOSER_HOTKEY_ENV: &str = "MAOS_NOTCH_HOTKEY";
 const COMPOSER_HOTKEY_ALT_ENV: &str = "MAOS_COMPOSER_HOTKEY";
