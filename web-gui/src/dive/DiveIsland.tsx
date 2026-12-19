@@ -78,6 +78,8 @@ export function DiveIslandHost({ defaultOpen = false, embedded = false, onClose 
   const [mode, setMode] = useState<DiveMode>('dry_run');
   const [task, setTask] = useState('');
   const [open, setOpen] = useState(defaultOpen);
+  const [pillHovered, setPillHovered] = useState(false);
+  const [pillIntro, setPillIntro] = useState(true);
   const [consentPending, setConsentPending] = useState(() => {
     try {
       return !window.localStorage.getItem(CONSENT_KEY);
@@ -296,12 +298,49 @@ export function DiveIslandHost({ defaultOpen = false, embedded = false, onClose 
   const confirmPct = confirm ? Math.max(0, Math.min(100, (secondsLeft / Math.max(1, confirm.countdownS)) * 100)) : 0;
   const captionShown = state.captionText || state.captionFinal;
 
+  useEffect(() => {
+    if (visible) return undefined;
+    setPillIntro(true);
+    const t = window.setTimeout(() => setPillIntro(false), 5500);
+    return () => window.clearTimeout(t);
+  }, [visible]);
+
   if (!visible) {
     if (embedded) return null;
+    const showLabel = pillIntro || pillHovered;
     return (
-      <div className="dv-root">
-        <button type="button" className="dv-pill" onClick={() => setOpen(true)} data-testid="dive-open">
-          Dive
+      <div className="dv-root dv-root-pill">
+        <button
+          type="button"
+          className={`dv-pill${pillIntro ? ' dv-pill-intro' : ''}`}
+          onClick={() => setOpen(true)}
+          onPointerEnter={() => setPillHovered(true)}
+          onPointerLeave={() => setPillHovered(false)}
+          aria-label="Open Dive desktop helper"
+          title="Dive desktop helper · Mouse Wispr (Ctrl+Alt+M)"
+          data-testid="dive-open"
+        >
+          <span className="dv-pill-orb" aria-hidden="true">
+            <MaosVisi
+              mood="idle"
+              feelingOverride={pillHovered ? 'curious' : pillIntro ? 'delighted' : null}
+              framing="face"
+              coworkerId="dive"
+              sizeHint={28}
+              forceLive
+              preferSnapshot={false}
+              interactive
+              freeLife
+              label=""
+              style={{ width: 28, height: 28 }}
+              fallback={<span className="dv-pill-fallback">◆</span>}
+            />
+          </span>
+          <span className={`dv-pill-meta${showLabel ? ' is-open' : ''}`}>
+            <span className="dv-pill-name">Dive</span>
+            <span className="dv-pill-hint">Desktop helper</span>
+          </span>
+          <span className="dv-pill-dot" aria-hidden="true" />
         </button>
       </div>
     );
