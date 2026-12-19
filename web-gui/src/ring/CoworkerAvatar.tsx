@@ -4,6 +4,7 @@
 // only when WebGL snapshots are unavailable.
 import React, { type CSSProperties } from 'react';
 import type { AvatarGlyph } from './ringTypes';
+import { MaosVisi } from '../visi/MaosVisi';
 import { useVisiLook, visiColorToken } from '../visi/visiPrefs';
 import { useVisiSnapshot } from '../visi/visiSnapshots';
 
@@ -49,8 +50,12 @@ export interface CoworkerAvatarProps {
   working?: boolean;
   unread?: boolean;
   needsYou?: boolean;
+  live?: boolean;
+  liveOnHover?: boolean;
   className?: string;
 }
+
+export const CoworkerAvatarLiveContext = React.createContext<string | null>(null);
 
 export function normalizeSwatch(color?: string): AvatarSwatch {
   if (color && (AVATAR_SWATCHES as readonly string[]).includes(color)) {
@@ -141,13 +146,19 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
   working = false,
   unread = false,
   needsYou = false,
+  live = false,
+  liveOnHover = size >= 28,
   className = '',
 }) => {
+  const [hovered, setHovered] = React.useState(false);
   const effectiveId = coworkerId ?? name.toLowerCase().trim();
+  const scopedLiveId = React.useContext(CoworkerAvatarLiveContext);
   const look = useVisiLook(effectiveId);
   const snapshotUrl = useVisiSnapshot(
     working && look.reaction !== 'still' ? { ...look, form: 'ball' } : look,
   );
+  const useLiveFace = (live || scopedLiveId === effectiveId || (liveOnHover && hovered)) &&
+    look.reaction !== 'still' && size >= 28;
 
   const swatch = normalizeSwatch(color);
   const iconSize = size === 20 ? 11 : size === 28 ? 14 : size === 44 ? 20 : 40;
@@ -178,7 +189,28 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
     </>
   );
 
-  if (snapshotUrl) {
+  const ringFace = (
+    <>
+      <span className="cw-ring-inner" />
+      <span className="cw-ring-face" aria-hidden="true">
+        {glyph !== 'monogram' ? <GlyphSvg glyph={glyph} size={iconSize} /> : (
+          <span className="cw-ring-monogram">{initials}</span>
+        )}
+      </span>
+    </>
+  );
+  const ringToken = (
+    <span className={`cw-ring-token ${sizeClass} cw-swatch-${swatch}`} aria-hidden="true">
+      {ringFace}
+    </span>
+  );
+  const snapshotImgEl = snapshotUrl ? (
+    <img src={snapshotUrl} alt="" aria-hidden="true" draggable={false} style={FACE_IMG_STYLE} />
+  ) : ringToken;
+  const onPointerEnter = () => setHovered(true);
+  const onPointerLeave = () => setHovered(false);
+
+  if (useLiveFace) {
     const glowToken = visiColorToken(look.color);
     const wrapStyle: CSSProperties = {
       position: 'relative',
@@ -200,14 +232,56 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
         style={wrapStyle}
         aria-label={`${name} avatar`}
         data-visi-avatar="true"
+        onPointerEnter={onPointerEnter}
+        onPointerLeave={onPointerLeave}
       >
-        <img
-          src={snapshotUrl}
-          alt=""
-          aria-hidden="true"
-          draggable={false}
-          style={FACE_IMG_STYLE}
+        <MaosVisi
+          coworkerId={effectiveId}
+          mood={working ? 'working' : needsYou ? 'needsYou' : 'idle'}
+          form={working ? 'ball' : 'figure'}
+          framing="face"
+          preferSnapshot={false}
+          interactive
+          freeLife
+          sizeHint={size}
+          style={{ width: size, height: size }}
+          label={name}
+          fallback={snapshotImgEl}
         />
+        {badges}
+      </span>
+    );
+  }
+
+  if (snapshotUrl) {
+    const glowToken = visiColorToken(look.color);
+    const wrapStyle: CSSProperties = {
+      position: 'relative',
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+      width: size,
+      height: size,
+      borderRadius: '999px',
+      background: glowToken
+        ? `radial-gradient(circle, color-mix(in srgb, ${glowToken} 18%, transparent) 0%, transparent 72%)`
+        : 'transparent',
+      userSelect: 'none',
+    };
+    return (
+      <span
+        className={`cw-visi-avatar ${sizeClass} ${working ? 'is-working' : ''} ${look.reaction !== 'still' ? 'cw-visi-alive' : ''} ${className}`.trim()}
+        style={{
+          ...wrapStyle,
+          animationDelay: look.reaction !== 'still' ? floatDelay(effectiveId) : undefined,
+        }}
+        aria-label={`${name} avatar`}
+        data-visi-avatar="true"
+        onPointerEnter={onPointerEnter}
+        onPointerLeave={onPointerLeave}
+      >
+        {snapshotImgEl}
         {badges}
       </span>
     );
@@ -217,16 +291,16 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
     <span
       className={`cw-ring-token ${sizeClass} cw-swatch-${swatch} ${working ? 'is-working' : ''} ${className}`.trim()}
       aria-label={`${name} avatar`}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
     >
-      <span className="cw-ring-inner" aria-hidden="true" />
-      <span className="cw-ring-face" aria-hidden="true">
-        {glyph !== 'monogram' ? (
-          <GlyphSvg glyph={glyph} size={iconSize} />
-        ) : (
-          <span className="cw-ring-monogram">{initials}</span>
-        )}
-      </span>
+      {ringFace}
       {badges}
     </span>
   );
 };
+
+function floatDelay(effectiveId: string): string {
+  const hash = [...effectiveId].reduce((value, char) => (value * 31 + char.charCodeAt(0)) | 0, 0);
+  return `-${((hash >>> 0) % 3600) / 1000}s`;
+}

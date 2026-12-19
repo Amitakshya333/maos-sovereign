@@ -630,6 +630,21 @@ impl Drop for DataObjectGuard {
     }
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
+/// returned by `std::fs::canonicalize`, because Shell APIs such as
+/// `ILCreateFromPathW` reject `\\?\` paths and return null.
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 /// Starts a native file drag on a dedicated STA thread. Call only with a confined artifact path.
 pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
@@ -638,7 +653,7 @@ pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<(
         if hwnd == 0 || !path.is_file() {
             return Err("artifact drag requires a live window and existing file".to_owned());
         }
-        let path = path.to_path_buf();
+        let path = strip_verbatim_prefix(path);
         std::thread::Builder::new()
             .name("maos-artifact-drag-sta".to_owned())
             .spawn(move || {
@@ -653,7 +668,7 @@ pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<(
                 // SAFETY: wide is a valid nul-terminated path for the duration of the call.
                 let absolute = PidlGuard(unsafe { ILCreateFromPathW(wide.as_ptr()) });
                 if absolute.0.is_null() {
-                    return Err("ILCreateFromPathW failed".to_owned());
+                    return Err(format!("ILCreateFromPathW failed for {}", path.display()));
                 }
                 // SAFETY: absolute is a live PIDL allocated above; ILClone returns an owned copy.
                 let parent = PidlGuard(unsafe { ILClone(absolute.0) });
@@ -832,6 +847,42 @@ mod tests {
         assert_eq!(policy.flags, 2);
         assert_eq!(policy.gradient_color, 0xB80A0A0C);
         assert_eq!(policy.animation_id, 0);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_normalizes_canonical_windows_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"\\?\C:\Users\Alice\doc.docx")),
+            std::path::PathBuf::from(r"C:\Users\Alice\doc.docx")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\server\share\doc.docx")),
+            std::path::PathBuf::from(r"\\server\share\doc.docx")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"C:\Users\Alice\doc.docx")),
+            std::path::PathBuf::from(r"C:\Users\Alice\doc.docx")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn il_create_from_path_accepts_canonical_file_after_stripping_verbatim_prefix() {
+        use std::os::windows::ffi::OsStrExt;
+        let tmp = std::env::temp_dir().join(format!("maos_pidl_test_{}.txt", std::process::id()));
+        std::fs::write(&tmp, b"ok").unwrap();
+        let canonical = std::fs::canonicalize(&tmp).unwrap();
+        let clean = strip_verbatim_prefix(&canonical);
+        let mut wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: wide is a valid nul-terminated path to an existing temp file.
+        let pidl = PidlGuard(unsafe { ILCreateFromPathW(wide.as_ptr()) });
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            !pidl.0.is_null(),
+            "ILCreateFromPathW must succeed for {}",
+            clean.display()
+        );
     }
 
     #[test]
