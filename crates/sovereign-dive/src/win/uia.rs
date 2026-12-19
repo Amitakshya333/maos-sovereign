@@ -27,8 +27,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -43,7 +43,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowIsModalPropertyId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindow, SW_RESTORE, WM_CLOSE,
 };
 
 pub const MAX_PROMPT_ELEMENTS: usize = 300;
@@ -557,6 +559,188 @@ fn find_renderer_hwnds(hwnd: usize) -> Vec<usize> {
 pub fn foreground_hwnd() -> usize {
     // SAFETY: GetForegroundWindow is a plain query with no ownership rules.
     unsafe { GetForegroundWindow().0 as usize }
+}
+
+unsafe extern "system" fn collect_top_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to Vec<HWND> alive for the EnumWindows call.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    // SAFETY: Plain visibility query on enumerated HWND.
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        out.push(hwnd);
+    }
+    BOOL(1)
+}
+
+fn visible_top_hwnds() -> Vec<HWND> {
+    let mut hwnds = Vec::<HWND>::new();
+    // SAFETY: `hwnds` outlives the synchronous EnumWindows call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_top_hwnds),
+            LPARAM((&mut hwnds as *mut Vec<HWND>) as isize),
+        )
+    };
+    hwnds
+}
+
+/// Window title for `hwnd`, or empty string if unavailable.
+pub fn window_title(hwnd: usize) -> String {
+    if hwnd == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    // SAFETY: Valid buffer; invalid hwnd yields 0 chars.
+    let n = unsafe { GetWindowTextW(hwnd_from_usize(hwnd), &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Find the first visible top-level window belonging to `pid`.
+pub fn find_window_by_pid(pid: u32) -> Option<usize> {
+    if pid == 0 {
+        return None;
+    }
+    visible_top_hwnds()
+        .into_iter()
+        .find(|h| pid_of(*h) == pid)
+        .map(|h| h.0 as usize)
+}
+
+/// Window class name for `hwnd`, or empty string if unavailable.
+pub fn window_class(hwnd: usize) -> String {
+    if hwnd == 0 {
+        return String::new();
+    }
+    class_name_of(hwnd_from_usize(hwnd))
+}
+
+/// Process ID owning `hwnd` (uses `resolve_uia_root` so UWP Store apps return the app PID,
+/// not `ApplicationFrameHost.exe`).
+pub fn window_app_pid(hwnd: usize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    resolve_uia_root(hwnd).0
+}
+
+/// Return all visible top-level windows matching `target_app`:
+/// - `explorer`: matches class `CabinetWClass` ONLY (never `Shell_TrayWnd` taskbar or `Progman` desktop).
+/// - UWP apps (`CalculatorApp`, `SystemSettings`): matches inner `CoreWindow` exe basename via
+///   `resolve_uia_root` (with title fallback for `ApplicationFrameWindow`).
+/// - All other apps (e.g. `Notepad`): matches exe basename (case-insensitive, ignoring `.exe`).
+pub fn find_matching_windows(target_app: &str) -> Vec<usize> {
+    let want = target_app
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".exe")
+        .to_owned();
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for h in visible_top_hwnds() {
+        let raw = h.0 as usize;
+        let cls = class_name_of(h);
+        if want == "explorer" {
+            if cls == "CabinetWClass" {
+                out.push(raw);
+            }
+            continue;
+        }
+        let (app_pid, _) = resolve_uia_root(raw);
+        let top_pid = pid_of(h);
+        let exe_match = [app_pid, top_pid].into_iter().any(|p| {
+            process_exe_basename(p).is_some_and(|b| {
+                b.to_ascii_lowercase().trim_end_matches(".exe") == want
+            })
+        });
+        if exe_match {
+            out.push(raw);
+            continue;
+        }
+        if cls == FRAME_HOST_CLASS {
+            let title = window_title(raw).to_ascii_lowercase();
+            let title_match = (matches!(want.as_str(), "calculatorapp" | "calc" | "calculator")
+                && title.contains("calculator"))
+                || (want == "systemsettings" && title.contains("settings"));
+            if title_match {
+                out.push(raw);
+            }
+        }
+    }
+    out
+}
+
+/// Find the first visible top-level window matching `exe_needle` using [`find_matching_windows`].
+pub fn find_window_by_exe(exe_needle: &str) -> Option<usize> {
+    find_matching_windows(exe_needle).into_iter().next()
+}
+
+/// Restore (if minimized) and attempt to bring `hwnd` to the foreground.
+/// Returns `true` when Windows actually made `hwnd` the foreground window.
+pub fn focus_window(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let h = hwnd_from_usize(hwnd);
+    // SAFETY: Standard window restore + foreground focus calls.
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+    }
+    foreground_hwnd() == hwnd
+}
+
+/// Close a window we own via `WM_CLOSE`, waiting up to `grace` before terminating
+/// its owning PID (only safe for windows confirmed newly created by the caller).
+/// Prefers the real window app PID (`window_app_pid(hwnd)`) when it matches `expected_app`,
+/// and NEVER terminates `explorer.exe` or `ApplicationFrameHost.exe`.
+pub fn close_owned_window(
+    hwnd: usize,
+    expected_app: Option<&str>,
+    fallback_pid: Option<u32>,
+    grace: Duration,
+) {
+    if hwnd != 0 {
+        let h = hwnd_from_usize(hwnd);
+        // SAFETY: Sending WM_CLOSE to an owned top-level window.
+        let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0)) };
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: Plain validity check on HWND.
+            if !unsafe { IsWindow(Some(h)) }.as_bool() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let app_pid = (hwnd != 0).then(|| window_app_pid(hwnd)).filter(|p| *p != 0);
+    let candidate = app_pid.or_else(|| fallback_pid.filter(|p| *p != 0));
+    if let Some(pid) = candidate {
+        let Some(base) = process_exe_basename(pid) else {
+            return;
+        };
+        let lower = base.to_ascii_lowercase();
+        let stem = lower.trim_end_matches(".exe");
+        // Never terminate shared Windows shell/UWP frame hosts.
+        if matches!(stem, "explorer" | "applicationframehost") {
+            return;
+        }
+        if let Some(want) = expected_app {
+            let want_lower = want.trim().to_ascii_lowercase();
+            let want_stem = want_lower.trim_end_matches(".exe");
+            let calc_alias = matches!(want_stem, "calculatorapp" | "calc" | "calculator")
+                && matches!(stem, "calculatorapp" | "calc" | "calculator");
+            if stem != want_stem && !calc_alias {
+                return;
+            }
+        }
+        // SAFETY: Limited terminate handle on an eval-owned child process, closed via ProcessHandle drop.
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            let guard = ProcessHandle(handle);
+            // SAFETY: Terminating the eval-owned process after WM_CLOSE grace period expired.
+            let _ = unsafe { TerminateProcess(guard.0, 1) };
+        }
+    }
 }
 
 /// Executable basename for `pid` via `QueryFullProcessImageNameW`, or `None`.
