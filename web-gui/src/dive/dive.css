@@ -1,20 +1,27 @@
-/* MAOS Dive island (DV-05). Token variables only — no raw colors. */
+/* MAOS Dive island (DV-05). Token variables only — no raw colors.
+ * Spacing uses only pixel-named tokens that exist in tokens.css
+ * (--space-6/8/12/16/24/32); --space-1 and --space-3 are NOT defined there. */
 
 .dv-root {
   position: fixed;
-  right: var(--space-4);
-  bottom: var(--space-4);
+  right: var(--space-16);
+  bottom: var(--space-16);
   z-index: 1200;
   pointer-events: none;
   font-family: var(--font-sans);
+}
+
+/* Expanded card sits above Ring's composer so it never covers the Send button. */
+.dv-root:has(> .dv-card) {
+  bottom: calc(var(--space-32) + var(--space-24) + var(--space-12));
 }
 
 .dv-pill {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  gap: var(--space-8);
+  padding: var(--space-6) var(--space-12);
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-bright);
   background: var(--surface-raised);
@@ -27,12 +34,12 @@
 
 .dv-card {
   pointer-events: auto;
-  width: min(380px, calc(100vw - var(--space-6)));
+  width: min(380px, calc(100vw - var(--space-32)));
   max-height: min(70vh, 560px);
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  padding: var(--space-4);
+  gap: var(--space-12);
+  padding: var(--space-16);
   border-radius: var(--radius-modal);
   border: 1px solid var(--border-bright);
   background: var(--surface-raised);
@@ -44,7 +51,7 @@
 .dv-header {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-8);
 }
 
 .dv-title {
@@ -58,7 +65,7 @@
   border: 1px solid var(--accent-subtle);
   background: var(--accent-subtle);
   border-radius: var(--radius-pill);
-  padding: 1px var(--space-2);
+  padding: 1px var(--space-6);
 }
 
 .dv-close {
@@ -69,17 +76,17 @@
   cursor: pointer;
   font-size: var(--text-lg);
   line-height: 1;
-  padding: var(--space-1);
+  padding: var(--space-6);
 }
 
 .dv-modes {
   display: flex;
-  gap: var(--space-1);
+  gap: var(--space-8);
 }
 
 .dv-mode-btn {
   flex: 1;
-  padding: var(--space-2);
+  padding: var(--space-6) var(--space-8);
   border-radius: var(--radius-btn);
   border: 1px solid var(--border-bright);
   background: var(--surface);
@@ -97,14 +104,14 @@
 
 .dv-row {
   display: flex;
-  gap: var(--space-2);
+  gap: var(--space-8);
   align-items: center;
 }
 
 .dv-input {
   flex: 1;
   min-width: 0;
-  padding: var(--space-2);
+  padding: var(--space-8) var(--space-12);
   border-radius: var(--radius-input);
   border: 1px solid var(--border-bright);
   background: var(--surface-inset);
@@ -113,7 +120,7 @@
 }
 
 .dv-btn {
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-8) var(--space-12);
   border-radius: var(--radius-btn);
   border: 1px solid var(--border-bright);
   background: var(--surface);
@@ -148,7 +155,7 @@
 
 .dv-caption {
   min-height: 2.4em;
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-8) var(--space-12);
   border-radius: var(--radius-card);
   background: var(--surface-inset);
   color: var(--text);
@@ -167,10 +174,10 @@
 .dv-confirm {
   border: 1px solid var(--warning);
   border-radius: var(--radius-card);
-  padding: var(--space-3);
+  padding: var(--space-12);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-8);
   background: var(--surface);
 }
 
@@ -199,7 +206,7 @@
 .dv-actions {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: var(--space-6);
   font-size: var(--text-sm);
 }
 
@@ -214,16 +221,16 @@
   font-size: var(--text-sm);
   color: var(--text-2);
   border-top: 1px solid var(--border-bright);
-  padding-top: var(--space-2);
+  padding-top: var(--space-12);
 }
 
 .dv-consent {
   border: 1px solid var(--border-bright);
   border-radius: var(--radius-card);
-  padding: var(--space-3);
+  padding: var(--space-12);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-8);
   background: var(--surface);
   font-size: var(--text-sm);
   color: var(--text-2);

@@ -293,6 +293,7 @@ export function DiveIslandHost() {
             <div>
               Dive can look at your screen and click and type for you. It starts in Dry run:
               it shows you what it would do, and changes nothing until you switch it on.
+              Screen pixels of the target app, kept in memory only, 0 bytes leave this device.
             </div>
             <div className="dv-row">
               <button type="button" className="dv-btn dv-btn-primary" onClick={() => acceptConsent(true)}>
