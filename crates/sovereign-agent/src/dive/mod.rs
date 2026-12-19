@@ -4,6 +4,7 @@ pub mod grammar;
 pub mod instant;
 pub mod prompt;
 pub mod seam;
+pub mod vlm;
 
 pub use engine::{
     DiveLoopConfig, DiveRunResult, DiveRunStatus, DiveVlm, ModelClaim, TurnInput, TurnOutput,
