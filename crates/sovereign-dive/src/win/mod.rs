@@ -1,8 +1,10 @@
-//! Windows desktop observation (eyes) for MAOS Dive (DV-01).
-//!
-//! DV-02 (hands) adds `input`, `hooks`, and `actions` alongside these modules.
+//! Windows desktop observation (eyes, DV-01) and input/hooks (hands, DV-02)
+//! for MAOS Dive.
 
+pub mod actions;
 pub mod capture;
+pub mod hooks;
+pub mod input;
 pub mod settle;
 pub mod uia;
 
