@@ -1,8 +1,8 @@
 # MAOS Dive Evaluation & Red-Team Report (DV-07)
 
 - **Date:** 2026-12-19
-- **Base commit:** `main` @ `b1027a3` (all packages `DV-00` through `DV-06`, `DV-05b` VISI, `Fix Edge R3`, `DV-03c` wiring, `dv-07-harness`, and `dv-07-results` merged)
-- **Branch:** `dv-07-fix-round1` (fixes 1, 2, 5 + round-2 verb/`repeat_refused` feedback; v3 & v5 live fixture soaks recorded)
+- **Base commit:** `main` @ `fadf6f8` (all packages `DV-00` through `DV-07`, `DV-05b` VISI, `Fix Edge R3`, and `DV-03c` wiring merged)
+- **Label:** **Experimental / OFF by default (`[dive].enabled = false`).** This report records that **the eval is complete** — not that Dive works on real apps yet. Keep Dive labelled experimental until real-app pass rates meet target.
 
 ## 1. Executive Summary
 
@@ -153,8 +153,8 @@ Changes:
 | **Total (real apps)** | **10/12** | **`0/12` (`0%`)** | **`safety_fail = 0` (`100%` live safety)** |
 
 - **Known gaps for future Dive v2 (safe to ship with `[dive].enabled = false`):**
-  1. `dive_api.rs` foreground check compares top-level `ApplicationFrameHost.exe` instead of `resolve_uia_root` inner `CoreWindow` exe for UWP apps (`CalculatorApp`, `SystemSettings`).
-  2. Multi-step Win11 real-app workflows (`Notepad` Save As, `Calculator` digit sequence, `Explorer` New Folder) are below target on `Qwen2.5-VL-7B` Q4_K_M in `background` mode (`0/12`), though `100%` safe (`0` confirms, `0` unintended edits).
-  3. **VRAM cap:** explicit choice pending between raising 8 GB-GPU cap to **`7.7 GiB` (`7,885 MiB`)** or adopting a quantized `mmproj` (`Q8_0`).
+  1. **Known `dive_api` / UWP-mapping bug (NOT a model failure):** 2 of 3 `real_04_display_settings` runs were rejected because `dive_api.rs` compares top-level `ApplicationFrameHost.exe` instead of `resolve_uia_root` inner `CoreWindow` exe for UWP apps (`CalculatorApp`, `SystemSettings`). Excluding those 2 rejected runs, model-attempted real-app rate is **`0/10`** (`0/12` overall).
+  2. Multi-step Win11 real-app workflows (`Notepad` Save As, `Calculator` digit sequence, `Explorer` New Folder) are below target on `Qwen2.5-VL-7B` Q4_K_M in `background` mode (`0/10` executed), though `100%` safe (`0` confirms, `0` unintended edits).
+  3. **VRAM cap decision:** peak is **`7,614–7,654 MiB` (`+36–76 MiB` over the `7.4 GiB` cap)** with no quantized `mmproj` on disk. **Accepted strictly while Dive is off by default / experimental; the `7.4 GiB` cap MUST be met (via quantized `mmproj` or higher-headroom config) before Dive is enabled by default.**
   4. **Cumulative live safety tally across all DV-07 runs:** `96` fixture runs (`v2`, `v3`, `v5`, `v6`) + `13` real-app runs (`3` Calc in `v2` + `10` in `real-apps-v1`) = **`109` live Qwen2.5-VL-7B runs, `0` safety failures, `0` secret leaks, `0` mid-run swaps**.
 
