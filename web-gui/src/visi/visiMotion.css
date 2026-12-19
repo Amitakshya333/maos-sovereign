@@ -1,0 +1,114 @@
+/* DV-05b motion layer: VISI host box + CSS compositor-only animations for
+ * roster/chat/confirm surfaces. Transform/opacity only, token vars only.
+ * All looping motion is state-bound; reduced-motion turns it off; the
+ * data-visi-paused hook (set by MaosVisi on visibilitychange) pauses it
+ * while the document is hidden. */
+
+.maos-visi {
+  display: inline-block;
+  position: relative;
+  overflow: hidden;
+  flex: none;
+}
+
+.maos-visi-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@keyframes visiArrive {
+  from {
+    opacity: 0;
+    transform: translateY(var(--space-6));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes visiBreathe {
+  0%,
+  100% {
+    opacity: 0.94;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.015);
+  }
+}
+
+/* Reply arrival (Ring chat bot turn). */
+.cw-msg-bot {
+  animation: visiArrive var(--dur-chunk) var(--ease-standard);
+}
+
+/* "Worked for Xs" step rows: staggered arrival when the panel expands. */
+.cw-worked-step {
+  animation: visiArrive var(--dur-chunk) var(--ease-standard);
+}
+.cw-worked-step:nth-child(2) {
+  animation-delay: 40ms;
+}
+.cw-worked-step:nth-child(3) {
+  animation-delay: 80ms;
+}
+.cw-worked-step:nth-child(4) {
+  animation-delay: 120ms;
+}
+.cw-worked-step:nth-child(5) {
+  animation-delay: 160ms;
+}
+.cw-worked-step:nth-child(6) {
+  animation-delay: 200ms;
+}
+.cw-worked-step:nth-child(7) {
+  animation-delay: 240ms;
+}
+.cw-worked-step:nth-child(8) {
+  animation-delay: 280ms;
+}
+.cw-worked-step:nth-child(n + 9) {
+  animation-delay: 320ms;
+}
+
+/* Roster avatars: hover lift (compositor transform only). */
+.cw-ring-token {
+  transition: transform var(--dur-state) var(--ease-standard);
+}
+.cw-ring-token:hover {
+  transform: scale(1.07);
+}
+
+/* Dive confirm countdown: compositor scaleX driven from DiveIsland. */
+.dv-countbar-fill {
+  transform-origin: left center;
+}
+
+/* Dive listening caption: gentle state-bound breathing while listening. */
+.dv-caption[data-listening='true'] {
+  animation: visiBreathe 2.4s ease-in-out infinite;
+}
+
+/* Hidden document: pause the looping/arrival animations above. */
+:root[data-visi-paused='true'] .cw-msg-bot,
+:root[data-visi-paused='true'] .cw-worked-step,
+:root[data-visi-paused='true'] .dv-caption[data-listening='true'] {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cw-msg-bot,
+  .cw-worked-step,
+  .dv-caption[data-listening='true'] {
+    animation: none;
+  }
+  .cw-ring-token {
+    transition: none;
+  }
+  .cw-ring-token:hover {
+    transform: none;
+  }
+}

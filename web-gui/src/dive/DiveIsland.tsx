@@ -22,6 +22,7 @@ import {
 } from './diveClient';
 import { startDiveMock, type DiveMockHandle } from './diveMock';
 import type { DiveMode, DiveStreamEvent } from './diveTypes';
+import { MaosVisi, type VisiMood } from '../visi/MaosVisi';
 import './dive.css';
 
 const CONSENT_KEY = 'maos-dive-consent-v1';
@@ -30,6 +31,28 @@ const MODES: { id: DiveMode; label: string }[] = [
   { id: 'background', label: 'Background' },
   { id: 'drive', label: 'Drive' },
 ];
+
+// CONTRACTS section 3 phase names stay the source of truth; this only maps
+// them onto the VISI figure's mood (DV-05b).
+function diveMood(phase: DiveIslandState['phase']): VisiMood {
+  switch (phase) {
+    case 'listening':
+      return 'listening';
+    case 'thinking':
+      return 'thinking';
+    case 'working':
+      return 'working';
+    case 'needs_you':
+      return 'needsYou';
+    case 'done':
+      return 'done';
+    case 'stopped':
+    case 'could_not':
+      return 'failed';
+    default:
+      return 'idle';
+  }
+}
 
 type TauriEventApi = {
   listen?: (event: string, cb: (e: { payload: unknown }) => void) => Promise<() => void>;
@@ -281,6 +304,13 @@ export function DiveIslandHost() {
     <div className="dv-root">
       <section className="dv-card" aria-label="Dive" data-testid="dive-island">
         <div className="dv-header">
+          <MaosVisi
+            mood={diveMood(state.phase)}
+            framing="face"
+            label="Dive figure"
+            style={{ width: 28, height: 28 }}
+            fallback={<span aria-hidden="true">◆</span>}
+          />
           <span className="dv-title">Dive</span>
           <span className="dv-phase" role="status">{divePhaseLabel(state)}</span>
           <button type="button" className="dv-close" aria-label="Hide Dive panel" onClick={() => setOpen(false)}>
@@ -374,7 +404,7 @@ export function DiveIslandHost() {
           )}
         </div>
 
-        <div className="dv-caption" role="status" aria-live="polite">
+        <div className="dv-caption" role="status" aria-live="polite" data-listening={state.phase === 'listening'}>
           {captionShown ? (
             <span>
               {state.captionFinal || state.captionText}
@@ -402,7 +432,7 @@ export function DiveIslandHost() {
               {confirm.targetName ? ` → ${confirm.targetName}` : ''} — {confirm.reason}
             </div>
             <div className="dv-countbar" aria-hidden="true">
-              <div className="dv-countbar-fill" style={{ width: `${confirmPct}%` }} />
+              <div className="dv-countbar-fill" style={{ width: '100%', transform: `scaleX(${confirmPct / 100})` }} />
             </div>
             <div className="dv-status">
               {secondsLeft > 0 ? `Saying no in ${secondsLeft}s if you do nothing.` : 'Time up — saying no.'}

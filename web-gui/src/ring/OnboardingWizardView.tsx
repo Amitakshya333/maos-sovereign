@@ -17,6 +17,7 @@ import type {
   SourceProfile,
   VaultSourceRow,
 } from './ringTypes';
+import { MaosVisi } from '../visi/MaosVisi';
 
 export interface OnboardingWizardViewProps {
   onComplete: () => void;
@@ -207,6 +208,13 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
               Connect folders, review what MAOS detects, and confirm before anything goes live.
             </p>
           </div>
+          <MaosVisi
+            mood="idle"
+            framing="bust"
+            label="Welcome"
+            style={{ width: 72, height: 72 }}
+            fallback={<span aria-hidden="true">◆</span>}
+          />
           <div className="cw-wizard-steps" aria-label="Onboarding progress">
             <span className={`cw-filter-pill ${step === 1 ? 'active' : ''}`}>1. Connect</span>
             <span className={`cw-filter-pill ${step === 2 ? 'active' : ''}`}>2. Review draft</span>
