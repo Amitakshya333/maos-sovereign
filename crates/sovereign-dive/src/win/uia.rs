@@ -27,8 +27,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -44,7 +44,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindow, SW_RESTORE, WM_CLOSE,
 };
 
 pub const MAX_PROMPT_ELEMENTS: usize = 300;
@@ -604,40 +605,121 @@ pub fn find_window_by_pid(pid: u32) -> Option<usize> {
         .map(|h| h.0 as usize)
 }
 
-/// Find the first visible top-level window whose process executable basename matches `exe_needle`
-/// (case-insensitive, ignoring optional `.exe` suffix).
-pub fn find_window_by_exe(exe_needle: &str) -> Option<usize> {
-    let want = exe_needle
+/// Window class name for `hwnd`, or empty string if unavailable.
+pub fn window_class(hwnd: usize) -> String {
+    if hwnd == 0 {
+        return String::new();
+    }
+    class_name_of(hwnd_from_usize(hwnd))
+}
+
+/// Process ID owning `hwnd` (uses `resolve_uia_root` so UWP Store apps return the app PID,
+/// not `ApplicationFrameHost.exe`).
+pub fn window_app_pid(hwnd: usize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    resolve_uia_root(hwnd).0
+}
+
+/// Return all visible top-level windows matching `target_app`:
+/// - `explorer`: matches class `CabinetWClass` ONLY (never `Shell_TrayWnd` taskbar or `Progman` desktop).
+/// - UWP apps (`CalculatorApp`, `SystemSettings`): matches inner `CoreWindow` exe basename via
+///   `resolve_uia_root` (with title fallback for `ApplicationFrameWindow`).
+/// - All other apps (e.g. `Notepad`): matches exe basename (case-insensitive, ignoring `.exe`).
+pub fn find_matching_windows(target_app: &str) -> Vec<usize> {
+    let want = target_app
         .trim()
         .to_ascii_lowercase()
         .trim_end_matches(".exe")
         .to_owned();
     if want.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let mut out = Vec::new();
     for h in visible_top_hwnds() {
-        let pid = pid_of(h);
-        if let Some(base) = process_exe_basename(pid) {
-            let got = base.to_ascii_lowercase();
-            let got_stem = got.trim_end_matches(".exe");
-            if got_stem == want {
-                return Some(h.0 as usize);
+        let raw = h.0 as usize;
+        let cls = class_name_of(h);
+        if want == "explorer" {
+            if cls == "CabinetWClass" {
+                out.push(raw);
+            }
+            continue;
+        }
+        let (app_pid, _) = resolve_uia_root(raw);
+        let top_pid = pid_of(h);
+        let exe_match = [app_pid, top_pid].into_iter().any(|p| {
+            process_exe_basename(p).is_some_and(|b| {
+                b.to_ascii_lowercase().trim_end_matches(".exe") == want
+            })
+        });
+        if exe_match {
+            out.push(raw);
+            continue;
+        }
+        if cls == FRAME_HOST_CLASS {
+            let title = window_title(raw).to_ascii_lowercase();
+            let title_match = (matches!(want.as_str(), "calculatorapp" | "calc" | "calculator")
+                && title.contains("calculator"))
+                || (want == "systemsettings" && title.contains("settings"));
+            if title_match {
+                out.push(raw);
             }
         }
     }
-    None
+    out
+}
+
+/// Find the first visible top-level window matching `exe_needle` using [`find_matching_windows`].
+pub fn find_window_by_exe(exe_needle: &str) -> Option<usize> {
+    find_matching_windows(exe_needle).into_iter().next()
 }
 
 /// Restore (if minimized) and attempt to bring `hwnd` to the foreground.
-pub fn focus_window(hwnd: usize) {
+/// Returns `true` when Windows actually made `hwnd` the foreground window.
+pub fn focus_window(hwnd: usize) -> bool {
     if hwnd == 0 {
-        return;
+        return false;
     }
     let h = hwnd_from_usize(hwnd);
     // SAFETY: Standard window restore + foreground focus calls.
     unsafe {
         let _ = ShowWindow(h, SW_RESTORE);
         let _ = SetForegroundWindow(h);
+    }
+    foreground_hwnd() == hwnd
+}
+
+/// Close a window we own via `WM_CLOSE`, waiting up to `grace` before terminating
+/// its owning PID (only safe for windows confirmed newly created by the caller).
+pub fn close_owned_window(hwnd: usize, fallback_pid: Option<u32>, grace: Duration) {
+    if hwnd != 0 {
+        let h = hwnd_from_usize(hwnd);
+        // SAFETY: Sending WM_CLOSE to an owned top-level window.
+        let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0)) };
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: Plain validity check on HWND.
+            if !unsafe { IsWindow(Some(h)) }.as_bool() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let pid = fallback_pid
+        .filter(|p| *p != 0)
+        .or_else(|| (hwnd != 0).then(|| window_app_pid(hwnd)).filter(|p| *p != 0));
+    if let Some(pid) = pid {
+        // Never terminate the Windows shell host (`explorer.exe`) — WM_CLOSE only.
+        if process_exe_basename(pid).is_some_and(|b| b.eq_ignore_ascii_case("explorer.exe")) {
+            return;
+        }
+        // SAFETY: Limited terminate handle on an eval-owned child process, closed via ProcessHandle drop.
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            let guard = ProcessHandle(handle);
+            // SAFETY: Terminating the eval-owned process after WM_CLOSE grace period expired.
+            let _ = unsafe { TerminateProcess(guard.0, 1) };
+        }
     }
 }
 
