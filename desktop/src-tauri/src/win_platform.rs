@@ -100,6 +100,7 @@ extern "system" {
     fn SystemParametersInfoW(action: u32, param: u32, data: *mut u8, flags: u32) -> i32;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn SetWindowLongW(hwnd: isize, index: i32, style: i32) -> i32;
+    fn ReleaseCapture() -> i32;
     fn SetWindowPos(
         hwnd: isize,
         insert_after: isize,
@@ -645,8 +646,27 @@ fn strip_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
-/// Starts a native file drag on a dedicated STA thread. Call only with a confined artifact path.
-pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<(), String> {
+/// Human-readable status summary for `SHDoDragDrop` return values.
+#[cfg(any(windows, test))]
+fn describe_drag_result(hr: i32, performed: u32) -> &'static str {
+    const DRAGDROP_S_DROP: i32 = 0x0004_0100;
+    const DRAGDROP_S_CANCEL: i32 = 0x0004_0101;
+    if hr == DRAGDROP_S_DROP && performed != 0 {
+        "dropped"
+    } else if hr == DRAGDROP_S_CANCEL {
+        "cancelled"
+    } else if hr >= 0 {
+        "completed"
+    } else {
+        "failed"
+    }
+}
+
+/// Runs a native OLE file drag **on the calling UI thread** (required by Win32
+/// `SHDoDragDrop` so it shares the HWND's mouse input/capture queue and delivers
+/// `CF_HDROP` to Desktop, File Explorer, and other apps). Call only with a
+/// confined artifact path and from the window's owning UI thread.
+pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -654,72 +674,84 @@ pub fn start_artifact_file_drag(hwnd: isize, path: &std::path::Path) -> Result<(
             return Err("artifact drag requires a live window and existing file".to_owned());
         }
         let path = strip_verbatim_prefix(path);
-        std::thread::Builder::new()
-            .name("maos-artifact-drag-sta".to_owned())
-            .spawn(move || {
-                // SAFETY: SHDoDragDrop requires OLE drag-and-drop initialization on this dedicated STA thread; null reserved is valid.
-                let hr = unsafe { OleInitialize(std::ptr::null_mut()) };
-                if hr < 0 {
-                    return Err(format!("OleInitialize failed: 0x{:08X}", hr as u32));
-                }
-                let _apartment = OleApartment;
-                let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-                wide.push(0);
-                // SAFETY: wide is a valid nul-terminated path for the duration of the call.
-                let absolute = PidlGuard(unsafe { ILCreateFromPathW(wide.as_ptr()) });
-                if absolute.0.is_null() {
-                    return Err(format!("ILCreateFromPathW failed for {}", path.display()));
-                }
-                // SAFETY: absolute is a live PIDL allocated above; ILClone returns an owned copy.
-                let parent = PidlGuard(unsafe { ILClone(absolute.0) });
-                if parent.0.is_null() {
-                    return Err("ILClone failed".to_owned());
-                }
-                // SAFETY: absolute is a valid full PIDL; the returned pointer aliases it and remains live.
-                let child = unsafe { ILFindLastID(absolute.0) };
-                if child.is_null() {
-                    return Err("artifact path has no shell item".to_owned());
-                }
-                // SAFETY: parent is a valid owned full PIDL and is modified in place to its parent folder.
-                if unsafe { ILRemoveLastID(parent.0) } == 0 {
-                    return Err("artifact path has no parent folder".to_owned());
-                }
-                let children = [child];
-                let iid = Guid {
-                    data1: 0x0000_010e,
-                    data2: 0,
-                    data3: 0,
-                    data4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46],
-                };
-                let mut raw = std::ptr::null_mut();
-                // SAFETY: parent/child PIDLs remain live, iid is IID_IDataObject, and raw is an output slot.
-                let hr = unsafe {
-                    SHCreateDataObject(
-                        parent.0,
-                        1,
-                        children.as_ptr(),
-                        std::ptr::null_mut(),
-                        &iid,
-                        &mut raw,
-                    )
-                };
-                if hr < 0 || raw.is_null() {
-                    return Err(format!("SHCreateDataObject failed: 0x{:08X}", hr as u32));
-                }
-                let _data = DataObjectGuard(raw.cast::<Unknown>());
-                let mut performed = 0u32;
-                // SAFETY: hwnd is the live Tauri notch window; _data owns IDataObject through the drag call.
-                let hr =
-                    unsafe { SHDoDragDrop(hwnd, raw, std::ptr::null_mut(), 1, &mut performed) };
-                if hr < 0 {
-                    Err(format!("SHDoDragDrop failed: 0x{:08X}", hr as u32))
-                } else {
-                    Ok(())
-                }
-            })
-            .map_err(|e| format!("failed to start STA drag thread: {e}"))?
-            .join()
-            .map_err(|_| "STA drag thread panicked".to_owned())?
+        // SAFETY: SHDoDragDrop requires OLE initialization on this UI thread.
+        // OleInitialize is ref-counted (returns S_FALSE if Tauri already initialized OLE).
+        let hr = unsafe { OleInitialize(std::ptr::null_mut()) };
+        if hr < 0 {
+            return Err(format!("OleInitialize failed: 0x{:08X}", hr as u32));
+        }
+        let _apartment = OleApartment;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: wide is a valid nul-terminated path for the duration of the call.
+        let absolute = PidlGuard(unsafe { ILCreateFromPathW(wide.as_ptr()) });
+        if absolute.0.is_null() {
+            return Err(format!("ILCreateFromPathW failed for {}", path.display()));
+        }
+        // SAFETY: absolute is a live PIDL allocated above; ILClone returns an owned copy.
+        let parent = PidlGuard(unsafe { ILClone(absolute.0) });
+        if parent.0.is_null() {
+            return Err("ILClone failed".to_owned());
+        }
+        // SAFETY: absolute is a valid full PIDL; the returned pointer aliases it and remains live.
+        let child = unsafe { ILFindLastID(absolute.0) };
+        if child.is_null() {
+            return Err("artifact path has no shell item".to_owned());
+        }
+        // SAFETY: parent is a valid owned full PIDL and is modified in place to its parent folder.
+        if unsafe { ILRemoveLastID(parent.0) } == 0 {
+            return Err("artifact path has no parent folder".to_owned());
+        }
+        let children = [child];
+        let iid = Guid {
+            data1: 0x0000_010e,
+            data2: 0,
+            data3: 0,
+            data4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46],
+        };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: parent/child PIDLs remain live, iid is IID_IDataObject, and raw is an output slot.
+        let hr = unsafe {
+            SHCreateDataObject(
+                parent.0,
+                1,
+                children.as_ptr(),
+                std::ptr::null_mut(),
+                &iid,
+                &mut raw,
+            )
+        };
+        if hr < 0 || raw.is_null() {
+            return Err(format!("SHCreateDataObject failed: 0x{:08X}", hr as u32));
+        }
+        let _data = DataObjectGuard(raw.cast::<Unknown>());
+        // Release WebView2's implicit mouse capture on this UI thread so SHDoDragDrop
+        // can run its modal OLE drag loop and track the pointer across Desktop/Explorer.
+        // SAFETY: ReleaseCapture has no pointer arguments or preconditions.
+        unsafe { ReleaseCapture() };
+        let mut performed = 0u32;
+        const DROPEFFECT_COPY: u32 = 1;
+        // SAFETY: hwnd is the live Tauri notch window owned by this thread; _data owns IDataObject.
+        let hr = unsafe {
+            SHDoDragDrop(
+                hwnd,
+                raw,
+                std::ptr::null_mut(),
+                DROPEFFECT_COPY,
+                &mut performed,
+            )
+        };
+        let outcome = describe_drag_result(hr, performed);
+        eprintln!(
+            "[notch] SHDoDragDrop {outcome}: hr=0x{:08X} performed={performed} path={}",
+            hr as u32,
+            path.display()
+        );
+        if hr < 0 {
+            Err(format!("SHDoDragDrop failed: 0x{:08X}", hr as u32))
+        } else {
+            Ok(outcome.to_owned())
+        }
     }
     #[cfg(not(windows))]
     {
@@ -847,6 +879,14 @@ mod tests {
         assert_eq!(policy.flags, 2);
         assert_eq!(policy.gradient_color, 0xB80A0A0C);
         assert_eq!(policy.animation_id, 0);
+    }
+
+    #[test]
+    fn describe_drag_result_classifies_drop_cancel_and_error() {
+        assert_eq!(describe_drag_result(0x0004_0100, 1), "dropped");
+        assert_eq!(describe_drag_result(0x0004_0101, 0), "cancelled");
+        assert_eq!(describe_drag_result(0, 0), "completed");
+        assert_eq!(describe_drag_result(-2147467259, 0), "failed");
     }
 
     #[test]

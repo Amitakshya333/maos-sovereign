@@ -2579,7 +2579,7 @@ fn notch_open_main(app: tauri::AppHandle) -> Result<(), String> {
 async fn notch_start_artifact_drag(
     app: tauri::AppHandle,
     artifact_id: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let window = app
         .get_webview_window(NOTCH_WINDOW_LABEL)
         .ok_or_else(|| "notch window is unavailable".to_owned())?;
@@ -2596,14 +2596,24 @@ async fn notch_start_artifact_drag(
             eprintln!("[notch] artifact drag rejected for '{artifact_id}': {e}");
             e
         })?;
-    // Run SHDoDragDrop off the UI thread so the main Win32 message pump stays responsive.
-    tauri::async_runtime::spawn_blocking(move || win_platform::start_artifact_file_drag(hwnd, &path))
-        .await
-        .map_err(|e| format!("artifact drag task failed: {e}"))?
-        .map_err(|e| {
-            eprintln!("[notch] artifact drag failed: {e}");
-            e
-        })
+    // SHDoDragDrop must run on the window's owning Win32 UI thread so it shares
+    // the mouse input/capture queue; await the outcome asynchronously.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let res = win_platform::start_artifact_file_drag(hwnd, &path);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("failed to dispatch artifact drag to UI thread: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .unwrap_or_else(|_| Err("artifact drag did not complete".to_owned()))
+    })
+    .await
+    .map_err(|e| format!("artifact drag task failed: {e}"))?
+    .map_err(|e| {
+        eprintln!("[notch] artifact drag failed: {e}");
+        e
+    })
 }
 
 fn main() {
