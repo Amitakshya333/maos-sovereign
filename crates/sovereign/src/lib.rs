@@ -15,3 +15,4 @@ pub mod server;
 pub mod services;
 pub mod tui;
 pub mod vault_api;
+pub mod voice;

@@ -143,6 +143,40 @@ pub struct SovereignConfig {
     pub ring: RingConfig,
     pub vault: VaultConfig,
     pub code: CodeConfig,
+    pub voice: VoiceConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    pub hotkey: String,
+    pub engine: String,
+    pub model_path: Option<PathBuf>,
+    pub model_sha256: Option<String>,
+    pub decoder_path: Option<PathBuf>,
+    pub decoder_sha256: Option<String>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub tokenizer_sha256: Option<String>,
+    pub sample_rate: u32,
+    pub threads: u32,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hotkey: "Ctrl+Alt+M".to_owned(),
+            engine: "whisper".to_owned(),
+            model_path: None,
+            model_sha256: None,
+            decoder_path: None,
+            decoder_sha256: None,
+            tokenizer_path: None,
+            tokenizer_sha256: None,
+            sample_rate: 16_000,
+            threads: 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -249,6 +283,23 @@ struct RawConfig {
     vault: RawVault,
     #[serde(default)]
     code: RawCode,
+    #[serde(default)]
+    voice: RawVoice,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawVoice {
+    enabled: Option<bool>,
+    hotkey: Option<String>,
+    engine: Option<String>,
+    model_path: Option<String>,
+    model_sha256: Option<String>,
+    decoder_path: Option<String>,
+    decoder_sha256: Option<String>,
+    tokenizer_path: Option<String>,
+    tokenizer_sha256: Option<String>,
+    sample_rate: Option<u32>,
+    threads: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -419,6 +470,102 @@ struct RawEmbeddings {
     tokenizer_sha256: Option<String>,
     tokenizer_size_bytes: Option<u64>,
     fts_weight: Option<f64>,
+}
+
+/// Parse `[voice]` section (`docs/dive/CONTRACTS.md` §5).
+fn parse_voice_config(raw: &RawVoice, base_dir: &Path) -> Result<VoiceConfig> {
+    let enabled = raw.enabled.unwrap_or(false);
+    let hotkey = raw
+        .hotkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Ctrl+Alt+M")
+        .to_owned();
+    let engine = raw
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("whisper")
+        .to_ascii_lowercase();
+    if engine != "whisper" && engine != "earlybird" {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid [voice].engine '{engine}': expected 'whisper' or 'earlybird'"
+        )));
+    }
+    let sample_rate = raw.sample_rate.unwrap_or(16_000);
+    if sample_rate == 0 {
+        return Err(SovereignError::InvalidInput(
+            "invalid [voice].sample_rate 0: must be > 0".to_owned(),
+        ));
+    }
+    let threads = raw.threads.unwrap_or(2).clamp(1, 32);
+    let model_path = resolve_optional(base_dir, raw.model_path.as_deref());
+    let model_sha256 = clean_opt(raw.model_sha256.clone()).map(|s| s.to_ascii_lowercase());
+    let decoder_path = resolve_optional(base_dir, raw.decoder_path.as_deref());
+    let decoder_sha256 = clean_opt(raw.decoder_sha256.clone()).map(|s| s.to_ascii_lowercase());
+    let tokenizer_path = resolve_optional(base_dir, raw.tokenizer_path.as_deref());
+    let tokenizer_sha256 = clean_opt(raw.tokenizer_sha256.clone()).map(|s| s.to_ascii_lowercase());
+
+    if enabled {
+        let Some(ref path) = model_path else {
+            return Err(SovereignError::PolicyDenied(
+                "[voice] enabled=true requires [voice].model_path".to_owned(),
+            ));
+        };
+        let expected = model_sha256.as_deref().unwrap_or("");
+        if expected.is_empty() {
+            return Err(SovereignError::PolicyDenied(
+                "[voice] enabled=true requires [voice].model_sha256".to_owned(),
+            ));
+        }
+        if path.is_file() {
+            let actual = sovereign_llm::compute_file_sha256_chunked(path).map_err(|_| {
+                SovereignError::PolicyDenied("voice.model_path sha256 mismatch".to_owned())
+            })?;
+            if actual != expected {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "voice.model_path sha256 mismatch: expected {expected}, got {actual}"
+                )));
+            }
+        }
+        // Directory form: verify encoder_model.onnx inside it (or onnx/encoder_model.onnx).
+        else if path.is_dir() {
+            let enc = if path.join("onnx").join("encoder_model.onnx").is_file() {
+                path.join("onnx").join("encoder_model.onnx")
+            } else {
+                path.join("encoder_model.onnx")
+            };
+            let actual = sovereign_llm::compute_file_sha256_chunked(&enc).map_err(|_| {
+                SovereignError::PolicyDenied("voice.model_path encoder sha256 mismatch".to_owned())
+            })?;
+            if actual != expected {
+                return Err(SovereignError::PolicyDenied(format!(
+                    "voice.model_path sha256 mismatch: expected {expected}, got {actual}"
+                )));
+            }
+        } else {
+            return Err(SovereignError::Unavailable(format!(
+                "[voice].model_path not found: {}",
+                path.display()
+            )));
+        }
+    }
+
+    Ok(VoiceConfig {
+        enabled,
+        hotkey,
+        engine,
+        model_path,
+        model_sha256,
+        decoder_path,
+        decoder_sha256,
+        tokenizer_path,
+        tokenizer_sha256,
+        sample_rate,
+        threads,
+    })
 }
 
 /// Parse the `[vault]` section (CONTRACTS 6); relative paths resolve under `data_dir`.
@@ -773,6 +920,7 @@ impl SovereignConfig {
             repo_root: resolve_optional(&base_dir, raw.code.repo_root.as_deref()),
             context_window: raw.code.context_window,
         };
+        let voice = parse_voice_config(&raw.voice, &base_dir)?;
         let mut protected_paths = vec![
             data_dir.clone(),
             web_gui_dist.clone(),
@@ -845,6 +993,7 @@ impl SovereignConfig {
             ring,
             vault,
             code,
+            voice,
         })
     }
 
@@ -2281,6 +2430,59 @@ mod tests {
             Some(ws.join("repo").as_path())
         );
         assert_eq!(loaded_present.code.context_window, Some(16384));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_config_defaults_and_verifies_sha256() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_voice_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let ws = dir.join("workspace");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let cfg_omitted = dir.join("omitted.toml");
+        std::fs::write(
+            &cfg_omitted,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded = SovereignConfig::load_with_env(Some(&cfg_omitted), None, None, None).unwrap();
+        assert!(!loaded.voice.enabled);
+        assert_eq!(loaded.voice.hotkey, "Ctrl+Alt+M");
+        assert_eq!(loaded.voice.engine, "whisper");
+        assert_eq!(loaded.voice.sample_rate, 16_000);
+        assert_eq!(loaded.voice.threads, 2);
+
+        let model = dir.join("encoder_model.onnx");
+        std::fs::write(&model, b"fake-onnx").unwrap();
+        let good_sha = sovereign_llm::compute_file_sha256_chunked(&model).unwrap();
+
+        let cfg_bad_sha = dir.join("bad_sha.toml");
+        std::fs::write(
+            &cfg_bad_sha,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n[voice]\nenabled = true\nmodel_path = \"./encoder_model.onnx\"\nmodel_sha256 = \"0000\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&cfg_bad_sha), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("sha256"), "unexpected error: {err}");
+
+        let cfg_good = dir.join("good.toml");
+        std::fs::write(
+            &cfg_good,
+            format!(
+                "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n[voice]\nenabled = true\nengine = \"whisper\"\nmodel_path = \"./encoder_model.onnx\"\nmodel_sha256 = \"{good_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let ok = SovereignConfig::load_with_env(Some(&cfg_good), None, None, None).unwrap();
+        assert!(ok.voice.enabled);
+        assert_eq!(ok.voice.model_sha256.as_deref(), Some(good_sha.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
