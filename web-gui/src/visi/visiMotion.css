@@ -98,17 +98,38 @@
   animation: visiBreathe 2.4s ease-in-out infinite;
 }
 
+@keyframes visiFloat {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-1.5px) scale(1.03);
+  }
+}
+
+.cw-visi-alive {
+  animation: visiFloat 3.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.cw-visi-alive:hover {
+  animation-play-state: paused;
+}
+
 /* Hidden document: pause the looping/arrival animations above. */
 :root[data-visi-paused='true'] .cw-msg-bot,
 :root[data-visi-paused='true'] .cw-worked-step,
-:root[data-visi-paused='true'] .dv-caption[data-listening='true'] {
+:root[data-visi-paused='true'] .dv-caption[data-listening='true'],
+:root[data-visi-paused='true'] .cw-visi-alive {
   animation-play-state: paused;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .cw-msg-bot,
   .cw-worked-step,
-  .dv-caption[data-listening='true'] {
+  .dv-caption[data-listening='true'],
+  .cw-visi-alive {
     animation: none;
   }
   .cw-ring-token {

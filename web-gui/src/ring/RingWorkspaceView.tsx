@@ -33,6 +33,7 @@ import {
   AVATAR_GLYPHS,
   AVATAR_SWATCHES,
   AvatarGlyphButtonIcon,
+  CoworkerAvatarLiveContext,
   CoworkerAvatar,
 } from './CoworkerAvatar';
 import { CUSTOM_COWORKERS_KEY, type StoredCustomCoworker } from './CreateCoworkerView';
@@ -2041,6 +2042,7 @@ export function RingWorkspaceView() {
                         color={row.cw.avatarColor}
                         glyph={row.cw.avatarGlyph}
                         size={44}
+                        live={row.cw.id === activeCoworker.id}
                         working={row.isWorking}
                         unread={row.hasUnread}
                         needsYou={row.hasNeedsYou}
@@ -3175,34 +3177,36 @@ export function RingWorkspaceView() {
             )}
 
             {rightTab === 'overview' && (
-              <ContextPanel
-                coworker={activeCoworker}
-                agentNames={agentNames}
-                state={{
-                  ...state,
-                  thread_files: effectiveFiles,
-                  pending_approval: effectivePendingApproval,
-                  cards: state.cards.filter(
-                    (c) =>
-                      !isApprovalCardDuplicate(c) &&
-                      !(approvalStale && c.kind === 'approval' && c.status === 'pending' && !c.is_routine),
-                  ),
-                }}
-                journals={journals}
-                undoOutcomes={run.undoOutcomes}
-                routines={routines}
-                contacts={contacts}
-                previewingVpath={preview?.vpath}
-                onPreviewFile={(item) => void handlePreviewFile(item)}
-                onDownloadArtifact={(id, name) => void downloadArtifact(id, name)}
-                onRevealPath={handleRevealPath}
-                onUndoMemory={(jid) => void handleUndoMemory(jid)}
-                onUndoJournal={(jid) => void run.undo(jid)}
-                onToggleRoutine={(r) => void handleToggleRoutine(r)}
-                onJumpToApproval={() => {
-                  document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }}
-              />
+              <CoworkerAvatarLiveContext.Provider value={activeCoworker.name.toLowerCase().trim()}>
+                <ContextPanel
+                  coworker={activeCoworker}
+                  agentNames={agentNames}
+                  state={{
+                    ...state,
+                    thread_files: effectiveFiles,
+                    pending_approval: effectivePendingApproval,
+                    cards: state.cards.filter(
+                      (c) =>
+                        !isApprovalCardDuplicate(c) &&
+                        !(approvalStale && c.kind === 'approval' && c.status === 'pending' && !c.is_routine),
+                    ),
+                  }}
+                  journals={journals}
+                  undoOutcomes={run.undoOutcomes}
+                  routines={routines}
+                  contacts={contacts}
+                  previewingVpath={preview?.vpath}
+                  onPreviewFile={(item) => void handlePreviewFile(item)}
+                  onDownloadArtifact={(id, name) => void downloadArtifact(id, name)}
+                  onRevealPath={handleRevealPath}
+                  onUndoMemory={(jid) => void handleUndoMemory(jid)}
+                  onUndoJournal={(jid) => void run.undo(jid)}
+                  onToggleRoutine={(r) => void handleToggleRoutine(r)}
+                  onJumpToApproval={() => {
+                    document.querySelector('.ring-approval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }}
+                />
+              </CoworkerAvatarLiveContext.Provider>
             )}
 
             {rightTab === 'files' && (

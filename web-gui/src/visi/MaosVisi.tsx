@@ -42,7 +42,7 @@ export type VisiMood =
 
 type VisiModule = typeof import('./visiLazy');
 
-const MAX_LIVE_WEBGL = 3;
+const MAX_LIVE_WEBGL = 6;
 let liveWebglCount = 0;
 let webglProbe: boolean | null = null;
 
