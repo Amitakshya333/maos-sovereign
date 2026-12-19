@@ -19,6 +19,7 @@ tracing.workspace = true
 uuid.workspace = true
 zip = "2.2"
 sovereign-types.workspace = true
+sovereign-dive = { path = "../sovereign-dive" }
 sovereign-llm = { path = "../sovereign-llm" }
 sovereign-safety = { path = "../sovereign-safety" }
 sovereign-sandbox = { path = "../sovereign-sandbox" }

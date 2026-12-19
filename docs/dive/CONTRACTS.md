@@ -182,3 +182,79 @@ Every event appends through `AuditStore` (`AuditLog`) so `sovereign audit verify
 | `dive_kill_switch` | `run_id`, `trigger` (`esc_twice \| user_takeover \| hook_dead \| ui_stop \| protected_app`), `released_keys`, `stop_latency_ms` |
 | `dive_model_swap` | `run_id`, `from_model`, `to_model`, `reason` |
 | `dive_run_finished` | `run_id`, `status`, `model_claim`, `verified`, `turns`, `elapsed_ms`, `model_swaps` |
+
+---
+
+## 7. Policy seam (frozen in DV-00b)
+
+`crates/sovereign-agent/src/dive/seam.rs` decouples Brain (`DV-03`) from Gate (`DV-04`).
+`sovereign-agent` and `sovereign-safety` depend on `sovereign-dive`; `sovereign-dive` depends on neither.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateVerdict {
+    Allow,
+    Confirm { reason: String },
+    Deny { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRequest {
+    pub run_id: String,
+    pub task: String,
+    pub mode: Mode,
+    pub target: Target,
+    pub target_app: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub lease_id: String,
+    pub run_id: String,
+    pub target: Target,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeReason {
+    RunEnd,
+    Stop,
+    KillSwitch,
+    Timeout,
+    AppExit,
+    ProtectedApp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyError {
+    Denied,
+    TimedOut,
+    ProtectedApp(String),
+    MaosWindow,
+    Unauthorized,
+}
+
+#[async_trait]
+pub trait DivePolicy: Send + Sync {
+    /// Obtain run approval via `ApprovalHub` and mint a memory-only [`Lease`].
+    async fn grant_run(&self, req: &RunRequest) -> Result<Lease, PolicyError>;
+
+    /// Checked before every `observe` and `act`.
+    fn lease_alive(&self, lease: &Lease) -> bool;
+
+    /// Pure, no-I/O gate evaluation for a single command.
+    fn assess(&self, cmd: &Command, target: Option<&AxElement>, obs: &Observation) -> GateVerdict;
+
+    /// Request per-action confirmation; returns `false` on deny or expiry.
+    async fn confirm_action(&self, lease: &Lease, cmd: &Command, reason: &str) -> bool;
+
+    /// Revoke the lease and record `dive_lease_revoked` with the matching reason.
+    fn revoke(&self, lease: &Lease, reason: RevokeReason);
+}
+```
+
+### Ownership rules
+- DV-03 owns `crates/sovereign-agent/src/dive/**` EXCEPT `seam.rs` (frozen) and `policy.rs` (Gate).
+- Gate owns `crates/sovereign/src/dive_auth.rs` (an axum middleware `fn require_dive_owner`); DV-03 owns `dive_api.rs` and applies that middleware.
+- A package may add only its own `pub mod x;` line to a parent module file.

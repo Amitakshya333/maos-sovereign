@@ -6,6 +6,7 @@ pub mod approval;
 pub mod artifacts;
 pub mod code_loop;
 pub mod code_tools;
+pub mod dive;
 pub mod loop_runner;
 pub mod paths;
 pub mod persona;
