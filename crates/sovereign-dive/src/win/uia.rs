@@ -55,6 +55,11 @@ pub const DEFAULT_UIA_TIMEOUT: Duration = Duration::from_millis(2000);
 const DIALOG_CLASS: &str = "#32770";
 const FRAME_HOST_CLASS: &str = "ApplicationFrameWindow";
 const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
+/// Chromium renderer subwindow class marker (`Chrome_RenderWidgetHostHWND`).
+/// The page content UIA tree hangs under this HWND, NOT under the top-level
+/// browser window element — a subtree cache walk from the top HWND only ever
+/// sees browser chrome until Chromium decides to graft the renderer tree in.
+const RENDERER_CLASS_MARKER: &str = "RenderWidgetHostHWND";
 
 /// UIA control type identifiers.
 pub mod control {
@@ -254,6 +259,12 @@ pub fn normalize_uia_tree(
     let mut elements = Vec::new();
     let mut password_rects = Vec::new();
     let mut truncated = false;
+    // Chromium renderer roots can overlap the top-level tree on some builds:
+    // dedupe identical elements/rects so the prompt table never double-lists.
+    let mut seen_elements: std::collections::HashSet<(String, String, i32, i32, i32, i32)> =
+        std::collections::HashSet::new();
+    let mut seen_rects: std::collections::HashSet<(i32, i32, i32, i32)> =
+        std::collections::HashSet::new();
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -271,6 +282,8 @@ pub fn normalize_uia_tree(
         elements: &mut Vec<AxElement>,
         password_rects: &mut Vec<Rect>,
         truncated: &mut bool,
+        seen_elements: &mut std::collections::HashSet<(String, String, i32, i32, i32, i32)>,
+        seen_rects: &mut std::collections::HashSet<(i32, i32, i32, i32)>,
     ) {
         if node.process_id != 0 && is_excluded_pid(node.process_id, excluded_pids) {
             return;
@@ -282,7 +295,15 @@ pub fn normalize_uia_tree(
 
         let secure = node.is_password || under_password;
         if node.is_password && node.screen_rect.w > 0 && node.screen_rect.h > 0 {
-            password_rects.push(node.screen_rect);
+            let k = (
+                node.screen_rect.x,
+                node.screen_rect.y,
+                node.screen_rect.w,
+                node.screen_rect.h,
+            );
+            if seen_rects.insert(k) {
+                password_rects.push(node.screen_rect);
+            }
         }
 
         let here_dialog = in_dialog || (!secure && is_dialog_node(node));
@@ -292,7 +313,22 @@ pub fn normalize_uia_tree(
             || !node.automation_id.trim().is_empty();
 
         if has_bounds && is_promotable_control(node.control_type) && (has_label || secure) {
-            if elements.len() < MAX_PROMPT_ELEMENTS {
+            let dedupe_key = (
+                role_name(node.control_type).to_string(),
+                if !node.name.trim().is_empty() {
+                    node.name.trim().to_string()
+                } else if !node.help_text.trim().is_empty() {
+                    node.help_text.trim().to_string()
+                } else {
+                    node.automation_id.trim().to_string()
+                },
+                node.screen_rect.x,
+                node.screen_rect.y,
+                node.screen_rect.w,
+                node.screen_rect.h,
+            );
+            if seen_elements.insert(dedupe_key) {
+                if elements.len() < MAX_PROMPT_ELEMENTS {
                 let id = (elements.len() + 1) as u32;
                 let value_preview = if secure {
                     None
@@ -330,8 +366,9 @@ pub fn normalize_uia_tree(
                     in_dialog: here_dialog,
                     patterns: node.patterns.clone(),
                 });
-            } else {
-                *truncated = true;
+                } else {
+                    *truncated = true;
+                }
             }
         }
 
@@ -353,6 +390,8 @@ pub fn normalize_uia_tree(
                 elements,
                 password_rects,
                 truncated,
+                seen_elements,
+                seen_rects,
             );
         }
     }
@@ -373,6 +412,8 @@ pub fn normalize_uia_tree(
             &mut elements,
             &mut password_rects,
             &mut truncated,
+            &mut seen_elements,
+            &mut seen_rects,
         );
     }
 
@@ -485,6 +526,30 @@ pub fn resolve_uia_root(hwnd: usize) -> (u32, usize) {
         }
     }
     (host_pid, hwnd)
+}
+
+/// Child HWNDs of Chromium/Electron windows hosting the web renderer
+/// (`Chrome_RenderWidgetHostHWND`). Building a UIA cache from the renderer
+/// HWND forces Chromium to construct its accessibility tree synchronously;
+/// the top-level window's cached subtree otherwise contains only browser
+/// chrome (tabs/toolbar) and intermittently grafts the page tree only after
+/// focus/paint races — the flake behind `elements=4, redacted=0` reruns.
+fn find_renderer_hwnds(hwnd: usize) -> Vec<usize> {
+    let h = hwnd_from_usize(hwnd);
+    let mut children = Vec::<HWND>::new();
+    // SAFETY: `children` outlives EnumChildWindows.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(h),
+            Some(collect_child_hwnds),
+            LPARAM((&mut children as *mut Vec<HWND>) as isize),
+        )
+    };
+    children
+        .into_iter()
+        .filter(|c| class_name_of(*c).contains(RENDERER_CLASS_MARKER))
+        .map(|c| c.0 as usize)
+        .collect()
 }
 
 /// Build a [`Target`] binding `(pid, start_time_100ns, hwnd)` from a live HWND.
@@ -607,6 +672,18 @@ impl ComThreadState {
         self.read_node(&root, false, 0, &mut visited)
     }
 
+    /// Chromium builds its accessibility tree lazily: until the top-level
+    /// element receives focus, walks return only browser chrome (and the
+    /// renderer HWND yields a 3-node "Chrome Legacy Window" stub). Focusing
+    /// the top element activates AX construction; callers re-walk after.
+    /// Best-effort: any failure is ignored (the walk simply stays chrome-only
+    /// and the caller polls again, fail-closed).
+    fn wake_ax_tree(&self, uia_hwnd: usize) {
+        if let Ok(el) = unsafe { self.uia.ElementFromHandle(hwnd_from_usize(uia_hwnd)) } {
+            let _ = unsafe { el.SetFocus() };
+        }
+    }
+
     fn read_node(
         &self,
         el: &IUIAutomationElement,
@@ -723,12 +800,55 @@ pub fn walk_target_raw(
             let res = (|| {
                 let state = ComThreadState::new()?;
                 let root = state.walk_hwnd(uia_hwnd)?;
+                let mut roots = vec![root];
+                // Chromium/Electron: also walk the renderer HWND subtree(s).
+                // ElementFromHandleBuildCache on the renderer forces the
+                // provider to build the page accessibility tree now, instead
+                // of hoping the top-level walk grafts it in on a later poll.
+                // Failures here are non-fatal: the top-level tree still stands
+                // (and observe() callers poll), but a missing renderer tree
+                // must never silently pass as "complete" — normalize() simply
+                // has no page elements, and password rects stay visible to
+                // the caller via the usual fail-closed redaction path only
+                // when a password node is actually present.
+                for child in find_renderer_hwnds(uia_hwnd) {
+                    if child != uia_hwnd {
+                        if let Ok(renderer_root) = state.walk_hwnd(child) {
+                            roots.push(renderer_root);
+                        }
+                    }
+                }
+                // Chromium AX wake: if no walked tree contains a Document
+                // node, the page accessibility tree has not been built yet
+                // (top walk = chrome only, renderer walk = stub). Focus the
+                // top element to activate AX construction, settle briefly,
+                // then re-walk. Only on the stub path — native apps with a
+                // Document never pay this. Duplicates from re-walks are
+                // deduped in normalize_uia_tree.
+                fn has_document(n: &UiaRawNode) -> bool {
+                    n.control_type == control::DOCUMENT
+                        || n.children.iter().any(has_document)
+                }
+                if !roots.iter().any(has_document) {
+                    state.wake_ax_tree(uia_hwnd);
+                    std::thread::sleep(Duration::from_millis(300));
+                    if let Ok(r2) = state.walk_hwnd(uia_hwnd) {
+                        roots.push(r2);
+                    }
+                    for child in find_renderer_hwnds(uia_hwnd) {
+                        if child != uia_hwnd {
+                            if let Ok(rr) = state.walk_hwnd(child) {
+                                roots.push(rr);
+                            }
+                        }
+                    }
+                }
                 drop(state);
                 // SAFETY: All COM interfaces on this thread have been dropped.
                 unsafe {
                     CoUninitialize();
                 }
-                Ok(vec![root])
+                Ok(roots)
             })();
             let _ = tx.send(res);
         })
