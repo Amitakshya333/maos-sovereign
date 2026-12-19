@@ -29,11 +29,20 @@ pub trait Desktop: Send + Sync {
 | `ActOutcome` | `Applied { via, verified }`, `DryRun { description }`, `Refused { code, reason }`, `OutcomeUnknown { released_keys, reason }`, `StaleTarget { reason }`, `NeedQuestion { question }`, `Said { text }`, `Inspect { x, y, w, h }`, `Done { summary }`, `Fail { reason }` | Dispatch is never proof of success (`verified: false` unless explicitly verified). Never auto-retry side effects. |
 | `DiveError` | `TargetNotFound`, `ProtectedApp`, `MaosWindowExcluded`, `UiaUnavailable`, `StaleObservation`, `InvalidCommand`, `PlatformUnsupported`, `Cancelled`, `Io`, `Internal` | MAOS-owned windows always return `MaosWindowExcluded`. |
 
+### Threading Model (A3)
+- `WinDesktop` owns all UIA COM objects on **one dedicated thread** (COM initialized on that thread) and is driven over channels, keeping `WinDesktop: Send + Sync`. Never share COM interface pointers across threads.
+- The daemon invokes `Desktop` methods via `tokio::task::spawn_blocking`.
+
+### `Desktop::act` Scope (A2)
+- Only **OS verbs** (`press`, `type_el`, `focus`, `click`, `type`, `key`, `scroll`, `open`) reach `Desktop::act`.
+- Loop-control verbs (`wait`, `inspect`, `ask`, `say`, `done`, `fail`) are handled by the Dive loop and **must return `DiveError::InvalidCommand`** if passed to `Desktop::act`.
+- `Mode::DryRun` still consumes `obs_id` (same single-use contract as `Background` and `Drive`).
+
 ### Pre-`act` Guards (mandatory in `WinDesktop`)
 1. Observation age ≤ `30 s` (`StaleObservation` otherwise).
 2. Foreground root window still matches `target.hwnd` (in Drive/Background rules per PLAN §3.3).
 3. For `#N` commands, element re-read live: role, name, and rect match within `±1 px` (`StaleTarget` otherwise).
-4. `obs_id` consumed **before** invoking UIA pattern or `SendInput`.
+4. `obs_id` consumed **before** invoking UIA pattern or `SendInput` (including in `DryRun`).
 5. User holding any modifier/mouse button refuses `SendInput` (Drive mode).
 
 ---
@@ -87,7 +96,14 @@ Reconnect supports `Last-Event-ID`. Keep-alive every `15 s` with comment `"keep-
 
 ## 4. HTTP Endpoints (`/api/dive/*`)
 
-**Auth rule (R4):** Every `/api/dive/*` route requires **loopback peer (`127.0.0.1` / `::1`) AND local workstation owner token**. Remote LAN / non-owner callers receive **`403 Forbidden`**.
+**Auth rule (R4, A1):** Every `/api/dive/*` route requires **both**:
+1. `resolve_caller_from_token` (`crates/sovereign/src/server.rs:1281-1293`) returning `Some(Caller::workstation_admin())` (the daemon session token), **AND**
+2. `ConnectInfo<SocketAddr>` peer `ip().is_loopback()` (`127.0.0.1` / `::1`).
+
+In `--lan` mode the daemon bearer token is distributed to LAN clients (`crates/sovereign/src/server.rs:1123-1128`), so the **loopback peer check is the real guard**.
+Required R4 tests:
+- LAN mode + daemon token + non-loopback peer → **`403 Forbidden`**.
+- `ring_users` token from loopback → **`403 Forbidden`**.
 
 | Method & Path | Request Body | Success Response | Key Error Codes |
 |---|---|---|---|
@@ -141,6 +157,7 @@ Verified free against every existing MAOS shortcut:
 - Global search: `Ctrl+K` — no collision.
 - Dive kill switches: `Esc` twice (≤ 1 s) and Windows `Ctrl+Alt+Esc` — no collision.
 - Zero matches for `Alt+M` / `Ctrl+Alt+M` in `desktop/src-tauri/src` and `web-gui/src`.
+- Note: `Ctrl+Alt+M` equals `AltGr+M` on some European keyboard layouts; keep `[voice].hotkey` configurable.
 
 ---
 

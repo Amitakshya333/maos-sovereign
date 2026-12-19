@@ -3854,6 +3854,7 @@ dependencies = [
  "chrono",
  "clap",
  "console",
+ "cpal",
  "futures-util",
  "hex",
  "lettre",
@@ -3912,7 +3913,6 @@ dependencies = [
 name = "sovereign-dive"
 version = "0.1.0"
 dependencies = [
- "cpal",
  "hex",
  "image",
  "serde",

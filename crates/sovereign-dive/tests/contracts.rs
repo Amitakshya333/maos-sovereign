@@ -78,7 +78,58 @@ fn dry_run_and_settle_round_trip() {
         )
         .unwrap();
     assert!(matches!(out, ActOutcome::DryRun { .. }));
+    // DryRun still consumes obs_id.
+    let replay = desktop.act(
+        &obs.obs_id,
+        &Command::Press { target_el: 1 },
+        Mode::DryRun,
+    );
+    assert!(matches!(replay, Err(DiveError::StaleObservation(_))));
     assert!(!desktop.settle(&obs, Duration::from_millis(50)).is_changed());
+}
+
+#[test]
+fn act_rejects_loop_verbs_without_consuming_obs_id() {
+    let desktop = FakeDesktop::default_fixture();
+    let obs = desktop.observe(Target::new(1, 2, 3)).unwrap();
+    let loop_cmds = vec![
+        Command::Wait { ms: 100 },
+        Command::Inspect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+        Command::Ask {
+            question: "continue?".into(),
+        },
+        Command::Say {
+            text: "working".into(),
+        },
+        Command::Done {
+            summary: "ok".into(),
+        },
+        Command::Fail {
+            reason: "nope".into(),
+        },
+    ];
+    for cmd in loop_cmds {
+        assert!(!cmd.is_os_verb());
+        let res = desktop.act(&obs.obs_id, &cmd, Mode::Background);
+        assert!(
+            matches!(res, Err(DiveError::InvalidCommand(_))),
+            "expected InvalidCommand for {}",
+            cmd.verb_name()
+        );
+    }
+    // obs_id remains usable for a real OS verb.
+    assert!(desktop
+        .act(
+            &obs.obs_id,
+            &Command::Press { target_el: 1 },
+            Mode::Background
+        )
+        .is_ok());
 }
 
 #[test]

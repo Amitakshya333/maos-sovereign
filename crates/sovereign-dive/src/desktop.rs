@@ -33,7 +33,11 @@ pub type DiveResult<T> = std::result::Result<T, DiveError>;
 /// Frozen OS boundary for MAOS Dive (PLAN §3.1, `docs/dive/CONTRACTS.md`).
 ///
 /// Implementations:
-/// - `WinDesktop` (`#[cfg(windows)]`, assembled from DV-01 eyes + DV-02 hands)
+/// - `WinDesktop` (`#[cfg(windows)]`, assembled from DV-01 eyes + DV-02 hands):
+///   owns all UIA COM objects on one dedicated thread (COM initialized there)
+///   and is driven over channels so `WinDesktop` stays `Send + Sync`. Never
+///   share COM interface pointers across threads. The daemon invokes `Desktop`
+///   methods via `tokio::task::spawn_blocking`.
 /// - [`crate::FakeDesktop`] (deterministic in-memory test double)
 pub trait Desktop: Send + Sync {
     /// Capture a frame (password rects blacked out, ≤ 1280 px, multiples of 28)
@@ -41,9 +45,13 @@ pub trait Desktop: Send + Sync {
     /// [`ObsId`]. Fails closed if UIA cannot be read safely.
     fn observe(&self, target: Target) -> DiveResult<Observation>;
 
-    /// Execute `cmd` against the observation identified by `obs_id`.
+    /// Execute an OS verb (`press`, `type_el`, `focus`, `click`, `type`, `key`,
+    /// `scroll`, `open`) against the observation identified by `obs_id`.
+    /// Loop-control verbs (`wait`, `inspect`, `ask`, `say`, `done`, `fail`)
+    /// must return [`DiveError::InvalidCommand`].
     /// Implementations must validate target/foreground/age and **consume
-    /// `obs_id` before injecting any OS input**.
+    /// `obs_id` before injecting any OS input**. `Mode::DryRun` still consumes
+    /// `obs_id`.
     fn act(&self, obs_id: &ObsId, cmd: &Command, mode: Mode) -> DiveResult<ActOutcome>;
 
     /// Wait up to `timeout` for visible change relative to `before`.

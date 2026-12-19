@@ -196,6 +196,12 @@ impl Desktop for FakeDesktop {
     }
 
     fn act(&self, obs_id: &ObsId, cmd: &Command, mode: Mode) -> DiveResult<ActOutcome> {
+        if !cmd.is_os_verb() {
+            return Err(DiveError::InvalidCommand(format!(
+                "verb '{}' is handled by the Dive loop, not Desktop::act",
+                cmd.verb_name()
+            )));
+        }
         let mut st = self.inner.lock().unwrap();
         if st.consumed_obs_ids.contains(obs_id) {
             return Err(DiveError::StaleObservation(format!(
@@ -207,7 +213,7 @@ impl Desktop for FakeDesktop {
                 "obs_id {obs_id} was never minted by observe()"
             )));
         }
-        // Consume BEFORE executing any simulated effect.
+        // Consume BEFORE executing any simulated effect (including DryRun).
         st.consumed_obs_ids.insert(obs_id.clone());
         st.records.push(FakeRecord {
             obs_id: obs_id.clone(),

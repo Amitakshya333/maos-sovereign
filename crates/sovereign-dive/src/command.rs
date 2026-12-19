@@ -100,8 +100,11 @@ impl Command {
         }
     }
 
-    /// Returns `true` for commands that may mutate application or OS state.
-    pub fn is_mutating(&self) -> bool {
+    /// Returns `true` for OS verbs dispatched to [`crate::Desktop::act`].
+    /// Loop-control verbs (`wait`, `inspect`, `ask`, `say`, `done`, `fail`)
+    /// are handled by the Dive loop and must return `DiveError::InvalidCommand`
+    /// if passed to `Desktop::act`.
+    pub fn is_os_verb(&self) -> bool {
         matches!(
             self,
             Command::Press { .. }
@@ -113,6 +116,11 @@ impl Command {
                 | Command::Scroll { .. }
                 | Command::Open { .. }
         )
+    }
+
+    /// Returns `true` for commands that may mutate application or OS state.
+    pub fn is_mutating(&self) -> bool {
+        self.is_os_verb()
     }
 
     /// Returns `(byte_len, lowercase_sha256_hex)` for commands carrying typed

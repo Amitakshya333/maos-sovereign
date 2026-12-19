@@ -11,7 +11,7 @@ Shared rules for every agent:
 - **Branching and files:** each package gets its own branch `dv-NN-<slug>` from current `main` and its own worktree `C:\maos-sovereign-wt\dive-<role>`. Touch only your owner row's files (PLAN §7). If you need anything else, STOP and ask Claude.
 - **Tests:** commit the failing test first, then the fix.
 - **Code you port:** when you port MIT/Apache code, keep the original copyright and license notice at the top of the file, plus a `// ported from <repo>@<sha>:<path>` line. **sentient-os is AGPL: zero code, zero verbatim prompts.**
-- **Cargo:** `CARGO_TARGET_DIR=%TEMP%\dv-<role>-target`, `--offline`, `-j 2`.
+- **Cargo:** all Rust workers use `CARGO_TARGET_DIR=%TEMP%\dv-shared-target` with `--offline` and `-j 2`; cargo serialises concurrent builds through its lock, so never delete the folder.
 - **Safety while testing:** take `gpu.lock` before any live-model run. Real-desktop tests (`--ignored win_*`) only touch the fixture window or the 4 named apps. Never run them against other open apps.
 - **Hard limits:** never commit `sovereign.toml`, secrets or model weights. No industry words.
 - **Reporting:** post per package the branch, the commit, each acceptance item as PASS/FAIL with its command, and the files changed. Wait for Claude's VERIFIED.
