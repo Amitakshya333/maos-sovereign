@@ -847,7 +847,7 @@ pub async fn run_dive(
         if os_attempted > 0 && os_refused == os_attempted {
             consecutive_refused_turns += 1;
             if consecutive_refused_turns >= REFUSED_TURNS_LIMIT {
-                final_status = DiveRunStatus::Stuck;
+                final_status = DiveRunStatus::CouldNot;
                 verify_reason = Some("every command was refused for 3 consecutive turns".into());
                 break 'run;
             }
@@ -1129,7 +1129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn three_consecutive_all_refused_turns_end_as_stuck() {
+    async fn three_consecutive_all_refused_turns_end_as_could_not() {
         let desktop = Arc::new(FakeDesktop::default_fixture());
         let policy = Arc::new(StubPolicy {
             verdict: GateVerdict::Deny {
@@ -1168,7 +1168,7 @@ mod tests {
             |_| {},
         )
         .await;
-        assert_eq!(res.status, DiveRunStatus::Stuck);
+        assert_eq!(res.status, DiveRunStatus::CouldNot);
         assert_eq!(res.turns, 3);
     }
 
