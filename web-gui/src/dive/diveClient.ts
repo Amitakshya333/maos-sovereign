@@ -7,10 +7,13 @@ import { decideRingApproval } from '../ring/ringClient';
 import type {
   DiveCreateRunRequest,
   DiveCreateRunResponse,
+  DiveStatusResponse,
   DiveStopRunResponse,
   DiveStreamEvent,
+  DiveTargetWindow,
   DiveVoiceStartResponse,
   DiveVoiceStopResponse,
+  DiveWindowsResponse,
 } from './diveTypes';
 
 export class DiveApiError extends Error {
@@ -67,6 +70,23 @@ export function createDiveRun(body: DiveCreateRunRequest): Promise<DiveCreateRun
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+}
+
+export async function getDiveStatus(): Promise<DiveStatusResponse | null> {
+  try {
+    return await diveJson<DiveStatusResponse>('/api/dive/status');
+  } catch {
+    return null;
+  }
+}
+
+export async function listDiveWindows(): Promise<DiveTargetWindow[]> {
+  try {
+    const res = await diveJson<DiveWindowsResponse>('/api/dive/windows');
+    return Array.isArray(res.windows) ? res.windows : [];
+  } catch {
+    return [];
+  }
 }
 
 export function stopDiveRun(runId: string, reason?: string): Promise<DiveStopRunResponse> {

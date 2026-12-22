@@ -75,7 +75,7 @@ export interface DiveDoneEvent {
   run_id: string;
   status: DiveDoneStatus;
   model_claim: 'done' | 'fail' | 'none';
-  model_summary: string | null;
+  model_summary?: string | null;
   verified: boolean | null;
   verify_reason: string | null;
   turns: number;
@@ -98,6 +98,8 @@ export interface DiveCreateRunRequest {
   target_app?: string;
   target_hwnd?: number;
   source: 'text' | 'voice' | 'island' | 'ring' | 'cli';
+  /** Server-enforced mute flag for Paradee TTS talk-back on voice-initiated runs. */
+  tts_muted?: boolean;
 }
 
 export interface DiveCreateRunResponse {
@@ -126,4 +128,25 @@ export interface DiveVoiceStopResponse {
   rtf: number;
   duration_ms: number;
   cancelled: boolean;
+}
+
+export interface DiveStatusResponse {
+  enabled: boolean;
+  default_mode: DiveMode;
+  voice_enabled: boolean;
+  voice_engine: string;
+  voice_hotkey: string;
+  voice_error: string | null;
+  dive_available: boolean;
+}
+
+export interface DiveTargetWindow {
+  hwnd: number;
+  pid: number;
+  app: string;
+  title: string;
+}
+
+export interface DiveWindowsResponse {
+  windows: DiveTargetWindow[];
 }

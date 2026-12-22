@@ -15,6 +15,7 @@ axum.workspace = true
 clap.workspace = true
 console.workspace = true
 cpal.workspace = true
+flate2 = "1.1.11"
 futures-util.workspace = true
 hex.workspace = true
 rand.workspace = true

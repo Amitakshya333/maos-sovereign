@@ -32,6 +32,73 @@ pub const WHISPER_N_MELS: usize = 80;
 pub const WHISPER_CHUNK_SAMPLES: usize = 480_000; // 30 s @ 16 kHz
 pub const WHISPER_MAX_FRAMES: usize = 3_000;
 const MAX_DECODE_TOKENS: usize = 128;
+/// Reject sub-250 ms taps so accidental clicks never run Whisper or trigger hallucinated commands.
+const MIN_VOICE_SAMPLES: usize = (WHISPER_SAMPLE_RATE as usize) / 4;
+/// Minimum post-gain-stage RMS required to run Whisper (real quiet speech stages to >= 0.04).
+const MIN_WHISPER_RMS: f32 = 0.0015;
+
+fn pcm_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Detect common Whisper `base.en` silence/ambient hallucinations (such as lone `"you"`
+/// or `"[BLANK_AUDIO]"`) so they never overwrite user text or fire accidental Dive runs.
+pub fn is_silence_hallucination(text: &str, audio_ms: u64, rms: f32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "[blank_audio]"
+            | "(blank audio)"
+            | "[silence]"
+            | "(silence)"
+            | "[music]"
+            | "(music)"
+            | "[inaudible]"
+            | "(inaudible)"
+            | "[no audio]"
+    ) {
+        return true;
+    }
+    let norm: String = lowered
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if norm.is_empty() {
+        return true;
+    }
+    // Lone "you" is Whisper base.en's dominant hallucination on silence/breath/short taps.
+    if norm == "you" {
+        return true;
+    }
+    // Short/quiet phantom outro phrases.
+    if (audio_ms < 2_500 || rms < 0.025)
+        && matches!(
+            norm.as_str(),
+            "thank you"
+                | "thank you for watching"
+                | "thanks for watching"
+                | "bye"
+                | "okay"
+                | "ok"
+                | "blank audio"
+                | "silence"
+        )
+    {
+        return true;
+    }
+    false
+}
 
 /// Gain-staging parameters tuned for very quiet laptop microphones.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -907,6 +974,22 @@ impl VoiceTranscriber for WhisperOnnxEngine {
         emit: &mut dyn FnMut(DiveCaptionEvent),
     ) -> Result<TranscriptResult> {
         let audio_ms = (pcm_16k.len() as u64 * 1000) / WHISPER_SAMPLE_RATE as u64;
+        let rms = pcm_rms(pcm_16k);
+        if pcm_16k.len() < MIN_VOICE_SAMPLES || rms < MIN_WHISPER_RMS {
+            tracing::debug!(
+                target: "sovereign::voice",
+                audio_ms,
+                rms,
+                "skipping Whisper transcription for short or silent audio"
+            );
+            return Ok(TranscriptResult {
+                text: String::new(),
+                audio_ms,
+                elapsed_ms: 0,
+                rtf: 0.0,
+                tokens: Vec::new(),
+            });
+        }
         let t0 = Instant::now();
         let mel = compute_whisper_log_mel(pcm_16k);
 
@@ -1061,7 +1144,10 @@ impl VoiceTranscriber for WhisperOnnxEngine {
             }
             tokens.push(next_token);
             let partial = tokenizer.decode(&tokens);
-            if !partial.is_empty() && partial != last_partial {
+            if !partial.is_empty()
+                && partial != last_partial
+                && !is_silence_hallucination(&partial, audio_ms, rms)
+            {
                 last_partial = partial.clone();
                 emit(DiveCaptionEvent::new(
                     session_id,
@@ -1139,14 +1225,26 @@ impl VoiceTranscriber for WhisperOnnxEngine {
             }
         }
 
-        let text = tokenizer.decode(&tokens);
-        emit(DiveCaptionEvent::new(
-            session_id,
-            &text,
-            true,
-            &self.engine,
-            None,
-        ));
+        let raw_text = tokenizer.decode(&tokens);
+        let text = if is_silence_hallucination(&raw_text, audio_ms, rms) {
+            tracing::debug!(
+                target: "sovereign::voice",
+                raw_text = %raw_text,
+                audio_ms,
+                rms,
+                "suppressed Whisper silence hallucination"
+            );
+            String::new()
+        } else {
+            emit(DiveCaptionEvent::new(
+                session_id,
+                &raw_text,
+                true,
+                &self.engine,
+                None,
+            ));
+            raw_text
+        };
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let rtf = if audio_ms == 0 {
             0.0
@@ -1221,13 +1319,41 @@ impl Drop for CpalCaptureHandle {
 }
 
 /// Default `cpal`-backed push-to-talk microphone capture (no VAD, no wake word).
-#[derive(Debug, Default)]
-pub struct CpalAudioCapture;
+#[derive(Debug, Default, Clone)]
+pub struct CpalAudioCapture {
+    speech_gate: Option<Arc<crate::tts::VoiceSpeechGate>>,
+}
+
+impl CpalAudioCapture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_speech_gate(speech_gate: Arc<crate::tts::VoiceSpeechGate>) -> Self {
+        Self {
+            speech_gate: Some(speech_gate),
+        }
+    }
+}
+
+pub(crate) fn push_captured_mono_if_unmuted(
+    buffer: &Mutex<Vec<f32>>,
+    mono: &[f32],
+    speech_gate: Option<&crate::tts::VoiceSpeechGate>,
+) {
+    if speech_gate.is_some_and(crate::tts::VoiceSpeechGate::is_muted) {
+        return;
+    }
+    if let Ok(mut b) = buffer.lock() {
+        b.extend_from_slice(mono);
+    }
+}
 
 impl AudioCapture for CpalAudioCapture {
     fn start_capture(&self, target_rate: u32) -> Result<Box<dyn CaptureHandle>> {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u32, Arc<Mutex<Vec<f32>>>)>>(1);
         let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let gate_thread = self.speech_gate.clone();
 
         let join = std::thread::Builder::new()
             .name("maos-dive-audio".to_owned())
@@ -1261,44 +1387,78 @@ impl AudioCapture for CpalAudioCapture {
 
                 let buf_clone = Arc::clone(&buffer);
                 let stream_res = match sample_format {
-                    SampleFormat::F32 => device.build_input_stream(
-                        &stream_cfg,
-                        move |data: &[f32], _| {
-                            let mono = downmix_to_mono(data, channels);
-                            if let Ok(mut b) = buf_clone.lock() {
-                                b.extend_from_slice(&mono);
-                            }
-                        },
-                        err_cb,
-                        None,
-                    ),
-                    SampleFormat::I16 => device.build_input_stream(
-                        &stream_cfg,
-                        move |data: &[i16], _| {
-                            let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32_768.0).collect();
-                            let mono = downmix_to_mono(&f32s, channels);
-                            if let Ok(mut b) = buf_clone.lock() {
-                                b.extend_from_slice(&mono);
-                            }
-                        },
-                        err_cb,
-                        None,
-                    ),
-                    SampleFormat::U16 => device.build_input_stream(
-                        &stream_cfg,
-                        move |data: &[u16], _| {
-                            let f32s: Vec<f32> = data
-                                .iter()
-                                .map(|&s| (s as f32 - 32_768.0) / 32_768.0)
-                                .collect();
-                            let mono = downmix_to_mono(&f32s, channels);
-                            if let Ok(mut b) = buf_clone.lock() {
-                                b.extend_from_slice(&mono);
-                            }
-                        },
-                        err_cb,
-                        None,
-                    ),
+                    SampleFormat::F32 => {
+                        let gate_cb = gate_thread.clone();
+                        device.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[f32], _| {
+                                if gate_cb
+                                    .as_deref()
+                                    .is_some_and(crate::tts::VoiceSpeechGate::is_muted)
+                                {
+                                    return;
+                                }
+                                let mono = downmix_to_mono(data, channels);
+                                push_captured_mono_if_unmuted(
+                                    &buf_clone,
+                                    &mono,
+                                    gate_cb.as_deref(),
+                                );
+                            },
+                            err_cb,
+                            None,
+                        )
+                    }
+                    SampleFormat::I16 => {
+                        let gate_cb = gate_thread.clone();
+                        device.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[i16], _| {
+                                if gate_cb
+                                    .as_deref()
+                                    .is_some_and(crate::tts::VoiceSpeechGate::is_muted)
+                                {
+                                    return;
+                                }
+                                let f32s: Vec<f32> =
+                                    data.iter().map(|&s| s as f32 / 32_768.0).collect();
+                                let mono = downmix_to_mono(&f32s, channels);
+                                push_captured_mono_if_unmuted(
+                                    &buf_clone,
+                                    &mono,
+                                    gate_cb.as_deref(),
+                                );
+                            },
+                            err_cb,
+                            None,
+                        )
+                    }
+                    SampleFormat::U16 => {
+                        let gate_cb = gate_thread.clone();
+                        device.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[u16], _| {
+                                if gate_cb
+                                    .as_deref()
+                                    .is_some_and(crate::tts::VoiceSpeechGate::is_muted)
+                                {
+                                    return;
+                                }
+                                let f32s: Vec<f32> = data
+                                    .iter()
+                                    .map(|&s| (s as f32 - 32_768.0) / 32_768.0)
+                                    .collect();
+                                let mono = downmix_to_mono(&f32s, channels);
+                                push_captured_mono_if_unmuted(
+                                    &buf_clone,
+                                    &mono,
+                                    gate_cb.as_deref(),
+                                );
+                            },
+                            err_cb,
+                            None,
+                        )
+                    }
                     other => {
                         let _ = ready_tx.send(Err(SovereignError::Unavailable(format!(
                             "mic unavailable: unsupported sample format {other:?}"
@@ -1357,6 +1517,7 @@ pub struct PushToTalkVoice {
     gain_cfg: GainStageConfig,
     engine: String,
     hotkey: String,
+    speech_gate: Option<Arc<crate::tts::VoiceSpeechGate>>,
     active: Mutex<Option<ActiveSession>>,
 }
 
@@ -1374,8 +1535,14 @@ impl PushToTalkVoice {
             gain_cfg,
             engine: engine.into(),
             hotkey: hotkey.into(),
+            speech_gate: None,
             active: Mutex::new(None),
         }
+    }
+
+    pub fn with_speech_gate(mut self, speech_gate: Arc<crate::tts::VoiceSpeechGate>) -> Self {
+        self.speech_gate = Some(speech_gate);
+        self
     }
 
     pub fn engine(&self) -> &str {
@@ -1395,6 +1562,15 @@ impl PushToTalkVoice {
             return Err(SovereignError::InvalidInput(
                 "voice capture already active".to_owned(),
             ));
+        }
+        if let Some(ref gate) = self.speech_gate {
+            let was_speaking = gate.is_speaking();
+            gate.request_barge_in();
+            if was_speaking {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::tts::BARGE_IN_DRAIN_WAIT_MS,
+                ));
+            }
         }
         let sid = session_id.into();
         let handle = self.capture.start_capture(WHISPER_SAMPLE_RATE)?;
@@ -1440,6 +1616,15 @@ impl PushToTalkVoice {
                 rtf: 0.0,
                 duration_ms,
                 cancelled: true,
+            });
+        }
+        if raw_pcm.len() < MIN_VOICE_SAMPLES {
+            return Ok(VoiceStopResponse {
+                session_id: active.session_id,
+                final_text: String::new(),
+                rtf: 0.0,
+                duration_ms,
+                cancelled: false,
             });
         }
 
@@ -1676,6 +1861,96 @@ mod tests {
     }
 
     #[test]
+    fn silence_hallucinations_and_short_taps_are_suppressed() {
+        assert!(is_silence_hallucination("you", 900, 0.05));
+        assert!(is_silence_hallucination("You.", 1200, 0.05));
+        assert!(is_silence_hallucination("[BLANK_AUDIO]", 1500, 0.05));
+        assert!(is_silence_hallucination("Thank you.", 1200, 0.03));
+        assert!(is_silence_hallucination("...", 800, 0.02));
+        assert!(!is_silence_hallucination("open calculator", 900, 0.05));
+        assert!(!is_silence_hallucination("you open calculator", 1500, 0.05));
+        assert!(!is_silence_hallucination("scroll down", 800, 0.05));
+
+        let voice = PushToTalkVoice::new(
+            Arc::new(FixedCapture(vec![0.05; 1000])), // 62 ms tap (< 250 ms)
+            Arc::new(EchoTranscriber),
+            GainStageConfig::default(),
+            "whisper",
+            "Ctrl+Shift+S",
+        );
+        let sid = voice.start("sess_tap").unwrap();
+        let mut events = Vec::new();
+        let resp = voice.stop(Some(&sid), false, &mut |ev| events.push(ev)).unwrap();
+        assert!(resp.final_text.is_empty());
+        assert!(!resp.cancelled);
+        assert!(events.is_empty(), "short tap must emit no caption events");
+    }
+
+    #[test]
+    fn cpal_capture_gate_discards_frames_while_speaking_and_during_cooldown() {
+        let gate = Arc::new(crate::tts::VoiceSpeechGate::new());
+        let buffer = Mutex::new(Vec::<f32>::new());
+        let frame = [0.25f32; 320];
+
+        // 1. Active TTS playback -> 0 samples captured.
+        let guard = gate.begin_speaking(crate::tts::POST_PLAYBACK_COOLDOWN_MS);
+        push_captured_mono_if_unmuted(&buffer, &frame, Some(&gate));
+        assert!(
+            buffer.lock().unwrap().is_empty(),
+            "audio frames during TTS speaking must be discarded"
+        );
+
+        // 2. Immediately after playback ends, within acoustic cooldown -> 0 samples captured.
+        guard.finish();
+        assert!(gate.is_muted());
+        push_captured_mono_if_unmuted(&buffer, &frame, Some(&gate));
+        assert!(
+            buffer.lock().unwrap().is_empty(),
+            "audio frames during post-playback cooldown must be discarded"
+        );
+
+        // 3. After cooldown expires -> frames are captured normally.
+        gate.advance_test_clock_ms(crate::tts::POST_PLAYBACK_COOLDOWN_MS + 1);
+        assert!(!gate.is_muted());
+        push_captured_mono_if_unmuted(&buffer, &frame, Some(&gate));
+        assert_eq!(buffer.lock().unwrap().len(), frame.len());
+    }
+
+    #[test]
+    fn push_to_talk_start_barges_in_and_unmutes_capture() {
+        let gate = Arc::new(crate::tts::VoiceSpeechGate::new());
+        let _speaking = gate.begin_speaking(crate::tts::POST_PLAYBACK_COOLDOWN_MS);
+        assert!(gate.is_speaking());
+        assert!(gate.is_muted());
+
+        let voice = PushToTalkVoice::new(
+            Arc::new(FixedCapture(vec![0.02; 16_000])),
+            Arc::new(EchoTranscriber),
+            GainStageConfig::default(),
+            "whisper",
+            "Ctrl+Shift+S",
+        )
+        .with_speech_gate(Arc::clone(&gate));
+
+        let sid = voice.start("sess_barge").unwrap();
+        assert!(!gate.is_speaking(), "barge-in must clear active TTS speaking");
+        assert!(!gate.is_muted(), "barge-in must clear cooldown and unmute mic");
+        assert_eq!(gate.cooldown_until_ms(), 0);
+
+        let mut events = Vec::new();
+        let resp = voice.stop(Some(&sid), false, &mut |ev| events.push(ev)).unwrap();
+        assert_eq!(resp.final_text, "open notepad");
+
+        // Also test barge-in while inside post-playback cooldown.
+        let guard2 = gate.begin_speaking(crate::tts::POST_PLAYBACK_COOLDOWN_MS);
+        guard2.finish();
+        assert!(gate.is_muted());
+        let sid2 = voice.start("sess_barge_cooldown").unwrap();
+        assert!(!gate.is_muted());
+        let _ = voice.stop(Some(&sid2), true, &mut |_| {}).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires local whisper-base.en ONNX bundle at C:\\maos-research\\whisper-base.en-onnx"]
     fn whisper_wav_fixture_exact_transcript_and_wer_gate() {
         let model_dir = std::env::var("MAOS_WHISPER_DIR")
@@ -1707,6 +1982,7 @@ mod tests {
             tokenizer_sha256: Some(tok_sha.clone()),
             sample_rate: 16_000,
             threads: 2,
+            ..VoiceConfig::default()
         };
         let engine = WhisperOnnxEngine::load(&cfg).unwrap();
 

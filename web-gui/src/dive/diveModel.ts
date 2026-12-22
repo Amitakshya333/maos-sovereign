@@ -65,6 +65,107 @@ export interface DiveIslandState {
 
 const MAX_ACTION_HISTORY = 24;
 
+export const DIVE_TTS_MUTED_KEY = 'maos:dive:tts-muted';
+
+export interface DiveStarterChip {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export const DIVE_STARTER_CHIPS: readonly DiveStarterChip[] = [
+  { id: 'click-ok', label: 'Click OK', prompt: 'Click the OK button.' },
+  { id: 'read-screen', label: 'Read screen', prompt: 'Read what is on the screen.' },
+  { id: 'summarize-window', label: 'Summarize window', prompt: 'Summarize this window.' },
+];
+
+export interface FormattedTargetWindow {
+  label: string;
+  title: string;
+}
+
+/**
+ * Format a window option for the Target dropdown:
+ * - strips trailing `.exe`
+ * - hides raw `ApplicationFrameHost` wrapper noise when the title is descriptive
+ * - keeps the full window title (with clean app name when distinct) for hover tooltips
+ */
+export function formatTargetWindowOption(w: {
+  app: string;
+  title: string;
+}): FormattedTargetWindow {
+  const cleanTitle = (w.title || '').trim();
+  const cleanApp = (w.app || '')
+    .trim()
+    .replace(/\.exe$/i, '')
+    .trim();
+  const isFrameHost = /^applicationframehost$/i.test(cleanApp);
+
+  if (!cleanTitle) {
+    const fallback = isFrameHost || !cleanApp ? 'Open window' : cleanApp;
+    return { label: fallback, title: fallback };
+  }
+
+  if (!cleanApp || isFrameHost) {
+    return { label: cleanTitle, title: cleanTitle };
+  }
+
+  const titleLower = cleanTitle.toLowerCase();
+  const appLower = cleanApp.toLowerCase();
+  if (titleLower.includes(appLower)) {
+    return { label: cleanTitle, title: cleanTitle };
+  }
+
+  return {
+    label: `${cleanTitle} (${cleanApp})`,
+    title: `${cleanTitle} — ${cleanApp}`,
+  };
+}
+
+/** Plain-English outcome summary line shown in the Dive card. */
+export function formatOutcomeSummary(done: DiveDoneState | null, phaseLabel: string): string {
+  if (!done) return '';
+  const base =
+    done.status === 'done' || done.status === 'done_unverified'
+      ? done.modelSummary ?? done.verifyReason ?? 'Finished.'
+      : done.modelSummary ?? done.verifyReason ?? phaseLabel;
+  if (done.verified === false && done.verifyReason && done.modelSummary) {
+    return `${base} (${done.verifyReason})`;
+  }
+  return base;
+}
+
+const SECRET_LIKE_RE =
+  /\b(?:sk-[a-z0-9_-]{12,}|bearer\s+\S+|ghp_[a-z0-9]{16,}|xox[baprs]-[a-z0-9-]{12,}|[a-f0-9]{32,})\b/i;
+
+/**
+ * Privacy-safe spoken summary for the client Replay button.
+ * Mirrors the server TTS rule: never speak typed input or secret-like tokens;
+ * falls back to a short structural outcome phrase.
+ */
+export function buildSafeSpokenSummary(state: DiveIslandState, phaseLabel: string): string {
+  if (!state.done) return '';
+  const hadTyped = state.actions.some(
+    (a) => a.verb === 'type' || a.verb === 'type_el',
+  );
+  const structural = state.targetApp
+    ? `${phaseLabel} on ${state.targetApp}.`
+    : `${phaseLabel}.`;
+  if (hadTyped) {
+    return structural;
+  }
+  const summary = formatOutcomeSummary(state.done, phaseLabel).trim();
+  if (!summary || SECRET_LIKE_RE.test(summary)) {
+    return structural;
+  }
+  return summary.length > 220 ? `${summary.slice(0, 217).trimEnd()}…` : summary;
+}
+
+/** Inline keyboard hint for the confirm card (never auto-allows on Esc). */
+export function confirmKeyboardHint(secondsLeft: number): string {
+  return secondsLeft > 0 ? 'Enter Allow · Esc Deny' : 'Time up — Deny';
+}
+
 export function initialDiveState(): DiveIslandState {
   return {
     phase: 'idle',
@@ -125,13 +226,21 @@ export function humanizeDiveAction(a: DiveActionEvent): string {
       line = target ? `Focused ${target}` : 'Focused a control';
       break;
     case 'scroll':
-      line = target ? `Scrolled ${target}` : 'Scrolled';
+      line = a.human_summary?.trim()
+        ? a.human_summary.trim()
+        : target
+          ? `Scrolled ${target}`
+          : 'Scrolled';
       break;
     case 'key':
-      line = 'Pressed keys';
+      line = a.human_summary?.trim() ? a.human_summary.trim() : 'Pressed keys';
       break;
     case 'open':
-      line = target ? `Opened ${target}` : 'Opened an app';
+      line = a.human_summary?.trim()
+        ? a.human_summary.trim()
+        : target
+          ? `Opened ${target}`
+          : 'Opened an app';
       break;
     default:
       line = a.human_summary?.trim() ? a.human_summary.trim() : a.verb;
@@ -155,20 +264,56 @@ export function humanizeDiveAction(a: DiveActionEvent): string {
 
 export function applyDiveEvent(state: DiveIslandState, event: DiveStreamEvent): DiveIslandState {
   const d = asRecord(event.data);
+  const terminal =
+    state.phase === 'idle' ||
+    state.phase === 'done' ||
+    state.phase === 'stopped' ||
+    state.phase === 'could_not';
   switch (event.name) {
     case 'dive_state': {
       const phase = (typeof d.state === 'string' ? d.state : state.phase) as DivePhase;
+      const incomingRunId = strOrNull(d.run_id);
+      // Local voice dictation starts with run_id=null; reset any finished run remnants.
+      if (incomingRunId === null && phase === 'listening') {
+        return {
+          ...state,
+          phase,
+          runId: null,
+          mode: (typeof d.mode === 'string' ? d.mode : state.mode) as DiveMode,
+          targetApp: null,
+          turn: 0,
+          maxTurns: numOr(d.max_turns, state.maxTurns),
+          leaseExpiresAt: null,
+          reason: null,
+          actions: [],
+          confirm: null,
+          done: null,
+        };
+      }
+      // Ignore stale stopped/terminal updates from an earlier run while a newer run is active.
+      if (
+        incomingRunId &&
+        state.runId &&
+        incomingRunId !== state.runId &&
+        !terminal &&
+        (phase === 'stopped' || phase === 'done' || phase === 'could_not')
+      ) {
+        return state;
+      }
+      const isNewRun = Boolean(incomingRunId && incomingRunId !== state.runId && terminal);
       return {
         ...state,
         phase,
-        runId: strOrNull(d.run_id) ?? state.runId,
+        runId: incomingRunId ?? (phase === 'idle' ? null : state.runId),
         mode: (typeof d.mode === 'string' ? d.mode : state.mode) as DiveMode,
         targetApp: strOrNull(d.target_app),
-        turn: numOr(d.turn, state.turn),
+        turn: numOr(d.turn, isNewRun ? 0 : state.turn),
         maxTurns: numOr(d.max_turns, state.maxTurns),
         leaseExpiresAt: strOrNull(d.lease_expires_at),
         reason: strOrNull(d.reason),
-        done: phase === 'idle' ? null : state.done,
+        actions: isNewRun ? [] : state.actions,
+        confirm: isNewRun ? null : state.confirm,
+        done: phase === 'idle' || isNewRun ? null : state.done,
       };
     }
     case 'dive_caption': {
@@ -181,11 +326,18 @@ export function applyDiveEvent(state: DiveIslandState, event: DiveStreamEvent): 
         captionFinal: isFinal ? text : state.captionFinal,
         captionEngine: engine,
         captionConfidence: typeof d.confidence === 'number' ? d.confidence : null,
-        phase: isFinal && state.phase === 'listening' ? 'thinking' : state.phase,
       };
     }
     case 'dive_action': {
       const action = d as unknown as DiveActionEvent;
+      if (
+        typeof action.run_id === 'string' &&
+        state.runId &&
+        action.run_id !== state.runId &&
+        !terminal
+      ) {
+        return state;
+      }
       const entry: DiveActionEntry = {
         seq: numOr(action.seq, state.actions.length),
         verb: typeof action.verb === 'string' ? action.verb : '',
@@ -200,6 +352,10 @@ export function applyDiveEvent(state: DiveIslandState, event: DiveStreamEvent): 
     }
     case 'dive_confirm': {
       const c = d as unknown as DiveConfirmEvent;
+      const incomingRunId = strOrNull(c.run_id);
+      if (incomingRunId && state.runId && incomingRunId !== state.runId && !terminal) {
+        return state;
+      }
       const confirm: DiveConfirmState = {
         approvalId: typeof c.approval_id === 'string' ? c.approval_id : '',
         scope: typeof c.scope === 'string' ? c.scope : 'action',
@@ -213,10 +369,19 @@ export function applyDiveEvent(state: DiveIslandState, event: DiveStreamEvent): 
         allowAlways: c.allow_always === true,
         expiresAt: typeof c.expires_at === 'string' ? c.expires_at : '',
       };
-      return { ...state, confirm, phase: 'needs_you' };
+      return {
+        ...state,
+        runId: incomingRunId ?? state.runId,
+        confirm,
+        phase: 'needs_you',
+      };
     }
     case 'dive_done': {
       const dn = d as unknown as DiveDoneEvent;
+      const incomingRunId = strOrNull(dn.run_id);
+      if (incomingRunId && state.runId && incomingRunId !== state.runId && !terminal) {
+        return state;
+      }
       const status = typeof dn.status === 'string' ? dn.status : 'could_not';
       const phase: DivePhase =
         status === 'done' || status === 'done_unverified'
@@ -227,6 +392,7 @@ export function applyDiveEvent(state: DiveIslandState, event: DiveStreamEvent): 
       return {
         ...state,
         phase,
+        runId: null,
         confirm: null,
         done: {
           status,
@@ -274,4 +440,37 @@ export function divePhaseLabel(state: DiveIslandState): string {
 
 export function isDiveActive(state: DiveIslandState): boolean {
   return state.phase !== 'idle';
+}
+
+export interface DivePillMeta {
+  visible: boolean;
+  needsYou: boolean;
+  isWorking: boolean;
+  label: string;
+}
+
+/**
+ * Pure visibility + badge helper for the Dive panel and collapsed pill.
+ * The close button (`open = false`) always collapses the panel even after a
+ * run finishes or while first-run consent is pending, while keeping any
+ * pending confirmation visible as a "Needs you" badge on the pill.
+ */
+export function resolveDivePanelVisibility(
+  open: boolean,
+  state: DiveIslandState,
+  confirmSeconds: number,
+): DivePillMeta {
+  const needsYou = Boolean(state.confirm) || state.phase === 'needs_you';
+  const isWorking = ['listening', 'thinking', 'working'].includes(state.phase);
+  const label = needsYou
+    ? `Needs you${confirmSeconds > 0 ? ` · ${confirmSeconds}s` : ''}`
+    : isWorking
+      ? divePhaseLabel(state)
+      : 'Desktop helper';
+  return {
+    visible: open,
+    needsYou,
+    isWorking,
+    label,
+  };
 }

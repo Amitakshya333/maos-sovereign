@@ -287,18 +287,19 @@ fn verify_target_alive(target: Target) -> DiveResult<()> {
     unsafe {
         GetWindowThreadProcessId(HWND(target.hwnd as *mut c_void), Some(&mut pid));
     }
-    if pid == 0 || pid != target.pid {
+    let (resolved_pid, _) = crate::win::uia::resolve_uia_root(target.hwnd);
+    if pid == 0 || (pid != target.pid && resolved_pid != target.pid) {
         return Err(DiveError::TargetNotFound(format!(
             "hwnd 0x{:x} no longer owned by pid {}",
             target.hwnd, target.pid
         )));
     }
-    let started = process_start_time(pid)
-        .ok_or_else(|| DiveError::TargetNotFound(format!("pid {pid} exited")))?;
+    let started = process_start_time(target.pid)
+        .ok_or_else(|| DiveError::TargetNotFound(format!("pid {} exited", target.pid)))?;
     if target.start_time_100ns != 0 && started != target.start_time_100ns {
         return Err(DiveError::TargetNotFound(format!(
-            "pid {pid} start time changed (expected {}, got {started})",
-            target.start_time_100ns
+            "pid {} start time changed (expected {}, got {started})",
+            target.pid, target.start_time_100ns
         )));
     }
     Ok(())
@@ -391,8 +392,9 @@ unsafe fn read_live_subtree_elements(
             .SetTreeFilter(&cond)
             .map_err(|e| DiveError::UiaUnavailable(format!("SetTreeFilter: {e}")))?;
 
+        let (_, uia_hwnd) = crate::win::uia::resolve_uia_root(target.hwnd);
         let root = uia
-            .ElementFromHandleBuildCache(HWND(target.hwnd as *mut c_void), &cache)
+            .ElementFromHandleBuildCache(HWND(uia_hwnd as *mut c_void), &cache)
             .map_err(|e| DiveError::UiaUnavailable(format!("ElementFromHandleBuildCache: {e}")))?;
 
         let mut out = Vec::new();
@@ -921,10 +923,31 @@ fn uia_worker(rx: std::sync::mpsc::Receiver<UiaReq>) {
     }
 }
 
-fn find_start_menu_shortcut(app_name: &str) -> Option<PathBuf> {
+/// Safe static allowlist of built-in Windows 11 apps (many lack Start-menu `.lnk`
+/// shortcuts because they ship as UWP/Store packages or System32 stubs).
+/// Never passes arbitrary user/model strings into a shell or `Command::new`.
+pub fn builtin_windows_app(app_name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let key = app_name.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "calculator" | "calc" | "calc.exe" => Some(("calc.exe", None)),
+        "notepad" | "notepad.exe" => Some(("notepad.exe", None)),
+        "paint" | "mspaint" | "mspaint.exe" => Some(("mspaint.exe", None)),
+        "explorer" | "file explorer" | "explorer.exe" | "files" | "file manager"
+        | "windows explorer" | "my computer" | "this pc" => Some(("explorer.exe", None)),
+        "terminal" | "windows terminal" | "wt" | "wt.exe" => Some(("wt.exe", None)),
+        "snipping tool" | "snippingtool" | "snippingtool.exe" => Some(("SnippingTool.exe", None)),
+        "settings" | "system settings" => Some(("explorer.exe", Some("ms-settings:"))),
+        "clock" | "alarms" | "alarms & clock" => Some(("explorer.exe", Some("ms-clock:"))),
+        "photos" => Some(("explorer.exe", Some("ms-photos:"))),
+        "store" | "microsoft store" => Some(("explorer.exe", Some("ms-windows-store:"))),
+        _ => None,
+    }
+}
+
+fn find_start_menu_shortcut(app_name: &str) -> (Option<PathBuf>, bool) {
     let needle = app_name.trim().to_ascii_lowercase();
     if needle.is_empty() {
-        return None;
+        return (None, false);
     }
     let mut roots = Vec::new();
     if let Ok(pd) = std::env::var("ProgramData") {
@@ -934,20 +957,27 @@ fn find_start_menu_shortcut(app_name: &str) -> Option<PathBuf> {
         roots.push(Path::new(&ad).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     let mut best: Option<PathBuf> = None;
+    let mut exact = false;
     for root in roots {
-        scan_shortcuts(&root, &needle, &mut best);
+        scan_shortcuts(&root, &needle, &mut best, &mut exact);
+        if exact {
+            break;
+        }
     }
-    best
+    (best, exact)
 }
 
-fn scan_shortcuts(dir: &Path, needle: &str, best: &mut Option<PathBuf>) {
+fn scan_shortcuts(dir: &Path, needle: &str, best: &mut Option<PathBuf>, exact: &mut bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if *exact {
+            return;
+        }
         let path = entry.path();
         if path.is_dir() {
-            scan_shortcuts(&path, needle, best);
+            scan_shortcuts(&path, needle, best, exact);
             continue;
         }
         let is_lnk = path
@@ -964,12 +994,52 @@ fn scan_shortcuts(dir: &Path, needle: &str, best: &mut Option<PathBuf>) {
             .unwrap_or_default();
         if stem == needle {
             *best = Some(path);
+            *exact = true;
             return;
         }
         if best.is_none() && stem.contains(needle) {
             *best = Some(path);
         }
     }
+}
+
+/// R1 hard-deny check for shell/admin app names, paths, and script extensions
+/// so `open "..."` can never spawn a command prompt, PowerShell, registry
+/// editor, script host, or arbitrary executable path via Start-menu shortcuts.
+pub fn is_blocked_shell_app(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let without_lnk = lower.strip_suffix(".lnk").unwrap_or(&lower);
+    if [".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta"]
+        .iter()
+        .any(|ext| without_lnk.ends_with(ext))
+    {
+        return true;
+    }
+    let stem = without_lnk.strip_suffix(".exe").unwrap_or(without_lnk).trim();
+    matches!(
+        stem,
+        "cmd"
+            | "command prompt"
+            | "powershell"
+            | "windows powershell"
+            | "powershell ise"
+            | "powershell_ise"
+            | "pwsh"
+            | "regedit"
+            | "registry editor"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+    ) || stem.contains("command prompt")
+        || stem.contains("powershell")
+        || stem.contains("registry editor")
 }
 
 fn exec_open(target: &OpenTarget) -> ActOutcome {
@@ -999,20 +1069,52 @@ fn exec_open(target: &OpenTarget) -> ActOutcome {
             }
         }
         OpenTarget::App { name } => {
-            let Some(lnk) = find_start_menu_shortcut(name) else {
+            if is_blocked_shell_app(name) {
                 return ActOutcome::Refused {
-                    code: "open_not_found".to_owned(),
-                    reason: format!("no Start-menu shortcut found for '{name}'"),
+                    code: "blocked_shell_app".to_owned(),
+                    reason: format!("shell or admin app '{name}' is blocked by R1 policy"),
                 };
+            }
+            // Precedence: static built-in Windows 11 allowlist -> exact Start-menu shortcut -> substring shortcut.
+            // Checking the built-in allowlist first prevents third-party shortcuts (e.g. "7-Zip File Manager.lnk")
+            // from hijacking names like "file manager" or "calculator".
+            let spawn_res = if let Some((exe, arg)) = builtin_windows_app(name) {
+                let mut cmd = std::process::Command::new(exe);
+                if let Some(a) = arg {
+                    cmd.arg(a);
+                }
+                cmd.spawn()
+            } else {
+                let (lnk, _is_exact) = find_start_menu_shortcut(name);
+                if let Some(ref lnk_path) = lnk {
+                    if let Some(stem) = lnk_path.file_stem().and_then(|s| s.to_str()) {
+                        if is_blocked_shell_app(stem) {
+                            return ActOutcome::Refused {
+                                code: "blocked_shell_app".to_owned(),
+                                reason: format!(
+                                    "resolved shortcut '{stem}' is blocked by R1 policy"
+                                ),
+                            };
+                        }
+                    }
+                    std::process::Command::new("explorer.exe")
+                        .arg(lnk_path)
+                        .spawn()
+                } else {
+                    return ActOutcome::Refused {
+                        code: "open_not_found".to_owned(),
+                        reason: format!("no Start-menu shortcut or built-in app found for '{name}'"),
+                    };
+                }
             };
-            match std::process::Command::new("explorer.exe").arg(&lnk).spawn() {
+            match spawn_res {
                 Ok(_) => ActOutcome::Applied {
                     via: "open_app".to_owned(),
                     verified: false,
                 },
                 Err(e) => ActOutcome::Refused {
                     code: "open_failed".to_owned(),
-                    reason: format!("failed to launch shortcut: {e}"),
+                    reason: format!("failed to launch '{name}': {e}"),
                 },
             }
         }
@@ -1257,7 +1359,7 @@ impl WinHands {
                 if background {
                     return ActOutcome::Refused {
                         code: "drive_only".to_owned(),
-                        reason: "pixel click requires Drive mode".to_owned(),
+                        reason: "pixel click requires Drive mode — switch Dive to Drive mode".to_owned(),
                     };
                 }
                 self.input
@@ -1272,7 +1374,7 @@ impl WinHands {
                 if background {
                     return ActOutcome::Refused {
                         code: "drive_only".to_owned(),
-                        reason: "type without element requires Drive mode".to_owned(),
+                        reason: "type without element requires Drive mode — switch Dive to Drive mode".to_owned(),
                     };
                 }
                 self.input
@@ -1287,7 +1389,7 @@ impl WinHands {
                 if background {
                     return ActOutcome::Refused {
                         code: "drive_only".to_owned(),
-                        reason: "key chord requires Drive mode".to_owned(),
+                        reason: "key chord requires Drive mode — switch Dive to Drive mode".to_owned(),
                     };
                 }
                 self.input
@@ -1347,7 +1449,7 @@ impl WinHands {
                     if background {
                         return ActOutcome::Refused {
                             code: "drive_only".to_owned(),
-                            reason: "scroll by coordinate requires Drive mode".to_owned(),
+                            reason: "scroll by coordinate requires Drive mode — switch Dive to Drive mode".to_owned(),
                         };
                     }
                     self.input
@@ -1919,6 +2021,68 @@ mod tests {
             !matches!(result, ActOutcome::Applied { .. }),
             "typing must stop on user mouse move, got {result:?}"
         );
+    }
+
+    #[test]
+    fn builtin_windows_app_allowlist_covers_uwp_apps_and_blocks_shells() {
+        assert_eq!(builtin_windows_app("calculator"), Some(("calc.exe", None)));
+        assert_eq!(builtin_windows_app("Calc"), Some(("calc.exe", None)));
+        assert_eq!(builtin_windows_app("Notepad"), Some(("notepad.exe", None)));
+        assert_eq!(builtin_windows_app("paint"), Some(("mspaint.exe", None)));
+        assert_eq!(builtin_windows_app("file manager"), Some(("explorer.exe", None)));
+        assert_eq!(builtin_windows_app("File Manager"), Some(("explorer.exe", None)));
+        assert_eq!(builtin_windows_app("windows explorer"), Some(("explorer.exe", None)));
+        assert_eq!(builtin_windows_app("my computer"), Some(("explorer.exe", None)));
+        assert_eq!(builtin_windows_app("this pc"), Some(("explorer.exe", None)));
+        assert_eq!(
+            builtin_windows_app("Settings"),
+            Some(("explorer.exe", Some("ms-settings:")))
+        );
+        assert_eq!(builtin_windows_app("cmd"), None);
+        assert_eq!(builtin_windows_app("powershell"), None);
+        assert_eq!(builtin_windows_app("pwsh"), None);
+        assert_eq!(builtin_windows_app("regedit"), None);
+    }
+
+    #[test]
+    fn r1_exec_open_blocks_shell_and_admin_shortcuts_and_paths() {
+        for blocked in [
+            "cmd",
+            "cmd.exe",
+            "Command Prompt",
+            "Command Prompt.lnk",
+            "powershell",
+            "Windows PowerShell",
+            "Windows PowerShell (x86)",
+            "PowerShell ISE",
+            "powershell_ise.exe",
+            "pwsh",
+            "regedit",
+            "Registry Editor",
+            "wscript",
+            "cscript",
+            "mshta",
+            r"C:\Windows\System32\cmd.exe",
+            "scripts/evil.ps1",
+            "run.bat",
+            "dropper.vbs",
+            "payload.js",
+            "ui.hta",
+            "helper.cmd",
+        ] {
+            assert!(is_blocked_shell_app(blocked), "expected blocked: {blocked}");
+            let out = exec_open(&OpenTarget::App {
+                name: blocked.to_owned(),
+            });
+            assert!(
+                matches!(out, ActOutcome::Refused { ref code, .. } if code == "blocked_shell_app"),
+                "expected blocked_shell_app for {blocked}, got {out:?}"
+            );
+        }
+
+        for allowed in ["Notepad", "Calculator", "Explorer", "Settings", "Windows Terminal"] {
+            assert!(!is_blocked_shell_app(allowed), "unexpectedly blocked: {allowed}");
+        }
     }
 
     #[test]

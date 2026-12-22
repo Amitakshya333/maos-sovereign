@@ -332,6 +332,42 @@ fn has_shell_metachar(s: &str) -> bool {
         .any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\r' | '\n'))
 }
 
+fn is_blocked_shell_app(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let without_lnk = lower.strip_suffix(".lnk").unwrap_or(&lower);
+    if [".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta"]
+        .iter()
+        .any(|ext| without_lnk.ends_with(ext))
+    {
+        return true;
+    }
+    let stem = without_lnk.strip_suffix(".exe").unwrap_or(without_lnk).trim();
+    matches!(
+        stem,
+        "cmd"
+            | "command prompt"
+            | "powershell"
+            | "windows powershell"
+            | "powershell ise"
+            | "powershell_ise"
+            | "pwsh"
+            | "regedit"
+            | "registry editor"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+    ) || stem.contains("command prompt")
+        || stem.contains("powershell")
+        || stem.contains("registry editor")
+}
+
 fn has_return_key(keys: &[String]) -> bool {
     keys.iter().any(|k| {
         matches!(
@@ -540,6 +576,11 @@ impl DivePolicy for SovereignDivePolicy {
                     if is_protected_app(name, &self.config.protected_apps) {
                         return GateVerdict::Deny {
                             reason: format!("protected app '{name}' is blocked"),
+                        };
+                    }
+                    if is_blocked_shell_app(name) {
+                        return GateVerdict::Deny {
+                            reason: format!("shell or admin app '{name}' is blocked by R1 policy"),
                         };
                     }
                     if has_shell_metachar(name) {
@@ -872,6 +913,66 @@ mod tests {
                     name: "notepad.exe & del /f x".into(),
                 },
             },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "Command Prompt".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "Windows PowerShell".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "PowerShell".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "Registry Editor".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "cmd.exe".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "powershell_ise".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "pwsh".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "wscript".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "cscript".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "mshta".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: r"C:\Windows\System32\cmd.exe".into(),
+                },
+            },
+            Command::Open {
+                target: OpenTarget::App {
+                    name: "evil.ps1".into(),
+                },
+            },
             Command::TypeText {
                 text: "sovereign dive run --yes".into(),
             },
@@ -879,6 +980,22 @@ mod tests {
             assert!(
                 matches!(policy.assess(&cmd, note, &obs), GateVerdict::Deny { .. }),
                 "expected Deny for {cmd:?}"
+            );
+        }
+        // Safe built-in apps remain allowed.
+        for safe_app in ["Notepad", "Calculator", "Explorer", "Settings"] {
+            assert_eq!(
+                policy.assess(
+                    &Command::Open {
+                        target: OpenTarget::App {
+                            name: safe_app.into(),
+                        },
+                    },
+                    note,
+                    &obs
+                ),
+                GateVerdict::Allow,
+                "expected Allow for {safe_app}"
             );
         }
     }

@@ -3855,6 +3855,7 @@ dependencies = [
  "clap",
  "console",
  "cpal",
+ "flate2",
  "futures-util",
  "hex",
  "lettre",

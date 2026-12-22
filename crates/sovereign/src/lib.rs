@@ -16,6 +16,8 @@ pub mod ring_mail;
 pub mod ring_mail_relay;
 pub mod server;
 pub mod services;
+pub mod tts;
+pub mod tts_g2p;
 pub mod tui;
 pub mod vault_api;
 pub mod voice;

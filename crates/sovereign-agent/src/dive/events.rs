@@ -66,6 +66,8 @@ pub struct DiveDoneEvent {
     pub run_id: String,
     pub status: String,
     pub model_claim: String,
+    #[serde(default)]
+    pub model_summary: Option<String>,
     pub verified: Option<bool>,
     pub verify_reason: Option<String>,
     pub turns: u32,

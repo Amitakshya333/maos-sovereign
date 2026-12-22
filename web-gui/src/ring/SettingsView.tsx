@@ -2,7 +2,7 @@
 // Left nav sections: Organisation | Coworkers | Data | People | This computer.
 // Grouped cards: title + description on left, control on right. Zero industry words.
 import React, { useEffect, useState } from 'react';
-import { fetchAudit, fetchModels, loadModel, verifyAudit } from '../api/client';
+import { fetchAudit, fetchModels, getSessionToken, loadModel, verifyAudit } from '../api/client';
 import type { AuditEvent, ConfiguredModelInfo } from '../types';
 import { CheckIcon } from '../components/icons';
 import { useTheme } from '../components/ThemeContext';
@@ -39,6 +39,19 @@ import type {
   RingConfig,
   VaultSourceRow,
 } from './ringTypes';
+
+type DiveStatusData = {
+  enabled?: boolean;
+  dive_available?: boolean;
+  default_mode?: string;
+  voice_enabled?: boolean;
+  voice_engine?: string;
+  voice_hotkey?: string;
+  voice_error?: string | null;
+  tts_enabled?: boolean;
+  tts_voice?: string | null;
+  tts_error?: string | null;
+};
 
 type SettingsSection =
   | 'org-general'
@@ -216,6 +229,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
   }, [section]);
 
+  const [diveStatus, setDiveStatus] = useState<DiveStatusData | 'loading' | 'unavailable'>(
+    'loading',
+  );
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = getSessionToken();
+        const res = await fetch('/api/dive/status', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        const data = (await res.json()) as DiveStatusData;
+        if (!cancelled) setDiveStatus(data);
+      } catch {
+        if (!cancelled) setDiveStatus('unavailable');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const renderSettingRow = (
     title: string,
     description: string,
@@ -272,34 +308,97 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'org-general' && (
-            <div className="cw-settings-cards">
-              {renderSettingRow(
-                'Workspace name',
-                'Shown in your top bar and exported briefs.',
-                <input
-                  type="text"
-                  value={orgName}
-                  onChange={(e) => {
-                    setOrgName(e.target.value);
-                    window.localStorage.setItem('maos:org:name', e.target.value);
-                  }}
-                  aria-label="Workspace name"
-                />,
-              )}
-              {renderSettingRow(
-                'Daily brief schedule',
-                'Instant summary assembled from scoped metrics (zero external or model calls).',
-                <input
-                  type="time"
-                  value={briefTime}
-                  onChange={(e) => {
-                    setBriefTime(e.target.value);
-                    window.localStorage.setItem('maos:brief:time', e.target.value);
-                  }}
-                  aria-label="Daily brief schedule"
-                />,
-              )}
-            </div>
+            <>
+              <div className="cw-settings-cards">
+                {renderSettingRow(
+                  'Workspace name',
+                  'Shown in your top bar and exported briefs.',
+                  <input
+                    type="text"
+                    value={orgName}
+                    onChange={(e) => {
+                      setOrgName(e.target.value);
+                      window.localStorage.setItem('maos:org:name', e.target.value);
+                    }}
+                    aria-label="Workspace name"
+                  />,
+                )}
+                {renderSettingRow(
+                  'Daily brief schedule',
+                  'Instant summary assembled from scoped metrics (zero external or model calls).',
+                  <input
+                    type="time"
+                    value={briefTime}
+                    onChange={(e) => {
+                      setBriefTime(e.target.value);
+                      window.localStorage.setItem('maos:brief:time', e.target.value);
+                    }}
+                    aria-label="Daily brief schedule"
+                  />,
+                )}
+              </div>
+
+              <div className="cw-settings-cards" data-testid="dive-status-card">
+                {renderSettingRow(
+                  'Dive',
+                  'Tell this computer what to do, by voice or typing.',
+                  <span>
+                    {diveStatus === 'loading'
+                      ? 'Checking…'
+                      : diveStatus === 'unavailable'
+                        ? 'Status unavailable'
+                        : !diveStatus.enabled
+                          ? 'Off'
+                          : diveStatus.dive_available === false
+                            ? 'Needs setup'
+                            : 'Enabled'}
+                  </span>,
+                )}
+                {renderSettingRow(
+                  'Mouse Wispr',
+                  'Talk instead of type, right on this device. Hold the hotkey, let go to send.',
+                  <span>
+                    {diveStatus === 'loading'
+                      ? 'Checking…'
+                      : diveStatus === 'unavailable'
+                        ? 'Status unavailable'
+                        : diveStatus.voice_enabled
+                          ? `Ready · ${(diveStatus.voice_engine || 'whisper').toLowerCase() === 'whisper' ? 'Whisper' : diveStatus.voice_engine}${diveStatus.voice_hotkey ? ` (${diveStatus.voice_hotkey})` : ''}`
+                          : `Not set up${diveStatus.voice_error ? ` — ${diveStatus.voice_error}` : ''}`}
+                  </span>,
+                )}
+                {renderSettingRow(
+                  'Talk-back voice',
+                  'Speaks a short outcome summary after voice runs, right on this device.',
+                  <span>
+                    {diveStatus === 'loading'
+                      ? 'Checking…'
+                      : diveStatus === 'unavailable'
+                        ? 'Status unavailable'
+                        : diveStatus.tts_enabled
+                          ? `Ready · Paradee${diveStatus.tts_voice ? ` (${diveStatus.tts_voice})` : ''}`
+                          : diveStatus.tts_error
+                            ? `Not set up — ${diveStatus.tts_error}`
+                            : 'Off'}
+                  </span>,
+                )}
+                {renderSettingRow(
+                  'Mode',
+                  'What a run does first when it starts.',
+                  <span>
+                    {diveStatus === 'loading'
+                      ? 'Checking…'
+                      : diveStatus === 'unavailable'
+                        ? 'Status unavailable'
+                        : diveStatus.default_mode === 'background'
+                          ? 'Background'
+                          : diveStatus.default_mode === 'drive'
+                            ? 'Drive'
+                            : 'Dry run'}
+                  </span>,
+                )}
+              </div>
+            </>
           )}
 
           {section === 'org-models' && (

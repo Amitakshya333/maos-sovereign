@@ -1,6 +1,189 @@
 //! Zero-LLM deterministic instant commands routed through the exact same Dive gate & audit.
 
-use sovereign_dive::{Command, OpenTarget, ScrollDir, ScrollTarget};
+use sovereign_dive::{AxElement, Command, OpenTarget, ScrollDir, ScrollTarget};
+use sovereign_safety::dive_gate::{is_risky_text, is_sensitive_target};
+
+/// Result of an unambiguous zero-LLM local element read (non-password only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstantRead {
+    pub element_id: u32,
+    pub role: String,
+    pub name: String,
+    pub text: String,
+}
+
+fn strip_polite_prefix_and_punct(text: &str) -> Option<&str> {
+    let mut s = text.trim();
+    if s.is_empty() || s.contains('\n') || s.len() > 80 {
+        return None;
+    }
+    let lower_init = s.to_ascii_lowercase();
+    if let Some(rest) = lower_init.strip_prefix("please ") {
+        s = s[s.len() - rest.len()..].trim();
+    }
+    s = s.trim_end_matches(['.', '!', '?', ' ']);
+    (!s.is_empty()).then_some(s)
+}
+
+fn has_compound_separator(lower: &str) -> bool {
+    lower.contains(';')
+        || lower.contains(',')
+        || lower.contains('&')
+        || lower
+            .split_whitespace()
+            .any(|w| matches!(w, "and" | "then" | "after" | "before" | "while" | "if"))
+}
+
+fn normalize_target_label(raw: &str, role_suffixes: &[&str]) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("the ") {
+        s = rest.trim_start().to_string();
+    }
+    for suffix in role_suffixes {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            let trimmed = rest.trim_end();
+            if !trimmed.is_empty() {
+                s = trimmed.to_string();
+                break;
+            }
+        }
+    }
+    s.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+fn is_pressable_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "button"
+            | "tab"
+            | "link"
+            | "hyperlink"
+            | "menuitem"
+            | "menu item"
+            | "checkbox"
+            | "radio"
+            | "radiobutton"
+            | "toggle"
+            | "splitbutton"
+    )
+}
+
+fn is_safe_element_for_instant(el: &AxElement) -> bool {
+    el.enabled
+        && !el.is_password
+        && !el.in_dialog
+        && !el.name.trim().is_empty()
+        && !is_risky_text(&el.name)
+        && !is_sensitive_target(&el.name)
+}
+
+fn unique_element_match<'a>(
+    elements: &'a [AxElement],
+    label_lower: &str,
+    role_filter: impl Fn(&str) -> bool,
+) -> Option<&'a AxElement> {
+    if label_lower.is_empty() {
+        return None;
+    }
+    let mut matched: Option<&AxElement> = None;
+    for el in elements {
+        if !is_safe_element_for_instant(el) || !role_filter(&el.role) {
+            continue;
+        }
+        if el.name.trim().to_ascii_lowercase() == label_lower {
+            if matched.is_some() {
+                return None; // Ambiguous: let the VLM decide.
+            }
+            matched = Some(el);
+        }
+    }
+    matched
+}
+
+/// Match unambiguous zero-LLM element commands (`press`, `focus`) alongside
+/// app-level [`match_instant`] commands.
+///
+/// Safety guarantees:
+/// - Only fires on single-step commands (no compound clauses).
+/// - Requires a unique exact case-insensitive match among enabled, non-password,
+///   non-dialog elements that clear both `is_risky_text` and `is_sensitive_target`.
+/// - Ambiguous (0 or ≥ 2 matches) or risky/sensitive targets always return `None`
+///   so the full VLM + policy loop handles them.
+pub fn match_instant_with_elements(text: &str, elements: &[AxElement]) -> Option<Command> {
+    if let Some(cmd) = match_instant(text) {
+        return Some(cmd);
+    }
+    let s = strip_polite_prefix_and_punct(text)?;
+    let lower = s.to_ascii_lowercase();
+    if has_compound_separator(&lower) {
+        return None;
+    }
+
+    for prefix in ["click ", "press ", "tap ", "hit ", "select "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let label =
+                normalize_target_label(rest, &[" button", " tab", " link", " menu item", " item"]);
+            let el = unique_element_match(elements, &label, is_pressable_role)?;
+            return Some(Command::Press { target_el: el.id });
+        }
+    }
+
+    for prefix in ["focus ", "go to ", "jump to "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let label = normalize_target_label(
+                rest,
+                &[
+                    " box", " field", " input", " edit", " button", " tab", " panel",
+                ],
+            );
+            let el = unique_element_match(elements, &label, |_| true)?;
+            return Some(Command::Focus { target_el: el.id });
+        }
+    }
+
+    None
+}
+
+/// Match unambiguous zero-LLM read intents (`"read Notes"`, `"what is in Status"`)
+/// against a unique enabled, non-password, non-sensitive UIA element.
+/// Password and sensitive elements always return `None`.
+pub fn match_instant_read(text: &str, elements: &[AxElement]) -> Option<InstantRead> {
+    let s = strip_polite_prefix_and_punct(text)?;
+    let lower = s.to_ascii_lowercase();
+    if has_compound_separator(&lower) {
+        return None;
+    }
+
+    for prefix in ["read ", "check ", "what is in ", "what's in ", "what does "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let label = normalize_target_label(
+                rest,
+                &[
+                    " say", " show", " contain", " value", " field", " box", " text",
+                ],
+            );
+            let el = unique_element_match(elements, &label, |_| true)?;
+            let text_val = el
+                .value_preview
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(el.name.as_str())
+                .to_string();
+            return Some(InstantRead {
+                element_id: el.id,
+                role: el.role.clone(),
+                name: el.name.clone(),
+                text: text_val,
+            });
+        }
+    }
+
+    None
+}
 
 /// Match simple unambiguous commands that need no VLM call.
 /// Returns `None` for multi-step or task-like phrases so the planner handles them.
@@ -142,5 +325,73 @@ mod tests {
             })
         );
         assert_eq!(match_instant("open Notepad and write hello world"), None);
+    }
+
+    #[test]
+    fn matches_unique_safe_elements_and_refuses_ambiguous_risky_or_password_targets() {
+        use sovereign_dive::Rect;
+        let el =
+            |id, role: &str, name: &str, val: Option<&str>, is_password, in_dialog| AxElement {
+                id,
+                role: role.into(),
+                name: name.into(),
+                value_preview: val.map(str::to_owned),
+                is_password,
+                enabled: true,
+                rect: Rect::new(0, id as i32 * 20, 80, 20),
+                in_dialog,
+                patterns: vec![],
+            };
+        let els = vec![
+            el(1, "button", "OK", None, false, false),
+            el(2, "button", "Apply", None, false, false),
+            el(3, "button", "Delete all", None, false, false),
+            el(4, "edit", "Notes", Some("hello dive"), false, false),
+            el(
+                5,
+                "edit",
+                "Password",
+                Some("FIXTURE_SECRET_9999"),
+                true,
+                false,
+            ),
+            el(6, "button", "Dup", None, false, false),
+            el(7, "button", "Dup", None, false, false),
+            el(8, "button", "Cancel", None, false, true),
+        ];
+
+        assert_eq!(
+            match_instant_with_elements("Click the OK button.", &els),
+            Some(Command::Press { target_el: 1 })
+        );
+        assert_eq!(
+            match_instant_with_elements("please press Apply", &els),
+            Some(Command::Press { target_el: 2 })
+        );
+        assert_eq!(
+            match_instant_with_elements("focus Notes", &els),
+            Some(Command::Focus { target_el: 4 })
+        );
+        // Risky, password, duplicate, dialog, and multi-step must NOT fast-path.
+        assert_eq!(match_instant_with_elements("Click Delete all", &els), None);
+        assert_eq!(match_instant_with_elements("focus Password", &els), None);
+        assert_eq!(match_instant_with_elements("click Dup", &els), None);
+        assert_eq!(match_instant_with_elements("click Cancel", &els), None);
+        assert_eq!(
+            match_instant_with_elements("Read the window carefully and click Cancel.", &els),
+            None
+        );
+
+        // Read fast-path works on unique non-password fields and blocks password fields.
+        assert_eq!(
+            match_instant_read("what is in Notes?", &els),
+            Some(InstantRead {
+                element_id: 4,
+                role: "edit".into(),
+                name: "Notes".into(),
+                text: "hello dive".into(),
+            })
+        );
+        assert_eq!(match_instant_read("read Password", &els), None);
     }
 }

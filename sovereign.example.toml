@@ -162,9 +162,19 @@ export_root = "vault/exports"
 
 # [voice]
 # enabled = false
-# hotkey = "Ctrl+Alt+M"  # hold-to-talk; verified clear of ring (Ctrl+Shift+Space) and notch (Ctrl+Alt+Space)
-# engine = "whisper"     # "earlybird" | "whisper" (finalized by DV-V0)
+# hotkey = "Ctrl+Shift+S"  # hold-to-talk; verified clear of ring (Ctrl+Shift+Space) and notch (Ctrl+Alt+Space)
+# engine = "whisper"       # "earlybird" | "whisper" (finalized by DV-V0)
 # model_path = ""
 # model_sha256 = ""
 # sample_rate = 16000
 # threads = 2
+# # Optional CPU-only Paradee-8M-v1.3 TTS talk-back (or use a separate [tts] section):
+# tts_enabled = false
+# # tts_model_dir = ""     # defaults to %LOCALAPPDATA%\MAOS-Sovereign\models\paradee-8m-v1.3
+# tts_voice = "af_heart"   # af_heart | bf_isabella | am_puck | bm_fable | hf_alpha | hm_omega | ff_siwis | em_alex
+# tts_speed = 1.0          # 0.5..=2.0
+# tts_threads = 1          # 1..=8
+# # tts_config_sha256 = "021428dbdf35d2cc1d25f66e012ca2fef0439326eb3d60bea79955e223fdd713"
+# # tts_model_sha256 = "f68ed87562d040693dd0dd34e99c11b35ca24294e2149b840503bd1f25a2199f"
+# # tts_g2p_onnx_sha256 = "121609f7860de960e329b882695b46b208232af0b05f8a00918dbd91bc3c5be8"
+# # tts_g2p_json_sha256 = "021865a4b25641c47f110eec78d8f2bcab30dd8e5ebe6ca363e96624327234a5"

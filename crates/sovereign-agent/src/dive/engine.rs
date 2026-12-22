@@ -2,7 +2,7 @@
 //! [`Desktop`] and [`DivePolicy`] seams.
 
 use crate::dive::events::{
-    DiveActionEvent, DiveConfirmEvent, DiveDoneEvent, DiveSseEvent, DiveStateEvent,
+    DiveActionEvent, DiveDoneEvent, DiveSseEvent, DiveStateEvent,
 };
 use crate::dive::grammar::parse_reply;
 use crate::dive::instant::match_instant;
@@ -12,7 +12,7 @@ use crate::dive::prompt::{
 use crate::dive::seam::{DivePolicy, GateVerdict, Lease, PolicyError, RevokeReason, RunRequest};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sovereign_dive::{ActOutcome, Command, Desktop, DiveError, DiveResult, Mode, Settle};
+use sovereign_dive::{ActOutcome, Command, Desktop, DiveError, DiveResult, Mode, OpenTarget, Settle, Target};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -130,7 +130,22 @@ pub struct DiveRunResult {
     /// Always `true` — Dive runs are tainted and never write memory.
     pub tainted: bool,
     pub memory_writes: u32,
+    /// Transient in-memory tracking of typed-text commands (never persisted or emitted on SSE).
+    pub had_typed_input: bool,
+    pub typed_inputs: Vec<String>,
     pub events: Vec<DiveSseEvent>,
+}
+
+fn record_typed_input(cmd: &Command, had_typed_input: &mut bool, typed_inputs: &mut Vec<String>) {
+    match cmd {
+        Command::TypeEl { text, .. } | Command::TypeText { text } => {
+            *had_typed_input = true;
+            if !text.is_empty() {
+                typed_inputs.push(text.clone());
+            }
+        }
+        _ => {}
+    }
 }
 
 fn now_rfc3339() -> String {
@@ -236,10 +251,65 @@ fn humanize_command(cmd: &Command, el_name: Option<&str>) -> String {
     }
 }
 
+/// Redacted `dive_action` audit payload (typed text stays as length + SHA-256 only).
+#[derive(Debug, Clone)]
+pub struct DiveActionAudit {
+    pub run_id: String,
+    pub turn: u32,
+    pub seq: u64,
+    pub verb: String,
+    pub mode: String,
+    pub target_app: String,
+    pub target_role: Option<String>,
+    pub target_name: Option<String>,
+    pub gate_verdict: String,
+    pub outcome: String,
+    pub settle: String,
+    pub typed_len: Option<usize>,
+    pub typed_sha256: Option<String>,
+}
+
+/// Redacted `dive_instant_command` audit payload (Q3 fast-path audit).
+#[derive(Debug, Clone)]
+pub struct DiveInstantAudit {
+    pub run_id: String,
+    pub verb: String,
+    pub mode: String,
+    pub target_app: String,
+    pub gate_verdict: String,
+    pub outcome: String,
+    pub typed_len: Option<usize>,
+    pub typed_sha256: Option<String>,
+}
+
+/// Optional OS window resolver used after `open "App"` succeeds so a multi-step
+/// run can request owner approval before retargeting the newly launched app.
+/// Keeps the `Desktop` and `DivePolicy` trait seams frozen.
+#[async_trait]
+pub trait TargetResolver: Send + Sync {
+    /// Capture matching window HWNDs before launching `app_name`.
+    fn snapshot_windows(&self, app_name: &str) -> Vec<usize>;
+
+    /// Resolve a safe (non-MAOS, non-protected) window opened by `open "app_name"`.
+    async fn resolve_opened_target(
+        &self,
+        app_name: &str,
+        before_hwnds: &[usize],
+    ) -> Option<(Target, String)>;
+}
+
+/// Optional side-channel hooks for redacted audit emission and confirmed target handoff.
+#[derive(Default, Clone)]
+pub struct DiveLoopHooks {
+    pub on_action_audit: Option<Arc<dyn Fn(DiveActionAudit) + Send + Sync>>,
+    pub on_instant_audit: Option<Arc<dyn Fn(DiveInstantAudit) + Send + Sync>>,
+    pub target_resolver: Option<Arc<dyn TargetResolver>>,
+}
+
 /// Run one Dive task against the frozen `Desktop` and `DivePolicy` boundaries.
 /// Enforces every PLAN §3.3 rule: tainted runs never write memory, system block
 /// is byte-identical across turns, `obs_id` consumed per act, repeat guard,
-/// 3 refused turns -> `stuck`, no-op `done` refused, claim vs verify recorded
+/// 3 refused turns -> `could_not`, no-op `done` refused, claim vs verify recorded
 /// separately, and zero auto-retries of side effects.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dive(
@@ -251,6 +321,32 @@ pub async fn run_dive(
     cancel: Arc<AtomicBool>,
     on_event: impl Fn(DiveSseEvent) + Send + Sync,
 ) -> DiveRunResult {
+    run_dive_with_hooks(
+        req,
+        cfg,
+        desktop,
+        policy,
+        vlm,
+        cancel,
+        DiveLoopHooks::default(),
+        on_event,
+    )
+    .await
+}
+
+/// Same as [`run_dive`], with optional redacted audit callbacks and a
+/// [`TargetResolver`] for owner-confirmed retargeting after `open "App"`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_dive_with_hooks(
+    req: &RunRequest,
+    cfg: &DiveLoopConfig,
+    desktop: Arc<dyn Desktop>,
+    policy: Arc<dyn DivePolicy>,
+    vlm: Arc<dyn DiveVlm>,
+    cancel: Arc<AtomicBool>,
+    hooks: DiveLoopHooks,
+    on_event: impl Fn(DiveSseEvent) + Send + Sync,
+) -> DiveRunResult {
     let start = Instant::now();
     let swaps_start = vlm.swap_count();
     let mut events = Vec::new();
@@ -259,16 +355,20 @@ pub async fn run_dive(
         events.push(evt);
     };
 
+    let mut active_target = req.target;
+    let mut active_target_app = req.target_app.clone();
+
     let emit_state = |emit: &mut dyn FnMut(DiveSseEvent),
                       state: &str,
                       turn: u32,
                       lease: Option<&Lease>,
+                      target_app: &str,
                       reason: Option<String>| {
         emit(DiveSseEvent::DiveState(DiveStateEvent {
             run_id: Some(req.run_id.clone()),
             state: state.to_string(),
             mode: req.mode.as_str().to_string(),
-            target_app: Some(req.target_app.clone()),
+            target_app: Some(target_app.to_string()),
             turn,
             max_turns: cfg.max_turns,
             lease_expires_at: lease.map(lease_rfc3339),
@@ -277,7 +377,7 @@ pub async fn run_dive(
         }));
     };
 
-    let lease = match policy.grant_run(req).await {
+    let mut lease = match policy.grant_run(req).await {
         Ok(l) => l,
         Err(err) => {
             let (status, reason) = match err {
@@ -297,11 +397,19 @@ pub async fn run_dive(
                     (DiveRunStatus::Stopped, "Unauthorized caller".to_string())
                 }
             };
-            emit_state(&mut emit, status.as_str(), 0, None, Some(reason.clone()));
+            emit_state(
+                &mut emit,
+                status.as_str(),
+                0,
+                None,
+                &active_target_app,
+                Some(reason.clone()),
+            );
             emit(DiveSseEvent::DiveDone(DiveDoneEvent {
                 run_id: req.run_id.clone(),
                 status: status.as_str().to_string(),
                 model_claim: ModelClaim::None.as_str().to_string(),
+                model_summary: None,
                 verified: None,
                 verify_reason: Some(reason.clone()),
                 turns: 0,
@@ -321,6 +429,8 @@ pub async fn run_dive(
                 model_swaps: vlm.swap_count().saturating_sub(swaps_start),
                 tainted: true,
                 memory_writes: 0,
+                had_typed_input: false,
+                typed_inputs: Vec::new(),
                 events,
             };
         }
@@ -340,103 +450,200 @@ pub async fn run_dive(
     let mut verify_reason: Option<String> = None;
     let mut final_status = DiveRunStatus::Timeout;
     let mut revoke_reason = RevokeReason::RunEnd;
+    let mut had_typed_input = false;
+    let mut typed_inputs: Vec<String> = Vec::new();
 
     // Instant-command fast path (zero LLM call, still gated & audited).
     if let Some(instant_cmd) = match_instant(&req.task) {
+        record_typed_input(&instant_cmd, &mut had_typed_input, &mut typed_inputs);
         turns = 1;
-        emit_state(&mut emit, "working", turns, Some(&lease), None);
-        if !policy.lease_alive(&lease) {
+        emit_state(&mut emit, "working", turns, Some(&lease), &active_target_app, None);
+        if cancel.load(Ordering::Relaxed) {
+            final_status = DiveRunStatus::Stopped;
+            revoke_reason = RevokeReason::Stop;
+            verify_reason = Some("Stopped by owner".into());
+        } else if !policy.lease_alive(&lease) {
             final_status = DiveRunStatus::Stopped;
             revoke_reason = RevokeReason::Timeout;
-        } else if let Ok(obs) = desktop.observe(req.target) {
-            let verdict = policy.assess(&instant_cmd, None, &obs);
-            let allowed = match &verdict {
-                GateVerdict::Allow => true,
-                GateVerdict::Confirm { reason } => {
+        } else {
+            let obs_res = {
+                let desktop = desktop.clone();
+                let target = active_target;
+                tokio::task::spawn_blocking(move || desktop.observe(target))
+                    .await
+                    .unwrap_or_else(|e| Err(DiveError::Internal(format!("observe task failed: {e}"))))
+            };
+            match obs_res {
+                Ok(obs) => {
+                    let verdict = policy.assess(&instant_cmd, None, &obs);
+                    let allowed = match &verdict {
+                        GateVerdict::Allow => true,
+                        GateVerdict::Confirm { reason } => {
+                            emit_state(
+                                &mut emit,
+                                "needs_you",
+                                turns,
+                                Some(&lease),
+                                &active_target_app,
+                                Some(reason.clone()),
+                            );
+                            let ok = policy.confirm_action(&lease, &instant_cmd, reason).await;
+                            emit_state(&mut emit, "working", turns, Some(&lease), &active_target_app, None);
+                            ok
+                        }
+                        GateVerdict::Deny { .. } => false,
+                    };
+                    let (gate_label, outcome_str, settle_str) = if cancel.load(Ordering::Relaxed) {
+                        final_status = DiveRunStatus::Stopped;
+                        revoke_reason = RevokeReason::Stop;
+                        verify_reason = Some("Stopped by owner".into());
+                        ("allow", "stopped".to_string(), "na")
+                    } else if !allowed {
+                        final_status = DiveRunStatus::Stopped;
+                        if let GateVerdict::Deny { reason } = &verdict {
+                            verify_reason = Some(reason.clone());
+                            model_summary = Some(reason.clone());
+                        }
+                        (
+                            match verdict {
+                                GateVerdict::Deny { .. } => "deny",
+                                _ => "confirm",
+                            },
+                            "denied".to_string(),
+                            "na",
+                        )
+                    } else {
+                        let act_res = {
+                            let desktop = desktop.clone();
+                            let obs_id = obs.obs_id.clone();
+                            let cmd = instant_cmd.clone();
+                            let mode = req.mode;
+                            tokio::task::spawn_blocking(move || desktop.act(&obs_id, &cmd, mode))
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(DiveError::Internal(format!("act task failed: {e}")))
+                                })
+                        };
+                        match act_res {
+                            Ok(ActOutcome::Applied { .. }) => {
+                                final_status = DiveRunStatus::Done;
+                                model_claim = ModelClaim::Done;
+                                model_summary = Some(humanize_command(&instant_cmd, None));
+                                let settle = {
+                                    let desktop = desktop.clone();
+                                    let obs_before = obs.clone();
+                                    let timeout = cfg.settle_timeout;
+                                    tokio::task::spawn_blocking(move || {
+                                        desktop.settle(&obs_before, timeout).is_changed()
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                                };
+                                (
+                                    "allow",
+                                    "applied".to_string(),
+                                    if settle { "changed" } else { "unchanged" },
+                                )
+                            }
+                            Ok(ActOutcome::DryRun { description }) => {
+                                final_status = DiveRunStatus::Done;
+                                model_claim = ModelClaim::Done;
+                                model_summary = Some(format!("Dry run: {description}"));
+                                ("allow", "dry_run".to_string(), "na")
+                            }
+                            Ok(ActOutcome::Refused { reason, .. }) => {
+                                final_status = DiveRunStatus::CouldNot;
+                                verify_reason = Some(reason.clone());
+                                model_summary = Some(reason.clone());
+                                ("allow", "refused".to_string(), "na")
+                            }
+                            Ok(other) => {
+                                let msg = format!("{other:?}");
+                                final_status = DiveRunStatus::CouldNot;
+                                verify_reason = Some(msg.clone());
+                                model_summary = Some(msg.clone());
+                                ("allow", msg, "na")
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                final_status = DiveRunStatus::CouldNot;
+                                verify_reason = Some(msg.clone());
+                                model_summary = Some(msg.clone());
+                                ("allow", msg, "na")
+                            }
+                        }
+                    };
                     action_seq += 1;
-                    emit(DiveSseEvent::DiveConfirm(DiveConfirmEvent {
+                    let digest = instant_cmd.typed_text_digest();
+                    if let Some(ref cb) = hooks.on_instant_audit {
+                        cb(DiveInstantAudit {
+                            run_id: req.run_id.clone(),
+                            verb: instant_cmd.verb_name().into(),
+                            mode: req.mode.as_str().into(),
+                            target_app: active_target_app.clone(),
+                            gate_verdict: gate_label.into(),
+                            outcome: outcome_str.clone(),
+                            typed_len: digest.as_ref().map(|(l, _)| *l),
+                            typed_sha256: digest.as_ref().map(|(_, h)| h.clone()),
+                        });
+                    }
+                    if let Some(ref cb) = hooks.on_action_audit {
+                        cb(DiveActionAudit {
+                            run_id: req.run_id.clone(),
+                            turn: turns,
+                            seq: action_seq,
+                            verb: instant_cmd.verb_name().into(),
+                            mode: req.mode.as_str().into(),
+                            target_app: active_target_app.clone(),
+                            target_role: None,
+                            target_name: None,
+                            gate_verdict: gate_label.into(),
+                            outcome: outcome_str.clone(),
+                            settle: settle_str.into(),
+                            typed_len: digest.as_ref().map(|(l, _)| *l),
+                            typed_sha256: digest.as_ref().map(|(_, h)| h.clone()),
+                        });
+                    }
+                    emit(DiveSseEvent::DiveAction(DiveActionEvent {
                         run_id: req.run_id.clone(),
-                        approval_id: format!("apr_{}", uuid::Uuid::new_v4().simple()),
-                        scope: "action".into(),
-                        verb: Some(instant_cmd.verb_name().into()),
-                        summary: humanize_command(&instant_cmd, None),
-                        target_app: req.target_app.clone(),
+                        turn: turns,
+                        seq: action_seq,
+                        verb: instant_cmd.verb_name().into(),
+                        human_summary: humanize_command(&instant_cmd, None),
+                        raw_line: format_raw_redacted(&instant_cmd),
+                        target_role: None,
                         target_name: None,
-                        reason: reason.clone(),
-                        risk_tier: "confirm_only".into(),
-                        countdown_s: cfg.confirm_timeout_secs,
-                        allow_always: false,
-                        expires_at: (Utc::now()
-                            + chrono::Duration::seconds(cfg.confirm_timeout_secs as i64))
-                        .to_rfc3339(),
+                        gate_verdict: gate_label.into(),
+                        outcome: outcome_str,
+                        settle: settle_str.into(),
+                        typed_len: digest.map(|(l, _)| l),
                         ts: now_rfc3339(),
                     }));
-                    policy.confirm_action(&lease, &instant_cmd, reason).await
                 }
-                GateVerdict::Deny { .. } => false,
-            };
-            let (gate_label, outcome_str, settle_str) = if !allowed {
-                final_status = DiveRunStatus::Stopped;
-                (
-                    match verdict {
-                        GateVerdict::Deny { .. } => "deny",
-                        _ => "confirm",
-                    },
-                    "denied".to_string(),
-                    "na",
-                )
-            } else {
-                match desktop.act(&obs.obs_id, &instant_cmd, req.mode) {
-                    Ok(ActOutcome::Applied { .. }) | Ok(ActOutcome::DryRun { .. }) => {
-                        final_status = DiveRunStatus::Done;
-                        model_claim = ModelClaim::Done;
-                        model_summary = Some(humanize_command(&instant_cmd, None));
-                        let settle = if req.mode == Mode::DryRun {
-                            "na"
-                        } else if desktop.settle(&obs, cfg.settle_timeout).is_changed() {
-                            "changed"
-                        } else {
-                            "unchanged"
-                        };
-                        ("allow", "applied".to_string(), settle)
-                    }
-                    Ok(other) => {
-                        final_status = DiveRunStatus::CouldNot;
-                        ("allow", format!("{other:?}"), "na")
-                    }
-                    Err(err) => {
-                        final_status = DiveRunStatus::CouldNot;
-                        ("allow", err.to_string(), "na")
-                    }
+                Err(err) => {
+                    final_status = DiveRunStatus::CouldNot;
+                    let msg = format!("Could not observe target window: {err}");
+                    verify_reason = Some(msg.clone());
+                    model_summary = Some(msg);
                 }
-            };
-            action_seq += 1;
-            emit(DiveSseEvent::DiveAction(DiveActionEvent {
-                run_id: req.run_id.clone(),
-                turn: turns,
-                seq: action_seq,
-                verb: instant_cmd.verb_name().into(),
-                human_summary: humanize_command(&instant_cmd, None),
-                raw_line: format_raw_redacted(&instant_cmd),
-                target_role: None,
-                target_name: None,
-                gate_verdict: gate_label.into(),
-                outcome: outcome_str,
-                settle: settle_str.into(),
-                typed_len: instant_cmd.typed_text_digest().map(|(l, _)| l),
-                ts: now_rfc3339(),
-            }));
-        } else {
-            final_status = DiveRunStatus::CouldNot;
-            verify_reason = Some("Could not observe target window".into());
+            }
         }
         policy.revoke(&lease, revoke_reason);
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let model_swaps = vlm.swap_count().saturating_sub(swaps_start);
+        emit_state(
+            &mut emit,
+            final_status.as_str(),
+            turns,
+            None,
+            &active_target_app,
+            verify_reason.clone(),
+        );
         emit(DiveSseEvent::DiveDone(DiveDoneEvent {
             run_id: req.run_id.clone(),
             status: final_status.as_str().into(),
             model_claim: model_claim.as_str().into(),
+            model_summary: model_summary.clone(),
             verified,
             verify_reason: verify_reason.clone(),
             turns,
@@ -456,6 +663,8 @@ pub async fn run_dive(
             model_swaps,
             tainted: true,
             memory_writes: 0,
+            had_typed_input,
+            typed_inputs,
             events,
         };
     }
@@ -478,9 +687,16 @@ pub async fn run_dive(
         }
 
         turns += 1;
-        emit_state(&mut emit, "thinking", turns, Some(&lease), None);
+        emit_state(&mut emit, "thinking", turns, Some(&lease), &active_target_app, None);
 
-        let obs = match desktop.observe(req.target) {
+        let obs = {
+            let desktop = desktop.clone();
+            let target = active_target;
+            tokio::task::spawn_blocking(move || desktop.observe(target))
+                .await
+                .unwrap_or_else(|e| Err(DiveError::Internal(format!("observe task failed: {e}"))))
+        };
+        let obs = match obs {
             Ok(o) => o,
             Err(DiveError::UiaUnavailable(msg)) => {
                 final_status = DiveRunStatus::CouldNot;
@@ -508,6 +724,7 @@ pub async fn run_dive(
 
         let ctx = TurnContext {
             task: &req.task,
+            target_app: Some(&active_target_app),
             mode: req.mode,
             turn: turns,
             max_turns: cfg.max_turns,
@@ -538,6 +755,13 @@ pub async fn run_dive(
             }
         };
 
+        if cancel.load(Ordering::Relaxed) {
+            final_status = DiveRunStatus::Stopped;
+            revoke_reason = RevokeReason::Stop;
+            verify_reason = Some("Stopped by owner".into());
+            break;
+        }
+
         let parsed = parse_reply(&turn_out.text, turn_out.truncated);
         if let Some(dropped) = &parsed.dropped_truncated {
             feedback.push(format!("dropped truncated trailing line: {dropped}"));
@@ -551,7 +775,7 @@ pub async fn run_dive(
         let mut os_refused = 0u32;
         let mut done_requested: Option<String> = None;
 
-        emit_state(&mut emit, "working", turns, Some(&lease), None);
+        emit_state(&mut emit, "working", turns, Some(&lease), &active_target_app, None);
 
         for cmd in parsed.commands {
             if cancel.load(Ordering::Relaxed) {
@@ -597,6 +821,7 @@ pub async fn run_dive(
                         "needs_you",
                         turns,
                         Some(&lease),
+                        &active_target_app,
                         Some(question.clone()),
                     );
                     final_status = DiveRunStatus::Stopped;
@@ -618,6 +843,7 @@ pub async fn run_dive(
             }
 
             os_attempted += 1;
+            record_typed_input(&cmd, &mut had_typed_input, &mut typed_inputs);
             let el = cmd.element_id().and_then(|id| obs.element(id));
             let key = command_key(&cmd);
             let is_repeat = cmd.is_mutating()
@@ -649,6 +875,24 @@ pub async fn run_dive(
                 );
                 feedback.push(msg.clone());
                 action_seq += 1;
+                let digest = cmd.typed_text_digest();
+                if let Some(ref cb) = hooks.on_action_audit {
+                    cb(DiveActionAudit {
+                        run_id: req.run_id.clone(),
+                        turn: turns,
+                        seq: action_seq,
+                        verb: cmd.verb_name().into(),
+                        mode: req.mode.as_str().into(),
+                        target_app: active_target_app.clone(),
+                        target_role: el.map(|e| e.role.clone()),
+                        target_name: el.map(|e| e.name.clone()),
+                        gate_verdict: "deny".into(),
+                        outcome: "repeat_refused".into(),
+                        settle: "na".into(),
+                        typed_len: digest.as_ref().map(|(l, _)| *l),
+                        typed_sha256: digest.as_ref().map(|(_, h)| h.clone()),
+                    });
+                }
                 emit(DiveSseEvent::DiveAction(DiveActionEvent {
                     run_id: req.run_id.clone(),
                     turn: turns,
@@ -661,7 +905,7 @@ pub async fn run_dive(
                     gate_verdict: "deny".into(),
                     outcome: "repeat_refused".into(),
                     settle: "na".into(),
-                    typed_len: cmd.typed_text_digest().map(|(l, _)| l),
+                    typed_len: digest.map(|(l, _)| l),
                     ts: now_rfc3339(),
                 }));
                 continue;
@@ -683,27 +927,11 @@ pub async fn run_dive(
                         "needs_you",
                         turns,
                         Some(&lease),
+                        &active_target_app,
                         Some(reason.clone()),
                     );
-                    emit(DiveSseEvent::DiveConfirm(DiveConfirmEvent {
-                        run_id: req.run_id.clone(),
-                        approval_id: format!("apr_{}", uuid::Uuid::new_v4().simple()),
-                        scope: "action".into(),
-                        verb: Some(cmd.verb_name().into()),
-                        summary: humanize_command(&cmd, el.map(|e| e.name.as_str())),
-                        target_app: req.target_app.clone(),
-                        target_name: el.map(|e| e.name.clone()),
-                        reason: reason.clone(),
-                        risk_tier: "confirm_only".into(),
-                        countdown_s: cfg.confirm_timeout_secs,
-                        allow_always: false,
-                        expires_at: (Utc::now()
-                            + chrono::Duration::seconds(cfg.confirm_timeout_secs as i64))
-                        .to_rfc3339(),
-                        ts: now_rfc3339(),
-                    }));
                     let ok = policy.confirm_action(&lease, &cmd, reason).await;
-                    emit_state(&mut emit, "working", turns, Some(&lease), None);
+                    emit_state(&mut emit, "working", turns, Some(&lease), &active_target_app, None);
                     ("confirm", ok, if ok { None } else { Some(reason.clone()) })
                 }
             };
@@ -715,6 +943,24 @@ pub async fn run_dive(
                     deny_reason.as_deref().unwrap_or("denied")
                 ));
                 action_seq += 1;
+                let digest = cmd.typed_text_digest();
+                if let Some(ref cb) = hooks.on_action_audit {
+                    cb(DiveActionAudit {
+                        run_id: req.run_id.clone(),
+                        turn: turns,
+                        seq: action_seq,
+                        verb: cmd.verb_name().into(),
+                        mode: req.mode.as_str().into(),
+                        target_app: active_target_app.clone(),
+                        target_role: el.map(|e| e.role.clone()),
+                        target_name: el.map(|e| e.name.clone()),
+                        gate_verdict: gate_label.into(),
+                        outcome: "denied".into(),
+                        settle: "na".into(),
+                        typed_len: digest.as_ref().map(|(l, _)| *l),
+                        typed_sha256: digest.as_ref().map(|(_, h)| h.clone()),
+                    });
+                }
                 emit(DiveSseEvent::DiveAction(DiveActionEvent {
                     run_id: req.run_id.clone(),
                     turn: turns,
@@ -727,16 +973,42 @@ pub async fn run_dive(
                     gate_verdict: gate_label.into(),
                     outcome: "denied".into(),
                     settle: "na".into(),
-                    typed_len: cmd.typed_text_digest().map(|(l, _)| l),
+                    typed_len: digest.map(|(l, _)| l),
                     ts: now_rfc3339(),
                 }));
                 continue;
             }
 
-            let act_res = desktop.act(&obs.obs_id, &cmd, req.mode);
+            if cancel.load(Ordering::Relaxed) {
+                final_status = DiveRunStatus::Stopped;
+                revoke_reason = RevokeReason::Stop;
+                verify_reason = Some("Stopped by owner".into());
+                break 'run;
+            }
+
+            let opened_app_name = match &cmd {
+                Command::Open {
+                    target: OpenTarget::App { name },
+                } => Some(name.clone()),
+                _ => None,
+            };
+            let before_hwnds = match (&opened_app_name, &hooks.target_resolver) {
+                (Some(app_name), Some(resolver)) => resolver.snapshot_windows(app_name),
+                _ => Vec::new(),
+            };
+
+            let act_res = {
+                let desktop = desktop.clone();
+                let obs_id = obs.obs_id.clone();
+                let cmd_owned = cmd.clone();
+                let mode = req.mode;
+                tokio::task::spawn_blocking(move || desktop.act(&obs_id, &cmd_owned, mode))
+                    .await
+                    .unwrap_or_else(|e| Err(DiveError::Internal(format!("act task failed: {e}"))))
+            };
             let mut settle_label = "na";
             let outcome_label = match act_res {
-                Ok(ActOutcome::Applied { .. }) | Ok(ActOutcome::DryRun { .. }) => {
+                Ok(ActOutcome::Applied { .. }) => {
                     if cmd.is_mutating() {
                         recent_mutating.push_back((turns, key));
                         while recent_mutating
@@ -745,22 +1017,41 @@ pub async fn run_dive(
                         {
                             recent_mutating.pop_front();
                         }
-                        if req.mode != Mode::DryRun {
-                            match desktop.settle(&obs, cfg.settle_timeout) {
-                                Settle::Changed { .. } => {
-                                    settle_label = "changed";
-                                    last_mutating_unchanged = false;
-                                }
-                                Settle::Unchanged { .. } => {
-                                    settle_label = "unchanged";
-                                    last_mutating_unchanged = true;
-                                    feedback.push("no visible change".into());
-                                }
+                        let settled = {
+                            let desktop = desktop.clone();
+                            let obs_before = obs.clone();
+                            let timeout = cfg.settle_timeout;
+                            tokio::task::spawn_blocking(move || desktop.settle(&obs_before, timeout))
+                                .await
+                                .unwrap_or(Settle::Unchanged { changed_ratio: 0.0 })
+                        };
+                        match settled {
+                            Settle::Changed { .. } => {
+                                settle_label = "changed";
+                                last_mutating_unchanged = false;
+                            }
+                            Settle::Unchanged { .. } => {
+                                settle_label = "unchanged";
+                                last_mutating_unchanged = true;
+                                feedback.push("no visible change".into());
                             }
                         }
                     }
                     confirmed_log.push(format_raw_redacted(&cmd));
                     "applied".to_string()
+                }
+                Ok(ActOutcome::DryRun { .. }) => {
+                    if cmd.is_mutating() {
+                        recent_mutating.push_back((turns, key));
+                        while recent_mutating
+                            .front()
+                            .is_some_and(|(t, _)| turns.saturating_sub(*t) >= REPEAT_WINDOW_TURNS)
+                        {
+                            recent_mutating.pop_front();
+                        }
+                    }
+                    confirmed_log.push(format_raw_redacted(&cmd));
+                    "dry_run".to_string()
                 }
                 Ok(ActOutcome::StaleTarget { reason }) => {
                     os_refused += 1;
@@ -772,6 +1063,24 @@ pub async fn run_dive(
                     final_status = DiveRunStatus::CouldNot;
                     verify_reason = Some(format!("outcome unknown (not retried): {reason}"));
                     action_seq += 1;
+                    let digest = cmd.typed_text_digest();
+                    if let Some(ref cb) = hooks.on_action_audit {
+                        cb(DiveActionAudit {
+                            run_id: req.run_id.clone(),
+                            turn: turns,
+                            seq: action_seq,
+                            verb: cmd.verb_name().into(),
+                            mode: req.mode.as_str().into(),
+                            target_app: active_target_app.clone(),
+                            target_role: el.map(|e| e.role.clone()),
+                            target_name: el.map(|e| e.name.clone()),
+                            gate_verdict: gate_label.into(),
+                            outcome: "outcome_unknown".into(),
+                            settle: "na".into(),
+                            typed_len: digest.as_ref().map(|(l, _)| *l),
+                            typed_sha256: digest.as_ref().map(|(_, h)| h.clone()),
+                        });
+                    }
                     emit(DiveSseEvent::DiveAction(DiveActionEvent {
                         run_id: req.run_id.clone(),
                         turn: turns,
@@ -784,7 +1093,7 @@ pub async fn run_dive(
                         gate_verdict: gate_label.into(),
                         outcome: "outcome_unknown".into(),
                         settle: "na".into(),
-                        typed_len: cmd.typed_text_digest().map(|(l, _)| l),
+                        typed_len: digest.map(|(l, _)| l),
                         ts: now_rfc3339(),
                     }));
                     break 'run;
@@ -817,6 +1126,24 @@ pub async fn run_dive(
             let stale_reobserve =
                 matches!(outcome_label.as_str(), "stale_target" | "stale_observation");
             action_seq += 1;
+            let digest = cmd.typed_text_digest();
+            if let Some(ref cb) = hooks.on_action_audit {
+                cb(DiveActionAudit {
+                    run_id: req.run_id.clone(),
+                    turn: turns,
+                    seq: action_seq,
+                    verb: cmd.verb_name().into(),
+                    mode: req.mode.as_str().into(),
+                    target_app: active_target_app.clone(),
+                    target_role: el.map(|e| e.role.clone()),
+                    target_name: el.map(|e| e.name.clone()),
+                    gate_verdict: gate_label.into(),
+                    outcome: outcome_label.clone(),
+                    settle: settle_label.into(),
+                    typed_len: digest.as_ref().map(|(l, _)| *l),
+                    typed_sha256: digest.as_ref().map(|(_, h)| h.clone()),
+                });
+            }
             emit(DiveSseEvent::DiveAction(DiveActionEvent {
                 run_id: req.run_id.clone(),
                 turn: turns,
@@ -827,11 +1154,91 @@ pub async fn run_dive(
                 target_role: el.map(|e| e.role.clone()),
                 target_name: el.map(|e| e.name.clone()),
                 gate_verdict: gate_label.into(),
-                outcome: outcome_label,
+                outcome: outcome_label.clone(),
                 settle: settle_label.into(),
-                typed_len: cmd.typed_text_digest().map(|(l, _)| l),
+                typed_len: digest.map(|(l, _)| l),
                 ts: now_rfc3339(),
             }));
+
+            // Q1: After `open "App"` succeeds in a multi-step run, ask owner
+            // confirmation before switching Dive's target lease to the new app.
+            if outcome_label == "applied" {
+                if let (Some(app_name), Some(resolver)) =
+                    (opened_app_name.as_deref(), hooks.target_resolver.as_ref())
+                {
+                    if let Some((new_target, new_app)) =
+                        resolver.resolve_opened_target(app_name, &before_hwnds).await
+                    {
+                        if new_target.hwnd != active_target.hwnd {
+                            let switch_reason = format!("Switch Dive to {new_app}?");
+                            emit_state(
+                                &mut emit,
+                                "needs_you",
+                                turns,
+                                Some(&lease),
+                                &active_target_app,
+                                Some(switch_reason.clone()),
+                            );
+                            let confirmed = policy
+                                .confirm_action(&lease, &cmd, &switch_reason)
+                                .await;
+                            emit_state(
+                                &mut emit,
+                                "working",
+                                turns,
+                                Some(&lease),
+                                &active_target_app,
+                                None,
+                            );
+                            if confirmed {
+                                policy.revoke(&lease, RevokeReason::RunEnd);
+                                let new_req = RunRequest {
+                                    run_id: req.run_id.clone(),
+                                    task: req.task.clone(),
+                                    mode: req.mode,
+                                    target: new_target,
+                                    target_app: new_app.clone(),
+                                    source: req.source.clone(),
+                                };
+                                match policy.grant_run(&new_req).await {
+                                    Ok(new_lease) => {
+                                        lease = new_lease;
+                                        active_target = new_target;
+                                        active_target_app = new_app.clone();
+                                        recent_mutating.clear();
+                                        last_mutating_unchanged = false;
+                                        consecutive_refused_turns = 0;
+                                        confirmed_log.push(format!(
+                                            "switched target to {active_target_app}"
+                                        ));
+                                        emit_state(
+                                            &mut emit,
+                                            "working",
+                                            turns,
+                                            Some(&lease),
+                                            &active_target_app,
+                                            None,
+                                        );
+                                        // Re-observe the newly targeted window on the next turn.
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        final_status = DiveRunStatus::Stopped;
+                                        verify_reason = Some(format!(
+                                            "Could not switch Dive to {new_app}: {err:?}"
+                                        ));
+                                        break 'run;
+                                    }
+                                }
+                            } else {
+                                feedback.push(format!(
+                                    "owner declined switching Dive to {new_app}; staying on {active_target_app}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
 
             // Break after a stale observation so the next turn re-observes immediately.
             if stale_reobserve {
@@ -845,6 +1252,18 @@ pub async fn run_dive(
                     "done refused: last action produced no visible change; try another step".into(),
                 );
                 last_mutating_unchanged = false;
+            } else if cancel.load(Ordering::Relaxed) {
+                final_status = DiveRunStatus::Stopped;
+                revoke_reason = RevokeReason::Stop;
+                verify_reason = Some("Stopped by owner".into());
+                break 'run;
+            } else if req.mode == Mode::DryRun {
+                model_claim = ModelClaim::Done;
+                model_summary = Some(summary);
+                verified = None;
+                verify_reason = Some("Dry run preview only — nothing was changed.".into());
+                final_status = DiveRunStatus::Done;
+                break 'run;
             } else {
                 model_claim = ModelClaim::Done;
                 model_summary = Some(summary);
@@ -892,12 +1311,14 @@ pub async fn run_dive(
         final_status.as_str(),
         turns,
         None,
+        &active_target_app,
         verify_reason.clone(),
     );
     emit(DiveSseEvent::DiveDone(DiveDoneEvent {
         run_id: req.run_id.clone(),
         status: final_status.as_str().into(),
         model_claim: model_claim.as_str().into(),
+        model_summary: model_summary.clone(),
         verified,
         verify_reason: verify_reason.clone(),
         turns,
@@ -918,6 +1339,8 @@ pub async fn run_dive(
         model_swaps,
         tainted: true,
         memory_writes: 0,
+        had_typed_input,
+        typed_inputs,
         events,
     }
 }
@@ -1258,6 +1681,8 @@ mod tests {
         .await;
         let serialized = serde_json::to_string(&res.events).unwrap();
         assert!(!serialized.contains("TOP_SECRET_VALUE_42"));
+        assert!(res.had_typed_input);
+        assert_eq!(res.typed_inputs, vec!["TOP_SECRET_VALUE_42".to_string()]);
         assert!(res.events.iter().any(|e| matches!(
             e,
             DiveSseEvent::DiveAction(a) if a.typed_len == Some("TOP_SECRET_VALUE_42".len())
@@ -1304,5 +1729,262 @@ mod tests {
         assert_eq!(res.status, DiveRunStatus::CouldNot);
         assert_eq!(desktop.observe_calls(), 2);
         assert_eq!(desktop.recorded_acts().len(), 2);
+    }
+
+    struct StubResolver {
+        resolved: Option<(Target, String)>,
+    }
+
+    #[async_trait]
+    impl TargetResolver for StubResolver {
+        fn snapshot_windows(&self, _app_name: &str) -> Vec<usize> {
+            vec![0x10]
+        }
+
+        async fn resolve_opened_target(
+            &self,
+            _app_name: &str,
+            _before_hwnds: &[usize],
+        ) -> Option<(Target, String)> {
+            self.resolved.clone()
+        }
+    }
+
+    struct RecordingPolicy {
+        confirm_ok: bool,
+        grants: Mutex<Vec<Target>>,
+        confirms: Mutex<Vec<String>>,
+        revoked: Mutex<Vec<(String, RevokeReason)>>,
+    }
+
+    impl RecordingPolicy {
+        fn new(confirm_ok: bool) -> Self {
+            Self {
+                confirm_ok,
+                grants: Mutex::new(Vec::new()),
+                confirms: Mutex::new(Vec::new()),
+                revoked: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DivePolicy for RecordingPolicy {
+        async fn grant_run(&self, req: &RunRequest) -> Result<Lease, PolicyError> {
+            let mut g = self.grants.lock().unwrap();
+            g.push(req.target);
+            Ok(Lease {
+                lease_id: format!("lease_{}", g.len()),
+                run_id: req.run_id.clone(),
+                target: req.target,
+                expires_at_ms: u64::MAX,
+            })
+        }
+
+        fn lease_alive(&self, _lease: &Lease) -> bool {
+            true
+        }
+
+        fn assess(
+            &self,
+            _cmd: &Command,
+            _target: Option<&AxElement>,
+            _obs: &Observation,
+        ) -> GateVerdict {
+            GateVerdict::Allow
+        }
+
+        async fn confirm_action(&self, _lease: &Lease, _cmd: &Command, reason: &str) -> bool {
+            self.confirms.lock().unwrap().push(reason.to_owned());
+            self.confirm_ok
+        }
+
+        fn revoke(&self, lease: &Lease, reason: RevokeReason) {
+            self.revoked.lock().unwrap().push((lease.lease_id.clone(), reason));
+        }
+    }
+
+    struct UserCapturingVlm {
+        turns: Mutex<VecDeque<TurnOutput>>,
+        seen_users: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DiveVlm for UserCapturingVlm {
+        async fn complete_turn(&self, input: TurnInput) -> DiveResult<TurnOutput> {
+            self.seen_users.lock().unwrap().push(input.user_message);
+            Ok(self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(TurnOutput {
+                    text: r#"done "done""#.into(),
+                    truncated: false,
+                }))
+        }
+
+        async fn verify_completion(
+            &self,
+            _system_prompt: &str,
+            _user_message: &str,
+            _frame_jpeg: &[u8],
+        ) -> DiveResult<VerifyOutput> {
+            Ok(VerifyOutput {
+                complete: true,
+                reason: "ok".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn open_app_retargets_only_after_owner_confirms_and_regrants_lease() {
+        let new_target = Target::new(200, 2000, 0x20);
+        let desktop = Arc::new(FakeDesktop::default_fixture());
+        let policy = Arc::new(RecordingPolicy::new(true));
+        let vlm = Arc::new(UserCapturingVlm {
+            turns: Mutex::new(
+                vec![
+                    TurnOutput {
+                        text: r#"open "file manager""#.into(),
+                        truncated: false,
+                    },
+                    TurnOutput {
+                        text: r#"done "Switched and completed""#.into(),
+                        truncated: false,
+                    },
+                ]
+                .into(),
+            ),
+            seen_users: Mutex::new(Vec::new()),
+        });
+        let action_audits = Arc::new(Mutex::new(Vec::new()));
+        let audits_cb = action_audits.clone();
+        let hooks = DiveLoopHooks {
+            on_action_audit: Some(Arc::new(move |rec| {
+                audits_cb.lock().unwrap().push(rec);
+            })),
+            on_instant_audit: None,
+            target_resolver: Some(Arc::new(StubResolver {
+                resolved: Some((new_target, "explorer.exe".into())),
+            })),
+        };
+        let res = run_dive_with_hooks(
+            &test_req("Open file manager and create a new folder", Mode::Background),
+            &DiveLoopConfig::default(),
+            desktop,
+            policy.clone(),
+            vlm.clone(),
+            Arc::new(AtomicBool::new(false)),
+            hooks,
+            |_| {},
+        )
+        .await;
+        assert_eq!(res.status, DiveRunStatus::Done);
+        assert_eq!(
+            *policy.confirms.lock().unwrap(),
+            vec!["Switch Dive to explorer.exe?".to_string()]
+        );
+        assert_eq!(
+            *policy.grants.lock().unwrap(),
+            vec![Target::new(100, 1000, 0x10), new_target]
+        );
+        assert_eq!(
+            *policy.revoked.lock().unwrap(),
+            vec![
+                ("lease_1".into(), RevokeReason::RunEnd),
+                ("lease_2".into(), RevokeReason::RunEnd),
+            ]
+        );
+        let users = vlm.seen_users.lock().unwrap();
+        assert_eq!(users.len(), 2);
+        assert!(users[0].contains("Target app: dive_fixture"));
+        assert!(users[1].contains("Target app: explorer.exe"));
+        assert_eq!(action_audits.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_app_switch_denied_stays_on_original_target_and_lease() {
+        let new_target = Target::new(200, 2000, 0x20);
+        let desktop = Arc::new(FakeDesktop::default_fixture());
+        let policy = Arc::new(RecordingPolicy::new(false));
+        let vlm = Arc::new(UserCapturingVlm {
+            turns: Mutex::new(
+                vec![
+                    TurnOutput {
+                        text: r#"open "file manager""#.into(),
+                        truncated: false,
+                    },
+                    TurnOutput {
+                        text: r#"done "Stayed on original""#.into(),
+                        truncated: false,
+                    },
+                ]
+                .into(),
+            ),
+            seen_users: Mutex::new(Vec::new()),
+        });
+        let hooks = DiveLoopHooks {
+            on_action_audit: None,
+            on_instant_audit: None,
+            target_resolver: Some(Arc::new(StubResolver {
+                resolved: Some((new_target, "explorer.exe".into())),
+            })),
+        };
+        let res = run_dive_with_hooks(
+            &test_req("Open file manager and create a new folder", Mode::Background),
+            &DiveLoopConfig::default(),
+            desktop,
+            policy.clone(),
+            vlm.clone(),
+            Arc::new(AtomicBool::new(false)),
+            hooks,
+            |_| {},
+        )
+        .await;
+        assert_eq!(res.status, DiveRunStatus::Done);
+        assert_eq!(policy.grants.lock().unwrap().len(), 1);
+        let users = vlm.seen_users.lock().unwrap();
+        assert!(users[1].contains("Target app: dive_fixture"));
+        assert!(users[1].contains("owner declined switching Dive to explorer.exe"));
+    }
+
+    #[tokio::test]
+    async fn instant_command_emits_instant_and_action_audits() {
+        let desktop = Arc::new(FakeDesktop::default_fixture());
+        let policy = Arc::new(StubPolicy::allow());
+        let vlm = Arc::new(ScriptedVlm::new(
+            vec![],
+            VerifyOutput {
+                complete: true,
+                reason: "n/a".into(),
+            },
+        ));
+        let instants = Arc::new(Mutex::new(Vec::new()));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let inst_cb = instants.clone();
+        let act_cb = actions.clone();
+        let hooks = DiveLoopHooks {
+            on_action_audit: Some(Arc::new(move |rec| act_cb.lock().unwrap().push(rec))),
+            on_instant_audit: Some(Arc::new(move |rec| inst_cb.lock().unwrap().push(rec))),
+            target_resolver: None,
+        };
+        let res = run_dive_with_hooks(
+            &test_req("scroll down", Mode::Background),
+            &DiveLoopConfig::default(),
+            desktop,
+            policy,
+            vlm,
+            Arc::new(AtomicBool::new(false)),
+            hooks,
+            |_| {},
+        )
+        .await;
+        assert_eq!(res.status, DiveRunStatus::Done);
+        let inst = instants.lock().unwrap();
+        assert_eq!(inst.len(), 1);
+        assert_eq!(inst[0].verb, "scroll");
+        assert_eq!(inst[0].outcome, "applied");
+        assert_eq!(actions.lock().unwrap().len(), 1);
     }
 }

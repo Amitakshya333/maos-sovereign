@@ -20,8 +20,11 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sovereign_agent::dive::engine::{run_dive, DiveLoopConfig, DiveVlm};
-use sovereign_agent::dive::events::DiveSseEvent;
+use sovereign_agent::dive::engine::{
+    run_dive_with_hooks, DiveActionAudit, DiveInstantAudit, DiveLoopConfig, DiveLoopHooks, DiveVlm,
+    TargetResolver,
+};
+use sovereign_agent::dive::events::{DiveConfirmEvent, DiveSseEvent};
 use sovereign_agent::dive::seam::{DivePolicy, GateVerdict, Lease, PolicyError, RunRequest};
 use sovereign_agent::dive::policy::SovereignDivePolicy;
 use sovereign_agent::dive::vlm::SovereignDiveVlm;
@@ -33,13 +36,16 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 use crate::config::{DiveConfig, VoiceConfig};
 use crate::server::AppState;
+use crate::tts::{ParadeeSynthesizer, ParadeeTtsSpeaker, TtsSpeaker, VoiceSpeechGate};
 use crate::voice::{CpalAudioCapture, DiveCaptionEvent as VoiceCaptionEvent, PushToTalkVoice};
 
 const EVENT_RING_CAPACITY: usize = 256;
@@ -105,12 +111,45 @@ impl DiveApiState {
             .map(|r| r.run_id.clone())
     }
 
+    pub fn clear_active_run(&self, run_id: &str) {
+        let mut active = self.active_run.lock().unwrap();
+        if active.as_ref().is_some_and(|a| a.run_id == run_id) {
+            *active = None;
+        }
+    }
+
     pub fn replay_after(&self, last_id: u64) -> Vec<SequencedDiveEvent> {
         self.ring
             .lock()
             .unwrap()
             .iter()
             .filter(|e| e.seq > last_id)
+            .cloned()
+            .collect()
+    }
+
+    /// On client reconnect (`last_id = Some(n)`), replay everything after `n`.
+    /// On fresh connect (`last_id = None`), only replay buffered events for the
+    /// currently active run so opening Dive never resurrects old finished runs
+    /// or stale voice captions.
+    pub fn replay_for_connect(&self, last_id: Option<u64>) -> Vec<SequencedDiveEvent> {
+        if let Some(id) = last_id {
+            return self.replay_after(id);
+        }
+        let Some(active_id) = self.active_run_id() else {
+            return Vec::new();
+        };
+        self.ring
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.event
+                    .data_json()
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    == Some(active_id.as_str())
+            })
             .cloned()
             .collect()
     }
@@ -153,14 +192,159 @@ impl DivePolicy for GrantCapturePolicy {
     }
 }
 
-/// Live Dive runtime: SSE state + lazily-built desktop + VLM + voice + per-run policy factory inputs.
+/// PIDs belonging to MAOS processes (this daemon plus Tauri desktop if provided).
+fn maos_excluded_pids() -> Vec<u32> {
+    let mut pids = vec![std::process::id()];
+    if let Ok(raw) = std::env::var("MAOS_DESKTOP_PID") {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+fn norm_exe_name(s: &str) -> String {
+    s.trim().to_ascii_lowercase().trim_end_matches(".exe").to_owned()
+}
+
+fn is_maos_exe(exe: &str) -> bool {
+    matches!(norm_exe_name(exe).as_str(), "maos-sovereign-desktop" | "sovereign")
+}
+
+#[cfg(windows)]
+fn app_match_key(name: &str) -> String {
+    if let Some((exe, _)) = sovereign_dive::win::actions::builtin_windows_app(name) {
+        return norm_exe_name(exe);
+    }
+    norm_exe_name(name)
+}
+
+#[cfg(not(windows))]
+fn app_match_key(name: &str) -> String {
+    norm_exe_name(name)
+}
+
+struct LiveTargetResolver {
+    excluded_pids: Vec<u32>,
+    protected_apps: Vec<String>,
+}
+
+impl LiveTargetResolver {
+    fn new(excluded_pids: Vec<u32>, protected_apps: Vec<String>) -> Self {
+        Self {
+            excluded_pids,
+            protected_apps,
+        }
+    }
+
+    #[cfg(windows)]
+    fn candidate_from_hwnd(&self, hwnd: usize) -> Option<(Target, String)> {
+        let target = sovereign_dive::win::uia::target_from_hwnd(hwnd).ok()?;
+        let exe = sovereign_dive::win::uia::process_exe_basename(target.pid).unwrap_or_default();
+        let hosted_exe = if norm_exe_name(&exe) == "applicationframehost" {
+            let app_pid = sovereign_dive::win::uia::window_app_pid(hwnd);
+            if app_pid != 0 && app_pid != target.pid {
+                if sovereign_dive::win::uia::is_excluded_pid(app_pid, &self.excluded_pids) {
+                    return None;
+                }
+                sovereign_dive::win::uia::process_exe_basename(app_pid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let effective_exe = hosted_exe.as_deref().unwrap_or(exe.as_str());
+        if sovereign_dive::win::uia::is_excluded_pid(target.pid, &self.excluded_pids)
+            || is_maos_exe(&exe)
+            || is_maos_exe(effective_exe)
+            || sovereign_safety::dive_gate::is_protected_app(&exe, &self.protected_apps)
+            || sovereign_safety::dive_gate::is_protected_app(effective_exe, &self.protected_apps)
+        {
+            return None;
+        }
+        let label = if !effective_exe.is_empty() {
+            effective_exe.to_string()
+        } else {
+            "app".to_string()
+        };
+        Some((target, label))
+    }
+}
+
+#[async_trait::async_trait]
+impl TargetResolver for LiveTargetResolver {
+    fn snapshot_windows(&self, app_name: &str) -> Vec<usize> {
+        #[cfg(windows)]
+        {
+            let key = app_match_key(app_name);
+            sovereign_dive::win::uia::find_matching_windows(&key)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = app_name;
+            Vec::new()
+        }
+    }
+
+    async fn resolve_opened_target(
+        &self,
+        app_name: &str,
+        before_hwnds: &[usize],
+    ) -> Option<(Target, String)> {
+        #[cfg(windows)]
+        {
+            let key = app_match_key(app_name);
+            let before = before_hwnds.to_vec();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let fallback_after = tokio::time::Instant::now() + Duration::from_millis(1500);
+            loop {
+                let matches = sovereign_dive::win::uia::find_matching_windows(&key);
+                // Prefer newly opened windows first.
+                for hwnd in matches.iter().copied() {
+                    if !before.contains(&hwnd) {
+                        if let Some(pair) = self.candidate_from_hwnd(hwnd) {
+                            return Some(pair);
+                        }
+                    }
+                }
+                // Fall back to an existing matching window (e.g. single-instance app focus).
+                if tokio::time::Instant::now() >= fallback_after {
+                    for hwnd in matches.iter().copied() {
+                        if let Some(pair) = self.candidate_from_hwnd(hwnd) {
+                            return Some(pair);
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (app_name, before_hwnds);
+            None
+        }
+    }
+}
+
+/// Live Dive runtime: SSE state + lazily-built desktop + VLM + voice + TTS + per-run policy factory inputs.
 pub struct DiveRuntime {
     pub api: DiveApiState,
+    pub speech_gate: Arc<VoiceSpeechGate>,
     dive_cfg: DiveConfig,
+    voice_cfg: VoiceConfig,
     hub: Arc<ApprovalHub>,
     audit: Option<Arc<AuditLog>>,
     vlm: Option<Arc<dyn DiveVlm>>,
     voice: Option<Arc<PushToTalkVoice>>,
+    voice_error: Option<String>,
+    tts: Option<Arc<dyn TtsSpeaker>>,
+    tts_error: Option<String>,
     desktop: Mutex<Option<DiveResult<Arc<dyn Desktop>>>>,
     /// Live WinDesktop handle for stop-time key release (set on lazy build).
     #[cfg(windows)]
@@ -181,14 +365,21 @@ impl DiveRuntime {
         audit: Option<Arc<AuditLog>>,
     ) -> Self {
         let vlm: Option<Arc<dyn DiveVlm>> = gpu.map(|g| Arc::new(SovereignDiveVlm::new(g)) as Arc<dyn DiveVlm>);
-        let voice = build_voice(voice_cfg);
+        let speech_gate = Arc::new(VoiceSpeechGate::new());
+        let (voice, voice_error) = build_voice(voice_cfg, Arc::clone(&speech_gate));
+        let (tts, tts_error) = build_tts(voice_cfg, Arc::clone(&speech_gate));
         Self {
             api: DiveApiState::default(),
+            speech_gate,
             dive_cfg: dive_cfg.clone(),
+            voice_cfg: voice_cfg.clone(),
             hub,
             audit,
             vlm,
             voice,
+            voice_error,
+            tts,
+            tts_error,
             desktop: Mutex::new(None),
             #[cfg(windows)]
             win_desktop: OnceLock::new(),
@@ -211,7 +402,7 @@ impl DiveRuntime {
             let built: DiveResult<Arc<dyn Desktop>> = (|| {
                 let wd = Arc::new(sovereign_dive::win::desktop::WinDesktop::new(
                     sovereign_dive::win::desktop::WinDesktopConfig {
-                        excluded_pids: vec![std::process::id()],
+                        excluded_pids: maos_excluded_pids(),
                         ..Default::default()
                     },
                 )?);
@@ -225,6 +416,11 @@ impl DiveRuntime {
         }
         #[cfg(not(windows))]
         {
+            if let Ok(guard) = self.desktop.lock() {
+                if let Some(ref built) = *guard {
+                    return built.clone();
+                }
+            }
             Err(sovereign_dive::DiveError::PlatformUnsupported(
                 "WinDesktop is Windows-only".into(),
             ))
@@ -235,14 +431,39 @@ impl DiveRuntime {
         if let Some(ref p) = self.policy_override {
             return p.clone();
         }
+        let mut policy_cfg = self.dive_cfg.to_policy_config();
+        for pid in maos_excluded_pids() {
+            if !policy_cfg.excluded_pids.contains(&pid) {
+                policy_cfg.excluded_pids.push(pid);
+            }
+        }
+        let api = self.api.clone();
+        let sink: sovereign_agent::dive::policy::ConfirmEventSink = Arc::new(move |val| {
+            match serde_json::from_value::<DiveConfirmEvent>(val) {
+                Ok(evt) => {
+                    api.publish(DiveSseEvent::DiveConfirm(evt));
+                }
+                Err(e) => {
+                    tracing::warn!("dive confirm event dropped (bad payload): {e}");
+                }
+            }
+        });
         Arc::new(
             SovereignDivePolicy::new(
-                self.dive_cfg.to_policy_config(),
+                policy_cfg,
                 self.hub.clone(),
                 self.audit.clone(),
                 cancel,
-            ),
+            )
+            .with_confirm_sink(sink),
         )
+    }
+
+    fn reset_desktop_for_new_run(&self) {
+        #[cfg(windows)]
+        if let Some(Some(wd)) = self.win_desktop.get() {
+            wd.reset_for_new_run();
+        }
     }
 
     fn loop_config(&self) -> DiveLoopConfig {
@@ -256,21 +477,60 @@ impl DiveRuntime {
     }
 }
 
-fn build_voice(voice_cfg: &VoiceConfig) -> Option<Arc<PushToTalkVoice>> {
+fn build_voice(
+    voice_cfg: &VoiceConfig,
+    speech_gate: Arc<VoiceSpeechGate>,
+) -> (Option<Arc<PushToTalkVoice>>, Option<String>) {
     if !voice_cfg.enabled {
-        return None;
+        return (None, Some("Mouse Wispr is disabled ([voice].enabled = false).".to_owned()));
     }
     match crate::voice::WhisperOnnxEngine::load(voice_cfg) {
-        Ok(engine) => Some(Arc::new(PushToTalkVoice::new(
-            Arc::new(CpalAudioCapture),
-            Arc::new(engine),
-            crate::voice::GainStageConfig::default(),
-            voice_cfg.engine.clone(),
-            voice_cfg.hotkey.clone(),
-        ))),
+        Ok(engine) => (
+            Some(Arc::new(
+                PushToTalkVoice::new(
+                    Arc::new(CpalAudioCapture::with_speech_gate(Arc::clone(&speech_gate))),
+                    Arc::new(engine),
+                    crate::voice::GainStageConfig::default(),
+                    voice_cfg.engine.clone(),
+                    voice_cfg.hotkey.clone(),
+                )
+                .with_speech_gate(speech_gate),
+            )),
+            None,
+        ),
         Err(e) => {
-            tracing::warn!("dive voice disabled: Whisper engine failed to load: {e}");
-            None
+            let msg = format!("Whisper model failed to load: {e}");
+            tracing::warn!("dive voice disabled: {msg}");
+            (None, Some(msg))
+        }
+    }
+}
+
+fn build_tts(
+    voice_cfg: &VoiceConfig,
+    speech_gate: Arc<VoiceSpeechGate>,
+) -> (Option<Arc<dyn TtsSpeaker>>, Option<String>) {
+    if !voice_cfg.tts_enabled {
+        return (None, None);
+    }
+    match ParadeeSynthesizer::load(voice_cfg) {
+        Ok(synth) => match ParadeeTtsSpeaker::new(
+            Arc::new(synth),
+            speech_gate,
+            voice_cfg.tts_voice.clone(),
+            voice_cfg.tts_speed,
+        ) {
+            Ok(speaker) => (Some(Arc::new(speaker) as Arc<dyn TtsSpeaker>), None),
+            Err(e) => {
+                let msg = format!("Paradee TTS worker failed to start: {e}");
+                tracing::warn!("dive tts disabled: {msg}");
+                (None, Some(msg))
+            }
+        },
+        Err(e) => {
+            let msg = format!("Paradee TTS model failed to load: {e}");
+            tracing::warn!("dive tts disabled: {msg}");
+            (None, Some(msg))
         }
     }
 }
@@ -286,6 +546,9 @@ pub struct StartDiveRunRequest {
     pub target_hwnd: Option<usize>,
     #[serde(default = "default_source")]
     pub source: String,
+    /// When true, suppresses Paradee TTS talk-back for this run even when `source == "voice"`.
+    #[serde(default)]
+    pub tts_muted: bool,
 }
 
 fn default_source() -> String {
@@ -352,9 +615,19 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerAndCaller {
     }
 }
 
+fn is_loopback_peer(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        std::net::IpAddr::V4(_) => false,
+    }
+}
+
 fn check_loopback_and_owner(ctx: &PeerAndCaller) -> Option<Response> {
     if let Some(addr) = ctx.peer {
-        if !addr.ip().is_loopback() {
+        if !is_loopback_peer(addr.ip()) {
             return Some(err_response(
                 StatusCode::FORBIDDEN,
                 "loopback_only",
@@ -414,13 +687,13 @@ fn parse_mode(raw: Option<&str>, default: &str) -> Option<Mode> {
 
 /// Resolve the run target: explicit hwnd wins; otherwise the foreground
 /// window if its executable matches `target_app` (case-insensitive, `.exe` optional).
-fn resolve_target(hwnd: Option<usize>, target_app: Option<&str>) -> Result<(Target, String), String> {
+fn resolve_target(
+    hwnd: Option<usize>,
+    target_app: Option<&str>,
+    excluded_pids: &[u32],
+) -> Result<(Target, String), (StatusCode, &'static str, String)> {
     #[cfg(windows)]
     {
-        fn norm_app(s: &str) -> String {
-            s.trim().to_ascii_lowercase().trim_end_matches(".exe").to_owned()
-        }
-
         let want_hwnd = match hwnd {
             Some(h) => Some(h),
             None => {
@@ -429,20 +702,66 @@ fn resolve_target(hwnd: Option<usize>, target_app: Option<&str>) -> Result<(Targ
             }
         };
         let Some(h) = want_hwnd else {
-            return Err("no target window (pass target_hwnd or focus the app)".into());
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "target_not_found",
+                "No target window is selected. Open another app window and pick it in Dive.".into(),
+            ));
         };
-        let target = sovereign_dive::win::uia::target_from_hwnd(h)
-            .map_err(|e| format!("target window unavailable: {e}"))?;
+        let target = sovereign_dive::win::uia::target_from_hwnd(h).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                "target_not_found",
+                format!("Target window unavailable: {e}"),
+            )
+        })?;
         let exe = sovereign_dive::win::uia::process_exe_basename(target.pid).unwrap_or_default();
+        let hosted_exe = if norm_exe_name(&exe) == "applicationframehost" {
+            let app_pid = sovereign_dive::win::uia::window_app_pid(h);
+            if app_pid != 0 && app_pid != target.pid {
+                if sovereign_dive::win::uia::is_excluded_pid(app_pid, excluded_pids) {
+                    return Err((
+                        StatusCode::LOCKED,
+                        "maos_window_excluded",
+                        "Cannot target the MAOS window itself. Pick another app window in Dive."
+                            .into(),
+                    ));
+                }
+                sovereign_dive::win::uia::process_exe_basename(app_pid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let effective_exe = hosted_exe.as_deref().unwrap_or(exe.as_str());
+        if sovereign_dive::win::uia::is_excluded_pid(target.pid, excluded_pids)
+            || is_maos_exe(&exe)
+            || is_maos_exe(effective_exe)
+        {
+            return Err((
+                StatusCode::LOCKED,
+                "maos_window_excluded",
+                "Cannot target the MAOS window itself. Pick another app window in Dive.".into(),
+            ));
+        }
         if let Some(app) = target_app {
-            if !exe.is_empty() && norm_app(app) != norm_app(&exe) {
-                return Err(format!(
-                    "foreground app '{exe}' does not match target_app '{app}'"
+            let want = norm_exe_name(app);
+            let matches_frame = !exe.is_empty() && want == norm_exe_name(&exe);
+            let matches_hosted =
+                hosted_exe.as_deref().is_some_and(|h_exe| want == norm_exe_name(h_exe));
+            if !exe.is_empty() && !matches_frame && !matches_hosted {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "target_not_found",
+                    format!(
+                        "Foreground app '{effective_exe}' does not match target_app '{app}'."
+                    ),
                 ));
             }
         }
-        let label = if !exe.is_empty() {
-            exe
+        let label = if !effective_exe.is_empty() {
+            effective_exe.to_string()
         } else {
             target_app.unwrap_or("foreground").to_string()
         };
@@ -450,8 +769,12 @@ fn resolve_target(hwnd: Option<usize>, target_app: Option<&str>) -> Result<(Targ
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, target_app);
-        Err("window targeting is Windows-only".into())
+        let _ = (hwnd, target_app, excluded_pids);
+        Err((
+            StatusCode::BAD_REQUEST,
+            "target_not_found",
+            "Window targeting is Windows-only.".into(),
+        ))
     }
 }
 
@@ -521,18 +844,19 @@ async fn post_dive_runs_inner(
             )
         }
     };
+    let excluded_pids = maos_excluded_pids();
     #[cfg(test)]
     let (target, target_app) = match &runtime.test_target {
         Some(pair) => pair.clone(),
-        None => match resolve_target(body.target_hwnd, body.target_app.as_deref()) {
+        None => match resolve_target(body.target_hwnd, body.target_app.as_deref(), &excluded_pids) {
             Ok(pair) => pair,
-            Err(msg) => return err_response(StatusCode::BAD_REQUEST, "target_not_found", &msg),
+            Err((status, code, msg)) => return err_response(status, code, &msg),
         },
     };
     #[cfg(not(test))]
-    let (target, target_app) = match resolve_target(body.target_hwnd, body.target_app.as_deref()) {
+    let (target, target_app) = match resolve_target(body.target_hwnd, body.target_app.as_deref(), &excluded_pids) {
         Ok(pair) => pair,
-        Err(msg) => return err_response(StatusCode::BAD_REQUEST, "target_not_found", &msg),
+        Err((status, code, msg)) => return err_response(status, code, &msg),
     };
 
     let run_id = format!("dv_{}", Uuid::new_v4().simple());
@@ -549,6 +873,8 @@ async fn post_dive_runs_inner(
             cancel_signal: Some(cancel_signal.clone()),
         });
     }
+    // Clear stop/pause flags from any earlier stopped run before starting fresh.
+    runtime.reset_desktop_for_new_run();
 
     let req = RunRequest {
         run_id: run_id.clone(),
@@ -559,7 +885,7 @@ async fn post_dive_runs_inner(
         source: body.source.clone(),
     };
 
-    let policy_inner = runtime.new_policy(cancel_signal);
+    let policy_inner = runtime.new_policy(cancel_signal.clone());
     let (grant_tx, grant_rx) = oneshot::channel::<Result<Lease, PolicyError>>();
     let capture = Arc::new(GrantCapturePolicy {
         inner: policy_inner,
@@ -569,23 +895,87 @@ async fn post_dive_runs_inner(
     let api_for_events = api.clone();
     let loop_cfg = runtime.loop_config();
     let engine_run_id = run_id.clone();
+    let task_cancel = cancel_flag.clone();
+    let tts = runtime.tts.clone();
+    let tts_muted = body.tts_muted;
+    let spoken_mode = mode;
+    let spoken_target_app = target_app.clone();
+    let audit_for_actions = runtime.audit.clone();
+    let audit_for_instant = runtime.audit.clone();
+    let resolver = Arc::new(LiveTargetResolver::new(
+        excluded_pids.clone(),
+        runtime.dive_cfg.protected_apps.clone(),
+    ));
+    let hooks = DiveLoopHooks {
+        on_action_audit: Some(Arc::new(move |rec: DiveActionAudit| {
+            if let Some(ref log) = audit_for_actions {
+                let _ = log.append(json!({
+                    "type": "dive_action",
+                    "run_id": rec.run_id,
+                    "turn": rec.turn,
+                    "seq": rec.seq,
+                    "verb": rec.verb,
+                    "mode": rec.mode,
+                    "target_app": rec.target_app,
+                    "target_role": rec.target_role,
+                    "target_name": rec.target_name,
+                    "gate_verdict": rec.gate_verdict,
+                    "outcome": rec.outcome,
+                    "settle": rec.settle,
+                    "typed_len": rec.typed_len,
+                    "typed_sha256": rec.typed_sha256,
+                }));
+            }
+        })),
+        on_instant_audit: Some(Arc::new(move |rec: DiveInstantAudit| {
+            if let Some(ref log) = audit_for_instant {
+                let _ = log.append(json!({
+                    "type": "dive_instant_command",
+                    "run_id": rec.run_id,
+                    "verb": rec.verb,
+                    "mode": rec.mode,
+                    "target_app": rec.target_app,
+                    "gate_verdict": rec.gate_verdict,
+                    "outcome": rec.outcome,
+                    "typed_len": rec.typed_len,
+                    "typed_sha256": rec.typed_sha256,
+                }));
+            }
+        })),
+        target_resolver: Some(resolver),
+    };
     tokio::spawn(async move {
         let policy: Arc<dyn DivePolicy> = capture;
-        let _result = run_dive(
+        let result = run_dive_with_hooks(
             &req,
             &loop_cfg,
             desktop,
             policy,
             vlm,
-            cancel_flag,
+            task_cancel,
+            hooks,
             move |evt| {
                 api_for_events.publish(evt);
             },
         )
         .await;
-        let mut active = api.active_run.lock().unwrap();
-        if active.as_ref().is_some_and(|a| a.run_id == engine_run_id) {
-            *active = None;
+        api.clear_active_run(&engine_run_id);
+
+        // Speak ONLY after voice-initiated requests when not muted, using sanitized outcome summary
+        // (never typed text, never secrets, never req.task or raw captions).
+        if req.source == "voice" && !tts_muted {
+            if let Some(ref speaker) = tts {
+                let spoken = crate::tts::sanitize_spoken_outcome(
+                    result.status.as_str(),
+                    spoken_mode,
+                    result.model_summary.as_deref(),
+                    result.verify_reason.as_deref(),
+                    Some(spoken_target_app.as_str()),
+                    result.had_typed_input,
+                    &result.typed_inputs,
+                );
+                speaker.speak(spoken);
+            }
         }
     });
 
@@ -605,17 +995,30 @@ async fn post_dive_runs_inner(
             }),
         )
             .into_response(),
-        Ok(Ok(Err(err))) => grant_error_response(&err),
-        Ok(Err(_)) => err_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "grant_failed",
-            "Run grant channel closed before a lease was issued.",
-        ),
-        Err(_) => err_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "grant_timeout",
-            "Timed out waiting for the run grant; the run was not started by this request.",
-        ),
+        Ok(Ok(Err(err))) => {
+            runtime.api.clear_active_run(&run_id);
+            grant_error_response(&err)
+        }
+        Ok(Err(_)) => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            cancel_signal.cancel();
+            runtime.api.clear_active_run(&run_id);
+            err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "grant_failed",
+                "Run grant channel closed before a lease was issued.",
+            )
+        }
+        Err(_) => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            cancel_signal.cancel();
+            runtime.api.clear_active_run(&run_id);
+            err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "grant_timeout",
+                "Timed out waiting for the run grant; the run was not started by this request.",
+            )
+        }
     }
 }
 
@@ -682,11 +1085,11 @@ fn post_voice_start_inner(runtime: &Arc<DiveRuntime>, ctx: &PeerAndCaller) -> Re
         return resp;
     }
     let Some(voice) = runtime.voice.clone() else {
-        return err_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "voice_unavailable",
-            "Voice capture is not enabled on this build ([voice].enabled).",
-        );
+        let msg = runtime
+            .voice_error
+            .as_deref()
+            .unwrap_or("Voice capture is not enabled on this build ([voice].enabled).");
+        return err_response(StatusCode::SERVICE_UNAVAILABLE, "voice_unavailable", msg);
     };
     let session_id = format!("vs_{}", Uuid::new_v4().simple());
     match voice.start(session_id) {
@@ -788,8 +1191,80 @@ async fn post_voice_stop(
     post_voice_stop_inner(&runtime, &ctx, body.map(|b| b.0))
 }
 
+fn get_dive_status_inner(runtime: &Arc<DiveRuntime>, ctx: &PeerAndCaller) -> Response {
+    if let Some(resp) = check_loopback_and_owner(ctx) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "enabled": runtime.dive_cfg.enabled,
+            "default_mode": runtime.dive_cfg.default_mode,
+            "dive_available": runtime.dive_cfg.enabled && runtime.vlm.is_some(),
+            "voice_enabled": runtime.voice.is_some(),
+            "voice_engine": runtime.voice_cfg.engine,
+            "voice_hotkey": runtime.voice_cfg.hotkey,
+            "voice_error": runtime.voice_error,
+            "tts_enabled": runtime.tts.is_some(),
+            "tts_voice": runtime.voice_cfg.tts_voice,
+            "tts_error": runtime.tts_error,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_dive_status(
+    Extension(runtime): Extension<Arc<DiveRuntime>>,
+    ctx: PeerAndCaller,
+) -> Response {
+    get_dive_status_inner(&runtime, &ctx)
+}
+
+fn get_dive_windows_inner(runtime: &Arc<DiveRuntime>, ctx: &PeerAndCaller) -> Response {
+    if let Some(resp) = check_loopback_and_owner(ctx) {
+        return resp;
+    }
+    #[cfg(windows)]
+    let windows: Vec<serde_json::Value> = {
+        let excluded = maos_excluded_pids();
+        sovereign_dive::win::uia::list_target_windows(&excluded)
+            .into_iter()
+            .filter(|w| {
+                !is_maos_exe(&w.app)
+                    && !sovereign_safety::dive_gate::is_protected_app(
+                        &w.app,
+                        &runtime.dive_cfg.protected_apps,
+                    )
+            })
+            .map(|w| {
+                json!({
+                    "hwnd": w.hwnd,
+                    "pid": w.pid,
+                    "app": w.app,
+                    "title": w.title,
+                })
+            })
+            .collect()
+    };
+    #[cfg(not(windows))]
+    let windows: Vec<serde_json::Value> = {
+        let _ = runtime;
+        Vec::new()
+    };
+    (StatusCode::OK, Json(json!({ "windows": windows }))).into_response()
+}
+
+async fn get_dive_windows(
+    Extension(runtime): Extension<Arc<DiveRuntime>>,
+    ctx: PeerAndCaller,
+) -> Response {
+    get_dive_windows_inner(&runtime, &ctx)
+}
+
 pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
+        .route("/dive/status", get(get_dive_status))
+        .route("/dive/windows", get(get_dive_windows))
         .route("/dive/runs", post(post_dive_runs))
         .route("/dive/runs/{id}/stop", post(post_dive_stop))
         .route("/dive/voice/start", post(post_voice_start))
@@ -814,10 +1289,9 @@ async fn get_dive_events(
     let last_id = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+        .and_then(|s| s.parse::<u64>().ok());
 
-    let replay = state.replay_after(last_id);
+    let replay = state.replay_for_connect(last_id);
     let rx = state.tx.subscribe();
 
     let replay_stream = stream::iter(replay.into_iter().map(|item| {
@@ -950,14 +1424,19 @@ mod tests {
         let release = Arc::new(StdAtomicBool::new(false));
         let rt = DiveRuntime {
             api: DiveApiState::default(),
+            speech_gate: Arc::new(VoiceSpeechGate::new()),
             dive_cfg: DiveConfig {
                 enabled,
                 ..Default::default()
             },
+            voice_cfg: VoiceConfig::default(),
             hub: Arc::new(ApprovalHub::new()),
             audit: None,
             vlm: Some(Arc::new(StubVlm { release }) as Arc<dyn DiveVlm>),
             voice: None,
+            voice_error: Some("Mouse Wispr is disabled ([voice].enabled = false).".to_owned()),
+            tts: None,
+            tts_error: None,
             desktop: Mutex::new(None),
             #[cfg(windows)]
             win_desktop: OnceLock::new(),
@@ -977,6 +1456,7 @@ mod tests {
             target_app: None,
             target_hwnd: Some(0x1000),
             source: "text".into(),
+            tts_muted: false,
         };
         let r_lan = post_dive_runs_inner(&rt, &lan_ctx(), req()).await;
         assert_eq!(r_lan.status(), StatusCode::FORBIDDEN);
@@ -996,6 +1476,7 @@ mod tests {
                 target_app: None,
                 target_hwnd: Some(0x1000),
                 source: "text".into(),
+                tts_muted: false,
             },
         )
         .await;
@@ -1014,10 +1495,217 @@ mod tests {
                 target_app: Some("Notepad".into()),
                 target_hwnd: Some(0x1000),
                 source: "text".into(),
+                tts_muted: false,
             },
         )
         .await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(rt.api.active_run_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn grant_denied_clears_active_run_for_immediate_retry() {
+        struct DenyFirstThenAllowPolicy {
+            denied_once: StdAtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl DivePolicy for DenyFirstThenAllowPolicy {
+            async fn grant_run(&self, req: &RunRequest) -> Result<Lease, PolicyError> {
+                if !self.denied_once.swap(true, Ordering::SeqCst) {
+                    return Err(PolicyError::Denied);
+                }
+                Ok(Lease {
+                    lease_id: "dl_retry".into(),
+                    run_id: req.run_id.clone(),
+                    target: req.target,
+                    expires_at_ms: 9_999_999_999_999,
+                })
+            }
+
+            fn lease_alive(&self, _lease: &Lease) -> bool {
+                true
+            }
+
+            fn assess(
+                &self,
+                _cmd: &sovereign_dive::Command,
+                _t: Option<&AxElement>,
+                _o: &Observation,
+            ) -> GateVerdict {
+                GateVerdict::Allow
+            }
+
+            async fn confirm_action(
+                &self,
+                _l: &Lease,
+                _c: &sovereign_dive::Command,
+                _r: &str,
+            ) -> bool {
+                true
+            }
+
+            fn revoke(&self, _l: &Lease, _r: RevokeReason) {}
+        }
+
+        let release = Arc::new(StdAtomicBool::new(false));
+        let rt = Arc::new(DiveRuntime {
+            api: DiveApiState::default(),
+            speech_gate: Arc::new(VoiceSpeechGate::new()),
+            dive_cfg: DiveConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            voice_cfg: VoiceConfig::default(),
+            hub: Arc::new(ApprovalHub::new()),
+            audit: None,
+            vlm: Some(Arc::new(StubVlm {
+                release: release.clone(),
+            }) as Arc<dyn DiveVlm>),
+            voice: None,
+            voice_error: None,
+            tts: None,
+            tts_error: None,
+            desktop: Mutex::new(Some(Ok(Arc::new(FakeDesktop::default_fixture())))),
+            #[cfg(windows)]
+            win_desktop: OnceLock::new(),
+            policy_override: Some(Arc::new(DenyFirstThenAllowPolicy {
+                denied_once: StdAtomicBool::new(false),
+            })),
+            test_target: Some((Target::new(4242, 9999, 0x1000), "Notepad".into())),
+        });
+
+        let req = || StartDiveRunRequest {
+            task: "scroll down".into(),
+            mode: Some("dry_run".into()),
+            target_app: Some("Notepad".into()),
+            target_hwnd: Some(0x1000),
+            source: "text".into(),
+            tts_muted: false,
+        };
+
+        let first = post_dive_runs_inner(&rt, &admin_ctx(), req()).await;
+        assert_eq!(first.status(), StatusCode::FORBIDDEN);
+        assert!(
+            rt.api.active_run_id().is_none(),
+            "active_run must be cleared synchronously on grant denial"
+        );
+
+        let retry = post_dive_runs_inner(&rt, &admin_ctx(), req()).await;
+        assert_eq!(
+            retry.status(),
+            StatusCode::CREATED,
+            "immediate retry after dive_denied must succeed without 409 run_active"
+        );
+
+        if let Some(run_id) = rt.api.active_run_id() {
+            let _ = post_dive_stop_inner(&rt, &admin_ctx(), run_id, None).await;
+        }
+        release.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn grant_timeout_clears_active_run_for_immediate_retry() {
+        struct TimeoutFirstThenAllowPolicy {
+            timed_out_once: StdAtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl DivePolicy for TimeoutFirstThenAllowPolicy {
+            async fn grant_run(&self, req: &RunRequest) -> Result<Lease, PolicyError> {
+                if !self.timed_out_once.swap(true, Ordering::SeqCst) {
+                    return Err(PolicyError::TimedOut);
+                }
+                Ok(Lease {
+                    lease_id: "dl_retry_timeout".into(),
+                    run_id: req.run_id.clone(),
+                    target: req.target,
+                    expires_at_ms: 9_999_999_999_999,
+                })
+            }
+
+            fn lease_alive(&self, _lease: &Lease) -> bool {
+                true
+            }
+
+            fn assess(
+                &self,
+                _cmd: &sovereign_dive::Command,
+                _t: Option<&AxElement>,
+                _o: &Observation,
+            ) -> GateVerdict {
+                GateVerdict::Allow
+            }
+
+            async fn confirm_action(
+                &self,
+                _l: &Lease,
+                _c: &sovereign_dive::Command,
+                _r: &str,
+            ) -> bool {
+                true
+            }
+
+            fn revoke(&self, _l: &Lease, _r: RevokeReason) {}
+        }
+
+        let release = Arc::new(StdAtomicBool::new(false));
+        let rt = Arc::new(DiveRuntime {
+            api: DiveApiState::default(),
+            speech_gate: Arc::new(VoiceSpeechGate::new()),
+            dive_cfg: DiveConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            voice_cfg: VoiceConfig::default(),
+            hub: Arc::new(ApprovalHub::new()),
+            audit: None,
+            vlm: Some(Arc::new(StubVlm {
+                release: release.clone(),
+            }) as Arc<dyn DiveVlm>),
+            voice: None,
+            voice_error: None,
+            tts: None,
+            tts_error: None,
+            desktop: Mutex::new(Some(Ok(Arc::new(FakeDesktop::default_fixture())))),
+            #[cfg(windows)]
+            win_desktop: OnceLock::new(),
+            policy_override: Some(Arc::new(TimeoutFirstThenAllowPolicy {
+                timed_out_once: StdAtomicBool::new(false),
+            })),
+            test_target: Some((Target::new(4242, 9999, 0x1000), "Notepad".into())),
+        });
+
+        let req = || StartDiveRunRequest {
+            task: "scroll down".into(),
+            mode: Some("dry_run".into()),
+            target_app: Some("Notepad".into()),
+            target_hwnd: Some(0x1000),
+            source: "text".into(),
+            tts_muted: false,
+        };
+
+        let first = post_dive_runs_inner(&rt, &admin_ctx(), req()).await;
+        assert_eq!(first.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(first.into_body(), 16_384).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], "dive_approval_timeout");
+        assert!(
+            rt.api.active_run_id().is_none(),
+            "active_run must be cleared synchronously on grant timeout"
+        );
+
+        let retry = post_dive_runs_inner(&rt, &admin_ctx(), req()).await;
+        assert_eq!(
+            retry.status(),
+            StatusCode::CREATED,
+            "immediate retry after dive_approval_timeout must succeed without 409 run_active"
+        );
+
+        if let Some(run_id) = rt.api.active_run_id() {
+            let _ = post_dive_stop_inner(&rt, &admin_ctx(), run_id, None).await;
+        }
+        release.store(true, Ordering::SeqCst);
     }
 
     #[tokio::test]
@@ -1032,6 +1720,7 @@ mod tests {
                 target_app: Some("Notepad".into()),
                 target_hwnd: Some(0x1000),
                 source: "text".into(),
+                tts_muted: false,
             },
         )
         .await;
@@ -1047,6 +1736,7 @@ mod tests {
                 target_app: None,
                 target_hwnd: Some(0x1000),
                 source: "text".into(),
+                tts_muted: false,
             },
         )
         .await;
@@ -1065,5 +1755,402 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
         let r = post_voice_start_inner(&rt, &admin_ctx());
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn windows_endpoint_rejects_non_loopback_and_non_admin() {
+        let rt = test_runtime(true, false);
+        assert_eq!(get_dive_windows_inner(&rt, &lan_ctx()).status(), StatusCode::FORBIDDEN);
+        assert_eq!(get_dive_windows_inner(&rt, &user_ctx()).status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn is_maos_exe_matches_only_desktop_and_daemon() {
+        assert!(is_maos_exe("maos-sovereign-desktop.exe"));
+        assert!(is_maos_exe("MAOS-SOVEREIGN-DESKTOP"));
+        assert!(is_maos_exe("sovereign.exe"));
+        assert!(is_maos_exe("sovereign"));
+        assert!(!is_maos_exe("notepad.exe"));
+        assert!(!is_maos_exe("sovereign-notes.exe"));
+    }
+
+    #[tokio::test]
+    async fn real_policy_publishes_confirm_event_with_approval_hub_id_and_grants_lease() {
+        let release = Arc::new(StdAtomicBool::new(true));
+        let rt = Arc::new(DiveRuntime {
+            api: DiveApiState::default(),
+            speech_gate: Arc::new(VoiceSpeechGate::new()),
+            dive_cfg: DiveConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            voice_cfg: VoiceConfig::default(),
+            hub: Arc::new(ApprovalHub::new()),
+            audit: None,
+            vlm: Some(Arc::new(StubVlm { release }) as Arc<dyn DiveVlm>),
+            voice: None,
+            voice_error: None,
+            tts: None,
+            tts_error: None,
+            desktop: Mutex::new(Some(Ok(Arc::new(FakeDesktop::default_fixture())))),
+            #[cfg(windows)]
+            win_desktop: OnceLock::new(),
+            policy_override: None,
+            test_target: Some((Target::new(4242, 9999, 0x1000), "notepad.exe".into())),
+        });
+
+        let rt_approver = rt.clone();
+        let approver = tokio::spawn(async move {
+            for _ in 0..100 {
+                let events = rt_approver.api.replay_after(0);
+                if let Some(ev) = events.into_iter().find_map(|s| match s.event {
+                    DiveSseEvent::DiveConfirm(c) => Some(c),
+                    _ => None,
+                }) {
+                    assert_eq!(ev.scope, "run");
+                    assert!(ev.approval_id.starts_with("da_"), "expected real da_ id, got {}", ev.approval_id);
+                    assert!(!ev.allow_always);
+                    let resolved = rt_approver.hub.resolve(&ev.approval_id, true).unwrap();
+                    assert!(resolved, "confirm_sink approval_id must exist in ApprovalHub");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("expected dive_confirm SSE event from real SovereignDivePolicy");
+        });
+
+        let resp = post_dive_runs_inner(
+            &rt,
+            &admin_ctx(),
+            StartDiveRunRequest {
+                task: "scroll down".into(),
+                mode: Some("dry_run".into()),
+                target_app: Some("notepad.exe".into()),
+                target_hwnd: Some(0x1000),
+                source: "island".into(),
+                tts_muted: false,
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        approver.await.unwrap();
+    }
+
+    #[test]
+    fn clear_active_run_only_clears_matching_id() {
+        let api = DiveApiState::default();
+        *api.active_run.lock().unwrap() = Some(ActiveRunState {
+            run_id: "dv_one".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_signal: None,
+        });
+        api.clear_active_run("dv_other");
+        assert_eq!(api.active_run_id().as_deref(), Some("dv_one"));
+        api.clear_active_run("dv_one");
+        assert!(api.active_run_id().is_none());
+    }
+
+    #[test]
+    fn fresh_sse_connect_skips_completed_runs_and_stale_captions() {
+        let api = DiveApiState::default();
+        api.publish(DiveSseEvent::DiveCaption(
+            sovereign_agent::dive::events::DiveCaptionEvent {
+                session_id: "vs_old".into(),
+                text: "you".into(),
+                is_final: true,
+                engine: "whisper".into(),
+                confidence: None,
+                ts: "2026-12-20T00:00:00Z".into(),
+            },
+        ));
+        api.publish(DiveSseEvent::DiveDone(
+            sovereign_agent::dive::events::DiveDoneEvent {
+                run_id: "dv_old".into(),
+                status: "done".into(),
+                model_claim: "done".into(),
+                model_summary: Some("old".into()),
+                verified: None,
+                verify_reason: None,
+                turns: 1,
+                elapsed_ms: 10,
+                model_swaps: 0,
+                ts: "2026-12-20T00:00:01Z".into(),
+            },
+        ));
+        assert!(api.replay_for_connect(None).is_empty());
+        assert_eq!(api.replay_for_connect(Some(0)).len(), 2);
+
+        *api.active_run.lock().unwrap() = Some(ActiveRunState {
+            run_id: "dv_live".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_signal: None,
+        });
+        api.publish(DiveSseEvent::DiveState(
+            sovereign_agent::dive::events::DiveStateEvent {
+                run_id: Some("dv_live".into()),
+                state: "working".into(),
+                mode: "dry_run".into(),
+                target_app: Some("Notepad".into()),
+                turn: 1,
+                max_turns: 8,
+                lease_expires_at: None,
+                reason: None,
+                ts: "2026-12-20T00:00:02Z".into(),
+            },
+        ));
+        let fresh = api.replay_for_connect(None);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].event.event_name(), "dive_state");
+    }
+
+    struct MockTtsSpeaker {
+        spoken: Mutex<Vec<String>>,
+    }
+
+    impl MockTtsSpeaker {
+        fn new() -> Self {
+            Self {
+                spoken: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_spoken(&self) -> Vec<String> {
+            std::mem::take(&mut *self.spoken.lock().unwrap())
+        }
+    }
+
+    impl TtsSpeaker for MockTtsSpeaker {
+        fn speak(&self, text: String) {
+            self.spoken.lock().unwrap().push(text);
+        }
+
+        fn stop(&self) {}
+
+        fn voice(&self) -> &str {
+            "af_heart"
+        }
+    }
+
+    struct ScriptedApiVlm {
+        turns: Mutex<VecDeque<String>>,
+    }
+
+    impl ScriptedApiVlm {
+        fn new(turns: Vec<&str>) -> Self {
+            Self {
+                turns: Mutex::new(turns.into_iter().map(str::to_owned).collect()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DiveVlm for ScriptedApiVlm {
+        async fn complete_turn(&self, _input: TurnInput) -> DiveResult<TurnOutput> {
+            let text = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "done \"Finished cleanly\"".to_owned());
+            Ok(TurnOutput {
+                text,
+                truncated: false,
+            })
+        }
+
+        async fn verify_completion(
+            &self,
+            _s: &str,
+            _u: &str,
+            _f: &[u8],
+        ) -> DiveResult<VerifyOutput> {
+            Ok(VerifyOutput {
+                complete: true,
+                reason: "verified".into(),
+            })
+        }
+    }
+
+    fn runtime_with_mock_tts(vlm: Arc<dyn DiveVlm>, tts: Arc<MockTtsSpeaker>) -> Arc<DiveRuntime> {
+        Arc::new(DiveRuntime {
+            api: DiveApiState::default(),
+            speech_gate: Arc::new(VoiceSpeechGate::new()),
+            dive_cfg: DiveConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            voice_cfg: VoiceConfig {
+                tts_enabled: true,
+                ..Default::default()
+            },
+            hub: Arc::new(ApprovalHub::new()),
+            audit: None,
+            vlm: Some(vlm),
+            voice: None,
+            voice_error: None,
+            tts: Some(tts),
+            tts_error: None,
+            desktop: Mutex::new(Some(Ok(Arc::new(FakeDesktop::default_fixture())))),
+            #[cfg(windows)]
+            win_desktop: OnceLock::new(),
+            policy_override: Some(Arc::new(StubPolicy { deny_grant: false })),
+            test_target: Some((Target::new(4242, 9999, 0x1000), "Notepad.exe".into())),
+        })
+    }
+
+    async fn wait_for_run_idle(rt: &Arc<DiveRuntime>) {
+        for _ in 0..200 {
+            if rt.api.active_run_id().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("dive run did not complete in time");
+    }
+
+    #[tokio::test]
+    async fn voice_source_triggers_sanitized_tts_and_non_voice_stays_silent() {
+        let tts = Arc::new(MockTtsSpeaker::new());
+
+        // Non-voice sources ("island", "text", "cli") must NEVER trigger TTS.
+        for src in ["island", "text", "cli"] {
+            let vlm = Arc::new(ScriptedApiVlm::new(vec!["done \"Saved the document\""]));
+            let rt = runtime_with_mock_tts(vlm, tts.clone());
+            let resp = post_dive_runs_inner(
+                &rt,
+                &admin_ctx(),
+                StartDiveRunRequest {
+                    task: "save document".into(),
+                    mode: Some("background".into()),
+                    target_app: Some("Notepad".into()),
+                    target_hwnd: Some(0x1000),
+                    source: src.into(),
+                    tts_muted: false,
+                },
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            wait_for_run_idle(&rt).await;
+            assert!(
+                tts.take_spoken().is_empty(),
+                "source={src} must stay silent"
+            );
+        }
+
+        // Voice source ("voice") triggers TTS with sanitized outcome summary.
+        let vlm = Arc::new(ScriptedApiVlm::new(vec!["done \"Arranged the open tabs\""]));
+        let rt = runtime_with_mock_tts(vlm, tts.clone());
+        let resp = post_dive_runs_inner(
+            &rt,
+            &admin_ctx(),
+            StartDiveRunRequest {
+                task: "arrange the open tabs".into(),
+                mode: Some("background".into()),
+                target_app: Some("Notepad".into()),
+                target_hwnd: Some(0x1000),
+                source: "voice".into(),
+                tts_muted: false,
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        wait_for_run_idle(&rt).await;
+        let spoken = tts.take_spoken();
+        assert_eq!(spoken, vec!["Arranged the open tabs".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn voice_tts_never_speaks_typed_text_or_secrets() {
+        let tts = Arc::new(MockTtsSpeaker::new());
+
+        // 1. Run with typed input -> must fall back to structural phrase, never speak typed text.
+        let vlm_typed = Arc::new(ScriptedApiVlm::new(vec![
+            r#"type #5 "my pin 4829""#,
+            r#"done "Typed my pin 4829 in editor""#,
+        ]));
+        let rt_typed = runtime_with_mock_tts(vlm_typed, tts.clone());
+        let resp = post_dive_runs_inner(
+            &rt_typed,
+            &admin_ctx(),
+            StartDiveRunRequest {
+                task: "enter pin".into(),
+                mode: Some("background".into()),
+                target_app: Some("Notepad".into()),
+                target_hwnd: Some(0x1000),
+                source: "voice".into(),
+                tts_muted: false,
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        wait_for_run_idle(&rt_typed).await;
+        let spoken = tts.take_spoken();
+        assert_eq!(spoken, vec!["Finished in Notepad.".to_string()]);
+        assert!(!spoken[0].contains("4829"));
+
+        // 2. Secret in model_summary -> must fall back to structural phrase, never speak secret.
+        let vlm_secret = Arc::new(ScriptedApiVlm::new(vec![
+            r#"done "Authenticated with sk-testsecret1234567890abcdef""#,
+        ]));
+        let rt_secret = runtime_with_mock_tts(vlm_secret, tts.clone());
+        let resp2 = post_dive_runs_inner(
+            &rt_secret,
+            &admin_ctx(),
+            StartDiveRunRequest {
+                task: "check key".into(),
+                mode: Some("background".into()),
+                target_app: Some("Notepad".into()),
+                target_hwnd: Some(0x1000),
+                source: "voice".into(),
+                tts_muted: false,
+            },
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::CREATED);
+        wait_for_run_idle(&rt_secret).await;
+        let spoken2 = tts.take_spoken();
+        assert_eq!(spoken2, vec!["Finished in Notepad.".to_string()]);
+        assert!(!spoken2[0].contains("sk-testsecret"));
+    }
+
+    #[tokio::test]
+    async fn voice_source_with_tts_muted_stays_silent() {
+        let tts = Arc::new(MockTtsSpeaker::new());
+        let vlm = Arc::new(ScriptedApiVlm::new(vec!["done \"Saved the document\""]));
+        let rt = runtime_with_mock_tts(vlm, tts.clone());
+        let resp = post_dive_runs_inner(
+            &rt,
+            &admin_ctx(),
+            StartDiveRunRequest {
+                task: "save document".into(),
+                mode: Some("background".into()),
+                target_app: Some("Notepad".into()),
+                target_hwnd: Some(0x1000),
+                source: "voice".into(),
+                tts_muted: true,
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        wait_for_run_idle(&rt).await;
+        assert!(
+            tts.take_spoken().is_empty(),
+            "tts_muted=true must suppress Paradee TTS even on source=voice"
+        );
+    }
+
+    #[tokio::test]
+    async fn dive_status_reports_tts_fields() {
+        let tts = Arc::new(MockTtsSpeaker::new());
+        let vlm = Arc::new(ScriptedApiVlm::new(vec![]));
+        let rt = runtime_with_mock_tts(vlm, tts);
+        let resp = get_dive_status_inner(&rt, &admin_ctx());
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 16_384).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["tts_enabled"], true);
+        assert_eq!(json["tts_voice"], "af_heart");
+        assert!(json["tts_error"].is_null());
     }
 }

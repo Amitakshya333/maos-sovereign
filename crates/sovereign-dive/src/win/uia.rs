@@ -44,16 +44,17 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowIsModalPropertyId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    ShowWindow, SW_RESTORE, WM_CLOSE,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WM_CLOSE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 pub const MAX_PROMPT_ELEMENTS: usize = 300;
 pub const MAX_VALUE_CHARS: usize = 200;
 pub const MAX_UIA_NODES: usize = 3000;
 pub const MAX_UIA_DEPTH: usize = 40;
-pub const DEFAULT_UIA_TIMEOUT: Duration = Duration::from_millis(2000);
+pub const DEFAULT_UIA_TIMEOUT: Duration = Duration::from_millis(4000);
 
 const DIALOG_CLASS: &str = "#32770";
 const FRAME_HOST_CLASS: &str = "ApplicationFrameWindow";
@@ -297,7 +298,7 @@ pub fn normalize_uia_tree(
         }
 
         let secure = node.is_password || under_password;
-        if node.is_password && node.screen_rect.w > 0 && node.screen_rect.h > 0 {
+        if secure && node.screen_rect.w > 0 && node.screen_rect.h > 0 {
             let k = (
                 node.screen_rect.x,
                 node.screen_rect.y,
@@ -598,6 +599,67 @@ fn visible_top_hwnds() -> Vec<HWND> {
     hwnds
 }
 
+/// Summary of a visible, eligible top-level window for Dive target selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWindowInfo {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub app: String,
+    pub title: String,
+}
+
+/// Returns true for non-interactive overlay / floating tool windows that should
+/// never appear in the Dive target picker.
+pub fn is_excluded_window_style(ex_style: u32) -> bool {
+    (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
+}
+
+/// Enumerate visible, non-cloaked top-level windows with a title, skipping
+/// shell chrome (`Shell_TrayWnd`, `Progman`, `WorkerW`, etc.), tool/overlay
+/// windows (`WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`), and `excluded_pids`.
+pub fn list_target_windows(excluded_pids: &[u32]) -> Vec<TargetWindowInfo> {
+    let mut out = Vec::new();
+    for h in visible_top_hwnds() {
+        let raw = h.0 as usize;
+        // SAFETY: Read-only extended style query on a visible enumerated HWND.
+        let ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        if is_excluded_window_style(ex_style) {
+            continue;
+        }
+        let cls = class_name_of(h);
+        if matches!(
+            cls.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Progman"
+                | "WorkerW"
+                | "Windows.UI.Core.CoreWindow"
+                | "NotifyIconOverflowWindow"
+        ) {
+            continue;
+        }
+        let title = window_title(raw).trim().to_owned();
+        if title.is_empty() {
+            continue;
+        }
+        let pid = window_app_pid(raw);
+        if pid == 0 || is_excluded_pid(pid, excluded_pids) {
+            continue;
+        }
+        let app = process_exe_basename(pid).unwrap_or_default();
+        if app.is_empty() {
+            continue;
+        }
+        out.push(TargetWindowInfo {
+            hwnd: raw,
+            pid,
+            app,
+            title,
+        });
+    }
+    out
+}
+
 /// Window title for `hwnd`, or empty string if unavailable.
 pub fn window_title(hwnd: usize) -> String {
     if hwnd == 0 {
@@ -893,13 +955,14 @@ impl ComThreadState {
 
     fn walk_hwnd(&self, uia_hwnd: usize) -> DiveResult<UiaRawNode> {
         let mut visited = 0usize;
+        let mut props_budget = MAX_PROMPT_ELEMENTS * 2;
         // SAFETY: ElementFromHandleBuildCache runs on the dedicated COM thread.
         let root = unsafe {
             self.uia
                 .ElementFromHandleBuildCache(hwnd_from_usize(uia_hwnd), &self.cache)
         }
         .map_err(|e| DiveError::UiaUnavailable(format!("ElementFromHandleBuildCache: {e}")))?;
-        self.read_node(&root, false, 0, &mut visited)
+        self.read_node(&root, false, 0, &mut visited, &mut props_budget)
     }
 
     /// Chromium builds its accessibility tree lazily: until the top-level
@@ -920,6 +983,7 @@ impl ComThreadState {
         under_password: bool,
         depth: usize,
         visited: &mut usize,
+        props_budget: &mut usize,
     ) -> DiveResult<UiaRawNode> {
         *visited += 1;
         // SAFETY: Cached property reads on element from this thread's UIA client.
@@ -935,25 +999,49 @@ impl ComThreadState {
                 r.bottom.saturating_sub(r.top),
             );
             let secure = is_password || under_password;
-            let value = if reads_value(control_type, is_password, under_password) {
-                el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .ok()
-                    .and_then(|p| p.CurrentValue().ok())
-                    .map(|v| clip_value(&v.to_string()))
+            let name = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
+            let automation_id = el
+                .CachedAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let help_text = el
+                .CachedHelpText()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let has_bounds = rect.w > 0 && rect.h > 0;
+            let has_label = !name.trim().is_empty()
+                || !help_text.trim().is_empty()
+                || !automation_id.trim().is_empty();
+            // Only perform uncached cross-process pattern/value reads for visible,
+            // labeled, interactive nodes within the prompt-cap budget. Layout divs
+            // and plain text labels otherwise trigger thousands of COM round trips
+            // on Chromium pages (causing 2s+ timeouts). Password rects stay uncapped
+            // because is_password and screen_rect come strictly from the cache.
+            let wants_live_props = !secure
+                && has_bounds
+                && has_label
+                && *props_budget > 0
+                && is_promotable_control(control_type)
+                && !matches!(control_type, control::TEXT | control::DOCUMENT);
+            let (value, patterns) = if wants_live_props {
+                *props_budget -= 1;
+                let v = if reads_value(control_type, is_password, under_password) {
+                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .ok()
+                        .and_then(|p| p.CurrentValue().ok())
+                        .map(|v| clip_value(&v.to_string()))
+                } else {
+                    None
+                };
+                (v, read_patterns(el))
             } else {
-                None
+                (None, Vec::new())
             };
             let mut node = UiaRawNode {
                 control_type,
-                name: el.CachedName().map(|s| s.to_string()).unwrap_or_default(),
-                automation_id: el
-                    .CachedAutomationId()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                help_text: el
-                    .CachedHelpText()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
+                name,
+                automation_id,
+                help_text,
                 value,
                 is_enabled: el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
@@ -965,11 +1053,7 @@ impl ComThreadState {
                     .unwrap_or_default(),
                 is_dialog: cached_bool(el, UIA_IsDialogPropertyId),
                 is_modal: cached_bool(el, UIA_WindowIsModalPropertyId),
-                patterns: if secure {
-                    Vec::new()
-                } else {
-                    read_patterns(el)
-                },
+                patterns,
                 children: Vec::new(),
             };
             if depth < MAX_UIA_DEPTH && *visited < MAX_UIA_NODES {
@@ -985,6 +1069,7 @@ impl ComThreadState {
                                 secure,
                                 depth + 1,
                                 visited,
+                                props_budget,
                             )?);
                         }
                     }
@@ -1029,45 +1114,38 @@ pub fn walk_target_raw(
         .spawn(move || {
             let res = (|| {
                 let state = ComThreadState::new()?;
+                let renderers = find_renderer_hwnds(uia_hwnd);
                 let root = state.walk_hwnd(uia_hwnd)?;
-                let mut roots = vec![root];
-                // Chromium/Electron: also walk the renderer HWND subtree(s).
-                // ElementFromHandleBuildCache on the renderer forces the
-                // provider to build the page accessibility tree now, instead
-                // of hoping the top-level walk grafts it in on a later poll.
-                // Failures here are non-fatal: the top-level tree still stands
-                // (and observe() callers poll), but a missing renderer tree
-                // must never silently pass as "complete" — normalize() simply
-                // has no page elements, and password rects stay visible to
-                // the caller via the usual fail-closed redaction path only
-                // when a password node is actually present.
-                for child in find_renderer_hwnds(uia_hwnd) {
-                    if child != uia_hwnd {
-                        if let Ok(renderer_root) = state.walk_hwnd(child) {
-                            roots.push(renderer_root);
-                        }
-                    }
-                }
-                // Chromium AX wake: if no walked tree contains a Document
-                // node, the page accessibility tree has not been built yet
-                // (top walk = chrome only, renderer walk = stub). Focus the
-                // top element to activate AX construction, settle briefly,
-                // then re-walk. Only on the stub path — native apps with a
-                // Document never pay this. Duplicates from re-walks are
-                // deduped in normalize_uia_tree.
                 fn has_document(n: &UiaRawNode) -> bool {
                     n.control_type == control::DOCUMENT
                         || n.children.iter().any(has_document)
                 }
-                if !roots.iter().any(has_document) {
+                let root_has_doc = has_document(&root);
+                let mut roots = vec![root];
+                // Chromium/Electron: only walk renderer HWND subtree(s) when the
+                // top-level walk did not already include a Document tree (avoids
+                // duplicating up to 3000 nodes + cross-process COM calls on heavy tabs).
+                if !root_has_doc {
+                    for child in &renderers {
+                        if *child != uia_hwnd {
+                            if let Ok(renderer_root) = state.walk_hwnd(*child) {
+                                roots.push(renderer_root);
+                            }
+                        }
+                    }
+                }
+                // Chromium AX wake: only on Chromium/Electron windows (those with
+                // a RenderWidgetHostHWND) when no walked tree contains a Document.
+                // Native apps (e.g. Windows Terminal) never pay SetFocus + 300ms sleep.
+                if !renderers.is_empty() && !roots.iter().any(has_document) {
                     state.wake_ax_tree(uia_hwnd);
                     std::thread::sleep(Duration::from_millis(300));
                     if let Ok(r2) = state.walk_hwnd(uia_hwnd) {
                         roots.push(r2);
                     }
-                    for child in find_renderer_hwnds(uia_hwnd) {
-                        if child != uia_hwnd {
-                            if let Ok(rr) = state.walk_hwnd(child) {
+                    for child in &renderers {
+                        if *child != uia_hwnd {
+                            if let Ok(rr) = state.walk_hwnd(*child) {
                                 roots.push(rr);
                             }
                         }
@@ -1153,6 +1231,45 @@ mod tests {
     }
 
     #[test]
+    fn password_container_collects_child_rects_in_password_rects() {
+        let child = UiaRawNode {
+            control_type: control::TEXT,
+            name: "Hidden child".into(),
+            value: Some("CHILD_SECRET".into()),
+            is_enabled: true,
+            is_password: false,
+            process_id: 1234,
+            screen_rect: Rect::new(60, 90, 120, 20),
+            ..Default::default()
+        };
+        let container = UiaRawNode {
+            control_type: control::EDIT,
+            name: "PasswordBox".into(),
+            is_enabled: true,
+            is_password: true,
+            process_id: 1234,
+            screen_rect: Rect::new(50, 80, 200, 40),
+            children: vec![child],
+            ..Default::default()
+        };
+        let root = UiaRawNode {
+            control_type: control::WINDOW,
+            name: "Root".into(),
+            is_enabled: true,
+            is_password: false,
+            process_id: 1234,
+            screen_rect: Rect::new(0, 0, 640, 380),
+            children: vec![container],
+            ..Default::default()
+        };
+        let snap = normalize_uia_tree(&[root], dummy_target(), &[], 0, 0, 640, 380, 616, 364)
+            .expect("normalize succeeds");
+        assert!(snap.password_rects.contains(&Rect::new(50, 80, 200, 40)));
+        assert!(snap.password_rects.contains(&Rect::new(60, 90, 120, 20)));
+        assert!(snap.elements.iter().all(|e| e.is_password && e.value_preview.is_none()));
+    }
+
+    #[test]
     fn maos_owned_pid_is_excluded() {
         let self_pid = std::process::id();
         let target = Target::new(self_pid, 1, 0x200);
@@ -1192,5 +1309,15 @@ mod tests {
         let err = walk_target_raw(fake, &[], Duration::from_millis(50))
             .expect_err("invalid target must return error");
         assert!(matches!(err, DiveError::UiaUnavailable(_)));
+    }
+
+    #[test]
+    fn overlay_and_tool_window_styles_are_excluded() {
+        assert!(!is_excluded_window_style(0x0020_0100)); // normal window (Chrome / Terminal)
+        assert!(!is_excluded_window_style(0x0000_0110)); // Notepad
+        assert!(is_excluded_window_style(0x0828_00A8)); // Wispr Flow Status overlay
+        assert!(is_excluded_window_style(0x0808_0080)); // NVIDIA GeForce Overlay
+        assert!(is_excluded_window_style(WS_EX_TOOLWINDOW.0));
+        assert!(is_excluded_window_style(WS_EX_NOACTIVATE.0));
     }
 }

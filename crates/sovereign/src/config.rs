@@ -147,6 +147,29 @@ pub struct SovereignConfig {
     pub dive: DiveConfig,
 }
 
+pub const PARADEE_CONFIG_SHA256: &str =
+    "021428dbdf35d2cc1d25f66e012ca2fef0439326eb3d60bea79955e223fdd713";
+pub const PARADEE_G2P_JSON_GZ_SHA256: &str =
+    "021865a4b25641c47f110eec78d8f2bcab30dd8e5ebe6ca363e96624327234a5";
+pub const PARADEE_G2P_ONNX_SHA256: &str =
+    "121609f7860de960e329b882695b46b208232af0b05f8a00918dbd91bc3c5be8";
+pub const PARADEE_INT8_ONNX_SHA256: &str =
+    "f68ed87562d040693dd0dd34e99c11b35ca24294e2149b840503bd1f25a2199f";
+pub const PARADEE_VOICES: [&str; 8] = [
+    "af_heart",
+    "bf_isabella",
+    "am_puck",
+    "bm_fable",
+    "hf_alpha",
+    "hm_omega",
+    "ff_siwis",
+    "em_alex",
+];
+
+pub fn default_paradee_model_dir() -> PathBuf {
+    default_data_dir().join("models").join("paradee-8m-v1.3")
+}
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub enabled: bool,
@@ -160,13 +183,22 @@ pub struct VoiceConfig {
     pub tokenizer_sha256: Option<String>,
     pub sample_rate: u32,
     pub threads: u32,
+    pub tts_enabled: bool,
+    pub tts_model_dir: Option<PathBuf>,
+    pub tts_voice: String,
+    pub tts_speed: f32,
+    pub tts_threads: u32,
+    pub tts_config_sha256: String,
+    pub tts_model_sha256: String,
+    pub tts_g2p_onnx_sha256: String,
+    pub tts_g2p_json_sha256: String,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            hotkey: "Ctrl+Alt+M".to_owned(),
+            hotkey: "Ctrl+Shift+S".to_owned(),
             engine: "whisper".to_owned(),
             model_path: None,
             model_sha256: None,
@@ -176,6 +208,15 @@ impl Default for VoiceConfig {
             tokenizer_sha256: None,
             sample_rate: 16_000,
             threads: 2,
+            tts_enabled: false,
+            tts_model_dir: None,
+            tts_voice: "af_heart".to_owned(),
+            tts_speed: 1.0,
+            tts_threads: 1,
+            tts_config_sha256: PARADEE_CONFIG_SHA256.to_owned(),
+            tts_model_sha256: PARADEE_INT8_ONNX_SHA256.to_owned(),
+            tts_g2p_onnx_sha256: PARADEE_G2P_ONNX_SHA256.to_owned(),
+            tts_g2p_json_sha256: PARADEE_G2P_JSON_GZ_SHA256.to_owned(),
         }
     }
 }
@@ -344,6 +385,8 @@ struct RawConfig {
     #[serde(default)]
     voice: RawVoice,
     #[serde(default)]
+    tts: RawTts,
+    #[serde(default)]
     dive: RawDive,
 }
 
@@ -374,6 +417,28 @@ struct RawVoice {
     tokenizer_sha256: Option<String>,
     sample_rate: Option<u32>,
     threads: Option<u32>,
+    tts_enabled: Option<bool>,
+    tts_model_dir: Option<String>,
+    tts_voice: Option<String>,
+    tts_speed: Option<f32>,
+    tts_threads: Option<u32>,
+    tts_config_sha256: Option<String>,
+    tts_model_sha256: Option<String>,
+    tts_g2p_onnx_sha256: Option<String>,
+    tts_g2p_json_sha256: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTts {
+    enabled: Option<bool>,
+    model_dir: Option<String>,
+    voice: Option<String>,
+    speed: Option<f32>,
+    threads: Option<u32>,
+    config_sha256: Option<String>,
+    model_sha256: Option<String>,
+    g2p_onnx_sha256: Option<String>,
+    g2p_json_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -546,15 +611,15 @@ struct RawEmbeddings {
     fts_weight: Option<f64>,
 }
 
-/// Parse `[voice]` section (`docs/dive/CONTRACTS.md` §5).
-fn parse_voice_config(raw: &RawVoice, base_dir: &Path) -> Result<VoiceConfig> {
+/// Parse `[voice]` and optional `[tts]` sections (`docs/dive/CONTRACTS.md` §5, SPEC §4.5).
+fn parse_voice_config(raw: &RawVoice, raw_tts: &RawTts, base_dir: &Path) -> Result<VoiceConfig> {
     let enabled = raw.enabled.unwrap_or(false);
     let hotkey = raw
         .hotkey
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Ctrl+Alt+M")
+        .unwrap_or("Ctrl+Shift+S")
         .to_owned();
     let engine = raw
         .engine
@@ -627,6 +692,63 @@ fn parse_voice_config(raw: &RawVoice, base_dir: &Path) -> Result<VoiceConfig> {
         }
     }
 
+    let tts_enabled = raw_tts.enabled.or(raw.tts_enabled).unwrap_or(false);
+    let tts_voice = raw_tts
+        .voice
+        .as_deref()
+        .or(raw.tts_voice.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("af_heart")
+        .to_ascii_lowercase();
+    if !PARADEE_VOICES.contains(&tts_voice.as_str()) {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid tts_voice '{tts_voice}': expected one of {}",
+            PARADEE_VOICES.join(", ")
+        )));
+    }
+    let raw_speed = raw_tts.speed.or(raw.tts_speed).unwrap_or(1.0);
+    if !raw_speed.is_finite() {
+        return Err(SovereignError::InvalidInput(format!(
+            "invalid tts_speed {raw_speed}: must be finite"
+        )));
+    }
+    let tts_speed = raw_speed.clamp(0.5, 2.0);
+    let tts_threads = raw_tts.threads.or(raw.tts_threads).unwrap_or(1).clamp(1, 8);
+    let tts_config_sha256 = clean_opt(raw_tts.config_sha256.clone())
+        .or_else(|| clean_opt(raw.tts_config_sha256.clone()))
+        .unwrap_or_else(|| PARADEE_CONFIG_SHA256.to_owned());
+    let tts_model_sha256 = clean_opt(raw_tts.model_sha256.clone())
+        .or_else(|| clean_opt(raw.tts_model_sha256.clone()))
+        .unwrap_or_else(|| PARADEE_INT8_ONNX_SHA256.to_owned());
+    let tts_g2p_onnx_sha256 = clean_opt(raw_tts.g2p_onnx_sha256.clone())
+        .or_else(|| clean_opt(raw.tts_g2p_onnx_sha256.clone()))
+        .unwrap_or_else(|| PARADEE_G2P_ONNX_SHA256.to_owned());
+    let tts_g2p_json_sha256 = clean_opt(raw_tts.g2p_json_sha256.clone())
+        .or_else(|| clean_opt(raw.tts_g2p_json_sha256.clone()))
+        .unwrap_or_else(|| PARADEE_G2P_JSON_GZ_SHA256.to_owned());
+
+    let explicit_tts_dir = resolve_optional(
+        base_dir,
+        raw_tts
+            .model_dir
+            .as_deref()
+            .or(raw.tts_model_dir.as_deref()),
+    );
+    let tts_model_dir = if tts_enabled {
+        let resolved = explicit_tts_dir.unwrap_or_else(default_paradee_model_dir);
+        crate::tts::verify_paradee_bundle_files(
+            &resolved,
+            &tts_config_sha256,
+            &tts_model_sha256,
+            &tts_g2p_onnx_sha256,
+            &tts_g2p_json_sha256,
+        )?;
+        Some(resolved)
+    } else {
+        explicit_tts_dir
+    };
+
     Ok(VoiceConfig {
         enabled,
         hotkey,
@@ -639,6 +761,15 @@ fn parse_voice_config(raw: &RawVoice, base_dir: &Path) -> Result<VoiceConfig> {
         tokenizer_sha256,
         sample_rate,
         threads,
+        tts_enabled,
+        tts_model_dir,
+        tts_voice,
+        tts_speed,
+        tts_threads,
+        tts_config_sha256,
+        tts_model_sha256,
+        tts_g2p_onnx_sha256,
+        tts_g2p_json_sha256,
     })
 }
 
@@ -1048,7 +1179,7 @@ impl SovereignConfig {
             repo_root: resolve_optional(&base_dir, raw.code.repo_root.as_deref()),
             context_window: raw.code.context_window,
         };
-        let voice = parse_voice_config(&raw.voice, &base_dir)?;
+        let voice = parse_voice_config(&raw.voice, &raw.tts, &base_dir)?;
         let dive = parse_dive_config(&raw.dive)?;
         let mut protected_paths = vec![
             data_dir.clone(),
@@ -2584,7 +2715,7 @@ mod tests {
         .unwrap();
         let loaded = SovereignConfig::load_with_env(Some(&cfg_omitted), None, None, None).unwrap();
         assert!(!loaded.voice.enabled);
-        assert_eq!(loaded.voice.hotkey, "Ctrl+Alt+M");
+        assert_eq!(loaded.voice.hotkey, "Ctrl+Shift+S");
         assert_eq!(loaded.voice.engine, "whisper");
         assert_eq!(loaded.voice.sample_rate, 16_000);
         assert_eq!(loaded.voice.threads, 2);
@@ -2665,6 +2796,104 @@ mod tests {
         .unwrap();
         let err = SovereignConfig::load_with_env(Some(&bad), None, None, None).unwrap_err();
         assert!(err.to_string().contains("default_mode"), "unexpected: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tts_config_defaults_override_clamping_and_sha256_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "sovereign_cfg_tts_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        // 1. Omitted TTS fields default cleanly without probing %LOCALAPPDATA%.
+        let omitted = dir.join("omitted.toml");
+        std::fs::write(
+            &omitted,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n",
+        )
+        .unwrap();
+        let loaded = SovereignConfig::load_with_env(Some(&omitted), None, None, None).unwrap();
+        assert!(!loaded.voice.tts_enabled);
+        assert!(loaded.voice.tts_model_dir.is_none());
+        assert_eq!(loaded.voice.tts_voice, "af_heart");
+        assert!((loaded.voice.tts_speed - 1.0).abs() < 1e-6);
+        assert_eq!(loaded.voice.tts_threads, 1);
+        assert_eq!(loaded.voice.tts_config_sha256, PARADEE_CONFIG_SHA256);
+        assert_eq!(loaded.voice.tts_model_sha256, PARADEE_INT8_ONNX_SHA256);
+        assert_eq!(loaded.voice.tts_g2p_onnx_sha256, PARADEE_G2P_ONNX_SHA256);
+        assert_eq!(loaded.voice.tts_g2p_json_sha256, PARADEE_G2P_JSON_GZ_SHA256);
+        for digest in [
+            PARADEE_CONFIG_SHA256,
+            PARADEE_G2P_JSON_GZ_SHA256,
+            PARADEE_G2P_ONNX_SHA256,
+            PARADEE_INT8_ONNX_SHA256,
+        ] {
+            assert_eq!(digest.len(), 64, "digest must be 64 hex chars: {digest}");
+            assert!(
+                digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "digest must be lowercase hex: {digest}"
+            );
+        }
+
+        // 2. Invalid voice rejected.
+        let bad_voice = dir.join("bad_voice.toml");
+        std::fs::write(
+            &bad_voice,
+            "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n[voice]\ntts_voice = \"unknown_voice\"\n",
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&bad_voice), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("tts_voice"), "err={err}");
+
+        // 3. Create synthetic model bundle and verify [tts] overrides [voice].tts_* + clamps speed/threads.
+        let bundle = dir.join("paradee");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("config.json"), b"cfg").unwrap();
+        std::fs::write(bundle.join("paradee_int8.onnx"), b"model").unwrap();
+        std::fs::write(bundle.join("g2p.onnx"), b"g2p").unwrap();
+        std::fs::write(bundle.join("g2p.json.gz"), b"gz").unwrap();
+        let s_cfg = sovereign_llm::compute_file_sha256_chunked(&bundle.join("config.json")).unwrap();
+        let s_mod =
+            sovereign_llm::compute_file_sha256_chunked(&bundle.join("paradee_int8.onnx")).unwrap();
+        let s_g2p = sovereign_llm::compute_file_sha256_chunked(&bundle.join("g2p.onnx")).unwrap();
+        let s_gz = sovereign_llm::compute_file_sha256_chunked(&bundle.join("g2p.json.gz")).unwrap();
+
+        let override_cfg = dir.join("override.toml");
+        std::fs::write(
+            &override_cfg,
+            format!(
+                "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n\
+                [voice]\ntts_enabled = false\ntts_voice = \"af_heart\"\ntts_speed = 0.9\ntts_threads = 2\n\n\
+                [tts]\nenabled = true\nmodel_dir = \"./paradee\"\nvoice = \"bm_fable\"\nspeed = 9.0\nthreads = 99\n\
+                config_sha256 = \"{s_cfg}\"\nmodel_sha256 = \"{s_mod}\"\ng2p_onnx_sha256 = \"{s_g2p}\"\ng2p_json_sha256 = \"{s_gz}\"\n"
+            ),
+        )
+        .unwrap();
+        let ok = SovereignConfig::load_with_env(Some(&override_cfg), None, None, None).unwrap();
+        assert!(ok.voice.tts_enabled);
+        assert_eq!(ok.voice.tts_voice, "bm_fable");
+        assert!((ok.voice.tts_speed - 2.0).abs() < 1e-6);
+        assert_eq!(ok.voice.tts_threads, 8);
+        assert_eq!(ok.voice.tts_model_dir.as_deref(), Some(bundle.as_path()));
+
+        // 4. Enabled TTS with mismatched digest fails closed.
+        let bad_sha = dir.join("bad_sha.toml");
+        std::fs::write(
+            &bad_sha,
+            format!(
+                "[server]\ndata_dir = \"./data\"\nworkspace_root = \"./workspace\"\n\n\
+                [tts]\nenabled = true\nmodel_dir = \"./paradee\"\n\
+                config_sha256 = \"deadbeef\"\nmodel_sha256 = \"{s_mod}\"\ng2p_onnx_sha256 = \"{s_g2p}\"\ng2p_json_sha256 = \"{s_gz}\"\n"
+            ),
+        )
+        .unwrap();
+        let err = SovereignConfig::load_with_env(Some(&bad_sha), None, None, None).unwrap_err();
+        assert!(matches!(err, SovereignError::PolicyDenied(_)), "err={err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

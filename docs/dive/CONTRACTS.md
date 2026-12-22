@@ -113,6 +113,11 @@ Required R4 tests:
 | `POST /api/dive/voice/stop` | `{ "session_id"?: string, "cancel"?: boolean }` | `200 OK`: `{ "session_id": string, "final_text": string, "rtf": number, "duration_ms": number, "cancelled": boolean }` | `403` non-loopback/non-owner, `404` no active capture session |
 | `GET /api/dive/events` | Query: none (supports `Last-Event-ID` header) | `200 OK`: `text/event-stream` emitting Section 3 events | `403` non-loopback/non-owner |
 
+**Amendment (2026-12-20, Claude-approved):**
+- `POST /api/dive/runs` accepts optional `"tts_muted"?: boolean` (default `false`); when `true`, the daemon suppresses on-device Paradee TTS playback for that run even when `source == "voice"`. Client-side browser `speechSynthesis` is disallowed so Paradee remains the single audited speech path (outcome summaries only, never typed text or secrets, mic muted during playback).
+- `GET /api/dive/status` returns `{ enabled, default_mode, dive_available, voice_enabled, voice_engine, voice_hotkey, voice_error, tts_enabled, tts_voice, tts_error }`.
+- `GET /api/dive/windows` returns eligible non-MAOS, non-protected visible top-level windows `{ windows: [{ hwnd, pid, app, title }] }`.
+
 Approvals for `dive_confirm` cards reuse the existing `ApprovalHub` decision endpoint so confirm logic lives in one place (`expiry = deny`, never `"Always"` for confirm-class actions).
 
 Error envelope: `{ "error": { "code": string, "message": string } }`.

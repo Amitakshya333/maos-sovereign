@@ -9,6 +9,12 @@ import {
   confirmSecondsLeft,
   isConfirmExpired,
   divePhaseLabel,
+  DIVE_STARTER_CHIPS,
+  formatTargetWindowOption,
+  formatOutcomeSummary,
+  buildSafeSpokenSummary,
+  confirmKeyboardHint,
+  resolveDivePanelVisibility,
 } from './diveModel.ts';
 
 const TS = '2026-12-19T10:00:00Z';
@@ -151,4 +157,139 @@ test('phase labels are plain words', () => {
   assert.equal(divePhaseLabel({ ...initialDiveState(), phase: 'listening' }), 'Listening');
   assert.equal(divePhaseLabel({ ...initialDiveState(), phase: 'needs_you' }), 'Needs you');
   assert.equal(divePhaseLabel({ ...initialDiveState(), phase: 'could_not' }), 'Could not finish');
+});
+
+test('dive_done clears runId and stale events from old runs are ignored', () => {
+  let s = applyDiveEvent(initialDiveState(), stateEvent({ run_id: 'run-2', state: 'working' }));
+  // Stale dive_done / dive_state from an earlier run must not clobber run-2.
+  s = applyDiveEvent(s, {
+    name: 'dive_done',
+    data: {
+      run_id: 'run-1', status: 'stopped', model_claim: 'none',
+      model_summary: null, verified: null, verify_reason: null,
+      turns: 0, elapsed_ms: 0, model_swaps: 0, ts: TS,
+    },
+  });
+  assert.equal(s.phase, 'working');
+  assert.equal(s.runId, 'run-2');
+
+  // Matching dive_done clears runId so next voice command starts a new run.
+  s = applyDiveEvent(s, {
+    name: 'dive_done',
+    data: {
+      run_id: 'run-2', status: 'done', model_claim: 'done',
+      model_summary: 'Opened calculator', verified: null, verify_reason: null,
+      turns: 1, elapsed_ms: 200, model_swaps: 0, ts: TS,
+    },
+  });
+  assert.equal(s.phase, 'done');
+  assert.equal(s.runId, null);
+
+  // Starting local voice listening clears stale run artifacts and never forces thinking on caption alone.
+  s = applyDiveEvent(s, stateEvent({ run_id: null, state: 'listening' }));
+  assert.equal(s.runId, null);
+  assert.equal(s.done, null);
+  assert.deepEqual(s.actions, []);
+  s = applyDiveEvent(s, {
+    name: 'dive_caption',
+    data: { session_id: 's1', text: 'open calculator', is_final: true, engine: 'whisper', confidence: null, ts: TS },
+  });
+  assert.equal(s.phase, 'listening');
+});
+
+test('humanizeDiveAction preserves scroll, key, and open summaries', () => {
+  const base = {
+    run_id: 'r', turn: 1, seq: 1, verb: 'scroll', human_summary: 'Scrolled down 3',
+    raw_line: 'scroll down 3', target_role: null, target_name: null,
+    gate_verdict: 'allow', outcome: 'dry_run', settle: 'na', typed_len: null, ts: TS,
+  };
+  assert.equal(humanizeDiveAction(base), 'Scrolled down 3 — dry run');
+  assert.equal(
+    humanizeDiveAction({ ...base, verb: 'open', human_summary: 'Opened calculator', outcome: 'applied' }),
+    'Opened calculator — done',
+  );
+});
+
+test('starter chips provide 3 compact one-click prompts', () => {
+  assert.equal(DIVE_STARTER_CHIPS.length, 3);
+  for (const chip of DIVE_STARTER_CHIPS) {
+    assert.ok(chip.label.trim().length > 0);
+    assert.ok(chip.prompt.trim().length > 0);
+  }
+});
+
+test('formatTargetWindowOption strips .exe and hides ApplicationFrameHost noise', () => {
+  assert.deepEqual(
+    formatTargetWindowOption({ app: 'ApplicationFrameHost.exe', title: 'Calculator' }),
+    { label: 'Calculator', title: 'Calculator' },
+  );
+  assert.deepEqual(
+    formatTargetWindowOption({ app: 'notepad.exe', title: 'notes.txt' }),
+    { label: 'notes.txt (notepad)', title: 'notes.txt — notepad' },
+  );
+  assert.deepEqual(
+    formatTargetWindowOption({ app: 'Notepad.exe', title: 'notes.txt — Notepad' }),
+    { label: 'notes.txt — Notepad', title: 'notes.txt — Notepad' },
+  );
+  assert.deepEqual(
+    formatTargetWindowOption({ app: 'ApplicationFrameHost.exe', title: '' }),
+    { label: 'Open window', title: 'Open window' },
+  );
+});
+
+test('buildSafeSpokenSummary refuses typed text and secret-like strings', () => {
+  let s = applyDiveEvent(initialDiveState(), stateEvent({ run_id: 'r1', target_app: 'Notepad', state: 'working' }));
+  s = applyDiveEvent(s, {
+    name: 'dive_done',
+    data: {
+      run_id: 'r1', status: 'done', model_claim: 'done',
+      model_summary: 'Saved your file.', verified: true, verify_reason: null,
+      turns: 2, elapsed_ms: 1200, model_swaps: 0, ts: TS,
+    },
+  });
+  assert.equal(formatOutcomeSummary(s.done, divePhaseLabel(s)), 'Saved your file.');
+  assert.equal(buildSafeSpokenSummary(s, divePhaseLabel(s)), 'Saved your file.');
+
+  // Secret-like summary falls back to structural phrase.
+  const secretState = {
+    ...s,
+    done: { ...s.done, modelSummary: 'Authenticated with sk-testsecret1234567890abcdef' },
+  };
+  assert.equal(buildSafeSpokenSummary(secretState, divePhaseLabel(secretState)), 'Done on Notepad.');
+
+  // Run that performed typing falls back to structural phrase.
+  const typedState = {
+    ...s,
+    actions: [{ seq: 1, verb: 'type_el', human: 'Typed 10 characters', rawLine: '', gateVerdict: 'allow', outcome: 'applied', ts: TS }],
+    done: { ...s.done, modelSummary: 'Typed my pin 4829' },
+  };
+  assert.equal(buildSafeSpokenSummary(typedState, divePhaseLabel(typedState)), 'Done on Notepad.');
+});
+
+test('confirmKeyboardHint shows Enter Allow / Esc Deny and safe expiry state', () => {
+  assert.equal(confirmKeyboardHint(12), 'Enter Allow · Esc Deny');
+  assert.equal(confirmKeyboardHint(0), 'Time up — Deny');
+});
+
+test('close button collapses panel in all phases and keeps Needs you badge on pill', () => {
+  // Finished run (done / stopped / could_not) collapses cleanly when closed.
+  for (const phase of ['idle', 'done', 'stopped', 'could_not']) {
+    const meta = resolveDivePanelVisibility(false, { ...initialDiveState(), phase }, 0);
+    assert.equal(meta.visible, false);
+    assert.equal(meta.needsYou, false);
+  }
+
+  // Pending confirm keeps the panel collapsed while surfacing "Needs you" badge + countdown.
+  const confirm = {
+    run_id: 'run-1', approval_id: 'ap-close', scope: 'action', verb: 'open',
+    summary: 'Switch Dive to explorer.exe?', target_app: 'WindowsTerminal.exe', target_name: null,
+    reason: 'Switch Dive to explorer.exe?', risk_tier: 'confirm_only', countdown_s: 15,
+    allow_always: false, expires_at: '2026-12-19T10:00:15Z', ts: TS,
+  };
+  const needsState = applyDiveEvent(initialDiveState(), { name: 'dive_confirm', data: confirm });
+  const collapsed = resolveDivePanelVisibility(false, needsState, 7);
+  assert.equal(collapsed.visible, false);
+  assert.equal(collapsed.needsYou, true);
+  assert.equal(collapsed.label, 'Needs you · 7s');
+  assert.equal(isConfirmExpired(needsState.confirm, Date.parse('2026-12-19T10:00:16Z')), true);
 });

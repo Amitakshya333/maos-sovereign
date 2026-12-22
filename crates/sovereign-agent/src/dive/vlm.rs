@@ -8,15 +8,35 @@
 //! - Mid-run model swaps are tracked via `GpuCoordinator::status().model_resident`.
 
 use crate::dive::engine::{DiveVlm, TurnInput, TurnOutput, VerifyOutput};
+use crate::dive::prompt::build_verify_prompt_with_uia;
 use async_trait::async_trait;
 use serde::Deserialize;
-use sovereign_dive::{DiveError, DiveResult};
-use sovereign_llm::{CompletionOptions, GpuCoordinator, JobPriority};
+use serde_json::json;
+use sovereign_dive::{AxElement, DiveError, DiveResult};
+use sovereign_llm::{CompletionOptions, GpuCoordinator, JobPriority, JsonSchemaResponseFormat};
 use sovereign_types::{ChatMessage, ChatRole, ModelRole};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-const DEFAULT_VERIFY_MAX_TOKENS: u32 = 256;
+const DEFAULT_VERIFY_MAX_TOKENS: u32 = 128;
+
+/// Strict JSON schema passed to `llama-server` during final task verification
+/// so Qwen2.5-VL-7B never emits unparseable prose around `{"complete", "reason"}`.
+pub fn verify_json_schema() -> JsonSchemaResponseFormat {
+    JsonSchemaResponseFormat {
+        name: "dive_verify_completion".to_owned(),
+        strict: true,
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "complete": { "type": "boolean" },
+                "reason": { "type": "string" }
+            },
+            "required": ["complete", "reason"],
+            "additionalProperties": false
+        }),
+    }
+}
 
 /// Live `DiveVlm` adapter that dispatches vision turns through `GpuCoordinator`.
 pub struct SovereignDiveVlm {
@@ -65,11 +85,13 @@ impl SovereignDiveVlm {
         &self,
         messages: Vec<ChatMessage>,
         max_tokens: u32,
+        json_schema: Option<JsonSchemaResponseFormat>,
     ) -> DiveResult<(String, Option<String>)> {
         self.record_resident_model(self.coordinator.status().model_resident);
         let opts = CompletionOptions {
             max_tokens: Some(max_tokens.max(1)),
             temperature: Some(0.0),
+            json_schema,
             caller: Some("dive".to_owned()),
             ..CompletionOptions::default()
         };
@@ -162,8 +184,33 @@ fn strip_markdown_fence(raw: &str) -> &str {
     trimmed
 }
 
+/// Build the 2-message verification payload including redacted non-password UIA
+/// text/state evidence (e.g. `Status: ... clicked`, updated field `value=`)
+/// alongside the JPEG frame strictly inside the USER message.
+pub fn build_verify_messages_with_uia(
+    task: &str,
+    elements: &[AxElement],
+    frame_jpeg: &[u8],
+) -> Vec<ChatMessage> {
+    let (system_prompt, user_message) = build_verify_prompt_with_uia(task, elements);
+    build_frame_messages(&system_prompt, &user_message, frame_jpeg)
+}
+
+fn extract_embedded_fence(raw: &str) -> Option<&str> {
+    let start = raw.find("```")?;
+    let after_open = &raw[start + 3..];
+    let body_start = after_open
+        .strip_prefix("json")
+        .or_else(|| after_open.strip_prefix("JSON"))
+        .unwrap_or(after_open)
+        .trim_start();
+    let end = body_start.find("```")?;
+    Some(body_start[..end].trim())
+}
+
 /// Parse the verification JSON reply, accepting plain JSON or a single fenced
-/// JSON block. Fails closed (`complete: false`) on any malformed response.
+/// JSON block (even if preceded by brief framing prose). Fails closed
+/// (`complete: false`) on any malformed or non-JSON response.
 pub fn parse_verify_json(raw: &str) -> VerifyOutput {
     let candidate = strip_markdown_fence(raw);
     match serde_json::from_str::<VerifyWire>(candidate) {
@@ -171,10 +218,20 @@ pub fn parse_verify_json(raw: &str) -> VerifyOutput {
             complete: parsed.complete,
             reason: parsed.reason,
         },
-        Err(err) => VerifyOutput {
-            complete: false,
-            reason: format!("unparseable verification output: {err}"),
-        },
+        Err(first_err) => {
+            if let Some(fenced) = extract_embedded_fence(raw) {
+                if let Ok(parsed) = serde_json::from_str::<VerifyWire>(fenced) {
+                    return VerifyOutput {
+                        complete: parsed.complete,
+                        reason: parsed.reason,
+                    };
+                }
+            }
+            VerifyOutput {
+                complete: false,
+                reason: format!("unparseable verification output: {first_err}"),
+            }
+        }
     }
 }
 
@@ -182,7 +239,7 @@ pub fn parse_verify_json(raw: &str) -> VerifyOutput {
 impl DiveVlm for SovereignDiveVlm {
     async fn complete_turn(&self, input: TurnInput) -> DiveResult<TurnOutput> {
         let msgs = build_turn_messages(&input);
-        let (text, finish_reason) = self.call_vision(msgs, input.max_tokens).await?;
+        let (text, finish_reason) = self.call_vision(msgs, input.max_tokens, None).await?;
         let truncated = finish_reason.as_deref() == Some("length");
         Ok(TurnOutput { text, truncated })
     }
@@ -194,8 +251,14 @@ impl DiveVlm for SovereignDiveVlm {
         frame_jpeg: &[u8],
     ) -> DiveResult<VerifyOutput> {
         let msgs = build_frame_messages(system_prompt, user_message, frame_jpeg);
-        let (text, _finish_reason) = self.call_vision(msgs, DEFAULT_VERIFY_MAX_TOKENS).await?;
+        let (text, _finish_reason) = self
+            .call_vision(msgs, DEFAULT_VERIFY_MAX_TOKENS, Some(verify_json_schema()))
+            .await?;
         Ok(parse_verify_json(&text))
+    }
+
+    fn swap_count(&self) -> u32 {
+        self.model_swaps()
     }
 }
 
@@ -241,7 +304,69 @@ mod tests {
         assert!(!fenced.complete);
         assert_eq!(fenced.reason, "still open");
 
+        let embedded = parse_verify_json(
+            "Checked:\n```json\n{\"complete\": true, \"reason\": \"Status: OK clicked\"}\n```",
+        );
+        assert!(embedded.complete);
+        assert_eq!(embedded.reason, "Status: OK clicked");
+
         let bad = parse_verify_json("I think it looks fine!");
         assert!(!bad.complete);
+    }
+
+    #[test]
+    fn build_verify_messages_with_uia_keeps_evidence_in_user_and_redacts_passwords() {
+        use sovereign_dive::Rect;
+        let status = AxElement {
+            id: 1,
+            role: "text".into(),
+            name: "Status: OK clicked".into(),
+            value_preview: None,
+            is_password: false,
+            enabled: true,
+            rect: Rect::new(0, 0, 120, 20),
+            in_dialog: false,
+            patterns: vec![],
+        };
+        let notes = AxElement {
+            id: 2,
+            role: "edit".into(),
+            name: "Notes".into(),
+            value_preview: Some("hello dive".into()),
+            is_password: false,
+            enabled: true,
+            rect: Rect::new(0, 24, 120, 20),
+            in_dialog: false,
+            patterns: vec![],
+        };
+        let pw = AxElement {
+            id: 3,
+            role: "edit".into(),
+            name: "Password".into(),
+            value_preview: Some("FIXTURE_SECRET_9999".into()),
+            is_password: true,
+            enabled: true,
+            rect: Rect::new(0, 48, 120, 20),
+            in_dialog: false,
+            patterns: vec![],
+        };
+        let msgs = build_verify_messages_with_uia(
+            "Click OK",
+            &[status, notes, pw],
+            &[0xFF, 0xD8, 0xFF, 0xD9],
+        );
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, ChatRole::System);
+        assert!(msgs[0].images.is_empty());
+        assert_eq!(msgs[1].role, ChatRole::User);
+        assert!(msgs[1].content.contains("Status: OK clicked"));
+        assert!(msgs[1].content.contains("value=\"hello dive\""));
+        assert!(!msgs[1].content.contains("FIXTURE_SECRET_9999"));
+        assert!(!msgs[1].content.contains("Password"));
+        assert_eq!(msgs[1].images.len(), 1);
+
+        let schema = verify_json_schema();
+        assert!(schema.strict);
+        assert_eq!(schema.schema["required"], json!(["complete", "reason"]));
     }
 }
