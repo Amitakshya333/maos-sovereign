@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from './api/sessionStore';
 import { verifyAudit } from './api/client';
 import { VIEW_NAV_ITEMS } from './components/ActivityBar';
@@ -12,27 +12,27 @@ import type { ActiveView } from './types';
 import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
 import { getCodeConfig } from './code/codeClient';
-import { CodeView } from './code/CodeView';
-import { CompanyVaultView } from './ring/CompanyVaultView';
-import { CreateCoworkerView } from './ring/CreateCoworkerView';
-import { InboxView } from './ring/InboxView';
-import { LibraryView } from './ring/LibraryView';
-import { ContactsView } from './ring/ContactsView';
-import { MailView } from './ring/MailView';
-import { MemoryView } from './ring/MemoryView';
-import { OnboardingWizardView } from './ring/OnboardingWizardView';
-import { RingWorkspaceView } from './ring/RingWorkspaceView';
-import { RoutinesView } from './ring/RoutinesView';
-import { SettingsView } from './ring/SettingsView';
-import { ApprovalsView } from './views/ApprovalsView';
-import { ArtifactsView } from './views/ArtifactsView';
-import { AuditView } from './views/AuditView';
-import { ChatView } from './views/ChatView';
-import { CockpitView } from './views/CockpitView';
-import { EvidenceView } from './views/EvidenceView';
-import { KnowledgeView } from './views/KnowledgeView';
-import { ModelsView } from './views/ModelsView';
-import { MonitorView } from './views/MonitorView';
+const CodeView = lazy(() => import('./code/CodeView').then((m) => ({ default: m.CodeView })));
+const CompanyVaultView = lazy(() => import('./ring/CompanyVaultView').then((m) => ({ default: m.CompanyVaultView })));
+const CreateCoworkerView = lazy(() => import('./ring/CreateCoworkerView').then((m) => ({ default: m.CreateCoworkerView })));
+const InboxView = lazy(() => import('./ring/InboxView').then((m) => ({ default: m.InboxView })));
+const LibraryView = lazy(() => import('./ring/LibraryView').then((m) => ({ default: m.LibraryView })));
+const ContactsView = lazy(() => import('./ring/ContactsView').then((m) => ({ default: m.ContactsView })));
+const MailView = lazy(() => import('./ring/MailView').then((m) => ({ default: m.MailView })));
+const MemoryView = lazy(() => import('./ring/MemoryView').then((m) => ({ default: m.MemoryView })));
+const OnboardingWizardView = lazy(() => import('./ring/OnboardingWizardView').then((m) => ({ default: m.OnboardingWizardView })));
+const RingWorkspaceView = lazy(() => import('./ring/RingWorkspaceView').then((m) => ({ default: m.RingWorkspaceView })));
+const RoutinesView = lazy(() => import('./ring/RoutinesView').then((m) => ({ default: m.RoutinesView })));
+const SettingsView = lazy(() => import('./ring/SettingsView').then((m) => ({ default: m.SettingsView })));
+const ApprovalsView = lazy(() => import('./views/ApprovalsView').then((m) => ({ default: m.ApprovalsView })));
+const ArtifactsView = lazy(() => import('./views/ArtifactsView').then((m) => ({ default: m.ArtifactsView })));
+const AuditView = lazy(() => import('./views/AuditView').then((m) => ({ default: m.AuditView })));
+const ChatView = lazy(() => import('./views/ChatView').then((m) => ({ default: m.ChatView })));
+const CockpitView = lazy(() => import('./views/CockpitView').then((m) => ({ default: m.CockpitView })));
+const EvidenceView = lazy(() => import('./views/EvidenceView').then((m) => ({ default: m.EvidenceView })));
+const KnowledgeView = lazy(() => import('./views/KnowledgeView').then((m) => ({ default: m.KnowledgeView })));
+const ModelsView = lazy(() => import('./views/ModelsView').then((m) => ({ default: m.ModelsView })));
+const MonitorView = lazy(() => import('./views/MonitorView').then((m) => ({ default: m.MonitorView })));
 import { DiveIslandHost } from './dive/DiveIsland';
 
 const VALID_VIEWS: readonly ActiveView[] = VIEW_NAV_ITEMS.map((v) => v.id);
@@ -415,6 +415,13 @@ export function App() {
 
           <div className="app-center">
             <main className="app-workspace" role="main">
+              <Suspense
+                fallback={
+                  <div className="view-loading" style={{ padding: 24, color: 'var(--text-muted)' }}>
+                    Loading…
+                  </div>
+                }
+              >
               {activeView === 'ring' && <RingWorkspaceView />}
               {activeView === 'code' && <CodeView />}
               {activeView === 'routines' && <RoutinesView onGoCoworkers={() => selectView('ring')} />}
@@ -488,6 +495,7 @@ export function App() {
               {activeView === 'approvals' && <ApprovalsView />}
               {activeView === 'artifacts' && <ArtifactsView />}
               {activeView === 'models' && <ModelsView />}
+              </Suspense>
             </main>
 
             {displayPrefs.developerMode && (

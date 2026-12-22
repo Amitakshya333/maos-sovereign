@@ -323,7 +323,7 @@ pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(Stri
                 aliases.push((clean_name, bot_id.clone()));
             }
             let raw_name = p.name.trim().to_ascii_lowercase();
-            if !raw_name.is_empty() && !raw_name.contains(' ') {
+            if !raw_name.is_empty() && !aliases.iter().any(|(a, b)| a == &raw_name && b == bot_id) {
                 aliases.push((raw_name, bot_id.clone()));
             }
         }
@@ -339,10 +339,7 @@ pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(Stri
             lead_aliases.push(underscored);
         }
         let raw_name = lead.name.trim().to_ascii_lowercase();
-        if !raw_name.is_empty()
-            && !raw_name.contains(' ')
-            && !lead_aliases.iter().any(|a| a == &raw_name)
-        {
+        if !raw_name.is_empty() && !lead_aliases.iter().any(|a| a == &raw_name) {
             lead_aliases.push(raw_name);
         }
         if let Some(first) = lead.name.split_whitespace().next() {
@@ -643,5 +640,44 @@ fn wrap_agent_reports_recursive(val: &Value) -> Value {
             Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    fn persona(id: &str, name: &str) -> RingBotPersona {
+        RingBotPersona {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            ring_tools: if id == "lead" {
+                Vec::new()
+            } else {
+                vec!["read_document".to_owned()]
+            },
+            ..RingBotPersona::default()
+        }
+    }
+
+    #[test]
+    fn parse_at_mentions_matches_multi_word_display_names_with_spaces() {
+        let personas = vec![
+            persona("lead", "Ring Lead"),
+            persona("doc-writer", "Doc Writer"),
+            persona("analyst", "Analyst"),
+        ];
+        assert_eq!(
+            parse_at_mentions("@Doc Writer draft a summary", &personas),
+            vec![("doc-writer".to_owned(), "draft a summary".to_owned())]
+        );
+        assert_eq!(
+            parse_at_mentions("ask @Analyst to write a story", &personas),
+            vec![("analyst".to_owned(), "write a story".to_owned())]
+        );
+        assert_eq!(
+            parse_at_mentions("email alice@plant.local today", &personas),
+            Vec::<(String, String)>::new()
+        );
     }
 }

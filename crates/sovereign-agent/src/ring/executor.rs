@@ -3275,14 +3275,15 @@ impl RingRuntime {
                                             p.ring_tools.join(", ")
                                         };
                                         format!(
-                                            "Persona capabilities for {}: {desc} (tools: {tools}; supported document types: PDF, Word .docx, Excel .xlsx, CSV, Markdown, plain text, logs, and images).",
-                                            p.name
+                                            "You are responding directly as {name} ({desc}; tools: {tools}; supported document types: PDF, Word .docx, Excel .xlsx, CSV, Markdown, plain text, logs, and images). For general, writing, or creative requests that need no local files or tools, fulfill the request helpfully in your voice instead of refusing. Still never invent file names, numbers, or actions that did not occur.",
+                                            name = p.name
                                         )
                                     })
                                     .unwrap_or_default()
                             } else {
                                 kb_context
                             };
+                            let _ = self.store.update_run_route(run_id, "chat", None);
                             let verify_numerals = Self::should_verify_numerals(
                                 !state.facts.is_empty(),
                                 !state.step_outputs.is_empty(),
@@ -3302,7 +3303,7 @@ impl RingRuntime {
                                 )
                                 .await?;
                             return self
-                                .finish_done(
+                                .finish_done_with_bot(
                                     run_id,
                                     req,
                                     DoneStatus::Completed,
@@ -3311,6 +3312,7 @@ impl RingRuntime {
                                     &state,
                                     None,
                                     started_at,
+                                    Some(&direct_bot),
                                 )
                                 .await;
                         }
@@ -8932,6 +8934,7 @@ impl RingRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn finish_done(
         &self,
         run_id: &str,
@@ -8942,6 +8945,33 @@ impl RingRuntime {
         state: &RunState,
         plan_opt: Option<&Plan>,
         started_at: Instant,
+    ) -> RingResult<()> {
+        self.finish_done_with_bot(
+            run_id,
+            req,
+            done_status,
+            summary,
+            remaining,
+            state,
+            plan_opt,
+            started_at,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_done_with_bot(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        done_status: DoneStatus,
+        summary: &str,
+        remaining: Vec<String>,
+        state: &RunState,
+        plan_opt: Option<&Plan>,
+        started_at: Instant,
+        bot_id_override: Option<&str>,
     ) -> RingResult<()> {
         let run_status = match done_status {
             DoneStatus::Completed => RunStatus::Completed,
@@ -8970,13 +9000,17 @@ impl RingRuntime {
             .store
             .update_run_thinking_summary(run_id, &thinking_summary);
 
-        let primary_bot_id = plan_opt
-            .and_then(|p| {
-                p.steps
-                    .iter()
-                    .rev()
-                    .find(|s| s.agent != "lead" && !s.agent.is_empty())
-                    .map(|s| s.agent.clone())
+        let primary_bot_id = bot_id_override
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                plan_opt.and_then(|p| {
+                    p.steps
+                        .iter()
+                        .rev()
+                        .find(|s| s.agent != "lead" && !s.agent.is_empty())
+                        .map(|s| s.agent.clone())
+                })
             })
             .unwrap_or_else(|| "lead".to_owned());
 

@@ -11,8 +11,13 @@ import {
   buildCoworkerRoster,
   buildPlainActivitySteps,
   displayNameForFilePath,
+  extractMentionQuery,
   extractPathsFromText,
+  filterMentionRoster,
+  parseDiveMentionTask,
+  type CoworkerProfile,
 } from './coworkerHelpers';
+import { CUSTOM_COWORKERS_KEY, type StoredCustomCoworker } from './CreateCoworkerView';
 import { usePinnedScroll } from '../hooks/usePinnedScroll';
 import { DelegationTree } from './DelegationTree';
 import { MarkdownText, selfCheckMarkdownText } from '../components/MarkdownText';
@@ -31,7 +36,7 @@ import {
   listUndo,
 } from './ringClient';
 import { selfCheckRingReducer, RingVisualState } from './ringReducer';
-import type { JournalSummary, RingContact, RingRecipe } from './ringTypes';
+import type { JournalSummary, RingAgentInfo, RingContact, RingRecipe } from './ringTypes';
 import { useRingRun } from './useRingRun';
 import './ring.css';
 
@@ -76,8 +81,13 @@ export function RingOverlay() {
   const [stepsOpen, setStepsOpen] = useState(false);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionQuery, setMentionQuery] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [diveOpen, setDiveOpen] = useState(false);
+  const [diveInitialTask, setDiveInitialTask] = useState<string | undefined>(undefined);
+  const [diveAutoVoice, setDiveAutoVoice] = useState(0);
+  const [agents, setAgents] = useState<RingAgentInfo[]>([]);
   const [recipes, setRecipes] = useState<RingRecipe[]>([]);
   const [journals, setJournals] = useState<JournalSummary[]>([]);
   const [contacts, setContacts] = useState<RingContact[]>([]);
@@ -105,6 +115,8 @@ export function RingOverlay() {
   });
   const prevPendingRef = useRef<string | null>(null);
   const prevDoneRef = useRef(false);
+  const diveOpenRef = useRef(diveOpen);
+  diveOpenRef.current = diveOpen;
 
   // DEV self-checks, once.
   useEffect(() => {
@@ -148,10 +160,41 @@ export function RingOverlay() {
   useEffect(() => {
     inputRef.current?.focus();
     const refocus = () => {
-      if (document.hasFocus()) inputRef.current?.focus();
+      if (document.hasFocus() && !diveOpenRef.current) inputRef.current?.focus();
     };
     window.addEventListener('focus', refocus);
     return () => window.removeEventListener('focus', refocus);
+  }, []);
+
+  // When Ring Overlay receives the Dive voice hotkey (Ctrl+Shift+S) while Dive is closed,
+  // auto-open Dive and trigger voice capture immediately on the first press.
+  useEffect(() => {
+    const evtApi = (window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (event: string, cb: (e: { payload: unknown }) => void) => Promise<() => void>;
+        };
+      };
+    }).__TAURI__?.event;
+    if (!evtApi?.listen) return undefined;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void evtApi
+      .listen('dive-voice-hotkey', (msg) => {
+        if (msg.payload === 'pressed' && !diveOpenRef.current) {
+          setDiveOpen(true);
+          setDiveAutoVoice((n) => n + 1);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -171,6 +214,7 @@ export function RingOverlay() {
         }
         setHotkey(cfg.hotkey || 'Ctrl+Shift+Space');
         setAvailableRoots((cfg.roots ?? []).filter((r) => r.available).map((r) => r.name));
+        setAgents(cfg.agents ?? []);
         const names: Record<string, string> = {};
         for (const a of cfg.agents ?? []) names[a.id] = a.name;
         setAgentNames(names);
@@ -305,6 +349,17 @@ export function RingOverlay() {
     e?.preventDefault();
     const text = instruction.trim();
     if ((!text && attachments.length === 0) || active || run.busy) return;
+    const diveTask = parseDiveMentionTask(text);
+    if (diveTask !== null) {
+      setDiveInitialTask(diveTask || undefined);
+      setDiveOpen(true);
+      setInstruction('');
+      setAttachments([]);
+      setMentionOpen(false);
+      setMentionQuery('');
+      setHint(null);
+      return;
+    }
     const prompt = text || `Review the attached file${attachments.length === 1 ? '' : 's'}.`;
     const thread_id = state.thread_id ?? undefined;
     if (state.run_id) run.reset();
@@ -312,6 +367,7 @@ export function RingOverlay() {
     setInstruction('');
     setAttachments([]);
     setMentionOpen(false);
+    setMentionQuery('');
     setHint(null);
     void run.start(prompt, {
       client: 'overlay',
@@ -342,7 +398,50 @@ export function RingOverlay() {
     });
   };
 
-  const roster = useMemo(() => buildCoworkerRoster([], null), []);
+  const roster = useMemo(() => {
+    const base = buildCoworkerRoster(agents, null);
+    let custom: StoredCustomCoworker[] = [];
+    try {
+      const raw = window.localStorage.getItem(CUSTOM_COWORKERS_KEY);
+      custom = raw ? (JSON.parse(raw) as StoredCustomCoworker[]) : [];
+    } catch {
+      custom = [];
+    }
+    return [
+      ...base,
+      ...custom
+        .filter((c) => !base.some((b) => b.id === c.id))
+        .map((c, idx) => ({ ...c, colorIndex: idx % 6 })),
+    ];
+  }, [agents]);
+  const mentionRoster = useMemo(
+    () => filterMentionRoster(roster, mentionQuery),
+    [roster, mentionQuery],
+  );
+  const insertMention = (coworker: CoworkerProfile) => {
+    const token = `@${coworker.name} `;
+    const val = instruction;
+    const cursor = inputRef.current?.selectionStart ?? val.length;
+    const before = val.slice(0, cursor);
+    const after = val.slice(cursor);
+    const match = extractMentionQuery(before);
+    const nextVal = match
+      ? `${before.slice(0, match.startIdx)}${token}${after}`
+      : `${before}${before.length > 0 && !/\s$/.test(before) ? ' ' : ''}${token}${after}`;
+    const nextCursor = match
+      ? match.startIdx + token.length
+      : `${before}${before.length > 0 && !/\s$/.test(before) ? ' ' : ''}${token}`.length;
+    setInstruction(nextVal);
+    setMentionOpen(false);
+    setMentionQuery('');
+    setTimeout(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    }, 0);
+  };
   const { durationSecs, steps: plainSteps } = useMemo(() => buildPlainActivitySteps(state), [state]);
   const replyMd = state.reply?.text_md ?? state.done?.summary ?? '';
 
@@ -414,7 +513,7 @@ export function RingOverlay() {
           onClick={() => setDiveOpen((v) => !v)}
           aria-expanded={diveOpen}
           className="ring-btn"
-          title="Toggle Dive & Mouse Wispr (Ctrl+Alt+M)"
+          title="Toggle Dive & Mouse Wispr (Ctrl+Shift+S)"
         >
           {diveOpen ? 'Hide Dive' : 'Dive · Wispr'}
         </button>
@@ -456,7 +555,13 @@ export function RingOverlay() {
 
       {diveOpen && (
         <div className="ring-overlay-dive">
-          <DiveIslandHost defaultOpen embedded onClose={() => setDiveOpen(false)} />
+          <DiveIslandHost
+            defaultOpen
+            embedded
+            initialTask={diveInitialTask}
+            autoVoicePress={diveAutoVoice}
+            onClose={() => setDiveOpen(false)}
+          />
         </div>
       )}
 
@@ -703,21 +808,30 @@ export function RingOverlay() {
           )}
           {mentionOpen && (
             <div className="cw-mention-popover" role="listbox" aria-label="Mention coworker">
-              {roster.map((cw) => (
-                <button
-                  key={cw.id}
-                  type="button"
-                  className="cw-mention-opt"
-                  onClick={() => {
-                    setInstruction((prev) => `${prev.replace(/@[A-Za-z0-9_-]*$/, '')}@${cw.name} `);
-                    setMentionOpen(false);
-                    inputRef.current?.focus();
-                  }}
-                >
-                  <span className={`cw-avatar cw-avatar-xs cw-avatar-c${cw.colorIndex}`}>{cw.avatar}</span>
-                  <span className="cw-mention-name">@{cw.name}</span>
-                </button>
-              ))}
+              {mentionRoster.length === 0 ? (
+                <div className="cw-mention-empty">No matching coworker</div>
+              ) : (
+                mentionRoster.map((cw, idx) => (
+                  <button
+                    key={cw.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === mentionIndex}
+                    className={idx === mentionIndex ? 'cw-mention-opt active' : 'cw-mention-opt'}
+                    onClick={() => insertMention(cw)}
+                  >
+                    <CoworkerAvatar
+                      coworkerId={cw.id}
+                      name={cw.name}
+                      initials={cw.avatar}
+                      color={cw.avatarColor}
+                      glyph={cw.avatarGlyph}
+                      size={20}
+                    />
+                    <span className="cw-mention-name">@{cw.name}</span>
+                  </button>
+                ))
+              )}
             </div>
           )}
           <textarea
@@ -729,7 +843,16 @@ export function RingOverlay() {
             onChange={(e) => {
               const val = e.target.value;
               setInstruction(val);
-              setMentionOpen(/(?:^|\s)@[A-Za-z0-9_-]*$/.test(val));
+              const cursor = e.target.selectionStart ?? val.length;
+              const match = extractMentionQuery(val.slice(0, cursor));
+              if (match) {
+                setMentionQuery(match.query);
+                setMentionIndex(0);
+                setMentionOpen(true);
+              } else {
+                setMentionQuery('');
+                setMentionOpen(false);
+              }
             }}
             onPaste={(e) => {
               const pasted = e.clipboardData.getData('text/plain');
@@ -741,6 +864,29 @@ export function RingOverlay() {
               if (cleanedText) setInstruction((prev) => (prev ? `${prev} ${cleanedText}` : cleanedText));
             }}
             onKeyDown={(e) => {
+              if (mentionOpen && mentionRoster.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i + 1) % mentionRoster.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i - 1 + mentionRoster.length) % mentionRoster.length);
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  if (mentionRoster[mentionIndex]) insertMention(mentionRoster[mentionIndex]);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setMentionOpen(false);
+                  setMentionQuery('');
+                  return;
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 handleSend();
@@ -749,6 +895,7 @@ export function RingOverlay() {
                 setInstruction(lastPrompt);
               } else if (e.key === 'Escape' && mentionOpen) {
                 setMentionOpen(false);
+                setMentionQuery('');
               }
             }}
             placeholder={state.thread_id ? 'Follow up… (Shift+Enter for newline)' : 'Ask Ring…'}
@@ -768,7 +915,16 @@ export function RingOverlay() {
                 type="button"
                 className="cw-tool-icon-btn"
                 aria-label="Tag coworker with @"
-                onClick={() => setMentionOpen((v) => !v)}
+                onClick={() =>
+                  setMentionOpen((v) => {
+                    const next = !v;
+                    if (next) {
+                      setMentionQuery('');
+                      setMentionIndex(0);
+                    }
+                    return next;
+                  })
+                }
               >
                 <AtSignIcon size={14} />
               </button>

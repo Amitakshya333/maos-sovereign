@@ -2273,6 +2273,12 @@
   overflow-y: auto;
 }
 
+.cw-mention-empty {
+  padding: var(--space-8) var(--space-12);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
 .cw-mention-opt {
   display: flex;
   align-items: center;

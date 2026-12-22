@@ -721,10 +721,21 @@ export const NotchWindow: React.FC = () => {
     };
   }, [hubOpen, notchPrefs.showClipboardChip, coworkerNameMap]);
 
+  // Derive stable active-run identity so step_started updates never tear down & reopen SSE.
+  const activeRunMeta = useMemo(() => {
+    const active = runs.find((r) => r.status === 'running' || r.status === 'waiting_approval');
+    return active
+      ? { run_id: active.run_id, bot_id: active.bot_id, created_at: active.created_at }
+      : null;
+  }, [runs]);
+  const activeRunId = activeRunMeta?.run_id ?? null;
+  const activeRunBotId = activeRunMeta?.bot_id ?? null;
+  const activeRunCreatedAt = activeRunMeta?.created_at ?? null;
+
   // SSE subscribe for the active run; handles steps, streaming token tail, approvals, and edge glow.
   useEffect(() => {
-    const active = runs.find((r) => r.status === 'running' || r.status === 'waiting_approval');
-    if (!active || !tokenReady) return;
+    if (!activeRunId || !tokenReady) return;
+    const active = { run_id: activeRunId, bot_id: activeRunBotId, created_at: activeRunCreatedAt };
     let cancelled = false;
     const ctrl = new AbortController();
     sseAbortRef.current?.abort();
@@ -862,7 +873,7 @@ export const NotchWindow: React.FC = () => {
       cancelled = true;
       ctrl.abort();
     };
-  }, [runs, tokenReady, refreshPending, coworkerNameMap, notchPrefs.edgeGlow]);
+  }, [activeRunId, activeRunBotId, activeRunCreatedAt, tokenReady, refreshPending, coworkerNameMap, notchPrefs.edgeGlow]);
 
   const nextRoutine = useMemo(() => {
     const enabled = routines.filter((r) => r.enabled !== false);
@@ -904,8 +915,14 @@ export const NotchWindow: React.FC = () => {
   const effectiveMainFocused =
     forceExpandApprovalId && pending?.id === forceExpandApprovalId ? true : etiquette.mainFocused;
 
+  // Shared mapping: computed once per runs/coworkers change, not per 1s tick.
+  const notchRunsMemo = useMemo(
+    () => toNotchRuns(runs, coworkerNameMap),
+    [runs, coworkerNameMap],
+  );
+
   const resolved = useMemo(() => {
-    const notchRuns = toNotchRuns(runs, coworkerNameMap);
+    const notchRuns = notchRunsMemo;
     return resolveNotchState(
       {
         runs: notchRuns,
@@ -932,6 +949,7 @@ export const NotchWindow: React.FC = () => {
   }, [
     runs,
     coworkerNameMap,
+    notchRunsMemo,
     pending,
     dismissedId,
     lastResult,
@@ -1117,32 +1135,30 @@ export const NotchWindow: React.FC = () => {
     [busy, contacts, selectedCoworkerId, attachments],
   );
 
+  const navigateAndClose = useCallback((payload: Record<string, unknown>, focusMain = true) => {
+    void emitMainAction(payload, focusMain).finally(() => setHubOpen(false));
+  }, []);
+
   const commandDeps = useMemo<CommandItemDeps>(
     () => ({
       onSelectView: (viewId) => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'open-view', view: viewId });
+        navigateAndClose({ action: 'open-view', view: viewId });
       },
       onToggleTheme: () => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'toggle-theme' }, false);
+        navigateAndClose({ action: 'toggle-theme' }, false);
       },
       onNewThread: () => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'select-thread', threadId: '' });
+        navigateAndClose({ action: 'select-thread', threadId: '' });
       },
       onNewRoutine: () => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'new-routine' });
+        navigateAndClose({ action: 'new-routine' });
       },
       onOpenSettings: () => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'open-view', view: 'settings' });
+        navigateAndClose({ action: 'open-view', view: 'settings' });
       },
       onVerifyAudit: () => {
         void verifyAudit().catch(() => undefined);
-        setHubOpen(false);
-        void emitMainAction({ action: 'verify-audit' });
+        navigateAndClose({ action: 'verify-audit' });
       },
       onUndoLast: () => {
         void listUndo()
@@ -1154,8 +1170,7 @@ export const NotchWindow: React.FC = () => {
       },
       onRunRoutineNow: (routineId) => {
         void runRoutineNow(routineId).catch(() => undefined);
-        setHubOpen(false);
-        void emitMainAction({ action: 'open-view', view: 'routines' });
+        navigateAndClose({ action: 'open-view', view: 'routines' });
       },
       onPauseAllRoutines: () => {
         void pauseEnabledRoutinesClientSide(routines, patchRoutine).then(({ pausedIds }) => {
@@ -1176,19 +1191,16 @@ export const NotchWindow: React.FC = () => {
         void navigator.clipboard?.writeText(info).catch(() => undefined);
       },
       onSelectThread: (threadId, botId) => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'select-thread', threadId, botId });
+        navigateAndClose({ action: 'select-thread', threadId, botId });
       },
       onOpenVaultNote: (notePath) => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'open-vault-note', path: notePath });
+        navigateAndClose({ action: 'open-vault-note', path: notePath });
       },
       onOpenLibraryFile: (filePath) => {
-        setHubOpen(false);
-        void emitMainAction({ action: 'open-library-file', path: filePath });
+        navigateAndClose({ action: 'open-library-file', path: filePath });
       },
     }),
-    [routines, pausedRoutineIds],
+    [routines, pausedRoutineIds, navigateAndClose],
   );
 
   const paletteItems = useMemo<PaletteItem[]>(
@@ -1312,13 +1324,20 @@ export const NotchWindow: React.FC = () => {
     });
   }, []);
 
+  // Keep the keyboard highlight inside the list when it shrinks (cmd query).
+  useEffect(() => {
+    if (hubNavActions.length > 0 && activeIndex >= hubNavActions.length) {
+      setActiveIndex(hubNavActions.length - 1);
+    }
+  }, [hubNavActions.length, activeIndex]);
+
   const activeRun = resolved.activeRun;
   const secondaryRun = resolved.secondaryRun;
-  const badge = concurrentBadgeCount(toNotchRuns(runs, coworkerNameMap));
-  const strictEmail = isStrictEmailApproval(pending);
-  const actions = allowedNotchActions(pending);
-  const doneActions = allowedDoneActions(lastResult);
-  const streamTail = tailStreamTokens(streamText, 80);
+  const badge = useMemo(() => concurrentBadgeCount(notchRunsMemo), [notchRunsMemo]);
+  const strictEmail = useMemo(() => isStrictEmailApproval(pending), [pending]);
+  const actions = useMemo(() => allowedNotchActions(pending), [pending]);
+  const doneActions = useMemo(() => allowedDoneActions(lastResult), [lastResult]);
+  const streamTail = useMemo(() => tailStreamTokens(streamText, 80), [streamText]);
   const isStreaming = streamTail.length > 0;
   const compact = isCompactVisual(resolved.visual);
 
@@ -2232,6 +2251,7 @@ export const NotchWindow: React.FC = () => {
           <div className="island-hub" data-testid="notch-hub">
             <div className="island-hub-header">
               <div className="island-cmd-row">
+                <span className="island-cmd-glyph" aria-hidden="true">⌕</span>
                 <input
                   id="notch-handoff-input"
                   ref={cmdInputRef}
@@ -2239,18 +2259,29 @@ export const NotchWindow: React.FC = () => {
                   value={cmdQuery}
                   onChange={(e) => setCmdQuery(e.target.value)}
                   onKeyDown={onHubKeyDown}
-                  placeholder={`Jump or @${selectedCoworker.name} task…`}
+                  placeholder={
+                    selectedIntent
+                      ? `${selectedIntent} with ${selectedCoworker.name}…`
+                      : `Search or ask ${selectedCoworker.name}…`
+                  }
                   aria-label="Sovereign Hub command and handoff input"
-                  style={{
-                    background: 'transparent',
-                    color: 'var(--island-text)',
-                    border: 'none',
-                    boxShadow: 'none',
-                  }}
                 />
+                {cmdQuery && (
+                  <button
+                    type="button"
+                    className="notch-btn notch-btn-quiet island-clear-btn"
+                    onClick={() => {
+                      setCmdQuery('');
+                      cmdInputRef.current?.focus();
+                    }}
+                    aria-label="Clear search"
+                  >
+                    ×
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="notch-btn notch-btn-primary"
+                  className="notch-btn notch-btn-primary island-send-btn"
                   disabled={busy || !cmdQuery.trim()}
                   onClick={() =>
                     void launchPrompt(
@@ -2267,7 +2298,7 @@ export const NotchWindow: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  className="notch-btn notch-btn-quiet"
+                  className="notch-btn notch-btn-quiet island-esc-btn"
                   onClick={closeOverlayMenus}
                   aria-label="Close Hub (Esc)"
                 >
@@ -2275,44 +2306,68 @@ export const NotchWindow: React.FC = () => {
                 </button>
               </div>
 
-              {/* Coworker chips + INTENT_CHIPS + optional Clipboard chip (ZERO <select> dropdowns) */}
-              <div className="island-chips-row" role="group" aria-label="Coworker and intent chips">
+              {/* Row 1: Coworkers (never mixed with intents) */}
+              <div className="island-chips-row island-chips-row--coworkers" role="group" aria-label="Coworkers">
                 {contacts.slice(0, 4).map((c) => {
                   const selected = c.id === selectedCoworker.id;
                   return (
                     <button
                       key={c.id}
                       type="button"
-                      className="notch-mention-opt"
+                      className={`island-pill-chip${selected ? ' is-active' : ''}`}
                       aria-pressed={selected}
-                      onClick={() => setSelectedCoworkerId(c.id)}
-                      style={selected ? { borderColor: 'var(--island-teal)' } : undefined}
+                      onClick={() => {
+                        setSelectedCoworkerId(c.id);
+                        const existing = parseCoworkerHandoff(cmdQuery, contacts);
+                        if (existing) {
+                          setCmdQuery(
+                            existing.prompt
+                              ? `@${c.name} ${existing.prompt}`
+                              : `@${c.name} `,
+                          );
+                        }
+                        cmdInputRef.current?.focus();
+                      }}
                       data-testid={`notch-cw-chip-${c.id}`}
                     >
-                      <span className="island-avatar" style={{ marginRight: 4 }} aria-hidden="true">
+                      <span className="island-avatar island-avatar--chip" aria-hidden="true">
                         {initialsForName(c.name)}
                       </span>
-                      {c.name}
+                      <span className="island-pill-chip-label">{c.name}</span>
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Row 2: Intents + optional Clipboard chip */}
+              <div className="island-chips-row island-chips-row--intents" role="group" aria-label="Quick intents">
                 {INTENT_CHIPS.map((chip) => {
                   const active = selectedIntent === chip;
                   return (
                     <button
                       key={chip}
                       type="button"
-                      className="notch-mention-opt"
+                      className={`island-intent-chip${active ? ' is-active' : ''}`}
                       aria-pressed={active}
                       onClick={() => {
                         const next = active ? null : chip;
                         setSelectedIntent(next);
-                        if (next && cmdQuery.trim() && !cmdQuery.trim().startsWith('@')) {
-                          setCmdQuery(formatChipHandoffPrompt(selectedCoworker.name, next, cmdQuery));
+                        if (next && cmdQuery.trim()) {
+                          const existing = parseCoworkerHandoff(cmdQuery, contacts);
+                          const body = existing ? existing.prompt : cmdQuery.trim();
+                          const cleaned = body.replace(/^(Summarize|Extract|Draft|Ask):\s*/i, '');
+                          if (cleaned) {
+                            setCmdQuery(
+                              formatChipHandoffPrompt(
+                                existing ? existing.botName : selectedCoworker.name,
+                                next,
+                                cleaned,
+                              ),
+                            );
+                          }
                         }
                         cmdInputRef.current?.focus();
                       }}
-                      style={active ? { borderColor: 'var(--island-teal)' } : undefined}
                       data-testid={`notch-intent-${chip.toLowerCase()}`}
                     >
                       {chip}
@@ -2332,7 +2387,7 @@ export const NotchWindow: React.FC = () => {
                       cmdInputRef.current?.focus();
                     }}
                   >
-                    Clipboard · {clipboardInfo.totalChars} chars
+                    Clipboard · {clipboardInfo.totalChars}
                   </button>
                 )}
               </div>
@@ -2492,8 +2547,7 @@ export const NotchWindow: React.FC = () => {
                             if (s.prompt) {
                               void launchPrompt(s.prompt, selectedCoworker.id);
                             } else if (s.targetView) {
-                              setHubOpen(false);
-                              void emitMainAction({ action: 'open-view', view: s.targetView });
+                              navigateAndClose({ action: 'open-view', view: s.targetView });
                             }
                           }}
                         >
@@ -2573,8 +2627,7 @@ export const NotchWindow: React.FC = () => {
                         className="island-hub-item"
                         onMouseEnter={() => setActiveIndex(hubIdx)}
                         onClick={() => {
-                          setHubOpen(false);
-                          void emitMainAction({
+                          navigateAndClose({
                             action: 'select-thread',
                             threadId: rec.threadId,
                             botId: rec.botId,

@@ -45,9 +45,12 @@ import {
   buildSuggestionChips,
   cleanThreadTitle,
   displayNameForFilePath,
+  extractMentionQuery,
   extractPathsFromText,
+  filterMentionRoster,
   formatDateSeparator,
   formatRelativeTime,
+  parseDiveMentionTask,
   plainProgressText,
   plainToolLabel,
   type CoworkerProfile,
@@ -421,6 +424,7 @@ export function RingWorkspaceView() {
   const [attachPathInput, setAttachPathInput] = useState('');
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionQuery, setMentionQuery] = useState('');
 
   // D3 Timing states (400ms delay, 750ms activity row, rotating calm lines, 5s timer, 3s bottom anchor)
   const [runStartMs, setRunStartMs] = useState<number | null>(null);
@@ -527,6 +531,11 @@ export function RingWorkspaceView() {
   const activeCoworker = useMemo(
     () => roster.find((c) => c.id === activeCoworkerId) ?? roster[0],
     [activeCoworkerId, roster],
+  );
+
+  const mentionRoster = useMemo(
+    () => filterMentionRoster(roster, mentionQuery),
+    [roster, mentionQuery],
   );
 
   // D3 ticker while run active (elapsed display); scroll following is handled
@@ -1246,6 +1255,18 @@ export function RingWorkspaceView() {
     const trimmed = promptText.trim();
     if (!trimmed && extraAttachments.length === 0) return;
 
+    const diveTask = parseDiveMentionTask(trimmed);
+    if (diveTask !== null) {
+      window.dispatchEvent(new CustomEvent('maos:dive:open-task', { detail: { task: diveTask } }));
+      setInstruction('');
+      setAttachments([]);
+      setMentionOpen(false);
+      setMentionQuery('');
+      setEditPromptNote(null);
+      setLiveStatusAnnouncement('Opened Dive with your request.');
+      return;
+    }
+
     if (active) {
       setQueuedPrompt({ text: trimmed, attachments: extraAttachments });
       setLiveStatusAnnouncement(`Queued message for ${activeCoworker.name}.`);
@@ -1291,10 +1312,13 @@ export function RingWorkspaceView() {
     setInstruction(val);
     const cursor = inputRef.current?.selectionStart ?? val.length;
     const beforeCursor = val.slice(0, cursor);
-    if (/(?:^|\s)@[A-Za-z0-9_-]*$/.test(beforeCursor)) {
+    const match = extractMentionQuery(beforeCursor);
+    if (match) {
+      setMentionQuery(match.query);
       setMentionOpen(true);
       setMentionIndex(0);
     } else {
+      setMentionQuery('');
       setMentionOpen(false);
     }
   };
@@ -1312,18 +1336,28 @@ export function RingWorkspaceView() {
     const cursor = inputRef.current?.selectionStart ?? val.length;
     const before = val.slice(0, cursor);
     const after = val.slice(cursor);
-    const match = /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(before);
+    const match = extractMentionQuery(before);
     let nextVal: string;
+    let nextCursor: number;
     if (match) {
-      const startIdx = before.length - match[0].length + (match[0].startsWith(' ') ? 1 : 0);
-      nextVal = `${before.slice(0, startIdx)}${token}${after}`;
+      nextVal = `${before.slice(0, match.startIdx)}${token}${after}`;
+      nextCursor = match.startIdx + token.length;
     } else {
       const needsSpace = before.length > 0 && !/\s$/.test(before);
-      nextVal = `${before}${needsSpace ? ' ' : ''}${token}${after}`;
+      const prefix = `${before}${needsSpace ? ' ' : ''}${token}`;
+      nextVal = `${prefix}${after}`;
+      nextCursor = prefix.length;
     }
     setInstruction(nextVal);
     setMentionOpen(false);
-    setTimeout(() => inputRef.current?.focus(), 0);
+    setMentionQuery('');
+    setTimeout(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    }, 0);
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -2897,27 +2931,31 @@ export function RingWorkspaceView() {
 
           {mentionOpen && (
             <div className="cw-mention-popover" role="listbox" aria-label="Mention coworker">
-              {roster.map((cw, idx) => (
-                <button
-                  key={cw.id}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === mentionIndex}
-                  className={idx === mentionIndex ? 'cw-mention-opt active' : 'cw-mention-opt'}
-                  onClick={() => insertMention(cw)}
-                >
-                  <CoworkerAvatar
-                    coworkerId={cw.id}
-                    name={cw.name}
-                    initials={cw.avatar}
-                    color={cw.avatarColor}
-                    glyph={cw.avatarGlyph}
-                    size={20}
-                  />
-                  <span className="cw-mention-name">@{cw.name}</span>
-                  <span className="cw-mention-role">{cw.role}</span>
-                </button>
-              ))}
+              {mentionRoster.length === 0 ? (
+                <div className="cw-mention-empty">No matching coworker</div>
+              ) : (
+                mentionRoster.map((cw, idx) => (
+                  <button
+                    key={cw.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === mentionIndex}
+                    className={idx === mentionIndex ? 'cw-mention-opt active' : 'cw-mention-opt'}
+                    onClick={() => insertMention(cw)}
+                  >
+                    <CoworkerAvatar
+                      coworkerId={cw.id}
+                      name={cw.name}
+                      initials={cw.avatar}
+                      color={cw.avatarColor}
+                      glyph={cw.avatarGlyph}
+                      size={20}
+                    />
+                    <span className="cw-mention-name">@{cw.name}</span>
+                    <span className="cw-mention-role">{cw.role}</span>
+                  </button>
+                ))
+              )}
             </div>
           )}
 
@@ -3010,7 +3048,14 @@ export function RingWorkspaceView() {
               title="Tag coworker with @"
               aria-expanded={mentionOpen}
               onClick={() => {
-                setMentionOpen((v) => !v);
+                setMentionOpen((v) => {
+                  const next = !v;
+                  if (next) {
+                    setMentionQuery('');
+                    setMentionIndex(0);
+                  }
+                  return next;
+                });
                 setAttachOpen(false);
               }}
             >
@@ -3024,27 +3069,33 @@ export function RingWorkspaceView() {
               onChange={(e) => handleComposerChange(e.target.value)}
               onPaste={handlePaste}
               onKeyDown={(e) => {
-                if (mentionOpen) {
+                if (mentionOpen && mentionRoster.length > 0) {
                   if (e.key === 'ArrowDown') {
                     e.preventDefault();
-                    setMentionIndex((i) => (i + 1) % roster.length);
+                    setMentionIndex((i) => (i + 1) % mentionRoster.length);
                     return;
                   }
                   if (e.key === 'ArrowUp') {
                     e.preventDefault();
-                    setMentionIndex((i) => (i - 1 + roster.length) % roster.length);
+                    setMentionIndex((i) => (i - 1 + mentionRoster.length) % mentionRoster.length);
                     return;
                   }
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' || e.key === 'Tab') {
                     e.preventDefault();
-                    if (roster[mentionIndex]) insertMention(roster[mentionIndex]);
+                    if (mentionRoster[mentionIndex]) insertMention(mentionRoster[mentionIndex]);
                     return;
                   }
                   if (e.key === 'Escape') {
                     e.preventDefault();
                     setMentionOpen(false);
+                    setMentionQuery('');
                     return;
                   }
+                } else if (mentionOpen && e.key === 'Escape') {
+                  e.preventDefault();
+                  setMentionOpen(false);
+                  setMentionQuery('');
+                  return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();

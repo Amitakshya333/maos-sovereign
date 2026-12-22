@@ -209,6 +209,42 @@ fn resolve_against_config_dir(config_path: &Path, raw_dir: PathBuf) -> PathBuf {
     }
 }
 
+fn parse_voice_hotkey_from_toml(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut in_voice = false;
+    for line in content.lines() {
+        let cleaned = strip_toml_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.starts_with('[') && cleaned.ends_with(']') {
+            in_voice = !cleaned.starts_with("[[") && cleaned[1..cleaned.len() - 1].trim() == "voice";
+            continue;
+        }
+        if !in_voice {
+            continue;
+        }
+        if let Some((key, rhs)) = cleaned.split_once('=') {
+            if key.trim() == "hotkey" {
+                if let Some(val) = parse_toml_string_value(rhs) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn voice_hotkey_string() -> String {
+    find_canonical_config()
+        .as_deref()
+        .and_then(parse_voice_hotkey_from_toml)
+        .unwrap_or_else(|| DEFAULT_DIVE_HOTKEY.to_owned())
+}
+
 fn parse_data_dir_from_toml(path: &Path) -> Option<PathBuf> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
@@ -566,6 +602,7 @@ fn spawn_daemon_if_needed(addr: &str) -> (Option<Child>, Option<String>) {
 
     for bin in bins {
         let mut cmd = build_daemon_command(&bin, &daemon_args);
+        cmd.env("MAOS_DESKTOP_PID", std::process::id().to_string());
         if let Ok(mut child) = cmd.spawn() {
             let (url_tx, url_rx) = mpsc::channel::<String>();
             if let Some(stdout) = child.stdout.take() {
@@ -644,8 +681,8 @@ const NOTCH_DEFAULT_CORNER_RADIUS: f64 = 16.0;
 const NOTCH_TOP_MARGIN: f64 = 8.0;
 const NOTCH_FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_COMPOSER_HOTKEY: &str = "Ctrl+Alt+Space";
-/// Dive hold-to-talk (CONTRACTS [voice].hotkey default; config wiring in DV-06).
-const DEFAULT_DIVE_HOTKEY: &str = "Ctrl+Alt+M";
+/// Dive hold-to-talk (CONTRACTS [voice].hotkey default; overridden by [voice].hotkey in sovereign.toml).
+const DEFAULT_DIVE_HOTKEY: &str = "Ctrl+Shift+S";
 const COMPOSER_HOTKEY_ENV: &str = "MAOS_NOTCH_HOTKEY";
 const COMPOSER_HOTKEY_ALT_ENV: &str = "MAOS_COMPOSER_HOTKEY";
 
@@ -1299,8 +1336,23 @@ fn toggle_ring(app: &tauri::AppHandle) {
 
 fn focus_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+/// Pick the single webview window that should receive `dive-voice-hotkey`.
+/// Never emits to both windows at once (which would trigger 409 voice_capture_active).
+fn pick_dive_hotkey_target(
+    ring_visible: bool,
+    ring_focused: bool,
+    main_focused: bool,
+) -> &'static str {
+    if ring_visible && (ring_focused || !main_focused) {
+        RING_WINDOW_LABEL
+    } else {
+        "main"
     }
 }
 
@@ -2567,6 +2619,7 @@ fn notch_open_main(app: tauri::AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window is unavailable".to_owned())?;
+    let _ = window.unminimize();
     window
         .show()
         .map_err(|e| format!("show main window: {e}"))?;
@@ -2666,7 +2719,26 @@ fn main() {
                                     ShortcutState::Pressed => "pressed",
                                     ShortcutState::Released => "released",
                                 };
-                                if let Some(w) = app.get_webview_window("main") {
+                                let ring_win = app.get_webview_window(RING_WINDOW_LABEL);
+                                let main_win = app.get_webview_window("main");
+                                let ring_visible = ring_win
+                                    .as_ref()
+                                    .and_then(|w| w.is_visible().ok())
+                                    .unwrap_or(false);
+                                let ring_focused = ring_win
+                                    .as_ref()
+                                    .and_then(|w| w.is_focused().ok())
+                                    .unwrap_or(false);
+                                let main_focused = main_win
+                                    .as_ref()
+                                    .and_then(|w| w.is_focused().ok())
+                                    .unwrap_or(false);
+                                let target_label = pick_dive_hotkey_target(
+                                    ring_visible,
+                                    ring_focused,
+                                    main_focused,
+                                );
+                                if let Some(w) = app.get_webview_window(target_label) {
                                     let _ = w.emit("dive-voice-hotkey", payload);
                                 }
                                 return;
@@ -2789,9 +2861,10 @@ fn main() {
                             &composer_hotkey_string(&ring.composer_hotkey),
                             ring_shortcut,
                         );
+                        let dive_hotkey = voice_hotkey_string();
                         let dive_shortcut = register_dive_hotkey(
                             app.app_handle(),
-                            DEFAULT_DIVE_HOTKEY,
+                            &dive_hotkey,
                             ring_shortcut,
                             composer_shortcut,
                         );
@@ -3927,6 +4000,32 @@ mod tests {
                 "notch.json must grant {perm}"
             );
         }
+    }
+
+    #[test]
+    fn dive_hotkey_routes_to_ring_overlay_when_visible_and_never_both() {
+        assert_eq!(pick_dive_hotkey_target(true, true, false), RING_WINDOW_LABEL);
+        assert_eq!(pick_dive_hotkey_target(true, false, false), RING_WINDOW_LABEL);
+        assert_eq!(pick_dive_hotkey_target(true, false, true), "main");
+        assert_eq!(pick_dive_hotkey_target(false, false, true), "main");
+        assert_eq!(pick_dive_hotkey_target(false, false, false), "main");
+    }
+
+    #[test]
+    fn voice_hotkey_reads_toml_and_defaults_to_ctrl_shift_s() {
+        assert_eq!(DEFAULT_DIVE_HOTKEY, "Ctrl+Shift+S");
+        let dir = std::env::temp_dir().join(format!("maos_voice_hotkey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("sovereign.toml");
+        std::fs::write(&cfg, "[ring]\nhotkey = \"Ctrl+Shift+Space\"\n").unwrap();
+        assert_eq!(parse_voice_hotkey_from_toml(&cfg), None);
+        std::fs::write(&cfg, "[voice]\nhotkey = \"Ctrl+Alt+V\" # custom\n").unwrap();
+        assert_eq!(
+            parse_voice_hotkey_from_toml(&cfg).as_deref(),
+            Some("Ctrl+Alt+V")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

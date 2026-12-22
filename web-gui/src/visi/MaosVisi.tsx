@@ -235,6 +235,19 @@ export function MaosVisi({
 }: MaosVisiProps) {
   installVisibilityPause();
 
+  // Live WebGL must not spin rAF while the document is hidden (minimized /
+  // backgrounded window). Track visibility; hidden forces keepAlive off.
+  const [docVisible, setDocVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden,
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisibility = () => setDocVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    onVisibility();
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
   const savedLook = useVisiLook(coworkerId ?? 'lead');
   const effectiveLook = useMemo(() => {
     const base = coworkerId
@@ -492,7 +505,7 @@ export function MaosVisi({
   }
 
   const { Visi } = mod;
-  const keepAlive = !rx.still && (effectiveLook.reaction === 'lively' || freeLife);
+  const keepAlive = docVisible && !rx.still && (effectiveLook.reaction === 'lively' || freeLife);
   return (
     <span
       className={`maos-visi ${interactive ? 'maos-visi-interactive' : ''} ${className}`.trim()}

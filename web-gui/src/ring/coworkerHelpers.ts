@@ -473,3 +473,58 @@ export function buildPlainActivitySteps(state: RingViewState): {
   const durationSecs = state.done ? Math.max(1, Math.round(state.done.duration_ms / 1000)) : 1;
   return { durationSecs, steps };
 }
+
+export interface MentionMatch {
+  query: string;
+  startIdx: number;
+}
+
+/**
+ * Find an active `@query` mention token immediately before the cursor
+ * (ignoring email addresses like `alice@plant.local`).
+ */
+export function extractMentionQuery(beforeCursor: string): MentionMatch | null {
+  const m = /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(beforeCursor);
+  if (!m) return null;
+  const leadingSpace = m[0].startsWith('@') ? 0 : 1;
+  return {
+    query: m[1] ?? '',
+    startIdx: beforeCursor.length - m[0].length + leadingSpace,
+  };
+}
+
+/**
+ * Filter coworkers for the `@` mention menu by prefix or substring (case-insensitive).
+ * Prefix matches sort ahead of substring matches while keeping roster order within each tier.
+ */
+export function filterMentionRoster(
+  roster: CoworkerProfile[],
+  query: string,
+): CoworkerProfile[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return roster;
+  const prefixes: CoworkerProfile[] = [];
+  const substrings: CoworkerProfile[] = [];
+  for (const cw of roster) {
+    const name = cw.name.toLowerCase();
+    const id = cw.id.toLowerCase();
+    if (name.startsWith(needle) || id.startsWith(needle)) {
+      prefixes.push(cw);
+    } else if (name.includes(needle) || id.includes(needle)) {
+      substrings.push(cw);
+    }
+  }
+  return [...prefixes, ...substrings];
+}
+
+/**
+ * Extract the task body when a prompt explicitly targets `@Dive`
+ * (so `@Dive ...` routes to the Dive panel instead of Ring chat).
+ */
+export function parseDiveMentionTask(prompt: string): string | null {
+  const trimmed = prompt.trim();
+  if (!trimmed) return null;
+  const m = /^(?:(?:please|hey|hi|ask|tell)\s+)?@dive\b[\s,:-]*(?:to\s+)?(.*)$/i.exec(trimmed);
+  if (!m) return null;
+  return (m[1] ?? '').trim();
+}
