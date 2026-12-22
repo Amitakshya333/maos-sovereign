@@ -25,10 +25,15 @@ use sovereign_llm::config::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(windows)]
+use std::io::Write;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as TokioMutex, Notify};
@@ -115,8 +120,6 @@ struct PtySlot {
 
 #[cfg(not(windows))]
 struct PtySlot {
-    pty_id: String,
-    shell: String,
     exited: AtomicBool,
 }
 
@@ -394,14 +397,6 @@ fn kill_process_tree(pid: u32) {
     let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-#[cfg(unix)]
-fn kill_process_tree(pid: u32) {
-    let _ = Command::new("kill").args(["-TERM", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-}
-
-#[cfg(not(any(windows, unix)))]
-fn kill_process_tree(_pid: u32) {}
-
 fn kill_pty_slot(slot: &Arc<PtySlot>) {
     slot.exited.store(true, Ordering::SeqCst);
     #[cfg(windows)]
@@ -428,6 +423,7 @@ fn kill_pty_slot(slot: &Arc<PtySlot>) {
     }
 }
 
+#[cfg(windows)]
 fn probe_in_path(exe: &str) -> bool {
     if let Some(paths) = std::env::var_os("PATH") {
         for p in std::env::split_paths(&paths) {
@@ -449,15 +445,7 @@ fn resolve_pty_shell() -> String {
     }
 }
 
-#[cfg(not(windows))]
-fn resolve_pty_shell() -> String {
-    if probe_in_path("bash") {
-        "bash".to_owned()
-    } else {
-        "sh".to_owned()
-    }
-}
-
+#[cfg(windows)]
 const PTY_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "SystemRoot",
