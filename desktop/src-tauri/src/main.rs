@@ -1976,6 +1976,7 @@ fn apply_notch_backdrop(window: &tauri::WebviewWindow) -> serde_json::Value {
 
     let transparency_enabled = win_platform::is_transparency_enabled();
     let acrylic_opt_in = notch_acrylic_opt_in();
+    #[cfg(windows)]
     let mode = window
         .hwnd()
         .ok()
@@ -1987,6 +1988,11 @@ fn apply_notch_backdrop(window: &tauri::WebviewWindow) -> serde_json::Value {
             )
         })
         .unwrap_or(win_platform::NotchBackdropMode::Solid);
+    #[cfg(not(windows))]
+    let mode = {
+        let _ = (transparency_enabled, acrylic_opt_in);
+        win_platform::NotchBackdropMode::Solid
+    };
 
     let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
     // Keep WebView2 transparent; the page paints the solid fallback inside SetWindowRgn.

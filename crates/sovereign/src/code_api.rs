@@ -26,7 +26,6 @@ use sovereign_llm::config::{
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::Read;
-#[cfg(windows)]
 use std::io::Write;
 #[cfg(windows)]
 use std::process::{Command, Stdio};
