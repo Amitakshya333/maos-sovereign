@@ -1,7 +1,7 @@
 use crate::client::{CompletionOptions, CompletionResponse, StreamChunk};
 use crate::config::{ModelEntry, ModelRegistry, DEFAULT_CODE_CONTEXT_WINDOW};
 use crate::supervisor::LlmBackend;
-use crate::vram::{can_hold_dual_models, VramProbe};
+use crate::vram::VramProbe;
 use serde::{Deserialize, Serialize};
 use sovereign_types::{ChatMessage, ModelRole, Result, SovereignError};
 use std::cmp::Ordering;
@@ -365,42 +365,67 @@ async fn sync_resident_info(
     }
 }
 
-async fn resolve_job_model_entry(
-    registry: &ModelRegistry,
-    vram_probe: Option<&dyn VramProbe>,
-    code_context_window: u32,
-    resident_model: Option<&str>,
-    resident_role: Option<ModelRole>,
-    job: &QueuedJob,
-) -> Result<ModelEntry> {
+fn resolve_job_model_entry(registry: &ModelRegistry, job: &QueuedJob) -> Result<ModelEntry> {
     if let Some(id) = job.model_id.as_deref() {
         return registry.resolve_by_id(id).cloned();
     }
-    if job.role == ModelRole::Vision {
-        return registry.resolve(ModelRole::Vision).cloned();
+    // Always honor the requested `ModelRole`: never silently hijack `Reasoning`
+    // requests onto a resident `Code` model (only explicit `model_id` picks Coder).
+    registry.resolve(job.role).cloned()
+}
+
+fn job_target_model_id<'a>(registry: &'a ModelRegistry, job: &'a QueuedJob) -> Option<&'a str> {
+    if let Some(id) = job.model_id.as_deref() {
+        return Some(id);
     }
-    if let Some(probe) = vram_probe {
-        if let (Some(reasoning), Some(code)) = (registry.reasoning.as_ref(), registry.code.as_ref())
-        {
-            if reasoning.id != code.id {
-                let snap = probe.snapshot().await;
-                let one_text_resident =
-                    resident_model.is_some_and(|id| id == reasoning.id || id == code.id);
-                if !can_hold_dual_models(snap, reasoning, code, code_context_window, one_text_resident)
-                {
-                    if matches!(resident_role, Some(ModelRole::Reasoning | ModelRole::Code)) {
-                        if let Some(res_id) = resident_model {
-                            if let Ok(entry) = registry.resolve_by_id(res_id) {
-                                return Ok(entry.clone());
-                            }
-                        }
-                    }
-                    return Ok(reasoning.clone());
-                }
-            }
+    registry.resolve(job.role).ok().map(|e| e.id.as_str())
+}
+
+/// Pop the next live queued job while keeping strict priority preemption
+/// (`Interactive > Ingest > Background`). Among equal-priority jobs, prefer
+/// ones targeting the currently resident `model_id` (FIFO within each group)
+/// to avoid ~6.3 s ping-pong model swaps.
+fn pop_next_job(
+    heap: &mut BinaryHeap<QueuedJob>,
+    registry: &ModelRegistry,
+    resident_model: Option<&str>,
+) -> Option<QueuedJob> {
+    let mut live: Vec<QueuedJob> = Vec::with_capacity(heap.len());
+    while let Some(job) = heap.pop() {
+        if !job.reply.is_closed() {
+            live.push(job);
         }
     }
-    registry.resolve(job.role).cloned()
+    if live.is_empty() {
+        return None;
+    }
+
+    let max_priority = live.iter().map(|j| j.priority).max()?;
+    let pick_idx = if let Some(res_id) = resident_model {
+        live.iter()
+            .enumerate()
+            .filter(|(_, j)| {
+                j.priority == max_priority && job_target_model_id(registry, j) == Some(res_id)
+            })
+            .min_by_key(|(_, j)| j.seq)
+            .map(|(idx, _)| idx)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        live.iter()
+            .enumerate()
+            .filter(|(_, j)| j.priority == max_priority)
+            .min_by_key(|(_, j)| j.seq)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    });
+
+    let picked = live.swap_remove(pick_idx);
+    for remaining in live {
+        heap.push(remaining);
+    }
+    Some(picked)
 }
 
 async fn run_worker_loop(
@@ -408,21 +433,16 @@ async fn run_worker_loop(
     backend: Arc<dyn LlmBackend>,
     state: Arc<StdMutex<QueueState>>,
     notify: Arc<Notify>,
-    code_context_window: u32,
-    vram_probe: Option<Arc<dyn VramProbe>>,
+    _code_context_window: u32,
+    _vram_probe: Option<Arc<dyn VramProbe>>,
 ) {
     loop {
         let next_job = {
             let Ok(mut guard) = state.lock() else {
                 break;
             };
-            let mut picked = None;
-            while let Some(job) = guard.heap.pop() {
-                if !job.reply.is_closed() {
-                    picked = Some(job);
-                    break;
-                }
-            }
+            let resident = guard.resident_model.clone();
+            let picked = pop_next_job(&mut guard.heap, &registry, resident.as_deref());
             if picked.is_some() {
                 guard.active = true;
                 picked
@@ -438,19 +458,7 @@ async fn run_worker_loop(
             continue;
         };
 
-        let (resident_model, resident_role) = state
-            .lock()
-            .map(|g| (g.resident_model.clone(), g.resident_role))
-            .unwrap_or((None, None));
-        let resolved = resolve_job_model_entry(
-            &registry,
-            vram_probe.as_deref(),
-            code_context_window,
-            resident_model.as_deref(),
-            resident_role,
-            &job,
-        )
-        .await;
+        let resolved = resolve_job_model_entry(&registry, &job);
         let result = match resolved {
             Ok(entry) => {
                 if let Ok(mut guard) = state.lock() {
@@ -507,5 +515,97 @@ async fn run_worker_loop(
         guard.resident_model = None;
         guard.resident_role = None;
         guard.active = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_registry() -> ModelRegistry {
+        let entry = |id: &str, role: ModelRole| ModelEntry {
+            id: id.to_owned(),
+            role,
+            model_path: PathBuf::from(format!("models/{id}.gguf")),
+            sha256: None,
+            size_bytes: None,
+            mmproj_path: None,
+            mmproj_sha256: None,
+            mmproj_size_bytes: None,
+            supports_thinking: false,
+        };
+        ModelRegistry {
+            reasoning: Some(entry("qwen2.5-7b-instruct", ModelRole::Reasoning)),
+            code: Some(entry("qwen2.5-coder-7b", ModelRole::Code)),
+            vision: Some(entry("qwen2.5-vl-7b", ModelRole::Vision)),
+            extra: Vec::new(),
+        }
+    }
+
+    fn make_job(
+        priority: JobPriority,
+        seq: u64,
+        role: ModelRole,
+        model_id: Option<&str>,
+    ) -> (QueuedJob, oneshot::Receiver<Result<CompletionResponse>>) {
+        let (tx, rx) = oneshot::channel();
+        let job = QueuedJob {
+            priority,
+            seq,
+            role,
+            model_id: model_id.map(str::to_owned),
+            load_only: false,
+            messages: Vec::new(),
+            opts: CompletionOptions::default(),
+            stream_tx: None,
+            reply: tx,
+        };
+        (job, rx)
+    }
+
+    #[test]
+    fn reasoning_not_hijacked_by_resident_coder_and_explicit_override_works() {
+        let reg = test_registry();
+        let (reason_job, _rx1) = make_job(JobPriority::Interactive, 0, ModelRole::Reasoning, None);
+        let picked = resolve_job_model_entry(&reg, &reason_job).expect("resolve reasoning");
+        assert_eq!(picked.id, "qwen2.5-7b-instruct");
+
+        let (override_job, _rx2) = make_job(
+            JobPriority::Interactive,
+            1,
+            ModelRole::Reasoning,
+            Some("qwen2.5-coder-7b"),
+        );
+        let explicit = resolve_job_model_entry(&reg, &override_job).expect("resolve override");
+        assert_eq!(explicit.id, "qwen2.5-coder-7b");
+    }
+
+    #[test]
+    fn resident_matching_same_priority_jobs_coalesce_and_interactive_preempts() {
+        let reg = test_registry();
+        let mut heap = BinaryHeap::new();
+        let (bg_swap, _r0) = make_job(JobPriority::Background, 0, ModelRole::Vision, None);
+        let (bg_res_1, _r1) = make_job(JobPriority::Background, 1, ModelRole::Reasoning, None);
+        let (bg_res_2, _r2) = make_job(JobPriority::Background, 2, ModelRole::Reasoning, None);
+        heap.push(bg_swap);
+        heap.push(bg_res_1);
+        heap.push(bg_res_2);
+
+        // Resident Reasoning coalesces ahead of older Vision job at same priority, FIFO within group.
+        let p1 = pop_next_job(&mut heap, &reg, Some("qwen2.5-7b-instruct")).unwrap();
+        assert_eq!(p1.seq, 1);
+        let p2 = pop_next_job(&mut heap, &reg, Some("qwen2.5-7b-instruct")).unwrap();
+        assert_eq!(p2.seq, 2);
+
+        // Interactive swap job ALWAYS preempts remaining Background resident job.
+        let (bg_res_3, _r3) = make_job(JobPriority::Background, 3, ModelRole::Reasoning, None);
+        let (int_swap, _r4) = make_job(JobPriority::Interactive, 4, ModelRole::Vision, None);
+        heap.push(bg_res_3);
+        heap.push(int_swap);
+
+        let p3 = pop_next_job(&mut heap, &reg, Some("qwen2.5-7b-instruct")).unwrap();
+        assert_eq!(p3.seq, 4);
+        assert_eq!(p3.priority, JobPriority::Interactive);
     }
 }

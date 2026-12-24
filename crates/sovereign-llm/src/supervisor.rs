@@ -14,6 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
+/// Maximum context window passed to `llama-server` for `ModelRole::Vision`.
+/// Dive frames + prompts fit comfortably inside 4096 tokens while cutting KV VRAM
+/// so Qwen2.5-VL-7B + mmproj stays under the 7.4 GiB cap on 8 GB GPUs.
+pub const VISION_MAX_CONTEXT_WINDOW: u32 = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentModelInfo {
     pub model_id: String,
@@ -154,10 +159,10 @@ impl LlamaServerSupervisor {
 
     /// Build exact §3 CLI flags for `llama-server`.
     pub fn build_llama_args(&self, model: &ModelEntry, port: u16) -> Vec<String> {
-        let context_window = if model.role == ModelRole::Code {
-            self.config.code_context_window
-        } else {
-            self.config.context_size
+        let context_window = match model.role {
+            ModelRole::Code => self.config.code_context_window,
+            ModelRole::Vision => self.config.context_size.min(VISION_MAX_CONTEXT_WINDOW),
+            ModelRole::Reasoning => self.config.context_size,
         };
         let mut args = vec![
             "--host".to_owned(),
@@ -171,6 +176,12 @@ impl LlamaServerSupervisor {
             self.config.parallel_slots.to_string(),
             "-ngl".to_owned(),
             self.config.gpu_layers.to_string(),
+            "-fa".to_owned(),
+            "on".to_owned(),
+            "-ctk".to_owned(),
+            "q8_0".to_owned(),
+            "-ctv".to_owned(),
+            "q8_0".to_owned(),
             "-c".to_owned(),
             context_window.to_string(),
             "-m".to_owned(),
@@ -446,4 +457,76 @@ fn read_log_tail(log_path: &Path) -> String {
     };
     let lines: Vec<&str> = text.lines().rev().take(8).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ModelRegistry;
+
+    fn test_entry(id: &str, role: ModelRole, has_mmproj: bool) -> ModelEntry {
+        ModelEntry {
+            id: id.to_owned(),
+            role,
+            model_path: PathBuf::from(format!("models/{id}.gguf")),
+            sha256: None,
+            size_bytes: None,
+            mmproj_path: has_mmproj.then(|| PathBuf::from("models/mmproj.gguf")),
+            mmproj_sha256: None,
+            mmproj_size_bytes: None,
+            supports_thinking: false,
+        }
+    }
+
+    fn test_config(context_size: u32, code_context_window: u32) -> LlmRuntimeConfig {
+        LlmRuntimeConfig {
+            data_dir: PathBuf::from("target/test-data"),
+            llama_server_bin: None,
+            llama_server_sha256: None,
+            context_size,
+            code_context_window,
+            parallel_slots: 1,
+            gpu_layers: 99,
+            vlm_image_min_tokens: 256,
+            cache_prompt: true,
+            draft_model_path: None,
+            startup_timeout_ms: 5000,
+            registry: ModelRegistry {
+                reasoning: Some(test_entry("qwen2.5-7b-instruct", ModelRole::Reasoning, false)),
+                code: Some(test_entry("qwen2.5-coder-7b", ModelRole::Code, false)),
+                vision: Some(test_entry("qwen2.5-vl-7b", ModelRole::Vision, true)),
+                extra: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn build_llama_args_enables_flash_attn_kv_quant_and_caps_vision_ctx() {
+        let sup = LlamaServerSupervisor::new(test_config(8192, 16384));
+
+        let vl = sup.config().registry.vision.as_ref().unwrap();
+        let vl_args = sup.build_llama_args(vl, 18080);
+        assert!(vl_args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(vl_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(vl_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+        assert!(vl_args.windows(2).any(|w| w == ["-c", "4096"]));
+        assert!(vl_args.windows(2).any(|w| w == ["--image-min-tokens", "256"]));
+
+        // Reasoning and Code keep their configured context windows.
+        let r_args = sup.build_llama_args(sup.config().registry.reasoning.as_ref().unwrap(), 18081);
+        assert!(r_args.windows(2).any(|w| w == ["-c", "8192"]));
+        assert!(r_args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(r_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(r_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+
+        let c_args = sup.build_llama_args(sup.config().registry.code.as_ref().unwrap(), 18082);
+        assert!(c_args.windows(2).any(|w| w == ["-c", "16384"]));
+        assert!(c_args.windows(2).any(|w| w == ["-fa", "on"]));
+
+        // Vision never exceeds `config.context_size` when configured smaller than 4096.
+        let small_sup = LlamaServerSupervisor::new(test_config(2048, 8192));
+        let small_vl_args =
+            small_sup.build_llama_args(small_sup.config().registry.vision.as_ref().unwrap(), 18083);
+        assert!(small_vl_args.windows(2).any(|w| w == ["-c", "2048"]));
+    }
 }

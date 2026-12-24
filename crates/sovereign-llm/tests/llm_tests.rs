@@ -270,7 +270,10 @@ fn llama_args_support_paths_with_spaces_and_vlm_flags() {
     assert!(args.iter().any(|a| a == "--jinja"));
     assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
     assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
-    assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
+    assert!(args.windows(2).any(|w| w == ["-c", "4096"]));
+    assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
+    assert!(args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+    assert!(args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
     assert!(args.windows(2).any(|w| w == ["--image-min-tokens", "1024"]));
     assert!(args.iter().any(|a| a.contains("models dir")));
 
@@ -1823,7 +1826,7 @@ async fn s1_vram_aware_coordinator_shares_single_model_on_8gb_and_logs_swaps_wit
         .unwrap();
 
     assert_eq!(r1.model, "qwen2.5-7b-instruct");
-    assert_eq!(c1.model, "qwen2.5-7b-instruct", "8 GB VRAM must share one model for Ring and Code");
+    assert_eq!(c1.model, "qwen2.5-coder-7b", "ModelRole::Code must resolve to its requested model");
     assert_eq!(r2.model, "qwen2.5-7b-instruct");
     assert_eq!(
         backend
@@ -1833,12 +1836,12 @@ async fn s1_vram_aware_coordinator_shares_single_model_on_8gb_and_logs_swaps_wit
             .iter()
             .filter(|e| e.starts_with("stop:"))
             .count(),
-        0,
-        "Ring + Code on 8 GB must perform 0 swaps: {:?}",
+        2,
+        "Reasoning -> Code -> Reasoning performs 2 explicit swaps with no silent role hijack: {:?}",
         backend.events.lock().unwrap()
     );
 
-    // Explicit model swap logs `previous -> next` with caller, and subsequent Auto Ring stays on it.
+    // Explicit model swap logs `previous -> next` with caller, and subsequent Auto Ring returns to Reasoning.
     let tmp = TempDirGuard::new("s1_load");
     let mut reg_disk = reg;
     let coder_path = tmp.path().join("qwen2.5-coder-7b.gguf");
@@ -1865,8 +1868,8 @@ async fn s1_vram_aware_coordinator_shares_single_model_on_8gb_and_logs_swaps_wit
         .await
         .unwrap();
     assert_eq!(
-        after_load.model, "qwen2.5-coder-7b",
-        "Auto Ring after explicit load on 8 GB should stay on resident text model (0 swaps back)"
+        after_load.model, "qwen2.5-7b-instruct",
+        "Auto Ring Reasoning must NOT be silently hijacked onto qwen2.5-coder-7b"
     );
     assert_eq!(
         backend2
@@ -1876,8 +1879,8 @@ async fn s1_vram_aware_coordinator_shares_single_model_on_8gb_and_logs_swaps_wit
             .iter()
             .filter(|e| e.starts_with("stop:"))
             .count(),
-        1,
-        "Expected only 1 swap (explicit load_model): {:?}",
+        2,
+        "Expected 2 swaps (explicit load_model to coder + back to reasoning): {:?}",
         backend2.events.lock().unwrap()
     );
 
