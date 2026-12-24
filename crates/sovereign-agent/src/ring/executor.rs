@@ -132,6 +132,8 @@ struct NativeLoopState {
     previous_call: Option<(String, String)>,
     pending_call_id: Option<String>,
     last_failure: Option<String>,
+    last_error_key: Option<(String, String)>,
+    last_error_repeats: u8,
     locator_nudge_used: bool,
     executed_tools: Vec<String>,
     last_locator_file: Option<String>,
@@ -333,16 +335,69 @@ fn mask_tool_argument_leaves(value: &Value) -> Value {
     }
 }
 
-fn native_loop_error_feedback(tool_name: &str, args: &Value, message: &str) -> String {
+fn normalize_route_decision(decision: Route) -> Route {
+    match decision {
+        Route::Recipe(id) if id.trim().eq_ignore_ascii_case("freeform") => {
+            Route::Planner(Vec::new())
+        }
+        other => other,
+    }
+}
+
+/// Returns `true` when the exact same `(tool_name, error_code)` has failed again
+/// after 1 retry (`repeats >= 2`), signaling the loop to abort cleanly instead of looping.
+fn record_native_error_repeat(
+    last_key: &mut Option<(String, String)>,
+    repeats: &mut u8,
+    tool_name: &str,
+    error_code: &str,
+) -> bool {
+    let key = (tool_name.to_owned(), error_code.to_owned());
+    if last_key.as_ref() == Some(&key) {
+        *repeats = repeats.saturating_add(1);
+    } else {
+        *last_key = Some(key);
+        *repeats = 1;
+    }
+    *repeats >= 2
+}
+
+fn native_loop_error_feedback(tool_name: &str, args: &Value, code: &str, message: &str) -> String {
     if tool_name == "list_dir" && message.contains("not a directory") {
         if let Some(parent) = args.get("path").and_then(Value::as_str).and_then(|path| {
             path.rsplit_once('/')
                 .map(|(parent, _)| format!("{parent}/"))
         }) {
-            return format!("{message}; did you mean '{parent}'?");
+            return format!("{message}; repair_hint: pass folder '{parent}' instead of a file.");
         }
     }
-    message.to_owned()
+    if code == "root_unavailable" && (message.contains("'artifact'") || message.contains("'artifacts'")) {
+        return format!(
+            "{message}; repair_hint: expected an exact artifact:/<id> or run artifact filename, not an OS root."
+        );
+    }
+    if code == "extract_unsupported" || message.contains("unsupported extension") {
+        return format!(
+            "{message}; repair_hint: read_document accepts PDF/DOCX/XLSX/CSV/MD/TXT/images and allowlisted UTF-8 code files (.rs/.ts/.tsx/.js/.py/.toml/.json/.yaml/.yml)."
+        );
+    }
+    if tool_name == "read_document" && message.contains("cannot access workspace file") {
+        return format!(
+            "{message}; repair_hint: if this is a Company Vault note path, call read_note instead or pass a valid virtual root:/path."
+        );
+    }
+    match code {
+        "invalid_input" => format!(
+            "{message}; repair_hint: fix argument format or handle before retrying once (do not repeat identical call)."
+        ),
+        "not_found" => format!(
+            "{message}; repair_hint: locate the exact handle/path via search_files or list_dir before retrying."
+        ),
+        "pin_violation" | "policy_denied" => format!(
+            "{message}; repair_hint: this target is blocked by policy/pins — do not retry it."
+        ),
+        _ => message.to_owned(),
+    }
 }
 
 /// Resolves the [`AgentCaller`] (groups + clearances) for persisted/background runs (CW-11).
@@ -2778,7 +2833,7 @@ impl RingRuntime {
                 Vec::new()
             };
 
-            let route_decision = if let Some(ref forced_rid) = routine_seeded_recipe {
+            let route_decision = normalize_route_decision(if let Some(ref forced_rid) = routine_seeded_recipe {
                 Route::Recipe(forced_rid.clone())
             } else if !at_mentions.is_empty() {
                 Route::Chat
@@ -2797,7 +2852,7 @@ impl RingRuntime {
                         }
                     }
                 }
-            };
+            });
             let meta_control = match &route_decision {
                 Route::Refusal(_) => None,
                 Route::Chat => detect_meta_control_intent(&req.prompt),
@@ -3629,6 +3684,46 @@ impl RingRuntime {
                         }
                     }
                     Route::Recipe(recipe_id) => {
+                        // Belt-and-suspenders: never hard-fail on sentinel "freeform".
+                        if recipe_id.trim().eq_ignore_ascii_case("freeform") {
+                            let active_bot = Self::resolve_chat_bot_id(
+                                &self.personas,
+                                req.bot_id.as_deref(),
+                                &req.prompt,
+                            );
+                            let persona_opt = self.personas.iter().find(|p| p.id == active_bot);
+                            let (mem_ctx, _) = self.load_prompt_memory(
+                                &req.user_id,
+                                Some(&active_bot),
+                                &req.prompt,
+                            )?;
+                            let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
+                            let summary = self
+                                .call_verified_prose(
+                                    run_id,
+                                    "chat",
+                                    &req.prompt,
+                                    thread_ctx_note.as_deref().unwrap_or(""),
+                                    &build_run_evidence(&req.prompt, &state.facts, &state.step_outputs),
+                                    mem_opt,
+                                    persona_opt,
+                                    false,
+                                    &mut state,
+                                )
+                                .await?;
+                            return self
+                                .finish_done(
+                                    run_id,
+                                    req,
+                                    DoneStatus::Completed,
+                                    &summary,
+                                    Vec::new(),
+                                    &state,
+                                    None,
+                                    started_at,
+                                )
+                                .await;
+                        }
                         let selected_recipe = self
                             .recipes
                             .iter()
@@ -5079,8 +5174,18 @@ impl RingRuntime {
                         }),
                     )?;
                     if let Some(native) = native_loop.as_mut() {
-                        let feedback =
-                            native_loop_error_feedback(&tool_name, &rendered_args, &e.message);
+                        let feedback = native_loop_error_feedback(
+                            &tool_name,
+                            &rendered_args,
+                            e.code,
+                            &e.message,
+                        );
+                        let stop_repeat = record_native_error_repeat(
+                            &mut native.last_error_key,
+                            &mut native.last_error_repeats,
+                            &tool_name,
+                            e.code,
+                        );
                         if e.code == "pin_violation" || e.code == "policy_denied" {
                             self.record_audit(
                                 run_id,
@@ -5137,6 +5242,25 @@ impl RingRuntime {
                         )?;
                         self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
+                        if stop_repeat {
+                            let abort_msg = format!(
+                                "Stopped after repeated '{}' failure ({}): {feedback}",
+                                tool_name, e.code
+                            );
+                            state.remaining.push(abort_msg.clone());
+                            return self
+                                .finish_done(
+                                    run_id,
+                                    req,
+                                    DoneStatus::Partial,
+                                    &abort_msg,
+                                    state.remaining.clone(),
+                                    &state,
+                                    Some(&plan),
+                                    started_at,
+                                )
+                                .await;
+                        }
                         continue;
                     }
                     if e.code == "pin_violation" {
@@ -5431,6 +5555,8 @@ impl RingRuntime {
                     )?;
                     if let Some(native) = native_loop.as_mut() {
                         native.last_failure = None;
+                        native.last_error_key = None;
+                        native.last_error_repeats = 0;
                         self.emit_native_tool_result(
                             run_id,
                             native,
@@ -6282,6 +6408,8 @@ impl RingRuntime {
                         .insert(step_id.clone(), applied_val.clone());
                     if let Some(native) = native_loop.as_mut() {
                         native.last_failure = None;
+                        native.last_error_key = None;
+                        native.last_error_repeats = 0;
                         self.emit_native_tool_result(
                             run_id, native, &step_id, &tool_name, true, applied_val.clone(), None,
                         )?;
@@ -8377,6 +8505,8 @@ impl RingRuntime {
             previous_call: None,
             pending_call_id: None,
             last_failure: None,
+            last_error_key: None,
+            last_error_repeats: 0,
             locator_nudge_used: false,
             executed_tools: Vec::new(),
             last_locator_file: None,
@@ -9413,8 +9543,24 @@ impl RingRuntime {
                 available_roots: self.roots.available_names(),
                 roots: Some(Arc::clone(&self.roots)),
             };
-            if inputs.is_empty() {
-                child_schema_ctx.handles = parent_schema_ctx.handles.clone();
+            let non_empty_inputs: Vec<&String> = inputs
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if non_empty_inputs.is_empty() {
+                // Inherit parent handles (respecting source_root pins) and run artifacts
+                // when delegation omits inputs or passes only blank paths.
+                for (h, rec) in &parent_schema_ctx.handles {
+                    if !parent_pins.source_root.is_empty()
+                        && !parent_pins
+                            .source_root
+                            .iter()
+                            .any(|p| vpath_matches_pin(&rec.path, p))
+                    {
+                        continue;
+                    }
+                    child_schema_ctx.handles.insert(h.clone(), rec.clone());
+                }
                 if let Some(registry) = self.artifacts.as_deref() {
                     for raw_art in &parent_state.run_artifacts {
                         let art_id = raw_art.strip_prefix("artifact:/").unwrap_or(raw_art).trim();
@@ -9429,9 +9575,9 @@ impl RingRuntime {
                     }
                 }
             } else {
-                for raw_inp in inputs {
+                for raw_inp in non_empty_inputs {
                     let extracted_inp = extract_artifact_or_doc_ref(raw_inp);
-                    let inp_owned = extracted_inp.unwrap_or_else(|| raw_inp.clone());
+                    let inp_owned = extracted_inp.unwrap_or_else(|| raw_inp.trim().to_owned());
                     let inp = &inp_owned;
                     if let Some(rec) = parent_schema_ctx.handles.get(inp).or_else(|| {
                         let norm = inp
@@ -13240,5 +13386,71 @@ mod v2_unit_tests {
                 "{rel} ring_tools must include verify_calculation"
             );
         }
+    }
+
+    #[test]
+    fn wave2_freeform_route_falls_back_to_planner() {
+        assert!(matches!(
+            normalize_route_decision(Route::Recipe("freeform".to_owned())),
+            Route::Planner(ref c) if c.is_empty()
+        ));
+        assert!(matches!(
+            normalize_route_decision(Route::Recipe(" FREEFORM ".to_owned())),
+            Route::Planner(ref c) if c.is_empty()
+        ));
+        assert!(matches!(
+            normalize_route_decision(Route::Recipe("file_find".to_owned())),
+            Route::Recipe(ref id) if id == "file_find"
+        ));
+    }
+
+    #[test]
+    fn wave2_error_feedback_hints_and_single_retry_cap() {
+        let fb_root = native_loop_error_feedback(
+            "read_document",
+            &json!({ "file": "artifact:/abc" }),
+            "root_unavailable",
+            "root 'artifact' is not available",
+        );
+        assert!(fb_root.contains("repair_hint:"));
+        assert!(fb_root.contains("artifact:/<id>"));
+
+        let fb_ext = native_loop_error_feedback(
+            "read_document",
+            &json!({ "file": "documents:/main.rs" }),
+            "extract_unsupported",
+            "unsupported extension for extraction: main.rs",
+        );
+        assert!(fb_ext.contains(".rs"));
+
+        let fb_vault = native_loop_error_feedback(
+            "read_document",
+            &json!({ "file": "operations/daily/2026-11-15.md" }),
+            "not_found",
+            "cannot access workspace file 'operations/daily/2026-11-15.md'",
+        );
+        assert!(fb_vault.contains("read_note"));
+
+        let mut last_key = None;
+        let mut repeats = 0u8;
+        assert!(!record_native_error_repeat(&mut last_key, &mut repeats, "read_document", "invalid_input"));
+        assert!(record_native_error_repeat(&mut last_key, &mut repeats, "read_document", "invalid_input"));
+        // Different (tool, code) resets the retry budget cleanly.
+        assert!(!record_native_error_repeat(&mut last_key, &mut repeats, "list_dir", "invalid_input"));
+        assert!(record_native_error_repeat(&mut last_key, &mut repeats, "list_dir", "invalid_input"));
+    }
+
+    #[test]
+    fn wave2_delegation_prose_extracts_artifact_ref() {
+        assert_eq!(
+            extract_artifact_or_doc_ref(
+                "Read the document artifacts/chain_check_docx_90484f41.docx and verify the total."
+            ),
+            Some("artifacts:/chain_check_docx_90484f41.docx".to_owned())
+        );
+        assert_eq!(
+            extract_artifact_or_doc_ref("Check artifact:/art_12345 please."),
+            Some("artifact:/art_12345".to_owned())
+        );
     }
 }

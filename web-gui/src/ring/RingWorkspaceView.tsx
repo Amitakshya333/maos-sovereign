@@ -48,8 +48,10 @@ import {
   extractMentionQuery,
   extractPathsFromText,
   filterMentionRoster,
+  findPreferredChatModelId,
   formatDateSeparator,
   formatRelativeTime,
+  isCoderModelId,
   parseDiveMentionTask,
   plainProgressText,
   plainToolLabel,
@@ -340,6 +342,21 @@ export function RingWorkspaceView() {
   const { state } = run;
   const modelSel = useModelSelector();
   const [displayPrefs] = useDisplayPrefs();
+  // Coder-model tip above the composer (per-session dismiss only).
+  const [coderBannerDismissed, setCoderBannerDismissed] = useState(false);
+  const effectiveModelId = modelSel.selectedModelId ?? modelSel.modelResident;
+  const effectiveModelIsCoder = Boolean(
+    effectiveModelId &&
+      (isCoderModelId(effectiveModelId) ||
+        modelSel.models.find((m) => m.id === effectiveModelId)?.role === 'code'),
+  );
+  const preferredChatModelId = findPreferredChatModelId(modelSel.models);
+  const showCoderBanner = Boolean(
+    !coderBannerDismissed &&
+      effectiveModelIsCoder &&
+      preferredChatModelId &&
+      preferredChatModelId !== effectiveModelId,
+  );
 
   const [agents, setAgents] = useState<RingAgentInfo[]>([]);
   const [domain, setDomain] = useState<DomainModel | null>(null);
@@ -2898,6 +2915,36 @@ export function RingWorkspaceView() {
             >
               Cancel
             </button>
+          </div>
+        )}
+
+        {showCoderBanner && (
+          <div className="cw-coder-banner" role="status" data-testid="coder-model-banner">
+            <span>
+              Using {effectiveModelId} (tuned for code) — chat and tool calls work much better with{' '}
+              {preferredChatModelId}.
+            </span>
+            <span className="cw-coder-banner-actions">
+              <button
+                type="button"
+                className="cw-mini-btn cw-coder-banner-switch"
+                onClick={() => {
+                  if (preferredChatModelId) void modelSel.selectModel(preferredChatModelId);
+                }}
+                data-testid="coder-model-switch"
+              >
+                Switch
+              </button>
+              <button
+                type="button"
+                className="cw-coder-banner-dismiss"
+                aria-label="Dismiss model suggestion"
+                title="Dismiss"
+                onClick={() => setCoderBannerDismissed(true)}
+              >
+                ×
+              </button>
+            </span>
           </div>
         )}
 

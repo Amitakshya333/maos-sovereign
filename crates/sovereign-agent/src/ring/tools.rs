@@ -1683,7 +1683,7 @@ async fn preview_list_dir(args: Value, ctx: &mut ToolRunCtx<'_>) -> RingResult<P
                     RingError::invalid_input(format!("file path '{vp}' has no parent directory"))
                 })?;
                 notes.push(format!(
-                    "Listed parent directory '{}' because '{}' is a file.",
+                    "listed parent folder '{}' (file path given: '{}')",
                     parent, vp
                 ));
                 listed_parent.get_or_insert_with(|| (vp.clone(), parent.clone()));
@@ -2278,7 +2278,7 @@ fn resolve_file_ref(fref: &FileRef, ctx: &ToolRunCtx<'_>) -> RingResult<(String,
             Ok((h.clone(), rec.path.clone()))
         }
         FileRef::VPath(vp) => {
-            let checked = if vp.root() == "artifact" {
+            let checked = if matches!(vp.root(), "artifact" | "artifacts") {
                 VPath::parse_syntax(vp.as_str())?
             } else {
                 ctx.roots.parse(vp.as_str())?
@@ -2980,22 +2980,51 @@ async fn preview_read_document(
             return Err(err);
         }
     };
-    let extracted = extractor
-        .extract_for_agent(bytes, &name, dctx.allow_vision)
-        .await?;
+/// Allowlisted UTF-8 source/config extensions readable directly in `read_document`
+/// without executing anything. Content is still wrapped in `wrap_evidence` and tainted.
+fn is_allowlisted_text_code_ext(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("rs" | "ts" | "tsx" | "js" | "py" | "toml" | "json" | "yaml" | "yml")
+    )
+}
 
-    let page_count = extracted.pages.len();
-    let selected_raw = match parsed.page {
-        Some(p) => {
-            if p == 0 || p > page_count {
-                return Err(RingError::invalid_input(format!(
-                    "requested page {p} out of range (1..={page_count})"
-                )));
-            }
-            extracted.pages[p - 1].clone()
-        }
-        None => extracted.pages.join("\n\n"),
-    };
+    let (page_count, selected_raw, kind_str, base_truncated, requires_review) =
+        if is_allowlisted_text_code_ext(&name) {
+            let text = String::from_utf8(bytes).map_err(|e| {
+                RingError::invalid_input(format!(
+                    "code/config file '{name}' is not valid UTF-8: {e}"
+                ))
+            })?;
+            (1usize, text, "text".to_owned(), false, false)
+        } else {
+            let extracted = extractor
+                .extract_for_agent(bytes, &name, dctx.allow_vision)
+                .await?;
+            let pc = extracted.pages.len();
+            let sel = match parsed.page {
+                Some(p) => {
+                    if p == 0 || p > pc {
+                        return Err(RingError::invalid_input(format!(
+                            "requested page {p} out of range (1..={pc})"
+                        )));
+                    }
+                    extracted.pages[p - 1].clone()
+                }
+                None => extracted.pages.join("\n\n"),
+            };
+            (
+                pc,
+                sel,
+                extracted.kind,
+                extracted.truncated,
+                extracted.requires_review,
+            )
+        };
 
     let total_chars = selected_raw.chars().count();
     let clipped: String = if total_chars > cap {
@@ -3003,7 +3032,7 @@ async fn preview_read_document(
     } else {
         selected_raw
     };
-    let truncated = extracted.truncated || total_chars > cap;
+    let truncated = base_truncated || total_chars > cap;
     let wrapped = wrap_evidence(&clipped);
 
     let taint_added = vec![Taint {
@@ -3017,11 +3046,11 @@ async fn preview_read_document(
         value: json!({
             "ok": true,
             "file": vpath_str,
-            "kind": extracted.kind,
+            "kind": kind_str,
             "pages": page_count,
             "text": wrapped,
             "truncated": truncated,
-            "requires_review": extracted.requires_review,
+            "requires_review": requires_review,
         }),
         taint_added,
     })
@@ -4389,11 +4418,14 @@ pub(crate) fn extract_artifact_or_doc_ref(raw: &str) -> Option<String> {
             return Some(m.as_str().to_owned());
         }
     }
-    if let Ok(re) = Regex::new(r"(?i)artifacts(?::)?/([A-Za-z0-9_.\-/]+)") {
+    if let Ok(re) = Regex::new(r"(?i)artifacts(?::)?[/\\]([A-Za-z0-9_.\-/\\]+)") {
         if let Some(caps) = re.captures(trimmed) {
-            let rel = caps[1].trim_end_matches(|c: char| {
-                matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '"' | '\'')
-            });
+            let rel = caps[1]
+                .replace('\\', "/")
+                .trim_end_matches(|c: char| {
+                    matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '"' | '\'')
+                })
+                .to_owned();
             return Some(format!("artifacts:/{rel}"));
         }
     }
@@ -4498,26 +4530,40 @@ fn resolve_artifact_bytes(
     if let Some(rel) = candidate
         .strip_prefix("artifacts:/")
         .or_else(|| candidate.strip_prefix("artifacts/"))
+        .or_else(|| candidate.strip_prefix("artifacts\\"))
     {
+        let rel = rel.replace('\\', "/");
         let rel = rel.trim().trim_start_matches('/');
-        if let (Some(mctx), false) = (mail_ctx, rel.is_empty()) {
-            if let Some(registry) = mctx.artifacts {
-                for raw_id in mctx.run_artifacts {
-                    let art_id = raw_id.strip_prefix("artifact:/").unwrap_or(raw_id).trim();
-                    if let Some(loaded) = registry.get_bytes(art_id).map_err(RingError::from)? {
-                        if artifact_name_matches_query(&loaded.metadata.path, rel) {
-                            let name = Path::new(&loaded.metadata.path)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(art_id)
-                                .to_owned();
-                            return Ok(Some((loaded.bytes, name)));
-                        }
-                    }
+        if rel.is_empty() {
+            return Err(RingError::invalid_input(format!(
+                "invalid artifact reference '{spec}'"
+            )));
+        }
+        let Some(mctx) = mail_ctx else {
+            return Err(RingError::invalid_input(format!(
+                "artifact '{spec}' cannot be resolved without an artifact registry"
+            )));
+        };
+        let registry = mctx.artifacts.ok_or_else(|| {
+            RingError::invalid_input(format!("artifact registry unavailable for '{spec}'"))
+        })?;
+        for raw_id in mctx.run_artifacts {
+            let art_id = raw_id.strip_prefix("artifact:/").unwrap_or(raw_id).trim();
+            if let Some(loaded) = registry.get_bytes(art_id).map_err(RingError::from)? {
+                if artifact_name_matches_query(&loaded.metadata.path, rel) {
+                    let name = Path::new(&loaded.metadata.path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(art_id)
+                        .to_owned();
+                    return Ok(Some((loaded.bytes, name)));
                 }
             }
         }
+        return Err(RingError::invalid_input(format!(
+            "artifact '{spec}' is not part of this run"
+        )));
     }
     Ok(None)
 }
@@ -4538,7 +4584,7 @@ async fn load_document_bytes(
         }
     }
     let (key, vp) = resolve_file_or_unique_name(raw, ctx)?;
-    if vp.root() == "artifact" {
+    if matches!(vp.root(), "artifact" | "artifacts") {
         if let Some((bytes, name)) = resolve_artifact_bytes(vp.as_str(), mail_ctx)? {
             return Ok((bytes, name, vp.as_str().to_owned()));
         }
@@ -5388,5 +5434,224 @@ mod artifact_extract_tests {
             }
             _ => panic!("expected PreviewOutcome::Result"),
         }
+    }
+
+    #[tokio::test]
+    async fn artifact_plural_and_singular_never_leak_root_unavailable() {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_tools_art_plural_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = dir.join("ws");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        let registry = ArtifactRegistry::open(&data).unwrap();
+        let art_file = registry
+            .artifacts_dir()
+            .join("chain_check_docx_90484f41.txt");
+        std::fs::write(&art_file, b"Chain verified").unwrap();
+        let digest = hex::encode(Sha256::digest(b"Chain verified"));
+        let art = registry
+            .register_for_owner(
+                Artifact {
+                    id: String::new(),
+                    kind: ArtifactKind::Text,
+                    path: art_file.to_string_lossy().into_owned(),
+                    sha256: digest,
+                    owner_user_id: None,
+                },
+                Some("art_chain_90484f41".to_owned()),
+                Some("usr_test"),
+            )
+            .unwrap();
+        let roots =
+            RingRoots::from_config(&BTreeMap::new(), &ws, std::slice::from_ref(&data)).unwrap();
+        let host = LocalFileHost::new(roots.clone(), data.join("quarantine"));
+        let store = RingStore::open(data.join("ring").join("ring.sqlite")).unwrap();
+        let mut sctx = SchemaCtx::new();
+        let pins = PlanPins::default();
+        let mut tctx = ToolRunCtx {
+            host: &host,
+            roots: &roots,
+            store: &store,
+            pins: &pins,
+            schema_ctx: &mut sctx,
+            run_id: "r1",
+            step_id: "s1",
+            user_id: "usr_test",
+            has_content_taint: false,
+            bot_id: None,
+            thread_id: None,
+        };
+        let run_artifacts = vec![art.id.clone()];
+        let mail_cfg = MailPolicyConfig::default();
+        let facts = BTreeMap::new();
+        let mctx = MailToolCtx {
+            mail_config: &mail_cfg,
+            mail_transport: None,
+            mail_reader: None,
+            artifacts: Some(&registry),
+            run_artifacts: &run_artifacts,
+            user_attachments: &[],
+            evidence: "",
+            facts: &facts,
+        };
+        let extractor = PlainTextExtractor;
+        let dctx = DocToolCtx {
+            extractor: Some(&extractor),
+            tool_deps: None,
+            allow_vision: false,
+            caller: None,
+        };
+
+        // Singular artifact:/ and plural artifacts:/ and prose artifacts/... all resolve.
+        for input in [
+            "artifact:/art_chain_90484f41",
+            "artifacts:/chain_check_docx_90484f41.txt",
+            "Read the document artifacts/chain_check_docx_90484f41.txt and verify it",
+        ] {
+            let res = preview_read_document(
+                json!({ "file": input }),
+                &mut tctx,
+                Some(&mctx),
+                Some(&dctx),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("expected resolve for '{input}', got {e:?}"));
+            match res {
+                PreviewOutcome::Result { value, .. } => {
+                    assert!(value["text"].as_str().unwrap_or("").contains("Chain verified"));
+                }
+                _ => panic!("expected PreviewOutcome::Result"),
+            }
+        }
+
+        // Unknown artifact fails with invalid_input, NEVER root 'artifact'/'artifacts' is not available.
+        let err = preview_read_document(
+            json!({ "file": "artifacts:/missing_other.docx" }),
+            &mut tctx,
+            Some(&mctx),
+            Some(&dctx),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(!err.message.contains("is not available"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_dir_file_path_returns_parent_note_while_write_folder_validator_refuses() {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_tools_listdir_note_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = dir.join("ws");
+        let sub = ws.join("notes");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("readme.txt"), b"hello").unwrap();
+
+        let mut map = BTreeMap::new();
+        map.insert("documents".to_owned(), ws.to_string_lossy().into_owned());
+        let roots = RingRoots::from_config(&map, &ws, &[]).unwrap();
+
+        // Write/move destination folder validator MUST still reject a file path.
+        let err = validate_folder_vpath(&roots, "dest", "documents:/notes/readme.txt").unwrap_err();
+        assert!(err.message.contains("must be a folder, never a file"));
+
+        // Read-only list_dir strips trailing file to parent folder with clear note.
+        let host = LocalFileHost::new(roots.clone(), dir.join("quarantine"));
+        let store = RingStore::open(dir.join("ring").join("ring.sqlite")).unwrap();
+        let mut sctx = SchemaCtx::new();
+        let pins = PlanPins::default();
+        let mut tctx = ToolRunCtx {
+            host: &host,
+            roots: &roots,
+            store: &store,
+            pins: &pins,
+            schema_ctx: &mut sctx,
+            run_id: "r1",
+            step_id: "s1",
+            user_id: "usr_test",
+            has_content_taint: false,
+            bot_id: None,
+            thread_id: None,
+        };
+        let out = preview_list_dir(
+            json!({ "path": "documents:/notes/readme.txt" }),
+            &mut tctx,
+        )
+        .await
+        .unwrap();
+        match out {
+            PreviewOutcome::Result { value, .. } => {
+                let note = value["note"].as_str().unwrap_or("");
+                assert!(note.contains("listed parent folder 'documents:/notes'"));
+                assert_eq!(value["resolved_parent"], "documents:/notes");
+            }
+            _ => panic!("expected PreviewOutcome::Result"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_document_reads_allowlisted_rust_file_wrapped_and_tainted() {
+        let dir = std::env::temp_dir().join(format!(
+            "maos_tools_code_read_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.rs"), b"fn main() { println!(\"hi\"); }\n").unwrap();
+
+        let mut map = BTreeMap::new();
+        map.insert("documents".to_owned(), ws.to_string_lossy().into_owned());
+        let roots = RingRoots::from_config(&map, &ws, &[]).unwrap();
+        let host = LocalFileHost::new(roots.clone(), dir.join("quarantine"));
+        let store = RingStore::open(dir.join("ring").join("ring.sqlite")).unwrap();
+        let mut sctx = SchemaCtx::new();
+        let pins = PlanPins::default();
+        let mut tctx = ToolRunCtx {
+            host: &host,
+            roots: &roots,
+            store: &store,
+            pins: &pins,
+            schema_ctx: &mut sctx,
+            run_id: "r1",
+            step_id: "s1",
+            user_id: "usr_test",
+            has_content_taint: false,
+            bot_id: None,
+            thread_id: None,
+        };
+        let extractor = PlainTextExtractor;
+        let dctx = DocToolCtx {
+            extractor: Some(&extractor),
+            tool_deps: None,
+            allow_vision: false,
+            caller: None,
+        };
+        let out = preview_read_document(
+            json!({ "file": "documents:/main.rs" }),
+            &mut tctx,
+            None,
+            Some(&dctx),
+        )
+        .await
+        .unwrap();
+        match out {
+            PreviewOutcome::Result { value, taint_added } => {
+                let text = value["text"].as_str().unwrap_or("");
+                assert!(text.contains("fn main()"));
+                assert!(crate::ring::mail::is_wrapped_evidence(text), "expected wrap_evidence framing: {text}");
+                assert!(taint_added.iter().any(|t| t.level == TaintLevel::Content && t.source == TaintSource::File));
+            }
+            _ => panic!("expected PreviewOutcome::Result"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -528,3 +528,29 @@ export function parseDiveMentionTask(prompt: string): string | null {
   if (!m) return null;
   return (m[1] ?? '').trim();
 }
+
+const CODER_MODEL_RE = /coder|codestral|starcoder|codegemma/i;
+
+/** True when a model id smells code-tuned (weak at chat/tool-calling prose). */
+export function isCoderModelId(modelId: string | null | undefined): boolean {
+  if (!modelId || !modelId.trim()) return false;
+  return CODER_MODEL_RE.test(modelId);
+}
+
+/**
+ * Pick the best chat model id from a catalogue: a non-coder `reasoning`
+ * model first, then an *-instruct/*-chat id, then any non-coder/non-vision
+ * model. Returns null when only coder/vision models exist.
+ */
+export function findPreferredChatModelId(
+  models: readonly { id: string; role?: string }[],
+): string | null {
+  const isCoder = (m: { id: string; role?: string }) =>
+    m.role === 'code' || isCoderModelId(m.id);
+  const reasoning = models.find((m) => !isCoder(m) && m.role === 'reasoning');
+  if (reasoning) return reasoning.id;
+  const instruct = models.find((m) => !isCoder(m) && /instruct|chat|general/i.test(m.id));
+  if (instruct) return instruct.id;
+  const fallback = models.find((m) => !isCoder(m) && m.role !== 'vision');
+  return fallback ? fallback.id : null;
+}
