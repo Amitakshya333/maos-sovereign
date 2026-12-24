@@ -5,7 +5,7 @@
 // target window crop, and per-monitor DPI metadata.
 
 //! Windows GDI screen capture with per-monitor DPI v2, password blackout,
-//! and VLM-friendly frame sizing (long edge <= 1280, both sides multiples of 28).
+//! and VLM-friendly frame sizing (long edge <= 1008, both sides multiples of 28).
 
 use crate::desktop::{DiveError, DiveResult};
 use crate::types::{Rect, Target};
@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-pub const DEFAULT_MAX_EDGE: u32 = 1280;
+pub const DEFAULT_MAX_EDGE: u32 = 1008;
 pub const DEFAULT_JPEG_QUALITY: u8 = 75;
 pub const FRAME_ALIGN: u32 = 28;
 pub const MAX_JPEG_BYTES: usize = 576_000;
@@ -482,12 +482,13 @@ mod tests {
     #[test]
     fn frame_size_caps_long_edge_and_aligns_to_28() {
         let cases = [
+            (1920, 1080, DEFAULT_MAX_EDGE),
+            (2560, 1440, DEFAULT_MAX_EDGE),
+            (640, 380, DEFAULT_MAX_EDGE),
+            (1080, 1920, DEFAULT_MAX_EDGE),
+            (1366, 768, DEFAULT_MAX_EDGE),
+            (300, 200, DEFAULT_MAX_EDGE),
             (1920, 1080, 1280),
-            (2560, 1440, 1280),
-            (640, 380, 1280),
-            (1080, 1920, 1280),
-            (1366, 768, 1280),
-            (300, 200, 1280),
         ];
         for (sw, sh, max_edge) in cases {
             let (fw, fh) = compute_frame_size(sw, sh, max_edge);

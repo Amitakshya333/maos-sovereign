@@ -288,7 +288,7 @@ impl LlmRuntimeConfig {
             code_context_window,
             parallel_slots: parsed.runtime.parallel_slots.unwrap_or(1).max(1),
             gpu_layers: parsed.runtime.gpu_layers.unwrap_or(99),
-            vlm_image_min_tokens: parsed.runtime.vlm_image_min_tokens.unwrap_or(1024),
+            vlm_image_min_tokens: parsed.runtime.vlm_image_min_tokens.unwrap_or(256),
             cache_prompt: parsed.runtime.cache_prompt.unwrap_or(true),
             draft_model_path,
             startup_timeout_ms: 60_000,

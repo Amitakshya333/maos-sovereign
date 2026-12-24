@@ -9,14 +9,17 @@ import {
   DIVE_TTS_MUTED_KEY,
   applyDiveEvent,
   buildSafeSpokenSummary,
+  capSessionSteps,
   confirmKeyboardHint,
   confirmSecondsLeft,
   divePhaseLabel,
+  formatAutoTargetLabel,
   formatOutcomeSummary,
   formatTargetWindowOption,
   initialDiveState,
   isConfirmExpired,
   resolveDivePanelVisibility,
+  resolveTargetHwndPayload,
   type DiveIslandState,
 } from './diveModel';
 import {
@@ -25,6 +28,7 @@ import {
   decideDiveApproval,
   getDiveStatus,
   listDiveWindows,
+  resetDiveSession,
   startDiveVoice,
   stopDiveRun,
   stopDiveVoice,
@@ -195,6 +199,12 @@ export function DiveIslandHost({
   const [targetWindows, setTargetWindows] = useState<DiveTargetWindow[]>([]);
   const [selectedHwnd, setSelectedHwnd] = useState<number | null>(null);
   const [windowsLoading, setWindowsLoading] = useState(false);
+  // Auto is the default: Dive follows the task and resolves the window itself.
+  // manualTarget=true reveals the window picker; run payloads then send target_hwnd.
+  const [manualTarget, setManualTarget] = useState(false);
+  const [autoTargetApp, setAutoTargetApp] = useState<string | null>(null);
+  const [sessionSteps, setSessionSteps] = useState<string[]>([]);
+  const [sessionResetting, setSessionResetting] = useState(false);
 
   const mockRef = useRef<DiveMockHandle | null>(null);
   const voiceSessionRef = useRef<string | null>(null);
@@ -206,13 +216,22 @@ export function DiveIslandHost({
   const stateRef = useRef(state);
   const diveStatusRef = useRef(diveStatus);
   const selectedHwndRef = useRef<number | null>(selectedHwnd);
+  const manualTargetRef = useRef<boolean>(manualTarget);
   const ttsMutedRef = useRef<boolean>(ttsMuted);
   stateRef.current = state;
   diveStatusRef.current = diveStatus;
   selectedHwndRef.current = selectedHwnd;
+  manualTargetRef.current = manualTarget;
   ttsMutedRef.current = ttsMuted;
 
   const apply = useCallback((evt: DiveStreamEvent) => {
+    // Live-update the Auto pill from SSE dive_state target_app.
+    if (evt.name === 'dive_state') {
+      const targetApp = evt.data?.target_app;
+      if (typeof targetApp === 'string' && targetApp.trim()) {
+        setAutoTargetApp(targetApp);
+      }
+    }
     setState((prev) => applyDiveEvent(prev, evt));
   }, []);
 
@@ -395,13 +414,17 @@ export function DiveIslandHost({
         }
         setState({ ...initialDiveState(), mode, phase: 'thinking', captionText: cleaned, captionFinal: cleaned });
         try {
-          await createDiveRun({
+          const res = await createDiveRun({
             task: cleaned,
             mode,
-            target_hwnd: selectedHwndRef.current ?? undefined,
+            target_hwnd: resolveTargetHwndPayload(manualTargetRef.current, selectedHwndRef.current),
             source: 'voice',
             tts_muted: ttsMutedRef.current,
           });
+          if (res.resolved_target_app?.trim()) {
+            setAutoTargetApp(res.resolved_target_app);
+          }
+          setSessionSteps((prev) => capSessionSteps([...prev, cleaned]));
         } catch (error) {
           handleCreateRunError(error, 'Dive could not start that task.');
         }
@@ -518,17 +541,41 @@ export function DiveIslandHost({
     setState({ ...initialDiveState(), mode, phase: 'thinking' });
     setOpen(true);
     try {
-      await createDiveRun({
+      const res = await createDiveRun({
         task: t,
         mode,
-        target_hwnd: selectedHwndRef.current ?? undefined,
+        target_hwnd: resolveTargetHwndPayload(manualTargetRef.current, selectedHwndRef.current),
         source: 'island',
         tts_muted: ttsMutedRef.current,
       });
+      if (res.resolved_target_app?.trim()) {
+        setAutoTargetApp(res.resolved_target_app);
+      }
+      setSessionSteps((prev) => capSessionSteps([...prev, t]));
     } catch (error) {
       handleCreateRunError(error, 'Dive could not start this task.');
     }
   }, [handleCreateRunError, mode, task]);
+
+  const handleNewSession = useCallback(async () => {
+    if (sessionResetting) return;
+    if (mockRef.current) {
+      setSessionSteps([]);
+      return;
+    }
+    setSessionResetting(true);
+    try {
+      const ok = await resetDiveSession();
+      if (ok) {
+        setSessionSteps([]);
+        setActionError(null);
+      } else {
+        setActionError('Could not start a new session. Try again.');
+      }
+    } finally {
+      setSessionResetting(false);
+    }
+  }, [sessionResetting]);
 
   const handleStop = useCallback(async () => {
     const runId = stateRef.current.runId;
@@ -644,6 +691,13 @@ export function DiveIslandHost({
     }).catch(() => undefined);
   }, [state.captionFinal, state.captionText, task]);
   const showStarterChips = !diveOff && state.phase === 'idle' && !task.trim() && !confirm;
+  // Auto pill source of truth: live SSE target, then run response, then status seed.
+  const effectiveTargetApp = state.targetApp ?? autoTargetApp ?? diveStatus?.last_target_app ?? null;
+  const autoTargetLabel = useMemo(
+    () => formatAutoTargetLabel(effectiveTargetApp, manualTarget),
+    [effectiveTargetApp, manualTarget],
+  );
+  const displayedSessionSteps = useMemo(() => capSessionSteps(sessionSteps), [sessionSteps]);
 
   // Confirm card keyboard shortcuts: Enter -> Allow, Esc -> Deny (never auto-allow on Esc).
   useEffect(() => {
@@ -675,6 +729,12 @@ export function DiveIslandHost({
       if (status && !modeInitializedRef.current) {
         setMode(status.default_mode);
         modeInitializedRef.current = true;
+      }
+      if (status?.last_target_app?.trim()) {
+        setAutoTargetApp((prev) => prev ?? status.last_target_app ?? null);
+      }
+      if (Array.isArray(status?.session_steps) && status.session_steps.length > 0) {
+        setSessionSteps((prev) => (prev.length > 0 ? prev : capSessionSteps(status.session_steps)));
       }
       if (status?.enabled) {
         void refreshWindows();
@@ -826,39 +886,72 @@ export function DiveIslandHost({
               ))}
             </div>
             <p className="dv-mode-description">{MODE_DESCRIPTIONS[mode]}</p>
-            <div className="dv-target-row">
-              <label className="dv-target-label" htmlFor="dv-target-select">Target</label>
-              <div className="dv-target-select-wrap">
-                <select
-                  id="dv-target-select"
-                  className="dv-target-select"
-                  value={selectedHwnd ?? ''}
-                  onChange={(e) => setSelectedHwnd(e.target.value ? Number(e.target.value) : null)}
-                  aria-label="Target window for Dive"
-                  title={selectedWindowTitle}
+            {!manualTarget ? (
+              <div className="dv-target-row">
+                <span
+                  className="dv-auto-target-pill"
+                  role="status"
+                  aria-label={`Target: ${autoTargetLabel}`}
+                  title={effectiveTargetApp ?? undefined}
+                  data-testid="dive-auto-target"
                 >
-                  {formattedWindows.length === 0 ? (
-                    <option value="">{windowsLoading ? 'Looking for open apps…' : 'No other app window open'}</option>
-                  ) : (
-                    formattedWindows.map((w) => (
-                      <option key={w.hwnd} value={w.hwnd} title={w.title}>
-                        {w.label}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  {autoTargetLabel}
+                </span>
+                <button
+                  type="button"
+                  className="dv-target-change"
+                  onClick={() => {
+                    setManualTarget(true);
+                    void refreshWindows();
+                  }}
+                  data-testid="dive-target-change"
+                >
+                  Change
+                </button>
               </div>
-              <button
-                type="button"
-                className="dv-target-refresh"
-                onClick={() => void refreshWindows()}
-                disabled={windowsLoading}
-                aria-label="Refresh open windows"
-                title="Refresh open windows"
-              >
-                ↻
-              </button>
-            </div>
+            ) : (
+              <div className="dv-target-row">
+                <label className="dv-target-label" htmlFor="dv-target-select">Target</label>
+                <div className="dv-target-select-wrap">
+                  <select
+                    id="dv-target-select"
+                    className="dv-target-select"
+                    value={selectedHwnd ?? ''}
+                    onChange={(e) => setSelectedHwnd(e.target.value ? Number(e.target.value) : null)}
+                    aria-label="Target window for Dive"
+                    title={selectedWindowTitle}
+                  >
+                    {formattedWindows.length === 0 ? (
+                      <option value="">{windowsLoading ? 'Looking for open apps…' : 'No other app window open'}</option>
+                    ) : (
+                      formattedWindows.map((w) => (
+                        <option key={w.hwnd} value={w.hwnd} title={w.title}>
+                          {w.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="dv-target-refresh"
+                  onClick={() => void refreshWindows()}
+                  disabled={windowsLoading}
+                  aria-label="Refresh open windows"
+                  title="Refresh open windows"
+                >
+                  ↻
+                </button>
+                <button
+                  type="button"
+                  className="dv-target-use-auto"
+                  onClick={() => setManualTarget(false)}
+                  data-testid="dive-use-auto"
+                >
+                  Use Auto
+                </button>
+              </div>
+            )}
           </>
         )}
 
@@ -941,6 +1034,27 @@ export function DiveIslandHost({
                 {chip.label}
               </button>
             ))}
+          </div>
+        )}
+
+        {displayedSessionSteps.length > 0 && (
+          <div className="dv-session-strip" role="group" aria-label="Session steps" data-testid="dive-session-strip">
+            <div className="dv-session-steps">
+              {displayedSessionSteps.map((step, i) => (
+                <span key={`${i}-${step}`} className="dv-session-step" title={step}>
+                  {step}
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="dv-session-reset"
+              onClick={() => void handleNewSession()}
+              disabled={sessionResetting}
+              data-testid="dive-new-session"
+            >
+              {sessionResetting ? 'Starting…' : 'New session'}
+            </button>
           </div>
         )}
 

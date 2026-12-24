@@ -72,6 +72,20 @@ export function createDiveRun(body: DiveCreateRunRequest): Promise<DiveCreateRun
   });
 }
 
+/** Start a fresh continuous Dive session. Returns false on any error. */
+export async function resetDiveSession(): Promise<boolean> {
+  try {
+    await diveJson<unknown>('/api/dive/session/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function getDiveStatus(): Promise<DiveStatusResponse | null> {
   try {
     return await diveJson<DiveStatusResponse>('/api/dive/status');

@@ -31,7 +31,7 @@ impl Default for WinDesktopConfig {
             jpeg_quality: super::capture::DEFAULT_JPEG_QUALITY,
             uia_timeout: super::uia::DEFAULT_UIA_TIMEOUT,
             settle_rule: SettleRule::default(),
-            settle_poll_interval: Duration::from_millis(50),
+            settle_poll_interval: Duration::from_millis(25),
         }
     }
 }

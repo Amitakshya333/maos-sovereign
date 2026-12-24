@@ -1,6 +1,6 @@
 /* MAOS Dive island (DV-05). Token variables only — no raw colors.
  * Spacing uses only pixel-named tokens that exist in tokens.css
- * (--space-6/8/12/16/24/32); --space-1 and --space-3 are NOT defined there. */
+ * (--space-6/8/12/16/24/32); the single-digit space tokens are NOT defined there. */
 
 .dv-root {
   position: fixed;
@@ -427,6 +427,79 @@
 .dv-target-refresh:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.dv-auto-target-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--space-6) var(--space-12);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline-strong);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-label);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dv-target-change,
+.dv-target-use-auto,
+.dv-session-reset {
+  flex-shrink: 0;
+  padding: var(--space-6) var(--space-12);
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-label);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background var(--dur-state) var(--ease-standard), color var(--dur-state) var(--ease-standard), border-color var(--dur-state) var(--ease-standard);
+}
+
+.dv-target-change:hover,
+.dv-target-use-auto:hover,
+.dv-session-reset:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.dv-session-reset:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.dv-session-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.dv-session-steps {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.dv-session-step {
+  max-width: 100%;
+  padding: var(--space-6) var(--space-8);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: var(--surface-inset);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dv-composer {
@@ -866,6 +939,9 @@
   .dv-mute-btn,
   .dv-starter-chip,
   .dv-replay-btn,
+  .dv-target-change,
+  .dv-target-use-auto,
+  .dv-session-reset,
   .dv-mode-btn,
   .dv-mic,
   .dv-primary-action,

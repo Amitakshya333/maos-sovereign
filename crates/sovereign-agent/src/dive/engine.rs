@@ -5,14 +5,14 @@ use crate::dive::events::{
     DiveActionEvent, DiveDoneEvent, DiveSseEvent, DiveStateEvent,
 };
 use crate::dive::grammar::parse_reply;
-use crate::dive::instant::match_instant;
+use crate::dive::instant::{match_instant, match_instant_read, match_instant_with_elements};
 use crate::dive::prompt::{
     build_user_message, build_verify_prompt_with_uia, TurnContext, SYSTEM_PROMPT,
 };
 use crate::dive::seam::{DivePolicy, GateVerdict, Lease, PolicyError, RevokeReason, RunRequest};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sovereign_dive::{ActOutcome, Command, Desktop, DiveError, DiveResult, Mode, OpenTarget, Settle, Target};
+use sovereign_dive::{ActOutcome, Command, Desktop, DiveError, DiveResult, Mode, Observation, OpenTarget, Settle, Target};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,11 +33,11 @@ pub struct DiveLoopConfig {
 impl Default for DiveLoopConfig {
     fn default() -> Self {
         Self {
-            max_turns: 8,
+            max_turns: 12,
             max_seconds: 180,
             max_tokens: 300,
             confirm_timeout_secs: 15,
-            settle_timeout: Duration::from_millis(1200),
+            settle_timeout: Duration::from_millis(900),
         }
     }
 }
@@ -133,7 +133,60 @@ pub struct DiveRunResult {
     /// Transient in-memory tracking of typed-text commands (never persisted or emitted on SSE).
     pub had_typed_input: bool,
     pub typed_inputs: Vec<String>,
+    /// Final target window/app at run end (tracks confirmed retargets & opened apps).
+    pub final_target: Target,
+    pub final_target_app: String,
     pub events: Vec<DiveSseEvent>,
+}
+
+/// Remap an element-targeting command from `base_obs` onto a freshly observed
+/// `fresh_obs` by matching unique safe non-password `(role, name)`.
+/// Returns `None` if the element disappeared, became ambiguous, is a password
+/// field, or moved into a modal dialog unexpectedly (caller aborts batch safely).
+fn remap_command_to_fresh_obs(
+    cmd: &Command,
+    base_obs: &Observation,
+    fresh_obs: &Observation,
+) -> Option<Command> {
+    let orig_id = match cmd.element_id() {
+        Some(id) => id,
+        None => return Some(cmd.clone()),
+    };
+    let orig = base_obs.element(orig_id)?;
+    if orig.is_password || orig.name.trim().is_empty() {
+        return None;
+    }
+    let mut matched: Option<u32> = None;
+    for cand in &fresh_obs.elements {
+        if cand.is_password || !cand.enabled || (cand.in_dialog && !orig.in_dialog) {
+            continue;
+        }
+        if cand.role == orig.role && cand.name == orig.name {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(cand.id);
+        }
+    }
+    let new_id = matched?;
+    Some(match cmd {
+        Command::Press { .. } => Command::Press { target_el: new_id },
+        Command::TypeEl { text, .. } => Command::TypeEl {
+            target_el: new_id,
+            text: text.clone(),
+        },
+        Command::Focus { .. } => Command::Focus { target_el: new_id },
+        Command::Scroll {
+            target: sovereign_dive::ScrollTarget::Element { .. },
+            direction,
+            amount,
+        } => Command::Scroll {
+            target: sovereign_dive::ScrollTarget::Element { id: new_id },
+            direction: *direction,
+            amount: *amount,
+        },
+        other => other.clone(),
+    })
 }
 
 fn record_typed_input(cmd: &Command, had_typed_input: &mut bool, typed_inputs: &mut Vec<String>) {
@@ -298,12 +351,15 @@ pub trait TargetResolver: Send + Sync {
     ) -> Option<(Target, String)>;
 }
 
-/// Optional side-channel hooks for redacted audit emission and confirmed target handoff.
+/// Optional side-channel hooks for redacted audit emission, confirmed target handoff,
+/// and ephemeral in-memory session context (never persisted to Ring memory).
 #[derive(Default, Clone)]
 pub struct DiveLoopHooks {
     pub on_action_audit: Option<Arc<dyn Fn(DiveActionAudit) + Send + Sync>>,
     pub on_instant_audit: Option<Arc<dyn Fn(DiveInstantAudit) + Send + Sync>>,
     pub target_resolver: Option<Arc<dyn TargetResolver>>,
+    /// Recent completed steps from the same in-memory Dive session (capped in prompt).
+    pub prior_steps: Vec<String>,
 }
 
 /// Run one Dive task against the frozen `Desktop` and `DivePolicy` boundaries.
@@ -431,6 +487,8 @@ pub async fn run_dive_with_hooks(
                 memory_writes: 0,
                 had_typed_input: false,
                 typed_inputs: Vec::new(),
+                final_target: active_target,
+                final_target_app: active_target_app,
                 events,
             };
         }
@@ -453,8 +511,116 @@ pub async fn run_dive_with_hooks(
     let mut had_typed_input = false;
     let mut typed_inputs: Vec<String> = Vec::new();
 
+    // Observe once upfront only if match_instant didn't fire; reused for
+    // match_instant_read, match_instant_with_elements, AND Turn 1 (zero double observe).
+    let mut pre_obs: Option<Observation> = None;
+    let mut instant_cmd_opt = match_instant(&req.task);
+    if instant_cmd_opt.is_none() && !cancel.load(Ordering::Relaxed) && policy.lease_alive(&lease) {
+        let obs_res = {
+            let desktop = desktop.clone();
+            let target = active_target;
+            tokio::task::spawn_blocking(move || desktop.observe(target))
+                .await
+                .unwrap_or_else(|e| Err(DiveError::Internal(format!("observe task failed: {e}"))))
+        };
+        if let Ok(obs) = obs_res {
+            if let Some(read_hit) = match_instant_read(&req.task, &obs.elements) {
+                turns = 1;
+                let summary = format!("{}: {}", read_hit.name, read_hit.text);
+                action_seq += 1;
+                if let Some(ref cb) = hooks.on_instant_audit {
+                    cb(DiveInstantAudit {
+                        run_id: req.run_id.clone(),
+                        verb: "read".into(),
+                        mode: req.mode.as_str().into(),
+                        target_app: active_target_app.clone(),
+                        gate_verdict: "allow".into(),
+                        outcome: "read".into(),
+                        typed_len: None,
+                        typed_sha256: None,
+                    });
+                }
+                if let Some(ref cb) = hooks.on_action_audit {
+                    cb(DiveActionAudit {
+                        run_id: req.run_id.clone(),
+                        turn: turns,
+                        seq: action_seq,
+                        verb: "read".into(),
+                        mode: req.mode.as_str().into(),
+                        target_app: active_target_app.clone(),
+                        target_role: Some(read_hit.role.clone()),
+                        target_name: Some(read_hit.name.clone()),
+                        gate_verdict: "allow".into(),
+                        outcome: "read".into(),
+                        settle: "na".into(),
+                        typed_len: None,
+                        typed_sha256: None,
+                    });
+                }
+                emit(DiveSseEvent::DiveAction(DiveActionEvent {
+                    run_id: req.run_id.clone(),
+                    turn: turns,
+                    seq: action_seq,
+                    verb: "read".into(),
+                    human_summary: summary.clone(),
+                    raw_line: format!("read #{} \"{}\"", read_hit.element_id, read_hit.name),
+                    target_role: Some(read_hit.role),
+                    target_name: Some(read_hit.name),
+                    gate_verdict: "allow".into(),
+                    outcome: "read".into(),
+                    settle: "na".into(),
+                    typed_len: None,
+                    ts: now_rfc3339(),
+                }));
+                policy.revoke(&lease, RevokeReason::RunEnd);
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let model_swaps = vlm.swap_count().saturating_sub(swaps_start);
+                emit_state(
+                    &mut emit,
+                    DiveRunStatus::Done.as_str(),
+                    turns,
+                    None,
+                    &active_target_app,
+                    None,
+                );
+                emit(DiveSseEvent::DiveDone(DiveDoneEvent {
+                    run_id: req.run_id.clone(),
+                    status: DiveRunStatus::Done.as_str().into(),
+                    model_claim: ModelClaim::Done.as_str().into(),
+                    model_summary: Some(summary.clone()),
+                    verified: Some(true),
+                    verify_reason: Some("read directly from UIA element".into()),
+                    turns,
+                    elapsed_ms,
+                    model_swaps,
+                    ts: now_rfc3339(),
+                }));
+                return DiveRunResult {
+                    run_id: req.run_id.clone(),
+                    status: DiveRunStatus::Done,
+                    model_claim: ModelClaim::Done,
+                    model_summary: Some(summary),
+                    verified: Some(true),
+                    verify_reason: Some("read directly from UIA element".into()),
+                    turns,
+                    elapsed_ms,
+                    model_swaps,
+                    tainted: true,
+                    memory_writes: 0,
+                    had_typed_input: false,
+                    typed_inputs: Vec::new(),
+                    final_target: active_target,
+                    final_target_app: active_target_app,
+                    events,
+                };
+            }
+            instant_cmd_opt = match_instant_with_elements(&req.task, &obs.elements);
+            pre_obs = Some(obs);
+        }
+    }
+
     // Instant-command fast path (zero LLM call, still gated & audited).
-    if let Some(instant_cmd) = match_instant(&req.task) {
+    if let Some(instant_cmd) = instant_cmd_opt {
         record_typed_input(&instant_cmd, &mut had_typed_input, &mut typed_inputs);
         turns = 1;
         emit_state(&mut emit, "working", turns, Some(&lease), &active_target_app, None);
@@ -466,16 +632,32 @@ pub async fn run_dive_with_hooks(
             final_status = DiveRunStatus::Stopped;
             revoke_reason = RevokeReason::Timeout;
         } else {
-            let obs_res = {
-                let desktop = desktop.clone();
-                let target = active_target;
-                tokio::task::spawn_blocking(move || desktop.observe(target))
-                    .await
-                    .unwrap_or_else(|e| Err(DiveError::Internal(format!("observe task failed: {e}"))))
+            let obs_res = match pre_obs.take() {
+                Some(obs) => Ok(obs),
+                None => {
+                    let desktop = desktop.clone();
+                    let target = active_target;
+                    tokio::task::spawn_blocking(move || desktop.observe(target))
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(DiveError::Internal(format!("observe task failed: {e}")))
+                        })
+                }
             };
             match obs_res {
                 Ok(obs) => {
-                    let verdict = policy.assess(&instant_cmd, None, &obs);
+                    let target_el = instant_cmd.element_id().and_then(|id| obs.element(id));
+                    let opened_app_name = match &instant_cmd {
+                        Command::Open {
+                            target: OpenTarget::App { name },
+                        } => Some(name.clone()),
+                        _ => None,
+                    };
+                    let before_hwnds = match (&opened_app_name, &hooks.target_resolver) {
+                        (Some(app_name), Some(resolver)) => resolver.snapshot_windows(app_name),
+                        _ => Vec::new(),
+                    };
+                    let verdict = policy.assess(&instant_cmd, target_el, &obs);
                     let allowed = match &verdict {
                         GateVerdict::Allow => true,
                         GateVerdict::Confirm { reason } => {
@@ -528,22 +710,41 @@ pub async fn run_dive_with_hooks(
                             Ok(ActOutcome::Applied { .. }) => {
                                 final_status = DiveRunStatus::Done;
                                 model_claim = ModelClaim::Done;
-                                model_summary = Some(humanize_command(&instant_cmd, None));
-                                let settle = {
-                                    let desktop = desktop.clone();
-                                    let obs_before = obs.clone();
-                                    let timeout = cfg.settle_timeout;
-                                    tokio::task::spawn_blocking(move || {
-                                        desktop.settle(&obs_before, timeout).is_changed()
-                                    })
-                                    .await
-                                    .unwrap_or(false)
-                                };
-                                (
-                                    "allow",
-                                    "applied".to_string(),
-                                    if settle { "changed" } else { "unchanged" },
-                                )
+                                model_summary = Some(humanize_command(
+                                    &instant_cmd,
+                                    target_el.map(|e| e.name.as_str()),
+                                ));
+                                // For `open "App"`, skip settling the OLD window (saves ~900-1200ms)
+                                // and immediately track the newly launched window so the next
+                                // command (e.g. "add 7 + 7") auto-targets it seamlessly.
+                                if let Some(app_name) = opened_app_name.as_deref() {
+                                    if let Some(resolver) = hooks.target_resolver.as_ref() {
+                                        if let Some((new_target, new_app)) = resolver
+                                            .resolve_opened_target(app_name, &before_hwnds)
+                                            .await
+                                        {
+                                            active_target = new_target;
+                                            active_target_app = new_app;
+                                        }
+                                    }
+                                    ("allow", "applied".to_string(), "na")
+                                } else {
+                                    let settle = {
+                                        let desktop = desktop.clone();
+                                        let obs_before = obs.clone();
+                                        let timeout = cfg.settle_timeout;
+                                        tokio::task::spawn_blocking(move || {
+                                            desktop.settle(&obs_before, timeout).is_changed()
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    };
+                                    (
+                                        "allow",
+                                        "applied".to_string(),
+                                        if settle { "changed" } else { "unchanged" },
+                                    )
+                                }
                             }
                             Ok(ActOutcome::DryRun { description }) => {
                                 final_status = DiveRunStatus::Done;
@@ -595,8 +796,8 @@ pub async fn run_dive_with_hooks(
                             verb: instant_cmd.verb_name().into(),
                             mode: req.mode.as_str().into(),
                             target_app: active_target_app.clone(),
-                            target_role: None,
-                            target_name: None,
+                            target_role: target_el.map(|e| e.role.clone()),
+                            target_name: target_el.map(|e| e.name.clone()),
                             gate_verdict: gate_label.into(),
                             outcome: outcome_str.clone(),
                             settle: settle_str.into(),
@@ -609,10 +810,13 @@ pub async fn run_dive_with_hooks(
                         turn: turns,
                         seq: action_seq,
                         verb: instant_cmd.verb_name().into(),
-                        human_summary: humanize_command(&instant_cmd, None),
+                        human_summary: humanize_command(
+                            &instant_cmd,
+                            target_el.map(|e| e.name.as_str()),
+                        ),
                         raw_line: format_raw_redacted(&instant_cmd),
-                        target_role: None,
-                        target_name: None,
+                        target_role: target_el.map(|e| e.role.clone()),
+                        target_name: target_el.map(|e| e.name.clone()),
                         gate_verdict: gate_label.into(),
                         outcome: outcome_str,
                         settle: settle_str.into(),
@@ -665,6 +869,8 @@ pub async fn run_dive_with_hooks(
             memory_writes: 0,
             had_typed_input,
             typed_inputs,
+            final_target: active_target,
+            final_target_app: active_target_app,
             events,
         };
     }
@@ -689,12 +895,15 @@ pub async fn run_dive_with_hooks(
         turns += 1;
         emit_state(&mut emit, "thinking", turns, Some(&lease), &active_target_app, None);
 
-        let obs = {
-            let desktop = desktop.clone();
-            let target = active_target;
-            tokio::task::spawn_blocking(move || desktop.observe(target))
-                .await
-                .unwrap_or_else(|e| Err(DiveError::Internal(format!("observe task failed: {e}"))))
+        let obs = match pre_obs.take() {
+            Some(o) => Ok(o),
+            None => {
+                let desktop = desktop.clone();
+                let target = active_target;
+                tokio::task::spawn_blocking(move || desktop.observe(target))
+                    .await
+                    .unwrap_or_else(|e| Err(DiveError::Internal(format!("observe task failed: {e}"))))
+            }
         };
         let obs = match obs {
             Ok(o) => o,
@@ -734,6 +943,7 @@ pub async fn run_dive_with_hooks(
             confirmed: &confirmed_log,
             feedback: &feedback,
             inspect_note: inspect_note.as_deref(),
+            prior_steps: &hooks.prior_steps,
         };
         let user_message = build_user_message(&ctx);
         inspect_note = None;
@@ -774,6 +984,8 @@ pub async fn run_dive_with_hooks(
         let mut os_attempted = 0u32;
         let mut os_refused = 0u32;
         let mut done_requested: Option<String> = None;
+        let mut current_obs = obs.clone();
+        let mut obs_consumed = false;
 
         emit_state(&mut emit, "working", turns, Some(&lease), &active_target_app, None);
 
@@ -843,8 +1055,54 @@ pub async fn run_dive_with_hooks(
             }
 
             os_attempted += 1;
+            // Single-use obs_id multi-command batching: if an earlier command in this
+            // turn already consumed `obs_id`, mint a fresh observation and remap the
+            // target element safely by `(role, name)` — zero extra GPU VLM call!
+            let cmd = if obs_consumed {
+                if cancel.load(Ordering::Relaxed) {
+                    final_status = DiveRunStatus::Stopped;
+                    revoke_reason = RevokeReason::Stop;
+                    break 'run;
+                }
+                if !policy.lease_alive(&lease) {
+                    final_status = DiveRunStatus::Stopped;
+                    revoke_reason = RevokeReason::Timeout;
+                    break 'run;
+                }
+                let fresh = {
+                    let desktop = desktop.clone();
+                    let target = active_target;
+                    tokio::task::spawn_blocking(move || desktop.observe(target))
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(DiveError::Internal(format!("observe task failed: {e}")))
+                        })
+                };
+                match fresh {
+                    Ok(fobs) => match remap_command_to_fresh_obs(&cmd, &obs, &fobs) {
+                        Some(remapped) => {
+                            current_obs = fobs;
+                            obs_consumed = false;
+                            remapped
+                        }
+                        None => {
+                            feedback.push(format!(
+                                "batch paused before `{}`: UI changed; re-observing",
+                                format_raw_redacted(&cmd)
+                            ));
+                            break;
+                        }
+                    },
+                    Err(err) => {
+                        feedback.push(format!("batch paused: could not re-observe ({err})"));
+                        break;
+                    }
+                }
+            } else {
+                cmd
+            };
             record_typed_input(&cmd, &mut had_typed_input, &mut typed_inputs);
-            let el = cmd.element_id().and_then(|id| obs.element(id));
+            let el = cmd.element_id().and_then(|id| current_obs.element(id));
             let key = command_key(&cmd);
             let is_repeat = cmd.is_mutating()
                 && recent_mutating
@@ -917,7 +1175,7 @@ pub async fn run_dive_with_hooks(
                 break 'run;
             }
 
-            let verdict = policy.assess(&cmd, el, &obs);
+            let verdict = policy.assess(&cmd, el, &current_obs);
             let (gate_label, allowed, deny_reason) = match &verdict {
                 GateVerdict::Allow => ("allow", true, None),
                 GateVerdict::Deny { reason } => ("deny", false, Some(reason.clone())),
@@ -999,9 +1257,10 @@ pub async fn run_dive_with_hooks(
 
             let act_res = {
                 let desktop = desktop.clone();
-                let obs_id = obs.obs_id.clone();
+                let obs_id = current_obs.obs_id.clone();
                 let cmd_owned = cmd.clone();
                 let mode = req.mode;
+                obs_consumed = true;
                 tokio::task::spawn_blocking(move || desktop.act(&obs_id, &cmd_owned, mode))
                     .await
                     .unwrap_or_else(|e| Err(DiveError::Internal(format!("act task failed: {e}"))))
@@ -1017,23 +1276,29 @@ pub async fn run_dive_with_hooks(
                         {
                             recent_mutating.pop_front();
                         }
-                        let settled = {
-                            let desktop = desktop.clone();
-                            let obs_before = obs.clone();
-                            let timeout = cfg.settle_timeout;
-                            tokio::task::spawn_blocking(move || desktop.settle(&obs_before, timeout))
-                                .await
-                                .unwrap_or(Settle::Unchanged { changed_ratio: 0.0 })
-                        };
-                        match settled {
-                            Settle::Changed { .. } => {
-                                settle_label = "changed";
-                                last_mutating_unchanged = false;
-                            }
-                            Settle::Unchanged { .. } => {
-                                settle_label = "unchanged";
-                                last_mutating_unchanged = true;
-                                feedback.push("no visible change".into());
+                        if opened_app_name.is_some() {
+                            // Do not burn ~900ms settling the OLD window when launching a new app.
+                            settle_label = "na";
+                            last_mutating_unchanged = false;
+                        } else {
+                            let settled = {
+                                let desktop = desktop.clone();
+                                let obs_before = current_obs.clone();
+                                let timeout = cfg.settle_timeout;
+                                tokio::task::spawn_blocking(move || desktop.settle(&obs_before, timeout))
+                                    .await
+                                    .unwrap_or(Settle::Unchanged { changed_ratio: 0.0 })
+                            };
+                            match settled {
+                                Settle::Changed { .. } => {
+                                    settle_label = "changed";
+                                    last_mutating_unchanged = false;
+                                }
+                                Settle::Unchanged { .. } => {
+                                    settle_label = "unchanged";
+                                    last_mutating_unchanged = true;
+                                    feedback.push("no visible change".into());
+                                }
                             }
                         }
                     }
@@ -1341,6 +1606,8 @@ pub async fn run_dive_with_hooks(
         memory_writes: 0,
         had_typed_input,
         typed_inputs,
+        final_target: active_target,
+        final_target_app: active_target_app,
         events,
     }
 }
@@ -1868,6 +2135,7 @@ mod tests {
             target_resolver: Some(Arc::new(StubResolver {
                 resolved: Some((new_target, "explorer.exe".into())),
             })),
+            ..Default::default()
         };
         let res = run_dive_with_hooks(
             &test_req("Open file manager and create a new folder", Mode::Background),
@@ -1930,6 +2198,7 @@ mod tests {
             target_resolver: Some(Arc::new(StubResolver {
                 resolved: Some((new_target, "explorer.exe".into())),
             })),
+            ..Default::default()
         };
         let res = run_dive_with_hooks(
             &test_req("Open file manager and create a new folder", Mode::Background),
@@ -1968,6 +2237,7 @@ mod tests {
             on_action_audit: Some(Arc::new(move |rec| act_cb.lock().unwrap().push(rec))),
             on_instant_audit: Some(Arc::new(move |rec| inst_cb.lock().unwrap().push(rec))),
             target_resolver: None,
+            ..Default::default()
         };
         let res = run_dive_with_hooks(
             &test_req("scroll down", Mode::Background),
@@ -1986,5 +2256,139 @@ mod tests {
         assert_eq!(inst[0].verb, "scroll");
         assert_eq!(inst[0].outcome, "applied");
         assert_eq!(actions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_command_batch_reobserves_fresh_obs_id_without_extra_vlm_call() {
+        let desktop = Arc::new(FakeDesktop::default_fixture());
+        let policy = Arc::new(StubPolicy::allow());
+        let vlm = Arc::new(UserCapturingVlm {
+            turns: Mutex::new(
+                vec![
+                    TurnOutput {
+                        text: "press #1\npress #2\ndone \"Pressed both\"".into(),
+                        truncated: false,
+                    },
+                ]
+                .into(),
+            ),
+            seen_users: Mutex::new(Vec::new()),
+        });
+        let res = run_dive_with_hooks(
+            &test_req("Click OK then Cancel in sequence", Mode::Background),
+            &DiveLoopConfig::default(),
+            desktop.clone(),
+            policy,
+            vlm.clone(),
+            Arc::new(AtomicBool::new(false)),
+            DiveLoopHooks {
+                prior_steps: vec!["Opened fixture".into()],
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(res.status, DiveRunStatus::Done);
+        assert_eq!(res.turns, 1, "both presses must finish in ONE VLM turn");
+        assert_eq!(vlm.seen_users.lock().unwrap().len(), 1);
+        assert_eq!(desktop.recorded_acts().len(), 2);
+        // Initial pre-observe + fresh observe for command #2 = 2 observations total.
+        assert_eq!(desktop.observe_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn instant_read_and_element_press_bypass_vlm_and_audit() {
+        let desktop = Arc::new(FakeDesktop::default_fixture());
+        let policy = Arc::new(StubPolicy::allow());
+        let vlm = Arc::new(ScriptedVlm::new(
+            vec![],
+            VerifyOutput {
+                complete: true,
+                reason: "n/a".into(),
+            },
+        ));
+        let instants = Arc::new(Mutex::new(Vec::new()));
+        let inst_cb = instants.clone();
+        let res_press = run_dive_with_hooks(
+            &test_req("Click OK", Mode::Background),
+            &DiveLoopConfig::default(),
+            desktop.clone(),
+            policy.clone(),
+            vlm.clone(),
+            Arc::new(AtomicBool::new(false)),
+            DiveLoopHooks {
+                on_instant_audit: Some(Arc::new(move |rec| inst_cb.lock().unwrap().push(rec))),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(res_press.status, DiveRunStatus::Done);
+        assert!(vlm.seen_systems.lock().unwrap().is_empty());
+        assert_eq!(desktop.recorded_acts().len(), 1);
+        assert_eq!(instants.lock().unwrap()[0].verb, "press");
+    }
+
+    #[tokio::test]
+    async fn instant_open_app_updates_final_target_without_settling_old_window() {
+        let new_target = Target::new(300, 3000, 0x30);
+        let desktop = Arc::new(FakeDesktop::default_fixture());
+        let policy = Arc::new(StubPolicy::allow());
+        let vlm = Arc::new(ScriptedVlm::new(
+            vec![],
+            VerifyOutput {
+                complete: true,
+                reason: "n/a".into(),
+            },
+        ));
+        let res = run_dive_with_hooks(
+            &test_req("open calculator", Mode::Background),
+            &DiveLoopConfig::default(),
+            desktop,
+            policy,
+            vlm.clone(),
+            Arc::new(AtomicBool::new(false)),
+            DiveLoopHooks {
+                target_resolver: Some(Arc::new(StubResolver {
+                    resolved: Some((new_target, "CalculatorApp.exe".into())),
+                })),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(res.status, DiveRunStatus::Done);
+        assert!(vlm.seen_systems.lock().unwrap().is_empty());
+        assert_eq!(res.final_target, new_target);
+        assert_eq!(res.final_target_app, "CalculatorApp.exe");
+        assert!(res
+            .events
+            .iter()
+            .any(|e| matches!(e, DiveSseEvent::DiveAction(a) if a.verb == "open" && a.settle == "na")));
+    }
+
+    #[test]
+    fn remap_command_to_fresh_obs_refuses_missing_password_or_dialog_elements() {
+        let base = FakeDesktop::default_fixture().observe(Target::new(1, 1, 1)).unwrap();
+        let mut fresh = base.clone();
+        // Move OK from id 1 to id 99 -> remaps cleanly.
+        fresh.elements[0].id = 99;
+        assert_eq!(
+            remap_command_to_fresh_obs(&Command::Press { target_el: 1 }, &base, &fresh),
+            Some(Command::Press { target_el: 99 })
+        );
+        // If the element becomes a password field -> refuse batch.
+        fresh.elements[0].is_password = true;
+        assert_eq!(
+            remap_command_to_fresh_obs(&Command::Press { target_el: 1 }, &base, &fresh),
+            None
+        );
+        // If the element jumps into a new dialog -> refuse batch.
+        fresh.elements[0].is_password = false;
+        fresh.elements[0].in_dialog = true;
+        assert_eq!(
+            remap_command_to_fresh_obs(&Command::Press { target_el: 1 }, &base, &fresh),
+            None
+        );
     }
 }

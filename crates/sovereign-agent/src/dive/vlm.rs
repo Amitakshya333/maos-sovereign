@@ -369,4 +369,69 @@ mod tests {
         assert!(schema.strict);
         assert_eq!(schema.schema["required"], json!(["complete", "reason"]));
     }
+
+    #[test]
+    fn build_turn_messages_carries_compacted_elements_and_verify_budget_is_capped() {
+        use crate::dive::prompt::{build_user_message, TurnContext, SYSTEM_PROMPT};
+        use sovereign_dive::{Mode, Rect};
+
+        const { assert!(DEFAULT_VERIFY_MAX_TOKENS <= 128); }
+
+        let mut elements: Vec<AxElement> = (1..=45)
+            .map(|i| AxElement {
+                id: i,
+                role: if i <= 40 { "pane".into() } else { "button".into() },
+                name: if i <= 40 { String::new() } else { format!("Key {i}") },
+                value_preview: None,
+                is_password: false,
+                enabled: true,
+                rect: Rect::new(0, i as i32 * 10, 40, 20),
+                in_dialog: false,
+                patterns: vec![],
+            })
+            .collect();
+        elements.push(AxElement {
+            id: 46,
+            role: "field".into(),
+            name: "Password".into(),
+            value_preview: Some("TOP_SECRET_123".into()),
+            is_password: true,
+            enabled: true,
+            rect: Rect::new(0, 500, 120, 20),
+            in_dialog: false,
+            patterns: vec![],
+        });
+
+        let ctx = TurnContext {
+            task: "Press Key 41",
+            target_app: Some("Calculator"),
+            mode: Mode::Background,
+            turn: 1,
+            max_turns: 8,
+            frame_width: 320,
+            frame_height: 500,
+            elements: &elements,
+            confirmed: &[],
+            feedback: &[],
+            inspect_note: None,
+            prior_steps: &["Opened Calculator".into()],
+        };
+        let user_msg = build_user_message(&ctx);
+        let msgs = build_turn_messages(&TurnInput {
+            system_prompt: SYSTEM_PROMPT.to_owned(),
+            user_message: user_msg,
+            frame_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            max_tokens: 300,
+        });
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, SYSTEM_PROMPT);
+        assert!(msgs[0].images.is_empty());
+        assert_eq!(msgs[1].images.len(), 1);
+        assert!(msgs[1].content.contains("Recent session steps: Opened Calculator"));
+        assert!(!msgs[1].content.contains("#1 pane \"\""));
+        assert!(msgs[1].content.contains("#41 button \"Key 41\""));
+        assert!(!msgs[1].content.contains("#41 button \"Key 41\" @("));
+        assert!(msgs[1].content.contains("#46 field \"Password\" [password]"));
+        assert!(!msgs[1].content.contains("TOP_SECRET_123"));
+    }
 }

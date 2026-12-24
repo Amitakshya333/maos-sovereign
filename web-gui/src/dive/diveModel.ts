@@ -74,10 +74,52 @@ export interface DiveStarterChip {
 }
 
 export const DIVE_STARTER_CHIPS: readonly DiveStarterChip[] = [
-  { id: 'click-ok', label: 'Click OK', prompt: 'Click the OK button.' },
+  { id: 'open-calculator', label: 'Open Calculator', prompt: 'Open Calculator.' },
+  { id: 'open-file-manager', label: 'Open File Manager', prompt: 'Open File Manager.' },
   { id: 'read-screen', label: 'Read screen', prompt: 'Read what is on the screen.' },
-  { id: 'summarize-window', label: 'Summarize window', prompt: 'Summarize this window.' },
 ];
+
+/** Clean a wire target app name: trim, strip trailing `.exe`, hide the frame host. */
+function cleanTargetAppName(targetApp: string | null | undefined): string | null {
+  const clean = (targetApp ?? '').trim().replace(/\.exe$/i, '').trim();
+  if (!clean || /^applicationframehost$/i.test(clean)) return null;
+  return clean;
+}
+
+/**
+ * Compact Auto target pill label.
+ * Auto mode: `Auto · Calculator`, or `Auto · follows your task` when no app
+ * is resolved yet. Manual override drops the Auto prefix (`notepad`).
+ */
+export function formatAutoTargetLabel(
+  targetApp: string | null | undefined,
+  manualOverride = false,
+): string {
+  const clean = cleanTargetAppName(targetApp);
+  if (manualOverride) return clean ?? 'Open window';
+  return clean ? `Auto · ${clean}` : 'Auto · follows your task';
+}
+
+/** Window handle to send on run start: omitted (undefined) in Auto mode. */
+export function resolveTargetHwndPayload(
+  manualOverride: boolean,
+  selectedHwnd: number | null | undefined,
+): number | undefined {
+  if (!manualOverride) return undefined;
+  if (typeof selectedHwnd !== 'number' || !Number.isFinite(selectedHwnd) || selectedHwnd <= 0) {
+    return undefined;
+  }
+  return selectedHwnd;
+}
+
+/** Keep only the most recent `max` continuous-session steps (default 4). */
+export function capSessionSteps(
+  steps: readonly string[] | null | undefined,
+  max = 4,
+): string[] {
+  if (!Array.isArray(steps) || max <= 0) return [];
+  return steps.slice(-max);
+}
 
 export interface FormattedTargetWindow {
   label: string;

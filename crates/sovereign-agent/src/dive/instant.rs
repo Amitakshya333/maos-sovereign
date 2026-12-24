@@ -185,6 +185,130 @@ pub fn match_instant_read(text: &str, elements: &[AxElement]) -> Option<InstantR
     None
 }
 
+/// Return the app name when `cmd` is `Command::Open { target: OpenTarget::App { name } }`.
+pub fn is_open_app_command(cmd: &Command) -> Option<&str> {
+    match cmd {
+        Command::Open {
+            target: OpenTarget::App { name },
+        } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(word) {
+        let start = offset + rel;
+        let end = start + word.len();
+        let left_ok = start == 0 || !haystack[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+        let right_ok = end == haystack.len() || !haystack[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + word.len().max(1);
+    }
+    false
+}
+
+fn is_number_token(tok: &str) -> bool {
+    let s = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '?' | '!' | ':' | ';'));
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_digit = false;
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+        } else if ch == '.' || (i == 0 && ch == '-') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+fn looks_like_arithmetic(lower: &str) -> bool {
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    // Space-separated: "7 + 7", "add 7 + 7", "multiply 6 * 8", "6 x 8", "10 - 3".
+    for w in tokens.windows(3) {
+        let op = w[1];
+        if is_number_token(w[0])
+            && is_number_token(w[2])
+            && matches!(
+                op,
+                "+" | "-" | "*" | "/" | "x" | "×" | "÷" | "plus" | "minus" | "times"
+            )
+        {
+            return true;
+        }
+    }
+    // "12 divided by 4"
+    for w in tokens.windows(4) {
+        if is_number_token(w[0]) && w[1] == "divided" && w[2] == "by" && is_number_token(w[3]) {
+            return true;
+        }
+    }
+    // Compact form without spaces: "7+7", "6*8", "12/4", "9×3", "8÷2" (avoid paths/URLs/dates).
+    for raw in tokens {
+        if raw.contains("://") || raw.contains('\\') || raw.matches('/').count() > 1 {
+            continue;
+        }
+        let tok = raw.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '?' | '!' | ':' | ';'));
+        for op in ['+', '*', '×', '÷', '/'] {
+            if let Some((left, right)) = tok.split_once(op) {
+                if !left.is_empty() && !right.is_empty() && is_number_token(left) && is_number_token(right) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic app-name hint for Dive auto-targeting from a task prompt.
+/// Never suggests shells (`cmd` / `powershell`) per R1.
+pub fn match_task_app_hint(task: &str) -> Option<&'static str> {
+    let lower = task.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("visual studio code") || contains_word(&lower, "vscode") || lower.contains("vs code") {
+        return Some("code");
+    }
+    if lower.contains("windows terminal") || contains_word(&lower, "terminal") {
+        return Some("wt");
+    }
+    if contains_word(&lower, "notepad") {
+        return Some("notepad");
+    }
+    if contains_word(&lower, "paint") || contains_word(&lower, "mspaint") {
+        return Some("paint");
+    }
+    if lower.contains("file explorer")
+        || lower.contains("file manager")
+        || contains_word(&lower, "explorer")
+        || lower.contains("this pc")
+        || lower.contains("my computer")
+        || lower.contains("create a file")
+        || lower.contains("new folder")
+        || lower.contains("create a folder")
+    {
+        return Some("explorer");
+    }
+    if contains_word(&lower, "settings") {
+        return Some("settings");
+    }
+    if contains_word(&lower, "calculator")
+        || contains_word(&lower, "calc")
+        || contains_word(&lower, "calculate")
+        || looks_like_arithmetic(&lower)
+    {
+        return Some("calculator");
+    }
+    None
+}
+
 /// Match simple unambiguous commands that need no VLM call.
 /// Returns `None` for multi-step or task-like phrases so the planner handles them.
 pub fn match_instant(text: &str) -> Option<Command> {
@@ -393,5 +517,54 @@ mod tests {
             })
         );
         assert_eq!(match_instant_read("read Password", &els), None);
+    }
+
+    #[test]
+    fn match_task_app_hint_and_is_open_app_command() {
+        assert_eq!(match_task_app_hint("open calculator"), Some("calculator"));
+        assert_eq!(match_task_app_hint("calc 12 + 3"), Some("calculator"));
+        assert_eq!(match_task_app_hint("7 + 7"), Some("calculator"));
+        assert_eq!(match_task_app_hint("add 7 + 7"), Some("calculator"));
+        assert_eq!(match_task_app_hint("multiply 6 * 8"), Some("calculator"));
+        assert_eq!(match_task_app_hint("calculate 12 divided by 4"), Some("calculator"));
+        assert_eq!(match_task_app_hint("12/4"), Some("calculator"));
+        assert_eq!(match_task_app_hint("open file manager"), Some("explorer"));
+        assert_eq!(match_task_app_hint("open file explorer"), Some("explorer"));
+        assert_eq!(match_task_app_hint("show this pc"), Some("explorer"));
+        assert_eq!(match_task_app_hint("open my computer"), Some("explorer"));
+        assert_eq!(match_task_app_hint("create a file called notes.txt"), Some("explorer"));
+        assert_eq!(match_task_app_hint("create a folder named reports"), Some("explorer"));
+        assert_eq!(match_task_app_hint("make a new folder"), Some("explorer"));
+        assert_eq!(match_task_app_hint("open vs code"), Some("code"));
+        assert_eq!(match_task_app_hint("switch to vscode"), Some("code"));
+        assert_eq!(match_task_app_hint("launch Visual Studio Code"), Some("code"));
+        assert_eq!(match_task_app_hint("type hi in notepad"), Some("notepad"));
+        assert_eq!(match_task_app_hint("open paint"), Some("paint"));
+        assert_eq!(match_task_app_hint("open display settings"), Some("settings"));
+        assert_eq!(match_task_app_hint("open windows terminal"), Some("wt"));
+        assert_eq!(match_task_app_hint("open terminal"), Some("wt"));
+        // R1: never hint cmd or powershell; avoid date/path false positives.
+        assert_eq!(match_task_app_hint("open cmd"), None);
+        assert_eq!(match_task_app_hint("open powershell"), None);
+        assert_eq!(match_task_app_hint("check 2026-12-25"), None);
+        assert_eq!(match_task_app_hint("open https://example.com/a/b"), None);
+
+        assert_eq!(
+            is_open_app_command(&Command::Open {
+                target: OpenTarget::App {
+                    name: "Calculator".into(),
+                },
+            }),
+            Some("Calculator")
+        );
+        assert_eq!(
+            is_open_app_command(&Command::Open {
+                target: OpenTarget::Url {
+                    url: "https://example.com".into(),
+                },
+            }),
+            None
+        );
+        assert_eq!(is_open_app_command(&Command::Press { target_el: 1 }), None);
     }
 }

@@ -108,6 +108,9 @@ export interface DiveCreateRunResponse {
   lease_id: string;
   lease_expires_at: string;
   approval_id: string | null;
+  resolved_target_app?: string;
+  resolved_target_hwnd?: number;
+  auto_targeted?: boolean;
 }
 
 export interface DiveStopRunResponse {
@@ -138,6 +141,9 @@ export interface DiveStatusResponse {
   voice_hotkey: string;
   voice_error: string | null;
   dive_available: boolean;
+  last_target_app?: string | null;
+  last_target_hwnd?: number | null;
+  session_steps?: string[];
 }
 
 export interface DiveTargetWindow {

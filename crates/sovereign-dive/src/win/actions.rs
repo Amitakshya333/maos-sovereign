@@ -27,7 +27,8 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
@@ -361,10 +362,10 @@ unsafe fn query_patterns(el: &IUIAutomationElement) -> Patterns {
     }
 }
 
-unsafe fn read_live_subtree_elements(
+unsafe fn build_subtree_root_and_cache(
     uia: &IUIAutomation,
     target: Target,
-) -> DiveResult<Vec<(AxElement, IUIAutomationElement)>> {
+) -> DiveResult<(IUIAutomationCacheRequest, IUIAutomationElement)> {
     // SAFETY: Invoked exclusively on the dedicated UIA COM thread.
     unsafe {
         let cache = uia
@@ -396,18 +397,116 @@ unsafe fn read_live_subtree_elements(
         let root = uia
             .ElementFromHandleBuildCache(HWND(uia_hwnd as *mut c_void), &cache)
             .map_err(|e| DiveError::UiaUnavailable(format!("ElementFromHandleBuildCache: {e}")))?;
+        Ok((cache, root))
+    }
+}
 
+unsafe fn read_live_subtree_elements(
+    uia: &IUIAutomation,
+    target: Target,
+) -> DiveResult<Vec<(AxElement, IUIAutomationElement)>> {
+    // SAFETY: Invoked exclusively on the dedicated UIA COM thread.
+    unsafe {
+        let (_cache, root) = build_subtree_root_and_cache(uia, target)?;
         let mut out = Vec::new();
         let mut visited = 0usize;
-        collect_cached(
+        collect_cached(&root, target.pid, false, 0, &mut visited, &mut out);
+        Ok(out)
+    }
+}
+
+unsafe fn find_live_element_early(
+    uia: &IUIAutomation,
+    obs: &Observation,
+    expected: &AxElement,
+) -> DiveResult<Option<(AxElement, IUIAutomationElement)>> {
+    // SAFETY: Invoked exclusively on the dedicated UIA COM thread.
+    unsafe {
+        let (_cache, root) = build_subtree_root_and_cache(uia, obs.target)?;
+        let mut visited = 0usize;
+        Ok(collect_cached_until(
             &root,
-            target.pid,
+            obs,
+            expected,
+            obs.target.pid,
             false,
             0,
             &mut visited,
-            &mut out,
-        );
-        Ok(out)
+        ))
+    }
+}
+
+unsafe fn collect_cached_until(
+    el: &IUIAutomationElement,
+    obs: &Observation,
+    expected: &AxElement,
+    target_pid: u32,
+    under_password: bool,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<(AxElement, IUIAutomationElement)> {
+    if depth > MAX_UIA_DEPTH || *visited >= MAX_UIA_NODES {
+        return None;
+    }
+    *visited += 1;
+    // SAFETY: Cached reads on element created by this thread's UIA client.
+    unsafe {
+        let el_pid = el.CachedProcessId().unwrap_or(0) as u32;
+        if el_pid != 0 && el_pid != target_pid {
+            return None;
+        }
+        let ct = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+        // Fail closed: unreadable IsPassword is treated as secret.
+        let is_password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+        let role = role_from_control_type(ct).to_owned();
+        let name = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
+        let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+        let r = el.CachedBoundingRectangle().unwrap_or_default();
+        let rect = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        let effective_password = is_password || under_password;
+        let mapped = physical_to_frame(obs, r);
+        if role == expected.role && name == expected.name && rect_close(mapped, expected.rect) {
+            return Some((
+                AxElement {
+                    id: expected.id,
+                    role,
+                    name,
+                    value_preview: None,
+                    is_password: effective_password,
+                    enabled,
+                    rect,
+                    in_dialog: false,
+                    patterns: Vec::new(),
+                },
+                el.clone(),
+            ));
+        }
+        if effective_password {
+            // Never walk children beneath a password field.
+            return None;
+        }
+        if let Ok(children) = el.GetCachedChildren() {
+            let n = children.Length().unwrap_or(0);
+            for i in 0..n {
+                if *visited >= MAX_UIA_NODES {
+                    break;
+                }
+                if let Ok(child) = children.GetElement(i) {
+                    if let Some(found) = collect_cached_until(
+                        &child,
+                        obs,
+                        expected,
+                        target_pid,
+                        false,
+                        depth + 1,
+                        visited,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -470,25 +569,6 @@ unsafe fn collect_cached(
     }
 }
 
-fn match_live_element<'a>(
-    obs: &Observation,
-    expected: &AxElement,
-    live: &'a [(AxElement, IUIAutomationElement)],
-) -> Option<&'a (AxElement, IUIAutomationElement)> {
-    live.iter().find(|(cand, _)| {
-        let mapped = physical_to_frame(
-            obs,
-            RECT {
-                left: cand.rect.x,
-                top: cand.rect.y,
-                right: cand.rect.right(),
-                bottom: cand.rect.bottom(),
-            },
-        );
-        cand.role == expected.role && cand.name == expected.name && rect_close(mapped, expected.rect)
-    })
-}
-
 enum UiaReq {
     Press {
         obs: Observation,
@@ -540,22 +620,22 @@ fn exec_uia_press(
             reason: "secure password fields are never pressed".to_owned(),
         };
     }
-    let live = match unsafe { read_live_subtree_elements(uia, obs.target) } {
-        Ok(v) => v,
+    let (meta, el) = match unsafe { find_live_element_early(uia, obs, expected) } {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return ActOutcome::StaleTarget {
+                reason: format!(
+                    "element #{} ({} \"{}\") moved or disappeared",
+                    expected.id, expected.role, expected.name
+                ),
+            };
+        }
         Err(e) => {
             return ActOutcome::Refused {
                 code: "uia_unavailable".to_owned(),
                 reason: e.to_string(),
             };
         }
-    };
-    let Some((meta, el)) = match_live_element(obs, expected, &live) else {
-        return ActOutcome::StaleTarget {
-            reason: format!(
-                "element #{} ({} \"{}\") moved or disappeared",
-                expected.id, expected.role, expected.name
-            ),
-        };
     };
     if meta.is_password {
         return ActOutcome::Refused {
@@ -569,7 +649,7 @@ fn exec_uia_press(
             reason: format!("element #{} is disabled", expected.id),
         };
     }
-    let patterns = unsafe { query_patterns(el) };
+    let patterns = unsafe { query_patterns(&el) };
     let planned = match plan_press_or_focus(&meta.role, meta.is_password, patterns, background) {
         Ok(p) => p,
         Err((code, reason)) => return ActOutcome::Refused { code, reason },
@@ -628,22 +708,22 @@ fn exec_uia_type_el(
             reason: "secure password fields are never typed into by element".to_owned(),
         });
     }
-    let live = match unsafe { read_live_subtree_elements(uia, obs.target) } {
-        Ok(v) => v,
+    let (meta, el) = match unsafe { find_live_element_early(uia, obs, expected) } {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Ok(ActOutcome::StaleTarget {
+                reason: format!(
+                    "element #{} ({} \"{}\") moved or disappeared",
+                    expected.id, expected.role, expected.name
+                ),
+            });
+        }
         Err(e) => {
             return Ok(ActOutcome::Refused {
                 code: "uia_unavailable".to_owned(),
                 reason: e.to_string(),
             });
         }
-    };
-    let Some((meta, el)) = match_live_element(obs, expected, &live) else {
-        return Ok(ActOutcome::StaleTarget {
-            reason: format!(
-                "element #{} ({} \"{}\") moved or disappeared",
-                expected.id, expected.role, expected.name
-            ),
-        });
     };
     if meta.is_password {
         return Ok(ActOutcome::Refused {
@@ -728,19 +808,19 @@ fn exec_uia_focus(
                 .to_owned(),
         };
     }
-    let live = match unsafe { read_live_subtree_elements(uia, obs.target) } {
-        Ok(v) => v,
+    let (meta, el) = match unsafe { find_live_element_early(uia, obs, expected) } {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return ActOutcome::StaleTarget {
+                reason: format!("element #{} moved or disappeared", expected.id),
+            };
+        }
         Err(e) => {
             return ActOutcome::Refused {
                 code: "uia_unavailable".to_owned(),
                 reason: e.to_string(),
             };
         }
-    };
-    let Some((meta, el)) = match_live_element(obs, expected, &live) else {
-        return ActOutcome::StaleTarget {
-            reason: format!("element #{} moved or disappeared", expected.id),
-        };
     };
     if meta.is_password {
         return ActOutcome::Refused {
@@ -768,19 +848,19 @@ fn exec_uia_scroll(
     direction: ScrollDir,
     amount: u32,
 ) -> ActOutcome {
-    let live = match unsafe { read_live_subtree_elements(uia, obs.target) } {
-        Ok(v) => v,
+    let (_meta, el) = match unsafe { find_live_element_early(uia, obs, expected) } {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return ActOutcome::StaleTarget {
+                reason: format!("element #{} moved or disappeared", expected.id),
+            };
+        }
         Err(e) => {
             return ActOutcome::Refused {
                 code: "uia_unavailable".to_owned(),
                 reason: e.to_string(),
             };
         }
-    };
-    let Some((_, el)) = match_live_element(obs, expected, &live) else {
-        return ActOutcome::StaleTarget {
-            reason: format!("element #{} moved or disappeared", expected.id),
-        };
     };
     // SAFETY: ScrollPattern query/invocation on live UIA element.
     unsafe {
@@ -944,8 +1024,18 @@ pub fn builtin_windows_app(app_name: &str) -> Option<(&'static str, Option<&'sta
     }
 }
 
+/// Normalize friendly aliases onto their Start-menu shortcut stem without
+/// allowing any shell/admin executable name.
+pub fn normalize_shortcut_needle(app_name: &str) -> String {
+    let key = app_name.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "vs code" | "vscode" | "visual studio code" => "visual studio code".to_owned(),
+        _ => key,
+    }
+}
+
 fn find_start_menu_shortcut(app_name: &str) -> (Option<PathBuf>, bool) {
-    let needle = app_name.trim().to_ascii_lowercase();
+    let needle = normalize_shortcut_needle(app_name);
     if needle.is_empty() {
         return (None, false);
     }
@@ -2042,6 +2132,12 @@ mod tests {
         assert_eq!(builtin_windows_app("powershell"), None);
         assert_eq!(builtin_windows_app("pwsh"), None);
         assert_eq!(builtin_windows_app("regedit"), None);
+        assert_eq!(normalize_shortcut_needle("vs code"), "visual studio code");
+        assert_eq!(normalize_shortcut_needle("VSCode"), "visual studio code");
+        assert_eq!(
+            normalize_shortcut_needle("Visual Studio Code"),
+            "visual studio code"
+        );
     }
 
     #[test]

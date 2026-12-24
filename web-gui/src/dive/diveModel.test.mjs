@@ -15,6 +15,9 @@ import {
   buildSafeSpokenSummary,
   confirmKeyboardHint,
   resolveDivePanelVisibility,
+  formatAutoTargetLabel,
+  resolveTargetHwndPayload,
+  capSessionSteps,
 } from './diveModel.ts';
 
 const TS = '2026-12-19T10:00:00Z';
@@ -216,6 +219,44 @@ test('starter chips provide 3 compact one-click prompts', () => {
     assert.ok(chip.label.trim().length > 0);
     assert.ok(chip.prompt.trim().length > 0);
   }
+  const prompts = DIVE_STARTER_CHIPS.map((c) => c.prompt).join(' ');
+  assert.match(prompts, /Calculator/);
+  assert.match(prompts, /File Manager/);
+  assert.match(prompts, /Read/);
+});
+
+test('formatAutoTargetLabel strips .exe and ApplicationFrameHost noise', () => {
+  assert.equal(formatAutoTargetLabel('Calculator.exe', false), 'Auto · Calculator');
+  assert.equal(formatAutoTargetLabel('notepad.exe', false), 'Auto · notepad');
+  assert.equal(formatAutoTargetLabel('ApplicationFrameHost.exe', false), 'Auto · follows your task');
+  assert.equal(formatAutoTargetLabel('ApplicationFrameHost', false), 'Auto · follows your task');
+  assert.equal(formatAutoTargetLabel(null, false), 'Auto · follows your task');
+  assert.equal(formatAutoTargetLabel(undefined, false), 'Auto · follows your task');
+  assert.equal(formatAutoTargetLabel('', false), 'Auto · follows your task');
+  assert.equal(formatAutoTargetLabel('  Calculator.exe  ', false), 'Auto · Calculator');
+  // Manual override drops the Auto prefix and shows the chosen app cleanly.
+  assert.equal(formatAutoTargetLabel('notepad.exe', true), 'notepad');
+  assert.equal(formatAutoTargetLabel(null, true), 'Open window');
+});
+
+test('resolveTargetHwndPayload omits target_hwnd in Auto mode', () => {
+  assert.equal(resolveTargetHwndPayload(false, 1234), undefined);
+  assert.equal(resolveTargetHwndPayload(false, null), undefined);
+  assert.equal(resolveTargetHwndPayload(false, undefined), undefined);
+  assert.equal(resolveTargetHwndPayload(true, 1234), 1234);
+  assert.equal(resolveTargetHwndPayload(true, null), undefined);
+  assert.equal(resolveTargetHwndPayload(true, undefined), undefined);
+});
+
+test('capSessionSteps keeps at most the most recent steps (default 4)', () => {
+  assert.deepEqual(capSessionSteps(['a', 'b', 'c']), ['a', 'b', 'c']);
+  assert.deepEqual(capSessionSteps(['a', 'b', 'c', 'd', 'e', 'f']), ['c', 'd', 'e', 'f']);
+  assert.deepEqual(capSessionSteps(['a', 'b', 'c', 'd', 'e'], 2), ['d', 'e']);
+  assert.deepEqual(capSessionSteps([], 4), []);
+  assert.deepEqual(capSessionSteps(null), []);
+  assert.deepEqual(capSessionSteps(undefined), []);
+  assert.deepEqual(capSessionSteps(['a', 'b'], 0), []);
+  assert.ok(capSessionSteps(['1', '2', '3', '4', '5', '6', '7']).length <= 4);
 });
 
 test('formatTargetWindowOption strips .exe and hides ApplicationFrameHost noise', () => {

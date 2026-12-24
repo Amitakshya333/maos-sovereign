@@ -26,10 +26,20 @@ pub fn observe_target(
         return Err(DiveError::MaosWindowExcluded);
     }
 
-    // Read UIA FIRST so we hold the frame if UIA fails or times out, and so we
-    // always have password rects ready before encoding any pixels.
-    let raw_nodes = uia::walk_target_raw(target, excluded_pids, uia_timeout)?;
-    let raw_capture = capture::capture_target_rgba(target)?;
+    // Walk UIA and capture GDI pixels concurrently to cut per-turn latency,
+    // but check `raw_nodes?` FIRST so a failed or timed-out UIA walk drops
+    // `raw_capture` immediately before any pixel is encoded or returned (R3).
+    let (raw_nodes_res, raw_capture_res) = std::thread::scope(|s| {
+        let uia_handle =
+            s.spawn(|| uia::walk_target_raw(target, excluded_pids, uia_timeout));
+        let cap_res = capture::capture_target_rgba(target);
+        let uia_res = uia_handle
+            .join()
+            .unwrap_or_else(|_| Err(DiveError::UiaUnavailable("UIA walk thread panicked".into())));
+        (uia_res, cap_res)
+    });
+    let raw_nodes = raw_nodes_res?;
+    let raw_capture = raw_capture_res?;
     let (frame_w, frame_h) =
         capture::compute_frame_size(raw_capture.width, raw_capture.height, max_edge);
 

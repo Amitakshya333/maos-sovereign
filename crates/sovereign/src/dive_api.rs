@@ -24,6 +24,7 @@ use sovereign_agent::dive::engine::{
     run_dive_with_hooks, DiveActionAudit, DiveInstantAudit, DiveLoopConfig, DiveLoopHooks, DiveVlm,
     TargetResolver,
 };
+use sovereign_agent::dive::instant::match_task_app_hint;
 use sovereign_agent::dive::events::{DiveConfirmEvent, DiveSseEvent};
 use sovereign_agent::dive::seam::{DivePolicy, GateVerdict, Lease, PolicyError, RunRequest};
 use sovereign_agent::dive::policy::SovereignDivePolicy;
@@ -54,6 +55,40 @@ const EVENT_RING_CAPACITY: usize = 256;
 pub struct SequencedDiveEvent {
     pub seq: u64,
     pub event: DiveSseEvent,
+}
+
+const MAX_SESSION_STEPS: usize = 6;
+
+/// Ephemeral in-memory continuity state for the active Dive session.
+/// Never persisted to disk or written to Ring memory (`PLAN.md` taint rule).
+#[derive(Debug, Default, Clone)]
+pub struct DiveSessionState {
+    pub last_target: Option<Target>,
+    pub last_target_app: Option<String>,
+    pub steps: VecDeque<String>,
+}
+
+impl DiveSessionState {
+    pub fn record(&mut self, target: Target, target_app: String, step_summary: Option<String>) {
+        self.last_target = Some(target);
+        self.last_target_app = Some(target_app);
+        if let Some(s) = step_summary.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+            self.steps.push_back(s);
+            while self.steps.len() > MAX_SESSION_STEPS {
+                self.steps.pop_front();
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_target = None;
+        self.last_target_app = None;
+        self.steps.clear();
+    }
+
+    pub fn steps_vec(&self) -> Vec<String> {
+        self.steps.iter().cloned().collect()
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +250,10 @@ fn is_maos_exe(exe: &str) -> bool {
 
 #[cfg(windows)]
 fn app_match_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "vs code" | "vscode" | "visual studio code" | "code") {
+        return "code".to_owned();
+    }
     if let Some((exe, _)) = sovereign_dive::win::actions::builtin_windows_app(name) {
         return norm_exe_name(exe);
     }
@@ -223,6 +262,10 @@ fn app_match_key(name: &str) -> String {
 
 #[cfg(not(windows))]
 fn app_match_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "vs code" | "vscode" | "visual studio code" | "code") {
+        return "code".to_owned();
+    }
     norm_exe_name(name)
 }
 
@@ -336,6 +379,7 @@ impl TargetResolver for LiveTargetResolver {
 pub struct DiveRuntime {
     pub api: DiveApiState,
     pub speech_gate: Arc<VoiceSpeechGate>,
+    pub session: Arc<Mutex<DiveSessionState>>,
     dive_cfg: DiveConfig,
     voice_cfg: VoiceConfig,
     hub: Arc<ApprovalHub>,
@@ -371,6 +415,7 @@ impl DiveRuntime {
         Self {
             api: DiveApiState::default(),
             speech_gate,
+            session: Arc::new(Mutex::new(DiveSessionState::default())),
             dive_cfg: dive_cfg.clone(),
             voice_cfg: voice_cfg.clone(),
             hub,
@@ -562,6 +607,9 @@ pub struct StartDiveRunResponse {
     pub lease_id: String,
     pub lease_expires_at: String,
     pub approval_id: Option<String>,
+    pub resolved_target_app: String,
+    pub resolved_target_hwnd: usize,
+    pub auto_targeted: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -687,6 +735,76 @@ fn parse_mode(raw: Option<&str>, default: &str) -> Option<Mode> {
 
 /// Resolve the run target: explicit hwnd wins; otherwise the foreground
 /// window if its executable matches `target_app` (case-insensitive, `.exe` optional).
+/// Automatically pick the best non-MAOS, non-protected target window when
+/// the user didn't pick a manual override:
+/// 1) App hinted directly by `task` (e.g. `"add 7 + 7"` -> open Calculator),
+/// 2) Last active window from this continuous Dive session (if still alive),
+/// 3) Current foreground non-MAOS window,
+/// 4) First visible non-MAOS window.
+#[cfg(windows)]
+fn resolve_auto_target(
+    task: &str,
+    session_last: Option<(Target, String)>,
+    excluded_pids: &[u32],
+    protected_apps: &[String],
+) -> Result<(Target, String), (StatusCode, &'static str, String)> {
+    let is_safe = |hwnd: usize| -> Option<(Target, String)> {
+        let (target, label) = resolve_target(Some(hwnd), None, excluded_pids).ok()?;
+        if sovereign_safety::dive_gate::is_protected_app(&label, protected_apps) {
+            return None;
+        }
+        Some((target, label))
+    };
+
+    if let Some(hint) = match_task_app_hint(task) {
+        let key = app_match_key(hint);
+        for hwnd in sovereign_dive::win::uia::find_matching_windows(&key) {
+            if let Some(pair) = is_safe(hwnd) {
+                return Ok(pair);
+            }
+        }
+    }
+
+    if let Some((last_target, _last_app)) = session_last {
+        if let Some(pair) = is_safe(last_target.hwnd) {
+            return Ok(pair);
+        }
+    }
+
+    let fg = sovereign_dive::win::uia::foreground_hwnd();
+    if fg != 0 {
+        if let Some(pair) = is_safe(fg) {
+            return Ok(pair);
+        }
+    }
+
+    for win in sovereign_dive::win::uia::list_target_windows(excluded_pids) {
+        if let Some(pair) = is_safe(win.hwnd) {
+            return Ok(pair);
+        }
+    }
+
+    Err((
+        StatusCode::BAD_REQUEST,
+        "target_not_found",
+        "No target window is open. Open an app window and try again.".into(),
+    ))
+}
+
+#[cfg(not(windows))]
+fn resolve_auto_target(
+    _task: &str,
+    _session_last: Option<(Target, String)>,
+    _excluded_pids: &[u32],
+    _protected_apps: &[String],
+) -> Result<(Target, String), (StatusCode, &'static str, String)> {
+    Err((
+        StatusCode::BAD_REQUEST,
+        "target_not_found",
+        "Window targeting is Windows-only.".into(),
+    ))
+}
+
 fn resolve_target(
     hwnd: Option<usize>,
     target_app: Option<&str>,
@@ -845,18 +963,52 @@ async fn post_dive_runs_inner(
         }
     };
     let excluded_pids = maos_excluded_pids();
+    let auto_targeted = body.target_hwnd.is_none() && body.target_app.is_none();
+    let (session_last, prior_steps) = {
+        let guard = runtime.session.lock().unwrap();
+        let last = guard
+            .last_target
+            .zip(guard.last_target_app.clone());
+        (last, guard.steps_vec())
+    };
     #[cfg(test)]
     let (target, target_app) = match &runtime.test_target {
         Some(pair) => pair.clone(),
-        None => match resolve_target(body.target_hwnd, body.target_app.as_deref(), &excluded_pids) {
-            Ok(pair) => pair,
-            Err((status, code, msg)) => return err_response(status, code, &msg),
-        },
+        None => {
+            if auto_targeted {
+                match resolve_auto_target(
+                    &body.task,
+                    session_last,
+                    &excluded_pids,
+                    &runtime.dive_cfg.protected_apps,
+                ) {
+                    Ok(pair) => pair,
+                    Err((status, code, msg)) => return err_response(status, code, &msg),
+                }
+            } else {
+                match resolve_target(body.target_hwnd, body.target_app.as_deref(), &excluded_pids) {
+                    Ok(pair) => pair,
+                    Err((status, code, msg)) => return err_response(status, code, &msg),
+                }
+            }
+        }
     };
     #[cfg(not(test))]
-    let (target, target_app) = match resolve_target(body.target_hwnd, body.target_app.as_deref(), &excluded_pids) {
-        Ok(pair) => pair,
-        Err((status, code, msg)) => return err_response(status, code, &msg),
+    let (target, target_app) = if auto_targeted {
+        match resolve_auto_target(
+            &body.task,
+            session_last,
+            &excluded_pids,
+            &runtime.dive_cfg.protected_apps,
+        ) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) => return err_response(status, code, &msg),
+        }
+    } else {
+        match resolve_target(body.target_hwnd, body.target_app.as_deref(), &excluded_pids) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) => return err_response(status, code, &msg),
+        }
     };
 
     let run_id = format!("dv_{}", Uuid::new_v4().simple());
@@ -906,6 +1058,7 @@ async fn post_dive_runs_inner(
         excluded_pids.clone(),
         runtime.dive_cfg.protected_apps.clone(),
     ));
+    let session_for_task = runtime.session.clone();
     let hooks = DiveLoopHooks {
         on_action_audit: Some(Arc::new(move |rec: DiveActionAudit| {
             if let Some(ref log) = audit_for_actions {
@@ -943,6 +1096,7 @@ async fn post_dive_runs_inner(
             }
         })),
         target_resolver: Some(resolver),
+        prior_steps,
     };
     tokio::spawn(async move {
         let policy: Arc<dyn DivePolicy> = capture;
@@ -959,6 +1113,17 @@ async fn post_dive_runs_inner(
             },
         )
         .await;
+        if let Ok(mut s) = session_for_task.lock() {
+            let safe_step = if result.had_typed_input {
+                Some(format!("{} on {}", result.status.as_str(), result.final_target_app))
+            } else {
+                result
+                    .model_summary
+                    .clone()
+                    .or_else(|| Some(format!("{} on {}", result.status.as_str(), result.final_target_app)))
+            };
+            s.record(result.final_target, result.final_target_app.clone(), safe_step);
+        }
         api.clear_active_run(&engine_run_id);
 
         // Speak ONLY after voice-initiated requests when not muted, using sanitized outcome summary
@@ -992,6 +1157,9 @@ async fn post_dive_runs_inner(
                 lease_expires_at: rfc3339_from_ms(lease.expires_at_ms),
                 lease_id: lease.lease_id.clone(),
                 approval_id: None,
+                resolved_target_app: target_app,
+                resolved_target_hwnd: target.hwnd,
+                auto_targeted,
             }),
         )
             .into_response(),
@@ -1195,6 +1363,14 @@ fn get_dive_status_inner(runtime: &Arc<DiveRuntime>, ctx: &PeerAndCaller) -> Res
     if let Some(resp) = check_loopback_and_owner(ctx) {
         return resp;
     }
+    let (last_target_app, last_target_hwnd, session_steps) = {
+        let s = runtime.session.lock().unwrap();
+        (
+            s.last_target_app.clone(),
+            s.last_target.map(|t| t.hwnd),
+            s.steps_vec(),
+        )
+    };
     (
         StatusCode::OK,
         Json(json!({
@@ -1208,9 +1384,27 @@ fn get_dive_status_inner(runtime: &Arc<DiveRuntime>, ctx: &PeerAndCaller) -> Res
             "tts_enabled": runtime.tts.is_some(),
             "tts_voice": runtime.voice_cfg.tts_voice,
             "tts_error": runtime.tts_error,
+            "last_target_app": last_target_app,
+            "last_target_hwnd": last_target_hwnd,
+            "session_steps": session_steps,
         })),
     )
         .into_response()
+}
+
+fn post_dive_session_reset_inner(runtime: &Arc<DiveRuntime>, ctx: &PeerAndCaller) -> Response {
+    if let Some(resp) = check_loopback_and_owner(ctx) {
+        return resp;
+    }
+    runtime.session.lock().unwrap().reset();
+    (StatusCode::OK, Json(json!({ "reset": true }))).into_response()
+}
+
+async fn post_dive_session_reset(
+    Extension(runtime): Extension<Arc<DiveRuntime>>,
+    ctx: PeerAndCaller,
+) -> Response {
+    post_dive_session_reset_inner(&runtime, &ctx)
 }
 
 async fn get_dive_status(
@@ -1265,6 +1459,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/dive/status", get(get_dive_status))
         .route("/dive/windows", get(get_dive_windows))
+        .route("/dive/session/reset", post(post_dive_session_reset))
         .route("/dive/runs", post(post_dive_runs))
         .route("/dive/runs/{id}/stop", post(post_dive_stop))
         .route("/dive/voice/start", post(post_voice_start))
@@ -1425,6 +1620,7 @@ mod tests {
         let rt = DiveRuntime {
             api: DiveApiState::default(),
             speech_gate: Arc::new(VoiceSpeechGate::new()),
+            session: Arc::new(Mutex::new(DiveSessionState::default())),
             dive_cfg: DiveConfig {
                 enabled,
                 ..Default::default()
@@ -1552,6 +1748,7 @@ mod tests {
         let rt = Arc::new(DiveRuntime {
             api: DiveApiState::default(),
             speech_gate: Arc::new(VoiceSpeechGate::new()),
+            session: Arc::new(Mutex::new(DiveSessionState::default())),
             dive_cfg: DiveConfig {
                 enabled: true,
                 ..Default::default()
@@ -1653,6 +1850,7 @@ mod tests {
         let rt = Arc::new(DiveRuntime {
             api: DiveApiState::default(),
             speech_gate: Arc::new(VoiceSpeechGate::new()),
+            session: Arc::new(Mutex::new(DiveSessionState::default())),
             dive_cfg: DiveConfig {
                 enabled: true,
                 ..Default::default()
@@ -1745,6 +1943,12 @@ mod tests {
         let stopped = post_dive_stop_inner(&rt, &admin_ctx(), run_id, None).await;
         assert_eq!(stopped.status(), StatusCode::OK);
         assert!(rt.api.active_run_id().is_none());
+        for _ in 0..50 {
+            if rt.api.replay_after(0).len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(rt.api.replay_after(0).len() >= 2);
     }
 
@@ -1780,6 +1984,7 @@ mod tests {
         let rt = Arc::new(DiveRuntime {
             api: DiveApiState::default(),
             speech_gate: Arc::new(VoiceSpeechGate::new()),
+            session: Arc::new(Mutex::new(DiveSessionState::default())),
             dive_cfg: DiveConfig {
                 enabled: true,
                 ..Default::default()
@@ -1975,6 +2180,7 @@ mod tests {
         Arc::new(DiveRuntime {
             api: DiveApiState::default(),
             speech_gate: Arc::new(VoiceSpeechGate::new()),
+            session: Arc::new(Mutex::new(DiveSessionState::default())),
             dive_cfg: DiveConfig {
                 enabled: true,
                 ..Default::default()
@@ -2152,5 +2358,44 @@ mod tests {
         assert_eq!(json["tts_enabled"], true);
         assert_eq!(json["tts_voice"], "af_heart");
         assert!(json["tts_error"].is_null());
+        assert!(json["last_target_app"].is_null());
+        assert_eq!(json["session_steps"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn dive_session_tracks_continuous_steps_and_reset_requires_owner() {
+        let tts = Arc::new(MockTtsSpeaker::new());
+        let vlm = Arc::new(ScriptedApiVlm::new(vec![]));
+        let rt = runtime_with_mock_tts(vlm, tts);
+        rt.session.lock().unwrap().record(
+            Target::new(100, 1000, 0x2000),
+            "CalculatorApp.exe".into(),
+            Some("Opened calculator".into()),
+        );
+
+        let status = get_dive_status_inner(&rt, &admin_ctx());
+        assert_eq!(status.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(status.into_body(), 16_384).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["last_target_app"], "CalculatorApp.exe");
+        assert_eq!(json["last_target_hwnd"], 0x2000);
+        assert_eq!(json["session_steps"], json!(["Opened calculator"]));
+
+        // Non-loopback caller cannot reset Dive session (R4).
+        let remote = PeerAndCaller {
+            peer: Some("192.168.1.50:55555".parse().unwrap()),
+            caller: Some(Caller::workstation_admin()),
+        };
+        assert_eq!(
+            post_dive_session_reset_inner(&rt, &remote).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_dive_session_reset_inner(&rt, &admin_ctx()).status(),
+            StatusCode::OK
+        );
+        let s = rt.session.lock().unwrap();
+        assert!(s.last_target.is_none());
+        assert!(s.steps.is_empty());
     }
 }

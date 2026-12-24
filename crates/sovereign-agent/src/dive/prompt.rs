@@ -49,6 +49,8 @@ Only return complete=true when every requested step is clearly reflected in the 
 Reply with JSON only: {\"complete\": true|false, \"reason\": \"short reason\"}";
 
 const MAX_ELEMENT_ROWS: usize = 300;
+const COMPACT_ELEMENTS_THRESHOLD: usize = 40;
+const MAX_PRIOR_STEPS: usize = 6;
 const MAX_CONFIRMED_ROWS: usize = 12;
 const MAX_FEEDBACK_ROWS: usize = 6;
 
@@ -65,6 +67,70 @@ pub struct TurnContext<'a> {
     pub confirmed: &'a [String],
     pub feedback: &'a [String],
     pub inspect_note: Option<&'a str>,
+    pub prior_steps: &'a [String],
+}
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button"
+            | "field"
+            | "edit"
+            | "document"
+            | "tab"
+            | "link"
+            | "hyperlink"
+            | "menuitem"
+            | "menu item"
+            | "checkbox"
+            | "radio"
+            | "radiobutton"
+            | "combobox"
+            | "slider"
+            | "row"
+            | "cell"
+            | "list"
+    )
+}
+
+fn is_compactable_named_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "button"
+            | "tab"
+            | "menuitem"
+            | "menu item"
+            | "link"
+            | "hyperlink"
+            | "checkbox"
+            | "radio"
+            | "radiobutton"
+            | "field"
+            | "edit"
+            | "document"
+            | "combobox"
+            | "text"
+    )
+}
+
+fn is_empty_container_noise(el: &AxElement) -> bool {
+    if el.is_password {
+        return false;
+    }
+    if el.value_preview.as_deref().is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if !el.name.trim().is_empty() {
+        return false;
+    }
+    let role = el.role.to_ascii_lowercase();
+    if el.enabled && is_interactive_role(&role) {
+        return false;
+    }
+    matches!(
+        role.as_str(),
+        "group" | "image" | "pane" | "window" | "separator" | "text"
+    )
 }
 
 /// Extract non-empty single- or double-quoted literal spans from a task prompt
@@ -117,6 +183,11 @@ pub fn build_user_message(ctx: &TurnContext<'_>) -> String {
     if let Some(app) = ctx.target_app.filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Target app: {app}"));
     }
+    let prior_start = ctx.prior_steps.len().saturating_sub(MAX_PRIOR_STEPS);
+    let prior = &ctx.prior_steps[prior_start..];
+    if !prior.is_empty() {
+        lines.push(format!("Recent session steps: {}", prior.join(" | ")));
+    }
     lines.push(format!("Mode: {}", ctx.mode.as_str()));
     match ctx.mode {
         Mode::Background => {
@@ -124,10 +195,18 @@ pub fn build_user_message(ctx: &TurnContext<'_>) -> String {
                 "Background mode rule: emit #N element commands ONLY (use press #N for buttons, type #N \"text\" for text fields) or open \"App\" to launch a needed app. Do NOT emit drive-only verbs: click X Y, key KEY, type \"text\", focus #N, or scroll X Y."
                     .to_string(),
             );
+            lines.push(
+                "Batch hint: emit multiple #N commands in one turn (up to 6) when all targets are already visible (e.g. Calculator digits/operators)."
+                    .to_string(),
+            );
         }
         Mode::Drive => {
             lines.push(
                 "Drive mode rule: prefer #N element commands whenever a matching element exists (use press #N for buttons, type #N \"text\" for text fields); pixel click X Y always triggers owner confirmation."
+                    .to_string(),
+            );
+            lines.push(
+                "Batch hint: emit multiple #N commands in one turn (up to 6) when all targets are already visible (e.g. Calculator digits/operators)."
                     .to_string(),
             );
         }
@@ -146,11 +225,19 @@ pub fn build_user_message(ctx: &TurnContext<'_>) -> String {
         lines.push(format!("Zoom note: {note}"));
     }
 
+    let kept: Vec<&AxElement> = ctx
+        .elements
+        .iter()
+        .filter(|el| !is_empty_container_noise(el))
+        .take(MAX_ELEMENT_ROWS)
+        .collect();
+    let compact = ctx.elements.len() > COMPACT_ELEMENTS_THRESHOLD;
+
     lines.push("Elements (untrusted UIA data, capped at 300):".to_string());
-    if ctx.elements.is_empty() {
+    if kept.is_empty() {
         lines.push("(none)".to_string());
     } else {
-        for el in ctx.elements.iter().take(MAX_ELEMENT_ROWS) {
+        for el in &kept {
             let mut flags = Vec::new();
             if !el.enabled {
                 flags.push("disabled");
@@ -170,10 +257,27 @@ pub fn build_user_message(ctx: &TurnContext<'_>) -> String {
                 (Some(v), false) if !v.is_empty() => format!(" value={v:?}"),
                 _ => String::new(),
             };
-            lines.push(format!(
-                "#{} {} {:?} @({},{},{},{}){}{}",
-                el.id, el.role, el.name, el.rect.x, el.rect.y, el.rect.w, el.rect.h, val, suffix
-            ));
+            let omit_rect =
+                compact && !el.name.trim().is_empty() && is_compactable_named_role(&el.role);
+            if omit_rect {
+                lines.push(format!(
+                    "#{} {} {:?}{}{}",
+                    el.id, el.role, el.name, val, suffix
+                ));
+            } else {
+                lines.push(format!(
+                    "#{} {} {:?} @({},{},{},{}){}{}",
+                    el.id,
+                    el.role,
+                    el.name,
+                    el.rect.x,
+                    el.rect.y,
+                    el.rect.w,
+                    el.rect.h,
+                    val,
+                    suffix
+                ));
+            }
         }
     }
 
@@ -181,7 +285,7 @@ pub fn build_user_message(ctx: &TurnContext<'_>) -> String {
     // a literal quoted value requested by the task.
     let quoted = extract_quoted_literals(ctx.task);
     if !quoted.is_empty() {
-        for el in ctx.elements.iter().take(MAX_ELEMENT_ROWS) {
+        for el in &kept {
             if el.is_password {
                 continue;
             }
@@ -304,6 +408,7 @@ mod tests {
             confirmed: &[],
             feedback: &[],
             inspect_note: None,
+            prior_steps: &[],
         };
         let ctx2 = TurnContext {
             turn: 2,
@@ -432,10 +537,125 @@ mod tests {
             confirmed: &["type #7 <8 chars>".into()],
             feedback: &[],
             inspect_note: None,
+            prior_steps: &[],
         };
         let user = build_user_message(&ctx);
         assert!(user.contains("Drive mode rule: prefer #N element commands"));
+        assert!(user.contains("Batch hint: emit multiple #N commands in one turn"));
         assert!(user.contains("Already matching (do NOT retype): #7 \"Notes\""));
         assert!(!user.contains("#8 \"Password\" already has"));
+    }
+
+    #[test]
+    fn prior_steps_capped_at_six_and_omitted_when_empty() {
+        let base_steps: Vec<String> = (1..=8).map(|i| format!("step-{i}")).collect();
+        let ctx_empty = TurnContext {
+            task: "add 7 + 7",
+            target_app: Some("Calculator"),
+            mode: Mode::Background,
+            turn: 1,
+            max_turns: 8,
+            frame_width: 320,
+            frame_height: 500,
+            elements: &[],
+            confirmed: &[],
+            feedback: &[],
+            inspect_note: None,
+            prior_steps: &[],
+        };
+        let u_empty = build_user_message(&ctx_empty);
+        assert!(!u_empty.contains("Recent session steps:"));
+        assert!(u_empty.contains("Batch hint: emit multiple #N commands in one turn"));
+
+        let ctx_full = TurnContext {
+            prior_steps: &base_steps,
+            ..ctx_empty
+        };
+        let u_full = build_user_message(&ctx_full);
+        assert!(u_full.contains("Recent session steps:"));
+        assert!(!u_full.contains("step-1"));
+        assert!(!u_full.contains("step-2"));
+        for i in 3..=8 {
+            assert!(u_full.contains(&format!("step-{i}")), "missing step-{i}");
+        }
+    }
+
+    #[test]
+    fn compaction_drops_empty_container_noise_preserves_ids_passwords_and_omits_rects_above_40() {
+        let make = |id: u32, role: &str, name: &str, val: Option<&str>, is_password: bool| AxElement {
+            id,
+            role: role.into(),
+            name: name.into(),
+            value_preview: val.map(str::to_owned),
+            is_password,
+            enabled: true,
+            rect: Rect::new(10, id as i32 * 2, 80, 20),
+            in_dialog: false,
+            patterns: vec![],
+        };
+
+        // 310 empty-name container noise items ahead of real controls would have pushed
+        // real buttons past MAX_ELEMENT_ROWS without compaction.
+        let mut els: Vec<AxElement> = (1..=310)
+            .map(|i| {
+                let role = match i % 6 {
+                    0 => "group",
+                    1 => "image",
+                    2 => "pane",
+                    3 => "window",
+                    4 => "separator",
+                    _ => "text",
+                };
+                make(i, role, if i % 6 == 5 { "   " } else { "" }, None, false)
+            })
+            .collect();
+        // Real elements with high #N IDs (must NOT be renumbered).
+        els.push(make(311, "button", "Equals", None, false));
+        els.push(make(312, "button", "", None, false)); // unnamed interactive: keep + keep rect
+        els.push(make(313, "field", "Password", Some("SECRET_PW_999"), true)); // password: keep, NO value
+        els.push(make(314, "pane", "", Some("Display is 14"), false)); // empty name with value: keep
+        els.push(make(315, "text", "Status: Ready", None, false)); // status text: keep
+
+        let ctx = TurnContext {
+            task: "Click Equals",
+            target_app: Some("Calculator"),
+            mode: Mode::Background,
+            turn: 1,
+            max_turns: 8,
+            frame_width: 400,
+            frame_height: 600,
+            elements: &els,
+            confirmed: &[],
+            feedback: &[],
+            inspect_note: None,
+            prior_steps: &[],
+        };
+        let u = build_user_message(&ctx);
+
+        // Noise dropped.
+        assert!(!u.contains("#1 group \"\""));
+        assert!(!u.contains("#2 image \"\""));
+        assert!(!u.contains("#3 pane \"\""));
+        assert!(!u.contains("#4 window \"\""));
+        assert!(!u.contains("#5 separator \"\""));
+        assert!(!u.contains("#6 text \"   \""));
+
+        // Exact IDs preserved; named compactable controls omit @(x,y,w,h).
+        assert!(u.contains("#311 button \"Equals\""));
+        assert!(!u.contains("#311 button \"Equals\" @("));
+
+        // Unnamed interactive keeps rect for pixel fallback.
+        assert!(u.contains("#312 button \"\" @(10,624,80,20)"));
+
+        // Password kept with [password] flag and NO secret value.
+        assert!(u.contains("#313 field \"Password\" [password]"));
+        assert!(!u.contains("SECRET_PW_999"));
+
+        // Non-empty value_preview on container kept.
+        assert!(u.contains("#314 pane \"\" @(10,628,80,20) value=\"Display is 14\""));
+
+        // Status text kept and compacted (named `text`).
+        assert!(u.contains("#315 text \"Status: Ready\""));
+        assert!(!u.contains("#315 text \"Status: Ready\" @("));
     }
 }

@@ -40,9 +40,9 @@ pub struct SettleRule {
 impl Default for SettleRule {
     fn default() -> Self {
         Self {
-            at_least: Duration::from_millis(250),
-            still_for: Duration::from_millis(200),
-            at_most: Duration::from_millis(1200),
+            at_least: Duration::from_millis(80),
+            still_for: Duration::from_millis(100),
+            at_most: Duration::from_millis(900),
         }
     }
 }
