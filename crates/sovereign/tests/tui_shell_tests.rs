@@ -3,6 +3,8 @@
 //! non-happy states, bound approval cards, and navigation keys.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+use sovereign::daemon_client::reconnect::SupervisedUpdate;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use ratatui::Terminal;
@@ -795,4 +797,141 @@ fn navigation_ctrl_c_quits() {
     let mut state = make_state(ViewId::Ring);
     assert_eq!(state.handle_key(ctrl('c')), vec![ShellCommand::Quit]);
     assert!(state.should_quit);
+}
+
+
+#[test]
+fn approval_card_reads_nested_mail_policy_violations_and_fail_closed_ok_false() {
+    let ev = json!({
+        "id": "apr_pol_1",
+        "tool": "email_send",
+        "tier": "strict",
+        "risk": "high",
+        "preview": {
+            "kind": "email",
+            "to": ["alice@example.com"],
+            "subject": "Hi",
+            "body": "Body",
+            "policy": {
+                "ok": false,
+                "violations": ["recipient outside allowlist"]
+            }
+        }
+    });
+    let card = BoundApprovalCard::from_ring_event(&ev).expect("card");
+    assert_eq!(card.policy_violations, vec!["recipient outside allowlist"]);
+
+    let ev_empty = json!({
+        "id": "apr_pol_2",
+        "tool": "email_send",
+        "tier": "strict",
+        "risk": "high",
+        "preview": {
+            "kind": "email",
+            "to": ["alice@example.com"],
+            "policy": { "ok": false, "violations": [] }
+        }
+    });
+    let card2 = BoundApprovalCard::from_ring_event(&ev_empty).expect("card2");
+    assert!(!card2.policy_violations.is_empty(), "ok=false must fail closed");
+}
+
+#[test]
+fn split_paste_send_is_blocked_and_slash_commands_require_word_boundary() {
+    let mut state = make_state(ViewId::Approvals);
+    let card = BoundApprovalCard::from_ring_event(&json!({
+        "id": "apr_split_1",
+        "tool": "email_send",
+        "tier": "strict",
+        "risk": "high",
+        "preview": { "kind": "email", "to": ["a@b.com"], "subject": "S", "body": "B" }
+    }))
+    .expect("card");
+    state.approvals.upsert_card(card);
+    state.approvals.set_visible_flags(&["apr_split_1".to_owned()]);
+
+    state.handle_paste("/se");
+    state.focus = FocusPane::Composer;
+    state.composer.push_str("nd");
+    let cmds = state.submit_composer();
+    assert!(cmds.is_empty(), "split paste /se + typed nd must never approve /send");
+    assert!(state.banner.as_ref().is_some_and(|(_, err)| *err));
+
+    state.composer = "/ringo hello".to_owned();
+    let cmds = state.submit_composer();
+    assert_eq!(
+        cmds,
+        vec![ShellCommand::StartRingRun {
+            prompt: "/ringo hello".to_owned(),
+            dry_run: false
+        }]
+    );
+}
+
+#[test]
+fn modals_block_approval_hotkeys_and_alt_jumps() {
+    let mut state = make_state(ViewId::Approvals);
+    let card = BoundApprovalCard::from_ring_event(&json!({
+        "id": "apr_modal_1",
+        "tool": "read_file",
+        "tier": "confirm",
+        "risk": "medium",
+        "preview": {}
+    }))
+    .expect("card");
+    state.approvals.upsert_card(card);
+    state.approvals.set_visible_flags(&["apr_modal_1".to_owned()]);
+
+    state.palette.open_reset();
+    assert!(state.handle_key(ctrl('y')).is_empty());
+    assert!(state.handle_key(ctrl('n')).is_empty());
+    assert!(state.handle_key(alt('1')).is_empty());
+    assert_eq!(state.active_view, ViewId::Approvals);
+
+    state.palette.close();
+    state.help_open = true;
+    assert!(state.handle_key(ctrl('y')).is_empty());
+    assert!(state.handle_key(alt('2')).is_empty());
+    assert_eq!(state.active_view, ViewId::Approvals);
+}
+
+#[test]
+fn snapshot_update_reads_nested_run_status_and_pending_approval_without_stealing_focus() {
+    let mut state = make_state(ViewId::Cockpit);
+    state.active_run_id = Some("rr_snap_1".to_owned());
+    let snap = json!({
+        "run": { "status": "waiting_approval" },
+        "pending_approval": {
+            "id": "apr_snap_1",
+            "tool": "write_file",
+            "tier": "confirm",
+            "risk": "medium",
+            "preview": { "path": "notes.md" }
+        }
+    });
+    state.apply_ring_update(&SupervisedUpdate::Snapshot(snap));
+    assert_eq!(state.active_view, ViewId::Cockpit, "must not steal focus");
+    assert_eq!(state.approvals.cards.len(), 1);
+    assert_eq!(state.approvals.cards[0].approval_id, "apr_snap_1");
+    assert!(state
+        .ring_feed
+        .iter()
+        .any(|i| i.kind == "snapshot" && i.text.contains("waiting_approval")));
+
+    state.apply_ring_update(&SupervisedUpdate::Snapshot(json!({
+        "run": { "status": "completed" }
+    })));
+    assert!(state.active_run_id.is_none());
+}
+
+#[test]
+fn shell_options_carry_bot_and_safe_auto_approve() {
+    let opts = ShellOptions {
+        bot: Some("analyst".to_owned()),
+        auto_approve_safe: true,
+        ..ShellOptions::default()
+    };
+    let state = make_state_with(opts, ColorMode::TrueColor, true, ViewId::Cockpit);
+    assert_eq!(state.bot.as_deref(), Some("analyst"));
+    assert!(state.auto_approve_safe);
 }

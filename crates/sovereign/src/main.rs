@@ -392,7 +392,6 @@ async fn main() -> ExitCode {
                     },
                     None => None,
                 };
-                let _ = (bot, yes);
                 let opts = sovereign::tui::shell::ShellOptions {
                     base_url: url,
                     token,
@@ -405,6 +404,8 @@ async fn main() -> ExitCode {
                     reduced_motion,
                     bell_on_approval: bell,
                     dry_run: false,
+                    bot: (!bot.trim().is_empty()).then_some(bot),
+                    auto_approve_safe: yes,
                 };
                 match sovereign::tui::shell::run_tui_shell(cfg, opts).await {
                     Ok(()) => ExitCode::SUCCESS,

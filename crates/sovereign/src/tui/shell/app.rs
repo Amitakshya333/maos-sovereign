@@ -1,7 +1,7 @@
 //! Phase 2 TUI shell runner: terminal guard, event reader thread, daemon
 //! polling, supervised Ring SSE watcher, and `ShellCommand` execution.
 
-use super::approval_card::{compute_email_draft_sha256, ApprovalTier, BoundApprovalCard};
+use super::approval_card::{ApprovalTier, BoundApprovalCard};
 use super::render::render_shell;
 use super::state::{
     is_loopback_url, ConnectionState, RingFeedItem, ShellCommand, ShellOptions, ShellState,
@@ -136,7 +136,6 @@ async fn refresh_status(
     snap.version = Some(health.version);
     snap.daemon_mode = Some(health.mode);
     state.apply_status(snap);
-    *last_ok = Some(Instant::now());
 
     let requests = match client.fetch_approvals().await {
         Ok(requests) => requests,
@@ -145,6 +144,7 @@ async fn refresh_status(
             return Vec::new();
         }
     };
+    *last_ok = Some(Instant::now());
     let existing_ids: Vec<String> = state
         .approvals
         .cards
@@ -212,12 +212,16 @@ async fn execute_command(
                 prompt,
                 attachments: Vec::new(),
                 mode: if dry_run { RunMode::DryRun } else { RunMode::Run },
-                auto_approve: AutoApprove::None,
+                auto_approve: if state.auto_approve_safe {
+                    AutoApprove::Safe
+                } else {
+                    AutoApprove::None
+                },
                 client: "tui".to_owned(),
                 thread_id: None,
                 model_id: None,
                 enable_thinking: false,
-                bot_id: None,
+                bot_id: state.bot.clone(),
             };
             match client.ring_start_run(&request).await {
                 Ok(response) => {
@@ -240,7 +244,6 @@ async fn execute_command(
                 Some(run_id) => match client.ring_cancel_run(&run_id).await {
                     Ok(_) => {
                         state.set_banner(format!("cancel requested for {run_id}"), false);
-                        stop_watcher(watcher);
                     }
                     Err(err) => state.set_banner(format!("cancel failed: {err}"), true),
                 },
@@ -300,19 +303,38 @@ async fn execute_command(
         },
         ShellCommand::SubmitApproval(action) => {
             if action.allow {
-                if let Some(card) = state.approvals.focused_card() {
-                    let is_strict_email =
-                        card.tier == ApprovalTier::Strict || card.is_email_send;
-                    if card.approval_id == action.approval_id && is_strict_email {
-                        let fresh = compute_email_draft_sha256(&card.preview);
-                        if action.draft_sha256.as_deref() != Some(fresh.as_str()) {
-                            state.set_banner(
-                                "email draft changed; re-focus the card and type /send again",
-                                true,
-                            );
-                            return false;
-                        }
+                let latest = match client.fetch_approvals().await {
+                    Ok(list) => list,
+                    Err(err) => {
+                        state.set_banner(
+                            format!("could not verify approval state before submit: {err}"),
+                            true,
+                        );
+                        return false;
                     }
+                };
+                let Some(fresh_req) = latest.iter().find(|r| r.id == action.approval_id) else {
+                    state.approvals.remove_by_id(&action.approval_id);
+                    state.set_banner("approval is no longer pending", true);
+                    return false;
+                };
+                let fresh_card = BoundApprovalCard::from_request(fresh_req);
+                if !fresh_card.policy_violations.is_empty() {
+                    state.approvals.upsert_card(fresh_card);
+                    state.set_banner("approval blocked by policy violation", true);
+                    return false;
+                }
+                let is_strict_email =
+                    fresh_card.tier == ApprovalTier::Strict || fresh_card.is_email_send;
+                if is_strict_email
+                    && action.draft_sha256.as_deref() != fresh_card.draft_sha256.as_deref()
+                {
+                    state.approvals.upsert_card(fresh_card);
+                    state.set_banner(
+                        "email draft changed on daemon; review and type /send again",
+                        true,
+                    );
+                    return false;
                 }
             }
             let decision = ApprovalDecisionRequest {
@@ -415,22 +437,41 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
     state.dive_available = is_loopback_url(client.base_url());
     state.base_url = Some(client.base_url().to_owned());
 
-    enable_raw_mode().map_err(|err| SovereignError::Io(format!("failed to enable raw mode: {err}")))?;
+    if let Err(err) = enable_raw_mode() {
+        if let Some(daemon) = embedded.take() {
+            daemon.shutdown().await;
+        }
+        return Err(SovereignError::Io(format!("failed to enable raw mode: {err}")));
+    }
     let terminal_guard = TerminalGuard;
     {
         let mut out = io::stdout();
         if let Err(err) = crossterm::execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
             drop(terminal_guard);
+            if let Some(daemon) = embedded.take() {
+                daemon.shutdown().await;
+            }
             return Err(SovereignError::Io(format!(
                 "failed to enter alternate screen: {err}"
             )));
         }
     }
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)
-        .map_err(|err| SovereignError::Io(format!("failed to create terminal: {err}")))?;
+    let mut terminal = match Terminal::new(backend) {
+        Ok(term) => term,
+        Err(err) => {
+            drop(terminal_guard);
+            if let Some(daemon) = embedded.take() {
+                daemon.shutdown().await;
+            }
+            return Err(SovereignError::Io(format!("failed to create terminal: {err}")));
+        }
+    };
     if let Err(err) = terminal.hide_cursor() {
         drop(terminal_guard);
+        if let Some(daemon) = embedded.take() {
+            daemon.shutdown().await;
+        }
         return Err(SovereignError::Io(format!("failed to hide cursor: {err}")));
     }
 

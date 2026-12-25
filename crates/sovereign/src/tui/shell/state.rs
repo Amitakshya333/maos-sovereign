@@ -470,6 +470,9 @@ pub struct ShellOptions {
     pub reduced_motion: bool,
     pub bell_on_approval: bool,
     pub dry_run: bool,
+    pub bot: Option<String>,
+    /// Safe-tier auto-approval only (`--yes`). Never approves `confirm` or `strict`.
+    pub auto_approve_safe: bool,
 }
 
 impl Default for ShellOptions {
@@ -486,6 +489,8 @@ impl Default for ShellOptions {
             reduced_motion: false,
             bell_on_approval: false,
             dry_run: false,
+            bot: None,
+            auto_approve_safe: false,
         }
     }
 }
@@ -559,7 +564,12 @@ pub struct ShellState {
     pub filter_query: String,
     pub composer: String,
     pub composer_pasted_send_blocked: bool,
+    /// Tracks whether any pasted text is currently in the composer so split-paste
+    /// sequences (e.g. pasting `/se` then typing `nd`) cannot bypass `/send` gating.
+    pub composer_has_paste: bool,
     pub dry_run: bool,
+    pub bot: Option<String>,
+    pub auto_approve_safe: bool,
     pub banner: Option<(String, bool)>,
     pub pending_g_chord: bool,
     pub last_esc_at: Option<Instant>,
@@ -605,7 +615,10 @@ impl ShellState {
             filter_query: String::new(),
             composer: String::new(),
             composer_pasted_send_blocked: false,
+            composer_has_paste: false,
             dry_run: opts.dry_run,
+            bot: opts.bot,
+            auto_approve_safe: opts.auto_approve_safe,
             banner: None,
             pending_g_chord: false,
             last_esc_at: None,
@@ -728,13 +741,25 @@ impl ShellState {
                 Vec::new()
             }
             SupervisedUpdate::Snapshot(val) => {
-                if let Some(status) = val.get("status").and_then(|v| v.as_str()) {
+                if let Some(status) = val
+                    .pointer("/run/status")
+                    .or_else(|| val.get("status"))
+                    .and_then(|v| v.as_str())
+                {
                     self.push_ring_item(RingFeedItem {
                         seq: None,
                         kind: "snapshot".to_owned(),
                         text: format!("run snapshot: {status}"),
                         is_gap: false,
                     });
+                    if matches!(status, "completed" | "failed" | "cancelled" | "partial") {
+                        self.active_run_id = None;
+                    }
+                }
+                if let Some(apr) = val.get("pending_approval").filter(|v| v.is_object()) {
+                    if let Some(card) = BoundApprovalCard::from_ring_event(apr) {
+                        return self.apply_approval_arrived(card);
+                    }
                 }
                 Vec::new()
             }
@@ -845,7 +870,38 @@ impl ShellState {
             }];
         }
 
-        // Bound approval hotkeys (focused + visible card only).
+        // Palette modal takes priority over view-level hotkeys (including Ctrl+Y/N and Alt jumps).
+        if self.palette.open {
+            match key.code {
+                KeyCode::Esc => self.palette.close(),
+                KeyCode::Up => self.palette.move_selection(-1),
+                KeyCode::Down => self.palette.move_selection(1),
+                KeyCode::Enter => return self.execute_palette_selection(),
+                KeyCode::Backspace => {
+                    self.palette.query.pop();
+                    self.palette.selected_index = 0;
+                }
+                KeyCode::Char(ch) if !ctrl && !alt => {
+                    self.palette.query.push(ch);
+                    self.palette.selected_index = 0;
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
+
+        // Help modal input (blocks view-level hotkeys while open).
+        if self.help_open {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.help_open = false;
+            }
+            return Vec::new();
+        }
+
+        // Bound approval hotkeys (focused + visible card only; blocked under modals).
         if ctrl && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
             return match self.approvals.resolve_hotkey(true) {
                 Ok(action) => vec![ShellCommand::SubmitApproval(action)],
@@ -874,37 +930,6 @@ impl ShellState {
                     return Vec::new();
                 }
             }
-        }
-
-        // Palette modal input.
-        if self.palette.open {
-            match key.code {
-                KeyCode::Esc => self.palette.close(),
-                KeyCode::Up => self.palette.move_selection(-1),
-                KeyCode::Down => self.palette.move_selection(1),
-                KeyCode::Enter => return self.execute_palette_selection(),
-                KeyCode::Backspace => {
-                    self.palette.query.pop();
-                    self.palette.selected_index = 0;
-                }
-                KeyCode::Char(ch) if !ctrl && !alt => {
-                    self.palette.query.push(ch);
-                    self.palette.selected_index = 0;
-                }
-                _ => {}
-            }
-            return Vec::new();
-        }
-
-        // Help modal input.
-        if self.help_open {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
-            ) {
-                self.help_open = false;
-            }
-            return Vec::new();
         }
 
         // Pane focus cycling.
@@ -946,6 +971,7 @@ impl ShellState {
                     self.composer.pop();
                     if self.composer.is_empty() {
                         self.composer_pasted_send_blocked = false;
+                        self.composer_has_paste = false;
                     }
                 }
                 KeyCode::Char(ch) if !ctrl && !alt => {
@@ -1020,8 +1046,14 @@ impl ShellState {
     }
 
     pub fn handle_paste(&mut self, raw: &str) -> Vec<ShellCommand> {
-        if raw.to_ascii_lowercase().contains("/send") {
+        let lower_raw = raw.to_ascii_lowercase();
+        let combined_has_send = !self.palette.open
+            && format!("{}{}", self.composer, raw)
+                .to_ascii_lowercase()
+                .contains("/send");
+        if lower_raw.contains("/send") || combined_has_send {
             self.composer_pasted_send_blocked = true;
+            self.composer_has_paste = true;
             self.set_banner("pasted /send is blocked; type /send manually", true);
             return Vec::new();
         }
@@ -1030,6 +1062,9 @@ impl ShellState {
             self.palette.query.push_str(&clean);
             self.palette.selected_index = 0;
         } else {
+            if !clean.is_empty() {
+                self.composer_has_paste = true;
+            }
             self.composer.push_str(&clean);
         }
         Vec::new()
@@ -1078,13 +1113,28 @@ impl ShellState {
     pub fn submit_composer(&mut self) -> Vec<ShellCommand> {
         let raw = std::mem::take(&mut self.composer);
         let pasted_blocked = std::mem::take(&mut self.composer_pasted_send_blocked);
+        let had_paste = std::mem::take(&mut self.composer_has_paste);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Vec::new();
         }
 
-        if trimmed == "/send" || trimmed.starts_with("/send ") {
-            return match self.approvals.resolve_send_command(trimmed, pasted_blocked) {
+        let strip_cmd = |cmd: &str| -> Option<&str> {
+            if trimmed == cmd {
+                Some("")
+            } else {
+                trimmed
+                    .strip_prefix(cmd)
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .map(str::trim)
+            }
+        };
+
+        if strip_cmd("/send").is_some() {
+            return match self
+                .approvals
+                .resolve_send_command(trimmed, pasted_blocked || had_paste)
+            {
                 SendCommandDecision::Approve(action) => vec![ShellCommand::SubmitApproval(action)],
                 SendCommandDecision::Rejected(reason) => {
                     self.set_banner(reason, true);
@@ -1093,8 +1143,7 @@ impl ShellState {
             };
         }
 
-        if let Some(rest) = trimmed.strip_prefix("/ring") {
-            let prompt = rest.trim();
+        if let Some(prompt) = strip_cmd("/ring") {
             if prompt.is_empty() {
                 self.set_banner("usage: /ring <prompt>", true);
                 return Vec::new();
@@ -1105,20 +1154,18 @@ impl ShellState {
             }];
         }
 
-        if let Some(rest) = trimmed.strip_prefix("/undo") {
-            let id = rest.trim();
+        if let Some(id) = strip_cmd("/undo") {
             let journal_id = (!id.is_empty()).then(|| id.to_owned());
             return vec![ShellCommand::Undo { journal_id }];
         }
 
-        if let Some(rest) = trimmed.strip_prefix("/resume") {
-            let id = rest.trim();
+        if let Some(id) = strip_cmd("/resume") {
             let run_id = (!id.is_empty()).then(|| id.to_owned());
             return vec![ShellCommand::ResumeRingRun { run_id }];
         }
 
-        if let Some(rest) = trimmed.strip_prefix("/dry") {
-            return match rest.trim().to_ascii_lowercase().as_str() {
+        if let Some(arg) = strip_cmd("/dry") {
+            return match arg.to_ascii_lowercase().as_str() {
                 "on" => {
                     self.dry_run = true;
                     vec![ShellCommand::SetDryRun(true)]
@@ -1134,8 +1181,8 @@ impl ShellState {
             };
         }
 
-        if let Some(rest) = trimmed.strip_prefix("/theme") {
-            return match ThemeId::parse(rest.trim()) {
+        if let Some(arg) = strip_cmd("/theme") {
+            return match ThemeId::parse(arg) {
                 Some(id) => {
                     self.set_theme(id);
                     vec![ShellCommand::SetTheme(id)]

@@ -55,6 +55,61 @@ pub fn compute_email_draft_sha256(preview: &Value) -> String {
     hash_data(&canonical)
 }
 
+fn effective_email_draft(preview: &Value, container: &Value) -> Value {
+    let pick_str = |k: &str| {
+        preview
+            .get(k)
+            .or_else(|| container.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let pick_val = |k: &str| preview.get(k).or_else(|| container.get(k));
+    json!({
+        "from": pick_str("from"),
+        "to": normalize_addr_list(pick_val("to")),
+        "cc": normalize_addr_list(pick_val("cc")),
+        "bcc": normalize_addr_list(pick_val("bcc")),
+        "reply_to": pick_str("reply_to"),
+        "subject": pick_str("subject"),
+        "body": pick_str("body"),
+        "attachments": pick_val("attachments")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    })
+}
+
+fn collect_policy_violations(preview: &Value, container: &Value) -> Vec<String> {
+    let mut violations: Vec<String> = Vec::new();
+    let push_unique = |out: &mut Vec<String>, raw: &str| {
+        let clean = sanitize_terminal_text(raw);
+        if !clean.is_empty() && !out.iter().any(|v| v == &clean) {
+            out.push(clean);
+        }
+    };
+    // Match real backend schema (`mail.rs`: `preview.policy = { ok, violations }`)
+    // as well as flat `policy_violations` arrays.
+    for candidate in [
+        preview.pointer("/policy/violations"),
+        container.pointer("/policy/violations"),
+        container.get("policy_violations"),
+        preview.get("policy_violations"),
+    ] {
+        if let Some(arr) = candidate.and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_unique(&mut violations, s);
+                }
+            }
+        }
+    }
+    let policy_failed = preview.pointer("/policy/ok").and_then(Value::as_bool) == Some(false)
+        || container.pointer("/policy/ok").and_then(Value::as_bool) == Some(false);
+    if policy_failed && violations.is_empty() {
+        violations.push("email policy check failed".to_owned());
+    }
+    violations
+}
+
 fn normalize_addr_list(val: Option<&Value>) -> Vec<String> {
     match val {
         Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_owned()],
@@ -148,7 +203,8 @@ fn build_card(
     let tier = ApprovalTier::parse(tier_str, &tool, &preview);
     let is_email_send = tool == "email_send"
         || preview.get("kind").and_then(Value::as_str) == Some("email");
-    let draft_sha256 = is_email_send.then(|| compute_email_draft_sha256(&preview));
+    let draft_sha256 = is_email_send
+        .then(|| compute_email_draft_sha256(&effective_email_draft(&preview, container)));
 
     let raw_summary = container
         .get("summary")
@@ -158,18 +214,7 @@ fn build_card(
         .unwrap_or_else(|| format!("{} ({})", tool, risk));
     let summary = sanitize_terminal_text(&raw_summary);
 
-    let policy_violations = container
-        .get("policy_violations")
-        .or_else(|| preview.get("policy_violations"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(sanitize_terminal_text)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let policy_violations = collect_policy_violations(&preview, container);
 
     let from_addr = preview
         .get("from")

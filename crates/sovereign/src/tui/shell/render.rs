@@ -261,48 +261,75 @@ fn render_too_small(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     }
 }
 
-fn rail_lines(state: &ShellState) -> Vec<Line<'static>> {
+fn clip_width(text: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max_cols {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
     let theme = &state.theme;
     let mut lines = vec![Line::from(Span::styled(
         "Views".to_owned(),
         theme.accent_style(),
     ))];
     let (pending, _) = pending_counts(state);
+    let max_cols = RAIL_WIDTH as usize;
     for view in ViewId::RAIL_ORDER.iter().copied() {
         let marker = if view == state.active_view {
             state.glyphs.active.to_string()
         } else {
             " ".to_owned()
         };
-        let text = format!(
-            "{marker} {} g {}",
-            clean(view.label()),
-            view.g_chord()
-        );
         let style = if view == state.active_view {
             theme.focus_style()
         } else {
             theme.secondary_style()
         };
-        let mut spans = vec![Span::styled(text, style)];
         if view == ViewId::Approvals && pending > 0 {
-            spans.push(Span::styled(
-                format!(" {} {pending}", state.glyphs.badge),
-                theme.accent_badge_style(),
-            ));
+            let badge = format!(" {}{pending}", state.glyphs.badge);
+            let badge_w = UnicodeWidthStr::width(badge.as_str());
+            let prefix_budget = max_cols.saturating_sub(badge_w + 2);
+            let label = clip_width(&clean(view.label()), prefix_budget);
+            let prefix = format!("{marker} {label}");
+            let pad = max_cols.saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + badge_w);
+            lines.push(Line::from(vec![
+                Span::styled(format!("{prefix}{}", " ".repeat(pad)), style),
+                Span::styled(badge, theme.accent_badge_style()),
+            ]));
+        } else {
+            let chord = format!(" {}", view.g_chord());
+            let chord_w = UnicodeWidthStr::width(chord.as_str());
+            let label_budget = max_cols.saturating_sub(chord_w + 2);
+            let label = clip_width(&clean(view.label()), label_budget);
+            let prefix = format!("{marker} {label}");
+            let pad = max_cols.saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + chord_w);
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}{}{chord}", " ".repeat(pad)),
+                style,
+            )));
         }
-        lines.push(Line::from(spans));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Ctrl+K all views".to_owned(),
-        theme.muted_style(),
-    )));
+    if height >= 22 {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Ctrl+K all views".to_owned(),
+            theme.muted_style(),
+        )));
+    }
     lines
 }
 
 fn render_rail(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
-    render_lines(frame, area, rail_lines(state), state.theme.base_style());
+    render_lines(frame, area, rail_lines(state, area.height), state.theme.base_style());
 }
 
 fn audit_label(snapshot: &StatusSnapshot) -> String {
@@ -507,7 +534,7 @@ fn ring_marker_prefix(kind: &str, is_gap: bool, text: &str) -> &'static str {
     }
 }
 
-fn ring_lines(state: &ShellState, max_item_rows: usize) -> Vec<Line<'static>> {
+fn ring_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<Line<'static>> {
     let theme = &state.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let run_label = state
@@ -567,8 +594,10 @@ fn ring_lines(state: &ShellState, max_item_rows: usize) -> Vec<Line<'static>> {
     }
 
     let end = visible_indices.len().saturating_sub(state.ring_scroll);
-    let start = end.saturating_sub(max_item_rows);
-    for &index in &visible_indices[start..end] {
+    let cols = max_cols.max(1);
+    let mut rows_used = 0usize;
+    let mut chosen: Vec<Line<'static>> = Vec::new();
+    for &index in visible_indices[..end].iter().rev() {
         let item = &state.ring_feed[index];
         let seq = item
             .seq
@@ -579,11 +608,19 @@ fn ring_lines(state: &ShellState, max_item_rows: usize) -> Vec<Line<'static>> {
         let prefix = ring_marker_prefix(&item.kind, item.is_gap, &item.text);
         let glyph = ring_item_glyph(state, &item.kind);
         let style = ring_item_style(state, &item.kind, item.is_gap);
-        lines.push(Line::from(Span::styled(
-            format!("{seq} {glyph} {kind} {prefix}{text}"),
-            style,
-        )));
+        let rendered = format!("{seq} {glyph} {kind} {prefix}{text}");
+        let visual_rows = UnicodeWidthStr::width(rendered.as_str()).max(1).div_ceil(cols);
+        if !chosen.is_empty() && rows_used + visual_rows > max_item_rows {
+            break;
+        }
+        rows_used += visual_rows;
+        chosen.push(Line::from(Span::styled(rendered, style)));
+        if rows_used >= max_item_rows {
+            break;
+        }
     }
+    chosen.reverse();
+    lines.extend(chosen);
     lines
 }
 
@@ -778,10 +815,10 @@ fn connection_banner_lines(state: &ShellState) -> Vec<Line<'static>> {
     }
 }
 
-fn view_lines(state: &ShellState, max_item_rows: usize) -> Vec<Line<'static>> {
+fn view_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<Line<'static>> {
     match state.active_view {
         ViewId::Cockpit => cockpit_lines(state),
-        ViewId::Ring => ring_lines(state, max_item_rows),
+        ViewId::Ring => ring_lines(state, max_item_rows, max_cols),
         ViewId::Approvals => approvals_lines(state),
         _ => placeholder_lines(state),
     }
@@ -847,7 +884,7 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     lines.extend(connection_banner_lines(state));
     let header_rows = lines.len();
     let max_item_rows = (content_area.height as usize).saturating_sub(header_rows + 1);
-    lines.extend(view_lines(state, max_item_rows));
+    lines.extend(view_lines(state, max_item_rows, content_area.width as usize));
     render_lines(frame, content_area, lines, theme.base_style());
 
     if let Some(composer_rect) = composer_area {

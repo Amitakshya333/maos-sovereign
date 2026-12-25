@@ -256,13 +256,18 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
 /// must never be approved from a non-TTY stdin: the `email_send` tool, the
 /// `strict` tier, or an email preview.
 pub fn is_strict_approval_event(data: &Value) -> bool {
-    data.get("tool").and_then(Value::as_str) == Some("email_send")
-        || data.get("tier").and_then(Value::as_str) == Some("strict")
+    data.get("tool")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("email_send"))
+        || data
+            .get("tier")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("strict"))
         || data
             .get("preview")
             .and_then(|preview| preview.get("kind"))
             .and_then(Value::as_str)
-            == Some("email")
+            .is_some_and(|s| s.eq_ignore_ascii_case("email"))
 }
 
 /// Fail-closed decision for approvals that arrive without an interactive
@@ -603,7 +608,12 @@ async fn dispatch_subcommand(
                                     .chars()
                                     .take(60)
                                     .collect();
-                                println!("{id}  {st:<16}  {p}");
+                                println!(
+                                    "{}  {:<16}  {}",
+                                    sanitize_terminal_text(id),
+                                    sanitize_terminal_text(st),
+                                    sanitize_terminal_text(&p)
+                                );
                             }
                         }
                     }
@@ -804,10 +814,13 @@ async fn dispatch_subcommand(
                             .and_then(|a| a.first())
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        let clean_id = sanitize_terminal_text(id);
+                        let clean_desc = sanitize_terminal_text(desc);
                         if ex.is_empty() {
-                            println!("{id:<16}  {desc}");
+                            println!("{clean_id:<16}  {clean_desc}");
                         } else {
-                            println!("{id:<16}  {desc}  (e.g. \"{ex}\")");
+                            let clean_ex = sanitize_terminal_text(ex);
+                            println!("{clean_id:<16}  {clean_desc}  (e.g. \"{clean_ex}\")");
                         }
                     }
                 }
@@ -1761,6 +1774,7 @@ async fn follow_run(
     let mut saw_draft_tokens = false;
     let mut pending_approvals: HashMap<String, (String, String)> = HashMap::new();
     let mut denied_strict_approvals: HashSet<String> = HashSet::new();
+    let mut saw_non_tty_denial = false;
     let mut ctrl_c_count = 0u8;
     let mut pending_strict_delay: Option<u64> = None;
 
@@ -1958,6 +1972,7 @@ async fn follow_run(
                                                 ) {
                                                     NonTtyPolicy::DenyStrictNoTty => {
                                                         pending_approvals.remove(&apr_id);
+                                                        saw_non_tty_denial = true;
                                                         denied_strict_approvals
                                                             .insert(apr_id.clone());
                                                         print_ndjson_event(
@@ -1983,6 +1998,7 @@ async fn follow_run(
                                                     }
                                                     NonTtyPolicy::DenyNoTty => {
                                                         pending_approvals.remove(&apr_id);
+                                                        saw_non_tty_denial = true;
                                                         print_ndjson_event(
                                                             None,
                                                             "approval_denied",
@@ -2017,6 +2033,7 @@ async fn follow_run(
                                                     NonTtyPolicy::ReadJsonDecision => {
                                                         if stdin_eof {
                                                             pending_approvals.remove(&apr_id);
+                                                            saw_non_tty_denial = true;
                                                             post_approval_decision(
                                                                 &client,
                                                                 &apr_id,
@@ -2048,6 +2065,7 @@ async fn follow_run(
                                                     }
                                                     NonTtyPolicy::DenyStrictNoTty => {
                                                         pending_approvals.remove(&apr_id);
+                                                        saw_non_tty_denial = true;
                                                         denied_strict_approvals
                                                             .insert(apr_id.clone());
                                                         println!(
@@ -2066,6 +2084,7 @@ async fn follow_run(
                                                     NonTtyPolicy::DenyNoTty
                                                     | NonTtyPolicy::ReadJsonDecision => {
                                                         pending_approvals.remove(&apr_id);
+                                                        saw_non_tty_denial = true;
                                                         println!(
                                                             "denied (no terminal): {}",
                                                             sanitize_terminal_text(&tool)
@@ -2135,7 +2154,7 @@ async fn follow_run(
                                         let st = data["status"].as_str().unwrap_or("failed");
                                         final_exit = match st {
                                             "completed" => ExitCode::SUCCESS,
-                                            "partial" if dry_run => ExitCode::SUCCESS,
+                                            "partial" if dry_run && !saw_non_tty_denial => ExitCode::SUCCESS,
                                             "partial" => ExitCode::from(3),
                                             "cancelled" => ExitCode::from(130),
                                             _ => ExitCode::from(1),
@@ -3054,7 +3073,7 @@ fn report_http_err(context: &str, err: HttpErr) {
 fn status_glyph(status: StepStatus) -> &'static str {
     match status {
         StepStatus::Pending => "○",
-        StepStatus::Running | StepStatus::WaitingApproval => "…",
+        StepStatus::Running | StepStatus::WaitingApproval => "~",
         StepStatus::Done => "✓",
         StepStatus::Failed => "✗",
         StepStatus::Skipped | StepStatus::SkippedDryRun => "–",
