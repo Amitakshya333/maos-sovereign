@@ -148,6 +148,38 @@ enum Commands {
     Ring(RingArgs),
     /// MAOS Dive: run/stop/eval computer-use runs against the local daemon.
     Dive(sovereign::dive_cli::DiveArgs),
+    /// List and load local LLM models.
+    Models(sovereign::core_cli::ModelsCliArgs),
+    /// Inspect, search, and ingest into the local knowledge base.
+    Kb(sovereign::core_cli::KbCliArgs),
+    /// List and decide pending approvals (strict/email_send fails closed without TTY).
+    Approvals(sovereign::core_cli::ApprovalsCliArgs),
+    /// List, preview, and download generated artifacts.
+    Artifacts(sovereign::core_cli::ArtifactsCliArgs),
+    /// Inspect the local network monitor snapshot.
+    Netmon(sovereign::core_cli::NetmonCliArgs),
+    /// Manage saved chat sessions.
+    Sessions(sovereign::core_cli::SessionsCliArgs),
+    /// View and update terminal preferences (terminal_prefs.json).
+    Prefs(sovereign::core_cli::PrefsCliArgs),
+    /// List available coworker personas.
+    Bots(sovereign::core_cli::BotsCliArgs),
+    /// Code workspace sessions, files, search, edits, and event streaming.
+    Code(sovereign::code_cli::CodeCliArgs),
+    /// Company Vault sources, digests, notes, graph, calendar, and search.
+    Vault(sovereign::vault_cli::VaultCliArgs),
+    /// Onboarding discovery status, profiling, drafting, confirm, and baselines.
+    Discovery(sovereign::vault_cli::DiscoveryCliArgs),
+    /// Manage scheduled coworker routines.
+    Routines(sovereign::workspace_cli::RoutinesCliArgs),
+    /// Review and resolve Inbox items and daily briefs.
+    Inbox(sovereign::workspace_cli::InboxCliArgs),
+    /// Inspect local mail messages, accounts, and peers.
+    Mail(sovereign::workspace_cli::MailCliArgs),
+    /// Manage local contacts.
+    Contacts(sovereign::workspace_cli::ContactsCliArgs),
+    /// Inspect and undo coworker memory entries.
+    Memory(sovereign::workspace_cli::MemoryCliArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -418,6 +450,22 @@ async fn main() -> ExitCode {
         }
         Commands::Ring(args) => run_ring_cli(cfg, args).await,
         Commands::Dive(args) => sovereign::dive_cli::run_dive_cli(cfg, args).await,
+        Commands::Models(args) => sovereign::core_cli::run_models_cli(&cfg, args).await,
+        Commands::Kb(args) => sovereign::core_cli::run_kb_cli(&cfg, args).await,
+        Commands::Approvals(args) => sovereign::core_cli::run_approvals_cli(&cfg, args).await,
+        Commands::Artifacts(args) => sovereign::core_cli::run_artifacts_cli(&cfg, args).await,
+        Commands::Netmon(args) => sovereign::core_cli::run_netmon_cli(&cfg, args).await,
+        Commands::Sessions(args) => sovereign::core_cli::run_sessions_cli(&cfg, args).await,
+        Commands::Prefs(args) => sovereign::core_cli::run_prefs_cli(&cfg, args).await,
+        Commands::Bots(args) => sovereign::core_cli::run_bots_cli(&cfg, args).await,
+        Commands::Code(args) => sovereign::code_cli::run_code_cli(&cfg, args).await,
+        Commands::Vault(args) => sovereign::vault_cli::run_vault_cli(&cfg, args).await,
+        Commands::Discovery(args) => sovereign::vault_cli::run_discovery_cli(&cfg, args).await,
+        Commands::Routines(args) => sovereign::workspace_cli::run_routines_cli(&cfg, args).await,
+        Commands::Inbox(args) => sovereign::workspace_cli::run_inbox_cli(&cfg, args).await,
+        Commands::Mail(args) => sovereign::workspace_cli::run_mail_cli(&cfg, args).await,
+        Commands::Contacts(args) => sovereign::workspace_cli::run_contacts_cli(&cfg, args).await,
+        Commands::Memory(args) => sovereign::workspace_cli::run_memory_cli(&cfg, args).await,
         Commands::VerifyPack { .. } => unreachable!("handled above"),
     }
 }

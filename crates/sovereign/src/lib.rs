@@ -5,6 +5,10 @@
 pub mod audit;
 pub mod bots;
 pub mod cli_output;
+pub mod workspace_cli;
+pub mod vault_cli;
+pub mod core_cli;
+pub mod code_cli;
 pub mod code_api;
 pub mod config;
 pub mod daemon_client;
