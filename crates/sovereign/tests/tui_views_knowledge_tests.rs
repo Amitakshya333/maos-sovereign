@@ -168,16 +168,14 @@ fn all_six_views_render_empty_loading_error_and_populated() {
         assert!(empty_text.contains("No "), "{name} empty={empty_text}");
 
         // Loading (animated & reduced motion)
-        let mut loading_data = KnowledgeViewData::default();
-        loading_data.loading = true;
+        let loading_data = KnowledgeViewData { loading: true, ..Default::default() };
         let loading = render_fn(&loading_data, &theme, &glyphs, 30, 80, "", 2);
         assert!(lines_text(&loading).contains("Loading"), "{name} loading");
         let loading_reduced = render_fn(&loading_data, &theme, &reduced, 30, 80, "", 2);
         assert!(lines_text(&loading_reduced).contains('~'), "{name} reduced motion");
 
         // Error
-        let mut err_data = KnowledgeViewData::default();
-        err_data.error = Some("boom\x1b[31mRED\x1b[0m".to_owned());
+        let err_data = KnowledgeViewData { error: Some("boom\x1b[31mRED\x1b[0m".to_owned()), ..Default::default() };
         let err = render_fn(&err_data, &theme, &glyphs, 30, 80, "", 0);
         let err_text = lines_text(&err);
         assert!(err_text.contains("Error: boomRED"), "{name} err={err_text}");

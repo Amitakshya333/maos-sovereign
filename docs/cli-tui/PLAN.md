@@ -1,6 +1,6 @@
 # MAOS Sovereign — Terminal CLI & TUI Plan (Mental Model v2)
 
-> Status: Revised v2 incorporating Claude tab 4 (`wJ:pA`) critique.
+> Status: Phases 1–4 implemented and verified on branch `feat/cli-tui` (Phase 5 smoke verification complete; interactive PTY & Windows build pending).
 > Goal: Full operational GUI parity in the terminal — every capability in `web-gui` reachable through both a crisp scriptable CLI (`sovereign ...`) and an interactive Mission Control TUI (`sovereign tui`), with zero cloud dependency and all `docs/dive/PLAN.md` safety controls intact.
 
 ---

@@ -304,9 +304,7 @@ fn empty_states_for_every_subtab() {
         (VaultSubTab::Search, "No search hits."),
     ];
     for (tab, needle) in expectations {
-        let mut data = VaultViewData::default();
-        data.sub_tab = tab;
-        data.discovery_confirmed = true;
+        let data = VaultViewData { sub_tab: tab, discovery_confirmed: true, ..Default::default() };
         let text = render_text(&data, 90, 20, "");
         assert!(text.contains(needle), "{tab:?}:\n{text}");
     }
@@ -390,7 +388,7 @@ fn ascii_mode_has_no_non_ascii_and_uses_ascii_arrow() {
         let lines = render_vault_lines(&data, &theme(), &ascii_glyphs, 30, 110, "", 0);
         let text = texts(&lines).join("\n");
         assert!(
-            text.chars().all(|ch| ch.is_ascii()),
+            text.is_ascii(),
             "{tab:?} leaked non-ASCII:\n{text}"
         );
     }
