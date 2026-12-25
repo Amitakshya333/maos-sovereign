@@ -8,6 +8,7 @@ use crate::tui::shell::approval_card::{
     ApprovalBindingState, BoundApprovalCard, ResolvedApprovalAction, SendCommandDecision,
 };
 use crate::tui::shell::theme::{ColorMode, GlyphSet, Theme, ThemeId};
+use crate::tui::shell::views::ViewsState;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use sovereign_types::NetStatus;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -576,6 +577,7 @@ pub struct ShellState {
     pub tick: usize,
     pub should_quit: bool,
     pub base_url: Option<String>,
+    pub views: ViewsState,
 }
 
 impl ShellState {
@@ -625,6 +627,7 @@ impl ShellState {
             tick: 0,
             should_quit: false,
             base_url: opts.base_url,
+            views: ViewsState::default(),
         }
     }
 
@@ -634,6 +637,7 @@ impl ShellState {
 
     pub fn set_theme(&mut self, theme_id: ThemeId) {
         self.theme = Theme::new(theme_id, self.theme.color_mode);
+        self.views.ops.theme_label = theme_id.label().to_owned();
     }
 
     pub fn set_banner(&mut self, text: impl Into<String>, is_error: bool) {
@@ -1025,16 +1029,22 @@ impl ShellState {
             KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(1);
-                } else {
+                } else if !self.views.move_selection(self.active_view, 1) {
                     self.ring_scroll = self.ring_scroll.saturating_add(1);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(-1);
-                } else {
+                } else if !self.views.move_selection(self.active_view, -1) {
                     self.ring_scroll = self.ring_scroll.saturating_sub(1);
                 }
+            }
+            KeyCode::Char(']') if !ctrl && !alt && self.active_view == ViewId::Vault => {
+                self.views.vault.next_tab();
+            }
+            KeyCode::Char('[') if !ctrl && !alt && self.active_view == ViewId::Vault => {
+                self.views.vault.prev_tab();
             }
             KeyCode::Esc => {
                 self.banner = None;

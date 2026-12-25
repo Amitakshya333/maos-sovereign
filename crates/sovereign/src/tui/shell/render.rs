@@ -763,21 +763,6 @@ fn approvals_lines(state: &ShellState) -> Vec<Line<'static>> {
     lines
 }
 
-fn placeholder_lines(state: &ShellState) -> Vec<Line<'static>> {
-    let theme = &state.theme;
-    let rule = state.glyphs.h_rule.to_string().repeat(24);
-    vec![
-        Line::from(Span::styled(rule, theme.rule_style())),
-        Line::from(format!("g {}", state.active_view.g_chord())),
-        Line::from(Span::styled(
-            "Scheduled for Phase 4 - use CLI or --classic".to_owned(),
-            theme.accent_style(),
-        )),
-        Line::from("This view is not part of the Phase 2 live slice."),
-        Line::from("Use Ctrl+K or g <letter> to return to a live view."),
-    ]
-}
-
 fn connection_banner_lines(state: &ShellState) -> Vec<Line<'static>> {
     let theme = &state.theme;
     match &state.connection {
@@ -816,11 +801,31 @@ fn connection_banner_lines(state: &ShellState) -> Vec<Line<'static>> {
 }
 
 fn view_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<Line<'static>> {
+    use crate::tui::shell::views::{knowledge, ops, vault, workspace};
+    let f = state.filter_query.as_str();
+    let t = &state.theme;
+    let g = &state.glyphs;
+    let tick = state.tick;
     match state.active_view {
         ViewId::Cockpit => cockpit_lines(state),
         ViewId::Ring => ring_lines(state, max_item_rows, max_cols),
         ViewId::Approvals => approvals_lines(state),
-        _ => placeholder_lines(state),
+        ViewId::Models => ops::render_models_lines(&state.views.ops, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Monitor => ops::render_monitor_lines(&state.views.ops, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Activity => ops::render_activity_lines(&state.views.ops, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Settings => ops::render_settings_lines(&state.views.ops, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Chat => knowledge::render_chat_lines(&state.views.knowledge, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Code => knowledge::render_code_lines(&state.views.knowledge, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Knowledge => knowledge::render_knowledge_lines(&state.views.knowledge, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Library => knowledge::render_library_lines(&state.views.knowledge, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Evidence => knowledge::render_evidence_lines(&state.views.knowledge, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Artifacts => knowledge::render_artifacts_lines(&state.views.knowledge, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Vault => vault::render_vault_lines(&state.views.vault, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Inbox => workspace::render_inbox_lines(&state.views.workspace, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Mail => workspace::render_mail_lines(&state.views.workspace, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Routines => workspace::render_routines_lines(&state.views.workspace, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Contacts => workspace::render_contacts_lines(&state.views.workspace, t, g, max_item_rows, max_cols, f, tick),
+        ViewId::Memory => workspace::render_memory_lines(&state.views.workspace, t, g, max_item_rows, max_cols, f, tick),
     }
 }
 

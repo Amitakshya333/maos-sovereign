@@ -108,6 +108,346 @@ fn prefs_theme_str(theme_id: ThemeId) -> &'static str {
     }
 }
 
+
+fn sync_settings_metadata(state: &mut ShellState, cfg: &SovereignConfig) {
+    let ops = &mut state.views.ops;
+    ops.theme_label = state.theme.id.label().to_owned();
+    ops.reduced_motion = state.glyphs.reduced_motion;
+    ops.ascii_mode = !state.glyphs.unicode;
+    ops.bell_on_approval = state.bell_on_approval;
+    ops.dry_run_default = state.dry_run;
+    ops.prefs_path = Some(TerminalPrefs::path_for(&cfg.data_dir).display().to_string());
+}
+
+async fn refresh_active_view(state: &mut ShellState, client: &DaemonClient, cfg: &SovereignConfig) {
+    use super::views::{knowledge, ops, vault, workspace};
+    sync_settings_metadata(state, cfg);
+    match state.active_view {
+        ViewId::Models => {
+            state.views.ops.loading = true;
+            state.views.ops.error = None;
+            match client.fetch_models().await {
+                Ok(info) => {
+                    state.views.ops.vram_used_mb = info.vram_used_mb.unwrap_or(0);
+                    state.views.ops.vram_total_mb = info.vram_total_mb.unwrap_or(0);
+                    state.views.ops.models = info
+                        .models
+                        .into_iter()
+                        .map(|m| ops::ModelRow {
+                            loaded: info.model_resident.as_deref() == Some(m.id.as_str()),
+                            role: format!("{:?}", m.role),
+                            size_label: m
+                                .size_bytes
+                                .map(|b| format!("{:.1} GB", b as f64 / 1_073_741_824.0))
+                                .unwrap_or_else(|| "-".to_owned()),
+                            ctx_label: if m.has_mmproj { "VLM".to_owned() } else { "text".to_owned() },
+                            id: m.id,
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.ops.error = Some(err.message),
+            }
+            state.views.ops.loading = false;
+        }
+        ViewId::Monitor => {
+            state.views.ops.loading = true;
+            state.views.ops.error = None;
+            match client.fetch_netmon().await {
+                Ok(info) => {
+                    state.views.ops.net_mode = format!("{:?}", info.net_status);
+                    state.views.ops.net_allowed = info.observations.len() as u64;
+                    state.views.ops.net_events = info
+                        .observations
+                        .into_iter()
+                        .map(|o| ops::NetEventRow {
+                            ts: "-".to_owned(),
+                            dest: o.remote_addr,
+                            decision: o.protocol,
+                            reason: format!("pid {}", o.pid),
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.ops.error = Some(err.message),
+            }
+            state.views.ops.loading = false;
+        }
+        ViewId::Activity => {
+            state.views.ops.loading = true;
+            state.views.ops.error = None;
+            if let Ok(v) = client.verify_audit().await {
+                state.views.ops.audit_ok = Some(v.ok);
+                state.views.ops.audit_head = Some(format!("{} events", v.checked_events));
+            }
+            match client.fetch_audit(0).await {
+                Ok(events) => {
+                    state.views.ops.audit_events = events
+                        .into_iter()
+                        .rev()
+                        .take(100)
+                        .map(|e| ops::AuditEventRow {
+                            seq: e.seq,
+                            ts: e.ts,
+                            kind: e
+                                .event
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("event")
+                                .to_owned(),
+                            summary: e.event.to_string(),
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.ops.error = Some(err.message),
+            }
+            state.views.ops.loading = false;
+        }
+        ViewId::Chat => {
+            state.views.knowledge.loading = true;
+            state.views.knowledge.error = None;
+            match client.list_chat_sessions(None, None).await {
+                Ok(resp) => {
+                    state.views.knowledge.chat_sessions = resp
+                        .sessions
+                        .into_iter()
+                        .map(|c| knowledge::ChatSessionRow {
+                            id: c.id,
+                            title: c.title,
+                            bot_id: c.bot_id,
+                            message_count: c.message_count,
+                            pinned: c.pinned,
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.knowledge.error = Some(err.message),
+            }
+            state.views.knowledge.loading = false;
+        }
+        ViewId::Code => {
+            state.views.knowledge.loading = true;
+            state.views.knowledge.error = None;
+            state.views.knowledge.pty_note = Some("Interactive PTY is Windows-only on this build; use code files/ask.".to_owned());
+            match client.list_code_sessions().await {
+                Ok(list) => {
+                    state.views.knowledge.code_sessions = list
+                        .into_iter()
+                        .map(|c| knowledge::CodeSessionRow {
+                            session_id: c.session_id,
+                            repo_root: c.repo_root,
+                            git_branch: c.git_branch,
+                            active: c.active.unwrap_or(false),
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.knowledge.error = Some(err.message),
+            }
+            state.views.knowledge.loading = false;
+        }
+        ViewId::Knowledge => {
+            state.views.knowledge.loading = true;
+            state.views.knowledge.error = None;
+            match client.fetch_kb_status().await {
+                Ok(kb) => {
+                    state.views.knowledge.kb_docs = kb.doc_count as u64;
+                    state.views.knowledge.kb_chunks = kb.chunk_count as u64;
+                    state.views.knowledge.kb_mode = kb.kb_mode;
+                }
+                Err(err) => state.views.knowledge.error = Some(err.message),
+            }
+            state.views.knowledge.loading = false;
+        }
+        ViewId::Artifacts => {
+            state.views.knowledge.loading = true;
+            state.views.knowledge.error = None;
+            match client.fetch_artifacts().await {
+                Ok(list) => {
+                    state.views.knowledge.artifacts = list
+                        .into_iter()
+                        .map(|a| knowledge::ArtifactRow {
+                            id: a.id,
+                            name: a.path,
+                            kind: format!("{:?}", a.kind),
+                            size_label: "-".to_owned(),
+                            sha256_short: a.sha256.chars().take(10).collect(),
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.knowledge.error = Some(err.message),
+            }
+            state.views.knowledge.loading = false;
+        }
+        ViewId::Vault => {
+            state.views.vault.loading = true;
+            state.views.vault.error = None;
+            if let Ok(ds) = client.discovery_status().await {
+                state.views.vault.discovery_has_domain = ds.has_domain;
+                state.views.vault.discovery_confirmed = ds.confirmed;
+                state.views.vault.discovery_sources_profiled = ds.sources_profiled as u64;
+            }
+            match client.list_vault_sources().await {
+                Ok(list) => {
+                    state.views.vault.sources = list
+                        .into_iter()
+                        .map(|r| vault::VaultSourceRow {
+                            source_id: r.source_id,
+                            scope: r.scope,
+                            kind: r.kind,
+                            location: r.location,
+                            clearance: r.clearance,
+                            enabled: r.enabled,
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.vault.error = Some(err.message),
+            }
+            state.views.vault.loading = false;
+        }
+        ViewId::Inbox => {
+            state.views.workspace.loading = true;
+            state.views.workspace.error = None;
+            match client.list_inbox(None, 50).await {
+                Ok(val) => {
+                    let counts = val.get("counts");
+                    state.views.workspace.inbox_needs_you = counts.and_then(|c| c.get("needs_you")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    state.views.workspace.inbox_fyi = counts.and_then(|c| c.get("fyi")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    state.views.workspace.inbox_done = counts.and_then(|c| c.get("done")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    state.views.workspace.inbox_items = val
+                        .get("items")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|it| workspace::InboxItemRow {
+                                    id: it.get("id").or_else(|| it.get("item_id")).and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    tab: it.get("tab").and_then(|v| v.as_str()).unwrap_or("needs_you").to_owned(),
+                                    title: it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    summary: it.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    is_strict: it.get("tier").and_then(|v| v.as_str()).is_some_and(|t| t.eq_ignore_ascii_case("strict"))
+                                        || it.get("tool").and_then(|v| v.as_str()).is_some_and(|t| t.eq_ignore_ascii_case("email_send"))
+                                        || it.pointer("/preview/kind").and_then(|v| v.as_str()).is_some_and(|k| k.eq_ignore_ascii_case("email")),
+                                    source: it.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    created_at: it.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                Err(err) => state.views.workspace.error = Some(err.message),
+            }
+            state.views.workspace.loading = false;
+        }
+        ViewId::Mail => {
+            state.views.workspace.loading = true;
+            state.views.workspace.error = None;
+            if let Ok(a) = client.list_mail_accounts().await {
+                state.views.workspace.mail_accounts = a.len();
+            }
+            if let Ok(p) = client.list_mail_peers().await {
+                state.views.workspace.mail_peers = p.len();
+            }
+            match client.list_mail_messages(None, None, 50).await {
+                Ok(val) => {
+                    let arr = val.get("messages").and_then(|v| v.as_array()).or_else(|| val.as_array());
+                    state.views.workspace.mail_messages = arr
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|m| workspace::MailMessageRow {
+                                    id: m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    folder: m.get("folder").and_then(|v| v.as_str()).unwrap_or("inbox").to_owned(),
+                                    from: m.get("from").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    subject: m.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    date: m.get("date").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    unread: !m.get("read").and_then(|v| v.as_bool()).unwrap_or(true),
+                                    snippet: m.get("snippet").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                Err(err) => state.views.workspace.error = Some(err.message),
+            }
+            state.views.workspace.loading = false;
+        }
+        ViewId::Routines => {
+            state.views.workspace.loading = true;
+            state.views.workspace.error = None;
+            match client.list_routines(None).await {
+                Ok(items) => {
+                    state.views.workspace.routines = items
+                        .into_iter()
+                        .map(|r| workspace::RoutineRow {
+                            id: r.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            bot_id: r.get("bot_id").and_then(|v| v.as_str()).unwrap_or("lead").to_owned(),
+                            title: r.get("title_sentence").or_else(|| r.get("title")).and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            schedule: r.get("schedule").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            enabled: r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                            next_run_at: r.get("next_run_at").and_then(|v| v.as_str()).map(str::to_owned),
+                            last_status: r.get("last_status").and_then(|v| v.as_str()).map(str::to_owned),
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.workspace.error = Some(err.message),
+            }
+            state.views.workspace.loading = false;
+        }
+        ViewId::Contacts => {
+            state.views.workspace.loading = true;
+            state.views.workspace.error = None;
+            match client.list_contacts(None).await {
+                Ok(items) => {
+                    state.views.workspace.contacts = items
+                        .into_iter()
+                        .map(|c| workspace::ContactRow {
+                            id: c.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                            name: c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            email: c.get("email").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            role: c.get("role").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            aliases: c.get("aliases").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            source: c.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                        })
+                        .collect();
+                }
+                Err(err) => state.views.workspace.error = Some(err.message),
+            }
+            state.views.workspace.loading = false;
+        }
+        ViewId::Memory => {
+            state.views.workspace.loading = true;
+            state.views.workspace.error = None;
+            if let Ok(j) = client.list_memory_journal(20).await {
+                state.views.workspace.memory_journal_count = j.len();
+            }
+            match client.get_memory_v2(None).await {
+                Ok(val) => {
+                    let arr = val
+                        .get("entries")
+                        .and_then(|v| v.as_array())
+                        .or_else(|| val.get("memories").and_then(|v| v.as_array()))
+                        .or_else(|| val.as_array());
+                    state.views.workspace.memory_entries = arr
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|m| workspace::MemoryEntryRow {
+                                    id: m.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                                    kind: m.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    key: m.get("key").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    value: m.get("value").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    target: m.get("target").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    inclusion: m.get("inclusion").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                    updated_at: m.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                Err(err) => state.views.workspace.error = Some(err.message),
+            }
+            state.views.workspace.loading = false;
+        }
+        _ => {}
+    }
+}
+
 async fn refresh_status(
     state: &mut ShellState,
     client: &DaemonClient,
@@ -200,6 +540,7 @@ async fn execute_command(
         ShellCommand::Quit => return true,
         ShellCommand::Refresh => {
             let commands = refresh_status(state, client, last_ok).await;
+            refresh_active_view(state, client, cfg).await;
             for follow_up in commands {
                 if Box::pin(execute_command(follow_up, state, client, cfg, watcher, last_ok)).await {
                     return true;
@@ -354,6 +695,7 @@ async fn execute_command(
         }
         ShellCommand::SetTheme(theme_id) => {
             state.set_theme(theme_id);
+            sync_settings_metadata(state, cfg);
             let path = TerminalPrefs::path_for(&cfg.data_dir);
             if let Err(err) = TerminalPrefs::update_field_atomic(&path, "theme", prefs_theme_str(theme_id)) {
                 state.set_banner(format!("theme applied; prefs write failed: {err}"), true);
@@ -387,8 +729,13 @@ async fn handle_input(
             if key.kind == KeyEventKind::Release {
                 return false;
             }
+            let prev_view = state.active_view;
             let commands = state.handle_key(key);
-            execute_commands(commands, state, client, cfg, watcher, last_ok).await
+            let quit = execute_commands(commands, state, client, cfg, watcher, last_ok).await;
+            if !quit && state.active_view != prev_view {
+                refresh_active_view(state, client, cfg).await;
+            }
+            quit
         }
         ShellInput::Paste(text) => {
             let commands = state.handle_paste(&text);
@@ -436,6 +783,7 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
     let mut state = ShellState::new(opts, color_mode, caps.unicode);
     state.dive_available = is_loopback_url(client.base_url());
     state.base_url = Some(client.base_url().to_owned());
+    sync_settings_metadata(&mut state, &cfg);
 
     if let Err(err) = enable_raw_mode() {
         if let Some(daemon) = embedded.take() {

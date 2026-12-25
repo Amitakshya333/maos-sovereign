@@ -5,6 +5,7 @@ pub mod approval_card;
 pub mod render;
 pub mod state;
 pub mod theme;
+pub mod views;
 
 pub use app::run_tui_shell;
 pub use approval_card::{
@@ -16,3 +17,4 @@ pub use state::{
     ShellCommand, ShellOptions, ShellState, StatusSnapshot, ViewId,
 };
 pub use theme::{ColorMode, GlyphSet, Theme, ThemeId};
+pub use views::ViewsState;

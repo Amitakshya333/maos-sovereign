@@ -378,14 +378,33 @@ fn ring_shows_status_glyphs_markers_dry_run_and_filter() {
 }
 
 #[test]
-fn placeholder_views_show_phase4_card() {
-    let state = make_state(ViewId::Code);
-    let text = render_text(&state, 120, 36);
-    assert!(text.contains("g c"), "{text}");
-    assert!(
-        text.contains("Scheduled for Phase 4 - use CLI or --classic"),
-        "{text}"
-    );
+fn phase4_views_render_real_views_instead_of_placeholder() {
+    for view in [
+        ViewId::Code,
+        ViewId::Vault,
+        ViewId::Models,
+        ViewId::Monitor,
+        ViewId::Activity,
+        ViewId::Settings,
+        ViewId::Inbox,
+        ViewId::Mail,
+        ViewId::Routines,
+        ViewId::Contacts,
+        ViewId::Memory,
+        ViewId::Chat,
+        ViewId::Knowledge,
+        ViewId::Library,
+        ViewId::Evidence,
+        ViewId::Artifacts,
+    ] {
+        let state = make_state(view);
+        let text = render_text(&state, 120, 36);
+        assert!(text.contains(view.label()), "missing label for {view:?}:\n{text}");
+        assert!(
+            !text.contains("Scheduled for Phase 4"),
+            "view {view:?} still shows Phase 4 placeholder:\n{text}"
+        );
+    }
 }
 
 #[test]
