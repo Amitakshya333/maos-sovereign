@@ -3,6 +3,7 @@
 pub mod app;
 pub mod client;
 pub mod render;
+pub mod shell;
 pub mod state;
 
 pub use app::{run_tui, TuiOptions};

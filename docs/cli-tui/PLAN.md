@@ -11,7 +11,7 @@
 - **Migration strategy**: **Migrate incrementally, do not discard silently.**
   - Shared backend lives in `daemon_client/`, `cli_output.rs`, and `terminal_prefs.rs` so CLI and TUI share one source of truth (no duplicate clients or sanitizers).
   - Existing behaviors preserved during migration: embedded daemon auto-start/attach, `/ring`, `/undo`, `/resume`, `/dry on|off`, `/send`, `Ctrl+X` cancel, non-TTY fail-closed behavior, and strict email gating.
-- **TUI library decision**: **`ratatui` + `crossterm`** for Phase 3+. The current `console` crate cannot deliver reliable mouse events, live terminal resize events, or portable `Alt` chords across terminals/SSH. `ratatui` also gives buffer diffing (zero flicker) and deterministic `TestBackend` frame-snapshot tests. (Do NOT add these dependencies until Phase 3 UI work starts.)
+- **TUI library decision**: **`ratatui` + `crossterm`** for Phase 3+. The current `console` crate cannot deliver reliable mouse events, live terminal resize events, or portable `Alt` chords across terminals/SSH. `ratatui` also gives buffer diffing (zero flicker) and deterministic `TestBackend` frame-snapshot tests. (Added in Phase 2 for the thin vertical slice shell; legacy `console` TUI remains accessible via `sovereign tui --classic` during incremental migration.)
 
 ---
 

@@ -1,0 +1,798 @@
+//! Phase 2 TUI shell tests: `TestBackend` snapshots across sizes/themes,
+//! single-rule pane layout, status-bar truncation, escape-injection safety,
+//! non-happy states, bound approval cards, and navigation keys.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::style::Color;
+use ratatui::Terminal;
+use sovereign::tui::shell::approval_card::{
+    compute_email_draft_sha256, ApprovalTier, BoundApprovalCard, SendCommandDecision,
+};
+use sovereign::tui::shell::render::{build_status_bar_text, render_shell};
+use sovereign::tui::shell::state::{
+    CommandPaletteState, ConnectionState, FocusPane, RingFeedItem, ShellCommand, ShellOptions,
+    ShellState, ViewId,
+};
+use sovereign::tui::shell::theme::{ColorMode, ThemeId};
+use sovereign_types::ApprovalRequest;
+use unicode_width::UnicodeWidthStr;
+
+fn make_state(view: ViewId) -> ShellState {
+    make_state_with(ShellOptions::default(), ColorMode::TrueColor, true, view)
+}
+
+fn make_state_with(
+    opts: ShellOptions,
+    color_mode: ColorMode,
+    unicode: bool,
+    view: ViewId,
+) -> ShellState {
+    let mut state = ShellState::new(opts, color_mode, unicode);
+    state.active_view = view;
+    state.connection = ConnectionState::Connected;
+    state
+}
+
+fn happy_snapshot(state: &mut ShellState) {
+    state.status.model_resident = Some("model-x".to_owned());
+    state.status.vram_used_mb = Some(4300);
+    state.status.vram_total_mb = Some(8192);
+    state.status.net_label = "air-gapped".to_owned();
+    state.status.audit_ok = true;
+    state.status.audit_tampered = false;
+    state.status.policy_violation = None;
+}
+
+fn draw(state: &ShellState, width: u16, height: u16) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| render_shell(frame, state)).unwrap();
+    terminal
+}
+
+fn buffer_lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer.content[buffer.index_of(x, y)].symbol().to_owned())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect()
+}
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    buffer_lines(terminal).join("\n")
+}
+
+fn render_text(state: &ShellState, width: u16, height: u16) -> String {
+    buffer_text(&draw(state, width, height))
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+fn alt(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT)
+}
+
+fn safe_request(id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        id: id.to_owned(),
+        tool: "file_list".to_owned(),
+        risk: "low".to_owned(),
+        args: serde_json::json!({ "tier": "safe", "summary": "List workspace files" }),
+    }
+}
+
+fn strict_email_request(id: &str, subject: &str, body: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        id: id.to_owned(),
+        tool: "email_send".to_owned(),
+        risk: "high".to_owned(),
+        args: serde_json::json!({
+            "tier": "strict",
+            "summary": "Send invoice email",
+            "preview": {
+                "kind": "email",
+                "from": "ops@example.local",
+                "to": ["alice@example.local"],
+                "cc": [],
+                "bcc": [],
+                "reply_to": "",
+                "subject": subject,
+                "body": body,
+                "attachments": []
+            }
+        }),
+    }
+}
+
+fn ring_item(seq: Option<i64>, kind: &str, text: &str, is_gap: bool) -> RingFeedItem {
+    RingFeedItem {
+        seq,
+        kind: kind.to_owned(),
+        text: text.to_owned(),
+        is_gap,
+    }
+}
+
+#[test]
+fn snapshots_at_all_sizes_and_themes_render_live_views() {
+    for (width, height) in [(80, 24), (120, 36), (180, 50)] {
+        for theme_id in [ThemeId::Dark, ThemeId::Light, ThemeId::HighContrast] {
+            let opts = ShellOptions {
+                theme: theme_id,
+                ..ShellOptions::default()
+            };
+
+            let mut cockpit = make_state_with(opts.clone(), ColorMode::TrueColor, true, ViewId::Cockpit);
+            happy_snapshot(&mut cockpit);
+            let text = render_text(&cockpit, width, height);
+            assert!(text.contains("Cockpit"), "{theme_id:?} {width}x{height}:\n{text}");
+
+            let mut ring = make_state_with(opts.clone(), ColorMode::TrueColor, true, ViewId::Ring);
+            happy_snapshot(&mut ring);
+            ring.push_ring_item(ring_item(Some(1), "done", "step finished", false));
+            let text = render_text(&ring, width, height);
+            assert!(text.contains("Coworkers"), "{theme_id:?} {width}x{height}:\n{text}");
+            assert!(text.contains("step finished"));
+
+            let mut approvals =
+                make_state_with(opts.clone(), ColorMode::TrueColor, true, ViewId::Approvals);
+            approvals.approvals.upsert_card(BoundApprovalCard::from_request(&safe_request("apr-1")));
+            let text = render_text(&approvals, width, height);
+            assert!(text.contains("Approvals"), "{theme_id:?} {width}x{height}:\n{text}");
+        }
+    }
+}
+
+#[test]
+fn no_color_mode_never_paints_fg_or_bg() {
+    for (width, height) in [(80, 24), (120, 36), (180, 50)] {
+        let mut state = make_state_with(
+            ShellOptions::default(),
+            ColorMode::NoColor,
+            true,
+            ViewId::Cockpit,
+        );
+        happy_snapshot(&mut state);
+        state.inspector_visible = true;
+        state.approvals.upsert_card(BoundApprovalCard::from_request(&safe_request("apr-1")));
+        state.approvals.move_focus(0);
+        let terminal = draw(&state, width, height);
+        for cell in &terminal.backend().buffer().content {
+            assert_eq!(cell.fg, Color::Reset, "{width}x{height} fg");
+            assert_eq!(cell.bg, Color::Reset, "{width}x{height} bg");
+        }
+    }
+}
+
+#[test]
+fn ascii_fallback_uses_only_ascii_glyphs() {
+    let mut state = make_state_with(
+        ShellOptions::default(),
+        ColorMode::TrueColor,
+        false,
+        ViewId::Ring,
+    );
+    happy_snapshot(&mut state);
+    state.push_ring_item(ring_item(Some(1), "done", "finished ok", false));
+    state.push_ring_item(ring_item(Some(2), "error", "failed badly", false));
+    state.push_ring_item(ring_item(Some(3), "token", "streaming", false));
+    let text = render_text(&state, 120, 36);
+    assert!(
+        text.is_ascii(),
+        "non-ASCII glyph leaked into ASCII mode:\n{text}"
+    );
+    assert!(text.contains('|'), "ASCII v-rule missing:\n{text}");
+    assert!(text.contains("finished ok"));
+}
+
+#[test]
+fn wide_layout_uses_single_rules_without_nested_boxes() {
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.rail_visible = true;
+    state.inspector_visible = true;
+    let lines = buffer_lines(&draw(&state, 180, 50));
+    let text = lines.join("\n");
+    for corner in ['\u{250C}', '\u{2510}', '\u{2514}', '\u{2518}'] {
+        assert!(!text.contains(corner), "nested box corner {corner:?}:\n{text}");
+    }
+    assert!(!text.contains("\u{2502}\u{2502}"), "double v-rule:\n{text}");
+    let ruled = lines.iter().filter(|line| line.contains('\u{2502}')).count();
+    assert!(ruled >= 40, "expected v-rules on most body rows, got {ruled}:\n{text}");
+    assert!(
+        lines.iter().any(|line| line.matches('\u{2500}').count() >= 100),
+        "expected a full-width h-rule:\n{text}"
+    );
+}
+
+#[test]
+fn status_bar_truncation_drops_lowest_priority_first() {
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.status.model_resident = Some("m".repeat(48));
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&safe_request("apr-safe")));
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&strict_email_request(
+        "apr-mail",
+        "Hi",
+        "Body",
+    )));
+
+    let wide = build_status_bar_text(&state, 180);
+    assert!(UnicodeWidthStr::width(wide.as_str()) <= 180, "{wide}");
+    assert!(wide.contains("2 pending (1 strict)"), "{wide}");
+    assert!(wide.contains("air-gapped"), "{wide}");
+    assert!(wide.contains("audit ok"), "{wide}");
+    assert!(wide.contains("4.2/8.0 GB"), "{wide}");
+    assert!(wide.contains("Ctrl+K"), "{wide}");
+
+    let at_110 = build_status_bar_text(&state, 110);
+    assert!(UnicodeWidthStr::width(at_110.as_str()) <= 110, "{at_110}");
+    assert!(at_110.contains("4.2/8.0 GB"), "{at_110}");
+    assert!(!at_110.contains("Ctrl+K"), "hints drop first: {at_110}");
+
+    let at_80 = build_status_bar_text(&state, 80);
+    assert!(UnicodeWidthStr::width(at_80.as_str()) <= 80, "{at_80}");
+    assert!(at_80.contains("audit ok"), "{at_80}");
+    assert!(!at_80.contains("GB"), "model+VRAM drops before audit: {at_80}");
+
+    let at_40 = build_status_bar_text(&state, 40);
+    assert!(UnicodeWidthStr::width(at_40.as_str()) <= 40, "{at_40}");
+    assert!(at_40.contains("air-gapped"), "{at_40}");
+    assert!(!at_40.contains("audit ok"), "audit drops before net scope: {at_40}");
+
+    let at_25 = build_status_bar_text(&state, 25);
+    assert!(UnicodeWidthStr::width(at_25.as_str()) <= 25, "{at_25}");
+    assert!(at_25.contains("2 pending"), "{at_25}");
+    assert!(!at_25.contains("air-gapped"), "net scope drops before pending: {at_25}");
+}
+
+#[test]
+fn status_bar_danger_segment_is_never_truncated() {
+    let mut state = make_state(ViewId::Cockpit);
+    state.status.net_label = "VIOLATION".to_owned();
+    state.status.audit_tampered = true;
+    state.status.audit_ok = false;
+    state.status.policy_violation = Some("VIOLATION".to_owned());
+
+    // Both dangers survive even when the intact segment exceeds the width.
+    let at_25 = build_status_bar_text(&state, 25);
+    assert!(at_25.contains("VIOLATION"), "{at_25}");
+    assert!(at_25.contains("AUDIT TAMPERED"), "{at_25}");
+
+    let at_40 = build_status_bar_text(&state, 40);
+    assert!(at_40.contains("VIOLATION"), "{at_40}");
+    assert!(at_40.contains("AUDIT TAMPERED"), "{at_40}");
+    assert!(UnicodeWidthStr::width(at_40.as_str()) <= 40, "{at_40}");
+
+    let mut tampered_only = make_state(ViewId::Cockpit);
+    tampered_only.status.net_label = "air-gapped".to_owned();
+    tampered_only.status.audit_tampered = true;
+    tampered_only.status.audit_ok = false;
+    assert_eq!(build_status_bar_text(&tampered_only, 10), "AUDIT TAMPERED");
+}
+
+#[test]
+fn escape_injection_is_sanitized_in_ring_and_cockpit() {
+    let evil = "ok\x1b[31mRED\x1b[0m \u{009B}31mC1 \x1b]0;spoof\x07OSC \x1bPdcs\x1b\\ \u{202E}txt.exe \u{061C}bidi \u{2066}iso";
+    let mut ring = make_state(ViewId::Ring);
+    ring.push_ring_item(ring_item(Some(1), "token", evil, false));
+    let text = render_text(&ring, 120, 36);
+    assert_ring_text_safe(&text);
+    assert!(text.contains("RED"), "{text}");
+    assert!(text.contains("txt.exe"), "{text}");
+
+    let mut cockpit = make_state(ViewId::Cockpit);
+    cockpit.status.model_resident = Some(evil.to_owned());
+    cockpit.status.net_label = "air-gapped".to_owned();
+    cockpit.status.audit_ok = true;
+    let text = render_text(&cockpit, 120, 36);
+    assert_ring_text_safe(&text);
+    assert!(text.contains("RED"), "{text}");
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render_shell(f, &cockpit)).unwrap();
+    for cell in term.backend().buffer().content() {
+        for ch in cell.symbol().chars() {
+            assert!(!ch.is_control(), "control char {ch:?} leaked in cell symbol");
+        }
+    }
+}
+
+fn assert_ring_text_safe(text: &str) {
+    assert!(!text.contains('\x1b'), "raw ESC leaked:\n{text}");
+    for ch in text.chars() {
+        if ch == '\n' {
+            continue;
+        }
+        assert!(!ch.is_control(), "control char {ch:?} leaked:\n{text}");
+        assert_ne!(ch, '\u{202E}', "bidi override leaked:\n{text}");
+        assert_ne!(ch, '\u{061C}', "arabic letter mark leaked:\n{text}");
+        assert_ne!(ch, '\u{009B}', "C1 CSI leaked:\n{text}");
+        assert_ne!(ch, '\u{2066}', "bidi isolate leaked:\n{text}");
+    }
+}
+
+#[test]
+fn cockpit_shows_health_model_vram_and_pending_counts() {
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.status.instance_id = Some("inst-abc-123".to_owned());
+    state.status.gpu_queue_depth = Some(2);
+    state.status.kb_mode = Some("hybrid".to_owned());
+    state.status.sandbox_tier = Some("restricted".to_owned());
+    state.base_url = Some("http://127.0.0.1:7341".to_owned());
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("connected"), "{text}");
+    assert!(text.contains("inst-abc-123"), "{text}");
+    assert!(text.contains("hybrid"), "{text}");
+    assert!(text.contains("restricted"), "{text}");
+    assert!(text.contains("127.0.0.1:7341"), "{text}");
+    assert!(text.contains("model-x"), "{text}");
+    assert!(text.contains("4.2/8.0 GB"), "{text}");
+    assert!(text.contains("GPU queue"), "{text}");
+    assert!(text.contains("audit ok"), "{text}");
+    assert!(text.contains("air-gapped"), "{text}");
+    assert!(text.contains("0 pending (0 strict)"), "{text}");
+    assert!(text.contains("kb_mode"), "{text}");
+    assert!(text.contains("sandbox_tier"), "{text}");
+}
+
+#[test]
+fn ring_shows_status_glyphs_markers_dry_run_and_filter() {
+    let mut state = make_state(ViewId::Ring);
+    state.active_run_id = Some("run-42".to_owned());
+    state.dry_run = true;
+    state.push_ring_item(ring_item(Some(1), "done", "step finished", false));
+    state.push_ring_item(ring_item(Some(2), "error", "timeout waiting", false));
+    state.push_ring_item(ring_item(Some(3), "token", "streaming text", false));
+    state.push_ring_item(ring_item(Some(4), "gap", "missed seq 3", true));
+    state.push_ring_item(ring_item(None, "status", "daemon restarted; re-synced", true));
+    state.push_ring_item(ring_item(None, "snapshot", "run snapshot: running", false));
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("run-42"), "{text}");
+    assert!(text.contains("[dry-run]"), "{text}");
+    assert!(text.contains('\u{2713}'), "done glyph:\n{text}");
+    assert!(text.contains('\u{2717}'), "failed glyph:\n{text}");
+    assert!(text.contains("missed seq 3"), "{text}");
+    assert!(text.contains("[GAP]"), "{text}");
+    assert!(text.contains("[INSTANCE RESET]"), "{text}");
+    assert!(text.contains("[SNAPSHOT]"), "{text}");
+
+    state.filter_query = "timeout".to_owned();
+    state.filter_active = true;
+    let filtered = render_text(&state, 120, 36);
+    assert!(filtered.contains("filter: timeout"), "{filtered}");
+    assert!(filtered.contains("timeout waiting"), "{filtered}");
+    assert!(!filtered.contains("step finished"), "filter must hide non-matches:\n{filtered}");
+}
+
+#[test]
+fn placeholder_views_show_phase4_card() {
+    let state = make_state(ViewId::Code);
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("g c"), "{text}");
+    assert!(
+        text.contains("Scheduled for Phase 4 - use CLI or --classic"),
+        "{text}"
+    );
+}
+
+#[test]
+fn all_non_happy_states_are_visible() {
+    // empty
+    let empty_ring = make_state(ViewId::Ring);
+    assert!(render_text(&empty_ring, 120, 36).contains("No ring activity yet."));
+    let empty_approvals = make_state(ViewId::Approvals);
+    assert!(render_text(&empty_approvals, 120, 36).contains("No pending approvals."));
+
+    // loading (fresh state default)
+    let mut loading = make_state(ViewId::Ring);
+    loading.connection = ConnectionState::Loading;
+    assert!(render_text(&loading, 120, 36).contains("Loading"));
+
+    // reconnecting with attempt + backoff
+    let mut reconnecting = make_state(ViewId::Ring);
+    reconnecting.connection = ConnectionState::Reconnecting {
+        attempt: 3,
+        next_retry_ms: 1500,
+        reason: "link down".to_owned(),
+    };
+    let text = render_text(&reconnecting, 120, 36);
+    assert!(text.contains("Reconnecting"), "{text}");
+    assert!(text.contains("attempt 3"), "{text}");
+    assert!(text.contains("1500"), "{text}");
+    assert!(text.contains("link down"), "{text}");
+
+    // disconnected
+    let mut disconnected = make_state(ViewId::Cockpit);
+    disconnected.connection = ConnectionState::Disconnected {
+        reason: "stream gone".to_owned(),
+    };
+    let text = render_text(&disconnected, 120, 36);
+    assert!(text.contains("Disconnected: stream gone"), "{text}");
+
+    // daemon-down
+    let mut down = make_state(ViewId::Cockpit);
+    down.connection = ConnectionState::DaemonDown {
+        reason: "connection refused".to_owned(),
+    };
+    let text = render_text(&down, 120, 36);
+    assert!(text.contains("Daemon down: connection refused"), "{text}");
+
+    // stale-data badge
+    let mut stale = make_state(ViewId::Cockpit);
+    stale.connection = ConnectionState::Stale { age_secs: 42 };
+    assert!(render_text(&stale, 120, 36).contains("stale 42s"));
+}
+
+#[test]
+fn terminal_too_small_guard_keeps_safety_status_bar() {
+    let mut state = make_state(ViewId::Cockpit);
+    state.status.audit_tampered = true;
+    state.status.audit_ok = false;
+    state.status.net_label = "air-gapped".to_owned();
+
+    for (width, height) in [(79, 23), (40, 10), (80, 23), (79, 24)] {
+        let lines = buffer_lines(&draw(&state, width, height));
+        let text = lines.join("\n");
+        assert!(
+            text.contains("Resize terminal to at least 80x24"),
+            "{width}x{height}:\n{text}"
+        );
+        let last = lines.last().expect("rows");
+        assert!(
+            last.contains("AUDIT TAMPERED"),
+            "{width}x{height} safety bar lost:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn approvals_safe_card_renders_bound_hotkey_hints() {
+    let mut state = make_state(ViewId::Approvals);
+    state
+        .approvals
+        .upsert_card(BoundApprovalCard::from_request(&safe_request("apr-safe-1")));
+    state.approvals.move_focus(0);
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("apr-safe-1"), "{text}");
+    assert!(text.contains("file_list"), "{text}");
+    assert!(text.contains("List workspace files"), "{text}");
+    assert!(
+        text.contains("[Ctrl+Y] Allow focused   [Ctrl+N] Deny focused"),
+        "{text}"
+    );
+}
+
+#[test]
+fn approvals_strict_email_card_renders_draft_and_send_hint() {
+    let mut state = make_state(ViewId::Approvals);
+    let card = BoundApprovalCard::from_request(&strict_email_request(
+        "apr-mail-1",
+        "Invoice ready",
+        "Hello Alice,\nTotal due.",
+    ));
+    assert_eq!(card.tier, ApprovalTier::Strict);
+    assert!(card.is_email_send);
+    let short_hash = card.short_hash().expect("draft hash").to_owned();
+    state.approvals.upsert_card(card);
+    state.approvals.move_focus(0);
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("apr-mail-1"), "{text}");
+    assert!(text.contains("ops@example.local"), "{text}");
+    assert!(text.contains("alice@example.local"), "{text}");
+    assert!(text.contains("Invoice ready"), "{text}");
+    assert!(text.contains("Hello Alice,"), "{text}");
+    assert!(text.contains(&short_hash), "short fingerprint missing:\n{text}");
+    assert!(
+        text.contains("Type /send to approve (Ctrl+Y disabled for strict email)"),
+        "{text}"
+    );
+    assert!(!text.contains("[Ctrl+Y] Allow focused"), "{text}");
+}
+
+#[test]
+fn approvals_policy_violations_are_rendered() {
+    let mut state = make_state(ViewId::Approvals);
+    let mut request = strict_email_request("apr-mail-2", "Hi", "Body");
+    request.args["policy_violations"] = serde_json::json!(["R3: blocked recipient"]);
+    state
+        .approvals
+        .upsert_card(BoundApprovalCard::from_request(&request));
+    state.approvals.move_focus(0);
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("R3: blocked recipient"), "{text}");
+}
+
+#[test]
+fn hotkeys_bind_strictly_to_focused_visible_card() {
+    let mut state = make_state(ViewId::Approvals);
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&safe_request("apr-1")));
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&safe_request("apr-2")));
+
+    // Nothing focused yet: Ctrl+Y must not blindly approve index 0.
+    assert!(state.handle_key(ctrl('y')).is_empty());
+
+    state.approvals.move_focus(0);
+    let allow = state.handle_key(ctrl('y'));
+    assert_eq!(allow.len(), 1);
+    match &allow[0] {
+        ShellCommand::SubmitApproval(action) => {
+            assert_eq!(action.approval_id, "apr-1");
+            assert!(action.allow);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // Focus moves to the second card; the hotkey follows focus.
+    state.approvals.move_focus(1);
+    let deny = state.handle_key(ctrl('n'));
+    assert_eq!(deny.len(), 1);
+    match &deny[0] {
+        ShellCommand::SubmitApproval(action) => {
+            assert_eq!(action.approval_id, "apr-2");
+            assert!(!action.allow);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // Invisible focused card cannot be resolved by hotkey.
+    state.approvals.cards[1].visible = false;
+    assert!(state.approvals.resolve_hotkey(true).is_err());
+    assert!(state.handle_key(ctrl('y')).is_empty());
+}
+
+#[test]
+fn strict_email_ignores_ctrl_y_and_send_is_hash_bound() {
+    let mut state = make_state(ViewId::Approvals);
+    let card = BoundApprovalCard::from_request(&strict_email_request(
+        "apr-mail",
+        "Invoice ready",
+        "Body v1",
+    ));
+    let expected_hash = compute_email_draft_sha256(&card.preview);
+    state.approvals.upsert_card(card);
+    state.approvals.move_focus(0);
+
+    // Ctrl+Y never allows a strict email card.
+    assert!(state.handle_key(ctrl('y')).is_empty());
+    assert!(state.approvals.resolve_hotkey(true).is_err());
+
+    // Typing /send approves only the armed (approval_id, hash) binding.
+    state.composer = "/send".to_owned();
+    let commands = state.submit_composer();
+    assert_eq!(commands.len(), 1);
+    match &commands[0] {
+        ShellCommand::SubmitApproval(action) => {
+            assert_eq!(action.approval_id, "apr-mail");
+            assert!(action.allow);
+            assert_eq!(action.draft_sha256.as_deref(), Some(expected_hash.as_str()));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn draft_mutation_invalidates_armed_send() {
+    let mut state = make_state(ViewId::Approvals);
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&strict_email_request(
+        "apr-mail",
+        "Invoice ready",
+        "Body v1",
+    )));
+    state.approvals.move_focus(0);
+    assert!(state.approvals.armed_email_binding.is_some());
+
+    // Same approval, edited draft: upsert clears the armed binding.
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&strict_email_request(
+        "apr-mail",
+        "Invoice ready",
+        "Body v2 EDITED",
+    )));
+    assert!(state.approvals.armed_email_binding.is_none());
+    assert!(matches!(
+        state.approvals.resolve_send_command("/send", false),
+        SendCommandDecision::Rejected(_)
+    ));
+
+    state.composer = "/send".to_owned();
+    assert!(state.submit_composer().is_empty(), "stale binding must not approve");
+
+    // Re-focusing arms the new draft, and /send works again.
+    state.approvals.arm_focused_email();
+    assert!(matches!(
+        state.approvals.resolve_send_command("/send", false),
+        SendCommandDecision::Approve(_)
+    ));
+}
+
+#[test]
+fn pasted_send_is_rejected() {
+    let mut state = make_state(ViewId::Approvals);
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&strict_email_request(
+        "apr-mail",
+        "Hi",
+        "Body",
+    )));
+    state.approvals.move_focus(0);
+
+    assert!(matches!(
+        state.approvals.resolve_send_command("/send", true),
+        SendCommandDecision::Rejected(_)
+    ));
+
+    let commands = state.handle_paste("/send");
+    assert!(commands.is_empty());
+    assert!(state.composer_pasted_send_blocked);
+    assert!(
+        state.banner.as_ref().is_some_and(|(_, is_error)| *is_error),
+        "paste of /send must raise an error banner"
+    );
+
+    // Even if the text ends up in the composer, submit stays blocked.
+    state.composer = "/send".to_owned();
+    assert!(state.submit_composer().is_empty());
+}
+
+#[test]
+fn navigation_ctrl_k_palette_and_esc_close() {
+    let mut state = make_state(ViewId::Ring);
+    assert!(state.handle_key(ctrl('k')).is_empty());
+    assert!(state.palette.open);
+    assert!(state.handle_key(key(KeyCode::Esc)).is_empty());
+    assert!(!state.palette.open);
+}
+
+#[test]
+fn palette_modal_renders_filtered_items() {
+    let mut state = make_state(ViewId::Ring);
+    state.palette = CommandPaletteState::with_default_items();
+    state.palette.open = true;
+    state.palette.query = "cock".to_owned();
+    state.palette.selected_index = 0;
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("Command Palette"), "{text}");
+    assert!(text.contains("Cockpit"), "{text}");
+}
+
+#[test]
+fn navigation_f2_f3_toggles_and_backslash_guard() {
+    let mut state = make_state(ViewId::Ring);
+    assert!(!state.inspector_visible);
+    state.handle_key(key(KeyCode::F(2)));
+    assert!(state.inspector_visible);
+    state.handle_key(key(KeyCode::Char('\\')));
+    assert!(!state.inspector_visible);
+
+    // Backslash toggles in normal mode but types in the composer.
+    state.handle_key(key(KeyCode::F(2)));
+    assert!(state.inspector_visible);
+    state.handle_key(key(KeyCode::Char(':')));
+    assert_eq!(state.focus, FocusPane::Composer);
+    state.handle_key(key(KeyCode::Char('\\')));
+    assert!(state.inspector_visible);
+    assert_eq!(state.composer, "\\");
+
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.focus, FocusPane::Main);
+    state.handle_key(key(KeyCode::F(3)));
+    assert!(!state.rail_visible);
+    state.handle_key(key(KeyCode::F(3)));
+    assert!(state.rail_visible);
+}
+
+#[test]
+fn navigation_f4_loopback_vs_remote_dive_hud() {
+    let mut local = make_state(ViewId::Ring);
+    assert!(local.dive_available);
+    local.handle_key(key(KeyCode::F(4)));
+    assert!(local.dive_hud_open);
+    let text = render_text(&local, 120, 36);
+    assert!(text.contains("Dive inactive"), "{text}");
+    assert!(!text.contains("unavailable (loopback-only)"), "{text}");
+
+    let opts = ShellOptions {
+        base_url: Some("http://10.0.0.5:7341".to_owned()),
+        ..ShellOptions::default()
+    };
+    let mut remote = make_state_with(opts, ColorMode::TrueColor, true, ViewId::Ring);
+    assert!(!remote.dive_available);
+    remote.handle_key(key(KeyCode::F(4)));
+    assert!(remote.dive_hud_open);
+    let text = render_text(&remote, 120, 36);
+    assert!(text.contains("unavailable (loopback-only)"), "{text}");
+}
+
+#[test]
+fn navigation_alt_digits_and_g_chords() {
+    let mut state = make_state(ViewId::Ring);
+    state.handle_key(alt('1'));
+    assert_eq!(state.active_view, ViewId::Cockpit);
+    state.handle_key(alt('3'));
+    assert_eq!(state.active_view, ViewId::Approvals);
+    state.handle_key(alt('9'));
+    assert_eq!(state.active_view, ViewId::Vault);
+    state.handle_key(alt('0'));
+    assert_eq!(state.active_view, ViewId::Settings);
+
+    state.handle_key(key(KeyCode::Char('g')));
+    state.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(state.active_view, ViewId::Cockpit);
+    state.handle_key(key(KeyCode::Char('g')));
+    state.handle_key(key(KeyCode::Char('r')));
+    assert_eq!(state.active_view, ViewId::Ring);
+    state.handle_key(key(KeyCode::Char('g')));
+    state.handle_key(key(KeyCode::Char('q')));
+    assert_eq!(state.active_view, ViewId::Approvals);
+}
+
+#[test]
+fn navigation_tab_cycles_focus_and_shift_tab_reverses() {
+    let mut state = make_state(ViewId::Ring);
+    assert_eq!(state.focus, FocusPane::Main);
+    // Inspector hidden: cycle is Main -> Composer -> Rail -> Main.
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.focus, FocusPane::Composer);
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.focus, FocusPane::Rail);
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.focus, FocusPane::Main);
+    state.handle_key(key(KeyCode::BackTab));
+    assert_eq!(state.focus, FocusPane::Rail);
+}
+
+#[test]
+fn navigation_help_sheet_opens_and_closes() {
+    let mut state = make_state(ViewId::Ring);
+    state.handle_key(key(KeyCode::Char('?')));
+    assert!(state.help_open);
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("Command Palette"), "{text}");
+    assert!(text.contains("Dive emergency stop"), "{text}");
+    state.handle_key(key(KeyCode::Esc));
+    assert!(!state.help_open);
+}
+
+#[test]
+fn navigation_ctrl_x_cancels_active_run_only_with_id() {
+    let mut state = make_state(ViewId::Ring);
+    state.active_run_id = Some("run-9".to_owned());
+    let commands = state.handle_key(ctrl('x'));
+    assert_eq!(
+        commands,
+        vec![ShellCommand::CancelRingRun {
+            run_id: Some("run-9".to_owned())
+        }]
+    );
+}
+
+#[test]
+fn navigation_double_esc_dive_stop_only_when_dive_active() {
+    let mut state = make_state(ViewId::Ring);
+    assert!(!state.dive_active);
+    assert!(state.handle_key(key(KeyCode::Esc)).is_empty());
+    assert!(state.handle_key(key(KeyCode::Esc)).is_empty());
+
+    state.dive_active = true;
+    assert!(state.handle_key(key(KeyCode::Esc)).is_empty());
+    assert_eq!(
+        state.handle_key(key(KeyCode::Esc)),
+        vec![ShellCommand::DiveEmergencyStop]
+    );
+}
+
+#[test]
+fn navigation_ctrl_c_quits() {
+    let mut state = make_state(ViewId::Ring);
+    assert_eq!(state.handle_key(ctrl('c')), vec![ShellCommand::Quit]);
+    assert!(state.should_quit);
+}

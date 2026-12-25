@@ -20,7 +20,6 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -79,11 +78,7 @@ enum Commands {
         action: UserAction,
     },
     /// Query running daemon status (or report local offline status).
-    Status {
-        /// Continuously poll daemon status every 2 seconds.
-        #[arg(long)]
-        watch: bool,
-    },
+    Status(sovereign::status_cli::StatusCliArgs),
     /// Stream a chat request to an agent persona against the local GGUF runtime.
     Chat {
         /// Prompt message for the agent.
@@ -118,6 +113,24 @@ enum Commands {
         /// Automatically approve consequential tools during this TUI session.
         #[arg(long)]
         yes: bool,
+        /// Matte Workstation theme (dark, light, high-contrast).
+        #[arg(long)]
+        theme: Option<String>,
+        /// Force ASCII-only rules and glyphs (fallback for non-UTF-8 terminals).
+        #[arg(long)]
+        ascii: bool,
+        /// Disable ANSI colors in the TUI shell.
+        #[arg(long)]
+        no_color: bool,
+        /// Replace animated spinners with static `~` glyphs.
+        #[arg(long)]
+        reduced_motion: bool,
+        /// Ring terminal bell when an approval arrives while unfocused.
+        #[arg(long)]
+        bell: bool,
+        /// Launch the legacy 8-tab console TUI instead of the ratatui Mission Control shell.
+        #[arg(long)]
+        classic: bool,
     },
     /// Verify model pack or configured asset integrity (size + SHA-256) via ShaCacheStore.
     VerifyPack {
@@ -323,13 +336,7 @@ async fn main() -> ExitCode {
                 }
             },
         },
-        Commands::Status { watch } => match cmd_status(&cfg, watch).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("Status error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        Commands::Status(args) => sovereign::status_cli::run_status_cli(&cfg, args).await,
         Commands::Chat {
             message,
             bot,
@@ -349,20 +356,62 @@ async fn main() -> ExitCode {
             connect_only,
             bot,
             yes,
+            theme,
+            ascii,
+            no_color,
+            reduced_motion,
+            bell,
+            classic,
         } => {
-            let opts = TuiOptions {
-                url,
-                token,
-                port,
-                connect_only,
-                bot,
-                auto_approve: yes,
-            };
-            match run_tui(cfg, opts).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("TUI error: {err}");
-                    ExitCode::FAILURE
+            if classic {
+                let opts = TuiOptions {
+                    url,
+                    token,
+                    port,
+                    connect_only,
+                    bot,
+                    auto_approve: yes,
+                };
+                match run_tui(cfg, opts).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("TUI error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                let parsed_theme = match theme.as_deref() {
+                    Some(raw) => match sovereign::tui::shell::ThemeId::parse(raw) {
+                        Some(id) => Some(id),
+                        None => {
+                            eprintln!(
+                                "Invalid --theme '{raw}': expected dark, light, or high-contrast"
+                            );
+                            return ExitCode::from(sovereign::cli_output::EXIT_USAGE);
+                        }
+                    },
+                    None => None,
+                };
+                let _ = (bot, yes);
+                let opts = sovereign::tui::shell::ShellOptions {
+                    base_url: url,
+                    token,
+                    port,
+                    connect_only,
+                    theme: parsed_theme.unwrap_or_default(),
+                    theme_explicit: parsed_theme.is_some(),
+                    no_color,
+                    no_unicode: ascii,
+                    reduced_motion,
+                    bell_on_approval: bell,
+                    dry_run: false,
+                };
+                match sovereign::tui::shell::run_tui_shell(cfg, opts).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("TUI error: {err}");
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }
@@ -788,62 +837,6 @@ mod audit_cli_tests {
         drop(daemon_audit);
         let _ = std::fs::remove_dir_all(root);
     }
-}
-
-async fn cmd_status(cfg: &SovereignConfig, watch: bool) -> sovereign_types::Result<()> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| sovereign_types::SovereignError::Internal(format!("http client init: {e}")))?;
-    let base = format!("http://{}:{}", cfg.bind_host, cfg.port);
-
-    loop {
-        let token = std::fs::read_to_string(cfg.token_path())
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        match token {
-            Some(tok) => {
-                let resp = client
-                    .get(format!("{base}/api/status"))
-                    .bearer_auth(tok)
-                    .send()
-                    .await;
-                match resp {
-                    Ok(r) if r.status().is_success() => {
-                        let body = r.text().await.unwrap_or_default();
-                        println!("{body}");
-                    }
-                    Ok(r) => {
-                        println!("daemon returned HTTP {}", r.status());
-                    }
-                    Err(_) => {
-                        println!(
-                            "daemon offline (kb_mode={}, data_dir={})",
-                            cfg.kb_mode(),
-                            cfg.data_dir.display()
-                        );
-                    }
-                }
-            }
-            None => {
-                println!(
-                    "daemon offline (no token at {}, kb_mode={})",
-                    cfg.token_path().display(),
-                    cfg.kb_mode()
-                );
-            }
-        }
-
-        if !watch {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
