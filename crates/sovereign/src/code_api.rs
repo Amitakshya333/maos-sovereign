@@ -1741,6 +1741,9 @@ async fn get_code_events(
         let mut cursor = initial_after;
         loop {
             let notified = session_clone.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before reading events so notify_waiters() cannot be lost.
+            notified.as_mut().enable();
             let pending: Vec<WireCodeEvent> = {
                 let guard = session_clone
                     .events

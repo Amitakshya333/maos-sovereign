@@ -140,6 +140,17 @@ impl ApprovalHub {
         guard.get(approval_id).map(|p| p.owner_user_id.clone())
     }
 
+    /// Atomically snapshot `(owner_user_id, request)` for a pending approval under one lock.
+    pub fn pending_snapshot(
+        &self,
+        approval_id: &str,
+    ) -> Option<(Option<String>, Option<ApprovalRequest>)> {
+        let guard = self.pending.lock().ok()?;
+        guard
+            .get(approval_id)
+            .map(|p| (p.owner_user_id.clone(), p.request.clone()))
+    }
+
     pub async fn wait_for_decision(
         &self,
         approval_id: &str,

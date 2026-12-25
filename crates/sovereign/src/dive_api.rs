@@ -138,6 +138,10 @@ impl DiveApiState {
         seq
     }
 
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
     pub fn active_run_id(&self) -> Option<String> {
         self.active_run
             .lock()
@@ -1489,8 +1493,22 @@ async fn get_dive_events(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
 
-    let replay = state.replay_for_connect(last_id);
+    // Subscribe before snapshotting replay buffer so events published in between
+    // are never dropped; deduplicate overlap by seq and close cleanly on Lagged
+    // so reconnecting clients resume from Last-Event-ID.
     let rx = state.tx.subscribe();
+    // If client cursor exceeds this boot's latest seq (e.g. daemon restarted and
+    // reset in-memory counters to 0), reset cursor instead of black-holing events.
+    let current_seq = state.current_seq();
+    let effective_last_id = match last_id {
+        Some(id) if id > current_seq => None,
+        other => other,
+    };
+    let replay = state.replay_for_connect(effective_last_id);
+    let initial_seq = replay
+        .last()
+        .map(|item| item.seq)
+        .unwrap_or_else(|| effective_last_id.unwrap_or(0));
 
     let replay_stream = stream::iter(replay.into_iter().map(|item| {
         Ok::<Event, Infallible>(
@@ -1501,18 +1519,20 @@ async fn get_dive_events(
         )
     }));
 
-    let live_stream = stream::unfold(rx, |mut rx| async move {
+    let live_stream = stream::unfold((rx, initial_seq), |(mut rx, last_seq)| async move {
         loop {
             match rx.recv().await {
+                Ok(item) if item.seq <= last_seq => continue,
                 Ok(item) => {
+                    let seq = item.seq;
                     let evt = Event::default()
-                        .id(item.seq.to_string())
+                        .id(seq.to_string())
                         .event(item.event.event_name())
                         .data(item.event.data_json().to_string());
-                    return Some((Ok::<Event, Infallible>(evt), rx));
+                    return Some((Ok::<Event, Infallible>(evt), (rx, seq)));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+                Err(broadcast::error::RecvError::Lagged(_))
+                | Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     });

@@ -68,6 +68,7 @@ pub struct AppState {
     pub code_sessions: Arc<crate::code_api::CodeSessionStore>,
     pub chat_sessions: Arc<ChatSessionStore>,
     pub dive: Arc<crate::dive_api::DiveRuntime>,
+    pub instance_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -566,6 +567,7 @@ struct HealthResponse {
     status: &'static str,
     version: &'static str,
     mode: &'static str,
+    instance_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -791,6 +793,7 @@ pub fn build_app_state(
         code_sessions: Arc::new(crate::code_api::CodeSessionStore::default()),
         chat_sessions: Arc::new(ChatSessionStore::open_or_memory(chat_persist_path)),
         dive,
+        instance_id: uuid::Uuid::new_v4().to_string(),
     }
 }
 
@@ -1424,6 +1427,7 @@ async fn get_health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         mode: if state.lan_mode { "lan" } else { "loopback" },
+        instance_id: state.instance_id.clone(),
     })
 }
 
@@ -2313,41 +2317,66 @@ async fn get_approvals(
     Json(serde_json::json!({ "pending": pending }))
 }
 
+pub(crate) fn is_strict_approval_request(req: &sovereign_types::ApprovalRequest) -> bool {
+    req.tool == "email_send"
+        || req.args.get("tier").and_then(|v| v.as_str()) == Some("strict")
+        || req.args.pointer("/preview/kind").and_then(|v| v.as_str()) == Some("email")
+}
+
 async fn post_approval(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ApprovalDecisionBody>,
 ) -> Response {
-    // Owner check first: callers resolve only their own approvals (admins
-    // may resolve any); unknown ids 404 without revealing ownership.
-    match state.approvals.owner_of(&id) {
-        None => return api_error(StatusCode::NOT_FOUND, format!("approval_not_found: {id}")),
+    // Atomic owner + payload snapshot: strict approvals (including `email_send`)
+    // stay strictly owner-only with no admin bypass (matching `post_inbox_resolve`).
+    let Some((owner, req_opt)) = state.approvals.pending_snapshot(&id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("approval_not_found: {id}"));
+    };
+    let is_strict = req_opt.as_ref().is_some_and(is_strict_approval_request);
+    match owner.as_deref() {
         // Legacy unowned approvals stay admin-only (fail closed).
-        Some(None) if !caller.is_admin() => {
-            return api_error(StatusCode::FORBIDDEN, "forbidden: approval is admin-only")
+        None if !caller.is_admin() => {
+            return api_error(StatusCode::FORBIDDEN, "forbidden: approval is admin-only");
         }
-        Some(Some(owner)) if owner != caller.user_id && !caller.is_admin() => {
+        Some(owner_id) if is_strict && owner_id != caller.user_id => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                format!("forbidden: strict approval '{id}' may only be resolved by its owner"),
+            );
+        }
+        Some(owner_id) if owner_id != caller.user_id && !caller.is_admin() => {
             return api_error(
                 StatusCode::FORBIDDEN,
                 format!("forbidden: approval '{id}' belongs to another user"),
-            )
+            );
         }
-        Some(_) => {}
+        _ => {}
     }
-    let visible_pending = if caller.is_admin() {
-        state.approvals.list_pending()
-    } else {
-        state.approvals.list_pending_for_user(&caller.user_id)
-    };
     if let Some(ref ring) = state.ring {
-        let is_ring_approval = visible_pending.into_iter().any(|req| {
-            req.id == id
-                && req
-                    .args
-                    .get("ring")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
+        if is_strict && body.allow {
+            // Mirror `ring_api.rs::post_inbox_resolve`: verify the owner's
+            // server-derived From address still resolves before releasing send.
+            let sender_user = owner.as_deref().unwrap_or(&caller.user_id);
+            if let Err(e) = ring.store.derive_from_address(
+                sender_user,
+                None,
+                &state.config.ring.mail.from_address,
+            ) {
+                let status = match e.code {
+                    "policy_denied" | "pin_violation" | "mail_policy" => StatusCode::FORBIDDEN,
+                    "invalid_input" => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                return api_error(status, format!("{}: {}", e.code, e.message));
+            }
+        }
+        let is_ring_approval = req_opt.as_ref().is_some_and(|req| {
+            req.args
+                .get("ring")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
         });
         if is_ring_approval {
             let edits = match parse_approval_edits(body.edits.clone()) {
