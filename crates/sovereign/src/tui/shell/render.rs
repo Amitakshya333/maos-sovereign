@@ -1484,6 +1484,58 @@ fn view_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<
     }
 }
 
+fn render_slash_suggestions(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
+    let suggestions = state.slash_suggestions();
+    if suggestions.is_empty() {
+        return;
+    }
+    let theme = &state.theme;
+    let mid = state.glyphs.mid_dot();
+    let mut spans = vec![Span::styled(" ", theme.surface_style())];
+    for (i, (cmd, desc)) in suggestions.iter().take(4).enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(mid.to_owned(), theme.surface_style().fg(theme.muted)));
+        }
+        spans.push(Span::styled(
+            cmd.trim_end().to_owned(),
+            theme.surface_style().fg(theme.accent_text).add_modifier(Modifier::BOLD),
+        ));
+        if suggestions.len() <= 2 {
+            spans.push(Span::styled(
+                format!(" {desc}"),
+                theme.surface_style().fg(theme.muted),
+            ));
+        }
+    }
+    if suggestions.iter().any(|(c, _)| c.trim_end() != "/send") {
+        spans.push(Span::styled(
+            format!("{mid}Tab complete"),
+            theme.surface_style().fg(theme.muted),
+        ));
+    }
+    frame.buffer_mut().set_style(area, theme.surface_style());
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.surface_style()), area);
+}
+
+fn composer_display_with_cursor(state: &ShellState) -> String {
+    let raw = &state.composer;
+    let mut cursor = state.composer_cursor.min(raw.len());
+    while cursor > 0 && !raw.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let before = clean(&raw[..cursor]);
+    let after = clean(&raw[cursor..]);
+    let caret = if state.focus == FocusPane::Composer {
+        "_"
+    } else {
+        ""
+    };
+    format!("{before}{caret}{after}")
+}
+
 fn render_composer_box(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if area.width < 8 || area.height == 0 {
         return;
@@ -1563,7 +1615,7 @@ fn render_composer_box(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
             Span::styled(format!(" {}", g.v_rule), border_style),
         ]
     } else {
-        let display = format!("{}_", clean(&state.composer));
+        let display = composer_display_with_cursor(state);
         let budget = inner_w.saturating_sub(2);
         // Keep the tail visible if text exceeds the box width.
         let clipped = if UnicodeWidthStr::width(display.as_str()) > budget {
@@ -1628,17 +1680,37 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
         height: area.height.saturating_sub(pad_y),
     };
     let area = padded;
+    let show_slash_bar = state.focus == FocusPane::Composer
+        && state.composer.trim_start().starts_with('/')
+        && !state.slash_suggestions().is_empty()
+        && area.height >= 6;
     let always_box = area.height >= 22 && area.width >= 36;
     let show_compact_composer =
         !always_box && (state.focus == FocusPane::Composer || !state.composer.is_empty());
-    let (content_area, composer_area) = if always_box {
+    let (content_area, slash_area, composer_area) = if always_box && show_slash_bar {
+        let rows = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .areas::<3>(area);
+        (rows[0], Some(rows[1]), Some(rows[2]))
+    } else if always_box {
         let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas::<2>(area);
-        (rows[0], Some(rows[1]))
+        (rows[0], None, Some(rows[1]))
+    } else if show_compact_composer && show_slash_bar && area.height >= 3 {
+        let rows = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas::<3>(area);
+        (rows[0], Some(rows[1]), Some(rows[2]))
     } else if show_compact_composer && area.height >= 2 {
         let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas::<2>(area);
-        (rows[0], Some(rows[1]))
+        (rows[0], None, Some(rows[1]))
     } else {
-        (area, None)
+        (area, None, None)
     };
 
     let theme = &state.theme;
@@ -1687,6 +1759,9 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     lines.extend(view_lines(state, max_item_rows, content_area.width as usize));
     render_lines(frame, content_area, lines, theme.base_style());
 
+    if let Some(slash_rect) = slash_area {
+        render_slash_suggestions(frame, state, slash_rect);
+    }
     if let Some(composer_rect) = composer_area {
         render_composer_box(frame, state, composer_rect);
     }

@@ -15,7 +15,28 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 const MAX_RING_FEED_ITEMS: usize = 500;
+const MAX_COMPOSER_HISTORY: usize = 100;
 const DIVE_ESC_ESC_WINDOW: Duration = Duration::from_millis(700);
+
+/// Discoverable slash commands for inline composer autocomplete (Claude Code / Codex UX).
+/// `/send` is intentionally excluded from Tab auto-completion in `autocomplete_slash()`.
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/ring ", "Start a Coworkers Ring run"),
+    ("/view ", "Jump to a view (e.g. /view vault)"),
+    ("/status", "Jump to Cockpit and refresh"),
+    ("/refresh", "Refresh daemon status and active view"),
+    ("/dry on", "Enable dry-run preview mode"),
+    ("/dry off", "Disable dry-run preview mode"),
+    ("/theme dark", "Switch to Dark theme"),
+    ("/theme light", "Switch to Light theme"),
+    ("/theme high-contrast", "Switch to High Contrast theme"),
+    ("/undo", "List or revert an undo journal"),
+    ("/resume ", "Resume a Ring run by id"),
+    ("/clear", "Clear Ring feed and banner"),
+    ("/help", "Open keyboard shortcuts help"),
+    ("/send", "Approve focused strict email (typed only)"),
+    ("/quit", "Quit the TUI shell"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ViewId {
@@ -357,6 +378,34 @@ impl CommandPaletteState {
             view: None,
         });
         items.push(PaletteItem {
+            id: "theme:dark".to_owned(),
+            label: "Theme: Dark".to_owned(),
+            category: "Theme".to_owned(),
+            shortcut: None,
+            view: None,
+        });
+        items.push(PaletteItem {
+            id: "theme:light".to_owned(),
+            label: "Theme: Light".to_owned(),
+            category: "Theme".to_owned(),
+            shortcut: None,
+            view: None,
+        });
+        items.push(PaletteItem {
+            id: "theme:high-contrast".to_owned(),
+            label: "Theme: High Contrast".to_owned(),
+            category: "Theme".to_owned(),
+            shortcut: None,
+            view: None,
+        });
+        items.push(PaletteItem {
+            id: "toggle:dry_run".to_owned(),
+            label: "Toggle Dry-Run Mode".to_owned(),
+            category: "Safety".to_owned(),
+            shortcut: None,
+            view: None,
+        });
+        items.push(PaletteItem {
             id: "toggle:inspector".to_owned(),
             label: "Toggle Inspector Drawer".to_owned(),
             category: "Layout".to_owned(),
@@ -382,6 +431,20 @@ impl CommandPaletteState {
             label: "Refresh Status & Approvals".to_owned(),
             category: "Action".to_owned(),
             shortcut: Some("r".to_owned()),
+            view: None,
+        });
+        items.push(PaletteItem {
+            id: "action:clear_ring".to_owned(),
+            label: "Clear Ring Feed & Banner".to_owned(),
+            category: "Action".to_owned(),
+            shortcut: None,
+            view: None,
+        });
+        items.push(PaletteItem {
+            id: "action:help".to_owned(),
+            label: "Open Help Sheet".to_owned(),
+            category: "Action".to_owned(),
+            shortcut: Some("?".to_owned()),
             view: None,
         });
         items.push(PaletteItem {
@@ -416,14 +479,37 @@ impl CommandPaletteState {
         if needle.is_empty() {
             return self.items.iter().collect();
         }
-        self.items
+        let mut ranked: Vec<(u8, usize, &PaletteItem)> = self
+            .items
             .iter()
-            .filter(|item| {
-                fuzzy_subsequence(&needle, &item.label)
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let label_lc = item.label.to_ascii_lowercase();
+                let id_lc = item.id.to_ascii_lowercase();
+                let cat_lc = item.category.to_ascii_lowercase();
+                let rank = if label_lc == needle {
+                    0
+                } else if label_lc.starts_with(&needle) {
+                    1
+                } else if label_lc.contains(&format!(": {needle}")) {
+                    2
+                } else if label_lc.contains(&needle) {
+                    3
+                } else if id_lc.contains(&needle) || cat_lc.contains(&needle) {
+                    4
+                } else if fuzzy_subsequence(&needle, &item.label)
                     || fuzzy_subsequence(&needle, &item.category)
                     || fuzzy_subsequence(&needle, &item.id)
+                {
+                    5
+                } else {
+                    return None;
+                };
+                Some((rank, idx, item))
             })
-            .collect()
+            .collect();
+        ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        ranked.into_iter().map(|(_, _, item)| item).collect()
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -564,6 +650,12 @@ pub struct ShellState {
     pub filter_active: bool,
     pub filter_query: String,
     pub composer: String,
+    /// Byte offset cursor inside `composer` (always kept on a UTF-8 char boundary).
+    pub composer_cursor: usize,
+    /// Recent submitted composer commands (never stores `/send`).
+    pub composer_history: Vec<String>,
+    pub history_cursor: Option<usize>,
+    pub history_draft: String,
     pub composer_pasted_send_blocked: bool,
     /// Tracks whether any pasted text is currently in the composer so split-paste
     /// sequences (e.g. pasting `/se` then typing `nd`) cannot bypass `/send` gating.
@@ -616,6 +708,10 @@ impl ShellState {
             filter_active: false,
             filter_query: String::new(),
             composer: String::new(),
+            composer_cursor: 0,
+            composer_history: Vec::new(),
+            history_cursor: None,
+            history_draft: String::new(),
             composer_pasted_send_blocked: false,
             composer_has_paste: false,
             dry_run: opts.dry_run,
@@ -628,6 +724,162 @@ impl ShellState {
             should_quit: false,
             base_url: opts.base_url,
             views: ViewsState::default(),
+        }
+    }
+
+    /// Return filtered slash-command suggestions for the current composer text.
+    /// Excludes `/send` whenever pasted content is present in the composer.
+    pub fn slash_suggestions(&self) -> Vec<(&'static str, &'static str)> {
+        let trimmed = self.composer.trim_start();
+        if !trimmed.starts_with('/') {
+            return Vec::new();
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        let hide_send = self.composer_has_paste || self.composer_pasted_send_blocked;
+        SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|(cmd, _)| {
+                if hide_send && cmd.trim_end() == "/send" {
+                    return false;
+                }
+                cmd.to_ascii_lowercase().starts_with(&lc)
+            })
+            .collect()
+    }
+
+    /// Complete the composer using the first non-`/send` slash suggestion.
+    /// `/send` must always be typed manually character-by-character.
+    pub fn autocomplete_slash(&mut self) -> bool {
+        let Some((cmd, _)) = self
+            .slash_suggestions()
+            .into_iter()
+            .find(|(cmd, _)| cmd.trim_end() != "/send")
+        else {
+            return false;
+        };
+        if self.composer == cmd {
+            return false;
+        }
+        self.composer = cmd.to_owned();
+        self.composer_cursor = self.composer.len();
+        true
+    }
+
+    fn clamp_composer_cursor(&mut self) {
+        let len = self.composer.len();
+        if self.composer_cursor > len {
+            self.composer_cursor = len;
+        }
+        while self.composer_cursor > 0 && !self.composer.is_char_boundary(self.composer_cursor) {
+            self.composer_cursor -= 1;
+        }
+    }
+
+    fn composer_insert_char(&mut self, ch: char) {
+        self.clamp_composer_cursor();
+        self.composer.insert(self.composer_cursor, ch);
+        self.composer_cursor += ch.len_utf8();
+        self.history_cursor = None;
+    }
+
+    fn composer_backspace(&mut self) {
+        self.clamp_composer_cursor();
+        if self.composer_cursor == 0 {
+            return;
+        }
+        let prev = self.composer[..self.composer_cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.composer.drain(prev..self.composer_cursor);
+        self.composer_cursor = prev;
+        self.history_cursor = None;
+        if self.composer.is_empty() {
+            self.composer_pasted_send_blocked = false;
+            self.composer_has_paste = false;
+        }
+    }
+
+    fn composer_delete_forward(&mut self) {
+        self.clamp_composer_cursor();
+        if self.composer_cursor >= self.composer.len() {
+            return;
+        }
+        let next = self.composer[self.composer_cursor..]
+            .chars()
+            .next()
+            .map(|ch| self.composer_cursor + ch.len_utf8())
+            .unwrap_or(self.composer.len());
+        self.composer.drain(self.composer_cursor..next);
+        self.history_cursor = None;
+        if self.composer.is_empty() {
+            self.composer_pasted_send_blocked = false;
+            self.composer_has_paste = false;
+        }
+    }
+
+    fn composer_delete_prev_word(&mut self) {
+        self.clamp_composer_cursor();
+        if self.composer_cursor == 0 {
+            return;
+        }
+        let prefix = &self.composer[..self.composer_cursor];
+        let trimmed_len = prefix.trim_end().len();
+        let word_start = prefix[..trimmed_len]
+            .rfind(char::is_whitespace)
+            .map(|i| i + prefix[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        self.composer.drain(word_start..self.composer_cursor);
+        self.composer_cursor = word_start;
+        self.history_cursor = None;
+        if self.composer.is_empty() {
+            self.composer_pasted_send_blocked = false;
+            self.composer_has_paste = false;
+        }
+    }
+
+    fn composer_history_step(&mut self, older: bool) {
+        if self.composer_history.is_empty() {
+            return;
+        }
+        let next_idx = match (self.history_cursor, older) {
+            (None, true) => {
+                self.history_draft = self.composer.clone();
+                Some(self.composer_history.len() - 1)
+            }
+            (None, false) => None,
+            (Some(0), true) => Some(0),
+            (Some(idx), true) => Some(idx - 1),
+            (Some(idx), false) if idx + 1 >= self.composer_history.len() => None,
+            (Some(idx), false) => Some(idx + 1),
+        };
+        self.history_cursor = next_idx;
+        self.composer = match next_idx {
+            Some(idx) => self.composer_history[idx].clone(),
+            None => std::mem::take(&mut self.history_draft),
+        };
+        self.composer_cursor = self.composer.len();
+    }
+
+    fn record_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Strict email approval `/send` must never be recallable from history.
+        let lc = trimmed.to_ascii_lowercase();
+        if lc == "/send" || lc.starts_with("/send ") {
+            return;
+        }
+        if self.composer_history.last().map(String::as_str) == Some(trimmed) {
+            return;
+        }
+        self.composer_history.push(trimmed.to_owned());
+        if self.composer_history.len() > MAX_COMPOSER_HISTORY {
+            let overflow = self.composer_history.len() - MAX_COMPOSER_HISTORY;
+            self.composer_history.drain(0..overflow);
         }
     }
 
@@ -936,9 +1188,15 @@ impl ShellState {
             }
         }
 
-        // Pane focus cycling.
+        // Pane focus cycling (Tab inside Composer with active slash query autocompletes first).
         if key.code == KeyCode::Tab {
             self.pending_g_chord = false;
+            if self.focus == FocusPane::Composer
+                && self.composer.trim_start().starts_with('/')
+                && self.autocomplete_slash()
+            {
+                return Vec::new();
+            }
             self.cycle_focus(true);
             return Vec::new();
         }
@@ -964,23 +1222,55 @@ impl ShellState {
             }
         }
 
-        // Typing inside composer.
+        // Typing inside composer (full readline-style cursor + history ergonomics).
         if self.focus == FocusPane::Composer {
             match key.code {
                 KeyCode::Esc => {
                     self.focus = FocusPane::Main;
                 }
                 KeyCode::Enter => return self.submit_composer(),
-                KeyCode::Backspace => {
-                    self.composer.pop();
+                KeyCode::Backspace => self.composer_backspace(),
+                KeyCode::Delete => self.composer_delete_forward(),
+                KeyCode::Left => {
+                    self.clamp_composer_cursor();
+                    if self.composer_cursor > 0 {
+                        self.composer_cursor = self.composer[..self.composer_cursor]
+                            .char_indices()
+                            .next_back()
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                    }
+                }
+                KeyCode::Right => {
+                    self.clamp_composer_cursor();
+                    if self.composer_cursor < self.composer.len() {
+                        self.composer_cursor = self.composer[self.composer_cursor..]
+                            .chars()
+                            .next()
+                            .map(|ch| self.composer_cursor + ch.len_utf8())
+                            .unwrap_or(self.composer.len());
+                    }
+                }
+                KeyCode::Home => self.composer_cursor = 0,
+                KeyCode::End => self.composer_cursor = self.composer.len(),
+                KeyCode::Up => self.composer_history_step(true),
+                KeyCode::Down => self.composer_history_step(false),
+                KeyCode::Char('a' | 'A') if ctrl && !alt => self.composer_cursor = 0,
+                KeyCode::Char('e' | 'E') if ctrl && !alt => {
+                    self.composer_cursor = self.composer.len();
+                }
+                KeyCode::Char('u' | 'U') if ctrl && !alt => {
+                    self.clamp_composer_cursor();
+                    self.composer.drain(..self.composer_cursor);
+                    self.composer_cursor = 0;
+                    self.history_cursor = None;
                     if self.composer.is_empty() {
                         self.composer_pasted_send_blocked = false;
                         self.composer_has_paste = false;
                     }
                 }
-                KeyCode::Char(ch) if !ctrl && !alt => {
-                    self.composer.push(ch);
-                }
+                KeyCode::Char('w' | 'W') if ctrl && !alt => self.composer_delete_prev_word(),
+                KeyCode::Char(ch) if !ctrl && !alt => self.composer_insert_char(ch),
                 _ => {}
             }
             return Vec::new();
@@ -1075,7 +1365,9 @@ impl ShellState {
             if !clean.is_empty() {
                 self.composer_has_paste = true;
             }
-            self.composer.push_str(&clean);
+            self.clamp_composer_cursor();
+            self.composer.insert_str(self.composer_cursor, &clean);
+            self.composer_cursor += clean.len();
         }
         Vec::new()
     }
@@ -1096,6 +1388,22 @@ impl ShellState {
                 self.set_theme(next);
                 vec![ShellCommand::SetTheme(next)]
             }
+            "theme:dark" => {
+                self.set_theme(ThemeId::Dark);
+                vec![ShellCommand::SetTheme(ThemeId::Dark)]
+            }
+            "theme:light" => {
+                self.set_theme(ThemeId::Light);
+                vec![ShellCommand::SetTheme(ThemeId::Light)]
+            }
+            "theme:high-contrast" => {
+                self.set_theme(ThemeId::HighContrast);
+                vec![ShellCommand::SetTheme(ThemeId::HighContrast)]
+            }
+            "toggle:dry_run" => {
+                self.dry_run = !self.dry_run;
+                vec![ShellCommand::SetDryRun(self.dry_run)]
+            }
             "toggle:inspector" => {
                 self.inspector_visible = !self.inspector_visible;
                 Vec::new()
@@ -1112,6 +1420,16 @@ impl ShellState {
                 Vec::new()
             }
             "action:refresh" => vec![ShellCommand::Refresh],
+            "action:clear_ring" => {
+                self.ring_feed.clear();
+                self.ring_scroll = 0;
+                self.banner = None;
+                Vec::new()
+            }
+            "action:help" => {
+                self.help_open = true;
+                Vec::new()
+            }
             "action:quit" => {
                 self.should_quit = true;
                 vec![ShellCommand::Quit]
@@ -1122,12 +1440,16 @@ impl ShellState {
 
     pub fn submit_composer(&mut self) -> Vec<ShellCommand> {
         let raw = std::mem::take(&mut self.composer);
+        self.composer_cursor = 0;
+        self.history_cursor = None;
+        self.history_draft.clear();
         let pasted_blocked = std::mem::take(&mut self.composer_pasted_send_blocked);
         let had_paste = std::mem::take(&mut self.composer_has_paste);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Vec::new();
         }
+        self.record_history(trimmed);
 
         let strip_cmd = |cmd: &str| -> Option<&str> {
             if trimmed == cmd {
@@ -1151,6 +1473,41 @@ impl ShellState {
                     Vec::new()
                 }
             };
+        }
+
+        if let Some(arg) = strip_cmd("/view") {
+            let needle = arg.trim().to_ascii_lowercase();
+            let matched = ViewId::ALL.iter().copied().find(|v| {
+                v.label().to_ascii_lowercase() == needle
+                    || v.short_label().to_ascii_lowercase() == needle
+                    || (needle == "ring" && *v == ViewId::Ring)
+            });
+            match matched {
+                Some(view) => self.switch_view(view),
+                None => self.set_banner("usage: /view <cockpit|ring|approvals|vault|code|...>", true),
+            }
+            return Vec::new();
+        }
+
+        if strip_cmd("/status").is_some() {
+            self.switch_view(ViewId::Cockpit);
+            return vec![ShellCommand::Refresh];
+        }
+
+        if strip_cmd("/refresh").is_some() {
+            return vec![ShellCommand::Refresh];
+        }
+
+        if strip_cmd("/clear").is_some() {
+            self.ring_feed.clear();
+            self.ring_scroll = 0;
+            self.banner = None;
+            return Vec::new();
+        }
+
+        if strip_cmd("/help").is_some() {
+            self.help_open = true;
+            return Vec::new();
         }
 
         if let Some(prompt) = strip_cmd("/ring") {
@@ -1373,5 +1730,163 @@ mod tests {
         assert!(ViewId::Ring.is_phase2_live());
         assert!(ViewId::Approvals.is_phase2_live());
         assert!(!ViewId::Vault.is_phase2_live());
+    }
+
+    #[test]
+    fn composer_cursor_editing_and_readline_shortcuts() {
+        let mut st = ShellState::new(ShellOptions::default(), ColorMode::TrueColor, true);
+        st.focus = FocusPane::Composer;
+        for ch in "hello world".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(st.composer, "hello world");
+        assert_eq!(st.composer_cursor, 11);
+
+        // Move home and insert prefix.
+        st.handle_key(key(KeyCode::Home));
+        assert_eq!(st.composer_cursor, 0);
+        st.handle_key(key(KeyCode::Char('>')));
+        assert_eq!(st.composer, ">hello world");
+
+        // Delete forward removes 'h'.
+        st.handle_key(key(KeyCode::Delete));
+        assert_eq!(st.composer, ">ello world");
+
+        // End + Ctrl+W removes previous word.
+        st.handle_key(ctrl('e'));
+        st.handle_key(ctrl('w'));
+        assert_eq!(st.composer, ">ello ");
+
+        // Ctrl+A + Right + Ctrl+U clears up to cursor.
+        st.handle_key(ctrl('a'));
+        st.handle_key(key(KeyCode::Right));
+        st.handle_key(ctrl('u'));
+        assert_eq!(st.composer, "ello ");
+        assert_eq!(st.composer_cursor, 0);
+
+        // Multibyte UTF-8 safety.
+        st.composer.clear();
+        st.composer_cursor = 0;
+        for ch in "aé".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        st.handle_key(key(KeyCode::Left));
+        assert_eq!(st.composer_cursor, 1);
+        st.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(st.composer, "axé");
+    }
+
+    #[test]
+    fn composer_history_recalls_and_never_stores_send() {
+        let mut st = ShellState::new(ShellOptions::default(), ColorMode::TrueColor, true);
+        st.focus = FocusPane::Composer;
+
+        for ch in "/dry on".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(st.handle_key(key(KeyCode::Enter)), vec![ShellCommand::SetDryRun(true)]);
+
+        // Duplicate consecutive command is not duplicated.
+        for ch in "/dry on".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = st.handle_key(key(KeyCode::Enter));
+        assert_eq!(st.composer_history, vec!["/dry on"]);
+
+        // `/send` is NEVER stored in history.
+        for ch in "/send".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = st.handle_key(key(KeyCode::Enter));
+        assert_eq!(st.composer_history, vec!["/dry on"]);
+
+        // Second non-send command.
+        for ch in "/status".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        let _ = st.handle_key(key(KeyCode::Enter));
+        assert_eq!(st.composer_history, vec!["/dry on", "/status"]);
+
+        // Unsent draft preserved across Up/Down.
+        for ch in "draft".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        st.handle_key(key(KeyCode::Up));
+        assert_eq!(st.composer, "/status");
+        st.handle_key(key(KeyCode::Up));
+        assert_eq!(st.composer, "/dry on");
+        st.handle_key(key(KeyCode::Down));
+        assert_eq!(st.composer, "/status");
+        st.handle_key(key(KeyCode::Down));
+        assert_eq!(st.composer, "draft");
+    }
+
+    #[test]
+    fn slash_autocomplete_never_completes_send_and_hides_after_paste() {
+        let mut st = ShellState::new(ShellOptions::default(), ColorMode::TrueColor, true);
+        st.focus = FocusPane::Composer;
+
+        for ch in "/ri".chars() {
+            st.handle_key(key(KeyCode::Char(ch)));
+        }
+        st.handle_key(key(KeyCode::Tab));
+        assert_eq!(st.composer, "/ring ");
+        assert_eq!(st.focus, FocusPane::Composer, "Tab completion must keep composer focused");
+
+        // `/se` matches `/send` visually, but Tab must NOT complete `/send`.
+        st.composer = "/se".to_owned();
+        st.composer_cursor = 3;
+        assert!(st.slash_suggestions().iter().any(|(c, _)| *c == "/send"));
+        assert!(!st.autocomplete_slash());
+        assert_eq!(st.composer, "/se");
+
+        // After pasting, `/send` disappears from suggestions completely.
+        st.composer_has_paste = true;
+        assert!(!st.slash_suggestions().iter().any(|(c, _)| *c == "/send"));
+
+        // Empty composer Tab still cycles focus normally.
+        st.composer.clear();
+        st.composer_cursor = 0;
+        st.composer_has_paste = false;
+        st.handle_key(key(KeyCode::Tab));
+        assert_eq!(st.focus, FocusPane::Rail);
+    }
+
+    #[test]
+    fn new_slash_commands_and_palette_actions_work() {
+        let mut st = ShellState::new(ShellOptions::default(), ColorMode::TrueColor, true);
+        st.focus = FocusPane::Composer;
+
+        st.composer = "/view vault".to_owned();
+        assert!(st.submit_composer().is_empty());
+        assert_eq!(st.active_view, ViewId::Vault);
+
+        st.composer = "/status".to_owned();
+        assert_eq!(st.submit_composer(), vec![ShellCommand::Refresh]);
+        assert_eq!(st.active_view, ViewId::Cockpit);
+
+        st.composer = "/help".to_owned();
+        assert!(st.submit_composer().is_empty());
+        assert!(st.help_open);
+        st.help_open = false;
+
+        st.push_ring_item(RingFeedItem {
+            seq: Some(1),
+            kind: "status".to_owned(),
+            text: "hi".to_owned(),
+            is_gap: false,
+        });
+        st.set_banner("note", false);
+        st.composer = "/clear".to_owned();
+        assert!(st.submit_composer().is_empty());
+        assert!(st.ring_feed.is_empty());
+        assert!(st.banner.is_none());
+
+        st.palette.open_reset();
+        st.palette.query = "high contrast".to_owned();
+        st.palette.selected_index = 0;
+        let cmds = st.execute_palette_selection();
+        assert_eq!(cmds, vec![ShellCommand::SetTheme(ThemeId::HighContrast)]);
+        assert_eq!(st.theme.id, ThemeId::HighContrast);
     }
 }
