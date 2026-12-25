@@ -1341,3 +1341,145 @@ fn hit_map_boundary_sizes_inspector_click_and_ui_regressions() {
         "cursor at Home scrolled off-screen in composer:\n{comp_text}"
     );
 }
+
+#[test]
+fn cockpit_120x30_shows_quick_launch_without_clipping_and_keeps_lush_sizes() {
+    // Standard 120x30 terminal: Quick Launch footer and KPI cards fit without clipping.
+    let mut st = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut st);
+    st.rail_visible = true;
+    let text_30 = render_text(&st, 120, 30);
+    assert!(text_30.contains("MODEL & VRAM"), "{text_30}");
+    assert!(text_30.contains("RUNTIME & GPU"), "{text_30}");
+    assert!(text_30.contains("SECURITY & ENVIRONMENT"), "{text_30}");
+    assert!(text_30.contains("start task"), "Quick Launch clipped at 120x30:\n{text_30}");
+    assert!(text_30.contains("refresh"), "Quick Launch refresh clipped at 120x30:\n{text_30}");
+
+    // Even with policy violation + dry-run banner rows at 120x30, footer stays visible.
+    let mut busy_30 = st.clone();
+    busy_30.status.policy_violation = Some("rule-1".to_owned());
+    busy_30.dry_run = true;
+    let busy_text = render_text(&busy_30, 120, 30);
+    assert!(busy_text.contains("start task"), "Quick Launch clipped with policy/dry-run:\n{busy_text}");
+    assert!(busy_text.contains("rule-1"), "{busy_text}");
+
+    // With Inspector open at 120x30, narrow main skips tall 2-row KPI cards so footer fits.
+    let mut insp_30 = st.clone();
+    insp_30.inspector_visible = true;
+    let insp_text = render_text(&insp_30, 120, 30);
+    assert!(insp_text.contains("start task"), "Quick Launch clipped with inspector at 120x30:\n{insp_text}");
+
+    // With Reconnecting banner at 120x30, footer still fits.
+    let mut recon_30 = st.clone();
+    recon_30.connection = ConnectionState::Reconnecting {
+        attempt: 2,
+        next_retry_ms: 1000,
+        reason: "link lost".to_owned(),
+    };
+    let recon_text = render_text(&recon_30, 120, 30);
+    assert!(recon_text.contains("start task"), "Quick Launch clipped while reconnecting:\n{recon_text}");
+
+    // 120x36 stays full and lush.
+    let text_36 = render_text(&st, 120, 36);
+    assert!(text_36.contains("SOVEREIGN LOCAL MISSION CONTROL"), "{text_36}");
+    assert!(text_36.contains("MODEL & VRAM"), "{text_36}");
+    assert!(text_36.contains("start task"), "{text_36}");
+
+    // 180x50 renders the centered block wordmark with clean 4-col G glyph.
+    let lines_50 = buffer_lines(&draw(&st, 180, 50));
+    let wm_row1 = lines_50
+        .iter()
+        .find(|l| l.contains("█▀▄▀█"))
+        .expect("block wordmark row 1");
+    let wm_row2 = lines_50
+        .iter()
+        .find(|l| l.contains("█ ▀ █"))
+        .expect("block wordmark row 2");
+    assert!(wm_row1.contains("█▀▀▀"), "expected refined G top bar:\n{wm_row1}");
+    assert!(wm_row2.contains("█▄██"), "expected refined G bottom hook:\n{wm_row2}");
+    // Main area starts at x = 23 (rail 22 + rule 1) + pad_x 2 = 25; centered art adds > 40 spaces.
+    let art_col = wm_row1.find("█▀▄▀█").expect("wordmark col");
+    let art_col_chars = wm_row1[..art_col].chars().count();
+    assert!(
+        art_col_chars >= 60,
+        "expected wordmark centered in 180x50 main pane, got col {art_col_chars}: {wm_row1:?}"
+    );
+
+    // ASCII fallback at 180x50 stays strictly ASCII.
+    let mut ascii_st = make_state_with(
+        ShellOptions::default(),
+        ColorMode::TrueColor,
+        false,
+        ViewId::Cockpit,
+    );
+    happy_snapshot(&mut ascii_st);
+    let ascii_text = render_text(&ascii_st, 180, 50);
+    assert!(ascii_text.is_ascii(), "non-ASCII leaked at 180x50:\n{ascii_text}");
+}
+
+#[test]
+fn modals_use_rounded_borders_in_unicode_and_ascii_in_ascii_mode() {
+    for setup in ["help", "palette", "dive"] {
+        let mut st = make_state(ViewId::Cockpit);
+        happy_snapshot(&mut st);
+        match setup {
+            "help" => st.help_open = true,
+            "palette" => {
+                st.palette = CommandPaletteState::with_default_items();
+                st.palette.open = true;
+            }
+            "dive" => st.dive_hud_open = true,
+            _ => unreachable!(),
+        }
+        let text = render_text(&st, 120, 36);
+        assert!(text.contains('╭') && text.contains('╯'), "{setup} missing rounded corners:\n{text}");
+        for corner in ['\u{250C}', '\u{2510}', '\u{2514}', '\u{2518}'] {
+            assert!(!text.contains(corner), "{setup} has square corner {corner:?}:\n{text}");
+        }
+    }
+
+    let mut ascii_help = make_state_with(
+        ShellOptions::default(),
+        ColorMode::TrueColor,
+        false,
+        ViewId::Cockpit,
+    );
+    ascii_help.help_open = true;
+    let ascii_text = render_text(&ascii_help, 120, 36);
+    assert!(ascii_text.is_ascii(), "non-ASCII leaked in ASCII help modal:\n{ascii_text}");
+    assert!(ascii_text.contains('+'), "expected ASCII modal corner:\n{ascii_text}");
+}
+
+#[test]
+fn settings_indicates_saved_vs_session_persistence() {
+    let st = make_state(ViewId::Settings);
+    let lines = buffer_lines(&draw(&st, 120, 36));
+    let theme_row = lines.iter().find(|l| l.contains("theme")).expect("theme row");
+    assert!(theme_row.contains("(saved)"), "theme must indicate (saved): {theme_row:?}");
+    for key in ["reduced_motion", "ascii_mode", "bell_on_approval", "dry_run_default"] {
+        let row = lines.iter().find(|l| l.contains(key)).expect(key);
+        assert!(row.contains("(session)"), "{key} must indicate (session): {row:?}");
+    }
+}
+
+#[test]
+fn rail_hit_map_matches_rendered_rows_at_120x30() {
+    use ratatui::layout::Rect;
+    use sovereign::tui::shell::render::compute_hit_map;
+
+    let mut st = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut st);
+    st.rail_visible = true;
+    let area = Rect::new(0, 0, 120, 30);
+    let lines = buffer_lines(&draw(&st, area.width, area.height));
+    let hits = compute_hit_map(area, &st);
+    assert!(!hits.rail_rows.is_empty());
+    for &(y, view) in &hits.rail_rows {
+        let row_text = &lines[y as usize];
+        assert!(
+            row_text.contains(view.label()),
+            "120x30 row {y} expected {:?}, got {row_text:?}",
+            view.label()
+        );
+    }
+}

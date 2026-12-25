@@ -622,20 +622,21 @@ pub fn render_settings_lines(
         }
     };
     let rows = [
-        ("theme", theme_val),
-        ("reduced_motion", on_off(data.reduced_motion).to_owned()),
-        ("ascii_mode", on_off(data.ascii_mode).to_owned()),
+        ("theme", theme_val, "(saved)"),
+        ("reduced_motion", on_off(data.reduced_motion).to_owned(), "(session)"),
+        ("ascii_mode", on_off(data.ascii_mode).to_owned(), "(session)"),
         (
             "bell_on_approval",
             on_off(data.bell_on_approval).to_owned(),
+            "(session)",
         ),
-        ("dry_run_default", on_off(data.dry_run_default).to_owned()),
+        ("dry_run_default", on_off(data.dry_run_default).to_owned(), "(session)"),
     ];
 
-    let matches: Vec<(usize, &(&str, String))> = rows
+    let matches: Vec<(usize, &(&str, String, &str))> = rows
         .iter()
         .enumerate()
-        .filter(|(_, (k, v))| {
+        .filter(|(_, (k, v, _))| {
             needle.is_empty()
                 || k.to_ascii_lowercase().contains(&needle)
                 || v.to_ascii_lowercase().contains(&needle)
@@ -657,16 +658,23 @@ pub fn render_settings_lines(
         .unwrap_or(0);
     let (start, end) = viewport_range(matches.len(), selected_pos, body_rows);
 
-    for (orig_idx, (key, value)) in &matches[start..end] {
+    for (orig_idx, (key, value, scope)) in &matches[start..end] {
         let is_selected = *orig_idx == data.settings_selected;
         let marker = if is_selected { glyphs.active } else { " " };
-        let text = format!("{marker} {key:<18} {value}");
         let style = if is_selected {
             theme.focus_style()
         } else {
             theme.secondary_style()
         };
-        lines.push(Line::from(Span::styled(text, style)));
+        let scope_style = if is_selected {
+            theme.focus_style()
+        } else {
+            theme.muted_style()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker} {key:<18} {value:<14}"), style),
+            Span::styled((*scope).to_owned(), scope_style),
+        ]));
     }
 
     finalize_lines(lines, max_rows, max_cols)
