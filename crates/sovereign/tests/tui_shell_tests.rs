@@ -993,3 +993,90 @@ fn rail_groups_and_vram_gauge_render_on_tall_terminal() {
     assert!(text.contains("█"), "expected VRAM gauge fill:\n{text}");
     assert!(text.contains("RUNTIME & GPU"), "{text}");
 }
+
+#[test]
+fn all_view_icons_are_single_cell_and_ascii_safe() {
+    use sovereign::tui::shell::render::view_icon;
+    for view in ViewId::ALL {
+        let u = view_icon(view, true);
+        assert_eq!(
+            UnicodeWidthStr::width(u),
+            1,
+            "unicode icon for {view:?} ({u:?}) must be width 1"
+        );
+        let a = view_icon(view, false);
+        assert!(a.is_ascii(), "ascii icon for {view:?} ({a:?}) must be ASCII");
+        assert_eq!(
+            UnicodeWidthStr::width(a),
+            1,
+            "ascii icon for {view:?} ({a:?}) must be width 1"
+        );
+    }
+}
+
+#[test]
+fn cockpit_renders_rounded_kpi_cards_wordmark_and_composer_box() {
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.rail_visible = true;
+    let text = render_text(&state, 180, 50);
+    // Wordmark subtitle + diamond section headers + rounded KPI cards + rounded composer box
+    assert!(text.contains("SOVEREIGN LOCAL MISSION CONTROL"), "{text}");
+    assert!(text.contains('◆'), "expected diamond section header:\n{text}");
+    assert!(text.contains("MODEL & VRAM"), "{text}");
+    assert!(text.contains("APPROVALS"), "{text}");
+    assert!(text.contains("SECURITY"), "{text}");
+    assert!(text.contains('╭') && text.contains('╯'), "expected rounded box borders:\n{text}");
+    assert!(text.contains("Prompt"), "expected always-visible composer box:\n{text}");
+    assert!(text.contains("Palette"), "expected keycap bottom bar hints:\n{text}");
+    // No square box corners anywhere in wide cockpit
+    for corner in ['\u{250C}', '\u{2510}', '\u{2514}', '\u{2518}'] {
+        assert!(!text.contains(corner), "forbidden square corner {corner:?}:\n{text}");
+    }
+}
+
+#[test]
+fn settings_is_bottom_pinned_and_rail_shows_live_counts() {
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.approvals.upsert_card(BoundApprovalCard::from_request(&safe_request("apr-1")));
+    state.views.workspace.inbox_needs_you = 3;
+    state.views.vault.sources.push(sovereign::tui::shell::views::vault::VaultSourceRow {
+        source_id: "src-1".to_owned(),
+        scope: "ops".to_owned(),
+        kind: "folder".to_owned(),
+        location: "/ops".to_owned(),
+        clearance: "internal".to_owned(),
+        enabled: true,
+    });
+    let lines = buffer_lines(&draw(&state, 120, 40));
+    let text = lines.join("\n");
+    assert!(text.contains("#1"), "expected Approvals #1 badge:\n{text}");
+    // Settings should appear near the bottom of the rail (below Activity)
+    let activity_row = lines.iter().position(|l| l.contains("Activity")).expect("Activity row");
+    let settings_row = lines.iter().position(|l| l.contains("Settings")).expect("Settings row");
+    assert!(
+        settings_row > activity_row + 1,
+        "Settings ({settings_row}) should be separated/bottom-pinned below Activity ({activity_row})"
+    );
+}
+
+#[test]
+fn cockpit_ascii_and_no_color_with_kpi_cards_and_composer_box() {
+    let mut state = make_state_with(
+        ShellOptions::default(),
+        ColorMode::NoColor,
+        false,
+        ViewId::Cockpit,
+    );
+    happy_snapshot(&mut state);
+    let term = draw(&state, 140, 42);
+    let text = buffer_text(&term);
+    assert!(text.is_ascii(), "non-ASCII leaked into Cockpit:\n{text}");
+    assert!(text.contains("MODEL & VRAM"), "{text}");
+    assert!(text.contains("Prompt"), "{text}");
+    for cell in &term.backend().buffer().content {
+        assert_eq!(cell.fg, Color::Reset, "fg must be Reset in NoColor");
+        assert_eq!(cell.bg, Color::Reset, "bg must be Reset in NoColor");
+    }
+}

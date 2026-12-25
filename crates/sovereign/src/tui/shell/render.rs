@@ -17,8 +17,264 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-const RAIL_WIDTH: u16 = 20;
+const RAIL_WIDTH: u16 = 22;
 const INSPECTOR_WIDTH: u16 = 38;
+
+/// Single-cell geometric icons for each view (verified width 1, no emojis).
+pub fn view_icon(view: ViewId, unicode: bool) -> &'static str {
+    if !unicode {
+        return match view {
+            ViewId::Cockpit => "*",
+            ViewId::Ring => "@",
+            ViewId::Approvals => "!",
+            ViewId::Chat => ">",
+            ViewId::Code => "#",
+            ViewId::Inbox => "+",
+            ViewId::Mail => "M",
+            ViewId::Routines => "~",
+            ViewId::Vault => "=",
+            ViewId::Settings => "%",
+            ViewId::Activity => "-",
+            ViewId::Contacts => "o",
+            ViewId::Library => "L",
+            ViewId::Memory => "m",
+            ViewId::Evidence => "v",
+            ViewId::Knowledge => "K",
+            ViewId::Models => "^",
+            ViewId::Artifacts => "A",
+            ViewId::Monitor => ":",
+        };
+    }
+    match view {
+        ViewId::Cockpit => "◈",
+        ViewId::Ring => "◎",
+        ViewId::Approvals => "◉",
+        ViewId::Chat => "◇",
+        ViewId::Code => "›",
+        ViewId::Inbox => "▪",
+        ViewId::Mail => "▫",
+        ViewId::Routines => "○",
+        ViewId::Vault => "▣",
+        ViewId::Settings => "≡",
+        ViewId::Activity => "∙",
+        ViewId::Contacts => "◦",
+        ViewId::Library => "▤",
+        ViewId::Memory => "●",
+        ViewId::Evidence => "✓",
+        ViewId::Knowledge => "◆",
+        ViewId::Models => "▴",
+        ViewId::Artifacts => "▸",
+        ViewId::Monitor => "≈",
+    }
+}
+
+fn rail_badge_count(state: &ShellState, view: ViewId) -> Option<(String, bool)> {
+    match view {
+        ViewId::Approvals => {
+            let n = state.approvals.cards.len();
+            (n > 0).then(|| (format!("{}{n}", state.glyphs.badge), true))
+        }
+        ViewId::Inbox => {
+            let n = state.views.workspace.inbox_needs_you;
+            (n > 0).then(|| (format!("{n}"), true))
+        }
+        ViewId::Mail => {
+            let n = state
+                .views
+                .workspace
+                .mail_messages
+                .iter()
+                .filter(|m| m.unread)
+                .count();
+            (n > 0).then(|| (format!("{n}"), false))
+        }
+        ViewId::Ring => {
+            if state.active_run_id.is_some() {
+                Some((state.glyphs.running_frame(state.tick).to_owned(), true))
+            } else if !state.ring_feed.is_empty() {
+                Some((state.ring_feed.len().to_string(), false))
+            } else {
+                None
+            }
+        }
+        ViewId::Vault => {
+            let n = state.views.vault.sources.len();
+            (n > 0).then(|| (n.to_string(), false))
+        }
+        ViewId::Routines => {
+            let n = state
+                .views
+                .workspace
+                .routines
+                .iter()
+                .filter(|r| r.enabled)
+                .count();
+            (n > 0).then(|| (n.to_string(), false))
+        }
+        _ => None,
+    }
+}
+
+struct KpiCard {
+    label: String,
+    value: String,
+    detail: String,
+    value_style: Style,
+}
+
+fn pad_to_width(text: &str, width: usize) -> String {
+    let clipped = clip_width(text, width);
+    let used = UnicodeWidthStr::width(clipped.as_str());
+    if used < width {
+        format!("{clipped}{}", " ".repeat(width - used))
+    } else {
+        clipped
+    }
+}
+
+fn render_kpi_cards(
+    cards: &[KpiCard],
+    max_cols: usize,
+    state: &ShellState,
+) -> Vec<Line<'static>> {
+    if cards.is_empty() || max_cols < 18 {
+        return Vec::new();
+    }
+    let g = &state.glyphs;
+    let theme = &state.theme;
+    let columns = if max_cols >= 82 {
+        3
+    } else if max_cols >= 50 {
+        2
+    } else {
+        1
+    };
+    let gap = 2usize;
+    let card_w = max_cols
+        .saturating_sub(gap * (columns - 1))
+        / columns;
+    if card_w < 12 {
+        return Vec::new();
+    }
+    let inner_w = card_w.saturating_sub(4);
+    let border_style = theme.rule_style();
+    let mut lines = Vec::new();
+
+    for chunk in cards.chunks(columns) {
+        let mut top_spans = Vec::new();
+        let mut label_spans = Vec::new();
+        let mut value_spans = Vec::new();
+        let mut detail_spans = Vec::new();
+        let mut bot_spans = Vec::new();
+
+        for (i, card) in chunk.iter().enumerate() {
+            if i > 0 {
+                let spacer = " ".repeat(gap);
+                top_spans.push(Span::raw(spacer.clone()));
+                label_spans.push(Span::raw(spacer.clone()));
+                value_spans.push(Span::raw(spacer.clone()));
+                detail_spans.push(Span::raw(spacer.clone()));
+                bot_spans.push(Span::raw(spacer));
+            }
+            let h = g.h_rule.repeat(card_w.saturating_sub(2));
+            top_spans.push(Span::styled(
+                format!("{}{h}{}", g.round_tl(), g.round_tr()),
+                border_style,
+            ));
+            bot_spans.push(Span::styled(
+                format!("{}{h}{}", g.round_bl(), g.round_br()),
+                border_style,
+            ));
+
+            label_spans.push(Span::styled(format!("{} ", g.v_rule), border_style));
+            label_spans.push(Span::styled(
+                pad_to_width(&card.label, inner_w),
+                theme.muted_style(),
+            ));
+            label_spans.push(Span::styled(format!(" {}", g.v_rule), border_style));
+
+            value_spans.push(Span::styled(format!("{} ", g.v_rule), border_style));
+            value_spans.push(Span::styled(
+                pad_to_width(&card.value, inner_w),
+                card.value_style,
+            ));
+            value_spans.push(Span::styled(format!(" {}", g.v_rule), border_style));
+
+            detail_spans.push(Span::styled(format!("{} ", g.v_rule), border_style));
+            detail_spans.push(Span::styled(
+                pad_to_width(&card.detail, inner_w),
+                theme.secondary_style(),
+            ));
+            detail_spans.push(Span::styled(format!(" {}", g.v_rule), border_style));
+        }
+
+        lines.push(Line::from(top_spans));
+        lines.push(Line::from(label_spans));
+        lines.push(Line::from(value_spans));
+        lines.push(Line::from(detail_spans));
+        lines.push(Line::from(bot_spans));
+    }
+    lines
+}
+
+fn section_header_line(state: &ShellState, title: &str, meta: &[&str]) -> Line<'static> {
+    let g = &state.glyphs;
+    let theme = &state.theme;
+    let mut spans = vec![
+        Span::styled(
+            format!("{} ", g.diamond()),
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            title.to_owned(),
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    for item in meta {
+        let cleaned = clean(item);
+        if !cleaned.trim().is_empty() {
+            spans.push(Span::styled(g.mid_dot().to_owned(), theme.muted_style()));
+            spans.push(Span::styled(cleaned, theme.muted_style()));
+        }
+    }
+    Line::from(spans)
+}
+
+fn wordmark_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Line<'static>> {
+    let g = &state.glyphs;
+    let theme = &state.theme;
+    let subtitle = "SOVEREIGN LOCAL MISSION CONTROL";
+    let accent_rule = g.h_rule.repeat(max_cols.clamp(24, 72));
+    if g.unicode && max_cols >= 72 && max_rows >= 32 {
+        vec![
+            Line::from(Span::styled(
+                "█▀▄▀█ ▄▀█ █▀█ █▀   █▀ █▀█ █ █ █▀▀ █▀█ █▀▀ █ █▀▀ █▄ █".to_owned(),
+                theme.accent_style().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "█ ▀ █ █▀█ █▄█ ▄█   ▄█ █▄█ ▀▄▀ ██▄ █▀▄ ██▄ █ █▄█ █ ▀█".to_owned(),
+                theme.secondary_style(),
+            )),
+            Line::from(vec![
+                Span::styled(format!("{} ", g.diamond()), theme.accent_style()),
+                Span::styled(subtitle.to_owned(), theme.muted_style()),
+            ]),
+            Line::from(Span::styled(accent_rule, theme.rule_style())),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("{} MAOS SOVEREIGN", g.diamond()),
+                    theme.accent_style().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(g.mid_dot().to_owned(), theme.muted_style()),
+                Span::styled(subtitle.to_owned(), theme.muted_style()),
+            ]),
+            Line::from(Span::styled(accent_rule, theme.rule_style())),
+        ]
+    }
+}
 
 fn clean(raw: &str) -> String {
     sanitize_terminal_text(raw)
@@ -212,46 +468,69 @@ fn render_status_bar(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let bar_bg = if danger_segment(state).is_some() {
+    let has_danger = danger_segment(state).is_some();
+    let bar_bg = if has_danger {
         state.theme.danger_style()
     } else {
         state.theme.surface_style()
     };
     frame.buffer_mut().set_style(area, bar_bg);
-    let inner_w = (area.width as usize).saturating_sub(2);
+    let inner_w = (area.width as usize).saturating_sub(3);
     let text = build_status_bar_text(state, inner_w);
-    let dot_style = if danger_segment(state).is_some() {
+    let dot_style = if has_danger {
         state.theme.danger_style().add_modifier(Modifier::BOLD)
     } else if matches!(state.connection, ConnectionState::Connected) {
         state.theme.success_style()
     } else {
         state.theme.warning_style()
     };
-    let dot = if state.glyphs.unicode { "● " } else { "* " };
-    let text_style = if danger_segment(state).is_some() {
+    let dot = format!("{} ", state.glyphs.status_dot());
+    let text_style = if has_danger {
         state.theme.danger_style().add_modifier(Modifier::BOLD)
     } else {
         state.theme.surface_style().fg(state.theme.text_2)
     };
-    let line = Line::from(vec![
+
+    if has_danger {
+        let line = Line::from(vec![
+            Span::styled(format!(" {dot}"), dot_style),
+            Span::styled(text, text_style),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(bar_bg), area);
+        return;
+    }
+
+    let keycaps: &[(&str, &str)] = &[
+        ("Ctrl+K", "Palette"),
+        (":", "Prompt"),
+        ("F2", "Inspect"),
+        ("F3", "Rail"),
+        ("?", "Help"),
+    ];
+    let keycap_plain_w: usize = keycaps
+        .iter()
+        .map(|(k, l)| UnicodeWidthStr::width(*k) + 2 + 1 + UnicodeWidthStr::width(*l) + 2)
+        .sum();
+    let left_used = 1 + UnicodeWidthStr::width(dot.as_str()) + UnicodeWidthStr::width(text.as_str());
+    let mut spans = vec![
         Span::styled(format!(" {dot}"), dot_style),
         Span::styled(text, text_style),
-    ]);
-    let right_hints = "Ctrl+K Palette  F2 Inspector  F3 Rail  ? Help";
-    let used = 1 + 2 + UnicodeWidthStr::width(build_status_bar_text(state, inner_w).as_str());
-    let hints_w = UnicodeWidthStr::width(right_hints);
-    if (area.width as usize) > used + hints_w + 4 {
-        let pad = (area.width as usize).saturating_sub(used + hints_w + 1);
-        let full = Line::from(vec![
-            Span::styled(format!(" {dot}"), dot_style),
-            Span::styled(build_status_bar_text(state, inner_w), text_style),
-            Span::styled(" ".repeat(pad), bar_bg),
-            Span::styled(right_hints.to_owned(), state.theme.surface_style().fg(state.theme.muted)),
-        ]);
-        frame.render_widget(Paragraph::new(full).style(bar_bg), area);
-    } else {
-        frame.render_widget(Paragraph::new(line).style(bar_bg), area);
+    ];
+    if (area.width as usize) > left_used + keycap_plain_w + 3 {
+        let pad = (area.width as usize).saturating_sub(left_used + keycap_plain_w);
+        spans.push(Span::styled(" ".repeat(pad), bar_bg));
+        for (key, label) in keycaps {
+            spans.push(Span::styled(
+                format!(" {key} "),
+                state.theme.keycap_style(),
+            ));
+            spans.push(Span::styled(
+                format!(" {label} "),
+                state.theme.surface_style().fg(state.theme.muted),
+            ));
+        }
     }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_bg), area);
 }
 
 fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
@@ -260,16 +539,52 @@ fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     }
     let bg = state.theme.surface_style();
     frame.buffer_mut().set_style(area, bg);
-    let accent_bar = if state.glyphs.unicode { "▌" } else { "|" };
+    let accent_bar = state.glyphs.active_bar();
     let sep = if state.glyphs.unicode { " › " } else { " / " };
+    let icon = view_icon(state.active_view, state.glyphs.unicode);
     let mut left_spans = vec![
-        Span::styled(format!(" {accent_bar} "), state.theme.surface_style().fg(state.theme.accent_text).add_modifier(Modifier::BOLD)),
-        Span::styled("MAOS Sovereign", state.theme.surface_style().fg(state.theme.text).add_modifier(Modifier::BOLD)),
-        Span::styled(sep.to_owned(), state.theme.surface_style().fg(state.theme.muted)),
-        Span::styled(clean(state.active_view.label()), state.theme.surface_style().fg(state.theme.accent_text).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {accent_bar} "),
+            state
+                .theme
+                .surface_style()
+                .fg(state.theme.accent_text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "MAOS Sovereign",
+            state
+                .theme
+                .surface_style()
+                .fg(state.theme.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            sep.to_owned(),
+            state.theme.surface_style().fg(state.theme.muted),
+        ),
+        Span::styled(
+            format!("{icon} "),
+            state.theme.surface_style().fg(state.theme.accent_text),
+        ),
+        Span::styled(
+            clean(state.active_view.label()),
+            state
+                .theme
+                .surface_style()
+                .fg(state.theme.accent_text)
+                .add_modifier(Modifier::BOLD),
+        ),
     ];
     if state.dry_run {
-        left_spans.push(Span::styled("  [dry-run]", state.theme.surface_style().fg(state.theme.warning).add_modifier(Modifier::BOLD)));
+        left_spans.push(Span::styled(
+            "  [dry-run]",
+            state
+                .theme
+                .surface_style()
+                .fg(state.theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     let focus_tag = match state.focus {
         FocusPane::Main => None,
@@ -283,13 +598,31 @@ fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
             state.theme.surface_style().fg(state.theme.muted),
         ));
     }
-    let right = format!(
-        "{}  {}  {} ",
-        connection_text(state),
-        if is_violation_net(&state.status) { "VIOLATION".to_owned() } else { clean(&state.status.net_label) },
-        vram_label(&state.status).unwrap_or_default()
-    );
-    let left_w: usize = left_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+
+    let net_seg = if is_violation_net(&state.status) {
+        "VIOLATION".to_owned()
+    } else {
+        clean(&state.status.net_label)
+    };
+    let mut right_parts = vec![connection_text(state), net_seg];
+    if let Some(vram) = vram_label(&state.status) {
+        right_parts.push(vram);
+    }
+    let (pending, strict) = pending_counts(state);
+    if pending > 0 {
+        if strict > 0 {
+            right_parts.push(format!("{pending} apr ({strict} strict)"));
+        } else {
+            right_parts.push(format!("{pending} apr"));
+        }
+    }
+    let pipe = state.glyphs.mid_dot();
+    let right = format!("{} ", right_parts.join(pipe));
+
+    let left_w: usize = left_spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
     let right_w = UnicodeWidthStr::width(right.as_str());
     let right_style = if is_violation_net(&state.status) || state.status.audit_tampered {
         state.theme.danger_style().add_modifier(Modifier::BOLD)
@@ -360,7 +693,6 @@ fn clip_width(text: &str, max_cols: usize) -> String {
 fn rail_row_line(
     state: &ShellState,
     view: ViewId,
-    pending: usize,
     max_cols: usize,
     bar: &str,
 ) -> Line<'static> {
@@ -373,29 +705,46 @@ fn rail_row_line(
     };
     let marker = if active { bar } else { " " };
     let marker_style = if active {
-        theme.raised_style().fg(theme.accent_text).add_modifier(Modifier::BOLD)
+        theme
+            .raised_style()
+            .fg(theme.accent_text)
+            .add_modifier(Modifier::BOLD)
     } else {
         row_style
     };
-    if view == ViewId::Approvals && pending > 0 {
-        let badge = format!("{}{pending} ", state.glyphs.badge);
+    let icon = view_icon(view, state.glyphs.unicode);
+    let icon_style = if active {
+        theme.raised_style().fg(theme.accent_text)
+    } else {
+        theme.frame_style().fg(theme.muted)
+    };
+
+    if let Some((count_text, emphasized)) = rail_badge_count(state, view) {
+        let badge = format!("{count_text} ");
         let badge_w = UnicodeWidthStr::width(badge.as_str());
-        let prefix_budget = max_cols.saturating_sub(badge_w + 4);
-        let label = clip_width(&clean(view.label()), prefix_budget);
-        let prefix = format!(" {label}");
-        let pad = max_cols.saturating_sub(2 + UnicodeWidthStr::width(prefix.as_str()) + badge_w);
+        // marker(1) + space(1) + icon(1) + space(1) = 4 cols before label
+        let label_budget = max_cols.saturating_sub(4 + badge_w + 1);
+        let label = clip_width(&clean(view.label()), label_budget);
+        let label_w = UnicodeWidthStr::width(label.as_str());
+        let pad = max_cols.saturating_sub(4 + label_w + badge_w);
+        let badge_style = if emphasized {
+            theme.accent_badge_style()
+        } else {
+            theme.frame_style().fg(theme.muted)
+        };
         Line::from(vec![
             Span::styled(format!("{marker} "), marker_style),
-            Span::styled(format!("{prefix}{}", " ".repeat(pad)), row_style),
-            Span::styled(badge, theme.accent_badge_style()),
+            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(format!("{label}{}", " ".repeat(pad)), row_style),
+            Span::styled(badge, badge_style),
         ])
     } else {
-        let chord = format!("{}  ", view.g_chord());
+        let chord = format!("{} ", view.g_chord());
         let chord_w = UnicodeWidthStr::width(chord.as_str());
-        let label_budget = max_cols.saturating_sub(chord_w + 4);
+        let label_budget = max_cols.saturating_sub(4 + chord_w + 1);
         let label = clip_width(&clean(view.label()), label_budget);
-        let prefix = format!(" {label}");
-        let pad = max_cols.saturating_sub(2 + UnicodeWidthStr::width(prefix.as_str()) + chord_w);
+        let label_w = UnicodeWidthStr::width(label.as_str());
+        let pad = max_cols.saturating_sub(4 + label_w + chord_w);
         let chord_style = if active {
             theme.raised_style().fg(theme.accent_text)
         } else {
@@ -403,7 +752,8 @@ fn rail_row_line(
         };
         Line::from(vec![
             Span::styled(format!("{marker} "), marker_style),
-            Span::styled(format!("{prefix}{}", " ".repeat(pad)), row_style),
+            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(format!("{label}{}", " ".repeat(pad)), row_style),
             Span::styled(chord, chord_style),
         ])
     }
@@ -411,9 +761,8 @@ fn rail_row_line(
 
 fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
     let theme = &state.theme;
-    let (pending, _) = pending_counts(state);
     let max_cols = RAIL_WIDTH as usize;
-    let bar = if state.glyphs.unicode { "▌" } else { ">" };
+    let bar = state.glyphs.active_bar();
     let mut lines: Vec<Line<'static>> = Vec::new();
     if height >= 28 {
         let groups: &[(&str, &[ViewId])] = &[
@@ -444,12 +793,7 @@ fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
             ),
             (
                 "  SYSTEM",
-                &[
-                    ViewId::Models,
-                    ViewId::Monitor,
-                    ViewId::Activity,
-                    ViewId::Settings,
-                ],
+                &[ViewId::Models, ViewId::Monitor, ViewId::Activity],
             ),
         ];
         for (gi, (heading, views)) in groups.iter().enumerate() {
@@ -458,13 +802,33 @@ fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
             }
             lines.push(Line::from(Span::styled(
                 (*heading).to_owned(),
-                theme.frame_style().fg(theme.muted).add_modifier(Modifier::BOLD),
+                theme
+                    .frame_style()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::BOLD),
             )));
             for &view in *views {
-                lines.push(rail_row_line(state, view, pending, max_cols, bar));
+                lines.push(rail_row_line(state, view, max_cols, bar));
             }
         }
-        lines.push(Line::from(""));
+        // Bottom-pin Settings with a crisp single horizontal rule above it.
+        let footer_rows = 3usize; // rule + Settings + hint
+        let used = lines.len();
+        let target = height as usize;
+        if target > used + footer_rows {
+            let gap = target - used - footer_rows;
+            for _ in 0..gap {
+                lines.push(Line::from(""));
+            }
+        } else {
+            lines.push(Line::from(""));
+        }
+        let sep = state.glyphs.h_rule.repeat(max_cols.saturating_sub(2));
+        lines.push(Line::from(Span::styled(
+            format!(" {sep}"),
+            theme.frame_style().fg(theme.rule),
+        )));
+        lines.push(rail_row_line(state, ViewId::Settings, max_cols, bar));
         lines.push(Line::from(Span::styled(
             "  Ctrl+K all views".to_owned(),
             theme.frame_style().fg(theme.muted),
@@ -472,10 +836,13 @@ fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
     } else {
         lines.push(Line::from(Span::styled(
             "  Views".to_owned(),
-            theme.frame_style().fg(theme.muted).add_modifier(Modifier::BOLD),
+            theme
+                .frame_style()
+                .fg(theme.muted)
+                .add_modifier(Modifier::BOLD),
         )));
         for view in ViewId::RAIL_ORDER.iter().copied() {
-            lines.push(rail_row_line(state, view, pending, max_cols, bar));
+            lines.push(rail_row_line(state, view, max_cols, bar));
         }
         if height >= 23 {
             lines.push(Line::from(""));
@@ -552,7 +919,8 @@ fn vram_gauge_line(state: &ShellState) -> Line<'static> {
         }
         _ => (0, 18),
     };
-    let (fill_ch, empty_ch) = if state.glyphs.unicode { ("█", "░") } else { ("#", ".") };
+    let fill_ch = state.glyphs.gauge_fill();
+    let empty_ch = state.glyphs.gauge_empty();
     let ratio_pct = match (state.status.vram_used_mb, state.status.vram_total_mb) {
         (Some(u), Some(c)) if c > 0 => (u * 100) / c,
         _ => 0,
@@ -572,7 +940,7 @@ fn vram_gauge_line(state: &ShellState) -> Line<'static> {
     ])
 }
 
-fn cockpit_lines(state: &ShellState, max_cols: usize) -> Vec<Line<'static>> {
+fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Line<'static>> {
     let theme = &state.theme;
     let snapshot = &state.status;
     let (pending, strict) = pending_counts(state);
@@ -589,7 +957,7 @@ fn cockpit_lines(state: &ShellState, max_cols: usize) -> Vec<Line<'static>> {
             }
         });
     let rule = state.glyphs.h_rule.to_string().repeat(max_cols.clamp(24, 76));
-    let dot = if state.glyphs.unicode { "●" } else { "*" };
+    let dot = state.glyphs.status_dot();
     let hero_style = if matches!(state.connection, ConnectionState::Connected) {
         theme.success_style().add_modifier(Modifier::BOLD)
     } else {
@@ -602,108 +970,151 @@ fn cockpit_lines(state: &ShellState, max_cols: usize) -> Vec<Line<'static>> {
     } else {
         theme.muted_style()
     };
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(format!("{dot} {}", connection_text(state)), hero_style),
-            Span::styled("   |   ", theme.muted_style()),
-            Span::styled(clean(&snapshot.net_label), theme.accent_style()),
-            Span::styled("   |   ", theme.muted_style()),
-            Span::styled(audit_label(snapshot), audit_style),
-            Span::styled("   |   ", theme.muted_style()),
-            Span::styled(
-                format!("{pending} pending ({strict} strict)"),
-                if strict > 0 { theme.warning_style() } else { theme.secondary_style() },
-            ),
-        ]),
-        Line::from(Span::styled(rule.clone(), theme.rule_style())),
-        Line::from(Span::styled(
-            "RUNTIME & GPU".to_owned(),
-            theme.accent_style().add_modifier(Modifier::BOLD),
-        )),
-        kv_line(theme, "connection", connection_text(state)),
-        kv_line(
-            theme,
-            "model",
-            snapshot
-                .model_resident
-                .as_deref()
-                .map(clean)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        vram_gauge_line(state),
-        kv_line(
-            theme,
-            "GPU queue",
-            snapshot
-                .gpu_queue_depth
-                .map(|q| q.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        Line::from(""),
-        Line::from(Span::styled(
-            "SECURITY & ENVIRONMENT".to_owned(),
-            theme.accent_style().add_modifier(Modifier::BOLD),
-        )),
-        kv_line(theme, "audit", audit_label(snapshot)),
-        kv_line(theme, "net", clean(&snapshot.net_label)),
-        kv_line(
-            theme,
-            "approvals",
+    let model_name = snapshot
+        .model_resident
+        .as_deref()
+        .map(clean)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "-".to_owned());
+    let vram_text = vram_label(snapshot).unwrap_or_else(|| "-".to_owned());
+    let mid = state.glyphs.mid_dot();
+
+    let mut lines = Vec::new();
+    // Show wordmark banner only when vertical room is comfortable (keeps 80x24 tight).
+    if max_rows >= 25 {
+        lines.extend(wordmark_lines(state, max_cols, max_rows));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(format!("{dot} {}", connection_text(state)), hero_style),
+        Span::styled(mid.to_owned(), theme.muted_style()),
+        Span::styled(clean(&snapshot.net_label), theme.accent_style()),
+        Span::styled(mid.to_owned(), theme.muted_style()),
+        Span::styled(audit_label(snapshot), audit_style),
+        Span::styled(mid.to_owned(), theme.muted_style()),
+        Span::styled(
             format!("{pending} pending ({strict} strict)"),
+            if strict > 0 {
+                theme.warning_style()
+            } else {
+                theme.secondary_style()
+            },
         ),
-        kv_line(theme, "mode", mode),
-        kv_line(
-            theme,
-            "base_url",
-            state
-                .base_url
-                .as_deref()
-                .map(clean)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(
-            theme,
-            "instance_id",
-            snapshot
-                .instance_id
-                .as_deref()
-                .map(clean)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(
-            theme,
-            "kb_mode",
-            snapshot
-                .kb_mode
-                .as_deref()
-                .map(clean)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(
-            theme,
-            "sandbox_tier",
-            snapshot
-                .sandbox_tier
-                .as_deref()
-                .map(clean)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(
-            theme,
-            "run",
-            state
-                .active_run_id
-                .as_deref()
-                .map(clean)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-    ];
+    ]));
+
+    // Responsive 3/2/1-col rounded KPI cards strictly backed by live daemon data.
+    if max_rows >= 22 && max_cols >= 50 {
+        let cards = vec![
+            KpiCard {
+                label: "MODEL & VRAM".to_owned(),
+                value: model_name.clone(),
+                detail: vram_text.clone(),
+                value_style: theme.accent_style().add_modifier(Modifier::BOLD),
+            },
+            KpiCard {
+                label: "APPROVALS".to_owned(),
+                value: format!("{pending} pending"),
+                detail: format!("{strict} strict /send"),
+                value_style: if strict > 0 {
+                    theme.warning_style().add_modifier(Modifier::BOLD)
+                } else {
+                    theme.success_style()
+                },
+            },
+            KpiCard {
+                label: "SECURITY".to_owned(),
+                value: audit_label(snapshot),
+                detail: clean(&snapshot.net_label),
+                value_style: audit_style,
+            },
+        ];
+        lines.extend(render_kpi_cards(&cards, max_cols, state));
+    } else {
+        lines.push(Line::from(Span::styled(rule.clone(), theme.rule_style())));
+    }
+
+    lines.push(section_header_line(
+        state,
+        "RUNTIME & GPU",
+        &[mode.as_str(), vram_text.as_str()],
+    ));
+    lines.push(kv_line(theme, "connection", connection_text(state)));
+    lines.push(kv_line(theme, "model", model_name));
+    lines.push(vram_gauge_line(state));
+    lines.push(kv_line(
+        theme,
+        "GPU queue",
+        snapshot
+            .gpu_queue_depth
+            .map(|q| q.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
+    lines.push(Line::from(""));
+    lines.push(section_header_line(
+        state,
+        "SECURITY & ENVIRONMENT",
+        &[
+            snapshot.net_label.as_str(),
+            snapshot.kb_mode.as_deref().unwrap_or(""),
+        ],
+    ));
+    lines.push(kv_line(theme, "audit", audit_label(snapshot)));
+    lines.push(kv_line(theme, "net", clean(&snapshot.net_label)));
+    lines.push(kv_line(
+        theme,
+        "approvals",
+        format!("{pending} pending ({strict} strict)"),
+    ));
+    lines.push(kv_line(theme, "mode", mode));
+    lines.push(kv_line(
+        theme,
+        "base_url",
+        state
+            .base_url
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
+    lines.push(kv_line(
+        theme,
+        "instance_id",
+        snapshot
+            .instance_id
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
+    lines.push(kv_line(
+        theme,
+        "kb_mode",
+        snapshot
+            .kb_mode
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
+    lines.push(kv_line(
+        theme,
+        "sandbox_tier",
+        snapshot
+            .sandbox_tier
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
+    lines.push(kv_line(
+        theme,
+        "run",
+        state
+            .active_run_id
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
     if let Some(violation) = snapshot.policy_violation.as_deref() {
         lines.push(kv_line(theme, "policy", clean(violation)));
     }
@@ -713,20 +1124,22 @@ fn cockpit_lines(state: &ShellState, max_cols: usize) -> Vec<Line<'static>> {
             theme.accent_badge_style(),
         )));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(rule, theme.rule_style())));
-    lines.push(Line::from(vec![
-        Span::styled(": ", theme.accent_style().add_modifier(Modifier::BOLD)),
-        Span::styled("start task   ", theme.muted_style()),
-        Span::styled("g r ", theme.accent_style()),
-        Span::styled("Coworkers   ", theme.muted_style()),
-        Span::styled("g v ", theme.accent_style()),
-        Span::styled("Vault   ", theme.muted_style()),
-        Span::styled("g c ", theme.accent_style()),
-        Span::styled("Code   ", theme.muted_style()),
-        Span::styled("r ", theme.accent_style()),
-        Span::styled("refresh", theme.muted_style()),
-    ]));
+    if max_rows >= 20 {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(rule, theme.rule_style())));
+        lines.push(Line::from(vec![
+            Span::styled(": ", theme.accent_style().add_modifier(Modifier::BOLD)),
+            Span::styled("start task   ", theme.muted_style()),
+            Span::styled("g r ", theme.accent_style()),
+            Span::styled("Coworkers   ", theme.muted_style()),
+            Span::styled("g v ", theme.accent_style()),
+            Span::styled("Vault   ", theme.muted_style()),
+            Span::styled("g c ", theme.accent_style()),
+            Span::styled("Code   ", theme.muted_style()),
+            Span::styled("r ", theme.accent_style()),
+            Span::styled("refresh", theme.muted_style()),
+        ]));
+    }
     lines
 }
 
@@ -1049,7 +1462,7 @@ fn view_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<
     let g = &state.glyphs;
     let tick = state.tick;
     match state.active_view {
-        ViewId::Cockpit => cockpit_lines(state, max_cols),
+        ViewId::Cockpit => cockpit_lines(state, max_cols, max_item_rows),
         ViewId::Ring => ring_lines(state, max_item_rows, max_cols),
         ViewId::Approvals => approvals_lines(state),
         ViewId::Models => ops::render_models_lines(&state.views.ops, t, g, max_item_rows, max_cols, f, tick),
@@ -1071,6 +1484,136 @@ fn view_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<
     }
 }
 
+fn render_composer_box(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
+    let g = &state.glyphs;
+    let theme = &state.theme;
+    let focused = state.focus == FocusPane::Composer;
+    let border_style = if focused {
+        theme.accent_style()
+    } else {
+        theme.rule_style()
+    };
+
+    if area.height < 3 {
+        let prompt = format!(":{}_", clean(&state.composer));
+        frame.render_widget(
+            Paragraph::new(prompt)
+                .style(if focused { theme.accent_style() } else { theme.muted_style() })
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+
+    let w = area.width as usize;
+    let inner_w = w.saturating_sub(4);
+
+    // Top border with subtle mode & hint label
+    let title = if focused {
+        if state.dry_run {
+            " Composer [dry-run] · Enter run · Esc back "
+        } else {
+            " Composer · Enter run · Esc back "
+        }
+    } else if state.dry_run {
+        " Prompt [dry-run] · : to focus "
+    } else {
+        " Prompt · : to focus "
+    };
+    let title_clean = if g.unicode {
+        title.to_owned()
+    } else {
+        title.replace('·', "|")
+    };
+    let title_clipped = clip_width(&title_clean, w.saturating_sub(4));
+    let title_w = UnicodeWidthStr::width(title_clipped.as_str());
+    let fill_after = w.saturating_sub(3 + title_w);
+    let top_line = Line::from(vec![
+        Span::styled(format!("{}{}", g.round_tl(), g.h_rule), border_style),
+        Span::styled(
+            title_clipped,
+            if focused {
+                theme.accent_style().add_modifier(Modifier::BOLD)
+            } else {
+                theme.muted_style()
+            },
+        ),
+        Span::styled(
+            format!("{}{}", g.h_rule.repeat(fill_after), g.round_tr()),
+            border_style,
+        ),
+    ]);
+
+    // Middle input row
+    let prompt_icon = g.prompt_glyph();
+    let body_spans = if state.composer.is_empty() && !focused {
+        vec![
+            Span::styled(format!("{} ", g.v_rule), border_style),
+            Span::styled(format!("{prompt_icon} "), theme.muted_style()),
+            Span::styled(
+                pad_to_width(
+                    "Ask Coworkers, /ring <task>, or Ctrl+K for commands",
+                    inner_w.saturating_sub(2),
+                ),
+                theme.muted_style(),
+            ),
+            Span::styled(format!(" {}", g.v_rule), border_style),
+        ]
+    } else {
+        let display = format!("{}_", clean(&state.composer));
+        let budget = inner_w.saturating_sub(2);
+        // Keep the tail visible if text exceeds the box width.
+        let clipped = if UnicodeWidthStr::width(display.as_str()) > budget {
+            let mut rev = String::new();
+            let mut used = 0usize;
+            for ch in display.chars().rev() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + cw > budget {
+                    break;
+                }
+                rev.push(ch);
+                used += cw;
+            }
+            let tail: String = rev.chars().rev().collect();
+            pad_to_width(&tail, budget)
+        } else {
+            pad_to_width(&display, budget)
+        };
+        vec![
+            Span::styled(format!("{} ", g.v_rule), border_style),
+            Span::styled(
+                format!("{prompt_icon} "),
+                if focused {
+                    theme.accent_style().add_modifier(Modifier::BOLD)
+                } else {
+                    theme.secondary_style()
+                },
+            ),
+            Span::styled(clipped, theme.base_style()),
+            Span::styled(format!(" {}", g.v_rule), border_style),
+        ]
+    };
+
+    // Bottom border
+    let bot_line = Line::from(Span::styled(
+        format!(
+            "{}{}{}",
+            g.round_bl(),
+            g.h_rule.repeat(w.saturating_sub(2)),
+            g.round_br()
+        ),
+        border_style,
+    ));
+
+    frame.render_widget(
+        Paragraph::new(vec![top_line, Line::from(body_spans), bot_line]).style(theme.base_style()),
+        area,
+    );
+}
+
 fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1085,8 +1628,13 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
         height: area.height.saturating_sub(pad_y),
     };
     let area = padded;
-    let show_composer = state.focus == FocusPane::Composer || !state.composer.is_empty();
-    let (content_area, composer_area) = if show_composer && area.height >= 2 {
+    let always_box = area.height >= 22 && area.width >= 36;
+    let show_compact_composer =
+        !always_box && (state.focus == FocusPane::Composer || !state.composer.is_empty());
+    let (content_area, composer_area) = if always_box {
+        let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas::<2>(area);
+        (rows[0], Some(rows[1]))
+    } else if show_compact_composer && area.height >= 2 {
         let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas::<2>(area);
         (rows[0], Some(rows[1]))
     } else {
@@ -1140,13 +1688,7 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     render_lines(frame, content_area, lines, theme.base_style());
 
     if let Some(composer_rect) = composer_area {
-        let text = format!(":{}_", clean(&state.composer));
-        frame.render_widget(
-            Paragraph::new(text)
-                .style(theme.accent_style())
-                .wrap(Wrap { trim: false }),
-            composer_rect,
-        );
+        render_composer_box(frame, state, composer_rect);
     }
 }
 

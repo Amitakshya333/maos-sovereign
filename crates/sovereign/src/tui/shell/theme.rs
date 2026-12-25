@@ -181,6 +181,50 @@ impl GlyphSet {
             self.spinner[tick % self.spinner.len()]
         }
     }
+
+    pub const fn diamond(&self) -> &'static str {
+        if self.unicode { "◆" } else { "*" }
+    }
+
+    pub const fn mid_dot(&self) -> &'static str {
+        if self.unicode { " · " } else { " | " }
+    }
+
+    pub const fn round_tl(&self) -> &'static str {
+        if self.unicode { "╭" } else { "+" }
+    }
+
+    pub const fn round_tr(&self) -> &'static str {
+        if self.unicode { "╮" } else { "+" }
+    }
+
+    pub const fn round_bl(&self) -> &'static str {
+        if self.unicode { "╰" } else { "+" }
+    }
+
+    pub const fn round_br(&self) -> &'static str {
+        if self.unicode { "╯" } else { "+" }
+    }
+
+    pub const fn prompt_glyph(&self) -> &'static str {
+        if self.unicode { "›" } else { ">" }
+    }
+
+    pub const fn active_bar(&self) -> &'static str {
+        if self.unicode { "▌" } else { ">" }
+    }
+
+    pub const fn status_dot(&self) -> &'static str {
+        if self.unicode { "●" } else { "*" }
+    }
+
+    pub const fn gauge_fill(&self) -> &'static str {
+        if self.unicode { "█" } else { "#" }
+    }
+
+    pub const fn gauge_empty(&self) -> &'static str {
+        if self.unicode { "░" } else { "." }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +503,19 @@ impl Theme {
         }
         Style::default()
             .fg(self.accent_text)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn keycap_style(&self) -> Style {
+        if self.color_mode == ColorMode::NoColor {
+            return Style::default()
+                .fg(Color::Reset)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::REVERSED);
+        }
+        Style::default()
+            .fg(self.text)
+            .bg(self.raised)
             .add_modifier(Modifier::BOLD)
     }
 }
