@@ -954,3 +954,42 @@ fn shell_options_carry_bot_and_safe_auto_approve() {
     assert_eq!(state.bot.as_deref(), Some("analyst"));
     assert!(state.auto_approve_safe);
 }
+
+#[test]
+fn wt_session_enables_truecolor_unless_disabled() {
+    assert_eq!(
+        ColorMode::detect_from_env_with_wt(false, None, None, None, Some("guid-123")),
+        ColorMode::TrueColor
+    );
+    assert_eq!(
+        ColorMode::detect_from_env_with_wt(false, Some(""), None, None, Some("guid-123")),
+        ColorMode::TrueColor
+    );
+    assert_eq!(
+        ColorMode::detect_from_env_with_wt(false, Some("1"), None, None, Some("guid-123")),
+        ColorMode::NoColor
+    );
+    assert_eq!(
+        ColorMode::detect_from_env_with_wt(true, None, None, None, Some("guid-123")),
+        ColorMode::NoColor
+    );
+    assert_eq!(
+        ColorMode::detect_from_env_with_wt(false, None, None, Some("dumb"), Some("guid-123")),
+        ColorMode::NoColor
+    );
+}
+
+#[test]
+fn rail_groups_and_vram_gauge_render_on_tall_terminal() {
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.rail_visible = true;
+    state.inspector_visible = true;
+    let text = render_text(&state, 120, 36);
+    assert!(text.contains("WORK"), "{text}");
+    assert!(text.contains("KNOWLEDGE"), "{text}");
+    assert!(text.contains("SYSTEM"), "{text}");
+    assert!(text.contains("INSPECTOR"), "{text}");
+    assert!(text.contains("█"), "expected VRAM gauge fill:\n{text}");
+    assert!(text.contains("RUNTIME & GPU"), "{text}");
+}

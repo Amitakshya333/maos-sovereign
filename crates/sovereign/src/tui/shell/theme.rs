@@ -56,17 +56,40 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// Detect terminal color support honoring `--no-color`, non-empty `NO_COLOR`,
-    /// `COLORTERM`, and `TERM`.
+    /// `COLORTERM`, `WT_SESSION` (Windows Terminal 24-bit TrueColor), and `TERM`.
     pub fn detect(no_color_flag: bool) -> Self {
         let no_color_env = std::env::var("NO_COLOR").ok();
         let colorterm = std::env::var("COLORTERM").ok();
         let term = std::env::var("TERM").ok();
-        Self::detect_from_env(
+        let wt_session = std::env::var("WT_SESSION").ok();
+        Self::detect_from_env_with_wt(
             no_color_flag,
             no_color_env.as_deref(),
             colorterm.as_deref(),
             term.as_deref(),
+            wt_session.as_deref(),
         )
+    }
+
+    pub fn detect_from_env_with_wt(
+        no_color_flag: bool,
+        no_color_env: Option<&str>,
+        colorterm: Option<&str>,
+        term: Option<&str>,
+        wt_session: Option<&str>,
+    ) -> Self {
+        // Per https://no-color.org/: NO_COLOR disables color only when present and non-empty.
+        if no_color_flag || no_color_env.is_some_and(|v| !v.is_empty()) {
+            return Self::NoColor;
+        }
+        let term_lc = term.unwrap_or("").trim().to_ascii_lowercase();
+        if term_lc == "dumb" {
+            return Self::NoColor;
+        }
+        if wt_session.is_some_and(|v| !v.is_empty()) {
+            return Self::TrueColor;
+        }
+        Self::detect_from_env(no_color_flag, no_color_env, colorterm, term)
     }
 
     pub fn detect_from_env(

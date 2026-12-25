@@ -231,6 +231,41 @@ fn net_decision_glyph_style(
     }
 }
 
+fn vram_gauge_spans(
+    theme: &Theme,
+    glyphs: &GlyphSet,
+    used_mb: u64,
+    total_mb: u64,
+) -> Option<Line<'static>> {
+    if total_mb == 0 {
+        return None;
+    }
+    let width = 18usize;
+    let ratio = (used_mb as f64 / total_mb as f64).clamp(0.0, 1.0);
+    let filled = (ratio * width as f64).round() as usize;
+    let pct = ((used_mb.saturating_mul(100)) / total_mb).min(100);
+    let (fill_ch, empty_ch) = if glyphs.unicode {
+        ("█", "░")
+    } else {
+        ("#", ".")
+    };
+    let bar_style = if pct >= 92 {
+        theme.danger_style()
+    } else if pct >= 80 {
+        theme.warning_style()
+    } else {
+        theme.accent_style()
+    };
+    Some(Line::from(vec![
+        Span::styled(fill_ch.repeat(filled), bar_style),
+        Span::styled(
+            empty_ch.repeat(width.saturating_sub(filled)),
+            theme.muted_style(),
+        ),
+        Span::styled(format!("  {pct}%"), theme.secondary_style()),
+    ]))
+}
+
 pub fn render_models_lines(
     data: &OpsViewData,
     theme: &Theme,
@@ -261,6 +296,9 @@ pub fn render_models_lines(
     }
 
     let mut lines = vec![Line::from(header_spans), rule_line(theme, glyphs, max_cols)];
+    if let Some(gauge) = vram_gauge_spans(theme, glyphs, data.vram_used_mb, data.vram_total_mb) {
+        lines.push(gauge);
+    }
     append_status_banners(&mut lines, data, theme, glyphs, &needle, tick);
 
     if data.models.is_empty() {

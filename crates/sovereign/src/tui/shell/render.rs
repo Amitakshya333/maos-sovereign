@@ -11,14 +11,14 @@ use super::state::{ConnectionState, FocusPane, ShellState, StatusSnapshot, ViewI
 use super::theme::Theme;
 use crate::cli_output::{sanitize_multiline_text, sanitize_terminal_text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-const RAIL_WIDTH: u16 = 18;
-const INSPECTOR_WIDTH: u16 = 36;
+const RAIL_WIDTH: u16 = 20;
+const INSPECTOR_WIDTH: u16 = 38;
 
 fn clean(raw: &str) -> String {
     sanitize_terminal_text(raw)
@@ -212,16 +212,98 @@ fn render_status_bar(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let text = build_status_bar_text(state, area.width as usize);
-    let style = if danger_segment(state).is_some() {
+    let bar_bg = if danger_segment(state).is_some() {
         state.theme.danger_style()
     } else {
-        state.theme.secondary_style()
+        state.theme.surface_style()
     };
-    frame.render_widget(
-        Paragraph::new(text).style(style).wrap(Wrap { trim: false }),
-        area,
+    frame.buffer_mut().set_style(area, bar_bg);
+    let inner_w = (area.width as usize).saturating_sub(2);
+    let text = build_status_bar_text(state, inner_w);
+    let dot_style = if danger_segment(state).is_some() {
+        state.theme.danger_style().add_modifier(Modifier::BOLD)
+    } else if matches!(state.connection, ConnectionState::Connected) {
+        state.theme.success_style()
+    } else {
+        state.theme.warning_style()
+    };
+    let dot = if state.glyphs.unicode { "● " } else { "* " };
+    let text_style = if danger_segment(state).is_some() {
+        state.theme.danger_style().add_modifier(Modifier::BOLD)
+    } else {
+        state.theme.surface_style().fg(state.theme.text_2)
+    };
+    let line = Line::from(vec![
+        Span::styled(format!(" {dot}"), dot_style),
+        Span::styled(text, text_style),
+    ]);
+    let right_hints = "Ctrl+K Palette  F2 Inspector  F3 Rail  ? Help";
+    let used = 1 + 2 + UnicodeWidthStr::width(build_status_bar_text(state, inner_w).as_str());
+    let hints_w = UnicodeWidthStr::width(right_hints);
+    if (area.width as usize) > used + hints_w + 4 {
+        let pad = (area.width as usize).saturating_sub(used + hints_w + 1);
+        let full = Line::from(vec![
+            Span::styled(format!(" {dot}"), dot_style),
+            Span::styled(build_status_bar_text(state, inner_w), text_style),
+            Span::styled(" ".repeat(pad), bar_bg),
+            Span::styled(right_hints.to_owned(), state.theme.surface_style().fg(state.theme.muted)),
+        ]);
+        frame.render_widget(Paragraph::new(full).style(bar_bg), area);
+    } else {
+        frame.render_widget(Paragraph::new(line).style(bar_bg), area);
+    }
+}
+
+fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let bg = state.theme.surface_style();
+    frame.buffer_mut().set_style(area, bg);
+    let accent_bar = if state.glyphs.unicode { "▌" } else { "|" };
+    let sep = if state.glyphs.unicode { " › " } else { " / " };
+    let mut left_spans = vec![
+        Span::styled(format!(" {accent_bar} "), state.theme.surface_style().fg(state.theme.accent_text).add_modifier(Modifier::BOLD)),
+        Span::styled("MAOS Sovereign", state.theme.surface_style().fg(state.theme.text).add_modifier(Modifier::BOLD)),
+        Span::styled(sep.to_owned(), state.theme.surface_style().fg(state.theme.muted)),
+        Span::styled(clean(state.active_view.label()), state.theme.surface_style().fg(state.theme.accent_text).add_modifier(Modifier::BOLD)),
+    ];
+    if state.dry_run {
+        left_spans.push(Span::styled("  [dry-run]", state.theme.surface_style().fg(state.theme.warning).add_modifier(Modifier::BOLD)));
+    }
+    let focus_tag = match state.focus {
+        FocusPane::Main => None,
+        FocusPane::Rail => Some("  [Rail]"),
+        FocusPane::Inspector => Some("  [Inspector]"),
+        FocusPane::Composer => Some("  [Composer]"),
+    };
+    if let Some(tag) = focus_tag {
+        left_spans.push(Span::styled(
+            tag,
+            state.theme.surface_style().fg(state.theme.muted),
+        ));
+    }
+    let right = format!(
+        "{}  {}  {} ",
+        connection_text(state),
+        if is_violation_net(&state.status) { "VIOLATION".to_owned() } else { clean(&state.status.net_label) },
+        vram_label(&state.status).unwrap_or_default()
     );
+    let left_w: usize = left_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+    let right_w = UnicodeWidthStr::width(right.as_str());
+    let right_style = if is_violation_net(&state.status) || state.status.audit_tampered {
+        state.theme.danger_style().add_modifier(Modifier::BOLD)
+    } else if matches!(state.connection, ConnectionState::Connected) {
+        state.theme.surface_style().fg(state.theme.success)
+    } else {
+        state.theme.surface_style().fg(state.theme.warning)
+    };
+    if (area.width as usize) > left_w + right_w + 2 {
+        let pad = (area.width as usize).saturating_sub(left_w + right_w);
+        left_spans.push(Span::styled(" ".repeat(pad), bg));
+        left_spans.push(Span::styled(right, right_style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(left_spans)).style(bg), area);
 }
 
 fn render_too_small(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
@@ -275,61 +357,145 @@ fn clip_width(text: &str, max_cols: usize) -> String {
     out
 }
 
+fn rail_row_line(
+    state: &ShellState,
+    view: ViewId,
+    pending: usize,
+    max_cols: usize,
+    bar: &str,
+) -> Line<'static> {
+    let theme = &state.theme;
+    let active = view == state.active_view;
+    let row_style = if active {
+        theme.raised_style().add_modifier(Modifier::BOLD)
+    } else {
+        theme.frame_style().fg(theme.text_2)
+    };
+    let marker = if active { bar } else { " " };
+    let marker_style = if active {
+        theme.raised_style().fg(theme.accent_text).add_modifier(Modifier::BOLD)
+    } else {
+        row_style
+    };
+    if view == ViewId::Approvals && pending > 0 {
+        let badge = format!("{}{pending} ", state.glyphs.badge);
+        let badge_w = UnicodeWidthStr::width(badge.as_str());
+        let prefix_budget = max_cols.saturating_sub(badge_w + 4);
+        let label = clip_width(&clean(view.label()), prefix_budget);
+        let prefix = format!(" {label}");
+        let pad = max_cols.saturating_sub(2 + UnicodeWidthStr::width(prefix.as_str()) + badge_w);
+        Line::from(vec![
+            Span::styled(format!("{marker} "), marker_style),
+            Span::styled(format!("{prefix}{}", " ".repeat(pad)), row_style),
+            Span::styled(badge, theme.accent_badge_style()),
+        ])
+    } else {
+        let chord = format!("{}  ", view.g_chord());
+        let chord_w = UnicodeWidthStr::width(chord.as_str());
+        let label_budget = max_cols.saturating_sub(chord_w + 4);
+        let label = clip_width(&clean(view.label()), label_budget);
+        let prefix = format!(" {label}");
+        let pad = max_cols.saturating_sub(2 + UnicodeWidthStr::width(prefix.as_str()) + chord_w);
+        let chord_style = if active {
+            theme.raised_style().fg(theme.accent_text)
+        } else {
+            theme.frame_style().fg(theme.muted)
+        };
+        Line::from(vec![
+            Span::styled(format!("{marker} "), marker_style),
+            Span::styled(format!("{prefix}{}", " ".repeat(pad)), row_style),
+            Span::styled(chord, chord_style),
+        ])
+    }
+}
+
 fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
     let theme = &state.theme;
-    let mut lines = vec![Line::from(Span::styled(
-        "Views".to_owned(),
-        theme.accent_style(),
-    ))];
     let (pending, _) = pending_counts(state);
     let max_cols = RAIL_WIDTH as usize;
-    for view in ViewId::RAIL_ORDER.iter().copied() {
-        let marker = if view == state.active_view {
-            state.glyphs.active.to_string()
-        } else {
-            " ".to_owned()
-        };
-        let style = if view == state.active_view {
-            theme.focus_style()
-        } else {
-            theme.secondary_style()
-        };
-        if view == ViewId::Approvals && pending > 0 {
-            let badge = format!(" {}{pending}", state.glyphs.badge);
-            let badge_w = UnicodeWidthStr::width(badge.as_str());
-            let prefix_budget = max_cols.saturating_sub(badge_w + 2);
-            let label = clip_width(&clean(view.label()), prefix_budget);
-            let prefix = format!("{marker} {label}");
-            let pad = max_cols.saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + badge_w);
-            lines.push(Line::from(vec![
-                Span::styled(format!("{prefix}{}", " ".repeat(pad)), style),
-                Span::styled(badge, theme.accent_badge_style()),
-            ]));
-        } else {
-            let chord = format!(" {}", view.g_chord());
-            let chord_w = UnicodeWidthStr::width(chord.as_str());
-            let label_budget = max_cols.saturating_sub(chord_w + 2);
-            let label = clip_width(&clean(view.label()), label_budget);
-            let prefix = format!("{marker} {label}");
-            let pad = max_cols.saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + chord_w);
+    let bar = if state.glyphs.unicode { "▌" } else { ">" };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if height >= 28 {
+        let groups: &[(&str, &[ViewId])] = &[
+            (
+                "  WORK",
+                &[
+                    ViewId::Cockpit,
+                    ViewId::Ring,
+                    ViewId::Approvals,
+                    ViewId::Chat,
+                    ViewId::Code,
+                    ViewId::Inbox,
+                    ViewId::Mail,
+                    ViewId::Routines,
+                ],
+            ),
+            (
+                "  KNOWLEDGE",
+                &[
+                    ViewId::Vault,
+                    ViewId::Library,
+                    ViewId::Evidence,
+                    ViewId::Knowledge,
+                    ViewId::Artifacts,
+                    ViewId::Contacts,
+                    ViewId::Memory,
+                ],
+            ),
+            (
+                "  SYSTEM",
+                &[
+                    ViewId::Models,
+                    ViewId::Monitor,
+                    ViewId::Activity,
+                    ViewId::Settings,
+                ],
+            ),
+        ];
+        for (gi, (heading, views)) in groups.iter().enumerate() {
+            if gi > 0 {
+                lines.push(Line::from(""));
+            }
             lines.push(Line::from(Span::styled(
-                format!("{prefix}{}{chord}", " ".repeat(pad)),
-                style,
+                (*heading).to_owned(),
+                theme.frame_style().fg(theme.muted).add_modifier(Modifier::BOLD),
             )));
+            for &view in *views {
+                lines.push(rail_row_line(state, view, pending, max_cols, bar));
+            }
         }
-    }
-    if height >= 22 {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Ctrl+K all views".to_owned(),
-            theme.muted_style(),
+            "  Ctrl+K all views".to_owned(),
+            theme.frame_style().fg(theme.muted),
         )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Views".to_owned(),
+            theme.frame_style().fg(theme.muted).add_modifier(Modifier::BOLD),
+        )));
+        for view in ViewId::RAIL_ORDER.iter().copied() {
+            lines.push(rail_row_line(state, view, pending, max_cols, bar));
+        }
+        if height >= 23 {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Ctrl+K all views".to_owned(),
+                theme.frame_style().fg(theme.muted),
+            )));
+        }
     }
     lines
 }
 
 fn render_rail(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
-    render_lines(frame, area, rail_lines(state, area.height), state.theme.base_style());
+    frame.buffer_mut().set_style(area, state.theme.frame_style());
+    let inner = if area.height > 1 {
+        Rect { y: area.y + 1, height: area.height - 1, ..area }
+    } else {
+        area
+    };
+    render_lines(frame, inner, rail_lines(state, inner.height), state.theme.frame_style());
 }
 
 fn audit_label(snapshot: &StatusSnapshot) -> String {
@@ -376,7 +542,37 @@ fn snapshot_kv_lines(state: &ShellState) -> Vec<Line<'static>> {
     lines
 }
 
-fn cockpit_lines(state: &ShellState) -> Vec<Line<'static>> {
+fn vram_gauge_line(state: &ShellState) -> Line<'static> {
+    let theme = &state.theme;
+    let label = vram_label(&state.status).unwrap_or_else(|| "-".to_owned());
+    let (filled, total) = match (state.status.vram_used_mb, state.status.vram_total_mb) {
+        (Some(used), Some(cap)) if cap > 0 => {
+            let ratio = (used as f64 / cap as f64).clamp(0.0, 1.0);
+            ((ratio * 18.0).round() as usize, 18usize)
+        }
+        _ => (0, 18),
+    };
+    let (fill_ch, empty_ch) = if state.glyphs.unicode { ("█", "░") } else { ("#", ".") };
+    let ratio_pct = match (state.status.vram_used_mb, state.status.vram_total_mb) {
+        (Some(u), Some(c)) if c > 0 => (u * 100) / c,
+        _ => 0,
+    };
+    let bar_style = if ratio_pct >= 92 {
+        theme.danger_style()
+    } else if ratio_pct >= 80 {
+        theme.warning_style()
+    } else {
+        theme.accent_style()
+    };
+    Line::from(vec![
+        Span::styled(format!("{:<14}", "VRAM"), theme.secondary_style()),
+        Span::styled(fill_ch.repeat(filled), bar_style),
+        Span::styled(empty_ch.repeat(total.saturating_sub(filled)), theme.muted_style()),
+        Span::styled(format!("  {label}"), theme.base_style()),
+    ])
+}
+
+fn cockpit_lines(state: &ShellState, max_cols: usize) -> Vec<Line<'static>> {
     let theme = &state.theme;
     let snapshot = &state.status;
     let (pending, strict) = pending_counts(state);
@@ -392,17 +588,69 @@ fn cockpit_lines(state: &ShellState) -> Vec<Line<'static>> {
                 "loopback".to_owned()
             }
         });
+    let rule = state.glyphs.h_rule.to_string().repeat(max_cols.clamp(24, 76));
+    let dot = if state.glyphs.unicode { "●" } else { "*" };
+    let hero_style = if matches!(state.connection, ConnectionState::Connected) {
+        theme.success_style().add_modifier(Modifier::BOLD)
+    } else {
+        theme.warning_style().add_modifier(Modifier::BOLD)
+    };
+    let audit_style = if snapshot.audit_tampered {
+        theme.danger_style().add_modifier(Modifier::BOLD)
+    } else if snapshot.audit_ok {
+        theme.success_style()
+    } else {
+        theme.muted_style()
+    };
     let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{dot} {}", connection_text(state)), hero_style),
+            Span::styled("   |   ", theme.muted_style()),
+            Span::styled(clean(&snapshot.net_label), theme.accent_style()),
+            Span::styled("   |   ", theme.muted_style()),
+            Span::styled(audit_label(snapshot), audit_style),
+            Span::styled("   |   ", theme.muted_style()),
+            Span::styled(
+                format!("{pending} pending ({strict} strict)"),
+                if strict > 0 { theme.warning_style() } else { theme.secondary_style() },
+            ),
+        ]),
+        Line::from(Span::styled(rule.clone(), theme.rule_style())),
+        Line::from(Span::styled(
+            "RUNTIME & GPU".to_owned(),
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        )),
         kv_line(theme, "connection", connection_text(state)),
         kv_line(
             theme,
-            "instance_id",
+            "model",
             snapshot
-                .instance_id
+                .model_resident
                 .as_deref()
                 .map(clean)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "-".to_owned()),
+        ),
+        vram_gauge_line(state),
+        kv_line(
+            theme,
+            "GPU queue",
+            snapshot
+                .gpu_queue_depth
+                .map(|q| q.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        Line::from(""),
+        Line::from(Span::styled(
+            "SECURITY & ENVIRONMENT".to_owned(),
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        )),
+        kv_line(theme, "audit", audit_label(snapshot)),
+        kv_line(theme, "net", clean(&snapshot.net_label)),
+        kv_line(
+            theme,
+            "approvals",
+            format!("{pending} pending ({strict} strict)"),
         ),
         kv_line(theme, "mode", mode),
         kv_line(
@@ -417,33 +665,13 @@ fn cockpit_lines(state: &ShellState) -> Vec<Line<'static>> {
         ),
         kv_line(
             theme,
-            "model",
+            "instance_id",
             snapshot
-                .model_resident
+                .instance_id
                 .as_deref()
                 .map(clean)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(
-            theme,
-            "VRAM",
-            vram_label(snapshot).unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(
-            theme,
-            "GPU queue",
-            snapshot
-                .gpu_queue_depth
-                .map(|q| q.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        kv_line(theme, "audit", audit_label(snapshot)),
-        kv_line(theme, "net", clean(&snapshot.net_label)),
-        kv_line(
-            theme,
-            "approvals",
-            format!("{pending} pending ({strict} strict)"),
         ),
         kv_line(
             theme,
@@ -485,6 +713,20 @@ fn cockpit_lines(state: &ShellState) -> Vec<Line<'static>> {
             theme.accent_badge_style(),
         )));
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(rule, theme.rule_style())));
+    lines.push(Line::from(vec![
+        Span::styled(": ", theme.accent_style().add_modifier(Modifier::BOLD)),
+        Span::styled("start task   ", theme.muted_style()),
+        Span::styled("g r ", theme.accent_style()),
+        Span::styled("Coworkers   ", theme.muted_style()),
+        Span::styled("g v ", theme.accent_style()),
+        Span::styled("Vault   ", theme.muted_style()),
+        Span::styled("g c ", theme.accent_style()),
+        Span::styled("Code   ", theme.muted_style()),
+        Span::styled("r ", theme.accent_style()),
+        Span::styled("refresh", theme.muted_style()),
+    ]));
     lines
 }
 
@@ -807,7 +1049,7 @@ fn view_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<
     let g = &state.glyphs;
     let tick = state.tick;
     match state.active_view {
-        ViewId::Cockpit => cockpit_lines(state),
+        ViewId::Cockpit => cockpit_lines(state, max_cols),
         ViewId::Ring => ring_lines(state, max_item_rows, max_cols),
         ViewId::Approvals => approvals_lines(state),
         ViewId::Models => ops::render_models_lines(&state.views.ops, t, g, max_item_rows, max_cols, f, tick),
@@ -833,6 +1075,16 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    frame.buffer_mut().set_style(area, state.theme.base_style());
+    let pad_x: u16 = if area.width >= 20 { 2 } else { 0 };
+    let pad_y: u16 = if area.height >= 8 { 1 } else { 0 };
+    let padded = Rect {
+        x: area.x.saturating_add(pad_x),
+        y: area.y.saturating_add(pad_y),
+        width: area.width.saturating_sub(pad_x * 2),
+        height: area.height.saturating_sub(pad_y),
+    };
+    let area = padded;
     let show_composer = state.focus == FocusPane::Composer || !state.composer.is_empty();
     let (content_area, composer_area) = if show_composer && area.height >= 2 {
         let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas::<2>(area);
@@ -842,15 +1094,7 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     };
 
     let theme = &state.theme;
-    let title_style = if state.focus == FocusPane::Main {
-        theme.focus_style()
-    } else {
-        theme.accent_style()
-    };
-    let mut title_spans = vec![Span::styled(
-        format!("{} ", clean(state.active_view.label())),
-        title_style,
-    )];
+    let mut title_spans: Vec<Span<'static>> = Vec::new();
     match &state.connection {
         ConnectionState::Stale { age_secs } => title_spans.push(Span::styled(
             format!("stale {age_secs}s "),
@@ -875,7 +1119,10 @@ fn render_main(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
         ));
     }
 
-    let mut lines: Vec<Line<'static>> = vec![Line::from(title_spans)];
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !title_spans.is_empty() {
+        lines.push(Line::from(title_spans));
+    }
     if let Some((banner, is_error)) = banner_text(state) {
         if !banner.trim().is_empty() {
             let style = if is_error {
@@ -962,17 +1209,30 @@ fn render_inspector(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     frame
         .buffer_mut()
         .set_style(area, state.theme.surface_style());
+    let pad_x: u16 = if area.width >= 12 { 1 } else { 0 };
+    let pad_y: u16 = if area.height >= 6 { 1 } else { 0 };
+    let inner = Rect {
+        x: area.x.saturating_add(pad_x),
+        y: area.y.saturating_add(pad_y),
+        width: area.width.saturating_sub(pad_x * 2),
+        height: area.height.saturating_sub(pad_y),
+    };
     let title_style = if state.focus == FocusPane::Inspector {
         state.theme.focus_style()
     } else {
-        state.theme.accent_style()
+        state.theme.accent_style().add_modifier(Modifier::BOLD)
     };
-    let mut lines = vec![Line::from(Span::styled(
-        "Inspector ".to_owned(),
-        title_style,
-    ))];
+    let rule = state
+        .glyphs
+        .h_rule
+        .to_string()
+        .repeat((inner.width as usize).min(36));
+    let mut lines = vec![
+        Line::from(Span::styled("INSPECTOR".to_owned(), title_style)),
+        Line::from(Span::styled(rule, state.theme.rule_style())),
+    ];
     lines.extend(inspector_lines(state));
-    render_lines(frame, area, lines, state.theme.surface_style());
+    render_lines(frame, inner, lines, state.theme.surface_style());
 }
 
 fn render_wide_or_standard(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
@@ -1022,14 +1282,15 @@ fn render_compact(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
         return;
     }
     let breadcrumb_area = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
+    let sep = if state.glyphs.unicode { " › " } else { " / " };
     let breadcrumb = format!(
-        "Views > {}  (Ctrl+K / g {})",
+        " Views{sep}{}  (Ctrl+K / g {})",
         clean(state.active_view.label()),
         state.active_view.g_chord()
     );
     frame.render_widget(
         Paragraph::new(clean(&breadcrumb))
-            .style(state.theme.secondary_style())
+            .style(state.theme.frame_style().fg(state.theme.muted))
             .wrap(Wrap { trim: false }),
         breadcrumb_area,
     );
@@ -1232,12 +1493,16 @@ pub fn render_shell(frame: &mut Frame<'_>, state: &ShellState) {
         render_too_small(frame, state, area);
         return;
     }
-    let [body_area, rule_area, status_area] = Layout::vertical([
+    let [top_area, top_rule, body_area, rule_area, status_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .areas::<3>(area);
+    .areas::<5>(area);
+    render_top_chrome(frame, state, top_area);
+    draw_h_rule(frame, top_rule, state);
     render_body(frame, state, body_area);
     draw_h_rule(frame, rule_area, state);
     render_status_bar(frame, state, status_area);
