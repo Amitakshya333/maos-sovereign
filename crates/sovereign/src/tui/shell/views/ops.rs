@@ -636,10 +636,11 @@ pub fn render_settings_lines(
     let matches: Vec<(usize, &(&str, String, &str))> = rows
         .iter()
         .enumerate()
-        .filter(|(_, (k, v, _))| {
+        .filter(|(_, (k, v, scope))| {
             needle.is_empty()
                 || k.to_ascii_lowercase().contains(&needle)
                 || v.to_ascii_lowercase().contains(&needle)
+                || scope.to_ascii_lowercase().contains(&needle)
         })
         .collect();
 

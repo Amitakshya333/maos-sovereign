@@ -217,31 +217,78 @@ fn render_kpi_cards(
     lines
 }
 
-fn section_header_line(state: &ShellState, title: &str, meta: &[&str]) -> Line<'static> {
+fn section_header_line(
+    state: &ShellState,
+    title: &str,
+    meta: &[&str],
+    max_cols: usize,
+) -> Line<'static> {
     let g = &state.glyphs;
     let theme = &state.theme;
+    let diamond = format!("{} ", g.diamond());
+    let title_clean = clip_width(
+        &clean(title),
+        max_cols.saturating_sub(UnicodeWidthStr::width(diamond.as_str())),
+    );
+    let mut used =
+        UnicodeWidthStr::width(diamond.as_str()) + UnicodeWidthStr::width(title_clean.as_str());
     let mut spans = vec![
+        Span::styled(diamond, theme.accent_style().add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("{} ", g.diamond()),
-            theme.accent_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            title.to_owned(),
+            title_clean,
             theme.accent_style().add_modifier(Modifier::BOLD),
         ),
     ];
+    let sep = g.mid_dot();
+    let sep_w = UnicodeWidthStr::width(sep);
     for item in meta {
         let cleaned = clean(item);
-        if !cleaned.trim().is_empty() {
-            spans.push(Span::styled(g.mid_dot().to_owned(), theme.muted_style()));
-            spans.push(Span::styled(cleaned, theme.muted_style()));
+        if cleaned.trim().is_empty() {
+            continue;
         }
+        let item_w = UnicodeWidthStr::width(cleaned.as_str());
+        if used + sep_w + item_w > max_cols {
+            break;
+        }
+        spans.push(Span::styled(sep.to_owned(), theme.muted_style()));
+        spans.push(Span::styled(cleaned, theme.muted_style()));
+        used += sep_w + item_w;
     }
     Line::from(spans)
 }
 
 fn centered_pad(content_w: usize, max_cols: usize) -> String {
     " ".repeat(max_cols.saturating_sub(content_w) / 2)
+}
+
+fn compact_brand_line(state: &ShellState, max_cols: usize) -> Line<'static> {
+    let g = &state.glyphs;
+    let theme = &state.theme;
+    let subtitle = "SOVEREIGN LOCAL MISSION CONTROL";
+    let brand = format!("{} MAOS SOVEREIGN", g.diamond());
+    let sep = g.mid_dot();
+    let full_w = UnicodeWidthStr::width(brand.as_str())
+        + UnicodeWidthStr::width(sep)
+        + UnicodeWidthStr::width(subtitle);
+    if full_w <= max_cols {
+        let pad = centered_pad(full_w, max_cols);
+        Line::from(vec![
+            Span::raw(pad),
+            Span::styled(brand, theme.accent_style().add_modifier(Modifier::BOLD)),
+            Span::styled(sep.to_owned(), theme.muted_style()),
+            Span::styled(subtitle.to_owned(), theme.muted_style()),
+        ])
+    } else {
+        let short_brand = clip_width(&brand, max_cols);
+        let pad = centered_pad(UnicodeWidthStr::width(short_brand.as_str()), max_cols);
+        Line::from(vec![
+            Span::raw(pad),
+            Span::styled(
+                short_brand,
+                theme.accent_style().add_modifier(Modifier::BOLD),
+            ),
+        ])
+    }
 }
 
 fn wordmark_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Line<'static>> {
@@ -277,19 +324,8 @@ fn wordmark_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<L
             Line::from(Span::styled(accent_rule, theme.rule_style())),
         ]
     } else {
-        let brand = format!("{} MAOS SOVEREIGN", g.diamond());
-        let sep = g.mid_dot();
-        let line_w = UnicodeWidthStr::width(brand.as_str())
-            + UnicodeWidthStr::width(sep)
-            + UnicodeWidthStr::width(subtitle);
-        let pad = centered_pad(line_w, max_cols);
         vec![
-            Line::from(vec![
-                Span::raw(pad),
-                Span::styled(brand, theme.accent_style().add_modifier(Modifier::BOLD)),
-                Span::styled(sep.to_owned(), theme.muted_style()),
-                Span::styled(subtitle.to_owned(), theme.muted_style()),
-            ]),
+            compact_brand_line(state, max_cols),
             Line::from(Span::styled(accent_rule, theme.rule_style())),
         ]
     }
@@ -1138,24 +1174,133 @@ fn vram_gauge_line(state: &ShellState) -> Line<'static> {
     ])
 }
 
+fn clip_kv_line(theme: &Theme, label: &str, value: String, max_cols: usize) -> Line<'static> {
+    let val_budget = max_cols.saturating_sub(14);
+    kv_line(theme, label, clip_width(&value, val_budget))
+}
+
 fn paired_kv_line(
     theme: &Theme,
-    left_label: &str,
-    left_value: String,
-    right_label: &str,
-    right_value: String,
+    left: (&str, String, Style),
+    right: (&str, String, Style),
     col_w: usize,
 ) -> Line<'static> {
     let label_w = 13usize;
     let val_w = col_w.saturating_sub(label_w + 2);
-    let left_val = pad_to_width(&left_value, val_w);
-    let right_val = clip_width(&right_value, val_w);
+    let left_val = pad_to_width(&left.1, val_w);
+    let right_val = clip_width(&right.1, val_w);
     Line::from(vec![
-        Span::styled(format!("{left_label:<label_w$}"), theme.secondary_style()),
-        Span::raw(format!("{left_val}  ")),
-        Span::styled(format!("{right_label:<label_w$}"), theme.secondary_style()),
-        Span::raw(right_val),
+        Span::styled(format!("{:<label_w$}", left.0), theme.secondary_style()),
+        Span::styled(left_val, left.2),
+        Span::raw("  "),
+        Span::styled(format!("{:<label_w$}", right.0), theme.secondary_style()),
+        Span::styled(right_val, right.2),
     ])
+}
+
+fn cockpit_hero_line(
+    state: &ShellState,
+    pending: usize,
+    strict: usize,
+    hero_style: Style,
+    audit_style: Style,
+    max_cols: usize,
+) -> Line<'static> {
+    let theme = &state.theme;
+    let snapshot = &state.status;
+    let dot = state.glyphs.status_dot();
+    let mid = state.glyphs.mid_dot();
+    let mid_w = UnicodeWidthStr::width(mid);
+    let net_clean = clean(&snapshot.net_label);
+    let net_danger = is_violation_net(snapshot);
+    let net_style = if net_danger {
+        theme.danger_style().add_modifier(Modifier::BOLD)
+    } else {
+        theme.accent_style()
+    };
+    let pending_style = if strict > 0 {
+        theme.warning_style()
+    } else {
+        theme.secondary_style()
+    };
+    let pending_label = format!("{pending} pending ({strict} strict)");
+    let audit_text = audit_label(snapshot);
+    let conn_label = format!("{dot} {}", connection_text(state));
+
+    // When danger flags are active, surface them first so they are never clipped or buried.
+    let mut parts: Vec<(String, Style)> = Vec::new();
+    if net_danger {
+        parts.push((net_clean.clone(), net_style));
+    }
+    if snapshot.audit_tampered {
+        parts.push((audit_text.clone(), audit_style));
+    }
+    parts.push((conn_label, hero_style));
+    if !net_danger {
+        parts.push((net_clean, net_style));
+    }
+    if !snapshot.audit_tampered {
+        parts.push((audit_text, audit_style));
+    }
+    parts.push((pending_label, pending_style));
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for (idx, (text, style)) in parts.into_iter().enumerate() {
+        let sep_w = if idx > 0 { mid_w } else { 0 };
+        let tw = UnicodeWidthStr::width(text.as_str());
+        if used + sep_w + tw <= max_cols {
+            if idx > 0 {
+                spans.push(Span::styled(mid.to_owned(), theme.muted_style()));
+                used += sep_w;
+            }
+            spans.push(Span::styled(text, style));
+            used += tw;
+        } else if idx == 0 {
+            spans.push(Span::styled(clip_width(&text, max_cols), style));
+            break;
+        } else {
+            // Skip trailing segment rather than clipping mid-word.
+            break;
+        }
+    }
+    Line::from(spans)
+}
+
+fn cockpit_quick_launch_line(state: &ShellState, max_cols: usize) -> Line<'static> {
+    let theme = &state.theme;
+    let items: &[(&str, &str)] = if max_cols >= 62 {
+        &[
+            (": ", "start task   "),
+            ("g r ", "Coworkers   "),
+            ("g v ", "Vault   "),
+            ("g c ", "Code   "),
+            ("r ", "refresh"),
+        ]
+    } else {
+        &[
+            (": ", "task  "),
+            ("g r ", "Ring  "),
+            ("g v ", "Vault  "),
+            ("g c ", "Code  "),
+            ("r ", "refresh"),
+        ]
+    };
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    for &(key, label) in items {
+        let iw = UnicodeWidthStr::width(key) + UnicodeWidthStr::width(label);
+        if !spans.is_empty() && used + iw > max_cols {
+            break;
+        }
+        spans.push(Span::styled(
+            key.to_owned(),
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(label.to_owned(), theme.muted_style()));
+        used += iw;
+    }
+    Line::from(spans)
 }
 
 fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Line<'static>> {
@@ -1174,8 +1319,7 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
                 "loopback".to_owned()
             }
         });
-    let rule = state.glyphs.h_rule.to_string().repeat(max_cols.clamp(24, 76));
-    let dot = state.glyphs.status_dot();
+    let rule = state.glyphs.h_rule.to_string().repeat(max_cols.clamp(1, 76));
     let hero_style = if matches!(state.connection, ConnectionState::Connected) {
         theme.success_style().add_modifier(Modifier::BOLD)
     } else {
@@ -1187,6 +1331,11 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
         theme.success_style()
     } else {
         theme.muted_style()
+    };
+    let net_style = if is_violation_net(snapshot) {
+        theme.danger_style().add_modifier(Modifier::BOLD)
+    } else {
+        theme.base_style()
     };
     let model_name = snapshot
         .model_resident
@@ -1229,45 +1378,58 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
         .map(clean)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "-".to_owned());
-    let mid = state.glyphs.mid_dot();
+
+    let extra_rows =
+        usize::from(snapshot.policy_violation.is_some()) + usize::from(state.dry_run);
+    let show_footer = max_rows >= 16;
+    let footer_rows = usize::from(show_footer) * 2;
     let compact_vertical = max_rows <= 25;
     let two_col = compact_vertical && max_cols >= 72;
-    let show_kpis = (max_cols >= 82 && max_rows >= 20) || (max_cols >= 50 && max_rows >= 26);
+
+    // Budget header/KPI/spacer rows explicitly so Quick Launch never clips.
+    let (show_brand_line, show_kpis, split_base_url, lush_spacers) = if two_col {
+        // Core: hero(1) + RUNTIME hdr(1) + 3 runtime + SECURITY hdr(1) + 3 paired security = 9.
+        let core = 9usize;
+        let can_kpi_brand_split = 1 + 5 + core + 2 + extra_rows + footer_rows <= max_rows;
+        let can_kpi_split = 5 + core + 2 + extra_rows + footer_rows <= max_rows;
+        let can_kpi_paired = 5 + core + 1 + extra_rows + footer_rows <= max_rows;
+        if can_kpi_brand_split {
+            (true, true, true, false)
+        } else if can_kpi_split {
+            (false, true, true, false)
+        } else if can_kpi_paired {
+            (false, true, false, false)
+        } else {
+            let can_brand = 1 + 1 + core + 1 + extra_rows + footer_rows <= max_rows;
+            let can_split = usize::from(can_brand) + 1 + core + 2 + extra_rows + footer_rows <= max_rows;
+            (can_brand, false, can_split, false)
+        }
+    } else if compact_vertical {
+        // Single-col compact: hero(1) + rule(1) + RUNTIME(1) + 4 + SECURITY(1) + 9 = 17.
+        let can_brand = 1 + 17 + extra_rows + footer_rows <= max_rows;
+        (can_brand, false, true, false)
+    } else {
+        let wm = wordmark_lines(state, max_cols, max_rows).len();
+        let kpis = if max_cols >= 82 { 5 } else { 10 }; // 3-col = 1 card row; 2-col = 2 rows
+        let body = wm + 1 + kpis + 1 + 4 + 1 + 9 + extra_rows + footer_rows;
+        (false, max_cols >= 50, true, body + 2 <= max_rows)
+    };
 
     let mut lines = Vec::new();
-    // Show full/compact wordmark banner on lush viewports; single compact brand row on 120x30.
-    if max_rows >= 25 {
+    // Show full/compact wordmark banner on lush viewports; single compact brand row when it fits.
+    if !compact_vertical {
         lines.extend(wordmark_lines(state, max_cols, max_rows));
-    } else if max_rows >= 18 {
-        let brand = format!("{} MAOS SOVEREIGN", state.glyphs.diamond());
-        let subtitle = "SOVEREIGN LOCAL MISSION CONTROL";
-        let brand_w = UnicodeWidthStr::width(brand.as_str())
-            + UnicodeWidthStr::width(mid)
-            + UnicodeWidthStr::width(subtitle);
-        let pad = centered_pad(brand_w, max_cols);
-        lines.push(Line::from(vec![
-            Span::raw(pad),
-            Span::styled(brand, theme.accent_style().add_modifier(Modifier::BOLD)),
-            Span::styled(mid.to_owned(), theme.muted_style()),
-            Span::styled(subtitle.to_owned(), theme.muted_style()),
-        ]));
+    } else if show_brand_line {
+        lines.push(compact_brand_line(state, max_cols));
     }
-    lines.push(Line::from(vec![
-        Span::styled(format!("{dot} {}", connection_text(state)), hero_style),
-        Span::styled(mid.to_owned(), theme.muted_style()),
-        Span::styled(clean(&snapshot.net_label), theme.accent_style()),
-        Span::styled(mid.to_owned(), theme.muted_style()),
-        Span::styled(audit_label(snapshot), audit_style),
-        Span::styled(mid.to_owned(), theme.muted_style()),
-        Span::styled(
-            format!("{pending} pending ({strict} strict)"),
-            if strict > 0 {
-                theme.warning_style()
-            } else {
-                theme.secondary_style()
-            },
-        ),
-    ]));
+    lines.push(cockpit_hero_line(
+        state,
+        pending,
+        strict,
+        hero_style,
+        audit_style,
+        max_cols,
+    ));
 
     // Responsive 3/2/1-col rounded KPI cards strictly backed by live daemon data.
     if show_kpis {
@@ -1308,18 +1470,23 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
         state,
         "RUNTIME & GPU",
         &[mode.as_str(), vram_text.as_str(), latency_text.as_str()],
+        max_cols,
     ));
     let col_w = max_cols / 2;
     if two_col {
+        let base = theme.base_style();
         lines.push(paired_kv_line(
             theme,
-            "connection",
-            connection_text(state),
-            "GPU queue",
-            gpu_queue_text,
+            ("connection", connection_text(state), base),
+            ("GPU queue", gpu_queue_text, base),
             col_w,
         ));
-        lines.push(paired_kv_line(theme, "model", model_name, "mode", mode.clone(), col_w));
+        lines.push(paired_kv_line(
+            theme,
+            ("model", model_name, base),
+            ("mode", mode, base),
+            col_w,
+        ));
         lines.push(vram_gauge_line(state));
         lines.push(section_header_line(
             state,
@@ -1328,50 +1495,104 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
                 snapshot.net_label.as_str(),
                 snapshot.kb_mode.as_deref().unwrap_or(""),
             ],
+            max_cols,
         ));
         lines.push(paired_kv_line(
             theme,
-            "audit",
-            audit_label(snapshot),
-            "net",
-            clean(&snapshot.net_label),
+            (
+                "audit",
+                audit_label(snapshot),
+                if snapshot.audit_tampered {
+                    audit_style
+                } else {
+                    base
+                },
+            ),
+            ("net", clean(&snapshot.net_label), net_style),
             col_w,
         ));
         lines.push(paired_kv_line(
             theme,
-            "approvals",
-            format!("{pending} pending ({strict} strict)"),
-            "instance_id",
-            instance_id_text,
+            ("approvals", format!("{pending} pending ({strict} strict)"), base),
+            ("instance_id", instance_id_text, base),
             col_w,
         ));
         lines.push(paired_kv_line(
             theme,
-            "kb_mode",
-            kb_mode_text,
-            "sandbox_tier",
-            sandbox_tier_text,
+            ("kb_mode", kb_mode_text, base),
+            ("sandbox_tier", sandbox_tier_text, base),
             col_w,
         ));
-        if max_rows >= 20 {
-            lines.push(kv_line(theme, "base_url", base_url_text));
-            lines.push(kv_line(theme, "run", run_text));
+        if split_base_url {
+            lines.push(clip_kv_line(theme, "base_url", base_url_text, max_cols));
+            lines.push(clip_kv_line(theme, "run", run_text, max_cols));
         } else {
             lines.push(paired_kv_line(
                 theme,
-                "base_url",
-                base_url_text,
-                "run",
-                run_text,
+                ("base_url", base_url_text, base),
+                ("run", run_text, base),
                 col_w,
             ));
         }
-    } else {
-        lines.push(kv_line(theme, "connection", connection_text(state)));
-        lines.push(kv_line(theme, "model", model_name));
+    } else if compact_vertical {
+        // Reserve budget for policy/dry-run and Quick Launch; shed low-priority fields only if tight.
+        let mut optional_runtime = vec![("GPU queue", gpu_queue_text)];
+        let mut optional_sec = vec![
+            ("mode", mode),
+            ("base_url", base_url_text),
+            ("run", run_text),
+            ("instance_id", instance_id_text),
+            ("kb_mode", kb_mode_text),
+            ("sandbox_tier", sandbox_tier_text),
+        ];
+        let fixed_after = extra_rows + footer_rows;
+        let max_optional = max_rows.saturating_sub(lines.len() + 3 + 4 + fixed_after);
+        let mut keep_rt = optional_runtime.len();
+        let mut keep_sec = optional_sec.len();
+        while keep_rt + keep_sec > max_optional {
+            if keep_sec > 0 {
+                keep_sec -= 1;
+            } else if keep_rt > 0 {
+                keep_rt -= 1;
+            } else {
+                break;
+            }
+        }
+        optional_runtime.truncate(keep_rt);
+        optional_sec.truncate(keep_sec);
+
+        lines.push(clip_kv_line(theme, "connection", connection_text(state), max_cols));
+        lines.push(clip_kv_line(theme, "model", model_name, max_cols));
         lines.push(vram_gauge_line(state));
-        lines.push(kv_line(theme, "GPU queue", gpu_queue_text));
-        if !compact_vertical {
+        for (label, value) in optional_runtime {
+            lines.push(clip_kv_line(theme, label, value, max_cols));
+        }
+        lines.push(section_header_line(
+            state,
+            "SECURITY & ENVIRONMENT",
+            &[
+                snapshot.net_label.as_str(),
+                snapshot.kb_mode.as_deref().unwrap_or(""),
+            ],
+            max_cols,
+        ));
+        lines.push(clip_kv_line(theme, "audit", audit_label(snapshot), max_cols));
+        lines.push(clip_kv_line(theme, "net", clean(&snapshot.net_label), max_cols));
+        lines.push(clip_kv_line(
+            theme,
+            "approvals",
+            format!("{pending} pending ({strict} strict)"),
+            max_cols,
+        ));
+        for (label, value) in optional_sec {
+            lines.push(clip_kv_line(theme, label, value, max_cols));
+        }
+    } else {
+        lines.push(clip_kv_line(theme, "connection", connection_text(state), max_cols));
+        lines.push(clip_kv_line(theme, "model", model_name, max_cols));
+        lines.push(vram_gauge_line(state));
+        lines.push(clip_kv_line(theme, "GPU queue", gpu_queue_text, max_cols));
+        if lush_spacers {
             lines.push(Line::from(""));
         }
         lines.push(section_header_line(
@@ -1381,23 +1602,25 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
                 snapshot.net_label.as_str(),
                 snapshot.kb_mode.as_deref().unwrap_or(""),
             ],
+            max_cols,
         ));
-        lines.push(kv_line(theme, "audit", audit_label(snapshot)));
-        lines.push(kv_line(theme, "net", clean(&snapshot.net_label)));
-        lines.push(kv_line(
+        lines.push(clip_kv_line(theme, "audit", audit_label(snapshot), max_cols));
+        lines.push(clip_kv_line(theme, "net", clean(&snapshot.net_label), max_cols));
+        lines.push(clip_kv_line(
             theme,
             "approvals",
             format!("{pending} pending ({strict} strict)"),
+            max_cols,
         ));
-        lines.push(kv_line(theme, "mode", mode));
-        lines.push(kv_line(theme, "base_url", base_url_text));
-        lines.push(kv_line(theme, "instance_id", instance_id_text));
-        lines.push(kv_line(theme, "kb_mode", kb_mode_text));
-        lines.push(kv_line(theme, "sandbox_tier", sandbox_tier_text));
-        lines.push(kv_line(theme, "run", run_text));
+        lines.push(clip_kv_line(theme, "mode", mode, max_cols));
+        lines.push(clip_kv_line(theme, "base_url", base_url_text, max_cols));
+        lines.push(clip_kv_line(theme, "instance_id", instance_id_text, max_cols));
+        lines.push(clip_kv_line(theme, "kb_mode", kb_mode_text, max_cols));
+        lines.push(clip_kv_line(theme, "sandbox_tier", sandbox_tier_text, max_cols));
+        lines.push(clip_kv_line(theme, "run", run_text, max_cols));
     }
     if let Some(violation) = snapshot.policy_violation.as_deref() {
-        lines.push(kv_line(theme, "policy", clean(violation)));
+        lines.push(clip_kv_line(theme, "policy", clean(violation), max_cols));
     }
     if state.dry_run {
         lines.push(Line::from(Span::styled(
@@ -1405,23 +1628,12 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
             theme.accent_badge_style(),
         )));
     }
-    if max_rows >= 16 {
-        if !compact_vertical {
+    if show_footer {
+        if lush_spacers {
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled(rule, theme.rule_style())));
-        lines.push(Line::from(vec![
-            Span::styled(": ", theme.accent_style().add_modifier(Modifier::BOLD)),
-            Span::styled("start task   ", theme.muted_style()),
-            Span::styled("g r ", theme.accent_style()),
-            Span::styled("Coworkers   ", theme.muted_style()),
-            Span::styled("g v ", theme.accent_style()),
-            Span::styled("Vault   ", theme.muted_style()),
-            Span::styled("g c ", theme.accent_style()),
-            Span::styled("Code   ", theme.muted_style()),
-            Span::styled("r ", theme.accent_style()),
-            Span::styled("refresh", theme.muted_style()),
-        ]));
+        lines.push(cockpit_quick_launch_line(state, max_cols));
     }
     lines
 }

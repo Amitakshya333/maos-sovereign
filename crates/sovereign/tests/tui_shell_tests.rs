@@ -1363,11 +1363,14 @@ fn cockpit_120x30_shows_quick_launch_without_clipping_and_keeps_lush_sizes() {
     assert!(busy_text.contains("start task"), "Quick Launch clipped with policy/dry-run:\n{busy_text}");
     assert!(busy_text.contains("rule-1"), "{busy_text}");
 
-    // With Inspector open at 120x30, narrow main skips tall 2-row KPI cards so footer fits.
+    // With Inspector open at 120x30, narrow main skips tall 2-row KPI cards and uses compact Quick Launch so footer fits.
     let mut insp_30 = st.clone();
     insp_30.inspector_visible = true;
     let insp_text = render_text(&insp_30, 120, 30);
-    assert!(insp_text.contains("start task"), "Quick Launch clipped with inspector at 120x30:\n{insp_text}");
+    assert!(
+        insp_text.contains(": task") && insp_text.contains("r refresh"),
+        "Quick Launch clipped with inspector at 120x30:\n{insp_text}"
+    );
 
     // With Reconnecting banner at 120x30, footer still fits.
     let mut recon_30 = st.clone();
@@ -1483,3 +1486,114 @@ fn rail_hit_map_matches_rendered_rows_at_120x30() {
         );
     }
 }
+
+#[test]
+fn cockpit_stress_keeps_quick_launch_and_danger_flags_visible() {
+    let mut base = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut base);
+    base.rail_visible = true;
+
+    // 1. 120x30 with banner + policy_violation + dry_run all active.
+    let mut s1 = base.clone();
+    s1.set_banner("Heads up banner", false);
+    s1.status.policy_violation = Some("rule-1".to_owned());
+    s1.dry_run = true;
+    let t1 = render_text(&s1, 120, 30);
+    assert!(t1.contains("start task"), "Quick Launch clipped with banner+policy+dry_run at 120x30:\n{t1}");
+    assert!(t1.contains("rule-1"), "policy missing at 120x30:\n{t1}");
+
+    // 2. 120x30 with Inspector open + policy_violation + dry_run (uses compact Quick Launch label).
+    let mut s2 = base.clone();
+    s2.inspector_visible = true;
+    s2.status.policy_violation = Some("rule-2".to_owned());
+    s2.dry_run = true;
+    let t2 = render_text(&s2, 120, 30);
+    assert!(
+        t2.contains(": task") && t2.contains("r refresh"),
+        "Quick Launch clipped with inspector+policy+dry_run at 120x30:\n{t2}"
+    );
+    let hero_line = buffer_lines(&draw(&s2, 120, 30))
+        .into_iter()
+        .find(|l| l.contains("connected · air-gapped"))
+        .expect("hero line");
+    assert!(!hero_line.contains("(0 str"), "hero clipped mid-word: {hero_line:?}");
+
+    // 3. 120x30 with Inspector open + Reconnecting (long reason).
+    let mut s3 = base.clone();
+    s3.inspector_visible = true;
+    s3.connection = ConnectionState::Reconnecting {
+        attempt: 4,
+        next_retry_ms: 4000,
+        reason: "loopback daemon connection reset by peer while streaming".to_owned(),
+    };
+    let t3 = render_text(&s3, 120, 30);
+    assert!(
+        t3.contains(": task") && t3.contains("r refresh"),
+        "Quick Launch clipped with inspector+reconnecting at 120x30:\n{t3}"
+    );
+
+    // 4. 120x30 with long model, long base_url, AUDIT TAMPERED, VIOLATION, Reconnecting, policy, dry_run.
+    let mut s4 = base.clone();
+    s4.status.model_resident = Some("qwen2.5-coder-32b-instruct-q4_k_m-very-long-local-quant-tag-2026".to_owned());
+    s4.base_url = Some("http://127.0.0.1:8787/api/v1/sovereign/extremely/long/loopback/endpoint/path/for/stress".to_owned());
+    s4.status.net_label = "VIOLATION".to_owned();
+    s4.status.audit_tampered = true;
+    s4.status.audit_ok = false;
+    s4.status.policy_violation = Some("policy-rule-overflow-check-very-long-diagnostic-message-exceeding-one-line-width".to_owned());
+    s4.dry_run = true;
+    s4.connection = ConnectionState::Reconnecting {
+        attempt: 9,
+        next_retry_ms: 9000,
+        reason: "daemon unreachable over loopback tcp socket timeout during health check".to_owned(),
+    };
+    let t4 = render_text(&s4, 120, 30);
+    assert!(t4.contains("start task"), "Quick Launch clipped on full stress at 120x30:\n{t4}");
+    assert!(t4.contains("AUDIT TAMPERED"), "AUDIT TAMPERED lost on stress at 120x30:\n{t4}");
+    assert!(t4.contains("VIOLATION"), "VIOLATION lost on stress at 120x30:\n{t4}");
+
+    // 5. 120x36 with policy_violation + dry_run stays visible.
+    let mut s5 = base.clone();
+    s5.status.policy_violation = Some("rule-36".to_owned());
+    s5.dry_run = true;
+    let t5 = render_text(&s5, 120, 36);
+    assert!(t5.contains("start task"), "Quick Launch clipped with policy+dry_run at 120x36:\n{t5}");
+}
+
+#[test]
+fn settings_filter_matches_persistence_scope_labels() {
+    let mut st = make_state(ViewId::Settings);
+    st.filter_query = "saved".to_owned();
+    let saved_text = render_text(&st, 120, 36);
+    assert!(saved_text.contains("theme"), "filtering 'saved' should match theme:\n{saved_text}");
+    assert!(!saved_text.contains("ascii_mode"), "filtering 'saved' should exclude ascii_mode:\n{saved_text}");
+
+    st.filter_query = "session".to_owned();
+    let session_text = render_text(&st, 120, 36);
+    assert!(session_text.contains("reduced_motion"), "filtering 'session' should match reduced_motion:\n{session_text}");
+    assert!(session_text.contains("ascii_mode"), "filtering 'session' should match ascii_mode:\n{session_text}");
+    assert!(!session_text.contains("theme"), "filtering 'session' should exclude theme:\n{session_text}");
+}
+
+#[test]
+fn compact_brand_does_not_wrap_on_narrow_main_pane() {
+    let mut st = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut st);
+    st.rail_visible = true;
+    st.inspector_visible = true;
+    // 100x30 -> body 100 -> main = 100 - 22 - 1 - 38 - 1 = 38, padded width = 34 (< 50).
+    let text = render_text(&st, 100, 30);
+    assert!(text.contains("MAOS SOVEREIGN"), "brand missing on narrow main pane:\n{text}");
+    assert!(!text.contains("MISSION\n"), "brand subtitle wrapped on narrow main pane:\n{text}");
+    let lines = buffer_lines(&draw(&st, 100, 30));
+    let brand_idx = lines
+        .iter()
+        .position(|l| l.contains("MAOS SOVEREIGN"))
+        .expect("brand row");
+    assert!(
+        !lines[brand_idx + 1].contains("MISSION"),
+        "brand wrapped onto next line:\n{}\n{}",
+        lines[brand_idx],
+        lines[brand_idx + 1]
+    );
+}
+
