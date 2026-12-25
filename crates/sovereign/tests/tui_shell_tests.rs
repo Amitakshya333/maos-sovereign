@@ -1250,3 +1250,94 @@ fn ring_page_up_down_home_end_and_scroll_wheel_work() {
     );
     assert_eq!(state.ring_scroll, 0);
 }
+
+#[test]
+fn hit_map_boundary_sizes_inspector_click_and_ui_regressions() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+    use sovereign::tui::shell::render::compute_hit_map;
+
+    // 1. Exact rail hit-map agreement at flat/grouped boundaries & compact widths.
+    for (w, h) in [(80, 24), (95, 30), (100, 24), (120, 32), (120, 33), (120, 40)] {
+        let mut st = make_state(ViewId::Cockpit);
+        happy_snapshot(&mut st);
+        st.rail_visible = true;
+        let area = Rect::new(0, 0, w, h);
+        let lines = buffer_lines(&draw(&st, w, h));
+        let hits = compute_hit_map(area, &st);
+        if w < 96 {
+            assert!(hits.rail_area.is_none(), "compact {w}x{h} has no rail");
+        } else {
+            for &(y, view) in &hits.rail_rows {
+                let row_text = &lines[y as usize];
+                assert!(
+                    row_text.contains(view.label()),
+                    "size {w}x{h} row {y} expected {:?}, got {row_text:?}",
+                    view.label()
+                );
+            }
+        }
+    }
+
+    // 2. Clicking Inspector pane focuses Inspector.
+    let mut st = make_state(ViewId::Cockpit);
+    st.rail_visible = true;
+    st.inspector_visible = true;
+    let hits = compute_hit_map(Rect::new(0, 0, 140, 40), &st);
+    let insp = hits.inspector_area.expect("inspector rect");
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: insp.x + 2,
+            row: insp.y + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hits,
+    );
+    assert_eq!(st.focus, FocusPane::Inspector);
+
+    // 3. Help modal fits all lines on 80x24 without clipping Quit.
+    let mut help_st = make_state(ViewId::Cockpit);
+    help_st.help_open = true;
+    let help_text = render_text(&help_st, 80, 24);
+    assert!(help_text.contains("Quit"), "Help modal clipped Quit at 80x24:\n{help_text}");
+
+    // 4. Top chrome keeps VIOLATION visible even with a long Reconnecting reason.
+    let mut danger_st = make_state(ViewId::Cockpit);
+    danger_st.status.net_label = "VIOLATION".to_owned();
+    danger_st.connection = ConnectionState::Reconnecting {
+        attempt: 5,
+        next_retry_ms: 8000,
+        reason: "daemon unreachable over loopback tcp socket timeout".to_owned(),
+    };
+    let top_row = buffer_lines(&draw(&danger_st, 100, 30))[0].clone();
+    assert!(
+        top_row.contains("VIOLATION"),
+        "top chrome dropped VIOLATION on overflow: {top_row:?}"
+    );
+
+    // 5. Status bar does NOT duplicate Ctrl+K when right-side keycaps are displayed.
+    let mut wide_st = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut wide_st);
+    let status_row = buffer_lines(&draw(&wide_st, 160, 40))[39].clone();
+    assert!(status_row.contains("Palette"), "{status_row:?}");
+    assert_eq!(
+        status_row.matches("Ctrl+K").count(),
+        1,
+        "Ctrl+K duplicated in status bar: {status_row:?}"
+    );
+
+    // 6. Long composer command keeps cursor visible when moved to Home.
+    let mut comp_st = make_state(ViewId::Cockpit);
+    comp_st.focus = FocusPane::Composer;
+    comp_st.composer = format!(
+        "PREFIX_VISIBLE_{}",
+        "z".repeat(120)
+    );
+    comp_st.composer_cursor = 0;
+    let comp_text = render_text(&comp_st, 100, 32);
+    assert!(
+        comp_text.contains("_PREFIX_VISIBLE_"),
+        "cursor at Home scrolled off-screen in composer:\n{comp_text}"
+    );
+}

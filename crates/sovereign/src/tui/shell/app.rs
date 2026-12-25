@@ -708,6 +708,7 @@ async fn execute_command(
         }
         ShellCommand::SetDryRun(enabled) => {
             state.dry_run = enabled;
+            state.views.ops.dry_run_default = enabled;
         }
         ShellCommand::SetTheme(theme_id) => {
             state.set_theme(theme_id);
@@ -821,12 +822,17 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
     let terminal_guard = TerminalGuard;
     {
         let mut out = io::stdout();
-        if let Err(err) = crossterm::execute!(
-            out,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture
-        ) {
+        let enter_res = if prefs.mouse {
+            crossterm::execute!(
+                out,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            )
+        } else {
+            crossterm::execute!(out, EnterAlternateScreen, EnableBracketedPaste)
+        };
+        if let Err(err) = enter_res {
             drop(terminal_guard);
             if let Some(daemon) = embedded.take() {
                 daemon.shutdown().await;
@@ -898,12 +904,20 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
             biased;
             maybe_input = input_rx.recv() => {
                 let Some(input) = maybe_input else { break 'outer; };
-                let term_size = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default();
+                let mut term_size = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default();
+                let is_resize = matches!(input, ShellInput::Resize);
                 let mut quit = handle_input(input, &mut state, &client, &cfg, &mut watcher, &mut last_ok, term_size).await;
+                if is_resize {
+                    term_size = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default();
+                }
                 while !quit {
                     match input_rx.try_recv() {
                         Ok(input) => {
+                            let is_resize = matches!(input, ShellInput::Resize);
                             quit = handle_input(input, &mut state, &client, &cfg, &mut watcher, &mut last_ok, term_size).await;
+                            if is_resize {
+                                term_size = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default();
+                            }
                         }
                         Err(_) => break,
                     }

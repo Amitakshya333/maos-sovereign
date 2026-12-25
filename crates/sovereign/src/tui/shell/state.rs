@@ -633,6 +633,7 @@ pub struct LayoutHitMap {
     pub rail_rows: Vec<(u16, ViewId)>,
     pub composer_area: Option<Rect>,
     pub main_area: Option<Rect>,
+    pub inspector_area: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -760,13 +761,55 @@ impl ShellState {
             .collect()
     }
 
-    /// Complete the composer using the first non-`/send` slash suggestion.
+    /// Complete the composer using matching non-`/send` slash suggestions.
+    /// Cycles through multiple matches (e.g. `/dry on` <-> `/dry off`).
     /// `/send` must always be typed manually character-by-character.
     pub fn autocomplete_slash(&mut self) -> bool {
-        let Some((cmd, _)) = self
-            .slash_suggestions()
+        let trimmed = self.composer.trim_start();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        let hide_send = self.composer_has_paste || self.composer_pasted_send_blocked;
+        let matches: Vec<&'static str> = SLASH_COMMANDS
+            .iter()
+            .copied()
+            .map(|(cmd, _)| cmd)
+            .filter(|cmd| {
+                if hide_send && cmd.trim_end() == "/send" {
+                    return false;
+                }
+                cmd.trim_end() != "/send"
+            })
+            .collect();
+        // If current text already equals a full command, cycle among commands sharing its stem.
+        let prefix = if let Some(exact_idx) = matches.iter().position(|c| *c == self.composer) {
+            let stem = self
+                .composer
+                .split_whitespace()
+                .next()
+                .unwrap_or(self.composer.as_str())
+                .to_ascii_lowercase();
+            let group: Vec<&'static str> = matches
+                .iter()
+                .copied()
+                .filter(|c| c.to_ascii_lowercase().starts_with(&stem))
+                .collect();
+            if group.len() > 1 {
+                let pos = group.iter().position(|c| *c == matches[exact_idx]).unwrap_or(0);
+                let next = group[(pos + 1) % group.len()];
+                self.composer = next.to_owned();
+                self.composer_cursor = self.composer.len();
+                self.history_cursor = None;
+                return true;
+            }
+            return false;
+        } else {
+            lc
+        };
+        let Some(cmd) = matches
             .into_iter()
-            .find(|(cmd, _)| cmd.trim_end() != "/send")
+            .find(|cmd| cmd.to_ascii_lowercase().starts_with(&prefix))
         else {
             return false;
         };
@@ -775,6 +818,7 @@ impl ShellState {
         }
         self.composer = cmd.to_owned();
         self.composer_cursor = self.composer.len();
+        self.history_cursor = None;
         true
     }
 
@@ -882,7 +926,7 @@ impl ShellState {
         }
         // Strict email approval `/send` must never be recallable from history.
         let lc = trimmed.to_ascii_lowercase();
-        if lc == "/send" || lc.starts_with("/send ") {
+        if lc.split_whitespace().next() == Some("/send") {
             return;
         }
         if self.composer_history.last().map(String::as_str) == Some(trimmed) {
@@ -1160,6 +1204,12 @@ impl ShellState {
                         return Vec::new();
                     }
                 }
+                if let Some(inspector) = hits.inspector_area {
+                    if Self::rect_contains(inspector, mouse.column, mouse.row) {
+                        self.focus = FocusPane::Inspector;
+                        return Vec::new();
+                    }
+                }
                 if let Some(main) = hits.main_area {
                     if Self::rect_contains(main, mouse.column, mouse.row) {
                         self.focus = FocusPane::Main;
@@ -1169,14 +1219,18 @@ impl ShellState {
             MouseEventKind::ScrollUp => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(-1);
-                } else if !self.views.move_selection(self.active_view, -1) {
+                } else if !self.views.move_selection(self.active_view, -1)
+                    && self.active_view == ViewId::Ring
+                {
                     self.ring_scroll = self.ring_scroll.saturating_add(3);
                 }
             }
             MouseEventKind::ScrollDown => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(1);
-                } else if !self.views.move_selection(self.active_view, 1) {
+                } else if !self.views.move_selection(self.active_view, 1)
+                    && self.active_view == ViewId::Ring
+                {
                     self.ring_scroll = self.ring_scroll.saturating_sub(3);
                 }
             }
@@ -1329,7 +1383,7 @@ impl ShellState {
             self.pending_g_chord = false;
             if self.focus == FocusPane::Composer
                 && self.composer.trim_start().starts_with('/')
-                && self.autocomplete_slash()
+                && (self.autocomplete_slash() || !self.slash_suggestions().is_empty())
             {
                 return Vec::new();
             }
@@ -1483,28 +1537,36 @@ impl ShellState {
             KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(1);
-                } else if !self.views.move_selection(self.active_view, 1) {
+                } else if !self.views.move_selection(self.active_view, 1)
+                    && self.active_view == ViewId::Ring
+                {
                     self.ring_scroll = self.ring_scroll.saturating_add(1);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(-1);
-                } else if !self.views.move_selection(self.active_view, -1) {
+                } else if !self.views.move_selection(self.active_view, -1)
+                    && self.active_view == ViewId::Ring
+                {
                     self.ring_scroll = self.ring_scroll.saturating_sub(1);
                 }
             }
             KeyCode::PageDown if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(5);
-                } else if !self.views.move_selection(self.active_view, 10) {
+                } else if !self.views.move_selection(self.active_view, 10)
+                    && self.active_view == ViewId::Ring
+                {
                     self.ring_scroll = self.ring_scroll.saturating_sub(10);
                 }
             }
             KeyCode::PageUp if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(-5);
-                } else if !self.views.move_selection(self.active_view, -10) {
+                } else if !self.views.move_selection(self.active_view, -10)
+                    && self.active_view == ViewId::Ring
+                {
                     self.ring_scroll = self.ring_scroll.saturating_add(10);
                 }
             }
@@ -1543,10 +1605,18 @@ impl ShellState {
 
     pub fn handle_paste(&mut self, raw: &str) -> Vec<ShellCommand> {
         let lower_raw = raw.to_ascii_lowercase();
-        let combined_has_send = !self.palette.open
-            && format!("{}{}", self.composer, raw)
-                .to_ascii_lowercase()
-                .contains("/send");
+        let combined_has_send = if !self.palette.open {
+            self.clamp_composer_cursor();
+            let spliced = format!(
+                "{}{}{}",
+                &self.composer[..self.composer_cursor],
+                raw,
+                &self.composer[self.composer_cursor..]
+            );
+            spliced.to_ascii_lowercase().contains("/send")
+        } else {
+            false
+        };
         if lower_raw.contains("/send") || combined_has_send {
             self.composer_pasted_send_blocked = true;
             self.composer_has_paste = true;
@@ -1560,6 +1630,7 @@ impl ShellState {
         } else {
             if !clean.is_empty() {
                 self.composer_has_paste = true;
+                self.history_cursor = None;
             }
             self.clamp_composer_cursor();
             self.composer.insert_str(self.composer_cursor, &clean);
@@ -1598,6 +1669,7 @@ impl ShellState {
             }
             "toggle:dry_run" => {
                 self.dry_run = !self.dry_run;
+                self.views.ops.dry_run_default = self.dry_run;
                 vec![ShellCommand::SetDryRun(self.dry_run)]
             }
             "toggle:inspector" => {
@@ -1731,10 +1803,12 @@ impl ShellState {
             return match arg.to_ascii_lowercase().as_str() {
                 "on" => {
                     self.dry_run = true;
+                    self.views.ops.dry_run_default = true;
                     vec![ShellCommand::SetDryRun(true)]
                 }
                 "off" => {
                     self.dry_run = false;
+                    self.views.ops.dry_run_default = false;
                     vec![ShellCommand::SetDryRun(false)]
                 }
                 _ => {
@@ -2084,5 +2158,89 @@ mod tests {
         let cmds = st.execute_palette_selection();
         assert_eq!(cmds, vec![ShellCommand::SetTheme(ThemeId::HighContrast)]);
         assert_eq!(st.theme.id, ThemeId::HighContrast);
+    }
+
+    #[test]
+    fn cursor_spliced_paste_tab_cycling_scroll_isolation_and_dry_sync() {
+        let mut st = ShellState::new(ShellOptions::default(), ColorMode::TrueColor, true);
+        st.focus = FocusPane::Composer;
+
+        // Cursor-spliced split-paste `/sd` + `en` at cursor=2 -> immediately blocks `/send`.
+        st.composer = "/sd".to_owned();
+        st.composer_cursor = 2;
+        let _ = st.handle_paste("en");
+        assert!(
+            st.composer_pasted_send_blocked,
+            "splicing paste at cursor to form /send must immediately set blocked flag"
+        );
+
+        // `/send\tfoo` and `/SEND` are never stored in history.
+        st.composer = "/send\tfoo".to_owned();
+        st.composer_has_paste = false;
+        st.composer_pasted_send_blocked = false;
+        let _ = st.submit_composer();
+        st.composer = "/SEND".to_owned();
+        let _ = st.submit_composer();
+        assert!(st.composer_history.is_empty());
+
+        // Repeated Tab cycles `/dry on` <-> `/dry off` while staying in Composer.
+        st.composer = "/dr".to_owned();
+        st.composer_cursor = 3;
+        st.handle_key(key(KeyCode::Tab));
+        assert_eq!(st.composer, "/dry on");
+        assert_eq!(st.focus, FocusPane::Composer);
+        st.handle_key(key(KeyCode::Tab));
+        assert_eq!(st.composer, "/dry off");
+        assert_eq!(st.focus, FocusPane::Composer);
+
+        // Pressing Tab on `/se` stays in Composer (does not jump focus to Rail).
+        st.composer = "/se".to_owned();
+        st.composer_cursor = 3;
+        st.handle_key(key(KeyCode::Tab));
+        assert_eq!(st.composer, "/se");
+        assert_eq!(st.focus, FocusPane::Composer);
+
+        // `/dry on`, `/dry off`, and palette `toggle:dry_run` sync `views.ops.dry_run_default`.
+        st.composer = "/dry on".to_owned();
+        let _ = st.submit_composer();
+        assert!(st.dry_run && st.views.ops.dry_run_default);
+        st.composer = "/dry off".to_owned();
+        let _ = st.submit_composer();
+        assert!(!st.dry_run && !st.views.ops.dry_run_default);
+        st.palette.open_reset();
+        st.palette.query = "dry-run".to_owned();
+        st.palette.selected_index = 0;
+        let _ = st.execute_palette_selection();
+        assert!(st.dry_run && st.views.ops.dry_run_default);
+
+        // Scrolling on Cockpit/Monitor must NOT mutate `ring_scroll`.
+        st.focus = FocusPane::Main;
+        st.active_view = ViewId::Cockpit;
+        st.ring_scroll = 5;
+        st.handle_key(key(KeyCode::Down));
+        st.handle_key(key(KeyCode::PageDown));
+        st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &LayoutHitMap::default(),
+        );
+        assert_eq!(st.ring_scroll, 5);
+        st.active_view = ViewId::Monitor;
+        st.handle_key(key(KeyCode::Up));
+        assert_eq!(st.ring_scroll, 5);
+
+        // Pasting clears `history_cursor` so subsequent Down won't discard pasted text.
+        st.composer_history.push("/status".to_owned());
+        st.focus = FocusPane::Composer;
+        st.composer.clear();
+        st.composer_cursor = 0;
+        st.handle_key(key(KeyCode::Up));
+        assert!(st.history_cursor.is_some());
+        let _ = st.handle_paste(" extra");
+        assert!(st.history_cursor.is_none());
     }
 }

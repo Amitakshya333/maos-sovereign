@@ -244,7 +244,7 @@ fn wordmark_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<L
     let g = &state.glyphs;
     let theme = &state.theme;
     let subtitle = "SOVEREIGN LOCAL MISSION CONTROL";
-    let accent_rule = g.h_rule.repeat(max_cols.clamp(24, 72));
+    let accent_rule = g.h_rule.repeat(max_cols.min(72));
     if g.unicode && max_cols >= 72 && max_rows >= 32 {
         vec![
             Line::from(Span::styled(
@@ -362,7 +362,7 @@ fn model_segment(snapshot: &StatusSnapshot) -> Option<String> {
 
 /// Status-bar segments in strict priority order (never reordered):
 /// 1 danger, 2 pending, 3 net scope, 4 audit, 5 model+VRAM, 6 key hints.
-fn bar_segments(state: &ShellState) -> Vec<String> {
+fn bar_segments(state: &ShellState, include_hints: bool) -> Vec<String> {
     let snapshot = &state.status;
     let mut segments: Vec<String> = Vec::new();
     if let Some(danger) = danger_segment(state) {
@@ -381,15 +381,14 @@ fn bar_segments(state: &ShellState) -> Vec<String> {
     if let Some(model) = model_segment(snapshot) {
         segments.push(model);
     }
-    segments.push("Ctrl+K ?".to_owned());
+    if include_hints {
+        segments.push("Ctrl+K ?".to_owned());
+    }
     segments
 }
 
-/// Build the one-line status bar, dropping the lowest-priority segments
-/// (6, then 5, ...) until the text fits `width`. Segment 1
-/// (`VIOLATION` / `AUDIT TAMPERED`) is kept intact always.
-pub fn build_status_bar_text(state: &ShellState, width: usize) -> String {
-    let segments = bar_segments(state);
+fn build_status_bar_text_inner(state: &ShellState, width: usize, include_hints: bool) -> String {
+    let segments = bar_segments(state, include_hints);
     let mut joined = String::new();
     for (index, segment) in segments.iter().enumerate() {
         let candidate = if joined.is_empty() {
@@ -404,6 +403,13 @@ pub fn build_status_bar_text(state: &ShellState, width: usize) -> String {
         }
     }
     joined
+}
+
+/// Build the one-line status bar, dropping the lowest-priority segments
+/// (6, then 5, ...) until the text fits `width`. Segment 1
+/// (`VIOLATION` / `AUDIT TAMPERED`) is kept intact always.
+pub fn build_status_bar_text(state: &ShellState, width: usize) -> String {
+    build_status_bar_text_inner(state, width, true)
 }
 
 fn connection_text(state: &ShellState) -> String {
@@ -511,12 +517,19 @@ fn render_status_bar(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
         .iter()
         .map(|(k, l)| UnicodeWidthStr::width(*k) + 2 + 1 + UnicodeWidthStr::width(*l) + 2)
         .sum();
-    let left_used = 1 + UnicodeWidthStr::width(dot.as_str()) + UnicodeWidthStr::width(text.as_str());
+    // Omit redundant trailing `Ctrl+K ?` when the full keycap bar fits on the right.
+    let compact_text = build_status_bar_text_inner(state, inner_w, false);
+    let compact_left_used =
+        1 + UnicodeWidthStr::width(dot.as_str()) + UnicodeWidthStr::width(compact_text.as_str());
+    let show_keycaps = (area.width as usize) > compact_left_used + keycap_plain_w + 3;
+    let display_text = if show_keycaps { compact_text } else { text };
+    let left_used =
+        1 + UnicodeWidthStr::width(dot.as_str()) + UnicodeWidthStr::width(display_text.as_str());
     let mut spans = vec![
         Span::styled(format!(" {dot}"), dot_style),
-        Span::styled(text, text_style),
+        Span::styled(display_text, text_style),
     ];
-    if (area.width as usize) > left_used + keycap_plain_w + 3 {
+    if show_keycaps {
         let pad = (area.width as usize).saturating_sub(left_used + keycap_plain_w);
         spans.push(Span::styled(" ".repeat(pad), bar_bg));
         for (key, label) in keycaps {
@@ -604,7 +617,14 @@ fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     } else {
         clean(&state.status.net_label)
     };
-    let mut right_parts = vec![connection_text(state), net_seg];
+    let mut right_parts = Vec::new();
+    if is_violation_net(&state.status) {
+        right_parts.push(net_seg.clone());
+    }
+    right_parts.push(connection_text(state));
+    if !is_violation_net(&state.status) {
+        right_parts.push(net_seg);
+    }
     if let Some(vram) = vram_label(&state.status) {
         right_parts.push(vram);
     }
@@ -617,13 +637,11 @@ fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
         }
     }
     let pipe = state.glyphs.mid_dot();
-    let right = format!("{} ", right_parts.join(pipe));
 
     let left_w: usize = left_spans
         .iter()
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
         .sum();
-    let right_w = UnicodeWidthStr::width(right.as_str());
     let right_style = if is_violation_net(&state.status) || state.status.audit_tampered {
         state.theme.danger_style().add_modifier(Modifier::BOLD)
     } else if matches!(state.connection, ConnectionState::Connected) {
@@ -631,10 +649,31 @@ fn render_top_chrome(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     } else {
         state.theme.surface_style().fg(state.theme.warning)
     };
-    if (area.width as usize) > left_w + right_w + 2 {
-        let pad = (area.width as usize).saturating_sub(left_w + right_w);
-        left_spans.push(Span::styled(" ".repeat(pad), bg));
-        left_spans.push(Span::styled(right, right_style));
+    let right_budget = (area.width as usize).saturating_sub(left_w + 2);
+    if right_budget >= 4 {
+        let mut right_joined = String::new();
+        for (i, part) in right_parts.iter().enumerate() {
+            let candidate = if right_joined.is_empty() {
+                part.clone()
+            } else {
+                format!("{right_joined}{pipe}{part}")
+            };
+            if UnicodeWidthStr::width(candidate.as_str()) < right_budget {
+                right_joined = candidate;
+            } else if i == 0 {
+                right_joined = clip_width(part, right_budget.saturating_sub(1));
+                break;
+            } else {
+                break;
+            }
+        }
+        if !right_joined.is_empty() {
+            let right = format!("{right_joined} ");
+            let right_w = UnicodeWidthStr::width(right.as_str());
+            let pad = (area.width as usize).saturating_sub(left_w + right_w);
+            left_spans.push(Span::styled(" ".repeat(pad), bg));
+            left_spans.push(Span::styled(right, right_style));
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(left_spans)).style(bg), area);
 }
@@ -805,10 +844,9 @@ fn rail_group_layout(height: u16) -> Vec<(usize, ViewId)> {
         y += 1; // separator rule
         rows.push((y, ViewId::Settings));
     } else {
-        let mut y = 1usize; // "Views" heading
-        for view in ViewId::RAIL_ORDER {
+        let start_y = usize::from(height as usize > ViewId::RAIL_ORDER.len());
+        for (y, view) in (start_y..).zip(ViewId::RAIL_ORDER) {
             rows.push((y, view));
-            y += 1;
         }
     }
     rows
@@ -862,18 +900,30 @@ pub fn compute_hit_map(area: Rect, state: &ShellState) -> LayoutHitMap {
             };
             let inner_h = rail_area.height.saturating_sub(u16::from(rail_area.height > 1));
             hits.rail_area = Some(rail_area);
+            let rail_bottom = rail_area.y.saturating_add(rail_area.height);
             hits.rail_rows = rail_group_layout(inner_h)
                 .into_iter()
                 .map(|(offset, v)| (inner_y.saturating_add(offset as u16), v))
+                .filter(|(y, _)| *y < rail_bottom)
                 .collect();
             x = x.saturating_add(rail_w + 1);
         }
-        Rect {
+        let main_rect = Rect {
             x,
             y: body_area.y,
             width: main_w,
             height: body_area.height,
+        };
+        if inspector_w > 0 {
+            let insp_x = x.saturating_add(main_w + 1);
+            hits.inspector_area = Some(Rect {
+                x: insp_x,
+                y: body_area.y,
+                width: inspector_w,
+                height: body_area.height,
+            });
         }
+        main_rect
     } else {
         Rect {
             x: body_area.x,
@@ -905,10 +955,26 @@ pub fn compute_hit_map(area: Rect, state: &ShellState) -> LayoutHitMap {
     hits
 }
 
+fn rail_heading_style(state: &ShellState) -> Style {
+    let theme = &state.theme;
+    if state.focus == FocusPane::Rail {
+        theme
+            .frame_style()
+            .fg(theme.accent_text)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme
+            .frame_style()
+            .fg(theme.muted)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
     let theme = &state.theme;
     let max_cols = RAIL_WIDTH as usize;
     let bar = state.glyphs.active_bar();
+    let heading_style = rail_heading_style(state);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if height >= 28 {
         let groups: &[(&str, &[ViewId])] = &[
@@ -946,13 +1012,7 @@ fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
             if gi > 0 {
                 lines.push(Line::from(""));
             }
-            lines.push(Line::from(Span::styled(
-                (*heading).to_owned(),
-                theme
-                    .frame_style()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            )));
+            lines.push(Line::from(Span::styled((*heading).to_owned(), heading_style)));
             for &view in *views {
                 lines.push(rail_row_line(state, view, max_cols, bar));
             }
@@ -980,13 +1040,9 @@ fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
             theme.frame_style().fg(theme.muted),
         )));
     } else {
-        lines.push(Line::from(Span::styled(
-            "  Views".to_owned(),
-            theme
-                .frame_style()
-                .fg(theme.muted)
-                .add_modifier(Modifier::BOLD),
-        )));
+        if height as usize > ViewId::RAIL_ORDER.len() {
+            lines.push(Line::from(Span::styled("  Views".to_owned(), heading_style)));
+        }
         for view in ViewId::RAIL_ORDER.iter().copied() {
             lines.push(rail_row_line(state, view, max_cols, bar));
         }
@@ -1717,7 +1773,7 @@ fn render_slash_suggestions(frame: &mut Frame<'_>, state: &ShellState, area: Rec
     frame.render_widget(Paragraph::new(Line::from(spans)).style(theme.surface_style()), area);
 }
 
-fn composer_display_with_cursor(state: &ShellState) -> String {
+fn composer_display_with_cursor(state: &ShellState) -> (String, usize) {
     let raw = &state.composer;
     let mut cursor = state.composer_cursor.min(raw.len());
     while cursor > 0 && !raw.is_char_boundary(cursor) {
@@ -1730,7 +1786,36 @@ fn composer_display_with_cursor(state: &ShellState) -> String {
     } else {
         ""
     };
-    format!("{before}{caret}{after}")
+    let cursor_col = UnicodeWidthStr::width(before.as_str()) + caret.len();
+    (format!("{before}{caret}{after}"), cursor_col)
+}
+
+fn clip_around_cursor(display: &str, cursor_col: usize, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let total_w = UnicodeWidthStr::width(display);
+    if total_w <= budget {
+        return pad_to_width(display, budget);
+    }
+    let start_col = cursor_col.saturating_sub(budget.saturating_sub(1));
+    let mut col = 0usize;
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in display.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + cw <= start_col {
+            col += cw;
+            continue;
+        }
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+        col += cw;
+    }
+    pad_to_width(&out, budget)
 }
 
 fn render_composer_box(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
@@ -1747,11 +1832,13 @@ fn render_composer_box(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     };
 
     if area.height < 3 {
-        let prompt = format!(":{}_", clean(&state.composer));
+        let prefix = if state.dry_run { "[dry] :" } else { ":" };
+        let (display, cursor_col) = composer_display_with_cursor(state);
+        let budget = (area.width as usize).saturating_sub(prefix.len());
+        let clipped = clip_around_cursor(&display, cursor_col, budget);
         frame.render_widget(
-            Paragraph::new(prompt)
-                .style(if focused { theme.accent_style() } else { theme.muted_style() })
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(format!("{prefix}{clipped}"))
+                .style(if focused { theme.accent_style() } else { theme.muted_style() }),
             area,
         );
         return;
@@ -1812,25 +1899,9 @@ fn render_composer_box(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
             Span::styled(format!(" {}", g.v_rule), border_style),
         ]
     } else {
-        let display = composer_display_with_cursor(state);
+        let (display, cursor_col) = composer_display_with_cursor(state);
         let budget = inner_w.saturating_sub(2);
-        // Keep the tail visible if text exceeds the box width.
-        let clipped = if UnicodeWidthStr::width(display.as_str()) > budget {
-            let mut rev = String::new();
-            let mut used = 0usize;
-            for ch in display.chars().rev() {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if used + cw > budget {
-                    break;
-                }
-                rev.push(ch);
-                used += cw;
-            }
-            let tail: String = rev.chars().rev().collect();
-            pad_to_width(&tail, budget)
-        } else {
-            pad_to_width(&display, budget)
-        };
+        let clipped = clip_around_cursor(&display, cursor_col, budget);
         vec![
             Span::styled(format!("{} ", g.v_rule), border_style),
             Span::styled(
@@ -2216,30 +2287,26 @@ fn render_help_modal(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if !state.help_open {
         return;
     }
-    let modal = modal_area(area, 76, 26);
+    let modal = modal_area(area, 76, 22);
     frame.render_widget(Clear, modal);
     let help_lines: Vec<Line<'static>> = [
         "Ctrl+K            Command Palette (ranked fuzzy search)",
-        "F2 or \\           Toggle Inspector",
-        "F3                Toggle Nav Rail",
+        "F2 / \\  |  F3     Toggle Inspector  |  Toggle Nav Rail",
         "F4                Dive HUD (loopback only)",
-        "Alt+1..0          Jump to view",
-        "g <letter>        Jump to view (SSH-safe)",
-        "Tab / Shift+Tab   Cycle pane focus (or autocomplete /cmd)",
-        "j / k / PgUp/PgDn Move in list / scroll Ring / Rail",
+        "Alt+1..0 / g <x>  Jump to view (Alt or SSH-safe chord)",
+        "Tab / Shift+Tab   Cycle focus (or autocomplete /command)",
+        "j/k PgUp/PgDn     Move in list / scroll Ring / Nav Rail",
         "Home / End        Jump to start or end",
-        "h / l or [ / ]    Switch Vault sub-tabs",
+        "h/l or [ / ]      Switch Vault sub-tabs",
         "Enter / Space     Toggle selected option in Settings",
-        "/                 Filter Ring feed",
-        "r                 Refresh status",
-        ":                 Focus composer (Up/Down history, Ctrl+U/W)",
-        "Mouse click/wheel Jump rail, focus composer, scroll feed",
-        "?                 This help sheet",
-        "Ctrl+Y / Ctrl+N   Allow / deny focused card",
-        "/send             Approve focused strict email",
+        "/  |  r           Filter Ring feed  |  Refresh status",
+        ":                 Composer (Up/Down history, Ctrl+A/E/U/W)",
+        "Mouse click/wheel Jump rail, focus pane, scroll feed",
+        "Ctrl+Y / Ctrl+N   Allow / deny focused approval card",
+        "/send             Approve focused strict email (typed)",
         "Ctrl+X            Cancel active Ring run",
         "Esc Esc           Dive emergency stop (Dive active)",
-        "Ctrl+C / Ctrl+Q   Quit",
+        "?  |  Ctrl+C/Q    This help sheet  |  Quit",
     ]
     .iter()
     .map(|line| {
