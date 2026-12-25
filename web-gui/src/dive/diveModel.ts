@@ -112,13 +112,21 @@ export function resolveTargetHwndPayload(
   return selectedHwnd;
 }
 
-/** Keep only the most recent `max` continuous-session steps (default 4). */
+/** Keep only the most recent `max` continuous-session steps (default 4), deduping consecutive repeats. */
 export function capSessionSteps(
   steps: readonly string[] | null | undefined,
   max = 4,
 ): string[] {
   if (!Array.isArray(steps) || max <= 0) return [];
-  return steps.slice(-max);
+  const deduped: string[] = [];
+  for (const raw of steps) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.toLowerCase() === trimmed.toLowerCase()) continue;
+    deduped.push(trimmed);
+  }
+  return deduped.slice(-max);
 }
 
 export interface FormattedTargetWindow {

@@ -749,6 +749,9 @@ fn resolve_auto_target(
     protected_apps: &[String],
 ) -> Result<(Target, String), (StatusCode, &'static str, String)> {
     let is_safe = |hwnd: usize| -> Option<(Target, String)> {
+        if sovereign_dive::win::uia::is_window_minimized(hwnd) {
+            return None;
+        }
         let (target, label) = resolve_target(Some(hwnd), None, excluded_pids).ok()?;
         if sovereign_safety::dive_gate::is_protected_app(&label, protected_apps) {
             return None;

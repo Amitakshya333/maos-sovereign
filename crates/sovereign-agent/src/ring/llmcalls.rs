@@ -32,7 +32,7 @@ const SYSTEM_SLOTS_PINNED: &str = "Extract only the requested pinned slot values
 const SYSTEM_SLOTS_OTHER: &str = "Extract the remaining recipe slot values from the user's prompt and run context. Use null when unspecified. Return JSON matching the schema.";
 const SYSTEM_ARGS: &str = "Fill the missing tool arguments using only the provided file handles and context. Return JSON matching the schema.";
 const SYSTEM_ARGS_WITH_PATHS: &str = "Fill the missing tool arguments using only the provided file handles, real virtual root prefixes listed below (for example downloads:/notes.txt), and context. Never write placeholder text or angle brackets. Return JSON matching the schema.";
-const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs. Cite exact source paths or handles in `findings`. Return JSON matching the schema.";
+const SYSTEM_REPORT: &str = "Summarize what you found for the coordinator using only grounded tool outputs, and cite exact source paths or handles in `findings`. If no tools were needed because the task is a harmless writing, drafting, brainstorming, or general question (for example writing an email or story), write the complete requested answer directly in `summary` instead of saying no tools were used. Never invent file names, numbers, or tool actions that did not occur. Return JSON matching the schema.";
 const SYSTEM_PROSE: &str = "Answer directly and thoroughly in your specialist role using only the conversation, facts, and tool results provided. When no tool or fact outputs are present (general advisory or direct Q&A), give a complete, clear answer and stay honest about unavailable live data. When tool or fact outputs ARE present, ground every figure strictly in them. Never invent file names, numbers, or actions that did not occur. Never output internal flags or phrases such as 'requires_review' or 'It requires review'.";
 const SYSTEM_EXTRACT: &str = "Extract each requested field verbatim from the document text. For each field return JSON {\"value\": ..., \"quote\": ...} where 'quote' is an exact verbatim substring copied from the text with exact punctuation (or null if absent) and 'value' is ONLY the plain scalar datum from that quote (e.g. {\"value\": 495.5, \"quote\": \"Amount: 495.50\"} or {\"value\": \"Acme Corp\", \"quote\": \"Vendor: Acme Corp\"}). Return both null if absent. Never invent, compute, or write expressions.";
 
@@ -1568,7 +1568,7 @@ pub async fn call_child_report_with_budget(
         remaining_so_far.join("; ")
     };
     let user_msg = format!(
-        "Role: {} ({})\nTask: {}\nKnown remaining: {}\nStep outputs:\n{}",
+        "Role: {} ({})\nTask: {}\nKnown remaining: {}\nStep outputs:\n{}\nIf Step outputs is empty and the task is a general writing/drafting/creative request, put the actual finished deliverable (e.g. the email or story) directly in `summary` and keep `findings` empty.",
         bot.id, bot.name, task, rem_txt, evidence_summary
     );
 

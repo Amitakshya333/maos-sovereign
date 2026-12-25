@@ -315,7 +315,7 @@ export function DiveIslandHost({
     apply({
       name: 'dive_state',
       seq: null,
-      data: { run_id: null, state: 'listening', mode, target_app: null, turn: 0, max_turns: 8, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
+      data: { run_id: null, state: 'listening', mode, target_app: null, turn: 0, max_turns: 12, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
     });
     if (mockRef.current) {
       apply({
@@ -338,7 +338,7 @@ export function DiveIslandHost({
         apply({
           name: 'dive_state',
           seq: null,
-          data: { run_id: null, state: 'idle', mode, target_app: null, turn: 0, max_turns: 8, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
+          data: { run_id: null, state: 'idle', mode, target_app: null, turn: 0, max_turns: 12, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
         });
         return;
       }
@@ -353,7 +353,7 @@ export function DiveIslandHost({
       apply({
         name: 'dive_state',
         seq: null,
-        data: { run_id: null, state: 'idle', mode, target_app: null, turn: 0, max_turns: 8, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
+        data: { run_id: null, state: 'idle', mode, target_app: null, turn: 0, max_turns: 12, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
       });
     }
   }, [apply, mode]);
@@ -366,7 +366,7 @@ export function DiveIslandHost({
       apply({
         name: 'dive_state',
         seq: null,
-        data: { run_id: null, state: 'idle', mode, target_app: null, turn: 0, max_turns: 8, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
+        data: { run_id: null, state: 'idle', mode, target_app: null, turn: 0, max_turns: 12, lease_expires_at: null, reason: null, ts: new Date().toISOString() },
       });
     if (!mockRef.current && voiceStartingRef.current) {
       voiceReleasePendingRef.current = true;

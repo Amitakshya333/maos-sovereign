@@ -45,7 +45,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WM_CLOSE, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
@@ -699,6 +699,15 @@ pub fn window_app_pid(hwnd: usize) -> u32 {
     resolve_uia_root(hwnd).0
 }
 
+/// Returns `true` when `hwnd` is currently minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: Plain read-only window state query on an HWND.
+    unsafe { IsIconic(hwnd_from_usize(hwnd)) }.as_bool()
+}
+
 /// Return all visible top-level windows matching `target_app`:
 /// - `explorer`: matches class `CabinetWClass` ONLY (never `Shell_TrayWnd` taskbar or `Progman` desktop).
 /// - UWP apps (`CalculatorApp`, `SystemSettings`): matches inner `CoreWindow` exe basename via
@@ -744,6 +753,9 @@ pub fn find_matching_windows(target_app: &str) -> Vec<usize> {
             }
         }
     }
+    // Prefer non-minimized windows first so capture never picks a guaranteed
+    // IsIconic window ahead of a live visible one.
+    out.sort_by_key(|&h| is_window_minimized(h));
     out
 }
 

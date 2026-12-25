@@ -247,7 +247,7 @@ impl Default for DiveConfig {
             default_mode: "dry_run".to_owned(),
             lease_secs: sovereign_agent::dive::policy::DEFAULT_LEASE_SECS,
             confirm_timeout_secs: sovereign_agent::dive::policy::DEFAULT_CONFIRM_TIMEOUT_SECS,
-            max_turns: 8,
+            max_turns: 12,
             max_seconds: 180,
             max_tokens: 300,
             max_frame_edge: 1280,
@@ -2770,7 +2770,7 @@ mod tests {
         assert_eq!(loaded.dive.default_mode, "dry_run");
         assert_eq!(loaded.dive.lease_secs, 600);
         assert_eq!(loaded.dive.confirm_timeout_secs, 15);
-        assert_eq!(loaded.dive.max_turns, 8);
+        assert_eq!(loaded.dive.max_turns, 12);
         assert!(!loaded.dive.protected_apps.is_empty());
         let pc = loaded.dive.to_policy_config();
         assert_eq!(pc.lease_secs, 600);
