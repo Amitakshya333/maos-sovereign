@@ -7,7 +7,7 @@
 //! Every daemon-supplied string is sanitized before it reaches the buffer.
 
 use super::approval_card::{ApprovalTier, BoundApprovalCard};
-use super::state::{ConnectionState, FocusPane, ShellState, StatusSnapshot, ViewId};
+use super::state::{ConnectionState, FocusPane, LayoutHitMap, ShellState, StatusSnapshot, ViewId};
 use super::theme::Theme;
 use crate::cli_output::{sanitize_multiline_text, sanitize_terminal_text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -759,6 +759,152 @@ fn rail_row_line(
     }
 }
 
+fn rail_group_layout(height: u16) -> Vec<(usize, ViewId)> {
+    let mut rows = Vec::new();
+    if height >= 28 {
+        let groups: &[&[ViewId]] = &[
+            &[
+                ViewId::Cockpit,
+                ViewId::Ring,
+                ViewId::Approvals,
+                ViewId::Chat,
+                ViewId::Code,
+                ViewId::Inbox,
+                ViewId::Mail,
+                ViewId::Routines,
+            ],
+            &[
+                ViewId::Vault,
+                ViewId::Library,
+                ViewId::Evidence,
+                ViewId::Knowledge,
+                ViewId::Artifacts,
+                ViewId::Contacts,
+                ViewId::Memory,
+            ],
+            &[ViewId::Models, ViewId::Monitor, ViewId::Activity],
+        ];
+        let mut y = 0usize;
+        for (gi, views) in groups.iter().enumerate() {
+            if gi > 0 {
+                y += 1;
+            }
+            y += 1; // heading
+            for &view in *views {
+                rows.push((y, view));
+                y += 1;
+            }
+        }
+        let footer_rows = 3usize;
+        let target = height as usize;
+        if target > y + footer_rows {
+            y = target - footer_rows;
+        } else {
+            y += 1;
+        }
+        y += 1; // separator rule
+        rows.push((y, ViewId::Settings));
+    } else {
+        let mut y = 1usize; // "Views" heading
+        for view in ViewId::RAIL_ORDER {
+            rows.push((y, view));
+            y += 1;
+        }
+    }
+    rows
+}
+
+/// Compute exact screen-space hit targets for mouse navigation.
+/// Shares `rail_group_layout` with `render_rail` so clicks never drift.
+pub fn compute_hit_map(area: Rect, state: &ShellState) -> LayoutHitMap {
+    let mut hits = LayoutHitMap::default();
+    if area.width < 80 || area.height < 24 {
+        return hits;
+    }
+    let [_, _, body_area, _, _] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas::<5>(area);
+
+    let main_outer = if body_area.width >= 96 {
+        let rail_w: u16 = if state.rail_visible {
+            RAIL_WIDTH.min(body_area.width)
+        } else {
+            0
+        };
+        let inspector_w: u16 = if state.inspector_visible {
+            INSPECTOR_WIDTH.min(body_area.width)
+        } else {
+            0
+        };
+        let rules: u16 = u16::from(rail_w > 0) + u16::from(inspector_w > 0);
+        let main_w = body_area
+            .width
+            .saturating_sub(rail_w)
+            .saturating_sub(inspector_w)
+            .saturating_sub(rules);
+        let mut x = body_area.x;
+        if rail_w > 0 {
+            let rail_area = Rect {
+                x,
+                y: body_area.y,
+                width: rail_w,
+                height: body_area.height,
+            };
+            let inner_y = if rail_area.height > 1 {
+                rail_area.y + 1
+            } else {
+                rail_area.y
+            };
+            let inner_h = rail_area.height.saturating_sub(u16::from(rail_area.height > 1));
+            hits.rail_area = Some(rail_area);
+            hits.rail_rows = rail_group_layout(inner_h)
+                .into_iter()
+                .map(|(offset, v)| (inner_y.saturating_add(offset as u16), v))
+                .collect();
+            x = x.saturating_add(rail_w + 1);
+        }
+        Rect {
+            x,
+            y: body_area.y,
+            width: main_w,
+            height: body_area.height,
+        }
+    } else {
+        Rect {
+            x: body_area.x,
+            y: body_area.y.saturating_add(1),
+            width: body_area.width,
+            height: body_area.height.saturating_sub(1),
+        }
+    };
+    hits.main_area = Some(main_outer);
+
+    let pad_x: u16 = if main_outer.width >= 20 { 2 } else { 0 };
+    let pad_y: u16 = if main_outer.height >= 8 { 1 } else { 0 };
+    let padded = Rect {
+        x: main_outer.x.saturating_add(pad_x),
+        y: main_outer.y.saturating_add(pad_y),
+        width: main_outer.width.saturating_sub(pad_x * 2),
+        height: main_outer.height.saturating_sub(pad_y),
+    };
+    let always_box = padded.height >= 22 && padded.width >= 36;
+    let show_compact =
+        !always_box && (state.focus == FocusPane::Composer || !state.composer.is_empty());
+    if always_box {
+        let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas::<2>(padded);
+        hits.composer_area = Some(rows[1]);
+    } else if show_compact && padded.height >= 2 {
+        let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas::<2>(padded);
+        hits.composer_area = Some(rows[1]);
+    }
+    hits
+}
+
 fn rail_lines(state: &ShellState, height: u16) -> Vec<Line<'static>> {
     let theme = &state.theme;
     let max_cols = RAIL_WIDTH as usize;
@@ -1032,10 +1178,14 @@ fn cockpit_lines(state: &ShellState, max_cols: usize, max_rows: usize) -> Vec<Li
         lines.push(Line::from(Span::styled(rule.clone(), theme.rule_style())));
     }
 
+    let latency_text = state
+        .last_poll_ms
+        .map(|ms| format!("{ms}ms"))
+        .unwrap_or_default();
     lines.push(section_header_line(
         state,
         "RUNTIME & GPU",
-        &[mode.as_str(), vram_text.as_str()],
+        &[mode.as_str(), vram_text.as_str(), latency_text.as_str()],
     ));
     lines.push(kv_line(theme, "connection", connection_text(state)));
     lines.push(kv_line(theme, "model", model_name));
@@ -1218,13 +1368,60 @@ fn ring_lines(state: &ShellState, max_item_rows: usize, max_cols: usize) -> Vec<
         lines.push(kv_line(theme, "filter", filter_value));
     }
     if state.is_empty_ring() {
-        lines.push(Line::from(Span::styled(
-            "No ring activity yet.".to_owned(),
-            theme.muted_style(),
-        )));
-        lines.push(Line::from(
-            "Run /ring <prompt> from the composer (:) or press Ctrl+K.".to_owned(),
-        ));
+        lines.push(Line::from(""));
+        if max_cols >= 52 {
+            let g = &state.glyphs;
+            let card_w = max_cols.clamp(46, 68);
+            let inner_w = card_w.saturating_sub(4);
+            let border = theme.rule_style();
+            let h = g.h_rule.repeat(card_w.saturating_sub(2));
+            lines.push(Line::from(Span::styled(
+                format!("{}{h}{}", g.round_tl(), g.round_tr()),
+                border,
+            )));
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", g.v_rule), border),
+                Span::styled(
+                    pad_to_width("No ring activity yet.", inner_w),
+                    theme.accent_style().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {}", g.v_rule), border),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", g.v_rule), border),
+                Span::styled(
+                    pad_to_width(
+                        "Run /ring <prompt> from the composer (:) or press Ctrl+K.",
+                        inner_w,
+                    ),
+                    theme.muted_style(),
+                ),
+                Span::styled(format!(" {}", g.v_rule), border),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", g.v_rule), border),
+                Span::styled(
+                    pad_to_width(
+                        "/dry on preview  |  g q Approvals  |  /help shortcuts",
+                        inner_w,
+                    ),
+                    theme.secondary_style(),
+                ),
+                Span::styled(format!(" {}", g.v_rule), border),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("{}{h}{}", g.round_bl(), g.round_br()),
+                border,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "No ring activity yet.".to_owned(),
+                theme.muted_style(),
+            )));
+            lines.push(Line::from(
+                "Run /ring <prompt> from the composer (:) or press Ctrl+K.".to_owned(),
+            ));
+        }
         return lines;
     }
 
@@ -2019,20 +2216,24 @@ fn render_help_modal(frame: &mut Frame<'_>, state: &ShellState, area: Rect) {
     if !state.help_open {
         return;
     }
-    let modal = modal_area(area, 72, 24);
+    let modal = modal_area(area, 76, 26);
     frame.render_widget(Clear, modal);
     let help_lines: Vec<Line<'static>> = [
-        "Ctrl+K            Command Palette",
-        "F2 or \\            Toggle Inspector",
+        "Ctrl+K            Command Palette (ranked fuzzy search)",
+        "F2 or \\           Toggle Inspector",
         "F3                Toggle Nav Rail",
         "F4                Dive HUD (loopback only)",
         "Alt+1..0          Jump to view",
         "g <letter>        Jump to view (SSH-safe)",
-        "Tab / Shift+Tab   Cycle pane focus",
-        "j / k             Move in list",
+        "Tab / Shift+Tab   Cycle pane focus (or autocomplete /cmd)",
+        "j / k / PgUp/PgDn Move in list / scroll Ring / Rail",
+        "Home / End        Jump to start or end",
+        "h / l or [ / ]    Switch Vault sub-tabs",
+        "Enter / Space     Toggle selected option in Settings",
         "/                 Filter Ring feed",
         "r                 Refresh status",
-        ":                 Focus composer",
+        ":                 Focus composer (Up/Down history, Ctrl+U/W)",
+        "Mouse click/wheel Jump rail, focus composer, scroll feed",
         "?                 This help sheet",
         "Ctrl+Y / Ctrl+N   Allow / deny focused card",
         "/send             Approve focused strict email",

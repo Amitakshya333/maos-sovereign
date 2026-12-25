@@ -30,7 +30,9 @@ fn shift_idx(current: &mut usize, len: usize, delta: isize) {
         *current = 0;
         return;
     }
-    let next = (*current as isize + delta).clamp(0, len as isize - 1);
+    let next = (*current as isize)
+        .saturating_add(delta)
+        .clamp(0, len as isize - 1);
     *current = next as usize;
 }
 

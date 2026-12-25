@@ -1080,3 +1080,173 @@ fn cockpit_ascii_and_no_color_with_kpi_cards_and_composer_box() {
         assert_eq!(cell.bg, Color::Reset, "bg must be Reset in NoColor");
     }
 }
+
+#[test]
+fn mouse_hit_map_matches_rendered_rail_composer_and_respects_modals() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+    use sovereign::tui::shell::render::compute_hit_map;
+
+    let mut state = make_state(ViewId::Cockpit);
+    happy_snapshot(&mut state);
+    state.rail_visible = true;
+    let area = Rect::new(0, 0, 120, 40);
+    let lines = buffer_lines(&draw(&state, area.width, area.height));
+    let hits = compute_hit_map(area, &state);
+
+    // Every mapped rail row actually contains the view's label in the rendered buffer.
+    for &(y, view) in &hits.rail_rows {
+        let row_text = &lines[y as usize];
+        assert!(
+            row_text.contains(view.label()),
+            "hit map row {y} expected {:?}, got {row_text:?}",
+            view.label()
+        );
+    }
+
+    // Left-clicking Settings in the rail switches straight to Settings.
+    let settings_y = hits
+        .rail_rows
+        .iter()
+        .find(|(_, v)| *v == ViewId::Settings)
+        .expect("Settings row")
+        .0;
+    state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: settings_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hits,
+    );
+    assert_eq!(state.active_view, ViewId::Settings);
+
+    // Left-clicking the composer box focuses Composer.
+    let comp = hits.composer_area.expect("composer box rect");
+    state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: comp.x + 2,
+            row: comp.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hits,
+    );
+    assert_eq!(state.focus, FocusPane::Composer);
+
+    // When a modal is open, mouse clicks are ignored (fail closed).
+    state.help_open = true;
+    state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: hits.rail_rows[0].0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hits,
+    );
+    assert_eq!(state.active_view, ViewId::Settings);
+}
+
+#[test]
+fn settings_toggle_rail_nav_vault_hl_and_ring_splash_work() {
+    let mut state = make_state(ViewId::Settings);
+    assert_eq!(state.theme.id, ThemeId::Dark);
+    // Row 0: theme cycle
+    let cmds = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(cmds, vec![ShellCommand::SetTheme(ThemeId::Light)]);
+    assert_eq!(state.theme.id, ThemeId::Light);
+
+    // Row 1: reduced_motion toggle
+    state.handle_key(key(KeyCode::Down));
+    assert!(!state.glyphs.reduced_motion);
+    state.handle_key(key(KeyCode::Char(' ')));
+    assert!(state.glyphs.reduced_motion);
+
+    // Row 2: ascii_mode toggle
+    state.handle_key(key(KeyCode::Down));
+    assert!(state.glyphs.unicode);
+    state.handle_key(key(KeyCode::Enter));
+    assert!(!state.glyphs.unicode);
+
+    // Row 3: bell_on_approval toggle
+    state.handle_key(key(KeyCode::Down));
+    assert!(!state.bell_on_approval);
+    state.handle_key(key(KeyCode::Enter));
+    assert!(state.bell_on_approval);
+
+    // Row 4: dry_run toggle
+    state.handle_key(key(KeyCode::Down));
+    let cmds = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(cmds, vec![ShellCommand::SetDryRun(true)]);
+    assert!(state.dry_run);
+
+    // Rail keyboard nav
+    state.active_view = ViewId::Cockpit;
+    state.focus = FocusPane::Rail;
+    state.handle_key(key(KeyCode::Down));
+    assert_eq!(state.active_view, ViewId::Ring);
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.focus, FocusPane::Main);
+
+    // Vault h/l sub-tab switching
+    state.active_view = ViewId::Vault;
+    let first_tab = state.views.vault.sub_tab;
+    state.handle_key(key(KeyCode::Char('l')));
+    assert_ne!(state.views.vault.sub_tab, first_tab);
+    state.handle_key(key(KeyCode::Char('h')));
+    assert_eq!(state.views.vault.sub_tab, first_tab);
+
+    // Real poll latency renders when present and Ring splash renders cleanly
+    state.active_view = ViewId::Cockpit;
+    state.last_poll_ms = Some(7);
+    assert!(render_text(&state, 120, 36).contains("7ms"));
+    state.active_view = ViewId::Ring;
+    state.glyphs = sovereign::tui::shell::theme::GlyphSet::new(true, false);
+    let splash = render_text(&state, 120, 36);
+    assert!(splash.contains("No ring activity yet."), "{splash}");
+    assert!(splash.contains('╭') && splash.contains('╯'), "{splash}");
+}
+
+#[test]
+fn ring_page_up_down_home_end_and_scroll_wheel_work() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use sovereign::tui::shell::render::compute_hit_map;
+    use ratatui::layout::Rect;
+
+    let mut state = make_state(ViewId::Ring);
+    for i in 0..30 {
+        state.push_ring_item(ring_item(Some(i), "token", "msg", false));
+    }
+    state.handle_key(key(KeyCode::PageUp));
+    assert_eq!(state.ring_scroll, 10);
+    state.handle_key(key(KeyCode::PageDown));
+    assert_eq!(state.ring_scroll, 0);
+    state.handle_key(key(KeyCode::Home));
+    assert_eq!(state.ring_scroll, 30);
+    state.handle_key(key(KeyCode::End));
+    assert_eq!(state.ring_scroll, 0);
+
+    let hits = compute_hit_map(Rect::new(0, 0, 120, 36), &state);
+    state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hits,
+    );
+    assert_eq!(state.ring_scroll, 3);
+    state.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hits,
+    );
+    assert_eq!(state.ring_scroll, 0);
+}

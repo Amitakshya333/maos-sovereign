@@ -2,7 +2,7 @@
 //! polling, supervised Ring SSE watcher, and `ShellCommand` execution.
 
 use super::approval_card::{ApprovalTier, BoundApprovalCard};
-use super::render::render_shell;
+use super::render::{compute_hit_map, render_shell};
 use super::state::{
     is_loopback_url, ConnectionState, RingFeedItem, ShellCommand, ShellOptions, ShellState,
     StatusSnapshot, ViewId,
@@ -15,7 +15,11 @@ use crate::daemon_client::reconnect::{ReconnectPolicy, SupervisedUpdate};
 use crate::daemon_client::ring::{RingStartRunRequest, RingStreamFrameEvent};
 use crate::daemon_client::{connect_or_start, ConnectionOptions, DaemonClient};
 use crate::terminal_prefs::{MotionMode, TerminalPrefs, TerminalTheme};
-use crossterm::event::{self, EnableBracketedPaste, DisableBracketedPaste, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEvent, KeyEventKind, MouseEvent,
+};
+use ratatui::layout::Rect;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -28,18 +32,25 @@ use tokio::sync::{mpsc, watch};
 /// Input forwarded from the blocking crossterm reader thread.
 enum ShellInput {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Paste(String),
     Resize,
 }
 
 /// Guaranteed terminal teardown (raw mode off, alternate screen left,
-/// bracketed paste off, cursor shown) on drop, including panic unwind.
+/// bracketed paste + mouse capture off, cursor shown) on drop, including panic unwind.
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        let _ = crossterm::execute!(out, DisableBracketedPaste, crossterm::cursor::Show, LeaveAlternateScreen);
+        let _ = crossterm::execute!(
+            out,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            crossterm::cursor::Show,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -453,9 +464,14 @@ async fn refresh_status(
     client: &DaemonClient,
     last_ok: &mut Option<Instant>,
 ) -> Vec<ShellCommand> {
+    let poll_started = Instant::now();
     let health = match client.fetch_health().await {
-        Ok(health) => health,
+        Ok(health) => {
+            state.last_poll_ms = Some(poll_started.elapsed().as_millis() as u64);
+            health
+        }
         Err(err) => {
+            state.last_poll_ms = None;
             state.connection = ConnectionState::DaemonDown {
                 reason: err.message,
             };
@@ -723,6 +739,7 @@ async fn handle_input(
     cfg: &SovereignConfig,
     watcher: &mut Option<SseWatcher>,
     last_ok: &mut Option<Instant>,
+    term_area: Rect,
 ) -> bool {
     match input {
         ShellInput::Key(key) => {
@@ -731,6 +748,16 @@ async fn handle_input(
             }
             let prev_view = state.active_view;
             let commands = state.handle_key(key);
+            let quit = execute_commands(commands, state, client, cfg, watcher, last_ok).await;
+            if !quit && state.active_view != prev_view {
+                refresh_active_view(state, client, cfg).await;
+            }
+            quit
+        }
+        ShellInput::Mouse(mouse) => {
+            let prev_view = state.active_view;
+            let hits = compute_hit_map(term_area, state);
+            let commands = state.handle_mouse(mouse, &hits);
             let quit = execute_commands(commands, state, client, cfg, watcher, last_ok).await;
             if !quit && state.active_view != prev_view {
                 refresh_active_view(state, client, cfg).await;
@@ -794,7 +821,12 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
     let terminal_guard = TerminalGuard;
     {
         let mut out = io::stdout();
-        if let Err(err) = crossterm::execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(err) = crossterm::execute!(
+            out,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             drop(terminal_guard);
             if let Some(daemon) = embedded.take() {
                 daemon.shutdown().await;
@@ -831,6 +863,11 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
                     break;
                 }
             }
+            Ok(Event::Mouse(mouse)) => {
+                if input_tx.send(ShellInput::Mouse(mouse)).is_err() {
+                    break;
+                }
+            }
             Ok(Event::Paste(text)) => {
                 if input_tx.send(ShellInput::Paste(text)).is_err() {
                     break;
@@ -861,11 +898,12 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
             biased;
             maybe_input = input_rx.recv() => {
                 let Some(input) = maybe_input else { break 'outer; };
-                let mut quit = handle_input(input, &mut state, &client, &cfg, &mut watcher, &mut last_ok).await;
+                let term_size = terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default();
+                let mut quit = handle_input(input, &mut state, &client, &cfg, &mut watcher, &mut last_ok, term_size).await;
                 while !quit {
                     match input_rx.try_recv() {
                         Ok(input) => {
-                            quit = handle_input(input, &mut state, &client, &cfg, &mut watcher, &mut last_ok).await;
+                            quit = handle_input(input, &mut state, &client, &cfg, &mut watcher, &mut last_ok, term_size).await;
                         }
                         Err(_) => break,
                     }

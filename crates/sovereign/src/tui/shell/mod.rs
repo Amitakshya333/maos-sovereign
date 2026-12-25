@@ -13,8 +13,8 @@ pub use approval_card::{
     ResolvedApprovalAction, SendCommandDecision,
 };
 pub use state::{
-    is_loopback_url, CommandPaletteState, ConnectionState, FocusPane, PaletteItem, RingFeedItem,
-    ShellCommand, ShellOptions, ShellState, StatusSnapshot, ViewId,
+    is_loopback_url, CommandPaletteState, ConnectionState, FocusPane, LayoutHitMap, PaletteItem,
+    RingFeedItem, ShellCommand, ShellOptions, ShellState, StatusSnapshot, ViewId, SLASH_COMMANDS,
 };
 pub use theme::{ColorMode, GlyphSet, Theme, ThemeId};
 pub use views::ViewsState;

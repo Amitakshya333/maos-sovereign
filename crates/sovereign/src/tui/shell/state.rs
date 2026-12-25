@@ -9,7 +9,8 @@ use crate::tui::shell::approval_card::{
 };
 use crate::tui::shell::theme::{ColorMode, GlyphSet, Theme, ThemeId};
 use crate::tui::shell::views::ViewsState;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use sovereign_types::NetStatus;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -626,6 +627,14 @@ pub fn is_loopback_url(url: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LayoutHitMap {
+    pub rail_area: Option<Rect>,
+    pub rail_rows: Vec<(u16, ViewId)>,
+    pub composer_area: Option<Rect>,
+    pub main_area: Option<Rect>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellState {
     pub active_view: ViewId,
@@ -669,6 +678,8 @@ pub struct ShellState {
     pub tick: usize,
     pub should_quit: bool,
     pub base_url: Option<String>,
+    /// Last measured daemon health round-trip latency in milliseconds (real data only).
+    pub last_poll_ms: Option<u64>,
     pub views: ViewsState,
 }
 
@@ -723,6 +734,7 @@ impl ShellState {
             tick: 0,
             should_quit: false,
             base_url: opts.base_url,
+            last_poll_ms: None,
             views: ViewsState::default(),
         }
     }
@@ -1049,6 +1061,130 @@ impl ShellState {
         }
     }
 
+    /// Toggle the currently selected Settings row live (`Enter` / `Space` on Settings view).
+    pub fn toggle_selected_setting(&mut self) -> Vec<ShellCommand> {
+        match self.views.ops.settings_selected {
+            0 => {
+                let next = self.theme.id.next();
+                self.set_theme(next);
+                self.set_banner(format!("Theme set to {}", next.label()), false);
+                vec![ShellCommand::SetTheme(next)]
+            }
+            1 => {
+                let next = !self.glyphs.reduced_motion;
+                self.glyphs.reduced_motion = next;
+                self.views.ops.reduced_motion = next;
+                self.set_banner(
+                    format!("Reduced motion {}", if next { "enabled" } else { "disabled" }),
+                    false,
+                );
+                Vec::new()
+            }
+            2 => {
+                let ascii_next = self.glyphs.unicode;
+                self.glyphs.unicode = !ascii_next;
+                self.views.ops.ascii_mode = ascii_next;
+                // Rebuild GlyphSet to keep every field consistent.
+                self.glyphs = GlyphSet::new(!ascii_next, self.glyphs.reduced_motion);
+                self.set_banner(
+                    format!("ASCII mode {}", if ascii_next { "enabled" } else { "disabled" }),
+                    false,
+                );
+                Vec::new()
+            }
+            3 => {
+                let next = !self.bell_on_approval;
+                self.bell_on_approval = next;
+                self.views.ops.bell_on_approval = next;
+                self.set_banner(
+                    format!("Bell on approval {}", if next { "enabled" } else { "disabled" }),
+                    false,
+                );
+                Vec::new()
+            }
+            4 => {
+                let next = !self.dry_run;
+                self.dry_run = next;
+                self.views.ops.dry_run_default = next;
+                self.set_banner(
+                    format!("Dry-run default {}", if next { "enabled" } else { "disabled" }),
+                    false,
+                );
+                vec![ShellCommand::SetDryRun(next)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_rail_view(&mut self, delta: isize) {
+        let len = ViewId::RAIL_ORDER.len();
+        let cur = ViewId::RAIL_ORDER
+            .iter()
+            .position(|&v| v == self.active_view)
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.switch_view(ViewId::RAIL_ORDER[next]);
+    }
+
+    fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+        col >= rect.x
+            && col < rect.x.saturating_add(rect.width)
+            && row >= rect.y
+            && row < rect.y.saturating_add(rect.height)
+    }
+
+    /// Handle terminal mouse input safely using a pure computed `LayoutHitMap`.
+    /// Never approves or denies approval cards via mouse clicks.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &LayoutHitMap) -> Vec<ShellCommand> {
+        if self.palette.open || self.help_open || self.dive_hud_open {
+            return Vec::new();
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(rail) = hits.rail_area {
+                    if Self::rect_contains(rail, mouse.column, mouse.row) {
+                        if let Some((_, view)) =
+                            hits.rail_rows.iter().find(|(y, _)| *y == mouse.row)
+                        {
+                            self.switch_view(*view);
+                            self.focus = FocusPane::Main;
+                        } else {
+                            self.focus = FocusPane::Rail;
+                        }
+                        return Vec::new();
+                    }
+                }
+                if let Some(composer) = hits.composer_area {
+                    if Self::rect_contains(composer, mouse.column, mouse.row) {
+                        self.focus = FocusPane::Composer;
+                        return Vec::new();
+                    }
+                }
+                if let Some(main) = hits.main_area {
+                    if Self::rect_contains(main, mouse.column, mouse.row) {
+                        self.focus = FocusPane::Main;
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if self.active_view == ViewId::Approvals {
+                    self.approvals.move_focus(-1);
+                } else if !self.views.move_selection(self.active_view, -1) {
+                    self.ring_scroll = self.ring_scroll.saturating_add(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.active_view == ViewId::Approvals {
+                    self.approvals.move_focus(1);
+                } else if !self.views.move_selection(self.active_view, 1) {
+                    self.ring_scroll = self.ring_scroll.saturating_sub(3);
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<ShellCommand> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
@@ -1293,6 +1429,29 @@ impl ShellState {
             return Vec::new();
         }
 
+        // Nav Rail keyboard navigation when Rail pane is focused.
+        if self.focus == FocusPane::Rail {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
+                    self.move_rail_view(1);
+                    return Vec::new();
+                }
+                KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
+                    self.move_rail_view(-1);
+                    return Vec::new();
+                }
+                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right if !ctrl && !alt => {
+                    self.focus = FocusPane::Main;
+                    return Vec::new();
+                }
+                KeyCode::Esc => {
+                    self.focus = FocusPane::Main;
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+
         // Normal-mode bindings.
         match key.code {
             KeyCode::Char('\\') if !ctrl && !alt => {
@@ -1316,6 +1475,11 @@ impl ShellState {
             KeyCode::Char('?') if !ctrl && !alt => {
                 self.help_open = true;
             }
+            KeyCode::Enter | KeyCode::Char(' ')
+                if !ctrl && !alt && self.active_view == ViewId::Settings =>
+            {
+                return self.toggle_selected_setting();
+            }
             KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
                 if self.active_view == ViewId::Approvals {
                     self.approvals.move_focus(1);
@@ -1330,10 +1494,42 @@ impl ShellState {
                     self.ring_scroll = self.ring_scroll.saturating_sub(1);
                 }
             }
-            KeyCode::Char(']') if !ctrl && !alt && self.active_view == ViewId::Vault => {
+            KeyCode::PageDown if !ctrl && !alt => {
+                if self.active_view == ViewId::Approvals {
+                    self.approvals.move_focus(5);
+                } else if !self.views.move_selection(self.active_view, 10) {
+                    self.ring_scroll = self.ring_scroll.saturating_sub(10);
+                }
+            }
+            KeyCode::PageUp if !ctrl && !alt => {
+                if self.active_view == ViewId::Approvals {
+                    self.approvals.move_focus(-5);
+                } else if !self.views.move_selection(self.active_view, -10) {
+                    self.ring_scroll = self.ring_scroll.saturating_add(10);
+                }
+            }
+            KeyCode::Home if !ctrl && !alt => {
+                if self.active_view == ViewId::Ring {
+                    self.ring_scroll = self.ring_feed.len();
+                } else {
+                    self.views.move_selection(self.active_view, isize::MIN / 2);
+                }
+            }
+            KeyCode::End if !ctrl && !alt => {
+                if self.active_view == ViewId::Ring {
+                    self.ring_scroll = 0;
+                } else {
+                    self.views.move_selection(self.active_view, isize::MAX / 2);
+                }
+            }
+            KeyCode::Char(']' | 'l') | KeyCode::Right
+                if !ctrl && !alt && self.active_view == ViewId::Vault =>
+            {
                 self.views.vault.next_tab();
             }
-            KeyCode::Char('[') if !ctrl && !alt && self.active_view == ViewId::Vault => {
+            KeyCode::Char('[' | 'h') | KeyCode::Left
+                if !ctrl && !alt && self.active_view == ViewId::Vault =>
+            {
                 self.views.vault.prev_tab();
             }
             KeyCode::Esc => {
