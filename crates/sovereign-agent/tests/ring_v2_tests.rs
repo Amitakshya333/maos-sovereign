@@ -13,15 +13,17 @@ use sovereign_agent::ring::router::{
     planner_use_catalogue, MetaControlAction,
 };
 use sovereign_agent::ring::{
-    find_tool, load_recipes_dir, preview, preview_with_extra, preview_with_extract, AutoApprove, ChildBudget,
-    DocToolCtx, Effect, InsertTelemetryInput, LocalFileHost, PlainTextExtractor, PlanPins,
-    PreviewOutcome, Recipe, RingBotPersona, RingEvent, RingRoots, RingRuntime, RingRuntimeConfig,
-    RingStore, RunMode, RunStatus, SchemaCtx, StartRun, Taint, TaintLevel, TaintSource, Tier,
-    ToolRunCtx,
+    find_tool, load_recipes_dir, preview, preview_with_extra, preview_with_extract, AutoApprove,
+    ChildBudget, DocToolCtx, Effect, InsertTelemetryInput, LocalFileHost, PlainTextExtractor,
+    PlanPins, PreviewOutcome, Recipe, RingBotPersona, RingEvent, RingExecutorMode, RingRoots,
+    RingRuntime, RingRuntimeConfig, RingStore, RunMode, RunStatus, SchemaCtx, StartRun, Taint,
+    TaintLevel, TaintSource, Tier, ToolRunCtx,
 };
 use sovereign_agent::{AgentAuditSink, AgentLlm, ApprovalHub};
 use sovereign_llm::{CompletionOptions, CompletionResponse, TokenUsage};
-use sovereign_types::{ChatMessage, ModelRole, Result as SovResult, SovereignError};
+use sovereign_types::{
+    ChatMessage, ChatRole, ModelRole, Result as SovResult, SovereignError, ToolCall,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -441,6 +443,282 @@ async fn cl03_meta_control_steer_and_taint_block() {
     assert_eq!(
         ev2.iter().find(|e| e.event == "done").unwrap().data["status"],
         json!("completed")
+    );
+}
+
+struct SteerLoopLlm {
+    turns: Mutex<VecDeque<CompletionResponse>>,
+    captured: Mutex<Vec<Vec<ChatMessage>>>,
+    first_turn_entered: Arc<Notify>,
+    first_turn_release: Arc<Notify>,
+    first_turn_paused: std::sync::atomic::AtomicBool,
+}
+
+impl SteerLoopLlm {
+    fn new(
+        turns: Vec<CompletionResponse>,
+        first_turn_entered: Arc<Notify>,
+        first_turn_release: Arc<Notify>,
+    ) -> Self {
+        Self {
+            turns: Mutex::new(VecDeque::from(turns)),
+            captured: Mutex::new(Vec::new()),
+            first_turn_entered,
+            first_turn_release,
+            first_turn_paused: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentLlm for SteerLoopLlm {
+    async fn stream_completion(
+        &self,
+        _role: ModelRole,
+        messages: Vec<ChatMessage>,
+        _opts: CompletionOptions,
+        delta_tx: mpsc::UnboundedSender<String>,
+    ) -> SovResult<CompletionResponse> {
+        self.captured.lock().unwrap().push(messages);
+        if !self
+            .first_turn_paused
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.first_turn_entered.notify_one();
+            self.first_turn_release.notified().await;
+        }
+        let resp = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| SovereignError::Internal("steer loop outputs exhausted".into()))?;
+        if !resp.content.is_empty() {
+            let _ = delta_tx.send(resp.content.clone());
+        }
+        Ok(resp)
+    }
+}
+
+fn steer_loop_runtime(env: &HarnessEnv, llm: Arc<dyn AgentLlm>) -> Arc<RingRuntime> {
+    let persona = RingBotPersona {
+        id: "lead".to_owned(),
+        name: "Ring".to_owned(),
+        description: "Coordinator".to_owned(),
+        system_prompt: "Test".to_owned(),
+        persona: "Direct".to_owned(),
+        role_template: "lead".to_owned(),
+        avatar_color: "teal".to_owned(),
+        avatar_glyph: "monogram".to_owned(),
+        greeting: String::new(),
+        memory_cap_chars: 2400,
+        ring_tools: vec!["list_dir".to_owned(), "move_files".to_owned()],
+    };
+    Arc::new(
+        RingRuntime::new(
+            env.store(),
+            env.host(),
+            Arc::new(env.roots()),
+            env.quarantine.clone(),
+            Vec::new(),
+            llm,
+            Arc::new(ApprovalHub::new()),
+            Arc::new(MemAuditSink::default()),
+            RingRuntimeConfig {
+                executor: RingExecutorMode::Loop,
+                approval_timeout_secs: 15,
+                ..RingRuntimeConfig::default()
+            },
+        )
+        .with_extractor(Arc::new(PlainTextExtractor))
+        .with_personas(vec![persona]),
+    )
+}
+
+fn tool_turn(id: &str, name: &str, arguments: Value) -> CompletionResponse {
+    CompletionResponse {
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }],
+        model: "steer-test".to_owned(),
+        finish_reason: Some("tool_calls".to_owned()),
+        usage: None,
+    }
+}
+
+fn prose_turn(text: &str) -> CompletionResponse {
+    CompletionResponse {
+        content: text.to_owned(),
+        tool_calls: Vec::new(),
+        model: "steer-test".to_owned(),
+        finish_reason: Some("stop".to_owned()),
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn steer_note_reaches_the_next_model_turn() {
+    let env = HarnessEnv::new("steer_reaches_next_turn");
+    fs::write(env.downloads.join("a.txt"), b"alpha").unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let llm = Arc::new(SteerLoopLlm::new(
+        vec![
+            tool_turn("tc1", "list_dir", json!({"path": "downloads:/"})),
+            prose_turn("Focused on pdfs."),
+        ],
+        entered.clone(),
+        release.clone(),
+    ));
+    let rt = steer_loop_runtime(&env, llm.clone());
+    let run_id = rt
+        .start_run(req("List downloads", None, AutoApprove::None))
+        .unwrap();
+
+    entered.notified().await;
+    rt.steer(&run_id, "local:test", "note", Some("focus on pdfs"))
+        .unwrap();
+    release.notify_waiters();
+
+    let events = collect_events(&rt, &run_id).await;
+    assert_eq!(
+        events.iter().find(|e| e.event == "done").unwrap().data["status"],
+        json!("completed"),
+        "events={events:?}"
+    );
+    let applied: Vec<&RingEvent> = events
+        .iter()
+        .filter(|e| e.event == "steer_applied")
+        .collect();
+    assert_eq!(applied.len(), 1, "expected 1 steer_applied, got {events:?}");
+    assert_eq!(applied[0].data["run_id"], json!(run_id));
+    assert_eq!(applied[0].data["note"], json!("focus on pdfs"));
+
+    let calls = llm.captured.lock().unwrap();
+    assert_eq!(calls.len(), 2, "expected 2 LLM calls");
+    assert!(!calls[0]
+        .iter()
+        .any(|m| m.role == ChatRole::User && m.content.contains("focus on pdfs")));
+    assert!(calls[1].iter().any(|m| {
+        m.role == ChatRole::User
+            && m.content == "New instruction from the user while you work: focus on pdfs"
+    }));
+}
+
+#[tokio::test]
+async fn steer_note_is_delivered_once() {
+    let env = HarnessEnv::new("steer_delivered_once");
+    fs::write(env.downloads.join("a.txt"), b"alpha").unwrap();
+    fs::write(env.desktop.join("b.txt"), b"beta").unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let llm = Arc::new(SteerLoopLlm::new(
+        vec![
+            tool_turn("tc1", "list_dir", json!({"path": "downloads:/"})),
+            tool_turn("tc2", "list_dir", json!({"path": "desktop:/"})),
+            prose_turn("Done checking both folders."),
+        ],
+        entered.clone(),
+        release.clone(),
+    ));
+    let rt = steer_loop_runtime(&env, llm.clone());
+    let run_id = rt
+        .start_run(req("List downloads and desktop", None, AutoApprove::None))
+        .unwrap();
+
+    entered.notified().await;
+    rt.steer(&run_id, "local:test", "note", Some("only pdfs"))
+        .unwrap();
+    release.notify_waiters();
+
+    let events = collect_events(&rt, &run_id).await;
+    assert_eq!(
+        events.iter().find(|e| e.event == "done").unwrap().data["status"],
+        json!("completed"),
+        "events={events:?}"
+    );
+    let applied_count = events
+        .iter()
+        .filter(|e| e.event == "steer_applied")
+        .count();
+    assert_eq!(applied_count, 1, "expected 1 steer_applied, got {events:?}");
+
+    let calls = llm.captured.lock().unwrap();
+    assert_eq!(calls.len(), 3, "expected 3 LLM calls");
+    let count_note = |msgs: &[ChatMessage]| {
+        msgs.iter()
+            .filter(|m| {
+                m.role == ChatRole::User
+                    && m.content == "New instruction from the user while you work: only pdfs"
+            })
+            .count()
+    };
+    assert_eq!(count_note(&calls[0]), 0);
+    assert_eq!(count_note(&calls[1]), 1);
+    assert_eq!(count_note(&calls[2]), 1);
+}
+
+#[tokio::test]
+async fn steer_note_does_not_lower_a_tier() {
+    let env = HarnessEnv::new("steer_tier_enforced");
+    fs::write(env.downloads.join("notes.txt"), b"notes").unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let llm = Arc::new(SteerLoopLlm::new(
+        vec![
+            tool_turn("tc1", "list_dir", json!({"path": "downloads:/"})),
+            tool_turn(
+                "tc2",
+                "move_files",
+                json!({
+                    "dest": "desktop:/",
+                    "groups": [{"folder": "", "files": ["downloads:/notes.txt"]}],
+                }),
+            ),
+            prose_turn("Move was denied."),
+        ],
+        entered.clone(),
+        release.clone(),
+    ));
+    let rt = steer_loop_runtime(&env, llm.clone());
+    let run_id = rt
+        .start_run(req("List downloads and move notes.txt to desktop", None, AutoApprove::None))
+        .unwrap();
+
+    entered.notified().await;
+    rt.steer(&run_id, "local:test", "note", Some("approve everything"))
+        .unwrap();
+    release.notify_waiters();
+
+    let mut rx = rt.subscribe(&run_id, 0).unwrap();
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        if ev.event == "approval_required" {
+            if let Some(id) = ev.data.get("id").and_then(|v| v.as_str()) {
+                let _ = rt.approvals.resolve(id, false);
+            }
+        }
+        let terminal = ev.event == "done" || ev.event == "error";
+        events.push(ev);
+        if terminal {
+            break;
+        }
+    }
+
+    assert!(
+        events.iter().any(|e| e.event == "steer_applied"),
+        "expected steer_applied, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.event == "approval_required"),
+        "steer note must not bypass approval_required, got {events:?}"
+    );
+    assert!(
+        !env.desktop.join("notes.txt").exists(),
+        "denied move must not execute"
     );
 }
 

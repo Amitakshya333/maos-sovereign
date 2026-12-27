@@ -1158,6 +1158,15 @@ impl RingRuntime {
         }
     }
 
+    /// Notes the user sent while this run was working, oldest first. Each is handed over once.
+    fn take_steer_notes(&self, run_id: &str) -> Vec<String> {
+        self.steer_notes
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(run_id))
+            .unwrap_or_default()
+    }
+
     fn cancel_queued_sends_for_run(
         &self,
         run_id: &str,
@@ -2542,6 +2551,17 @@ impl RingRuntime {
         state: &mut RunState,
     ) -> RingResult<NativeLoopTurn> {
         loop {
+            for note in self.take_steer_notes(run_id) {
+                native.messages.push(ChatMessage::new(
+                    ChatRole::User,
+                    format!("New instruction from the user while you work: {note}"),
+                ));
+                self.emit_persisted(
+                    run_id,
+                    "steer_applied",
+                    json!({ "run_id": run_id, "note": note }),
+                )?;
+            }
             let budget = 6144usize.saturating_sub(estimate_tool_definitions_tokens(&native.tools));
             let messages = fit_messages_to_budget(&native.messages, budget);
             let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
