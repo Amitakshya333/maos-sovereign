@@ -32,6 +32,7 @@ tower-http.workspace = true
 tracing.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
+vt100 = "0.18.1"
 sovereign-types.workspace = true
 sovereign-safety = { path = "../sovereign-safety" }
 sovereign-llm = { path = "../sovereign-llm" }
