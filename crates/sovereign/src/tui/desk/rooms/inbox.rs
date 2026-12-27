@@ -2139,14 +2139,12 @@ pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
     let tab = s.tab[Room::Inbox.idx()].min(2);
     let mut fx = Vec::new();
     match tab {
-        1 => {
-            if !s.inbox.mail_loading {
-                s.inbox.mail_loading = true;
-                s.inbox.mail_error = None;
-                fx.push(msg::Fx::Inbox(Fx::LoadMail {
-                    folder: s.inbox.mail_folder.clone(),
-                }));
-            }
+        1 if !s.inbox.mail_loading => {
+            s.inbox.mail_loading = true;
+            s.inbox.mail_error = None;
+            fx.push(msg::Fx::Inbox(Fx::LoadMail {
+                folder: s.inbox.mail_folder.clone(),
+            }));
         }
         2 if !s.inbox.contacts_loading => {
             s.inbox.contacts_loading = true;
