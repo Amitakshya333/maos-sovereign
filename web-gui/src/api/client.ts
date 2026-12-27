@@ -215,13 +215,13 @@ export async function fetchNetmon(): Promise<NetmonSnapshot> {
   return apiJson<NetmonSnapshot>('/api/netmon');
 }
 
-export async function fetchAudit(since = 0): Promise<AuditEvent[]> {
-  const data = await apiJson<{ events: AuditEvent[] }>(`/api/audit?since=${since}`);
+export async function fetchAudit(since = 0, limit = 200): Promise<AuditEvent[]> {
+  const data = await apiJson<{ events: AuditEvent[] }>(`/api/audit?since=${since}&limit=${limit}`);
   return data.events;
 }
 
-export async function verifyAudit(): Promise<AuditVerifyResult> {
-  return apiJson<AuditVerifyResult>('/api/audit/verify');
+export async function verifyAudit(full = false): Promise<AuditVerifyResult> {
+  return apiJson<AuditVerifyResult>(`/api/audit/verify${full ? '?full=1' : ''}`);
 }
 
 export interface StreamHandlers {

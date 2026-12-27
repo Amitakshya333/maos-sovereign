@@ -191,10 +191,15 @@ export function useRingRun() {
       activeKeyRef.current = key;
       const mySeq = ++attachSeq.current;
 
-      // If we already have a live stream or cached state for this exact run_id, restore immediately.
+      // Restore cached state immediately for the active live stream or a completed run.
       const existing = cacheRef.current.get(key);
       const existingStream = streamsRef.current.get(key);
-      if (existing && existing.run_id === run_id && existingStream && existing.terminal === null) {
+      if (
+        existing &&
+        existing.run_id === run_id &&
+        ((existingStream && existing.terminal === null) ||
+          (existing.terminal !== null && (existing.reply !== null || existing.feed.length > 0)))
+      ) {
         setState(existing);
         setOpError(null);
         return;

@@ -117,6 +117,8 @@ const UNREAD_KEY = 'maos:cw:unread-threads';
 const LOOK_PREFS_KEY = 'maos:cw:avatar-looks';
 const BACKUP_MODEL_KEY = 'maos:cw:backup-models';
 const INSTRUCTIONS_KEY = 'maos:cw:instructions';
+const LAST_BOT_KEY = 'maos:cw:last-bot';
+const LAST_THREAD_KEY = 'maos:cw:last-thread';
 const RIGHT_TAB_KEY = 'maos:ring:right-tab';
 const PERSISTED_RIGHT_TABS = new Set<RightTab>(['overview', 'files', 'threads', 'settings']);
 
@@ -718,6 +720,8 @@ export function RingWorkspaceView() {
         const handoffThread = window.localStorage.getItem('maos:cw:active-thread');
         const handoffNew = window.localStorage.getItem('maos:cw:new-thread');
         const draftPrompt = window.localStorage.getItem('maos:cw:draft-prompt');
+        const savedLastBot = window.localStorage.getItem(LAST_BOT_KEY);
+        const savedLastThread = window.localStorage.getItem(LAST_THREAD_KEY);
         if (handoffBot) window.localStorage.removeItem('maos:cw:active-bot');
         if (handoffThread) window.localStorage.removeItem('maos:cw:active-thread');
         if (handoffNew) window.localStorage.removeItem('maos:cw:new-thread');
@@ -726,47 +730,62 @@ export function RingWorkspaceView() {
           setInstruction(draftPrompt);
         }
 
+        const effectiveThread = handoffThread ?? (!runHashId() ? savedLastThread : null);
+        const effectiveBot = handoffBot ?? (!runHashId() ? savedLastBot : null);
+
         if (handoffNew) {
           setSelectedThreadId(null);
           setThreadTurns([]);
           setThreadFiles([]);
           setSelectedRunId(null);
+          window.localStorage.removeItem(LAST_THREAD_KEY);
           run.reset(true);
-        } else if (handoffThread) {
-          const threadRuns = r.filter((x) => (x.thread_id || x.run_id) === handoffThread);
-          const targetRun = threadRuns[0] ?? r.find((x) => x.bot_id === handoffBot);
-          setSelectedThreadId(handoffThread);
-          if (handoffBot) setActiveCoworkerId(handoffBot);
+        } else if (effectiveThread) {
+          const threadRuns = r.filter((x) => (x.thread_id || x.run_id) === effectiveThread);
+          const targetRun = threadRuns[0] ?? (effectiveBot ? r.find((x) => x.bot_id === effectiveBot) : undefined);
+          setSelectedThreadId(effectiveThread);
+          if (effectiveBot) setActiveCoworkerId(effectiveBot);
           if (targetRun) {
             setSelectedRunId(targetRun.run_id);
-            await run.attach(targetRun.run_id, handoffThread);
+            await run.attach(targetRun.run_id, effectiveThread);
           } else {
             try {
-              const detail = await getThreadDetail(handoffThread);
+              const detail = await getThreadDetail(effectiveThread);
               setThreadTurns(detail.runs);
               const tid = detail.thread.active_run_id ?? detail.runs[detail.runs.length - 1]?.run_id ?? null;
               if (tid) {
                 setSelectedRunId(tid);
-                await run.attach(tid, handoffThread);
+                await run.attach(tid, effectiveThread);
               }
             } catch {
-              // fallback
+              // Saved thread no longer exists; fall back cleanly.
+              window.localStorage.removeItem(LAST_THREAD_KEY);
+              if (initialId) {
+                setSelectedRunId(initialId);
+                const match = r.find((x) => x.run_id === initialId);
+                const fallbackThread = match?.thread_id || match?.run_id || null;
+                if (fallbackThread) setSelectedThreadId(fallbackThread);
+                if (match?.bot_id) setActiveCoworkerId(match.bot_id);
+                await run.attach(initialId, fallbackThread ?? undefined);
+              }
             }
           }
-        } else if (handoffBot) {
-          setActiveCoworkerId(handoffBot);
-          const botRun = r.find((x) => x.bot_id === handoffBot);
+        } else if (effectiveBot) {
+          setActiveCoworkerId(effectiveBot);
+          const botRun = r.find((x) => x.bot_id === effectiveBot);
           if (botRun) {
+            const tid = botRun.thread_id || botRun.run_id;
             setSelectedRunId(botRun.run_id);
-            setSelectedThreadId(botRun.thread_id || botRun.run_id);
-            await run.attach(botRun.run_id);
+            setSelectedThreadId(tid);
+            await run.attach(botRun.run_id, tid);
           }
         } else if (initialId) {
           setSelectedRunId(initialId);
-          await run.attach(initialId);
           const match = r.find((x) => x.run_id === initialId);
-          if (match?.thread_id) setSelectedThreadId(match.thread_id);
+          const fallbackThread = match?.thread_id || match?.run_id || null;
+          if (fallbackThread) setSelectedThreadId(fallbackThread);
           if (match?.bot_id) setActiveCoworkerId(match.bot_id);
+          await run.attach(initialId, fallbackThread ?? undefined);
         }
       } catch (err) {
         if (isRingDisabled(err)) setDisabled(true);
@@ -779,6 +798,18 @@ export function RingWorkspaceView() {
     void loadWorkspace();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authNeeded]);
+
+  // Remember active coworker & thread across view switches (e.g. Ring -> Code -> Ring).
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LAST_BOT_KEY, activeCoworkerId);
+      if (selectedThreadId) {
+        window.localStorage.setItem(LAST_THREAD_KEY, selectedThreadId);
+      }
+    } catch {
+      // storage optional
+    }
+  }, [activeCoworkerId, selectedThreadId]);
 
   // Keep live coworker memory count synced for Settings -> Knows (D5)
   useEffect(() => {
@@ -1139,6 +1170,11 @@ export function RingWorkspaceView() {
       setThreadTurns([]);
       setThreadFiles([]);
       setSelectedRunId(null);
+      try {
+        window.localStorage.removeItem(LAST_THREAD_KEY);
+      } catch {
+        // storage optional
+      }
       run.reset(true);
       window.history.replaceState(null, '', '#/ring');
       inputRef.current?.focus();
@@ -1153,6 +1189,11 @@ export function RingWorkspaceView() {
       setThreadTurns([]);
       setThreadFiles([]);
       setSelectedRunId(null);
+      try {
+        window.localStorage.removeItem(LAST_THREAD_KEY);
+      } catch {
+        // storage optional
+      }
       run.reset(true);
       window.history.replaceState(null, '', '#/ring');
       inputRef.current?.focus();
@@ -1242,8 +1283,28 @@ export function RingWorkspaceView() {
         enable_thinking: modelSel.enableThinking || undefined,
       });
       if (res) {
-        if (res.thread_id) setSelectedThreadId(res.thread_id);
+        const nextThreadId = res.thread_id ?? res.run_id;
+        setSelectedThreadId(nextThreadId);
         setSelectedRunId(res.run_id);
+        setThreads((prev) => {
+          if (prev.some((t) => t.thread_id === nextThreadId)) return prev;
+          const nowIso = new Date().toISOString();
+          return [
+            {
+              thread_id: nextThreadId,
+              user_id: 'local',
+              title: promptText.trim().slice(0, 80) || activeCoworker.name,
+              compacted_summary: '',
+              active_run_id: res.run_id,
+              waiting_approval: false,
+              run_count: 1,
+              created_at: nowIso,
+              updated_at: nowIso,
+              bot_id: activeCoworker.id,
+            },
+            ...prev,
+          ];
+        });
         void refreshLists();
         return true;
       }

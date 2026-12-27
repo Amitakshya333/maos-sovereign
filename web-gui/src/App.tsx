@@ -371,7 +371,7 @@ export function App() {
   };
 
   return (
-    <div className="app-root cw-app-root" data-rail={isMobile ? 'compact' : 'rail'} data-ring={ringOn ? 'on' : 'off'} data-code={codeOn ? 'on' : 'off'}>
+    <div className="app-root cw-app-root" data-rail={isMobile ? 'compact' : 'rail'} data-ring={ringOn ? 'on' : 'off'} data-code={codeOn ? 'on' : 'off'} data-view={activeView}>
       <div className="app-shell">
         <Header
           activeView={activeView}

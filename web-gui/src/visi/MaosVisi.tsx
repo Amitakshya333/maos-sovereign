@@ -42,7 +42,7 @@ export type VisiMood =
 
 type VisiModule = typeof import('./visiLazy');
 
-const MAX_LIVE_WEBGL = 6;
+const MAX_LIVE_WEBGL = 3;
 let liveWebglCount = 0;
 let webglProbe: boolean | null = null;
 
@@ -223,7 +223,7 @@ export function MaosVisi({
   surface,
   reaction,
   interactive = true,
-  freeLife = true,
+  freeLife = false,
   onReactionLabel,
   forceLive = false,
   preferSnapshot = false,
@@ -269,6 +269,7 @@ export function MaosVisi({
   const rx = reactionMeta(effectiveLook.reaction);
   const useSnapshotOnly =
     preferSnapshot ||
+    !docVisible ||
     (!forceLive && sizeHint !== undefined && sizeHint <= 24) ||
     rx.still;
 
@@ -505,7 +506,8 @@ export function MaosVisi({
   }
 
   const { Visi } = mod;
-  const keepAlive = docVisible && !rx.still && (effectiveLook.reaction === 'lively' || freeLife);
+  // Let idle WebGL avatars settle after IDLE_SETTLE_MS; hover/pointer/mood changes wake them immediately.
+  const keepAlive = false;
   return (
     <span
       className={`maos-visi ${interactive ? 'maos-visi-interactive' : ''} ${className}`.trim()}

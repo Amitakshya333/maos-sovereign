@@ -628,6 +628,13 @@ struct IngestApiResponse {
 #[derive(Debug, Deserialize)]
 struct AuditQuery {
     since: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditVerifyQuery {
+    #[serde(default)]
+    full: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1790,9 +1797,12 @@ async fn get_audit(
     if !caller.is_admin() {
         return api_error(StatusCode::FORBIDDEN, "forbidden: admin required");
     }
+    const DEFAULT_AUDIT_LIMIT: usize = 500;
+    const MAX_AUDIT_LIMIT: usize = 5000;
     let since = query.since.unwrap_or(0);
+    let limit = query.limit.unwrap_or(DEFAULT_AUDIT_LIMIT).clamp(1, MAX_AUDIT_LIMIT);
     let audit = state.audit.clone();
-    match tokio::task::spawn_blocking(move || audit.events_since(since)).await {
+    match tokio::task::spawn_blocking(move || audit.events_tail(since, limit)).await {
         Ok(Ok(events)) => Json(serde_json::json!({ "events": events })).into_response(),
         Ok(Err(err)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => api_error(
@@ -1805,12 +1815,22 @@ async fn get_audit(
 async fn get_audit_verify(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    Query(query): Query<AuditVerifyQuery>,
 ) -> Response {
     if !caller.is_admin() {
         return api_error(StatusCode::FORBIDDEN, "forbidden: admin required");
     }
+    let full = query.full.unwrap_or(false);
     let audit = state.audit.clone();
-    match tokio::task::spawn_blocking(move || audit.verify()).await {
+    match tokio::task::spawn_blocking(move || {
+        if full {
+            audit.verify()
+        } else {
+            audit.verify_incremental()
+        }
+    })
+    .await
+    {
         Ok(res) => Json(res).into_response(),
         Err(err) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -116,8 +116,8 @@ fn drop_poll_is_idempotent_on_reingest() {
     assert_eq!(db.count_series(&caller, "src_mfg").unwrap(), 1440);
     assert_eq!(db.count_records(&caller, "src_mfg").unwrap(), 484);
     assert_eq!(db.count_manifest(&caller, "src_mfg", None).unwrap(), 4);
-    // Unchanged files still emit started + ingested pairs (attempts are audited).
-    assert_eq!(audit.events_since(0).unwrap().len(), 16);
+    // Only the first poll is audited: 4 started + ingested pairs.
+    assert_eq!(audit.events_since(0).unwrap().len(), 8);
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -650,6 +650,33 @@ fn ingest_failure_rolls_back_manifest_and_keeps_file_out_of_done() {
         audit_kinds(&audit),
         vec!["source_file_ingest_started", "source_file_ingest_failed"]
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A watched folder is polled every 30 seconds: only real changes reach the ledger.
+#[test]
+fn unchanged_watched_files_are_not_audited() {
+    let root = fresh_dir("quiet_scan");
+    let folder = root.join("watched");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("note.md");
+    std::fs::write(&file, "first").unwrap();
+    let (db, audit) = open_db_audit(&root);
+    let caller = admin();
+    let source = watched_source("src_quiet", &folder, "ops");
+    let scan = || scan_watched_folder_once(&db, &caller, Some(&audit), &source).unwrap();
+    let pair = ["source_file_ingest_started", "source_file_ingested"];
+
+    assert_eq!(scan().ingested, 1);
+    for _ in 0..3 {
+        assert_eq!(scan().skipped_unchanged, 1);
+    }
+    assert_eq!(audit_kinds(&audit), pair);
+
+    std::fs::write(&file, "second").unwrap();
+    assert_eq!(scan().ingested, 1);
+    assert_eq!(audit_kinds(&audit), [pair, pair].concat());
+    assert!(audit.verify().unwrap().ok);
     let _ = std::fs::remove_dir_all(&root);
 }
 

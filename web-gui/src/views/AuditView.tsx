@@ -53,6 +53,8 @@ function auditDetailRows(ev: AuditEvent): Array<{ label: string; value: string }
   return rows;
 }
 
+const AUDIT_PAGE_SIZE = 100;
+
 export const AuditView: React.FC = () => {
   const {
     auditEvents,
@@ -63,6 +65,7 @@ export const AuditView: React.FC = () => {
   } = useSession();
   const [verification, setVerification] = useState<AuditVerifyResult | null>(null);
   const [kindFilter, setKindFilter] = useState<string>('ALL');
+  const [page, setPage] = useState<number>(0);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [verifying, setVerifying] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -91,7 +94,7 @@ export const AuditView: React.FC = () => {
     if (adminDenied) return;
     setVerifying(true);
     try {
-      const res = await verifyAudit();
+      const res = await verifyAudit(true);
       setVerification(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -141,6 +144,21 @@ export const AuditView: React.FC = () => {
         : auditEvents.filter((e) => String(e.event?.kind ?? '') === kindFilter);
     return [...list].reverse();
   }, [auditEvents, kindFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredEvents.length / AUDIT_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pagedEvents = useMemo(
+    () =>
+      filteredEvents.slice(
+        safePage * AUDIT_PAGE_SIZE,
+        (safePage + 1) * AUDIT_PAGE_SIZE,
+      ),
+    [filteredEvents, safePage],
+  );
+
+  useEffect(() => {
+    setPage(0);
+  }, [kindFilter]);
 
   const matrixBuckets = useMemo<MatrixBucket[]>(() => {
     const counts = new Map<string, number>();
@@ -343,7 +361,7 @@ export const AuditView: React.FC = () => {
             </select>
           </div>
           <span className="text-muted tabular" style={{ fontSize: 12 }}>
-            Showing {filteredEvents.length} of {auditEvents.length} event(s)
+            Showing {pagedEvents.length} of {filteredEvents.length} recent event(s)
           </span>
         </div>
 
@@ -381,7 +399,7 @@ export const AuditView: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {filteredEvents.map((ev) => {
+                {pagedEvents.map((ev) => {
                   const kind = String(ev.event?.kind ?? 'event');
                   return (
                     <tr
@@ -407,6 +425,32 @@ export const AuditView: React.FC = () => {
                 })}
               </tbody>
             </table>
+            {totalPages > 1 && (
+              <div
+                className="row"
+                style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}
+              >
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={safePage === 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                >
+                  Prev
+                </button>
+                <span className="text-muted tabular" style={{ fontSize: 12 }}>
+                  Page {safePage + 1} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={safePage >= totalPages - 1}
+                  onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                >
+                  Next
+                </button>
+              </div>
+            )}
           </div>
         )}
 

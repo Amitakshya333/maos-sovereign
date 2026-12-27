@@ -109,12 +109,11 @@
 }
 
 .cw-visi-alive {
-  animation: visiFloat 3.6s ease-in-out infinite;
-  will-change: transform;
+  animation: none;
 }
 
 .cw-visi-alive:hover {
-  animation-play-state: paused;
+  animation: visiFloat 3.6s ease-in-out infinite;
 }
 
 /* Hidden document: pause the looping/arrival animations above. */

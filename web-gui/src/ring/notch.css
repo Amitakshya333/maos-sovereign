@@ -24,11 +24,11 @@
   );
   --island-spring-dur: 340ms;
   --island-bg: rgb(0 0 0);
-  --island-bg-smoked: rgba(10, 10, 12, 0.58);
+  --island-bg-smoked: rgba(12, 12, 16, 0.90);
   --island-bg-solid: linear-gradient(180deg, rgba(20, 20, 26, 0.99) 0%, rgba(6, 6, 9, 0.99) 100%);
   --island-bg-solid-flat: rgb(8, 8, 11);
-  --island-ring: rgba(255, 255, 255, 0.14);
-  --island-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -0.5px 0 rgba(255, 255, 255, 0.05);
+  --island-ring: rgba(255, 255, 255, 0.11);
+  --island-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 -0.5px 0 rgba(255, 255, 255, 0.04);
   --island-text: rgba(255, 255, 255, 0.94);
   --island-text-muted: rgba(255, 255, 255, 0.64);
   --island-surface: rgba(255, 255, 255, 0.08);
@@ -351,7 +351,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--island-text);
+  font-size: 12.5px;
   font-weight: 500;
+  letter-spacing: 0;
 }
 
 .island-sublabel {
@@ -420,7 +422,7 @@
 .island-ring-progress circle,
 .island-timeout-ring circle {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1.75;
   stroke-linecap: round;
   transform: rotate(-90deg);
   transform-origin: center;

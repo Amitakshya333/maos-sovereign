@@ -199,6 +199,11 @@ enum WriterCmd {
         since_seq: u64,
         reply: SyncSender<Result<Vec<AuditEvent>>>,
     },
+    EventsTail {
+        since_seq: u64,
+        limit: usize,
+        reply: SyncSender<Result<Vec<AuditEvent>>>,
+    },
 }
 
 struct WriterState {
@@ -523,6 +528,17 @@ impl AuditLog {
     pub fn events_since(&self, since_seq: u64) -> Result<Vec<AuditEvent>> {
         self.send_cmd(|reply| WriterCmd::EventsSince { since_seq, reply })?
     }
+
+    /// Return up to `limit` most recent [`AuditEvent`] entries with `seq >= since_seq`,
+    /// ordered by ascending `seq`. Reads backwards from the end of the file so large
+    /// ledgers do not need to be loaded into memory.
+    pub fn events_tail(&self, since_seq: u64, limit: usize) -> Result<Vec<AuditEvent>> {
+        self.send_cmd(|reply| WriterCmd::EventsTail {
+            since_seq,
+            limit,
+            reply,
+        })?
+    }
 }
 
 fn validate_audit_file_path(audit_path: &Path) -> Result<()> {
@@ -603,6 +619,14 @@ fn writer_loop(mut state: WriterState, rx: Receiver<WriterCmd>) {
             }
             WriterCmd::EventsSince { since_seq, reply } => {
                 let res = read_events_since_file(&state.audit_path, since_seq);
+                let _ = reply.send(res);
+            }
+            WriterCmd::EventsTail {
+                since_seq,
+                limit,
+                reply,
+            } => {
+                let res = read_events_tail_file(&state.audit_path, since_seq, limit);
                 let _ = reply.send(res);
             }
         }
@@ -1594,6 +1618,112 @@ fn read_events_since_file(audit_path: &Path, since_seq: u64) -> Result<Vec<Audit
         }
     }
 
+    Ok(events)
+}
+
+fn read_events_tail_file(
+    audit_path: &Path,
+    since_seq: u64,
+    limit: usize,
+) -> Result<Vec<AuditEvent>> {
+    use std::io::Seek;
+
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = match File::open(audit_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(SovereignError::Io(format!(
+                "failed to open audit log '{}': {e}",
+                audit_path.display()
+            )));
+        }
+    };
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| {
+            SovereignError::Io(format!(
+                "failed to stat audit log '{}': {e}",
+                audit_path.display()
+            ))
+        })?
+        .len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut pos = file_len;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut events: Vec<AuditEvent> = Vec::with_capacity(limit.min(1024));
+    let mut hit_floor = false;
+
+    while pos > 0 && events.len() < limit && !hit_floor {
+        let read_len = (pos as usize).min(CHUNK_SIZE);
+        pos -= read_len as u64;
+        file.seek(std::io::SeekFrom::Start(pos)).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed seeking audit log '{}': {e}",
+                audit_path.display()
+            ))
+        })?;
+        let mut chunk = vec![0u8; read_len];
+        std::io::Read::read_exact(&mut file, &mut chunk).map_err(|e| {
+            SovereignError::Io(format!(
+                "failed reading audit log '{}': {e}",
+                audit_path.display()
+            ))
+        })?;
+        if !carry.is_empty() {
+            chunk.extend_from_slice(&carry);
+            carry.clear();
+        }
+
+        let mut end = chunk.len();
+        let mut i = chunk.len();
+        while i > 0 {
+            i -= 1;
+            if chunk[i] == b'\n' {
+                let line = &chunk[i + 1..end];
+                end = i;
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if line.is_empty() {
+                    continue;
+                }
+                let ev: AuditEvent = serde_json::from_slice(line).map_err(|e| {
+                    SovereignError::Internal(format!("corrupt audit JSON near tail: {e}"))
+                })?;
+                if ev.seq < since_seq {
+                    hit_floor = true;
+                    break;
+                }
+                events.push(ev);
+                if events.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if !hit_floor && events.len() < limit {
+            carry.extend_from_slice(&chunk[..end]);
+        }
+    }
+
+    if !hit_floor && events.len() < limit && !carry.is_empty() {
+        let line = carry.strip_suffix(b"\r").unwrap_or(&carry);
+        if !line.is_empty() {
+            let ev: AuditEvent = serde_json::from_slice(line).map_err(|e| {
+                SovereignError::Internal(format!("corrupt audit JSON at line 1: {e}"))
+            })?;
+            if ev.seq >= since_seq {
+                events.push(ev);
+            }
+        }
+    }
+
+    events.reverse();
     Ok(events)
 }
 
@@ -3030,6 +3160,47 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SovereignError::PolicyDenied(_)));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn events_tail_reads_recent_entries_in_order_across_chunks() {
+        let root = std::env::temp_dir().join(format!(
+            "maos_audit_tail_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let log = AuditLog::open(&root).unwrap();
+        assert!(log.events_tail(0, 10).unwrap().is_empty());
+
+        // Write > 64 KiB so backward chunked seeking crosses a chunk boundary.
+        let pad = "x".repeat(600);
+        for i in 0..140u64 {
+            log.append(serde_json::json!({ "kind": "tail_test", "idx": i, "pad": pad }))
+                .unwrap();
+        }
+
+        assert!(log.events_tail(0, 0).unwrap().is_empty());
+        let last_5 = log.events_tail(0, 5).unwrap();
+        assert_eq!(last_5.len(), 5);
+        assert_eq!(last_5[0].seq, 135);
+        assert_eq!(last_5[4].seq, 139);
+
+        let filtered = log.events_tail(137, 10).unwrap();
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered[0].seq, 137);
+        assert_eq!(filtered[2].seq, 139);
+
+        let all = log.events_tail(0, 500).unwrap();
+        assert_eq!(all.len(), 140);
+        assert_eq!(all[0].seq, 0);
+        assert_eq!(all[139].seq, 139);
+
+        drop(log);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

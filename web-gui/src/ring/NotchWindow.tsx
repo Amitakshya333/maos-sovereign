@@ -1727,10 +1727,8 @@ export const NotchWindow: React.FC = () => {
                   framing="face"
                   coworkerId="lead"
                   sizeHint={24}
-                  forceLive
-                  preferSnapshot={false}
-                  interactive
-                  freeLife
+                  preferSnapshot
+                  interactive={false}
                   label="Sovereign"
                   style={{ width: 24, height: 24 }}
                   fallback={<span className="notch-mark" aria-hidden="true">◆</span>}
@@ -1782,8 +1780,7 @@ export const NotchWindow: React.FC = () => {
                   framing="face"
                   coworkerId={activeRun.botId ?? 'lead'}
                   sizeHint={22}
-                  forceLive
-                  preferSnapshot={false}
+                  preferSnapshot
                   label=""
                   style={{ width: 22, height: 22 }}
                   fallback={initialsForName(activeRun.coworkerName ?? 'Ring')}

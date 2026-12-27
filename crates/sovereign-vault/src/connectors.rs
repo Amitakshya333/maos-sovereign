@@ -5,8 +5,9 @@
 //! failed and unsupported files stay for operator visibility). Watched folders
 //! are scanned recursively and never modified. Both paths are idempotent via
 //! the manifest natural key `(source_id, source_path, sha256)` and upsert
-//! writes; every ingest attempt is HMAC-audited, and a failing ledger fails
-//! the file closed before any write.
+//! writes. New, changed and failed files are HMAC-audited; unchanged files are
+//! not, because polls repeat every few seconds. A failing ledger rolls the
+//! file back, so nothing is stored without its "started" entry.
 
 use crate::access::DocAccess;
 use crate::db::{
@@ -172,7 +173,8 @@ pub fn scan_watched_dir_as<A: AuditSink>(
 /// Ingest one file under an explicit access label: manifest upsert, then (for
 /// tabular files) one `records` row per table row plus one `series_points`
 /// row per non-null numeric cell, plus affected hourly buckets, all inside
-/// ONE SQLite transaction. Emits started/ingested/failed audit events.
+/// ONE SQLite transaction. Emits started/ingested/failed audit events, and
+/// none when the file is unchanged.
 pub fn ingest_file<A: AuditSink>(
     db: &VaultDb,
     caller: &crate::Caller,
@@ -192,7 +194,8 @@ pub fn ingest_file<A: AuditSink>(
     let media = media_type_for_path(path).ok_or_else(|| {
         SovereignError::InvalidInput(format!("unsupported file type: {filename}"))
     })?;
-    if let Some(log) = audit {
+    let log_started = || {
+        let Some(log) = audit else { return Ok(()) };
         log.append_event(serde_json::json!({
             "kind": "source_file_ingest_started",
             "source_id": source.source_id,
@@ -200,10 +203,19 @@ pub fn ingest_file<A: AuditSink>(
             "media_type": media.as_str(),
             "sha256": sha256,
         }))
-        .map_err(|e| SovereignError::Io(format!("audit ledger failed closed: {e}")))?;
-    }
+        .map_err(|e| SovereignError::Io(format!("audit ledger failed closed: {e}")))
+    };
     let outcome = ingest_file_inner(
-        db, caller, source, path, &filename, media, &bytes, &sha256, access,
+        db,
+        caller,
+        source,
+        path,
+        &filename,
+        media,
+        &bytes,
+        &sha256,
+        access,
+        &log_started,
     );
     match outcome {
         Ok((doc_id, rows, points)) => {
@@ -229,29 +241,13 @@ pub fn ingest_file<A: AuditSink>(
                 changed: true,
             })
         }
-        Err(IngestOutcome::Unchanged(doc_id)) => {
-            if let Some(log) = audit {
-                log.append_event(serde_json::json!({
-                    "kind": "source_file_ingested",
-                    "source_id": source.source_id,
-                    "doc_id": doc_id,
-                    "filename": filename,
-                    "media_type": media.as_str(),
-                    "sha256": sha256,
-                    "rows": 0,
-                    "points": 0,
-                    "changed": false,
-                }))
-                .map_err(|e| SovereignError::Io(format!("audit ledger failed: {e}")))?;
-            }
-            Ok(FileOutcome {
-                doc_id,
-                media: media.as_str().to_owned(),
-                rows: 0,
-                points: 0,
-                changed: false,
-            })
-        }
+        Err(IngestOutcome::Unchanged(doc_id)) => Ok(FileOutcome {
+            doc_id,
+            media: media.as_str().to_owned(),
+            rows: 0,
+            points: 0,
+            changed: false,
+        }),
         Err(IngestOutcome::Failed(e)) => {
             if let Some(log) = audit {
                 let _ = log.append_event(serde_json::json!({
@@ -289,6 +285,7 @@ fn ingest_file_inner(
     bytes: &[u8],
     sha256: &str,
     access: &DocAccess,
+    log_started: &dyn Fn() -> Result<()>,
 ) -> std::result::Result<(String, usize, usize), IngestOutcome> {
     let source_path = manifest_path(&source.location, path);
     let manifest_access = manifest_access(db, access, media, bytes);
@@ -313,6 +310,7 @@ fn ingest_file_inner(
         if !changed {
             return Ok((doc_id, false, 0, 0));
         }
+        log_started()?;
         if !media.is_tabular() {
             return Ok((doc_id, true, 0, 0));
         }

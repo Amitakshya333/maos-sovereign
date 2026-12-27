@@ -47,6 +47,11 @@ impl AuditStore {
         self.0.events_since(since_seq)
     }
 
+    /// Return up to `limit` most recent events with `seq >= since_seq` in ascending order.
+    pub fn events_tail(&self, since_seq: u64, limit: usize) -> Result<Vec<AuditEvent>> {
+        self.0.events_tail(since_seq, limit)
+    }
+
     /// Verify full chain integrity, external HMAC key, and companion `audit.head`.
     pub fn verify(&self) -> AuditVerifyResult {
         match self.0.verify() {
