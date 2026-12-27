@@ -1,6 +1,7 @@
 //! Phase 2 TUI shell runner: terminal guard, event reader thread, daemon
 //! polling, supervised Ring SSE watcher, and `ShellCommand` execution.
 
+use super::super::input_reader::{spawn_reader, ShellInput};
 use super::approval_card::{ApprovalTier, BoundApprovalCard};
 use super::render::{compute_hit_map, render_shell};
 use super::state::{
@@ -16,8 +17,8 @@ use crate::daemon_client::ring::{RingStartRunRequest, RingStreamFrameEvent};
 use crate::daemon_client::{connect_or_start, ConnectionOptions, DaemonClient};
 use crate::terminal_prefs::{MotionMode, TerminalPrefs, TerminalTheme};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEvent, KeyEventKind, MouseEvent,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyEventKind,
 };
 use ratatui::layout::Rect;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -28,14 +29,6 @@ use sovereign_types::SovereignError;
 use std::io::{self, IsTerminal, Write as _};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-
-/// Input forwarded from the blocking crossterm reader thread.
-enum ShellInput {
-    Key(KeyEvent),
-    Mouse(MouseEvent),
-    Paste(String),
-    Resize,
-}
 
 /// Guaranteed terminal teardown (raw mode off, alternate screen left,
 /// bracketed paste + mouse capture off, cursor shown) on drop, including panic unwind.
@@ -862,32 +855,7 @@ pub async fn run_tui_shell(cfg: SovereignConfig, opts: ShellOptions) -> sovereig
     }
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<ShellInput>();
-    std::thread::spawn(move || loop {
-        match event::read() {
-            Ok(Event::Key(key)) => {
-                if input_tx.send(ShellInput::Key(key)).is_err() {
-                    break;
-                }
-            }
-            Ok(Event::Mouse(mouse)) => {
-                if input_tx.send(ShellInput::Mouse(mouse)).is_err() {
-                    break;
-                }
-            }
-            Ok(Event::Paste(text)) => {
-                if input_tx.send(ShellInput::Paste(text)).is_err() {
-                    break;
-                }
-            }
-            Ok(Event::Resize(_, _)) => {
-                if input_tx.send(ShellInput::Resize).is_err() {
-                    break;
-                }
-            }
-            Ok(_) => continue,
-            Err(_) => break,
-        }
-    });
+    spawn_reader(input_tx);
 
     let mut watcher: Option<SseWatcher> = None;
     let mut last_ok: Option<Instant> = None;
