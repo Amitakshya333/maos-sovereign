@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod client;
+pub mod desk;
 pub mod render;
 pub mod shell;
 pub mod state;
