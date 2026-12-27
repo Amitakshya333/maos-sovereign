@@ -45,8 +45,8 @@ use crate::ring::recipe::{
 };
 use crate::ring::roots::RingRoots;
 use crate::ring::router::{
-    detect_meta_control_intent, extract_prompt_source_roots, folder_mentions,
-    loop_tool_catalogue, loose_tool_families_for_prompt, planner_use_catalogue, route,
+    detect_meta_control_intent, extract_prompt_source_roots, folder_mentions, loop_tool_catalogue,
+    loose_tool_families_for_prompt, misses_named_destination, planner_use_catalogue, route,
     MetaControlAction, Route,
 };
 use crate::ring::store::RingStore;
@@ -2832,6 +2832,21 @@ impl RingRuntime {
                 }
                 continue;
             }
+            if matches!(call.name.as_str(), "move_files" | "copy_files") {
+                let dest = call.arguments.get("dest").and_then(Value::as_str);
+                let wanted = misses_named_destination(
+                    &native.task,
+                    dest.unwrap_or_default(),
+                    &self.roots.available_names(),
+                );
+                if let Some(wanted) = wanted {
+                    let reason = format!(
+                        "Not done: the user named a different destination. Make the call again with dest in {wanted}."
+                    );
+                    Self::reject_native_call(native, &call.id, &reason);
+                    continue;
+                }
+            }
             // A small model will happily "convert" a file it never opened. Before the first
             // file it makes, it must either look at the source or confirm the text is its own.
             let looked = native
@@ -2904,8 +2919,18 @@ impl RingRuntime {
     /// Before an answer goes out: one push to try another route after a failure, and one to
     /// fix figures that came from nowhere.
     fn second_look(native: &mut NativeLoopState, state: &RunState, text: &str) -> Option<String> {
-        if native.tools.is_empty() || native.tool_turns == 0 {
+        if native.tools.is_empty() {
             return None;
+        }
+        if native.tool_turns == 0 {
+            if native.asked_other_route || !only_asks_permission(&native.task, text) {
+                return None;
+            }
+            native.asked_other_route = true;
+            return Some(
+                "Yes, that is what I asked for. Make the tool call now. The app shows me an approval before anything changes."
+                    .to_owned(),
+            );
         }
         if let (Some(failure), false) = (&native.last_failure, native.asked_other_route) {
             native.asked_other_route = true;
@@ -5550,12 +5575,19 @@ impl RingRuntime {
                     continue;
                 }
             }
+            // A file the user named in their own message was chosen by them, not by content.
+            let user_chose = user_named_file(
+                &req.prompt,
+                &tool_name,
+                &plan.steps[step_idx].args,
+                &state.handles,
+            );
             plan.steps[step_idx].tier = tier_for_recipe_step(
                 plan.steps[step_idx].effect,
                 &tool_name,
                 step_recipe_id.as_deref(),
                 &state.taint,
-                step_meta.planned_before_taint,
+                step_meta.planned_before_taint || user_chose,
             );
 
             // Pre-execution Safe tier approval for model-added Read/Artifact/Meta steps (S3).
@@ -13797,6 +13829,70 @@ fn add_thread_doc_taint(thread: &HydratedThreadContext, state: &mut RunState) {
 }
 
 /// What a step is doing, in words a person can glance at ("Reading sales.csv").
+/// The user asked for an action and the model only answered "shall I?".
+fn only_asks_permission(task: &str, answer: &str) -> bool {
+    const ACTIONS: &[&str] = &[
+        "put", "move", "copy", "rename", "make", "create", "save", "delete",
+    ];
+    const ASKING: &[&str] = &[
+        "please confirm",
+        "shall i",
+        "should i",
+        "do you want me to",
+        "would you like me to",
+    ];
+    let (task, answer) = (task.to_lowercase(), answer.to_lowercase());
+    let is_action = |word: &str| ACTIONS.contains(&word);
+    // "Move budget.txt to your Desktop?" is the request handed back as a question.
+    let echoed = answer.lines().any(|line| {
+        line.trim_end().ends_with('?')
+            && line
+                .split(|c: char| !c.is_alphanumeric())
+                .find(|word| !word.is_empty())
+                .is_some_and(is_action)
+    });
+    task.split(|c: char| !c.is_alphanumeric()).any(is_action)
+        && answer.chars().count() < 300
+        && (echoed || ASKING.iter().any(|phrase| answer.contains(phrase)))
+}
+
+/// True when this step only reads one file and the user's message contains its full name.
+fn user_named_file(
+    prompt: &str,
+    tool: &str,
+    args: &Value,
+    handles: &BTreeMap<String, FileRecord>,
+) -> bool {
+    if !matches!(tool, "read_document" | "calc_table" | "extract_table") {
+        return false;
+    }
+    let Some(given) = args.get("file").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    let path = handles
+        .get(given)
+        .map_or_else(|| given.to_owned(), |record| record.path.to_string());
+    let name = path
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    let has_extension = name
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty());
+    let prompt = prompt.to_lowercase();
+    let part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    has_extension
+        && prompt.match_indices(&name).any(|(at, _)| {
+            let before = prompt[..at].chars().next_back();
+            let mut after = prompt[at + name.len()..].chars();
+            let next = after.next();
+            before.is_none_or(|c| !part_of_name(c) && c != '.')
+                && !next.is_some_and(part_of_name)
+                && !(next == Some('.') && after.next().is_some_and(part_of_name))
+        })
+}
+
 /// Titles are stored in the event log, where arguments are redacted. They may name a file or
 /// folder, never what was searched for or written.
 fn tool_step_title(tool: &str, args: &Value) -> String {
@@ -14371,6 +14467,51 @@ mod v2_unit_tests {
             normalize_route_decision(Route::Recipe("file_find".to_owned())),
             Route::Recipe(ref id) if id == "file_find"
         ));
+    }
+
+    #[test]
+    fn asking_permission_for_a_requested_action_is_noticed() {
+        let ask = "put budget.txt on my Desktop";
+        assert!(only_asks_permission(
+            ask,
+            "Move it to your Desktop?\n\nPlease confirm."
+        ));
+        assert!(only_asks_permission(
+            ask,
+            "Move `budget.txt` to your Desktop?\n\nIf yes, let's do that now."
+        ));
+        assert!(!only_asks_permission(ask, "Which budget.txt do you mean?"));
+        assert!(!only_asks_permission(ask, "It is on your Desktop."));
+        assert!(!only_asks_permission(
+            "what is a budget?",
+            "Should I explain more?"
+        ));
+    }
+
+    #[test]
+    fn only_a_file_named_by_the_user_is_read_without_asking() {
+        let none = BTreeMap::new();
+        let named = |prompt: &str, tool: &str, file: &str| {
+            user_named_file(prompt, tool, &json!({ "file": file }), &none)
+        };
+        let ask = "compare Sales_Q3.csv, and tell me who won.";
+        assert!(named(ask, "read_document", "documents:/sales_q3.csv"));
+        assert!(named(ask, "calc_table", "sales_q3.csv"));
+        assert!(named("open sales_q3.csv.", "read_document", "sales_q3.csv"));
+        assert!(!named(ask, "read_document", "documents:/salaries.csv"));
+        assert!(!named(ask, "read_document", "q3.csv"));
+        assert!(!named(
+            "open sales_q3.csv.bak",
+            "read_document",
+            "sales_q3.csv"
+        ));
+        assert!(!named(
+            "read the sales file",
+            "read_document",
+            "documents:/sales"
+        ));
+        assert!(!named(ask, "trash_files", "sales_q3.csv"));
+        assert!(!named(ask, "read_document", ""));
     }
 
     #[test]

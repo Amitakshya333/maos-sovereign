@@ -1927,13 +1927,36 @@ fn collect_requested_vpaths(
     Ok(out)
 }
 
+/// "report.txt" is enough when exactly one allowed file has that name. The approval that
+/// follows shows the full path.
+async fn resolve_bare_names(args: &mut Value, ctx: &ToolRunCtx<'_>) -> RingResult<()> {
+    let groups = args.get_mut("groups").and_then(Value::as_array_mut);
+    for group in groups.into_iter().flatten() {
+        let files = group.get_mut("files").and_then(Value::as_array_mut);
+        for file in files.into_iter().flatten() {
+            let bare = file.as_str().is_some_and(|name| {
+                name.contains('.')
+                    && !name.contains([':', '/', '\\'])
+                    && !ctx.schema_ctx.handles.contains_key(name)
+            });
+            if bare {
+                let unknown = RingError::invalid_input(format!("no such file: {file}"));
+                let path = find_file_by_name(file, ctx, unknown).await?;
+                *file = json!(path.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn preview_move_or_copy(
-    args: Value,
+    mut args: Value,
     ctx: &mut ToolRunCtx<'_>,
     mail_ctx: Option<&MailToolCtx<'_>>,
     doc_ctx: Option<&DocToolCtx<'_>>,
     kind: BatchOpKind,
 ) -> RingResult<PreviewOutcome> {
+    resolve_bare_names(&mut args, ctx).await?;
     let parsed: MoveOrCopyArgs =
         serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
     let dest_vp = ctx.roots.parse(&parsed.dest)?;

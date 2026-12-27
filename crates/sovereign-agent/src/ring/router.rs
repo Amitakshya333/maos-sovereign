@@ -580,9 +580,54 @@ pub fn planner_use_catalogue(
     out
 }
 
+/// The folders a prompt names, and whether one of them is where something should go, as in
+/// "put report.txt on my Desktop".
+fn named_roots(prompt: &str, available_roots: &[String]) -> (Vec<String>, bool) {
+    let lower = prompt.to_ascii_lowercase();
+    let roots = available_roots
+        .iter()
+        .map(|r| regex::escape(&r.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let (Ok(any_root), Ok(destination)) = (
+        Regex::new(&format!(r"\b(?:{roots})\b")),
+        Regex::new(&format!(
+            r"\b(?:(?:put|move|copy|place|save|drop|send)\b[^!?;]*?\b(?:to|onto|into)|(?:put|place|save|drop)\b[^!?;]*?\b(?:on|in))\s+(?:my\s+|the\s+)?(?:{roots})\b"
+        )),
+    ) else {
+        return (Vec::new(), false);
+    };
+    let named = any_root
+        .find_iter(&lower)
+        .map(|m| m.as_str().to_owned())
+        .collect();
+    (named, destination.is_match(&lower))
+}
+
+/// The user said where files go, and `dest` is in a folder they never mentioned.
+pub(crate) fn misses_named_destination(
+    prompt: &str,
+    dest: &str,
+    available_roots: &[String],
+) -> Option<String> {
+    let (named, has_destination) = named_roots(prompt, available_roots);
+    let root = dest.split(':').next().unwrap_or_default().trim();
+    (has_destination && !named.iter().any(|n| n.eq_ignore_ascii_case(root))).then(|| {
+        named
+            .iter()
+            .map(|n| format!("{n}:/"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    })
+}
+
 /// Extract virtual root prefixes explicitly named in the user prompt (e.g. `"downloads:/"`).
 pub fn extract_prompt_source_roots(prompt: &str, available_roots: &[String]) -> Vec<String> {
     let lower = prompt.to_ascii_lowercase();
+    let (named, has_destination) = named_roots(prompt, available_roots);
+    if has_destination && named.len() == 1 {
+        return Vec::new(); // the only folder named is where the result goes
+    }
     let mut roots = Vec::new();
     for root in available_roots {
         let pattern = format!(r"\b{}\b", regex::escape(&root.to_ascii_lowercase()));
@@ -1217,7 +1262,37 @@ fn has_compound_remember_clauses(prompt: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{route, Route};
+    use super::{extract_prompt_source_roots, misses_named_destination, route, Route};
+
+    #[test]
+    fn a_folder_named_only_as_destination_is_not_a_source() {
+        let roots = ["desktop", "documents", "downloads"].map(str::to_owned);
+        let sources = |prompt: &str| extract_prompt_source_roots(prompt, &roots);
+        for prompt in [
+            "put report.txt on my Desktop",
+            "Move report.txt to the desktop",
+            "save a summary in Documents",
+        ] {
+            assert!(sources(prompt).is_empty(), "{prompt}");
+        }
+        for prompt in [
+            "move the files in Downloads",
+            "list Downloads",
+            "find the report on my downloads and put it away",
+        ] {
+            assert_eq!(sources(prompt), ["downloads:/"], "{prompt}");
+        }
+        // With more than one folder nothing changes.
+        assert_eq!(
+            sources("move report.txt from Downloads to my Desktop"),
+            ["desktop:/", "downloads:/"]
+        );
+        let wrong = |prompt: &str, dest: &str| misses_named_destination(prompt, dest, &roots);
+        let ask = "put report.txt on my Desktop";
+        assert_eq!(wrong(ask, "workspace:/").as_deref(), Some("desktop:/"));
+        assert_eq!(wrong(ask, "desktop:/Work"), None);
+        assert_eq!(wrong("tidy up report.txt", "workspace:/"), None);
+    }
     use crate::ring::recipe::{parse_recipe_str, Recipe};
 
     fn file_find_recipe() -> Vec<Recipe> {
