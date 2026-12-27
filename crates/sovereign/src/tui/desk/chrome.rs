@@ -408,10 +408,12 @@ pub fn island_state(s: &DeskState) -> Option<IslandState> {
 pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
     let w = c.w;
     let tones = s.tones;
-    // Soft half-cell edge beneath the top bar (only over untouched cells).
+    let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
+    let rule_ch = if c.look.ascii { "-" } else { "─" };
+    // Crisp hairline divider beneath the top bar (only over untouched cells).
     for i in 0..w {
         if c.cell(i, 1).is_some_and(|cell| cell.ch == ' ') {
-            c.put(i, 1, "▀", tones.side, Ink::default());
+            c.put(i, 1, rule_ch, tones.line, Ink::default());
         }
     }
     c.fill(0, 0, w, 1, tones.side);
@@ -430,6 +432,10 @@ pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
             ..Ink::default()
         },
     );
+    if s.room == Room::Home {
+        let bar = if c.look.ascii { "=" } else { "━" };
+        c.put(2, 1, &bar.repeat(6), tones.accent, Ink::default());
+    }
     c.hit(0, 0, 9, 1, Act::Go(Room::Home));
 
     let waiting = s.waiting_count();
@@ -444,8 +450,8 @@ pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
                 String::new()
             };
             let cell_w = text::len(name) as i32 + text::len(&badge) as i32 + 2;
-            if on {
-                c.fill(x, 0, cell_w, 1, tones.canvas);
+            if on && !plain {
+                c.fill(x, 0, cell_w, 1, tones.surface);
             }
             c.put(
                 x + 1,
@@ -454,6 +460,11 @@ pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
                 if on { tones.text } else { tones.muted },
                 Ink {
                     bold: on,
+                    bg: if on && !plain {
+                        Some(tones.surface)
+                    } else {
+                        None
+                    },
                     ..Ink::default()
                 },
             );
@@ -465,8 +476,23 @@ pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
                     tones.warn,
                     Ink {
                         bold: true,
+                        bg: if on && !plain {
+                            Some(tones.surface)
+                        } else {
+                            None
+                        },
                         ..Ink::default()
                     },
+                );
+            }
+            if on {
+                let bar = if c.look.ascii { "=" } else { "━" };
+                c.put(
+                    x + 1,
+                    1,
+                    &bar.repeat((cell_w - 2).max(1) as usize),
+                    tones.accent,
+                    Ink::default(),
                 );
             }
             c.hit(x, 0, cell_w, 1, Act::Go(room));
@@ -549,24 +575,38 @@ pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
 pub fn hints(c: &mut Canvas<Act>, list: &[(&str, &str)]) {
     let y = c.h - 1;
     let tones = c.tones;
+    let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
+    if !plain {
+        c.fill(0, y, c.w, 1, tones.side);
+    }
     let mut x = 2i32;
+    let help_bg = if plain { None } else { Some(tones.raised) };
     c.put(
-        c.w - 8,
+        c.w - 9,
         y,
-        "?",
+        " ? keys ",
         tones.text2,
         Ink {
             bold: true,
+            bg: help_bg,
             ..Ink::default()
         },
     );
-    c.put(c.w - 6, y, "keys", tones.muted, Ink::default());
-    c.hit(c.w - 9, y, 9, 1, Act::Open(Overlay::Help));
+    c.hit(c.w - 10, y, 10, 1, Act::Open(Overlay::Help));
     for (k, l) in list {
-        if x + text::len(k) as i32 + text::len(l) as i32 + 4 > c.w - 10 {
+        if x + text::len(k) as i32 + text::len(l) as i32 + 5 > c.w - 11 {
             break;
         }
-        x = c.put(x, y, k, tones.text2, Ink::default()) + 1;
+        x = c.put(
+            x,
+            y,
+            k,
+            tones.text2,
+            Ink {
+                bold: true,
+                ..Ink::default()
+            },
+        ) + 1;
         x = c.put(x, y, l, tones.muted, Ink::default()) + 3;
     }
 }
@@ -606,12 +646,22 @@ pub fn composer(
         tones.accent
     };
 
+    let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
     kit::soft(c, x, y, w, h, tones.raised);
-    c.put(x, y, "▖", accent, Ink::default());
+    let left_bar = if c.look.ascii { "|" } else { "┃" };
+    let bar_bg = if plain { None } else { Some(tones.raised) };
     for j in 1..(h - 1) {
-        c.put(x, y + j, "▌", accent, Ink::default());
+        c.put(
+            x,
+            y + j,
+            left_bar,
+            accent,
+            Ink {
+                bg: bar_bg,
+                ..Ink::default()
+            },
+        );
     }
-    c.put(x, y + h - 1, "▘", accent, Ink::default());
 
     if ring_off {
         let msg = text::cut("Ring is turned off in sovereign.toml.", iw);

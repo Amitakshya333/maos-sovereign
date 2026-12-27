@@ -7,6 +7,7 @@ use super::super::msg::{self, Key, Room, Tone};
 use super::super::net::Ctx;
 use super::super::state::DeskState;
 use super::super::text;
+use super::pane;
 use crate::cli_output::{sanitize_multiline_text, sanitize_terminal_text};
 use crate::daemon_client::vault::{
     VaultBacklinkRow, VaultGraphResponse, VaultNoteResponse, VaultSearchHit, VaultTreeScope,
@@ -1029,6 +1030,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     if lw > 0 {
         let list_bg = if lw < w { tones.side } else { tones.canvas };
         c.fill(0, 1, lw, h - 2, list_bg);
+        pane::frame(c, lw);
         let tab_items: Vec<(&str, msg::Act)> = Room::Library
             .tabs()
             .iter()
@@ -1043,6 +1045,8 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             3 => draw_memory_list(c, s, lw, h, list_bg),
             _ => {}
         }
+    } else {
+        pane::frame(c, 0);
     }
 
     if lw >= w {
@@ -1058,21 +1062,34 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         return;
     }
 
-    let rw = if tab == 0 && w >= 126 { 32 } else { 0 };
+    // The rail describes the open note, so it stays away until there is one.
+    let rw = if tab == 0 && w >= 126 && s.library.vault_note.is_some() {
+        32
+    } else {
+        0
+    };
     let dx = lw + 4;
-    let dw = (w - lw - rw - 8).max(10);
+    let dw = (w - lw - rw - 8).clamp(10, 100);
+    let heading = match tab {
+        0 if s.data.vault_graph_open => "Graph",
+        0 => "Note",
+        1 => "File",
+        2 => "Passage",
+        _ => "Memory",
+    };
+    pane::title(c, dx, dw, heading);
 
     match tab {
         0 => {
             if s.data.vault_graph_open {
-                draw_vault_graph(c, s, lw, 2, w - lw - rw, h - 4);
+                draw_vault_graph(c, s, lw + 1, 3, w - lw - rw - 1, h - 5);
             } else {
                 let bottom = chrome::composer(
                     c,
                     s,
-                    dx - 2,
+                    dx,
                     h - 2,
-                    (dw + 4).min(88),
+                    dw,
                     Some(if s.data.crew.iter().any(|m| m.id == "librarian") {
                         "librarian"
                     } else {
@@ -1080,7 +1097,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
                     }),
                     "Ask a coworker about this note…",
                 ) - 1;
-                draw_vault_detail(c, s, dx, 3, dw, bottom - 3);
+                draw_vault_detail(c, s, dx, 5, dw, bottom - 5);
             }
             if rw > 0 {
                 draw_vault_right(c, s, w - rw, rw, h);
@@ -1103,23 +1120,22 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             );
         }
         1 => {
-            draw_files_detail(c, s, dx, 3, dw, h - 5);
+            draw_files_detail(c, s, dx, 5, dw, h - 7);
             chrome::hints(
                 c,
                 &[("o", "open"), ("s", "save copy"), ("ctrl k", "anything")],
             );
         }
         2 => {
-            let bottom =
-                chrome::composer(c, s, dx - 2, h - 2, (dw + 4).min(88), None, EVIDENCE_PROMPT) - 1;
-            draw_evidence_detail(c, s, dx, 3, dw, bottom - 3);
+            let bottom = chrome::composer(c, s, dx, h - 2, dw, None, EVIDENCE_PROMPT) - 1;
+            draw_evidence_detail(c, s, dx, 5, dw, bottom - 5);
             chrome::hints(
                 c,
                 &[("enter", "search"), ("↑↓", "move"), ("ctrl k", "anything")],
             );
         }
         3 => {
-            draw_memory_detail(c, s, dx, 3, dw, h - 5);
+            draw_memory_detail(c, s, dx, 5, dw, h - 7);
             chrome::hints(
                 c,
                 &[("d", "forget"), ("↑↓", "move"), ("ctrl k", "anything")],
@@ -1148,17 +1164,9 @@ fn draw_vault_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
     }
 
     if !s.library.vault_search_hits.is_empty() {
-        c.put(
-            3,
-            y,
-            "Found",
-            tones.muted,
-            Ink {
-                bg: Some(bg),
-                ..Ink::default()
-            },
-        );
-        y += 1;
+        let n = s.library.vault_search_hits.len();
+        pane::section(c, 3, y, lw - 6, "Found", Some(n));
+        y += 2;
         for hit in &s.library.vault_search_hits {
             if y + 2 >= h - 2 {
                 break;
@@ -1223,16 +1231,7 @@ fn draw_vault_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
         if y >= h - 2 {
             break;
         }
-        c.put(
-            3,
-            y,
-            &group.header,
-            tones.muted,
-            Ink {
-                bg: Some(bg),
-                ..Ink::default()
-            },
-        );
+        pane::section(c, 3, y, lw - 6, &group.header, Some(group.items.len()));
         y += 2;
         for item in &group.items {
             if !needle.is_empty()
@@ -1313,7 +1312,16 @@ fn draw_vault_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w:
         return;
     }
     let Some(ref note) = s.library.vault_note else {
-        c.put(x, y, VAULT_EMPTY, c.tones.muted, Ink::default());
+        pane::empty(
+            c,
+            x,
+            y,
+            w,
+            h,
+            "No note open",
+            "Notes open here, with what they link to beside them.",
+            &[("/", "search notes"), ("ctrl g", "see how notes connect")],
+        );
         return;
     };
     let clean_body = sanitize_multiline_text(strip_frontmatter(&note.content_md));
@@ -1326,20 +1334,14 @@ fn draw_vault_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w:
 fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h: i32) {
     let tones = c.tones;
     c.fill(rx, 1, rw, h - 2, tones.side);
+    pane::rule(c, rx, pane::HEAD, rw);
+    pane::divider(c, rx);
+    pane::title(c, rx + 3, rw - 6, "About this note");
     let Some(ref note) = s.library.vault_note else {
         return;
     };
-    let mut ry = 3;
-    c.put(
-        rx + 3,
-        ry,
-        "Linked from",
-        tones.muted,
-        Ink {
-            bg: Some(tones.side),
-            ..Ink::default()
-        },
-    );
+    let mut ry = 5;
+    pane::section(c, rx + 3, ry, rw - 6, "Linked from", None);
     ry += 1;
     for bl in s.library.vault_backlinks.iter().take(4) {
         let label = if bl.title.is_empty() {
@@ -1367,16 +1369,7 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
         ry += 1;
     }
     ry += 1;
-    c.put(
-        rx + 3,
-        ry,
-        "Links to",
-        tones.muted,
-        Ink {
-            bg: Some(tones.side),
-            ..Ink::default()
-        },
-    );
+    pane::section(c, rx + 3, ry, rw - 6, "Links to", None);
     ry += 1;
     let resolved: HashMap<String, String> = note
         .resolved_links
@@ -1426,16 +1419,7 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
         ry += 1;
     }
     ry += 1;
-    c.put(
-        rx + 3,
-        ry,
-        "Tags",
-        tones.muted,
-        Ink {
-            bg: Some(tones.side),
-            ..Ink::default()
-        },
-    );
+    pane::section(c, rx + 3, ry, rw - 6, "Tags", None);
     ry += 1;
     let tag_chips: Vec<(String, msg::Act)> = note
         .tags
@@ -1445,16 +1429,7 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
         .collect();
     kit::chips(c, rx + 3, ry, rx + rw - 2, &tag_chips);
     ry += 2;
-    c.put(
-        rx + 3,
-        ry,
-        "Who can see this",
-        tones.muted,
-        Ink {
-            bg: Some(tones.side),
-            ..Ink::default()
-        },
-    );
+    pane::section(c, rx + 3, ry, rw - 6, "Who can see this", None);
     ry += 1;
     c.put(
         rx + 3,
@@ -1471,11 +1446,20 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
 fn draw_vault_graph(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: i32, h: i32) {
     let tones = c.tones;
     let Some(ref graph) = s.library.vault_graph else {
-        c.put(x + 3, y + 2, "Loading graph…", tones.muted, Ink::default());
+        pane::empty(c, x, y + 1, w, h - 2, "Loading graph…", "", &[]);
         return;
     };
     if graph.nodes.is_empty() {
-        c.put(x + 3, y + 2, VAULT_EMPTY, tones.muted, Ink::default());
+        pane::empty(
+            c,
+            x,
+            y + 1,
+            w,
+            h - 2,
+            "Nothing to connect yet",
+            "Notes show up here as dots, joined by their links.",
+            &[],
+        );
         return;
     }
     let gw = (w - 4).max(10);
@@ -1581,16 +1565,7 @@ fn draw_files_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
         if group.is_empty() || y >= h - 2 {
             continue;
         }
-        c.put(
-            3,
-            y,
-            group_name,
-            tones.muted,
-            Ink {
-                bg: Some(bg),
-                ..Ink::default()
-            },
-        );
+        pane::section(c, 3, y, lw - 6, group_name, Some(group.len()));
         y += 2;
         for (idx, file) in group {
             if y >= h - 2 {
@@ -1631,12 +1606,15 @@ fn draw_files_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
 fn draw_files_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: i32, h: i32) {
     let tones = c.tones;
     let Some(file) = s.data.files.get(s.library.files_selected) else {
-        c.put(
+        pane::empty(
+            c,
             x,
             y,
-            "Select a file to inspect it.",
-            tones.muted,
-            Ink::default(),
+            w,
+            h,
+            "No file open",
+            "Pick a file on the left to look inside it.",
+            &[],
         );
         return;
     };
@@ -1712,7 +1690,7 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
             3,
             y,
             (lw - 6).max(4),
-            EVIDENCE_PROMPT,
+            "Passages from your files show up here after you ask.",
             tones.muted,
             f64::INFINITY,
             0,
@@ -1795,17 +1773,18 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
 fn draw_evidence_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: i32, h: i32) {
     let tones = c.tones;
     let Some(hit) = s.library.evidence_hits.get(s.library.evidence_selected) else {
-        c.put(
-            x,
-            y,
-            if s.library.evidence_searched {
-                EVIDENCE_EMPTY
-            } else {
-                EVIDENCE_PROMPT
-            },
-            tones.muted,
-            Ink::default(),
-        );
+        let (head, body) = if s.library.evidence_searched {
+            (
+                "No passage found",
+                "Try other words, or a shorter question.",
+            )
+        } else {
+            (
+                EVIDENCE_PROMPT,
+                "Ask below. The passages that back it up show on the left.",
+            )
+        };
+        pane::empty(c, x, y, w, h, head, body, &[("enter", "search")]);
         return;
     };
     let mut row = y;
@@ -1880,16 +1859,7 @@ fn draw_memory_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg
         if y >= h - 2 {
             break;
         }
-        c.put(
-            3,
-            y,
-            header,
-            tones.muted,
-            Ink {
-                bg: Some(bg),
-                ..Ink::default()
-            },
-        );
+        pane::section(c, 3, y, lw - 6, header, Some(entries.len()));
         y += 2;
         if entries.is_empty() {
             c.put(
@@ -1945,10 +1915,19 @@ fn draw_memory_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg
     }
 }
 
-fn draw_memory_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: i32, _h: i32) {
+fn draw_memory_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: i32, h: i32) {
     let tones = c.tones;
     let Some(entry) = memory_flat(s).get(s.library.memory_selected).copied() else {
-        c.put(x, y, "No memory selected.", tones.muted, Ink::default());
+        pane::empty(
+            c,
+            x,
+            y,
+            w,
+            h,
+            "No memory open",
+            "Pick one on the left to read it or forget it.",
+            &[],
+        );
         return;
     };
     let (ny, _) = text::para(

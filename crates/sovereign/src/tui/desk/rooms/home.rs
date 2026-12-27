@@ -366,7 +366,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     } else {
         0
     };
-    let day_items = if h >= 38 {
+    let day_items = if h >= 34 {
         today_routines(s)
     } else {
         Vec::new()
@@ -484,11 +484,21 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
 
     if has_list && y + 1 < h - 1 {
         let lw = if two {
-            (cw as f64 * 0.54).floor() as i32
+            (cw as f64 * 0.52).floor() as i32
         } else {
             cw
         };
         let rx = cx + lw + 4;
+        let rule_ch = if c.look.ascii { "-" } else { "─" };
+        let vsep_ch = if c.look.ascii { "|" } else { "│" };
+        // Clean hairline header rule separating hero/composer from the desk briefing.
+        c.put(
+            cx,
+            y - 1,
+            &rule_ch.repeat(cw.max(1) as usize),
+            tones.line,
+            Ink::default(),
+        );
         let hi = greeting(s.home.local_hour);
         let need_str = count_words(s.data.asks.len());
         c.put(
@@ -509,7 +519,20 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             Ink::default(),
         );
         if two {
-            c.put(rx + 2, y, right_head, tones.muted, Ink::default());
+            c.put(
+                rx + 2,
+                y,
+                right_head,
+                tones.text2,
+                Ink {
+                    bold: true,
+                    ..Ink::default()
+                },
+            );
+            let div_x = cx + lw + 2;
+            for dy in 0..list_rows.min((h - 1 - y).max(0)) {
+                c.put(div_x, y + dy, vsep_ch, tones.line, Ink::default());
+            }
         }
 
         if let Some(sel) = s.home.selected {

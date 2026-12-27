@@ -10,6 +10,7 @@ use super::super::rows::{clock_with_offset, local_offset_secs, now_unix_secs, pa
 use super::super::state::DeskState;
 use super::super::text;
 use super::super::tone::mix;
+use super::pane;
 use crate::cli_output::{sanitize_multiline_text, sanitize_terminal_text};
 use serde_json::Value;
 use sovereign_safety::{AuditVerifyReport, AuditVerifyStatus};
@@ -494,6 +495,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         .collect();
     match tab {
         0 => {
+            pane::frame(c, 0);
             kit::tabs(c, 3, 2, &tab_items, 0, c.tones.accent);
             draw_overview(c, s);
         }
@@ -510,7 +512,11 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
     let tones = c.tones;
     let w = (w_total - 8).clamp(20, 132);
     let x = ((w_total - w) / 2).max(2);
-    let mut y = if h >= 40 { 6 } else { 4 };
+    let mut y = match h {
+        40.. => 6,
+        30.. => 5,
+        _ => 4,
+    };
 
     let (heading, htone) = overview_trust_heading(s.data.net.as_ref());
     let hcol = match htone {
@@ -560,19 +566,40 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
     }
     y += 1;
 
-    // Diagram: You - Daemon - Models - Sandbox | external count.
-    let bw = (w - 12) / 4;
-    if bw >= 14 && y + 5 < h - 2 {
+    // Diagram: You -> Daemon -> Models -> Sandbox, then the edge of this machine.
+    // The edge marker needs 14 columns: a gap, the line, a gap, and "internet".
+    const LINK: i32 = 3;
+    const EDGE: i32 = 14;
+    let bw = (w - EDGE - 3 * LINK) / 4;
+    if bw >= 12 && y + 5 < h - 2 {
+        let full = bw >= 21;
         let parts = [
-            ("You", "terminal, desktop", tones.text2),
-            ("Daemon", "loopback only", tones.accent_text),
-            ("Models", "on the GPU", tones.accent_text),
+            (
+                "You",
+                if full {
+                    "terminal, desktop"
+                } else {
+                    "terminal"
+                },
+                tones.text2,
+            ),
+            (
+                "Daemon",
+                if full { "loopback only" } else { "loopback" },
+                tones.accent_text,
+            ),
+            (
+                "Models",
+                if full { "on the GPU" } else { "GPU" },
+                tones.accent_text,
+            ),
             ("Sandbox", "isolated", tones.accent_text),
         ];
         let any_live = s.data.runs.iter().any(|r| r.is_live());
+        let tip = if c.look.ascii { ">" } else { "▶" };
         for (i, (a, b, col)) in parts.iter().enumerate() {
-            let bx = x + i as i32 * (bw + 1);
-            kit::soft(c, bx, y, bw - 2, 4, tones.surface);
+            let bx = x + i as i32 * (bw + LINK);
+            kit::soft(c, bx, y, bw, 4, tones.surface);
             c.put(
                 bx + 2,
                 y + 1,
@@ -587,7 +614,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             c.put(
                 bx + 2,
                 y + 2,
-                &text::cut(b, (bw - 5).max(1) as usize),
+                b,
                 tones.muted,
                 Ink {
                     bg: Some(tones.surface),
@@ -600,11 +627,11 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                 } else {
                     99
                 };
-                for k in 0..3 {
+                for (k, g) in ["─", "─", tip].into_iter().enumerate() {
                     c.put(
-                        bx + bw - 2 + k as i32,
+                        bx + bw + k as i32,
                         y + 1,
-                        "─",
+                        g,
                         if k == p {
                             tones.accent_text
                         } else {
@@ -620,11 +647,12 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             Some(NetStatus::LanScoped(v)) => v.len(),
             _ => 0,
         };
+        let edge_x = x + 4 * bw + 3 * LINK + 3;
         for j in 0..4 {
-            c.put(x + w - 11, y + j, "┊", tones.muted, Ink::default());
+            c.put(edge_x, y + j, "┊", tones.muted, Ink::default());
         }
         c.put(
-            x + w - 8,
+            edge_x + 3,
             y + 1,
             &format!("{ext_count} out"),
             if ext_count == 0 { tones.ok } else { tones.bad },
@@ -633,7 +661,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                 ..Ink::default()
             },
         );
-        c.put(x + w - 8, y + 2, "internet", tones.muted, Ink::default());
+        c.put(edge_x + 3, y + 2, "internet", tones.muted, Ink::default());
         y += 5;
     }
 
@@ -667,9 +695,13 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             y += 1;
             let frac = (used as f64 / total as f64).clamp(0.0, 1.0);
             let used_w = ((frac * half as f64) + 0.5).floor() as i32;
-            c.fill(x, y, used_w, 1, tones.accent);
+            if pane::plain(c) {
+                kit::meter(c, x, y, half, frac, tones.accent, tones.raised);
+            } else {
+                c.fill(x, y, used_w, 1, tones.accent);
+            }
             if let Some(ref model) = s.data.status.model_resident {
-                if used_w > 4 {
+                if used_w > 4 && !pane::plain(c) {
                     c.put(
                         x + 1,
                         y,
@@ -682,7 +714,9 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                     );
                 }
             }
-            c.fill(x + used_w, y, (half - used_w).max(0), 1, tones.raised);
+            if !pane::plain(c) {
+                c.fill(x + used_w, y, (half - used_w).max(0), 1, tones.raised);
+            }
             y += 2;
         }
     }
@@ -716,16 +750,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             }
         }
         let y0 = y;
-        c.put(
-            x,
-            y,
-            &title,
-            tones.text,
-            Ink {
-                bold: true,
-                ..Ink::default()
-            },
-        );
+        pane::section(c, x, y, half, &title, None);
         y += 1;
         let sz = ((half - 11).min(48) / 24).max(1);
         for (ri, rname) in ACTIVITY_ROWS.iter().enumerate() {
@@ -743,6 +768,12 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                 };
                 c.put(x + 11 + hi as i32 * sz, y, "■", col, Ink::default());
             }
+            y += 1;
+        }
+
+        if y < h - 3 {
+            c.put(x + 11, y, "24 h ago", tones.faint, Ink::default());
+            c.put(x + 9 + 23 * sz, y, "now", tones.faint, Ink::default());
             y += 1;
         }
 
@@ -816,16 +847,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
 
     y += 1;
     if y + 2 < h - 2 && !s.data.runs.is_empty() {
-        c.put(
-            x,
-            y,
-            "Runs today",
-            tones.text,
-            Ink {
-                bold: true,
-                ..Ink::default()
-            },
-        );
+        pane::section(c, x, y, half, "Runs today", Some(s.data.runs.len()));
         y += 1;
         for run in s.data.runs.iter().take(4) {
             if y >= h - 2 {
@@ -877,10 +899,23 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
         h - 2,
         if lw < w { tones.side } else { tones.canvas },
     );
+    pane::frame(c, lw);
     kit::tabs(c, 3, 2, tab_items, 1, tones.accent);
     let mut y = 5;
     if s.data.models.is_empty() {
         c.put(3, y, "No models configured.", tones.muted, Ink::default());
+        if lw < w {
+            pane::empty(
+                c,
+                lw + 4,
+                5,
+                w - lw - 8,
+                h - 7,
+                "No model to show",
+                "Models this machine can run show up here.",
+                &[("ctrl r", "look again")],
+            );
+        }
         chrome::hints(c, &[("ctrl r", "refresh"), ("ctrl k", "anything")]);
         return;
     }
@@ -946,6 +981,26 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
         c.hit(0, y, lw, 2, msg::Act::System(Act::SelectModel(i)));
         y += if s.system.density_compact { 2 } else { 3 };
     }
+    if lw < w {
+        if let Some(m) = s.data.models.get(s.system.model_selected) {
+            let dw = w - lw - 8;
+            pane::title(c, lw + 4, dw, "Model");
+            let state = if m.resident {
+                "loaded".to_owned()
+            } else if let Some(ref reason) = m.missing_reason {
+                format!("missing: {reason}")
+            } else if m.available {
+                "ready, not loaded".to_owned()
+            } else {
+                "unavailable".to_owned()
+            };
+            let mut doc = format!("# {}\n\n= State|{state}", m.id);
+            if let Some(b) = m.size_bytes {
+                doc.push_str(&format!("\n= Size|{:.1} GB", b as f64 / 1_073_741_824.0));
+            }
+            text::doc(c, lw + 4, 5, dw, &doc, f64::INFINITY);
+        }
+    }
     chrome::hints(
         c,
         &[
@@ -972,6 +1027,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         h - 2,
         if lw < w { tones.side } else { tones.canvas },
     );
+    pane::frame(c, lw);
     kit::tabs(c, 3, 2, tab_items, 2, tones.accent);
     let offset = local_offset_secs(now_unix_secs());
 
@@ -995,6 +1051,18 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
             tones.muted,
             Ink::default(),
         );
+        if lw < w {
+            pane::empty(
+                c,
+                lw + 4,
+                5,
+                w - lw - 8,
+                h - 7,
+                "No record open",
+                "Records of what MAOS did open here.",
+                &[("ctrl r", "load records")],
+            );
+        }
         chrome::hints(
             c,
             &[
@@ -1063,8 +1131,9 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         if let Some(ev) = list.get(s.system.activity_selected) {
             let detail = format_activity_detail(ev);
             let dx = lw + 4;
-            let dw = (w - lw - 6).max(8);
-            let dh = (h - 5).max(1);
+            let dw = (w - lw - 8).max(8);
+            let dh = (h - 7).max(1);
+            pane::title(c, dx, dw, "Record");
             let mut page =
                 Canvas::<msg::Act>::new(dw, 200.max(dh + 20), tones.canvas, tones, c.look);
             let end = text::doc(&mut page, 0, 0, dw, &detail, f64::INFINITY);
@@ -1072,7 +1141,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
                 &page,
                 s.system.detail_scroll.clamp(0, (end - dh).max(0)),
                 dx,
-                3,
+                5,
                 dh.min(end.max(1)),
             );
         }
@@ -1085,6 +1154,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
 
 fn draw_settings(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg::Act)]) {
     let tones = c.tones;
+    pane::frame(c, 0);
     kit::tabs(c, 3, 2, tab_items, 3, tones.accent);
     let rows: [(&str, &str, String); 5] = [
         ("theme", "Theme", s.theme.label().to_owned()),
@@ -1178,27 +1248,17 @@ fn draw_settings(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
     let addr = s.data.base_url.as_deref().unwrap_or("-");
     let ver = s.data.status.version.as_deref().unwrap_or("-");
     let prefs = s.system.prefs_dir.as_deref().unwrap_or("-");
-    c.put(
-        4,
-        y,
-        &format!("Daemon address: {addr}"),
-        tones.muted,
-        Ink::default(),
-    );
-    c.put(
-        4,
-        y + 1,
-        &format!("Version: {ver}"),
-        tones.muted,
-        Ink::default(),
-    );
-    c.put(
-        4,
-        y + 2,
-        &format!("Preferences folder: {prefs}"),
-        tones.muted,
-        Ink::default(),
-    );
+    pane::section(c, 4, y, (c.w - 8).min(56), "About", None);
+    let val_w = (c.w - 30).max(1) as usize;
+    for (label, val) in [
+        ("Daemon address", addr),
+        ("Version", ver),
+        ("Preferences folder", prefs),
+    ] {
+        y += 1;
+        c.put(4, y, label, tones.muted, Ink::default());
+        c.put(26, y, &text::cut(val, val_w), tones.text2, Ink::default());
+    }
     chrome::hints(
         c,
         &[

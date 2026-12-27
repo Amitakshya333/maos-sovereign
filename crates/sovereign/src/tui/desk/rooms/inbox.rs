@@ -18,6 +18,7 @@ use super::super::net::Ctx;
 use super::super::rows::{self, Ask, AskKind, InboxRow, RunRow};
 use super::super::state::{Conn, DeskState};
 use super::super::text;
+use super::pane;
 use crate::cli_output::{sanitize_multiline_text, sanitize_terminal_text};
 use crate::daemon_client::core::ApprovalDecisionRequest;
 use crate::daemon_client::ring::{InboxResolveRequest, RingStartRunRequest};
@@ -26,6 +27,8 @@ use sovereign_agent::ring::{AutoApprove, RunMode};
 use std::collections::HashSet;
 
 const FINISHED_LIMIT: usize = 10;
+/// First row of the roomy queue detail header.
+const HEAD_ROOMY: i32 = 5;
 const FILES_LIMIT: usize = 200;
 const CARD_SETTLE_SECS: f64 = 0.6;
 
@@ -1038,6 +1041,7 @@ fn split(c: &mut Canvas<msg::Act>, s: &mut DeskState, tab: usize) {
     if lw > 0 {
         let bg = if lw < w { tones.side } else { tones.canvas };
         c.fill(0, 1, lw, h - 2, bg);
+        pane::frame(c, lw);
         let tab_items: Vec<(&str, msg::Act)> = Room::Inbox
             .tabs()
             .iter()
@@ -1045,6 +1049,8 @@ fn split(c: &mut Canvas<msg::Act>, s: &mut DeskState, tab: usize) {
             .map(|(i, n)| (*n, msg::Act::Tab(Room::Inbox, i)))
             .collect();
         kit::tabs(c, 3, 2, &tab_items, tab, tones.accent);
+    } else {
+        pane::frame(c, 0);
     }
 
     match tab {
@@ -1073,7 +1079,7 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         // Build virtual rows to calculate selected item Y and scroll offset.
         enum RowEntry {
             Gap,
-            Header(&'static str),
+            Header(&'static str, usize),
             Empty,
             Item { item: QueueItem, tall: i32 },
         }
@@ -1086,7 +1092,7 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
                 entries.push(RowEntry::Gap);
                 vy += 1;
             }
-            entries.push(RowEntry::Header(hdr));
+            entries.push(RowEntry::Header(hdr, items.len()));
             vy += 2;
             if items.is_empty() {
                 entries.push(RowEntry::Empty);
@@ -1120,16 +1126,16 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
                 RowEntry::Gap => {
                     cy += 1;
                 }
-                RowEntry::Header(hdr) => {
+                RowEntry::Header(hdr, n) => {
                     if cy >= list_top && cy < list_bot {
-                        c.put(3, cy, hdr, tones.muted, Ink::default());
+                        pane::section(c, 3, cy, lw - 6, hdr, Some(n));
                     }
                     cy += 2;
                 }
                 RowEntry::Empty => {
                     let ey = cy - 1;
                     if ey >= list_top && ey < list_bot {
-                        c.put(3, ey, "Nothing needs you.", tones.text2, Ink::default());
+                        c.put(3, ey, "Nothing needs you.", tones.muted, Ink::default());
                     }
                     cy += 1;
                 }
@@ -1230,8 +1236,7 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
     }
 
     // Right detail pane
-    let x = lw + 5;
-    let dw = (w - lw - 10).clamp(16, 84);
+    let (x, dw) = detail_box(w, lw);
     let (composer_who, composer_hint, is_strict_email) = match &sel_item {
         Some(QueueItem::Ask(a)) => {
             let strict = a.kind == AskKind::Email;
@@ -1258,19 +1263,19 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         ),
     };
 
-    let bottom = chrome::composer(
-        c,
-        s,
-        x - 2,
-        h - 2,
-        dw + 4,
-        Some(&composer_who),
-        &composer_hint,
-    ) - 1;
+    let bottom = chrome::composer(c, s, x, h - 2, dw, Some(&composer_who), &composer_hint) - 1;
 
     let Some(ref item) = sel_item else {
-        let msg_y = (bottom / 2).max(3);
-        c.put(x, msg_y, "Nothing needs you.", tones.muted, Ink::default());
+        pane::empty(
+            c,
+            x,
+            5,
+            dw,
+            bottom - 5,
+            "Nothing needs you.",
+            "Questions, approvals and finished work open here.",
+            &[],
+        );
         chrome::hints(
             c,
             &[("↑↓", "move"), ("← →", "section"), ("ctrl k", "anything")],
@@ -1297,6 +1302,17 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         .unwrap_or_default();
     let warn_lines_count = unsupported.len() as i32 + violations.len() as i32;
 
+    let has_acts = ask_ref.is_some();
+    // Card layout only when there is height to spare; small panes give every row to the text.
+    let card_last = bottom - if has_acts { 4 + warn_lines_count } else { 2 };
+    let card = h >= 30 && dw >= 44 && card_last >= 11;
+    let last = if card { card_last } else { card_last + 1 };
+    let (cx, cw, page_bg) = if card {
+        (x + 3, dw - 6, tones.surface)
+    } else {
+        (x, dw, tones.canvas)
+    };
+
     // Build scrollable detail page.
     let doc_src = match item {
         QueueItem::Ask(a) => detail_doc(a),
@@ -1311,29 +1327,44 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         }
         QueueItem::Finished { doc, .. } => doc.clone(),
     };
+    // Reports open with their own title; skip it when the line above already shows it whole.
+    let own_title = format!("# {}", text::plain(item.title()));
+    let doc_src = match doc_src.strip_prefix(&own_title) {
+        Some(rest) if !has_acts && text::len(item.title()) as i32 <= cw => {
+            rest.trim_start_matches('\n').to_owned()
+        }
+        _ => doc_src,
+    };
 
     // Track exact To / Subject row positions inside the detail page for S4 email readability.
     let page_h = (doc_src.lines().count() as i32 * 3 + 32).max(120);
-    let mut page: Canvas<msg::Act> = Canvas::new(dw, page_h, tones.canvas, tones, s.look);
+    let mut page: Canvas<msg::Act> = Canvas::new(cw, page_h, page_bg, tones, s.look);
     let (end, to_row, subject_row) = match ask_ref.map(|a| a.kind) {
-        Some(AskKind::Files) => (render_files_doc(&mut page, dw, &doc_src, tones), None, None),
-        Some(AskKind::Edit) => (render_diff_doc(&mut page, dw, &doc_src, tones), None, None),
-        Some(AskKind::Email) => render_email_doc(&mut page, dw, &doc_src),
+        Some(AskKind::Files) => (render_files_doc(&mut page, cw, &doc_src, tones), None, None),
+        Some(AskKind::Edit) => (render_diff_doc(&mut page, cw, &doc_src, tones), None, None),
+        Some(AskKind::Email) => render_email_doc(&mut page, cw, &doc_src),
         _ => (
-            text::doc(&mut page, 0, 0, dw, &doc_src, f64::MAX),
+            text::doc(&mut page, 0, 0, cw, &doc_src, f64::MAX),
             None,
             None,
         ),
     };
 
-    let has_acts = ask_ref.is_some();
-    let last = bottom - if has_acts { 3 + warn_lines_count } else { 1 };
-    let mut dy = 3;
+    let mut dy = pane::HEAD + 1;
     if one {
         c.put(2, 2, "‹ Queue", tones.muted, Ink::default());
         c.hit(0, 1, 14, 2, msg::Act::Inbox(Act::Back));
-        dy = 4;
+    } else {
+        let group = match item {
+            QueueItem::Ask(_) => "Needs you",
+            QueueItem::Working(_) => "Working",
+            QueueItem::Finished { .. } => "Finished",
+        };
+        pane::title(c, x, dw - 12, group);
     }
+    let at = format_ago(item.at(), s.inbox.now_unix);
+    let at_x = x + dw - text::len(&at) as i32;
+    c.put(at_x, 2, &at, tones.muted, Ink::default());
 
     // Header: face, name, status, title, note.
     let who = item.who();
@@ -1350,31 +1381,25 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         QueueItem::Finished { .. } => "finished this",
     };
 
-    let roomy = dy + 7 + end <= last + 1;
-    let mut title_drawn = false;
+    // Rows the card adds above and below the text (top border, bottom border).
+    let edge = i32::from(card);
+    let roomy = HEAD_ROOMY + 7 + edge + 2 + end <= last + 1;
     if roomy {
         let pose = Pose {
             look: Some((-0.5, 0.6)),
             still: s.still,
             ..Pose::default()
         };
+        dy = HEAD_ROOMY;
         s.faces.draw(c, x, dy, 10, 5, &who_name, looks, s.now, pose);
-        if dy + 1 >= 2 && dy + 1 < bottom {
-            c.put(
-                x + 13,
-                dy + 1,
-                &who_name,
-                who_col,
-                Ink {
-                    bold: true,
-                    ..Ink::default()
-                },
-            );
-        }
-        if dy + 2 >= 2 && dy + 2 < bottom {
-            c.put(x + 13, dy + 2, status_verb, tones.muted, Ink::default());
-        }
-        if dy + 3 >= 2 && dy + 3 < bottom {
+        let bold = Ink {
+            bold: true,
+            ..Ink::default()
+        };
+        c.put(x + 13, dy + 1, &who_name, who_col, bold);
+        c.put(x + 13, dy + 2, status_verb, tones.muted, Ink::default());
+        // The note is often the document's own first line; do not say it twice.
+        if item.warn_note() || !doc_src.contains(item.note()) {
             c.put(
                 x + 13,
                 dy + 3,
@@ -1387,22 +1412,8 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
                 Ink::default(),
             );
         }
-        dy += 7;
-        if dy >= 2 && dy < bottom {
-            c.put(
-                x,
-                dy,
-                &text::cut(item.title(), dw as usize),
-                tones.text,
-                Ink {
-                    bold: true,
-                    ..Ink::default()
-                },
-            );
-            title_drawn = true;
-            dy += 2;
-        }
-    } else if dy >= 2 && dy < bottom {
+        dy += 6;
+    } else if dy < bottom {
         let ne = c.put(
             x,
             dy,
@@ -1426,27 +1437,39 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             Ink::default(),
         );
         dy += 1;
-        if dy >= 2 && dy < bottom {
-            c.put(
-                x,
-                dy,
-                &text::cut(item.title(), dw as usize),
-                tones.text,
-                Ink {
-                    bold: true,
-                    ..Ink::default()
-                },
-            );
-            title_drawn = true;
-            dy += 2;
-        }
     }
+    let card_top = dy;
+    dy += edge;
+    let title_y = dy;
+    dy += 2;
 
     let vh = (last - dy + 1).max(0).min(end);
     let max_scroll = (end - vh).max(0);
     s.scroll = s.scroll.clamp(0, max_scroll);
+    if card {
+        let foot = if has_acts { 3 + warn_lines_count } else { 1 };
+        kit::soft(c, x, card_top, dw, dy + vh + foot - card_top, tones.surface);
+        card_rule(c, x, title_y + 1, dw);
+        if has_acts {
+            card_rule(c, x, dy + vh, dw);
+        }
+    }
+    let mut title_drawn = false;
+    if title_y < bottom {
+        c.put(
+            cx,
+            title_y,
+            &text::cut(item.title(), cw as usize),
+            tones.text,
+            Ink {
+                bold: true,
+                ..Ink::default()
+            },
+        );
+        title_drawn = true;
+    }
     if vh > 0 {
-        c.blit(&page, s.scroll, x, dy, vh);
+        c.blit(&page, s.scroll, cx, dy, vh);
     }
 
     let more_lines = (end - (s.scroll + vh)).max(0);
@@ -1461,9 +1484,9 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
 
     if more_lines > 0 && vh > 0 {
         let badge = format!(" pgdn  {more_lines} more lines ");
-        let bx = x + dw - text::len(&badge) as i32;
+        let bx = cx + cw - text::len(&badge) as i32;
         c.put(
-            bx.max(x),
+            bx.max(cx),
             dy + vh - 1,
             &badge,
             tones.text,
@@ -1481,9 +1504,9 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             if cur_y >= 2 && cur_y < bottom {
                 let line = format!("Not backed by your files: {claim}");
                 c.put(
-                    x,
+                    cx,
                     cur_y,
-                    &text::cut(&line, dw as usize),
+                    &text::cut(&line, cw as usize),
                     tones.warn,
                     Ink::default(),
                 );
@@ -1494,9 +1517,9 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             if cur_y >= 2 && cur_y < bottom {
                 let line = format!("Blocked by policy: {viol}");
                 c.put(
-                    x,
+                    cx,
                     cur_y,
-                    &text::cut(&line, dw as usize),
+                    &text::cut(&line, cw as usize),
                     tones.bad,
                     Ink::default(),
                 );
@@ -1509,7 +1532,7 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
     if has_acts && cur_y >= 2 && cur_y < bottom {
         let blocked = !violations.is_empty();
         if is_message {
-            kit::button(c, x, cur_y, "Clear", "ctrl n", msg::Act::Deny, false);
+            kit::button(c, cx, cur_y, "Clear", "ctrl n", msg::Act::Deny, false);
         } else if is_strict {
             let main_label = if is_email { "Send" } else { "Allow" };
             let main_act = if blocked {
@@ -1517,7 +1540,7 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             } else {
                 msg::Act::SayTypeSend
             };
-            let bx = kit::button(c, x, cur_y, main_label, "type /send", main_act, !blocked);
+            let bx = kit::button(c, cx, cur_y, main_label, "type /send", main_act, !blocked);
             let other_label = if is_email { "Keep draft" } else { "Not now" };
             kit::button(c, bx, cur_y, other_label, "ctrl n", msg::Act::Deny, false);
         } else {
@@ -1526,7 +1549,7 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             } else {
                 msg::Act::Allow
             };
-            let bx = kit::button(c, x, cur_y, "Allow", "ctrl y", main_act, !blocked);
+            let bx = kit::button(c, cx, cur_y, "Allow", "ctrl y", main_act, !blocked);
             kit::button(c, bx, cur_y, "Not now", "ctrl n", msg::Act::Deny, false);
         }
         btn_drawn = true;
@@ -1608,6 +1631,18 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             &[("↑↓", "move"), ("← →", "section"), ("ctrl k", "anything")],
         );
     }
+}
+
+/// Left edge and width shared by the detail text, its card and the composer.
+fn detail_box(w: i32, lw: i32) -> (i32, i32) {
+    (lw + 4, (w - lw - 8).clamp(16, 100))
+}
+
+/// Hairline inside a card, joined to both of its borders.
+fn card_rule(c: &mut Canvas<msg::Act>, x: i32, y: i32, w: i32) {
+    pane::rule(c, x + 1, y, w - 2);
+    pane::joint(c, x, y, "├");
+    pane::joint(c, x + w - 1, y, "┤");
 }
 
 fn render_email_doc(
@@ -1846,13 +1881,13 @@ fn draw_mail_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: bo
         return;
     }
 
-    let x = lw + 5;
-    let dw = (w - lw - 10).clamp(16, 84);
-    let mut dy = 3;
+    let (x, dw) = detail_box(w, lw);
+    let dy = pane::HEAD + if h >= 30 { 2 } else { 1 };
     if one {
         c.put(2, 2, "‹ Mail", tones.muted, Ink::default());
         c.hit(0, 1, 14, 2, msg::Act::Inbox(Act::Back));
-        dy = 4;
+    } else {
+        pane::title(c, x, dw, "Message");
     }
 
     if let Some(ref msg) = selected {
@@ -1915,6 +1950,7 @@ fn draw_mail_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: bo
         }
         let by = dy + vh + 1;
         if by >= 2 && by < h - 2 {
+            pane::rule(c, x, by - 1, dw);
             kit::button(
                 c,
                 x,
@@ -1926,7 +1962,16 @@ fn draw_mail_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: bo
             );
         }
     } else {
-        c.put(x, dy, "No mail yet.", tones.muted, Ink::default());
+        pane::empty(
+            c,
+            x,
+            dy,
+            dw,
+            h - 3 - dy,
+            "No message open",
+            "Pick one on the left to read it here.",
+            &[],
+        );
     }
 
     chrome::hints(
@@ -2079,13 +2124,13 @@ fn draw_contacts_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one
         return;
     }
 
-    let x = lw + 5;
-    let dw = (w - lw - 10).clamp(16, 84);
-    let mut dy = 3;
+    let (x, dw) = detail_box(w, lw);
+    let dy = pane::HEAD + if h >= 30 { 2 } else { 1 };
     if one {
         c.put(2, 2, "‹ Contacts", tones.muted, Ink::default());
         c.hit(0, 1, 14, 2, msg::Act::Inbox(Act::Back));
-        dy = 4;
+    } else {
+        pane::title(c, x, dw, "Contact");
     }
 
     if let Some(ref ct) = selected {
@@ -2120,7 +2165,16 @@ fn draw_contacts_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one
             c.blit(&page, 0, x, dy, vh);
         }
     } else {
-        c.put(x, dy, "No contacts yet.", tones.muted, Ink::default());
+        pane::empty(
+            c,
+            x,
+            dy,
+            dw,
+            h - 3 - dy,
+            "No contact open",
+            "Pick one on the left to see the details here.",
+            &[],
+        );
     }
 
     chrome::hints(

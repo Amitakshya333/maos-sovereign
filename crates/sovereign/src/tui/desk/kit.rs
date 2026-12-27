@@ -12,50 +12,39 @@ fn plain_box_mode<A: Clone>(c: &Canvas<A>) -> bool {
     c.look.color == ColorMode::NoColor || c.look.ascii
 }
 
-/// Half-block padded surface (`▄` top, `▀` bottom). Falls back to a single-line box in NoColor/ASCII.
+/// Rounded hairline surface box filled cleanly with `bg`. Falls back to single-line/ASCII box in NoColor/ASCII.
 pub fn soft<A: Clone>(c: &mut Canvas<A>, x: i32, y: i32, w: i32, h: i32, bg: Rgb) {
     if w <= 0 || h <= 0 {
         return;
     }
-    if plain_box_mode(c) {
-        let (tl, tr, bl, br, hz, vt) = if c.look.ascii {
-            ("+", "+", "+", "+", "-", "|")
-        } else {
-            ("┌", "┐", "└", "┘", "─", "│")
-        };
-        let line_col = c.tones.line;
-        if h >= 2 && w >= 2 {
-            let inner = (w - 2) as usize;
-            let top = format!("{tl}{}{tr}", hz.repeat(inner));
-            let bot = format!("{bl}{}{br}", hz.repeat(inner));
-            c.put(x, y, &top, line_col, Ink::default());
-            for row in (y + 1)..(y + h - 1) {
-                c.fill(x + 1, row, w - 2, 1, bg);
-                c.put(x, row, vt, line_col, Ink::default());
-                c.put(x + w - 1, row, vt, line_col, Ink::default());
-            }
-            c.put(x, y + h - 1, &bot, line_col, Ink::default());
-        } else {
-            let bar = hz.repeat(w as usize);
-            for row in y..(y + h) {
-                c.put(x, row, &bar, line_col, Ink::default());
-            }
+    let (tl, tr, bl, br, hz, vt) = if c.look.ascii {
+        ("+", "+", "+", "+", "-", "|")
+    } else if c.look.color == ColorMode::NoColor {
+        ("┌", "┐", "└", "┘", "─", "│")
+    } else {
+        ("╭", "╮", "╰", "╯", "─", "│")
+    };
+    let line_col = c.tones.line;
+    // Keep border cells on the surrounding canvas background so rounded corners stay crisp
+    // with zero colored halo outside the frame; fill only the interior with `bg`.
+    let border_ink = Ink::default();
+    if h >= 2 && w >= 2 {
+        let inner = (w - 2) as usize;
+        let top = format!("{tl}{}{tr}", hz.repeat(inner));
+        let bot = format!("{bl}{}{br}", hz.repeat(inner));
+        c.put(x, y, &top, line_col, border_ink);
+        for row in (y + 1)..(y + h - 1) {
+            c.fill(x + 1, row, w - 2, 1, bg);
+            c.put(x, row, vt, line_col, border_ink);
+            c.put(x + w - 1, row, vt, line_col, border_ink);
         }
-        return;
+        c.put(x, y + h - 1, &bot, line_col, border_ink);
+    } else {
+        let bar = hz.repeat(w as usize);
+        for row in y..(y + h) {
+            c.put(x, row, &bar, line_col, border_ink);
+        }
     }
-
-    if h == 1 {
-        let bar = "▄".repeat(w as usize);
-        c.put(x, y, &bar, bg, Ink::default());
-        return;
-    }
-    let top = "▄".repeat(w as usize);
-    let bot = "▀".repeat(w as usize);
-    c.put(x, y, &top, bg, Ink::default());
-    if h > 2 {
-        c.fill(x, y + 1, w, h - 2, bg);
-    }
-    c.put(x, y + h - 1, &bot, bg, Ink::default());
 }
 
 /// Highlight a selected or hovered row. Sets `reverse` under NoColor/ASCII.
@@ -190,7 +179,7 @@ pub fn tabs<A: Clone>(
             },
         );
         if on {
-            let bar = "▔".repeat(nw.max(0) as usize);
+            let bar = "━".repeat(nw.max(0) as usize);
             c.put(x, y + 1, &bar, line, Ink::default());
         }
         c.hit(x, y, nw + 2, 2, act.clone());
@@ -207,13 +196,12 @@ pub fn meter<A: Clone>(c: &mut Canvas<A>, x: i32, y: i32, w: i32, v: f64, col: R
     let clamped = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
     let n = (js_round(clamped * w as f64) as i32).max(if clamped > 0.0 { 1 } else { 0 });
     for i in 0..w {
-        c.put(
-            x + i,
-            y,
-            "━",
-            if i < n { col } else { track },
-            Ink::default(),
-        );
+        let (glyph, fg) = if i < n {
+            ("━", col)
+        } else {
+            ("─", track)
+        };
+        c.put(x + i, y, glyph, fg, Ink::default());
     }
 }
 

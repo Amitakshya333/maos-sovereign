@@ -4,6 +4,7 @@ pub mod code;
 pub mod home;
 pub mod inbox;
 pub mod library;
+mod pane;
 pub mod routines;
 pub mod system;
 pub mod team;

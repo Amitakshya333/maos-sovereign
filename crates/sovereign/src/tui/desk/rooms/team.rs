@@ -1506,6 +1506,34 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
     );
 
     let mut y = 10i32;
+    let rule_ch = if c.look.ascii { "-" } else { "─" };
+    let draw_section = |c: &mut Canvas<msg::Act>, yy: &mut i32, title: &str| {
+        if *yy >= h - 2 {
+            return;
+        }
+        let tw = text::len(title) as i32;
+        c.put(
+            x + 3,
+            *yy,
+            title,
+            tones.text2,
+            Ink {
+                bold: true,
+                ..Ink::default()
+            },
+        );
+        let rem = (w - 6 - tw - 1).max(0) as usize;
+        if rem > 0 {
+            c.put(
+                x + 4 + tw,
+                *yy,
+                &rule_ch.repeat(rem),
+                tones.line,
+                Ink::default(),
+            );
+        }
+        *yy += 1;
+    };
     let draw_row = |c: &mut Canvas<msg::Act>, yy: &mut i32, a: &str, b: &str| {
         if *yy >= h - 2 {
             return;
@@ -1523,21 +1551,26 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
     };
 
     if y < h - 2 {
-        c.put(x + 3, y, "Files here", tones.muted, Ink::default());
-        y += 1;
+        draw_section(c, &mut y, "Files here");
+        let mut count = 0usize;
         if let Some(tid) = current_thread_id(s) {
             if let Some(td) = s.team.threads.get(&tid) {
                 for (fname, role) in td.files.iter().take(6) {
                     draw_row(c, &mut y, fname, role);
+                    count += 1;
                 }
             }
+        }
+        if count == 0 && y < h - 2 {
+            c.put(x + 3, y, "None yet", tones.faint, Ink::default());
+            y += 1;
         }
         y += 1;
     }
 
     if y < h - 2 {
-        c.put(x + 3, y, "Runs on a schedule", tones.muted, Ink::default());
-        y += 1;
+        draw_section(c, &mut y, "Runs on a schedule");
+        let mut count = 0usize;
         for r in s.data.routines.iter().filter(|r| r.bot_id == who).take(4) {
             let next = r
                 .next_run_at
@@ -1546,13 +1579,17 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| r.schedule.clone());
             draw_row(c, &mut y, &r.title_sentence, &next);
+            count += 1;
+        }
+        if count == 0 && y < h - 2 {
+            c.put(x + 3, y, "None scheduled", tones.faint, Ink::default());
+            y += 1;
         }
         y += 1;
     }
 
     if y < h - 2 {
-        c.put(x + 3, y, "Allowed to", tones.muted, Ink::default());
-        y += 1;
+        draw_section(c, &mut y, "Allowed to");
         if who == "lead" && mate.as_ref().is_none_or(|m| m.ring_tools.is_empty()) {
             draw_row(c, &mut y, "Plan and hand out work", "");
         } else if let Some(ref m) = mate {
@@ -1572,8 +1609,7 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
 
     if y + 2 < h - 2 {
         if let Some(mem) = s.team.memory.get(&who) {
-            c.put(x + 3, y, "Memory", tones.muted, Ink::default());
-            y += 1;
+            draw_section(c, &mut y, "Memory");
             let cap = mem.coworker_cap.max(1);
             let ratio = (mem.coworker_chars as f64 / cap as f64).clamp(0.0, 1.0);
             let looks = mate
@@ -1618,8 +1654,33 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let col_w = area_w.min(100);
     let col_x = lw + 3 + (area_w - col_w) / 2;
 
+    let vsep = if c.look.ascii { "|" } else { "│" };
+    let hrule = if c.look.ascii { "-" } else { "─" };
+    let tab_bar = if c.look.ascii { "=" } else { "━" };
     if lw > 0 {
         draw_roster(c, s, lw);
+        for ry in 2..(h - 1) {
+            c.put(lw, ry, vsep, tones.line, Ink::default());
+        }
+    }
+    if show_docked_aside {
+        for ry in 2..(h - 1) {
+            c.put(w - rw - 1, ry, vsep, tones.line, Ink::default());
+        }
+    }
+
+    // Subtle hairline beneath thread tabs across the center stage.
+    let stage_x = if lw > 0 { lw + 1 } else { 0 };
+    let stage_end = if show_docked_aside { w - rw - 1 } else { w };
+    let stage_w = (stage_end - stage_x).max(0) as usize;
+    if stage_w > 0 {
+        c.put(
+            stage_x,
+            3,
+            &hrule.repeat(stage_w),
+            tones.line,
+            Ink::default(),
+        );
     }
 
     // Thread tabs (newest 3 threads + `+`).
@@ -1659,7 +1720,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             c.put(
                 tx,
                 3,
-                &"▔".repeat(nw.max(0) as usize),
+                &tab_bar.repeat(nw.max(0) as usize),
                 accent,
                 Ink::default(),
             );
@@ -1685,7 +1746,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         },
     );
     if plus_on {
-        c.put(tx, 3, "▔", accent, Ink::default());
+        c.put(tx, 3, tab_bar, accent, Ink::default());
     }
     c.hit(tx - 1, 2, 3, 2, msg::Act::Team(Act::PickThread(None)));
 

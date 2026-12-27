@@ -13,12 +13,15 @@ use super::super::rows::{
 use super::super::state::DeskState;
 use super::super::text;
 use super::super::tone::mix;
+use super::pane;
 use crate::cli_output::sanitize_terminal_text;
 use crate::daemon_client::ring::PatchRoutineRequest;
 use serde_json::Value;
 
 const DOUBLE_PRESS_SECS: f64 = 3.0;
-const EMPTY_MSG: &str = "Nothing runs on a schedule yet. Press n to describe one.";
+/// Columns of the wide List view: what runs, when, and its state.
+const COL_WHEN: i32 = 52;
+const COL_STATE: i32 = 84;
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const DAY_PLURALS: [&str; 7] = [
     "Mondays",
@@ -557,9 +560,11 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let offset = local_offset_secs(now_unix);
     let tab = s.tab[Room::Routines.idx()];
     let list_mode = tab == 1 || w < 90;
-    let lw = if list_mode { w } else { 42 };
-    let list_bg = if list_mode { tones.canvas } else { tones.side };
+    let is_empty = s.routines.routines.is_empty();
+    let lw = if list_mode || is_empty { w } else { 42 };
+    let list_bg = if lw == w { tones.canvas } else { tones.side };
     c.fill(0, 1, lw, h - 2, list_bg);
+    pane::frame(c, lw);
 
     let tab_items: Vec<(&str, msg::Act)> = Room::Routines
         .tabs()
@@ -569,28 +574,46 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         .collect();
     kit::tabs(c, 3, 2, &tab_items, tab, tones.accent);
 
-    if s.routines.routines.is_empty() {
-        let msg_s = if let Some(ref err) = s.routines.error {
-            err.as_str()
-        } else {
-            EMPTY_MSG
+    if is_empty {
+        let (head, body) = match s.routines.error.as_deref() {
+            Some(err) => ("Routines did not load", err),
+            None => (
+                "Nothing runs on a schedule yet",
+                "Describe the task and the time, and a coworker does it.",
+            ),
         };
-        c.put(
-            3,
-            6,
-            &text::cut(msg_s, (lw - 6).max(4) as usize),
-            tones.muted,
-            Ink {
-                bg: Some(list_bg),
-                ..Ink::default()
-            },
+        let pw = (w - 8).min(68);
+        // One row taller when the sentence wraps.
+        let ph = if pw < 60 { 9 } else { 8 };
+        let px = (w - pw) / 2;
+        let py = pane::HEAD + 1 + ((h - 5 - ph) * 2 / 5).max(0);
+        kit::soft(c, px, py, pw, ph, tones.surface);
+        pane::empty(
+            c,
+            px + 2,
+            py + 2,
+            pw - 4,
+            ph - 4,
+            head,
+            body,
+            &[("n", "new routine")],
         );
         chrome::hints(c, &[("n", "new"), ("ctrl k", "anything")]);
         return;
     }
 
+    // Wide List view is a table; narrower lists stack the same three facts.
+    let table = list_mode && w >= 112;
+    let row_w = if table { w - 4 } else { (lw - 2).min(100) };
+    if table {
+        for (x, label) in [(11, "Routine"), (COL_WHEN, "When"), (COL_STATE, "Status")] {
+            c.put(x, 5, label, tones.muted, Ink::default());
+        }
+        pane::rule(c, 3, 6, row_w - 3);
+    }
+
     let mut short_count = 0usize;
-    let mut y = 6;
+    let mut y = if table { 8 } else { 6 };
     for i in 0..s.routines.routines.len() {
         let r = s.routines.routines[i].clone();
         if is_short_interval(&r.schedule) {
@@ -600,7 +623,6 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             continue;
         }
         let on = i == s.routines.selected;
-        let row_w = (lw - 2).min(100);
         if on {
             kit::row_bg(c, 1, y - 1, row_w, 5, tones.raised);
         }
@@ -613,10 +635,30 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         s.faces
             .draw(c, 3, y, 6, 3, &name, looks, s.now, Pose::default());
         let bg = if on { tones.raised } else { list_bg };
+        let stack_w = (row_w - 13).max(1) as usize;
+        let ((when_x, when_y, when_w), (state_x, state_y, state_w), title_w) = if table {
+            c.put(
+                11,
+                y + 1,
+                &text::cut(&name, (COL_WHEN - 13) as usize),
+                tones.muted,
+                Ink {
+                    bg: Some(bg),
+                    ..Ink::default()
+                },
+            );
+            (
+                (COL_WHEN, y, (COL_STATE - COL_WHEN - 2) as usize),
+                (COL_STATE, y, (row_w - COL_STATE).max(1) as usize),
+                (COL_WHEN - 13) as usize,
+            )
+        } else {
+            ((11, y + 1, stack_w), (11, y + 2, stack_w), stack_w)
+        };
         c.put(
             11,
             y,
-            &text::cut(&r.title_sentence, (row_w - 13).max(1) as usize),
+            &text::cut(&r.title_sentence, title_w),
             if on { tones.text } else { tones.text2 },
             Ink {
                 bold: on,
@@ -626,9 +668,9 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         );
         let sched = schedule_sentence(&r.schedule, offset);
         c.put(
-            11,
-            y + 1,
-            &text::cut(&sched, (row_w - 13).max(1) as usize),
+            when_x,
+            when_y,
+            &text::cut(&sched, when_w),
             tones.muted,
             Ink {
                 bg: Some(bg),
@@ -644,9 +686,9 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             RoutineTone::Muted => tones.muted,
         };
         c.put(
-            11,
-            y + 2,
-            &text::cut(&st_label, (row_w - 13).max(1) as usize),
+            state_x,
+            state_y,
+            &text::cut(&st_label, state_w),
             st_col,
             Ink {
                 bg: Some(bg),
@@ -672,16 +714,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     }
 
     if list_mode && !s.routines.runs.is_empty() && y + 2 < h - 2 {
-        c.put(
-            3,
-            y,
-            "Recent runs",
-            tones.muted,
-            Ink {
-                bg: Some(list_bg),
-                ..Ink::default()
-            },
-        );
+        pane::section(c, 3, y, row_w - 3, "Recent runs", None);
         y += 1;
         for run in s.routines.runs.iter().take(5) {
             if y >= h - 2 {
@@ -745,8 +778,22 @@ fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i
     let per = rows / 12.0;
     let y_of = |hr: f64| -> i32 { top + (((hr - h0) * per) + 0.5).floor() as i32 };
 
+    // 1970-01-01 was a Thursday, and `DAYS` starts on Monday.
+    let today = (now_unix_secs() + i64::from(offset)).div_euclid(86_400) + 3;
     for (i, d) in DAYS.iter().enumerate() {
-        c.put(x0 + i as i32 * dw + 1, 3, d, tones.muted, Ink::default());
+        let x = x0 + i as i32 * dw;
+        let on = today.rem_euclid(7) == i as i64;
+        pane::divider(c, x - 1);
+        c.put(
+            x,
+            pane::HEAD - 1,
+            d,
+            if on { tones.accent_text } else { tones.muted },
+            Ink {
+                bold: on,
+                ..Ink::default()
+            },
+        );
     }
     for hr in [8, 10, 12, 14, 16, 18] {
         let y = y_of(hr as f64);

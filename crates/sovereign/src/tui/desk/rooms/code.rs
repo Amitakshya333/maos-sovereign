@@ -12,6 +12,7 @@ use super::super::msg::{self, Key, Tone};
 use super::super::net::Ctx;
 use super::super::state::DeskState;
 use super::super::text;
+use super::pane;
 use crate::cli_output::{sanitize_multiline_text, sanitize_terminal_text};
 use crate::daemon_client::code::{
     CodeConfigInfo, CodeFileReadResult, CodeFilesResponse, CodeMessageRequest, CodeSearchMatch,
@@ -1702,8 +1703,8 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     } else {
         w
     };
-    let ex = lw;
-    let ew = w - lw - aw;
+    let ex = lw + i32::from(lw > 0);
+    let ew = w - ex - aw;
     let show_term_inline = ew > 20 && h >= 34;
     let show_term_overlay = s.code.pty.open_overlay && !show_term_inline;
     let term_h = if show_term_inline { TERM_H } else { 0 };
@@ -1721,19 +1722,26 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
 
     // 2. Editor area or terminal overlay.
     if show_term_overlay && ew > 20 {
-        s.code.pty.draw(c, ex, 2, ew, h - 3);
+        s.code.pty.draw(c, ex, 1, ew, h - 2);
         s.code.editor_rect = (0, 0, 0, 0);
     } else if show_term_overlay {
-        s.code.pty.draw(c, 0, 2, w, h - 3);
+        s.code.pty.draw(c, 0, 1, w, h - 2);
         s.code.editor_rect = (0, 0, 0, 0);
         chrome::hints(c, &[("F6", "back to the message")]);
         return;
     } else if editor_shown {
         let ed_h = h - 2 - term_h;
         s.code.editor_rect = (ex, 1, ew, ed_h);
+        pane::rule(c, ex, pane::HEAD, ew);
         first_diff_drawn = draw_editor(c, s, ex, ew, ed_h, waiting_first.as_ref());
         if term_h > 0 {
-            s.code.pty.draw(c, ex, h - 1 - term_h, ew, term_h);
+            let ty = h - 1 - term_h;
+            s.code.pty.draw(c, ex, ty, ew, term_h);
+            if !s.code.pty.focused {
+                let hint = "F6  type here";
+                let hx = ex + ew - text::len(hint) as i32 - 2;
+                c.put(hx, ty + 1, hint, tones.muted, Ink::default());
+            }
         }
     } else {
         s.code.editor_rect = (0, 0, 0, 0);
@@ -1743,39 +1751,47 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let conv_x = w - aw;
     let conv_bg = if ew > 20 { tones.surface } else { tones.canvas };
     c.fill(conv_x, 1, aw, h - 2, conv_bg);
+    pane::rule(c, conv_x, pane::HEAD, aw);
+    if lw > 0 {
+        pane::divider(c, lw);
+    }
+    if ew > 20 {
+        pane::divider(c, conv_x);
+        if show_term_overlay {
+            pane::joint(c, conv_x, pane::HEAD, "├");
+            if lw > 0 {
+                pane::joint(c, lw, pane::HEAD, "┤");
+            }
+        }
+    }
+    if term_h > 0 {
+        let ty = h - 1 - term_h;
+        if lw > 0 {
+            pane::joint(c, lw, ty, "├");
+        }
+        pane::joint(c, conv_x, ty, "┤");
+    }
     let inner_x = conv_x + 3;
     let inner_w = (aw - 6).max(8);
 
     let ct = chrome::composer(
         c,
         s,
-        inner_x - 1,
+        inner_x,
         h - 2,
-        aw - 4,
+        inner_w,
         None,
         "Ask for a change…  @ adds a file",
     );
 
-    let top = 2i32;
-    let title = s
-        .code
-        .git_branch
-        .as_deref()
-        .map(|b| format!("Code  on {b}"))
-        .unwrap_or_else(|| "Code".to_owned());
-    c.put(
-        inner_x,
-        top,
-        &text::cut(&title, inner_w as usize),
-        tones.text,
-        Ink {
-            bold: true,
-            bg: Some(conv_bg),
-            ..Ink::default()
-        },
-    );
+    pane::title(c, inner_x, inner_w, "Agent");
+    if let Some(br) = s.code.git_branch.as_deref().filter(|b| !b.is_empty()) {
+        let br = text::cut(&format!("on {br}"), (inner_w - 8).max(1) as usize);
+        let bx = inner_x + inner_w - text::len(&br) as i32;
+        c.put(bx, pane::HEAD - 1, &br, tones.muted, Ink::default());
+    }
 
-    let content_top = top + 2;
+    let content_top = pane::HEAD + if h >= 30 { 2 } else { 1 };
     let content_bottom = ct - 2;
     let vh = (content_bottom - content_top + 1).max(0);
 
@@ -1837,37 +1853,18 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
 fn draw_files_sidebar(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: i32, h: i32) {
     let tones = c.tones;
     c.fill(x, y, w, h, tones.side);
+    let changed = format!("{} changed", s.code.edited_files.len());
+    let cw = text::len(&changed) as i32;
     let folder = folder_display_name(&s.code.repo_root);
-    let header = if folder.is_empty() {
-        "Code".to_owned()
-    } else {
-        folder
-    };
+    let header = if folder.is_empty() { "Files" } else { &folder };
+    pane::rule(c, x, pane::HEAD, w);
+    pane::title(c, x + 2, w - cw - 6, header);
     c.put(
-        x + 3,
-        y + 1,
-        &text::cut(&header, (w - 5).max(1) as usize),
-        tones.text,
-        Ink {
-            bold: true,
-            bg: Some(tones.side),
-            ..Ink::default()
-        },
-    );
-    let changed = s.code.edited_files.len();
-    let sub = match s.code.git_branch.as_deref() {
-        Some(br) if !br.is_empty() => format!("on {br} · {changed} changed"),
-        _ => format!("{changed} changed"),
-    };
-    c.put(
-        x + 3,
-        y + 2,
-        &text::cut(&sub, (w - 5).max(1) as usize),
+        x + w - cw - 2,
+        pane::HEAD - 1,
+        &changed,
         tones.muted,
-        Ink {
-            bg: Some(tones.side),
-            ..Ink::default()
-        },
+        Ink::default(),
     );
 
     let active_path = s
@@ -1875,8 +1872,11 @@ fn draw_files_sidebar(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w
         .open_tabs
         .get(s.code.active_tab)
         .map(|f| f.path.as_str());
-    let mut row = y + 4;
+    let mut row = pane::HEAD + 1;
     let bottom = y + h - 1;
+    if s.code.tree.is_empty() {
+        c.put(x + 2, row + 1, "No files yet.", tones.muted, Ink::default());
+    }
     for entry in &s.code.tree {
         if row >= bottom {
             break;
@@ -1976,8 +1976,11 @@ fn draw_editor(
     let mut first_diff_drawn = false;
     s.code.diff_row_anchors.clear();
 
+    if s.code.open_tabs.is_empty() {
+        pane::title(c, ex + 2, ew - 14, "Editor");
+    }
     // Tabs row (y = 2, underline y = 3).
-    let mut tx = ex + 3;
+    let mut tx = ex + 2;
     for (i, tab) in s.code.open_tabs.iter().enumerate() {
         let on = i == s.code.active_tab;
         let name = tab.path.rsplit('/').next().unwrap_or(&tab.path);
@@ -1996,7 +1999,7 @@ fn draw_editor(
             },
         );
         if on {
-            let bar = "▔".repeat(nw.max(0) as usize);
+            let bar = "━".repeat(nw.max(0) as usize);
             c.put(tx, 3, &bar, tones.accent, Ink::default());
         }
         if s.code.edited_files.contains_key(&tab.path) {
@@ -2133,12 +2136,19 @@ fn draw_editor(
 
     // Plain file view.
     let Some(file) = active_file else {
-        c.put(
-            ex + 3,
-            code_top + 1,
-            &text::cut("Open a file with ctrl p.", (ew - 6).max(1) as usize),
-            tones.muted,
-            Ink::default(),
+        pane::empty(
+            c,
+            ex + 2,
+            code_top,
+            ew - 4,
+            body_h,
+            "No file open",
+            "Open one to read it here while you talk to the agent.",
+            &[
+                ("ctrl p", "go to a file"),
+                ("@", "add a file to your message"),
+                ("F6", "use the terminal"),
+            ],
         );
         return false;
     };
@@ -2190,17 +2200,20 @@ fn draw_conversation(
     let mut y = 0i32;
 
     if s.code.conv.is_empty() && !s.code.active_turn && waiting.is_none() {
-        page.put(
-            0,
-            y,
-            &text::cut("Ask for a change or run /test.", w as usize),
-            tones.muted,
-            Ink {
-                bg: Some(bg),
-                ..Ink::default()
-            },
+        pane::empty(
+            c,
+            x,
+            y_top,
+            w,
+            vh,
+            "Ask for a change",
+            "Or start with one of these.",
+            &[
+                ("/test", "run the tests"),
+                ("/fix", "fix what is failing"),
+                ("/explain", "explain the code"),
+            ],
         );
-        c.blit(&page, 0, x, y_top, vh);
         return (false, false, false);
     }
 
