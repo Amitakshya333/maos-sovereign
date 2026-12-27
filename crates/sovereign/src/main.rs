@@ -235,8 +235,18 @@ enum UserAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(Box::pin(async_main()))
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
     let explicit_config = cli.config.is_some();
 
@@ -488,9 +498,9 @@ async fn main() -> ExitCode {
                     auto_approve_safe: yes,
                 };
                 let res = if std::env::var("MAOS_DESK").as_deref() == Ok("1") {
-                    sovereign::tui::desk::run_desk(cfg, opts).await
+                    Box::pin(sovereign::tui::desk::run_desk(cfg, opts)).await
                 } else {
-                    sovereign::tui::shell::run_tui_shell(cfg, opts).await
+                    Box::pin(sovereign::tui::shell::run_tui_shell(cfg, opts)).await
                 };
                 match res {
                     Ok(()) => ExitCode::SUCCESS,
