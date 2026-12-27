@@ -225,6 +225,7 @@ fn put_never_panics_outside() {
     let _ = Canvas::<()>::new(-5, -5, tones.canvas, tones, true_look());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn para<A: Clone>(
     c: &mut Canvas<A>,
     x: i32,
