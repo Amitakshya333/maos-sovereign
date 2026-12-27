@@ -176,11 +176,7 @@ pub fn spawn_reader(tx: mpsc::UnboundedSender<ShellInput>) {
     #[cfg(windows)]
     std::thread::spawn(move || {
         let mut filter = BurstFilter::default();
-        loop {
-            let ev = match event::read() {
-                Ok(ev) => ev,
-                Err(_) => break,
-            };
+        while let Ok(ev) = event::read() {
             if !handle_windows_event(ev, &mut filter, &tx) {
                 break;
             }

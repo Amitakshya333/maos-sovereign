@@ -310,7 +310,7 @@ const RIM: [u32; 128] = {
     let mut r = [1u32; 128];
     let mut i = 0usize;
     while i < 128 {
-        if i % 8 == 0 || i % 8 == 7 {
+        if i.is_multiple_of(8) || i % 8 == 7 {
             r[i] = 4;
         } else if i < 8 || i > 119 {
             r[i] = 2;
