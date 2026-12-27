@@ -439,7 +439,12 @@ async fn main() -> ExitCode {
                     bot: (!bot.trim().is_empty()).then_some(bot),
                     auto_approve_safe: yes,
                 };
-                match sovereign::tui::shell::run_tui_shell(cfg, opts).await {
+                let res = if std::env::var("MAOS_DESK").as_deref() == Ok("1") {
+                    sovereign::tui::desk::run_desk(cfg, opts).await
+                } else {
+                    sovereign::tui::shell::run_tui_shell(cfg, opts).await
+                };
+                match res {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
                         eprintln!("TUI error: {err}");
