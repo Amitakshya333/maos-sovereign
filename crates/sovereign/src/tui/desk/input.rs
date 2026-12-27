@@ -229,10 +229,11 @@ fn submit_composer(s: &mut DeskState) -> Vec<Fx> {
         return try_send(s, pasted, completed);
     }
 
-    // Slash commands: a second `/` (like `/home/me/file`) is a plain message.
-    if let Some(rest) = trimmed.strip_prefix('/') {
+    // Slash commands: a second `/` in the first word (like `/home/me/file`) is a plain message.
+    // Slashes in later arguments (like `/run cargo test crates/x`) remain valid commands.
+    if trimmed.starts_with('/') {
         let word = trimmed.split_whitespace().next().unwrap_or(trimmed);
-        if !rest.contains('/') {
+        if !word.strip_prefix('/').is_some_and(|w| w.contains('/')) {
             match word {
                 "/quit" => {
                     s.quit = true;

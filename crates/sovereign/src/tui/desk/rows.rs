@@ -804,9 +804,21 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
-/// Format relative age: `now` (<60 s), `8m`, `3h`, `2d`, then `12 Dec`.
-/// Note: takes Unix seconds directly because `chrono` is not a runtime dependency of `sovereign`.
-pub fn ago(at: &str, now_unix: i64) -> String {
+/// Local UTC offset in seconds for `unix` using the OS timezone database via `chrono::Local`.
+pub fn local_offset_secs(unix: i64) -> i32 {
+    use chrono::Offset as _;
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .offset()
+                .fix()
+                .local_minus_utc()
+        })
+        .unwrap_or(0)
+}
+
+/// Format relative age using an explicit UTC offset (in seconds) for the `12 Dec` fallback.
+pub fn ago_with_offset(at: &str, now_unix: i64, offset_secs: i32) -> String {
     let Some(ts) = parse_rfc3339_unix(at) else {
         return String::new();
     };
@@ -823,7 +835,8 @@ pub fn ago(at: &str, now_unix: i64) -> String {
     if diff < 7 * 86_400 {
         return format!("{}d", diff / 86_400);
     }
-    let (_, m, d) = civil_from_days(ts.div_euclid(86_400));
+    let local_ts = ts.saturating_add(i64::from(offset_secs));
+    let (_, m, d) = civil_from_days(local_ts.div_euclid(86_400));
     let month_name = MONTHS
         .get(m.saturating_sub(1) as usize)
         .copied()
@@ -831,17 +844,33 @@ pub fn ago(at: &str, now_unix: i64) -> String {
     format!("{d} {month_name}")
 }
 
-/// Format `HH:MM` from an RFC 3339 timestamp (preserving any explicit numeric offset).
-/// Falls back to UTC `HH:MM` for `Z` timestamps because `chrono` is not a runtime dependency of `sovereign`.
-pub fn clock(at: &str) -> String {
-    let Some((unix, offset_secs)) = parse_rfc3339_parts(at) else {
+/// Format relative age: `now` (<60 s), `8m`, `3h`, `2d`, then local `12 Dec`.
+pub fn ago(at: &str, now_unix: i64) -> String {
+    let Some(ts) = parse_rfc3339_unix(at) else {
         return String::new();
     };
-    let local = unix + i64::from(offset_secs);
+    ago_with_offset(at, now_unix, local_offset_secs(ts))
+}
+
+/// Format `HH:MM` from an RFC 3339 timestamp converted to the given UTC offset (in seconds).
+/// Converts every timestamp, including ones with explicit offsets.
+pub fn clock_with_offset(at: &str, offset_secs: i32) -> String {
+    let Some((unix, _)) = parse_rfc3339_parts(at) else {
+        return String::new();
+    };
+    let local = unix.saturating_add(i64::from(offset_secs));
     let secs_of_day = local.rem_euclid(86_400);
     let hour = secs_of_day / 3600;
     let min = (secs_of_day % 3600) / 60;
     format!("{hour:02}:{min:02}")
+}
+
+/// Format `HH:MM` in the computer's local time for any RFC 3339 timestamp.
+pub fn clock(at: &str) -> String {
+    let Some((unix, _)) = parse_rfc3339_parts(at) else {
+        return String::new();
+    };
+    clock_with_offset(at, local_offset_secs(unix))
 }
 
 pub fn now_unix_secs() -> i64 {

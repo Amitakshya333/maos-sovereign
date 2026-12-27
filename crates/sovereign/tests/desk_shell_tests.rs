@@ -15,8 +15,9 @@ use sovereign::tui::desk::input::{click, decide_target, key, paste, try_send_tar
 use sovereign::tui::desk::msg::{CoreFx, Decision, Fx, Key, Overlay, Room};
 use sovereign::tui::desk::net::{self, Ctx};
 use sovereign::tui::desk::rows::{
-    ago, build_asks, build_crew, clock, infer_coworker_id, strip_leading_mention, AskKind, FileRow,
-    InboxRow, Mate, ModelRow, RoutineRow, RunRow, ThreadRow,
+    ago, ago_with_offset, build_asks, build_crew, clock_with_offset, infer_coworker_id,
+    strip_leading_mention, AskKind, FileRow, InboxRow, Mate, ModelRow, RoutineRow, RunRow,
+    ThreadRow,
 };
 use sovereign::tui::desk::state::{Conn, DeskState};
 use sovereign::tui::shell::approval_card::{BoundApprovalCard, ResolvedApprovalAction};
@@ -493,7 +494,23 @@ fn rows_survive_bad_json() {
     );
 
     assert_eq!(ago("2026-12-27T07:00:00Z", 1_798_354_830), "now");
-    assert_eq!(clock("2026-12-27T09:05:00+02:00"), "09:05");
+    // Explicit offsets and Z timestamps both convert to the supplied local offset.
+    assert_eq!(
+        clock_with_offset("2026-12-27T09:05:00+02:00", 19_800),
+        "12:35"
+    );
+    assert_eq!(clock_with_offset("2026-12-27T20:00:00Z", 19_800), "01:30");
+    assert_eq!(clock_with_offset("2026-12-27T02:15:00Z", -28_800), "18:15");
+    // Local date shift for "12 Dec" form (2026-12-12T22:00:00Z is 13 Dec in UTC+05:30, 12 Dec in UTC-08:00).
+    let later = 1_798_354_830;
+    assert_eq!(
+        ago_with_offset("2026-12-12T22:00:00Z", later, 19_800),
+        "13 Dec"
+    );
+    assert_eq!(
+        ago_with_offset("2026-12-12T22:00:00Z", later, -28_800),
+        "12 Dec"
+    );
 }
 
 #[test]
@@ -570,6 +587,35 @@ fn unknown_command_is_not_sent_and_path_is_a_message() {
         .as_ref()
         .is_none_or(|t| !t.text.contains("There is no command")));
     assert_eq!(s.room, Room::Team);
+
+    // Slashes in command arguments remain slash commands (must NOT be sent as plain messages).
+    s.room = Room::Code;
+    s.toast = None;
+    s.set_text("/bogus cargo test crates/x".to_owned());
+    let fx = key(&mut s, Key::Enter);
+    assert!(fx.is_empty());
+    assert!(s
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.text == "There is no command /bogus. Type / to see them."));
+
+    s.room = Room::Code;
+    s.toast = None;
+    s.set_text("/run cargo test crates/x".to_owned());
+    let _ = key(&mut s, Key::Enter);
+    assert!(s
+        .toast
+        .as_ref()
+        .is_none_or(|t| !t.text.contains("There is no command")));
+
+    s.room = Room::Code;
+    s.toast = None;
+    s.set_text("/run dir a/b".to_owned());
+    let _ = key(&mut s, Key::Enter);
+    assert!(s
+        .toast
+        .as_ref()
+        .is_none_or(|t| !t.text.contains("There is no command")));
 }
 
 #[test]
