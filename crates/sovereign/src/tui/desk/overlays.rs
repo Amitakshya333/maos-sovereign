@@ -283,17 +283,7 @@ pub fn apply_palette_item(s: &mut DeskState, idx: usize) -> Vec<Fx> {
             s.say(msg, Tone::Ok);
             Vec::new()
         }
-        PaletteAction::OpenDive => {
-            if !s.data.local || !s.data.dive_enabled {
-                s.say(
-                    "Dive is only available on this computer when enabled.",
-                    Tone::Warn,
-                );
-            } else {
-                s.say("Dive panel is coming with the next build.", Tone::Info);
-            }
-            Vec::new()
-        }
+        PaletteAction::OpenDive => crate::tui::desk::dive::open(s),
         PaletteAction::VaultGraph => {
             let fx = s.go(Room::Library, Some(0), None);
             s.data.vault_graph_open = !s.data.vault_graph_open;

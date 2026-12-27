@@ -325,6 +325,11 @@ fn stop_active_work(s: &mut DeskState) -> Vec<Fx> {
 pub fn key(s: &mut DeskState, k: Key) -> Vec<Fx> {
     s.wake();
 
+    // When the Code terminal has keyboard focus (F6), every key except F6 goes straight to it.
+    if s.overlay.is_none() && s.room == Room::Code && s.code.pty.focused {
+        return rooms::code::key(s, &k).unwrap_or_default();
+    }
+
     // Quit / clear shortcuts always checked first.
     match k {
         Key::Ctrl('q') => {
@@ -610,6 +615,16 @@ fn apply_popup_item(s: &mut DeskState, item: &super::msg::PopupItem) {
     if item.completes_send {
         s.completed = true;
     }
+}
+
+/// Paste routing that returns effects when the Code terminal holds focus (`F6`).
+pub fn paste_fx(s: &mut DeskState, raw: &str) -> Vec<Fx> {
+    if s.overlay.is_none() && s.room == Room::Code && s.code.pty.focused {
+        s.wake();
+        return rooms::code::paste(s, raw);
+    }
+    paste(s, raw);
+    Vec::new()
 }
 
 /// Paste never submits; cleans control chars, keeps newlines, marks `pasted = true` (S2).

@@ -1383,14 +1383,21 @@ fn draw_run(
                 .as_ref()
                 .is_some_and(|c| c.is_email_send || c.tier == ApprovalTier::Strict);
         let cw = (w - 9).clamp(20, 76);
+        let details = if is_strict {
+            Vec::new()
+        } else {
+            super::inbox::detail_lines(&ask, (cw - 5).max(4))
+        };
+        let extra_h = details.len() as i32;
+        let card_h = 6 + extra_h;
         let cy = after_head + 1;
-        kit::soft(page, 8, cy, cw, 6, tones.surface);
+        kit::soft(page, 8, cy, cw, card_h, tones.surface);
         let bar_col = tones.warn;
         page.put(8, cy, "▖", bar_col, Ink::default());
-        for j in 1..5 {
+        for j in 1..(card_h - 1) {
             page.put(8, cy + j, "▌", bar_col, Ink::default());
         }
-        page.put(8, cy + 5, "▘", bar_col, Ink::default());
+        page.put(8, cy + card_h - 1, "▘", bar_col, Ink::default());
 
         let title_y = cy + 1;
         page.put(
@@ -1410,7 +1417,16 @@ fn draw_run(
             tones.muted,
             Ink::default(),
         );
-        let btn_y = cy + 4;
+        for (i, line) in details.iter().enumerate() {
+            page.put(
+                11,
+                cy + 3 + i as i32,
+                &text::cut(line, (cw - 5).max(4) as usize),
+                tones.text2,
+                Ink::default(),
+            );
+        }
+        let btn_y = cy + 4 + extra_h;
         if is_strict {
             // Strict / email cards NEVER set shown_card in Team.
             let link = "Read it in Inbox";
@@ -1441,7 +1457,7 @@ fn draw_run(
             }
             non_strict_card = Some((ask.id, title_y, btn_y));
         }
-        after_head = cy + 7;
+        after_head = cy + card_h + 1;
     }
 
     (after_head.max(header_y + 3) + 1, non_strict_card)

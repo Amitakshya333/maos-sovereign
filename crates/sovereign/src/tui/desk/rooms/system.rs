@@ -639,7 +639,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             );
             y += 1;
             let frac = (used as f64 / total as f64).clamp(0.0, 1.0);
-            let used_w = (frac * half as f64).round() as i32;
+            let used_w = ((frac * half as f64) + 0.5).floor() as i32;
             c.fill(x, y, used_w, 1, tones.accent);
             if let Some(ref model) = s.data.status.model_resident {
                 if used_w > 4 {

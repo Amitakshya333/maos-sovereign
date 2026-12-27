@@ -2540,7 +2540,7 @@ fn draw_conversation(
     if y > vh {
         kit::scrollbar(c, x + w + 1, y_top, vh, y, sy, |row| {
             let frac = row as f64 / (vh - 1).max(1) as f64;
-            msg::Act::ScrollTo(((y - vh) as f64 * (1.0 - frac)).round() as i32)
+            msg::Act::ScrollTo((((y - vh) as f64 * (1.0 - frac)) + 0.5).floor() as i32)
         });
     }
 

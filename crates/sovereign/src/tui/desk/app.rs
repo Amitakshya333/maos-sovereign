@@ -454,6 +454,15 @@ pub async fn run_desk(cfg: SovereignConfig, opts: ShellOptions) -> sovereign_typ
         }
     }
 
+    // Close any open Code PTY cleanly on exit.
+    if let (Some(active_ctx), Some(sid), Some(pty_id)) = (
+        ctx.as_ref(),
+        state.code.session_id.as_deref(),
+        state.code.pty.pty_id.as_deref(),
+    ) {
+        let _ = active_ctx.client.close_code_pty(sid, pty_id).await;
+    }
+
     // Save last_bot and last_seen_at on quit.
     let last_bot = state.who.clone();
     let seen = now_rfc3339();
@@ -475,10 +484,7 @@ fn handle_shell_input(state: &mut DeskState, ev: ShellInput) -> Vec<Fx> {
             Some(k) => input::key(state, k),
             None => Vec::new(),
         },
-        ShellInput::Paste(text) => {
-            input::paste(state, &text);
-            Vec::new()
-        }
+        ShellInput::Paste(text) => input::paste_fx(state, &text),
         ShellInput::Mouse(mouse) => match mouse.kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                 input::click(state, i32::from(mouse.column), i32::from(mouse.row))

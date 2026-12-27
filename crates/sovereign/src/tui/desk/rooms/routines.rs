@@ -743,7 +743,7 @@ fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i
     let h0 = 7.0f64;
     let rows = (h - 8).max(4) as f64;
     let per = rows / 12.0;
-    let y_of = |hr: f64| -> i32 { top + ((hr - h0) * per).round() as i32 };
+    let y_of = |hr: f64| -> i32 { top + (((hr - h0) * per) + 0.5).floor() as i32 };
 
     for (i, d) in DAYS.iter().enumerate() {
         c.put(x0 + i as i32 * dw + 1, 3, d, tones.muted, Ink::default());
@@ -821,7 +821,7 @@ fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i
                 (dw - 1).max(2)
             };
             let bx = x0 + d as i32 * dw + if idx_in_slot == 1 { bw } else { 0 };
-            let bh = (per.round() as i32).max(2);
+            let bh = ((per + 0.5).floor() as i32).max(2);
             let bg = mix(tones.canvas, col_k, if hot { 0.34 } else { 0.16 });
             c.fill(bx, by, bw, bh, bg);
             for j in 0..bh {

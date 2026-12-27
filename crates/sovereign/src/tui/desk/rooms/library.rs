@@ -1504,8 +1504,8 @@ fn draw_vault_graph(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: 
     let mut placed: Vec<(i32, i32, i32)> = Vec::new();
 
     for (i, node) in graph.nodes.iter().enumerate() {
-        let nx = x + 2 + (node.x * (gw - 2) as f64).round() as i32;
-        let ny = y + 1 + (node.y * (gh - 2) as f64).round() as i32;
+        let nx = x + 2 + ((node.x * (gw - 2) as f64) + 0.5).floor() as i32;
+        let ny = y + 1 + ((node.y * (gh - 2) as f64) + 0.5).floor() as i32;
         let col = if node.scope == "_company" || node.scope.eq_ignore_ascii_case("company") {
             tones.accent_text
         } else {
