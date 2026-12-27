@@ -331,6 +331,8 @@ pub fn key_to_bytes(k: &Key, app_cursor: bool) -> Option<Vec<u8>> {
             out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             Some(out)
         }
+        Key::AltUp => Some(b"\x1b[1;3A".to_vec()),
+        Key::AltDown => Some(b"\x1b[1;3B".to_vec()),
         Key::BackTab | Key::CtrlUp | Key::CtrlDown | Key::CtrlLeft | Key::F(_) => None,
     }
 }

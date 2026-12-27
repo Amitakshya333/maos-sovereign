@@ -1,37 +1,176 @@
-//! Vector-fitted coworker faces ported from `prototype/draw.mjs`.
+//! Vector-fitted coworker faces using the GUI's vendored VISI head shapes and colours.
+//!
+//! Head equations and eye proportions are ported from
+//! `web-gui/src/vendor/visi/core/parts/heads.ts` (MIT, joshkim456/VISI), and default
+//! coworker looks/tints match `web-gui/src/visi/visiPrefs.ts` (`NAMED_DEFAULTS`).
 
 use super::canvas::{Canvas, Ink, Rgb};
 use super::tone::{js_round, mix, Tones};
 use crate::tui::shell::theme::ColorMode;
 use std::collections::HashMap;
 
+/// The 8 VISI head silhouettes from `heads.ts`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Shape {
-    Round,
-    Dome,
-    Oval,
+    Small,
+    Capsule,
+    Big,
+    Block,
+    Pebble,
     Drop,
-    Shield,
+    Dome,
+    Loaf,
 }
 
 impl Shape {
-    const ALL: [Shape; 5] = [
-        Shape::Round,
-        Shape::Dome,
-        Shape::Oval,
+    pub const ALL: [Shape; 8] = [
+        Shape::Small,
+        Shape::Capsule,
+        Shape::Big,
+        Shape::Block,
+        Shape::Pebble,
         Shape::Drop,
-        Shape::Shield,
+        Shape::Dome,
+        Shape::Loaf,
     ];
 
-    const fn name_len(self) -> usize {
+    const AUTO_POOL: [Shape; 7] = [
+        Shape::Small,
+        Shape::Big,
+        Shape::Pebble,
+        Shape::Dome,
+        Shape::Block,
+        Shape::Drop,
+        Shape::Loaf,
+    ];
+
+    const fn spec(self) -> HeadSpec {
         match self {
-            Shape::Round => 5,
-            Shape::Dome => 4,
-            Shape::Oval => 4,
-            Shape::Drop => 4,
-            Shape::Shield => 6,
+            Shape::Small => HeadSpec {
+                half: 0.105,
+                wide: 0.115,
+                mid: -0.1,
+                low: 2.1,
+                high: 2.0,
+                eye_fx: 0.58,
+                eye_fy: -0.15,
+                eye_w: 0.022,
+                eye_h: 0.022,
+                eye_pill: 1.0,
+                name_len: 5,
+            },
+            Shape::Capsule => HeadSpec {
+                half: 0.19,
+                wide: 0.105,
+                mid: 0.0,
+                low: 3.2,
+                high: 3.2,
+                eye_fx: 0.5,
+                eye_fy: 0.15,
+                eye_w: 0.052,
+                eye_h: 0.1,
+                eye_pill: 1.0,
+                name_len: 7,
+            },
+            Shape::Big => HeadSpec {
+                half: 0.17,
+                wide: 0.16,
+                mid: -0.15,
+                low: 2.3,
+                high: 2.1,
+                eye_fx: 0.42,
+                eye_fy: -0.05,
+                eye_w: 0.058,
+                eye_h: 0.062,
+                eye_pill: 1.0,
+                name_len: 3,
+            },
+            Shape::Block => HeadSpec {
+                half: 0.12,
+                wide: 0.125,
+                mid: 0.6,
+                low: 2.6,
+                high: 2.95,
+                eye_fx: 0.49,
+                eye_fy: 0.15,
+                eye_w: 0.052,
+                eye_h: 0.036,
+                eye_pill: 1.0,
+                name_len: 5,
+            },
+            Shape::Pebble => HeadSpec {
+                half: 0.115,
+                wide: 0.16,
+                mid: -0.1,
+                low: 1.9,
+                high: 1.8,
+                eye_fx: 0.41,
+                eye_fy: 0.05,
+                eye_w: 0.03,
+                eye_h: 0.052,
+                eye_pill: 1.0,
+                name_len: 6,
+            },
+            Shape::Drop => HeadSpec {
+                half: 0.17,
+                wide: 0.12,
+                mid: -0.35,
+                low: 2.2,
+                high: 1.55,
+                eye_fx: 0.4,
+                eye_fy: 0.05,
+                eye_w: 0.03,
+                eye_h: 0.052,
+                eye_pill: 1.0,
+                name_len: 4,
+            },
+            Shape::Dome => HeadSpec {
+                half: 0.13,
+                wide: 0.135,
+                mid: -0.7,
+                low: 5.0,
+                high: 2.0,
+                eye_fx: 0.45,
+                eye_fy: -0.15,
+                eye_w: 0.08,
+                eye_h: 0.08,
+                eye_pill: 1.0,
+                name_len: 4,
+            },
+            Shape::Loaf => HeadSpec {
+                half: 0.095,
+                wide: 0.19,
+                mid: 0.0,
+                low: 3.2,
+                high: 3.2,
+                eye_fx: 0.6,
+                eye_fy: 0.0,
+                eye_w: 0.052,
+                eye_h: 0.06,
+                eye_pill: 1.0,
+                name_len: 4,
+            },
         }
     }
+
+    const fn name_len(self) -> usize {
+        self.spec().name_len
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeadSpec {
+    half: f64,
+    wide: f64,
+    mid: f64,
+    low: f64,
+    high: f64,
+    eye_fx: f64,
+    eye_fy: f64,
+    eye_w: f64,
+    eye_h: f64,
+    eye_pill: f64,
+    name_len: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,50 +216,63 @@ impl Default for Pose {
     }
 }
 
-const KNOWN_PALETTES: [(Shape, u32, u32); 5] = [
-    (Shape::Dome, 0xc3d27a, 0xa9c65a),   // lead
-    (Shape::Round, 0x86a8ff, 0x4a5fe0),  // analyst
-    (Shape::Oval, 0xff9a76, 0xffa02e),   // doc-writer, writer
-    (Shape::Drop, 0x7bd6a0, 0x2a8a78),   // engineer, librarian
-    (Shape::Shield, 0x45cbc4, 0x3a78e0), // inspector, monitor
+// VISI_COLORS tints from `web-gui/src/visi/visiPrefs.ts` paired with deeper shade bottoms.
+const AUTO_COLOR_POOL: [(u32, u32); 11] = [
+    (0x14b8a6, 0x0a6c64), // teal
+    (0x6366f1, 0x3636a8), // indigo
+    (0x10b981, 0x087150), // emerald
+    (0xf59e0b, 0xb26008), // amber
+    (0x3b82f6, 0x1e40af), // blue
+    (0x8b5cf6, 0x5529b0), // violet
+    (0x06b6d4, 0x07688a), // cyan
+    (0xf43f5e, 0xa81d38), // coral
+    (0xec4899, 0xa31c60), // pink
+    (0xf97316, 0xb34109), // orange
+    (0x84cc16, 0x4b7a0a), // lime
 ];
 
 pub fn looks_for(bot_id: &str) -> Looks {
-    match bot_id {
-        "lead" => Looks {
-            shape: Shape::Dome,
-            base: Rgb::from_hex(0xc3d27a),
-            low: Rgb::from_hex(0xa9c65a),
-        },
-        "analyst" => Looks {
-            shape: Shape::Round,
-            base: Rgb::from_hex(0x86a8ff),
-            low: Rgb::from_hex(0x4a5fe0),
-        },
-        "doc-writer" | "writer" => Looks {
-            shape: Shape::Oval,
-            base: Rgb::from_hex(0xff9a76),
-            low: Rgb::from_hex(0xffa02e),
-        },
-        "engineer" | "librarian" => Looks {
-            shape: Shape::Drop,
-            base: Rgb::from_hex(0x7bd6a0),
-            low: Rgb::from_hex(0x2a8a78),
-        },
-        "inspector" | "monitor" => Looks {
-            shape: Shape::Shield,
-            base: Rgb::from_hex(0x45cbc4),
-            low: Rgb::from_hex(0x3a78e0),
+    let key = bot_id.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" | "lead" => Looks {
+            shape: Shape::Big,
+            base: Rgb::from_hex(0x14b8a6), // teal
+            low: Rgb::from_hex(0x0a6c64),
         },
         "dive" => Looks {
-            shape: Shape::Round,
-            base: Rgb::from_hex(0x62c8f8),
-            low: Rgb::from_hex(0x2288e4),
+            shape: Shape::Small,
+            base: Rgb::from_hex(0x06b6d4), // cyan
+            low: Rgb::from_hex(0x07688a),
+        },
+        "analyst" => Looks {
+            shape: Shape::Dome,
+            base: Rgb::from_hex(0x6366f1), // indigo
+            low: Rgb::from_hex(0x3636a8),
+        },
+        "monitor" | "inspector" => Looks {
+            shape: Shape::Block,
+            base: Rgb::from_hex(0x10b981), // emerald
+            low: Rgb::from_hex(0x087150),
+        },
+        "writer" | "doc-writer" => Looks {
+            shape: Shape::Pebble,
+            base: Rgb::from_hex(0xf59e0b), // amber
+            low: Rgb::from_hex(0xb26008),
+        },
+        "librarian" => Looks {
+            shape: Shape::Drop,
+            base: Rgb::from_hex(0x3b82f6), // blue
+            low: Rgb::from_hex(0x1e40af),
+        },
+        "engineer" => Looks {
+            shape: Shape::Loaf,
+            base: Rgb::from_hex(0x8b5cf6), // violet
+            low: Rgb::from_hex(0x5529b0),
         },
         other => {
             let h = fnv1a_32(other);
-            let shape = Shape::ALL[(h % 5) as usize];
-            let (_, base, low) = KNOWN_PALETTES[((h >> 8) % 5) as usize];
+            let shape = Shape::AUTO_POOL[(h as usize) % Shape::AUTO_POOL.len()];
+            let (base, low) = AUTO_COLOR_POOL[((h >> 4) as usize) % AUTO_COLOR_POOL.len()];
             Looks {
                 shape,
                 base: Rgb::from_hex(base),
@@ -334,74 +486,24 @@ fn q(n: f64, s: f64) -> f64 {
     js_round(n * s) / s
 }
 
-fn ball(u: f64, v: f64, e: f64, s: f64) -> bool {
-    v.abs() < 1.0 && u.abs().powf(e) + (v * s).abs().powf(e) < 1.0
-}
-
-fn inside_shape(shape: Shape, u: f64, v: f64, e: f64, s: f64, k: f64, wide: f64) -> bool {
-    match shape {
-        Shape::Round => ball(u, v, e, s),
-        Shape::Dome => {
-            if v < 0.0 {
-                ball(u, v, e, s)
-            } else {
-                v < 1.0 && u.abs().powf(8.0) + (v * s).abs().powf(8.0) < 1.0
-            }
-        }
-        Shape::Oval => ball(u, (v - 1.0 + k) / k, e, s),
-        Shape::Drop => {
-            ball(u, (v - 1.0 + k) / k, e, s)
-                || (v > -1.0 && v < 1.0 - k && (u / wide).abs() < (v + 1.0) / 2.0)
-        }
-        Shape::Shield => ball(u, v, e + 2.0, s),
+/// Evaluate VISI's exact closed-form head silhouette (`widthsFor` in `heads.ts`).
+/// Note: in `heads.ts`, `y = -1` is the chin and `y = +1` is the crown, so we flip `v`.
+fn inside_shape(shape: Shape, u: f64, v: f64) -> bool {
+    let spec = shape.spec();
+    let hy = -v;
+    if !(-1.0..=1.0).contains(&hy) || u.abs() > 1.0 {
+        return false;
     }
-}
-
-fn snap_params(shape: Shape, w: i32) -> (f64, f64, f64) {
-    let key_shape = if shape == Shape::Drop {
-        Shape::Oval
+    let below = hy < spec.mid;
+    let t = if below {
+        (spec.mid - hy) / (spec.mid + 1.0)
     } else {
-        shape
-    };
-    match (key_shape, w) {
-        (Shape::Round, 5) => (1.12, 1.12, 2.0),
-        (Shape::Round, 6) => (0.98, 0.98, 2.0),
-        (Shape::Round, 8) => (0.96, 1.05, 2.0),
-        (Shape::Round, 10) => (1.12, 0.96, 2.5),
-        (Shape::Round, 12) => (1.04, 0.98, 2.12),
-        (Shape::Round, 14) => (1.0, 1.03, 2.12),
-        (Shape::Round, 16) => (1.06, 1.0, 2.5),
-        (Shape::Round, 18) => (1.0, 0.97, 2.0),
-
-        (Shape::Dome, 5) => (0.96, 1.01, 2.0),
-        (Shape::Dome, 6) => (0.96, 0.98, 2.0),
-        (Shape::Dome, 8) => (0.96, 1.05, 2.0),
-        (Shape::Dome, 10) => (1.12, 0.96, 2.5),
-        (Shape::Dome, 12) => (0.96, 0.98, 2.0),
-        (Shape::Dome, 14) => (1.08, 1.0, 2.12),
-        (Shape::Dome, 16) => (0.96, 0.98, 2.12),
-        (Shape::Dome, 18) => (0.96, 0.96, 2.35),
-
-        (Shape::Oval, 5) => (0.94, 0.94, 2.8),
-        (Shape::Oval, 6) => (0.94, 0.94, 2.8),
-        (Shape::Oval, 8) => (0.94, 0.94, 2.8),
-        (Shape::Oval, 10) => (0.96, 0.97, 2.0),
-        (Shape::Oval, 12) => (1.08, 0.96, 2.0),
-        (Shape::Oval, 14) => (0.96, 0.98, 2.0),
-        (Shape::Oval, 16) => (1.06, 0.98, 2.12),
-        (Shape::Oval, 18) => (1.12, 0.99, 2.12),
-
-        (Shape::Shield, 5) => (0.98, 0.96, 2.12),
-        (Shape::Shield, 6) => (0.96, 0.97, 2.12),
-        (Shape::Shield, 8) => (0.96, 0.96, 2.0),
-        (Shape::Shield, 10) => (1.08, 0.96, 2.0),
-        (Shape::Shield, 12) => (0.98, 0.97, 2.0),
-        (Shape::Shield, 14) => (0.96, 0.96, 2.12),
-        (Shape::Shield, 16) => (1.06, 0.96, 2.0),
-        (Shape::Shield, 18) => (0.96, 0.97, 2.0),
-
-        _ => (1.0, 1.0, 2.0),
+        (hy - spec.mid) / (1.0 - spec.mid)
     }
+    .clamp(0.0, 1.0);
+    let n = if below { spec.low } else { spec.high };
+    let hw = (1.0 - t.powf(n)).max(0.0).powf(1.0 / n);
+    u.abs() < hw
 }
 
 pub struct Faces {
@@ -490,25 +592,15 @@ impl Faces {
         if let Some(cached) = self.masks.get(&key) {
             return cached.clone();
         }
-        let (su, sv, e) = snap_params(shape, w);
         let h_f = h as f64;
         let w_f = w as f64;
-        let body_share =
-            (h_f - if h > 6 {
-                2.0
-            } else if h > 2 {
-                1.0
-            } else {
-                0.0
-            }) / h_f;
-
         let mut cells = Vec::with_capacity(((h + 1) * w) as usize);
         for j in -1..h {
             for i in 0..w {
                 let m = bitmap(|x, y| {
                     let v = ((j as f64 + y + up_q) / h_f) * 2.0 - 1.0;
                     let u = ((i as f64 + x) / w_f) * 2.0 - 1.0;
-                    inside_shape(shape, u * su, v, e, sv, body_share, su)
+                    inside_shape(shape, u, v)
                 });
                 let n: u32 = m.iter().map(|&b| u32::from(b)).sum();
                 let cell = if n < 5 {
@@ -630,39 +722,45 @@ impl Faces {
             }
         }
 
-        // Eyes sit on half-cells so edges remain crisp.
+        // Eyes follow VISI's per-head eye proportions (`heads.ts`), quantized onto half-cells.
+        let spec = looks.shape.spec();
         let big = w >= 9;
-        let wow = if pose.mood == Some(Mood::Wow) {
-            0.5
-        } else {
-            0.0
-        };
-        let ew = if w >= 16 {
-            1.5
-        } else if big {
-            1.0
-        } else {
-            0.5
-        };
-        let eh = (if h >= 9 {
-            2.0
-        } else if h >= 6 {
-            1.5
-        } else if big {
-            1.0
-        } else {
-            0.5
-        }) + wow * if big { 1.0 } else { 0.0 };
-        let mid = match looks.shape {
-            Shape::Drop => 0.6,
-            Shape::Oval => 0.58,
-            _ => 0.47,
-        };
         let w_f = w as f64;
         let h_f = h as f64;
-        let left = q(w_f / 2.0 - w_f * 0.17 - ew / 2.0, 2.0);
+        let wow_scale = if pose.mood == Some(Mood::Wow) {
+            1.35
+        } else {
+            1.0
+        };
+        let min_ew = if w >= 16 {
+            1.0
+        } else if big {
+            0.75
+        } else {
+            0.5
+        };
+        let min_eh = if h >= 9 {
+            1.0
+        } else if h >= 6 {
+            0.75
+        } else {
+            0.5
+        };
+        let ew = q(
+            ((spec.eye_w / (2.0 * spec.wide)) * w_f * wow_scale).clamp(min_ew, w_f * 0.34),
+            2.0,
+        );
+        let eh = q(
+            ((spec.eye_h / (2.0 * spec.half)) * h_f * wow_scale).clamp(min_eh, h_f * 0.45),
+            2.0,
+        );
+        // VISI eye_fy uses +1 = crown, -1 = chin; screen vertical uses 0 = top, 1 = bottom.
+        let eye_cy_frac = ((1.0 - spec.eye_fy) * 0.5).clamp(0.28, 0.72);
+        let eye_cx_off = (spec.eye_fx * 0.42).clamp(0.14, 0.28) * w_f;
+        let left = q(w_f / 2.0 - eye_cx_off - ew / 2.0, 2.0).max(0.5);
         let slide = q(look.0 * w_f * 0.07, 2.0);
-        let top = q(h_f * mid - eh / 2.0 + look.1 * h_f * 0.07 - up, 2.0);
+        let top = q(h_f * eye_cy_frac - eh / 2.0 + look.1 * h_f * 0.07 - up, 2.0);
+        let eye_exp = if spec.eye_pill >= 0.8 { 4.0 } else { 2.0 };
         let white = if pose.fade != 0.0 {
             mix(Rgb(255, 255, 255), canvas_bg, pose.fade)
         } else {
@@ -735,8 +833,8 @@ impl Faces {
             let half_w = ew / 2.0;
             let half_h = eh / 2.0;
             let in_eye = |a: f64, b: f64| -> bool {
-                ((a - cx_eye) / half_w).abs().powf(12.0)
-                    + ((b - y0 - half_h) / half_h).abs().powf(12.0)
+                ((a - cx_eye) / half_w).abs().powf(eye_exp)
+                    + ((b - y0 - half_h) / half_h).abs().powf(eye_exp)
                     < 1.0
             };
             let j_start = (y0.floor() as i32) - 1;

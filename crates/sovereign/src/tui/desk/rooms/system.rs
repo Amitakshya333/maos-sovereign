@@ -45,6 +45,8 @@ pub struct State {
     pub confirm_load_model: Option<String>,
     pub setting_selected: Option<usize>,
     pub setting_overrides: Vec<SettingOverride>,
+    pub face_pref: crate::terminal_prefs::FacePref,
+    pub motion_mode: crate::terminal_prefs::MotionMode,
     pub density_compact: bool,
     pub prefs_dir: Option<String>,
     pub detail_scroll: i32,
@@ -337,26 +339,51 @@ pub fn change_setting(s: &mut DeskState, row: usize, forward: bool) -> Vec<msg::
             vec![msg::Fx::System(Fx::SavePref("theme", val.to_owned()))]
         }
         1 => {
-            use super::super::face::FaceSet;
-            let next = match (s.face_set, forward) {
-                (FaceSet::Smooth, true) => FaceSet::Simple,
-                (FaceSet::Simple, true) => FaceSet::Initials,
-                (FaceSet::Initials, true) => FaceSet::Smooth,
-                (FaceSet::Smooth, false) => FaceSet::Initials,
-                (FaceSet::Simple, false) => FaceSet::Smooth,
-                (FaceSet::Initials, false) => FaceSet::Simple,
+            use super::super::face::{default_faces, FaceSet};
+            use crate::terminal_prefs::FacePref;
+            let next = match (s.system.face_pref, forward) {
+                (FacePref::Auto, true) => FacePref::Smooth,
+                (FacePref::Smooth, true) => FacePref::Simple,
+                (FacePref::Simple, true) => FacePref::Initials,
+                (FacePref::Initials, true) => FacePref::Auto,
+                (FacePref::Auto, false) => FacePref::Initials,
+                (FacePref::Smooth, false) => FacePref::Auto,
+                (FacePref::Simple, false) => FacePref::Smooth,
+                (FacePref::Initials, false) => FacePref::Simple,
             };
-            s.set_face_set(next);
+            s.system.face_pref = next;
+            let resolved = match next {
+                FacePref::Auto => default_faces(&|k| std::env::var(k).ok()),
+                FacePref::Smooth => FaceSet::Smooth,
+                FacePref::Simple => FaceSet::Simple,
+                FacePref::Initials => FaceSet::Initials,
+            };
+            s.set_face_set(resolved);
             let val = match next {
-                FaceSet::Smooth => "smooth",
-                FaceSet::Simple => "simple",
-                FaceSet::Initials => "initials",
+                FacePref::Auto => "auto",
+                FacePref::Smooth => "smooth",
+                FacePref::Simple => "simple",
+                FacePref::Initials => "initials",
             };
             vec![msg::Fx::System(Fx::SavePref("faces", val.to_owned()))]
         }
         2 => {
-            s.still = !s.still;
-            let val = if s.still { "reduced" } else { "full" };
+            use crate::terminal_prefs::MotionMode;
+            let next = match (s.system.motion_mode, forward) {
+                (MotionMode::Auto, true) => MotionMode::Full,
+                (MotionMode::Full, true) => MotionMode::Reduced,
+                (MotionMode::Reduced, true) => MotionMode::Auto,
+                (MotionMode::Auto, false) => MotionMode::Reduced,
+                (MotionMode::Full, false) => MotionMode::Auto,
+                (MotionMode::Reduced, false) => MotionMode::Full,
+            };
+            s.system.motion_mode = next;
+            s.still = matches!(next, MotionMode::Reduced);
+            let val = match next {
+                MotionMode::Auto => "auto",
+                MotionMode::Full => "full",
+                MotionMode::Reduced => "reduced",
+            };
             vec![msg::Fx::System(Fx::SavePref("motion", val.to_owned()))]
         }
         3 => {
@@ -1061,11 +1088,26 @@ fn draw_settings(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
     kit::tabs(c, 3, 2, tab_items, 3, tones.accent);
     let rows: [(&str, &str, String); 5] = [
         ("theme", "Theme", s.theme.label().to_owned()),
-        ("faces", "Coworker faces", format!("{:?}", s.face_set)),
+        (
+            "faces",
+            "Coworker faces",
+            match s.system.face_pref {
+                crate::terminal_prefs::FacePref::Auto => "Automatic",
+                crate::terminal_prefs::FacePref::Smooth => "Smooth",
+                crate::terminal_prefs::FacePref::Simple => "Simple",
+                crate::terminal_prefs::FacePref::Initials => "Initials",
+            }
+            .to_owned(),
+        ),
         (
             "motion",
             "Motion",
-            if s.still { "Reduced" } else { "Full" }.to_owned(),
+            match s.system.motion_mode {
+                crate::terminal_prefs::MotionMode::Auto => "Automatic",
+                crate::terminal_prefs::MotionMode::Full => "Full",
+                crate::terminal_prefs::MotionMode::Reduced => "Reduced",
+            }
+            .to_owned(),
         ),
         (
             "density",

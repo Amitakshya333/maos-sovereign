@@ -117,6 +117,8 @@ pub enum Key {
     CtrlUp,
     CtrlDown,
     CtrlLeft,
+    AltUp,
+    AltDown,
     Alt(char),
     F(u8),
 }
@@ -181,6 +183,8 @@ pub fn key_from(ev: &KeyEvent) -> Option<Key> {
         KeyCode::Up => {
             if ctrl {
                 Some(Key::CtrlUp)
+            } else if alt {
+                Some(Key::AltUp)
             } else {
                 Some(Key::Up)
             }
@@ -188,6 +192,8 @@ pub fn key_from(ev: &KeyEvent) -> Option<Key> {
         KeyCode::Down => {
             if ctrl {
                 Some(Key::CtrlDown)
+            } else if alt {
+                Some(Key::AltDown)
             } else {
                 Some(Key::Down)
             }

@@ -55,7 +55,12 @@ pub fn decide_target(s: &mut DeskState, target_id: &str, yes: bool) -> Vec<Fx> {
     }
 
     let Some(ask) = s.data.ask_by_id(target_id).cloned() else {
-        s.say("Nothing here is waiting for you.", Tone::Info);
+        let msg = if s.room == Room::Inbox {
+            "This was already settled."
+        } else {
+            "Nothing here is waiting for you."
+        };
+        s.say(msg, Tone::Info);
         return Vec::new();
     };
 

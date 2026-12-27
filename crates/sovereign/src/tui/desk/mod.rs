@@ -12,6 +12,8 @@ pub mod net;
 pub mod overlays;
 pub mod rooms;
 pub mod rows;
+#[cfg(debug_assertions)]
+pub mod shot;
 pub mod state;
 pub mod text;
 pub mod tone;

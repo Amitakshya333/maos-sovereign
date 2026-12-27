@@ -3,10 +3,9 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
-use serde::Deserialize;
 use sovereign::tui::desk::canvas::{Canvas, Ink, Look, Rgb};
 use sovereign::tui::desk::face::{
-    default_faces, looks_for, name_color, FaceSet, Faces, Mood, Pose, Shape,
+    default_faces, looks_for, name_color, FaceSet, Faces, Looks, Mood, Pose, Shape,
 };
 use sovereign::tui::desk::kit::{
     braille, button, chips, meter, row_bg, scrollbar, shimmer, soft, spin, tabs,
@@ -16,20 +15,6 @@ use sovereign::tui::desk::tone::{for_theme, mix};
 use sovereign::tui::shell::theme::{ColorMode, ThemeId};
 use std::time::Instant;
 
-#[derive(Deserialize)]
-struct FaceFixture {
-    set: String,
-    shape: String,
-    w: i32,
-    h: i32,
-    mood: String,
-    up: f64,
-    look: [f64; 2],
-    ch: String,
-    fg: Vec<u32>,
-    bg: Vec<u32>,
-}
-
 fn true_look() -> Look {
     Look {
         color: ColorMode::TrueColor,
@@ -37,93 +22,77 @@ fn true_look() -> Look {
     }
 }
 
-fn ch_diff(a: u8, b: u8) -> u8 {
-    a.abs_diff(b)
-}
-
 #[test]
-fn faces_match_the_prototype() {
-    let raw = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/desk_faces.json"
-    ))
-    .expect("read desk_faces.json fixture");
-    let fixtures: Vec<FaceFixture> = serde_json::from_str(&raw).expect("parse desk_faces.json");
-    assert_eq!(fixtures.len(), 150, "expected 150 face fixtures");
-
+fn visi_heads_render_all_shapes_and_moods() {
     let tones = for_theme(ThemeId::Dark);
-    let mut smooth_faces = Faces::new(FaceSet::Smooth);
-    let mut simple_faces = Faces::new(FaceSet::Simple);
+    let sizes = [(5, 3), (8, 4), (10, 5), (14, 7), (18, 9)];
+    let moods = [
+        None,
+        Some(Mood::Happy),
+        Some(Mood::Wink),
+        Some(Mood::Wow),
+        Some(Mood::Sleep),
+    ];
+    let bg = Rgb::from_hex(0x111114);
+    let mut silhouettes = std::collections::HashSet::new();
 
-    for (idx, fx) in fixtures.iter().enumerate() {
-        let (name, bot_id) = match fx.shape.as_str() {
-            "round" => ("Analyst", "analyst"),
-            "dome" => ("Ring", "lead"),
-            "oval" => ("Writer", "writer"),
-            "drop" => ("Librarian", "librarian"),
-            "shield" => ("Monitor", "monitor"),
-            other => panic!("unexpected shape {other} in fixture {idx}"),
-        };
-        let mood = match fx.mood.as_str() {
-            "none" => None,
-            "happy" => Some(Mood::Happy),
-            "wink" => Some(Mood::Wink),
-            "wow" => Some(Mood::Wow),
-            "sleep" => Some(Mood::Sleep),
-            other => panic!("unexpected mood {other} in fixture {idx}"),
-        };
-        let looks = looks_for(bot_id);
-        let mut canvas =
-            Canvas::<()>::new(fx.w, fx.h + 1, Rgb::from_hex(0x111114), tones, true_look());
-        let pose = Pose {
-            look: Some((fx.look[0], fx.look[1])),
-            mood,
-            up: fx.up,
-            fade: 0.0,
-            still: true,
-        };
-        let faces = match fx.set.as_str() {
-            "smooth" => &mut smooth_faces,
-            "simple" => &mut simple_faces,
-            other => panic!("unexpected set {other} in fixture {idx}"),
-        };
-        faces.draw(&mut canvas, 0, 1, fx.w, fx.h, name, looks, 0.0, pose);
-
-        let expected_chars: Vec<char> = fx.ch.chars().collect();
-        let total = (fx.w * (fx.h + 1)) as usize;
-        assert_eq!(expected_chars.len(), total, "fixture {idx} char length");
-        assert_eq!(fx.fg.len(), total, "fixture {idx} fg length");
-        assert_eq!(fx.bg.len(), total, "fixture {idx} bg length");
-
-        for y in 0..=fx.h {
-            for x in 0..fx.w {
-                let i = (y * fx.w + x) as usize;
-                let cell = canvas.cell(x, y).unwrap();
-                let exp_ch = expected_chars[i];
-                let exp_fg = Rgb::from_hex(fx.fg[i]);
-                let exp_bg = Rgb::from_hex(fx.bg[i]);
-                assert_eq!(
-                    cell.ch, exp_ch,
-                    "char mismatch in fixture {idx} ({} {} {}x{} mood={} up={} look={:?}) at ({x},{y}): got {:?} ({:#x}) expected {:?} ({:#x})",
-                    fx.set, fx.shape, fx.w, fx.h, fx.mood, fx.up, fx.look, cell.ch, cell.ch as u32, exp_ch, exp_ch as u32
-                );
-                assert!(
-                    ch_diff(cell.fg.0, exp_fg.0) <= 1
-                        && ch_diff(cell.fg.1, exp_fg.1) <= 1
-                        && ch_diff(cell.fg.2, exp_fg.2) <= 1,
-                    "fg mismatch in fixture {idx} ({} {} {}x{}) at ({x},{y}): got {:?} expected {:?}",
-                    fx.set, fx.shape, fx.w, fx.h, cell.fg, exp_fg
-                );
-                assert!(
-                    ch_diff(cell.bg.0, exp_bg.0) <= 1
-                        && ch_diff(cell.bg.1, exp_bg.1) <= 1
-                        && ch_diff(cell.bg.2, exp_bg.2) <= 1,
-                    "bg mismatch in fixture {idx} ({} {} {}x{}) at ({x},{y}): got {:?} expected {:?}",
-                    fx.set, fx.shape, fx.w, fx.h, cell.bg, exp_bg
-                );
+    for set in [FaceSet::Smooth, FaceSet::Simple] {
+        let mut faces = Faces::new(set);
+        for shape in Shape::ALL {
+            let looks = Looks {
+                shape,
+                base: Rgb::from_hex(0x14b8a6),
+                low: Rgb::from_hex(0x0a6c64),
+            };
+            for &(w, h) in &sizes {
+                for &mood in &moods {
+                    let mut canvas = Canvas::<()>::new(w, h + 1, bg, tones, true_look());
+                    faces.draw(
+                        &mut canvas,
+                        0,
+                        1,
+                        w,
+                        h,
+                        "Visi",
+                        looks,
+                        0.0,
+                        Pose {
+                            look: Some((0.0, 0.0)),
+                            mood,
+                            up: 0.0,
+                            fade: 0.0,
+                            still: true,
+                        },
+                    );
+                    let mut drawn = 0usize;
+                    let mut mask = String::new();
+                    for y in 0..=h {
+                        for x in 0..w {
+                            let cell = canvas.cell(x, y).unwrap();
+                            if cell.ch != ' ' || cell.bg != bg {
+                                drawn += 1;
+                                mask.push('#');
+                            } else {
+                                mask.push('.');
+                            }
+                        }
+                    }
+                    assert!(
+                        drawn >= (w * h / 3) as usize,
+                        "VISI head {shape:?} {w}x{h} {set:?} mood={mood:?} drew too few cells ({drawn})"
+                    );
+                    if set == FaceSet::Smooth && (w, h) == (14, 7) && mood.is_none() {
+                        silhouettes.insert(mask);
+                    }
+                }
             }
         }
     }
+    assert!(
+        silhouettes.len() >= 6,
+        "expected distinct VISI silhouettes across the 8 heads, got {}",
+        silhouettes.len()
+    );
 }
 
 #[test]
@@ -472,23 +441,34 @@ fn selected_row_is_visible_without_colour() {
 #[test]
 fn looks_are_stable() {
     let lead = looks_for("lead");
-    assert_eq!(lead.shape, Shape::Dome);
-    assert_eq!(lead.base, Rgb::from_hex(0xc3d27a));
-    assert_eq!(lead.low, Rgb::from_hex(0xa9c65a));
+    assert_eq!(lead.shape, Shape::Big);
+    assert_eq!(lead.base, Rgb::from_hex(0x14b8a6)); // teal
 
     let analyst = looks_for("analyst");
-    assert_eq!(analyst.shape, Shape::Round);
-    assert_eq!(analyst.base, Rgb::from_hex(0x86a8ff));
-    assert_eq!(analyst.low, Rgb::from_hex(0x4a5fe0));
+    assert_eq!(analyst.shape, Shape::Dome);
+    assert_eq!(analyst.base, Rgb::from_hex(0x6366f1)); // indigo
 
-    assert_eq!(looks_for("doc-writer"), looks_for("writer"));
-    assert_eq!(looks_for("engineer"), looks_for("librarian"));
-    assert_eq!(looks_for("inspector"), looks_for("monitor"));
+    let writer = looks_for("writer");
+    assert_eq!(writer.shape, Shape::Pebble);
+    assert_eq!(writer.base, Rgb::from_hex(0xf59e0b)); // amber
+    assert_eq!(looks_for("doc-writer"), writer);
+
+    let librarian = looks_for("librarian");
+    assert_eq!(librarian.shape, Shape::Drop);
+    assert_eq!(librarian.base, Rgb::from_hex(0x3b82f6)); // blue
+
+    let engineer = looks_for("engineer");
+    assert_eq!(engineer.shape, Shape::Loaf);
+    assert_eq!(engineer.base, Rgb::from_hex(0x8b5cf6)); // violet
+
+    let monitor = looks_for("monitor");
+    assert_eq!(monitor.shape, Shape::Block);
+    assert_eq!(monitor.base, Rgb::from_hex(0x10b981)); // emerald
+    assert_eq!(looks_for("inspector"), monitor);
 
     let dive = looks_for("dive");
-    assert_eq!(dive.shape, Shape::Round);
-    assert_eq!(dive.base, Rgb::from_hex(0x62c8f8));
-    assert_eq!(dive.low, Rgb::from_hex(0x2288e4));
+    assert_eq!(dive.shape, Shape::Small);
+    assert_eq!(dive.base, Rgb::from_hex(0x06b6d4)); // cyan
 
     assert_eq!(looks_for("custom-helper"), looks_for("custom-helper"));
 

@@ -931,9 +931,12 @@ pub fn key(s: &mut DeskState, k: &Key) -> Option<Vec<msg::Fx>> {
             s.say("Open a file first with ctrl p.", Tone::Info);
             Some(Vec::new())
         }
-        Key::Alt('u') => {
-            // Jump to previous diff anchor (also mapped via Up/Down below when Alt held).
+        Key::AltUp | Key::Alt('u') => {
             jump_change(s, -1);
+            Some(Vec::new())
+        }
+        Key::AltDown => {
+            jump_change(s, 1);
             Some(Vec::new())
         }
         Key::PgUp if s.text.is_empty() || s.code.pointer_over_editor => {
