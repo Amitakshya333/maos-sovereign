@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MAOS Sovereign TUI blueprint</title>
+<meta name="claude:search" content="Interactive terminal interface prototype for MAOS Sovereign, drawn on a character grid. Type, click and switch between rooms such as Team, Code, Inbox, Routines, Library and System, then read the map from each desktop screen to its place in the terminal. Dark, matte, with small animated coworker faces.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:ital,wght@0,400;0,700;1,400&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f8f8fa,#111114);--ink:light-dark(#111317,#f4f4f6);--mut:light-dark(#5c606b,#9a9aa5);--line:light-dark(#dfe1e7,#26262b);--acc:light-dark(#0f766e,#4fd1c5);--sf:light-dark(#fff,#18181c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+header,main{max-width:1240px;margin:auto;padding:0 20px}header{padding-top:32px}
+h1{font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacing:-.02em;margin:0 0 10px}h2{font-size:26px;line-height:1.15;letter-spacing:-.01em;margin:64px 0 8px}
+p{max-width:68ch;margin:0 0 14px;color:var(--mut)}p b,td b{color:var(--ink)}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}
+button{font:600 15px Inter,system-ui,sans-serif;min-height:44px;padding:0 16px;border:0;border-radius:8px;background:var(--sf);color:var(--ink);cursor:pointer;box-shadow:inset 0 0 0 1px var(--line)}
+button[aria-pressed=true]{background:#0f766e;color:#fff;box-shadow:none}button:focus-visible,canvas:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
+#stage{max-width:1500px;margin:auto;padding:0 12px;overflow-x:auto}canvas{display:block;margin:auto;border-radius:10px;cursor:default}
+table{width:100%;border-collapse:collapse;margin-top:18px;font-size:15px}th{text-align:left;color:var(--mut);font-weight:600}th,td{padding:10px 14px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}
+kbd{font:14px 'JetBrains Mono',monospace;color:var(--acc)}footer{padding:60px 20px;text-align:center;color:var(--mut);font-size:14px}
+@media(max-width:600px){table{font-size:14px}th,td{padding-right:8px}}
+</style></head><body>
+<header><h1>Six rooms, one composer, and a team with faces</h1>
+<p>This is the proposed MAOS Sovereign terminal, running. Click a coworker to say hello, hand Analyst a task, or press <kbd>?</kbd> for keys. Everything shown is sample content.</p>
+<nav id="scenes" aria-label="Jump to a screen"></nav></header>
+<div id="stage"><canvas id="c" tabindex="0" role="application" aria-label="Interactive terminal prototype"></canvas></div>
+<main><nav id="sizes" aria-label="Pane size"></nav>
+<h2>Where every desktop screen goes</h2><p>All 19 desktop views have an address. You never need to remember one: <kbd>ctrl k</kbd> finds rooms, coworkers, files and actions.</p>
+<table id="map"><thead><tr><th>Desktop screen</th><th>In the terminal</th><th>What changes</th></tr></thead><tbody></tbody></table>
+<h2>What the terminal keeps strict</h2>
+<p><b>Email never leaves on a shortcut.</b> It needs a typed <kbd>/send</kbd> on the draft you can see. <b>A Dive question that nobody answers is a no</b> after 15 seconds. <b>Pasting never sends.</b></p></main>
+<footer>MAOS Sovereign TUI blueprint, prototype v2</footer>
+<script type="module">
+import { createApp } from './app.mjs';
+import { WEDGE, inWedge } from './draw.mjs';
+{
+const $ = (i) => document.getElementById(i), cv = $('c'), cx = cv.getContext('2d'), app = createApp(), t0 = performance.now(), now = () => (performance.now() - t0) / 1000;
+window.__app = app; window.__now = now;
+let CW = 8, CH = 16, cols = 152, rows = 42, size = 'fit', prev = null, F = 13;
+const FONT = "'JetBrains Mono','Cascadia Mono',Consolas,monospace", css = (c) => '#' + (c & 0xffffff).toString(16).padStart(6, '0');
+function fit() {
+  const w = $('stage').clientWidth - 24, d = devicePixelRatio || 1;
+  if (size === 'fit') { cols = w >= 1060 ? 152 : w >= 760 ? 104 : w >= 560 ? 80 : 62; rows = w >= 1060 ? 42 : 34; } else [cols, rows] = size;
+  CW = Math.max(6, Math.min(9.2, Math.floor((w / cols) * d) / d)); CH = Math.round(CW * 1.95 * d) / d; F = CW / 0.6;
+  cv.width = Math.round(cols * CW * d); cv.height = Math.round(rows * CH * d); cv.style.width = cols * CW + 'px'; cv.style.height = rows * CH + 'px'; cx.setTransform(d, 0, 0, d, 0, 0); prev = null;
+}
+const R = (x, y, w, h) => cx.fillRect(x, y, w, h);
+const BOX = { '─': 1, '━': 2 }, EIGHT = ' ▏▎▍▌▋▊▉█';
+const WEDGES = new Map(WEDGE.map((z) => { // the filled side of the line, as a polygon
+  const on = [[0, 0], [1, 0], [1, 1], [0, 1]].filter((p) => inWedge(z, ...p)), pts = [z.a, z.b, ...on], mx = pts.reduce((s, p) => s + p[0], 0) / pts.length, my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  return [z.c, pts.sort((p, q) => Math.atan2(p[1] - my, p[0] - mx) - Math.atan2(q[1] - my, q[0] - mx))];
+}));
+const LOW = ' ▁▂▃▄▅▆▇', QUAD = { '▖': 4, '▗': 8, '▘': 1, '▝': 2, '▚': 9 };
+function glyph(c, x, y) { // block and line glyphs are drawn as rectangles so cells meet exactly
+  const wz = WEDGES.get(c); if (wz) { cx.beginPath(); wz.forEach(([a, b]) => cx.lineTo(x + a * CW, y + b * CH)); return cx.fill(); }
+  const lo = LOW.indexOf(c); if (lo > 0) return R(x, y + CH * (1 - lo / 8), CW, (CH * lo) / 8);
+  if (QUAD[c]) { for (let i = 0; i < 4; i++) if (QUAD[c] & (1 << i)) R(x + (i & 1) * CW / 2, y + (i >> 1) * CH / 2, CW / 2, CH / 2); return; }
+  const e = EIGHT.indexOf(c); if (e > 0) return R(x, y, (CW * e) / 8, CH);
+  if (c === '▀') return R(x, y, CW, CH / 2); if (c === '▄') return R(x, y + CH / 2, CW, CH / 2); if (c === '▐') return R(x + CW / 2, y, CW / 2, CH); if (c === '▔') return R(x, y, CW, 2);
+  if (BOX[c]) return R(x, y + CH / 2 - BOX[c] / 2, CW, BOX[c]); if (c === '│') return R(x + CW / 2, y, 1, CH); if (c === '■') return R(x + CW * 0.08, y + CH * 0.24, CW * 0.84, CW * 0.84);
+  const u = c.charCodeAt(0); if (u > 0x2800 && u < 0x2900) { const b = u - 0x2800; [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3]].forEach(([i, j], k) => { if (b & (1 << k)) R(x + CW * (0.2 + i * 0.5), y + CH * (0.1 + j * 0.22), CW * 0.2, CW * 0.2); }); return; }
+  cx.fillText(c, x, y + CH * 0.72);
+}
+function draw() {
+  const g = app.render(cols, rows, now()); if (app.S.quit) app.S.quit = false;
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const i = y * cols + x; if (prev && prev.ch[i] === g.ch[i] && prev.fg[i] === g.fg[i] && prev.bg[i] === g.bg[i] && prev.at[i] === g.at[i]) continue;
+    const X = x * CW, Y = y * CH; cx.fillStyle = css(g.bg[i]); R(X, Y, CW + 0.02, CH + 0.02); if (g.ch[i] === ' ') continue;
+    cx.save(); cx.beginPath(); cx.rect(X, Y, CW + 0.02, CH + 0.02); cx.clip(); cx.fillStyle = css(g.fg[i]); cx.font = `${g.at[i] & 2 ? 'italic ' : ''}${g.at[i] & 1 ? '700 ' : ''}${F}px ${FONT}`; glyph(g.ch[i], X, Y); if (g.at[i] & 4) R(X, Y + CH * 0.84, CW, 1); cx.restore();
+  }
+  prev = g;
+}
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches; app.S.still = still; let last = 0;
+const loop = (t) => { if (t - last > (still ? 200 : 40)) { last = t; draw(); } requestAnimationFrame(loop); };
+const KEY = { Enter: 'enter', Escape: 'esc', Backspace: 'backspace', Delete: 'delete', Tab: 'tab', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', PageUp: 'pgup', PageDown: 'pgdn', Home: 'home', End: 'end', F2: 'f2', F3: 'f3', F4: 'f4' };
+cv.addEventListener('keydown', (e) => { let k = KEY[e.key] ?? (e.key.length === 1 ? e.key : null); if (!k || e.metaKey || (e.ctrlKey && /^[cv]$/i.test(k))) return; if (e.ctrlKey) k = 'ctrl+' + k.toLowerCase(); else if (e.altKey) k = 'alt+' + k; else if (e.shiftKey && k.length > 1) k = 'shift+' + k; e.preventDefault(); app.key(k); draw(); });
+addEventListener('paste', (e) => { if (document.activeElement === cv) { app.paste(e.clipboardData.getData('text')); draw(); } });
+cv.addEventListener('pointerdown', (e) => { const b = cv.getBoundingClientRect(); app.click(Math.floor((e.clientX - b.left) / CW), Math.floor((e.clientY - b.top) / CH)); draw(); });
+let acc = 0; cv.addEventListener('wheel', (e) => { if (document.activeElement !== cv) return; e.preventDefault(); acc += e.deltaY; if (Math.abs(acc) > 40) { app.wheel(Math.sign(acc)); acc = 0; draw(); } }, { passive: false });
+const S = app.S, set = (o) => Object.assign(S, { over: null, text: '', cur: 0, scroll: 0, dive: null }, o);
+const SCENES = [['Home', () => set({ room: 'home' })], ['Team, live run', () => { app.key('esc'); set({ room: 'team', who: 'analyst', run: null }); for (const c of 'Check the inspection log against the SOP limits and draft a memo') app.key(c); S.now = now(); app.key('enter'); }], ['Team, delegation', () => set({ room: 'team', who: 'ring' })], ['Code', () => set({ room: 'code', codeAsk: true })], ['Inbox', () => { set({ room: 'inbox' }); S.tab.inbox = 'Queue'; }], ['Routines', () => { set({ room: 'routines' }); S.tab.routines = 'Week'; }], ['Vault', () => { set({ room: 'library', graph: false }); S.tab.library = 'Vault'; }], ['Vault graph', () => { set({ room: 'library', graph: true, graphT: now() }); S.tab.library = 'Vault'; }], ['System', () => { set({ room: 'system' }); S.tab.system = 'Overview'; }], ['Find anything', () => set({ over: 'palette', q: '', os: 0 })], ['New coworker', () => set({ over: 'make' })], ['Dive', () => set({ dive: now() })]];
+SCENES.forEach(([n, f]) => { const b = document.createElement('button'); b.textContent = n; b.onclick = () => { f(); cv.focus({ preventScroll: true }); draw(); }; $('scenes').append(b); });
+window.__scene = (n) => SCENES.find((s) => s[0] === n)[1]();
+const SIZES = [['Fit', 'fit'], ['152 × 42, your pane', [152, 42]], ['100 × 30', [100, 30]], ['80 × 24', [80, 24]]];
+SIZES.forEach(([n, v], i) => { const b = document.createElement('button'); b.textContent = n; b.setAttribute('aria-pressed', String(!i)); b.onclick = () => { size = v; [...$('sizes').children].forEach((x) => x.setAttribute('aria-pressed', String(x === b))); fit(); draw(); }; $('sizes').append(b); });
+const MAP = [['Coworkers', 'Team', 'The icon rail goes. The list on the left is your people, not menu items'], ['Chat', 'Team › New thread', 'One conversation style instead of two'], ['Agent Cockpit', 'Home and System › Overview', 'What needs you is on Home. Machine health is in System'], ['Code', 'Code', 'Files, editor, terminal and agent in one view'], ['Inbox', 'Inbox › Queue', 'The coworker who is asking sits beside the question'], ['Approvals Queue', 'Inbox › Queue', 'Joined with Inbox: one place where things wait for you'], ['Mail', 'Inbox › Mail', 'Same list and reader'], ['Contacts', 'Inbox › Contacts', 'Beside the mail that uses them'], ['Routines', 'Routines › Week, List', 'The week calendar comes first'], ['Company vault', 'Library › Vault', 'Notes, links, tags, and the graph on ctrl g'], ['Library', 'Library › Files', 'Preview without leaving the list'], ['Artifacts Store', 'Library › Files', 'The same files, no longer listed twice'], ['Evidence Workbench', 'Library › Evidence', 'Low-confidence scans come first'], ['Memory', 'Library › Memory', 'Also in the details panel for each coworker'], ['Knowledge Search', 'ctrl k', 'Search is available everywhere, so it needs no page'], ['Models & VRAM', 'System › Models', 'Live memory stays in the top bar'], ['Network Monitor', 'System › Overview', 'The boundary is the first thing you see'], ['Activity', 'System › Activity', 'Audit chain and event list'], ['Settings', 'System › Settings', 'Same sections'], ['Dive island', 'F4', 'Floats over any room, with a visible countdown']];
+$('map').tBodies[0].replaceChildren(...MAP.map((r) => { const tr = document.createElement('tr'); r.forEach((c, i) => { const td = document.createElement('td'); const e = i ? td : td.appendChild(document.createElement('b')); e.textContent = c; tr.append(td); }); return tr; }));
+new ResizeObserver(() => { fit(); draw(); }).observe($('stage'));
+document.fonts.ready.then(() => { prev = null; }); document.fonts.load(`13px 'JetBrains Mono'`).then(() => { prev = null; }); fit(); requestAnimationFrame(loop);
+}
+</script></body></html>

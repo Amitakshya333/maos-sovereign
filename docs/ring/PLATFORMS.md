@@ -89,7 +89,7 @@ Rules for every OS:
 
 - An explicit path in `[ring.roots]` always wins over `"auto"`.
 - After resolution every root goes through `canonical_root(path, false)`. A root that is a symlink is rejected at startup (existing rule); a root whose folder is missing is dropped, not fatal.
-- Two roots may not overlap each other (`paths_overlap`) — startup error naming both — except `workspace`, which may contain or be contained by another root; in that case the longer path wins when mapping an absolute path back to a VPath.
+- Two roots may not overlap each other (`paths_overlap`) — startup error naming both — except `workspace`, which may contain or be contained by another root, and `desktop`, `documents` and `downloads`, which may sit inside one another (Windows can keep Desktop inside Documents) but may not be the same folder; in those cases the longer path wins when mapping an absolute path back to a VPath.
 - `workspace` is always `server.workspace_root`.
 - Server use (Linux, no desktop folders): set explicit roots, for example `inbox = "/srv/ring/inbox"`.
 

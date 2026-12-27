@@ -131,6 +131,10 @@ enum Commands {
         /// Launch the legacy 8-tab console TUI instead of the ratatui Mission Control shell.
         #[arg(long)]
         classic: bool,
+        /// Hidden developer shot mode (debug builds only): `--shot <room> <W>x<H>`.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true, num_args = 2, value_names = ["ROOM", "SIZE"])]
+        shot: Option<Vec<String>>,
     },
     /// Verify model pack or configured asset integrity (size + SHA-256) via ShaCacheStore.
     VerifyPack {
@@ -231,8 +235,18 @@ enum UserAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(Box::pin(async_main()))
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
     let explicit_config = cli.config.is_some();
 
@@ -394,7 +408,51 @@ async fn main() -> ExitCode {
             reduced_motion,
             bell,
             classic,
+            #[cfg(debug_assertions)]
+            shot,
         } => {
+            #[cfg(debug_assertions)]
+            if let Some(args) = shot {
+                let parsed_theme = match theme.as_deref() {
+                    Some(raw) => match sovereign::tui::shell::ThemeId::parse(raw) {
+                        Some(id) => id,
+                        None => {
+                            eprintln!(
+                                "Invalid --theme '{raw}': expected dark, light, or high-contrast"
+                            );
+                            return ExitCode::from(sovereign::cli_output::EXIT_USAGE);
+                        }
+                    },
+                    None => sovereign::tui::shell::ThemeId::Dark,
+                };
+                let (room_name, size_raw) = (args[0].as_str(), args[1].as_str());
+                let Some((w, h)) = sovereign::tui::desk::shot::parse_size(size_raw) else {
+                    eprintln!("Invalid --shot size '{size_raw}': expected <W>x<H>");
+                    return ExitCode::from(sovereign::cli_output::EXIT_USAGE);
+                };
+                let color = if no_color {
+                    sovereign::tui::shell::ColorMode::NoColor
+                } else {
+                    sovereign::tui::shell::ColorMode::TrueColor
+                };
+                return match sovereign::tui::desk::shot::render_shot(
+                    room_name,
+                    w,
+                    h,
+                    parsed_theme,
+                    color,
+                    ascii,
+                ) {
+                    Ok(frame) => {
+                        print!("{frame}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("Shot error: {err}");
+                        ExitCode::from(sovereign::cli_output::EXIT_USAGE)
+                    }
+                };
+            }
             if classic {
                 let opts = TuiOptions {
                     url,
@@ -439,7 +497,12 @@ async fn main() -> ExitCode {
                     bot: (!bot.trim().is_empty()).then_some(bot),
                     auto_approve_safe: yes,
                 };
-                match sovereign::tui::shell::run_tui_shell(cfg, opts).await {
+                let res = if std::env::var("MAOS_DESK").as_deref() == Ok("1") {
+                    Box::pin(sovereign::tui::desk::run_desk(cfg, opts)).await
+                } else {
+                    Box::pin(sovereign::tui::shell::run_tui_shell(cfg, opts)).await
+                };
+                match res {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
                         eprintln!("TUI error: {err}");

@@ -586,7 +586,7 @@ fn slot_to_ansi16(id: ThemeId, slot: SemanticSlot) -> Color {
 
 /// Map 24-bit RGB to the nearest xterm 256-color index across the 6×6×6 cube
 /// (`16..=231`) and 24-step grayscale ramp (`232..=255`).
-fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+pub(crate) fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
     const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
     let nearest_level = |v: u8| -> (usize, u8) {

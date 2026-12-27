@@ -2980,7 +2980,7 @@ impl RingRuntime {
             .lines()
             .map(|line| (line, line.replace(UNVERIFIED_PROSE_FALLBACK, "")))
             // A line that lost everything but its bullet goes too.
-            .filter(|(line, kept)| line == kept || kept.contains(char::is_alphanumeric))
+            .filter(|(line, kept)| line == kept || kept.contains(char::is_alphabetic))
             .map(|(_, kept)| kept)
             .collect::<Vec<_>>()
             .join("\n");

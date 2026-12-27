@@ -4883,6 +4883,11 @@ async fn find_file_by_name(
     }
     let roots = ctx.roots.available_names();
     let mut found: Vec<VPath> = Vec::new();
+    // A Desktop inside Documents shows the same file under both folders.
+    let same_file = |a: &VPath, b: &VPath| {
+        a == b
+            || matches!((ctx.roots.resolve_read(a), ctx.roots.resolve_read(b)), (Ok(a), Ok(b)) if a == b)
+    };
     for root in &roots {
         let query: SearchQuery = serde_json::from_value(json!({
             "root": VPath::from_parts(root, "")?,
@@ -4895,7 +4900,7 @@ async fn find_file_by_name(
                 if !file.is_dir
                     && file.name.eq_ignore_ascii_case(name)
                     && ensure_source_pinned(&file.path, ctx).is_ok()
-                    && !found.contains(&file.path)
+                    && !found.iter().any(|known| same_file(known, &file.path))
                 {
                     found.push(file.path);
                 }

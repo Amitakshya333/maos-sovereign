@@ -80,6 +80,14 @@ fn date_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b\d{4}-\d{2}-\d{2}\b").unwrap())
 }
 
+/// "2026-05-26T18:05:44Z" hides its date and time from the word boundaries below.
+fn split_timestamps(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})").unwrap())
+        .replace_all(text, "$1 $2")
+        .into_owned()
+}
+
 fn time_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b\d{1,2}:\d{2}\b").unwrap())
@@ -143,8 +151,8 @@ fn strip_leading_list_markers(s: &str) -> String {
 /// identifiers in `text` against `evidence` (WORKPACKAGES RING-08 #2, CONTRACTS C8.5).
 /// Leading markdown list markers (`^\s*\d+[.)]\s+`) at line start are stripped prior to checking.
 pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
-    let text_clean = strip_leading_list_markers(text);
-    let evidence_clean = strip_leading_list_markers(evidence);
+    let text_clean = split_timestamps(&strip_leading_list_markers(text));
+    let evidence_clean = split_timestamps(&strip_leading_list_markers(evidence));
 
     let ev_dates: HashSet<&str> = date_re()
         .find_iter(&evidence_clean)
@@ -318,6 +326,13 @@ fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_and_times_inside_timestamps_count_as_evidence() {
+        let evidence = r#"{"modified":"2026-05-26T18:05:44Z","name":"plan.pdf"}"#;
+        assert!(check_numerals("1. plan.pdf, changed 2026-05-26 at 18:05", evidence).ok);
+        assert!(!check_numerals("plan.pdf, changed 2026-05-27", evidence).ok);
+    }
 
     #[test]
     fn csv_numbers_count_and_file_names_stay_whole() {
