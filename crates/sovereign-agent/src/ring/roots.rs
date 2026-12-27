@@ -15,6 +15,25 @@ pub struct RingRoots {
     deny_roots: Vec<PathBuf>,
 }
 
+/// Windows can place Desktop inside Documents. That must not stop the app from starting: the
+/// inner folder is dropped as a root and stays reachable through the outer one.
+fn nested_auto_roots(available: &BTreeMap<String, PathBuf>, autos: &[String]) -> Vec<String> {
+    autos
+        .iter()
+        .filter(|name| {
+            available.get(*name).is_some_and(|inner| {
+                available.iter().any(|(other, outer)| {
+                    other != *name
+                        && other != "workspace"
+                        && inner != outer
+                        && inner.starts_with(outer)
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 impl RingRoots {
     pub fn from_config(
         map: &BTreeMap<String, String>,
@@ -22,6 +41,7 @@ impl RingRoots {
         deny_roots: &[PathBuf],
     ) -> RingResult<Self> {
         let mut candidates: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+        let mut autos: Vec<String> = Vec::new();
 
         for (name, raw_val) in map {
             if name == "artifact" {
@@ -48,6 +68,7 @@ impl RingRoots {
                     }
                 };
                 candidates.insert(name.clone(), resolved);
+                autos.push(name.clone());
             } else {
                 let path = PathBuf::from(val);
                 if !path.is_absolute() {
@@ -102,6 +123,11 @@ impl RingRoots {
             }
 
             available.insert(name, canon);
+        }
+
+        for name in nested_auto_roots(&available, &autos) {
+            available.remove(&name);
+            missing.push(name);
         }
 
         // Two roots may not overlap each other, except "workspace" (P3).
@@ -369,4 +395,22 @@ fn strip_prefix_case_aware(path: &Path, base: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_inside_documents_is_reached_through_documents() {
+        let available = BTreeMap::from([
+            ("desktop".to_owned(), PathBuf::from("/u/Documents/Desktop")),
+            ("documents".to_owned(), PathBuf::from("/u/Documents")),
+            ("downloads".to_owned(), PathBuf::from("/u/Downloads")),
+        ]);
+        let autos: Vec<String> = available.keys().cloned().collect();
+        assert_eq!(nested_auto_roots(&available, &autos), ["desktop"]);
+        // Folders the user configured by hand are never dropped silently.
+        assert!(nested_auto_roots(&available, &[]).is_empty());
+    }
 }

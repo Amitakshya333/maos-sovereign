@@ -76,6 +76,7 @@ import {
   resolveInboxItem,
   runRoutineNow,
   startRun,
+  streamActivity,
   streamRunEvents,
   undoJournal,
 } from './ringClient';
@@ -227,14 +228,27 @@ function extractAutoExpandEtiquette(raw: unknown): { userIdleMs: number; mainFoc
   return { userIdleMs: 5000, mainFocused: document.hasFocus?.() ?? true };
 }
 
-function toNotchRuns(runs: RingRunSummary[], coworkerMap: Map<string, string>): NotchRunSummary[] {
+/** Who is on a run right now and what they are doing, from its live events. */
+interface LiveStep {
+  botId?: string;
+  label?: string;
+}
+
+function toNotchRuns(
+  runs: RingRunSummary[],
+  coworkerMap: Map<string, string>,
+  live: Record<string, LiveStep>,
+): NotchRunSummary[] {
   return runs.slice(0, 8).map((r) => {
-    const cwName = (r.bot_id && coworkerMap.get(r.bot_id)) || r.bot_id || 'Ring';
+    const step = live[r.run_id];
+    const botId = step?.botId ?? r.bot_id ?? undefined;
+    const cwName = (botId && coworkerMap.get(botId)) || botId || 'Ring';
+    const doing = step?.label ?? stripMarkdownOneLine(r.summary ?? r.prompt, 48);
     return {
       run_id: r.run_id,
-      botId: r.bot_id ?? undefined,
+      botId,
       coworkerName: cwName,
-      stepLabel: stripMarkdownOneLine(r.summary ?? r.prompt, 48),
+      stepLabel: r.status === 'running' ? `${cwName} · ${doing}` : doing,
       startedAtMs: r.created_at ? Date.parse(r.created_at) : undefined,
       status: r.status as NotchRunSummary['status'],
     };
@@ -353,6 +367,7 @@ export const NotchWindow: React.FC = () => {
   });
   const [backdrop, setBackdrop] = useState<BackdropKind>('solid');
   const [runs, setRuns] = useState<RingRunSummary[]>([]);
+  const [liveSteps, setLiveSteps] = useState<Record<string, LiveStep>>({});
   const [pending, setPending] = useState<NotchApprovalSummary | null>(null);
   const [pendingRunId, setPendingRunId] = useState<string | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<NotchQuestionSummary | null>(null);
@@ -732,6 +747,27 @@ export const NotchWindow: React.FC = () => {
   const activeRunBotId = activeRunMeta?.bot_id ?? null;
   const activeRunCreatedAt = activeRunMeta?.created_at ?? null;
 
+  // Work can start anywhere (main window, terminal, a routine). The daemon says when the list changed.
+  useEffect(() => {
+    if (!tokenReady) return;
+    const ctrl = new AbortController();
+    let attempt = 0;
+    void (async () => {
+      while (!ctrl.signal.aborted) {
+        try {
+          await streamActivity(() => {
+            attempt = 0;
+            void listRuns(8).then(setRuns).catch(() => undefined);
+          }, ctrl.signal);
+        } catch {
+          // reconnect below
+        }
+        await new Promise((done) => window.setTimeout(done, nextReconnectDelayMs(attempt++)));
+      }
+    })();
+    return () => ctrl.abort();
+  }, [tokenReady]);
+
   // SSE subscribe for the active run; handles steps, streaming token tail, approvals, and edge glow.
   useEffect(() => {
     if (!activeRunId || !tokenReady) return;
@@ -766,18 +802,20 @@ export const NotchWindow: React.FC = () => {
                       : typeof d.content === 'string'
                         ? d.content
                         : '';
+              if (d.reset === true || d.draft === false) streamTextRef.current = '';
               if (delta) {
                 streamTextRef.current = (streamTextRef.current + delta).slice(-600);
                 setStreamText(streamTextRef.current);
               }
             } else if (evt.name === 'step_started') {
-              const label = typeof d.label === 'string' ? stripMarkdownOneLine(d.label, 48) : undefined;
-              if (label) {
-                setRuns((prev) =>
-                  prev.map((r) =>
-                    r.run_id === active.run_id ? { ...r, summary: label, status: 'running' } : r,
-                  ),
-                );
+              const path = Array.isArray(d.agent_path) ? d.agent_path : [];
+              const botId = path.length > 0 ? String(path[path.length - 1]) : undefined;
+              const label = typeof d.title === 'string' ? stripMarkdownOneLine(d.title, 48) : undefined;
+              setLiveSteps((prev) => ({ ...prev, [active.run_id]: { botId, label } }));
+            } else if (evt.name === 'route') {
+              if (typeof d.bot_id === 'string') {
+                const botId = d.bot_id;
+                setLiveSteps((prev) => ({ ...prev, [active.run_id]: { ...prev[active.run_id], botId } }));
               }
             } else if (evt.name === 'approval_required') {
               const nextPa: NotchApprovalSummary = {
@@ -917,8 +955,8 @@ export const NotchWindow: React.FC = () => {
 
   // Shared mapping: computed once per runs/coworkers change, not per 1s tick.
   const notchRunsMemo = useMemo(
-    () => toNotchRuns(runs, coworkerNameMap),
-    [runs, coworkerNameMap],
+    () => toNotchRuns(runs, coworkerNameMap, liveSteps),
+    [runs, coworkerNameMap, liveSteps],
   );
 
   const resolved = useMemo(() => {
@@ -2512,7 +2550,10 @@ export const NotchWindow: React.FC = () => {
                   <div className="island-section-title">Working</div>
                   {activeRuns.slice(0, 3).map((r) => (
                     <div key={r.run_id} className="island-hub-item">
-                      <span className="island-label">{stripMarkdownOneLine(r.summary ?? r.prompt, 54)}</span>
+                      <span className="island-label">
+                        {notchRunsMemo.find((n) => n.run_id === r.run_id)?.stepLabel ??
+                          stripMarkdownOneLine(r.prompt, 54)}
+                      </span>
                       <button
                         type="button"
                         className="notch-btn"

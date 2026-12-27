@@ -184,6 +184,11 @@ impl AgentCaller {
 
 /// Fail-closed company Vault + Caller-filtered KB query backend wired by `sovereign`.
 pub trait CompanyVaultBackend: Send + Sync {
+    /// False when the vault is switched off, so its tools are not offered.
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn kb_search_as(
         &self,
         caller: &AgentCaller,

@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/config", get(get_config))
         .route("/runs", post(post_runs).get(get_runs))
+        .route("/activity", get(get_activity))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(get_run_events))
         .route("/runs/{run_id}/plan", post(post_plan_edit))
@@ -312,7 +313,7 @@ async fn post_runs(
     if state.agent_llm.is_none() {
         return ring_err_response(RingError::new(
             "unavailable",
-            "Local LLM runtime is not configured in sovereign.toml",
+            "The AI engine is not running: the file set as llama_server_bin in sovereign.toml was not found, or no model is set up. Fix that path and restart the app.",
         ));
     }
 
@@ -550,6 +551,44 @@ async fn get_run_events(
     }));
 
     Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+/// Tells a small always-on surface (the notch) that this user's runs changed, whoever
+/// started them, so it never has to poll.
+async fn get_activity(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
+    let ring = match require_ring(&state) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let rx = ring.runs_changed.subscribe();
+    let live = stream::unfold(
+        (rx, ring, caller.user_id),
+        |(mut rx, ring, user)| async move {
+            loop {
+                let mine = match rx.recv().await {
+                    Ok(run_id) => {
+                        matches!(ring.get_run(&run_id), Ok(Some(row)) if row.user_id == user)
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                };
+                if mine {
+                    let event = Event::default().event("runs_changed").data("{}");
+                    return Some((Ok::<_, Infallible>(event), (rx, ring, user)));
+                }
+            }
+        },
+    );
+    Sse::new(live)
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
@@ -3099,8 +3138,13 @@ fn run_row_to_summary(ring: &RingRuntime, row: &RunRow) -> Value {
         .list_events_after(&row.run_id, 0)
         .unwrap_or_default();
     let stage = run_stage_from_row_and_events(row, &events);
+    let answered_by = events
+        .iter()
+        .rfind(|e| e.event == "reply")
+        .map(|e| e.data["bot_id"].clone());
     json!({
         "run_id": row.run_id,
+        "bot_id": answered_by,
         "thread_id": row.thread_id,
         "turn_index": row.turn_index,
         "thinking_summary": row.thinking_summary,

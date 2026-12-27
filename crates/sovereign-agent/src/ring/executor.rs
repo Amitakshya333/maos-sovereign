@@ -122,7 +122,68 @@ impl Default for RingRuntimeConfig {
     }
 }
 
-const MAX_LOOP_TOOL_TURNS: usize = 8;
+const MAX_LOOP_TOOL_TURNS: usize = 16;
+/// Prompt budget for one loop turn: the 8192-token window minus the 1024-token answer.
+const LOOP_PROMPT_BUDGET: usize = 7000;
+/// Bad calls (unknown tool, exact repeat) the model may correct before it must answer.
+const MAX_LOOP_CORRECTIONS: u8 = 2;
+/// Earlier turns given to the model as real messages.
+const LOOP_HISTORY_TURNS: usize = 6;
+
+const NATIVE_LOOP_RULES: &str = "You work for the user on their own computer, and you decide yourself how to do the job.
+- If you can answer from the conversation or general knowledge (writing, explaining, planning, chatting), just answer. Do not call a tool for that. Never refuse an ordinary request.
+- If the job needs a file, a folder, company data or an action, use the tools: one call per turn, then look at the result and choose the next step. Keep going until the job is really done. Do not describe what you would do; do it.
+- If a tool fails, read the error and try another way: search for the file by name, use the path the search returned, or use another tool. Ask the user only after that, with one clear question.
+- Never do arithmetic on a table yourself: calc_table gives exact totals, averages and differences.
+- Paths look like documents:/name.pdf, downloads:/, desktop:/ and workspace:/. If you do not know where a file is, use search_files with part of its name.
+- When asked to write an email, letter or message, write the full text in your answer. Make a file only if the user asks for one, and send only if the user asks to send.
+- Say only what tool results or the conversation show. Never invent file contents, names, numbers or finished actions.
+- Actions that change things ask the user for approval on their own. Do not ask first in text.
+- End with a short answer in plain words: the result, and where any new file is. No tool names, ids or JSON.";
+
+/// Everyday tools every coworker has when the user talks to it directly.
+/// Writes still go through the approval tiers.
+const AGENT_CORE_TOOLS: &[&str] = &[
+    "search_files",
+    "list_dir",
+    "read_document",
+    "calc_table",
+    "kb_search",
+    "make_docx",
+    "make_xlsx",
+    "make_dir",
+    "move_files",
+    "copy_files",
+    "memory_save",
+];
+const LEAD_EXTRA_TOOLS: &[&str] = &[
+    "read_note",
+    "rename_files",
+    "trash_files",
+    "undo_last",
+    "contacts_lookup",
+    "email_draft",
+];
+const AGENT_MAX_TOOLS: usize = 18;
+/// Tools whose result can be the source of a document.
+const SOURCE_TOOLS: &[&str] = &[
+    "read_document",
+    "read_note",
+    "calc_table",
+    "extract_table",
+    "extract_fields",
+    "email_read",
+    "ask_agent",
+];
+const VAULT_TOOLS: &[&str] = &[
+    "read_note",
+    "company_search",
+    "series_query",
+    "facts_at",
+    "entity_history",
+    "brief_ask",
+    "compare_periods",
+];
 
 struct NativeLoopState {
     tools: Vec<ToolDefinition>,
@@ -137,12 +198,29 @@ struct NativeLoopState {
     locator_nudge_used: bool,
     executed_tools: Vec<String>,
     last_locator_file: Option<String>,
+    /// Coworker doing the work; owns the steps and the reply.
+    bot_id: String,
+    /// Stream answer text to the client as it is generated.
+    stream: bool,
+    corrections: u8,
+    /// Set when the loop was told to stop using tools and answer.
+    wrap_up: Option<String>,
+    /// How many messages were there before the loop began.
+    opening_len: usize,
+    asked_other_route: bool,
+    asked_figures: bool,
+    asked_source: bool,
+    /// The latest search found nothing.
+    found_nothing: bool,
+    /// The request being worked on, repeated in nudges so trimming can never lose it.
+    task: String,
 }
 
 enum NativeLoopTurn {
     Tool(ToolCall),
     Prose(String),
     Stop(String),
+    Cancelled,
 }
 
 fn first_locator_path(output: &Value) -> Option<String> {
@@ -344,8 +422,8 @@ fn normalize_route_decision(decision: Route) -> Route {
     }
 }
 
-/// Returns `true` when the exact same `(tool_name, error_code)` has failed again
-/// after 1 retry (`repeats >= 2`), signaling the loop to abort cleanly instead of looping.
+/// Returns `true` when the exact same `(tool_name, error_code)` has failed three times
+/// in a row, signaling the loop to stop using tools and answer with what it has.
 fn record_native_error_repeat(
     last_key: &mut Option<(String, String)>,
     repeats: &mut u8,
@@ -359,7 +437,7 @@ fn record_native_error_repeat(
         *last_key = Some(key);
         *repeats = 1;
     }
-    *repeats >= 2
+    *repeats >= 3
 }
 
 fn native_loop_error_feedback(tool_name: &str, args: &Value, code: &str, message: &str) -> String {
@@ -558,6 +636,8 @@ pub struct RingRuntime {
     callers_by_run: Mutex<HashMap<String, AgentCaller>>,
     maintenance_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     post_run_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Fires with the run id whenever any run starts or ends.
+    pub runs_changed: broadcast::Sender<String>,
 }
 
 impl Drop for RingRuntime {
@@ -618,6 +698,7 @@ impl RingRuntime {
             callers_by_run: Mutex::new(HashMap::new()),
             maintenance_task: Mutex::new(None),
             post_run_tasks: Mutex::new(Vec::new()),
+            runs_changed: broadcast::channel(64).0,
         }
     }
 
@@ -1145,7 +1226,7 @@ impl RingRuntime {
                     json!({
                         "run_id": run_id,
                         "step_id": "steer",
-                        "text": format!("Operator steer note: {redacted_note}"),
+                        "text": format!("You added: {redacted_note}"),
                         "phase": "step",
                         "ts": now_utc_rfc3339(),
                     }),
@@ -1464,6 +1545,7 @@ impl RingRuntime {
         if let Ok(mut g) = self.cancel_signals.lock() {
             g.insert(run_id.to_owned(), cancel);
         }
+        let _ = self.runs_changed.send(run_id.to_owned());
     }
 
     fn cleanup_run_channels(&self, run_id: &str) {
@@ -1482,6 +1564,7 @@ impl RingRuntime {
         if let Ok(mut g) = self.callers_by_run.lock() {
             g.remove(run_id);
         }
+        let _ = self.runs_changed.send(run_id.to_owned());
     }
 
     fn resolve_caller_for_run(&self, run_id: &str, req: &StartRun) -> Option<AgentCaller> {
@@ -2522,6 +2605,12 @@ impl RingRuntime {
         is_resume: bool,
     ) {
         let started_at = Instant::now();
+        // The user comes first: unfinished memory chores are redone after the next answer.
+        if let Ok(mut tasks) = self.post_run_tasks.lock() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
         if req.model_id.is_some() || req.enable_thinking {
             self.register_run_llm(&run_id, req.model_id.clone(), req.enable_thinking);
         }
@@ -2544,17 +2633,48 @@ impl RingRuntime {
         self.cleanup_run_channels(&run_id);
     }
 
+    /// Tell the model to stop calling tools and answer from what it already has.
+    fn wrap_up_native_loop(native: &mut NativeLoopState, reason: &str) {
+        native.wrap_up = Some(reason.to_owned());
+        native.tools.clear();
+        native.messages.push(ChatMessage::new(
+            ChatRole::User,
+            format!("{reason} Do not call any more tools. Answer now from the results above. Say plainly what is done and what is not."),
+        ));
+    }
+
+    fn answer_native_call(native: &mut NativeLoopState, call_id: &str, reason: &str) {
+        native.messages.push(ChatMessage {
+            role: ChatRole::Tool,
+            content: json!({ "ok": false, "error": reason }).to_string(),
+            tool_call_id: Some(call_id.to_owned()),
+            tool_calls: Vec::new(),
+            images: Vec::new(),
+        });
+    }
+
+    /// Answer a call the executor will not run, so the model can correct itself.
+    fn reject_native_call(native: &mut NativeLoopState, call_id: &str, reason: &str) {
+        Self::answer_native_call(native, call_id, reason);
+        native.corrections = native.corrections.saturating_add(1);
+        if native.corrections > MAX_LOOP_CORRECTIONS {
+            Self::wrap_up_native_loop(native, "You are repeating calls that do not help.");
+        }
+    }
+
     async fn native_loop_turn(
         &self,
         run_id: &str,
         native: &mut NativeLoopState,
         state: &mut RunState,
+        pins: &PlanPins,
+        cancel: &CancelSignal,
     ) -> RingResult<NativeLoopTurn> {
         loop {
             for note in self.take_steer_notes(run_id) {
                 native.messages.push(ChatMessage::new(
                     ChatRole::User,
-                    format!("New instruction from the user while you work: {note}"),
+                    format!("New instruction from the user while you work: {note}\nThe request so far: {}", native.task),
                 ));
                 self.emit_persisted(
                     run_id,
@@ -2562,13 +2682,14 @@ impl RingRuntime {
                     json!({ "run_id": run_id, "note": note }),
                 )?;
             }
-            let budget = 6144usize.saturating_sub(estimate_tool_definitions_tokens(&native.tools));
+            let budget =
+                LOOP_PROMPT_BUDGET.saturating_sub(estimate_tool_definitions_tokens(&native.tools));
             let messages = fit_messages_to_budget(&native.messages, budget);
-            let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
             let llm = self.llm_for_run(run_id);
             state.model_calls = state.model_calls.saturating_add(1);
-            let response = llm
-                .stream_completion(
+            let response = {
+                let mut call = std::pin::pin!(llm.stream_completion(
                     ModelRole::Reasoning,
                     messages,
                     CompletionOptions {
@@ -2578,8 +2699,25 @@ impl RingRuntime {
                         ..CompletionOptions::default()
                     },
                     delta_tx,
-                )
-                .await;
+                ));
+                let mut reset = true;
+                let mut open = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.wait_cancelled() => return Ok(NativeLoopTurn::Cancelled),
+                        delta = delta_rx.recv(), if open => match delta {
+                            Some(delta) if native.stream && !delta.is_empty() => {
+                                self.broadcast_answer_token(run_id, &delta, reset);
+                                reset = false;
+                            }
+                            Some(_) => {}
+                            None => open = false,
+                        },
+                        response = &mut call => break response,
+                    }
+                }
+            };
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
@@ -2612,31 +2750,47 @@ impl RingRuntime {
                     .completion_tokens
                     .saturating_add(usage.completion_tokens as u64);
             }
-            if response.tool_calls.is_empty() {
+            let Some(mut call) = response.tool_calls.into_iter().next() else {
+                let new_instruction = self
+                    .steer_notes
+                    .lock()
+                    .is_ok_and(|notes| notes.contains_key(run_id));
+                if new_instruction {
+                    // The user added something while this answer was being written.
+                    native
+                        .messages
+                        .push(ChatMessage::new(ChatRole::Assistant, response.content));
+                    if native.stream {
+                        self.broadcast_answer_token(run_id, "", true);
+                    }
+                    continue;
+                }
+                if let Some(nudge) = Self::second_look(native, state, &response.content) {
+                    if native.stream {
+                        self.broadcast_answer_token(run_id, "", true);
+                    }
+                    native
+                        .messages
+                        .push(ChatMessage::new(ChatRole::Assistant, response.content));
+                    native.messages.push(ChatMessage::new(
+                        ChatRole::User,
+                        format!("{nudge}\nThe request is still: {}", native.task),
+                    ));
+                    continue;
+                }
                 return Ok(NativeLoopTurn::Prose(response.content));
+            };
+            if native.stream && !response.content.is_empty() {
+                // The text was a preamble to a tool call, not the answer.
+                self.broadcast_answer_token(run_id, "", true);
             }
-            if response.tool_calls.len() > 1 {
-                self.emit_thinking(
-                    run_id,
-                    "plan",
-                    "plan",
-                    "Executing first tool call only (one tool per turn); discarding unverified follow-up calls.",
-                );
-            }
-            let mut call = response
-                .tool_calls
-                .into_iter()
-                .next()
-                .expect("at least one tool call");
-            if !native
-                .tools
-                .iter()
-                .any(|tool| tool.function.name == call.name)
-            {
-                return Ok(NativeLoopTurn::Stop(format!(
-                    "The requested tool '{}' was not in the allowed catalogue.",
-                    call.name
-                )));
+            if native.tools.is_empty() {
+                return Ok(NativeLoopTurn::Stop(
+                    native
+                        .wrap_up
+                        .clone()
+                        .unwrap_or_else(|| "No tools are available.".to_owned()),
+                ));
             }
             if call.id.trim().is_empty() {
                 call.id = generate_prefixed_id("tc_", 12);
@@ -2644,8 +2798,525 @@ impl RingRuntime {
             let mut assistant = ChatMessage::new(ChatRole::Assistant, response.content);
             assistant.tool_calls.push(call.clone());
             native.messages.push(assistant);
+            if !native
+                .tools
+                .iter()
+                .any(|tool| tool.function.name == call.name)
+            {
+                let names: Vec<&str> = native
+                    .tools
+                    .iter()
+                    .map(|t| t.function.name.as_str())
+                    .collect();
+                let reason = format!(
+                    "There is no tool '{}'. Available tools: {}.",
+                    call.name,
+                    names.join(", ")
+                );
+                Self::reject_native_call(native, &call.id, &reason);
+                continue;
+            }
+            let key = (call.name.clone(), canonical_json(&call.arguments));
+            if native.previous_call.as_ref() == Some(&key) {
+                Self::reject_native_call(
+                    native,
+                    &call.id,
+                    "You just made this exact call. Use its result above, or try something different.",
+                );
+                continue;
+            }
+            if native.tool_turns >= MAX_LOOP_TOOL_TURNS {
+                Self::reject_native_call(native, &call.id, "Tool step limit reached.");
+                if native.wrap_up.is_none() {
+                    Self::wrap_up_native_loop(native, "The tool step limit is reached.");
+                }
+                continue;
+            }
+            // A small model will happily "convert" a file it never opened. Before the first
+            // file it makes, it must either look at the source or confirm the text is its own.
+            let looked = native
+                .executed_tools
+                .iter()
+                .any(|t| SOURCE_TOOLS.contains(&t.as_str()));
+            if matches!(call.name.as_str(), "make_docx" | "make_xlsx" | "make_pptx")
+                && !looked
+                && !native.asked_source
+            {
+                native.asked_source = true;
+                let mut close = String::new();
+                if native
+                    .tools
+                    .iter()
+                    .any(|t| t.function.name == "search_files")
+                {
+                    let found = self
+                        .with_similar_files(
+                            "search_files",
+                            &json!({}),
+                            &native.task,
+                            json!({ "count": 0 }),
+                            pins,
+                            &mut state.taint,
+                            &call.id,
+                        )
+                        .await;
+                    if let Some(files) = found.get("similar_files") {
+                        close = format!(" Files with a close name: {files}.");
+                    }
+                }
+                let reason = format!(
+                    "Not made yet: you have not opened any file.{close} If this comes from the user's file or data, open it with read_document first; never fill in made-up items. If the user only asked for text such as an email or a story, make no file and write it in your answer. If the user wants a file with your own writing, make the same call again. The request is still: {}",
+                    native.task
+                );
+                Self::answer_native_call(native, &call.id, &reason);
+                continue;
+            }
+            native.tool_turns += 1;
+            native.previous_call = Some(key);
+            native.pending_call_id = Some(call.id.clone());
             return Ok(NativeLoopTurn::Tool(call));
         }
+    }
+
+    /// Figures in `text` that neither the conversation nor any tool result contains.
+    fn unsupported_figures(
+        native: &NativeLoopState,
+        state: &RunState,
+        text: &str,
+    ) -> VerifierReport {
+        let mut evidence = build_run_evidence("", &state.facts, &state.step_outputs);
+        for (i, message) in native.messages.iter().enumerate() {
+            if i < native.opening_len || message.role == ChatRole::Tool {
+                evidence.push('\n');
+                // Tool results are JSON text; an escaped line break must not stick to a number.
+                evidence.push_str(
+                    &message
+                        .content
+                        .replace("\\n", "\n")
+                        .replace("\\r", "\n")
+                        .replace("\\t", " "),
+                );
+            }
+        }
+        check_numerals(text, &evidence)
+    }
+
+    /// Before an answer goes out: one push to try another route after a failure, and one to
+    /// fix figures that came from nowhere.
+    fn second_look(native: &mut NativeLoopState, state: &RunState, text: &str) -> Option<String> {
+        if native.tools.is_empty() || native.tool_turns == 0 {
+            return None;
+        }
+        if let (Some(failure), false) = (&native.last_failure, native.asked_other_route) {
+            native.asked_other_route = true;
+            return Some(format!(
+                "The last step failed: {failure} Do not stop here. Try a different way now, for example search_files with part of the name, or another tool. If nothing else can work, say exactly what is missing."
+            ));
+        }
+        if native.found_nothing && !native.asked_other_route {
+            native.asked_other_route = true;
+            return Some(
+                "Your last search found nothing. Do not ask the user yet. If the result lists similar_files, open the likely one. Otherwise use search_files with one short word from the file's name."
+                    .to_owned(),
+            );
+        }
+        if !native.asked_figures {
+            let report = Self::unsupported_figures(native, state, text);
+            if !report.ok {
+                native.asked_figures = true;
+                let figures: Vec<&str> = report
+                    .unsupported
+                    .iter()
+                    .take(6)
+                    .map(|c| c.text.as_str())
+                    .collect();
+                return Some(format!(
+                    "These figures are not in any result: {}. Get them with calc_table or another tool, or write the answer again without them.",
+                    figures.join(", ")
+                ));
+            }
+        }
+        None
+    }
+
+    /// Drop sentences whose figures nothing supports.
+    fn checked_answer(native: &NativeLoopState, state: &RunState, text: &str) -> String {
+        if text.trim().is_empty() {
+            return "Done.".to_owned();
+        }
+        if native.tool_turns == 0 {
+            return text.to_owned();
+        }
+        let report = Self::unsupported_figures(native, state, text);
+        if report.ok {
+            return text.to_owned();
+        }
+        let kept = replace_unsupported_sentences(text, &report.unsupported)
+            .lines()
+            .map(|line| (line, line.replace(UNVERIFIED_PROSE_FALLBACK, "")))
+            // A line that lost everything but its bullet goes too.
+            .filter(|(line, kept)| line == kept || kept.contains(char::is_alphanumeric))
+            .map(|(_, kept)| kept)
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{}\n\nI left out a figure I could not check.", kept.trim())
+            .trim()
+            .to_owned()
+    }
+
+    /// Unsequenced draft text for the final answer; `reset` clears an earlier draft.
+    fn broadcast_answer_token(&self, run_id: &str, delta: &str, reset: bool) {
+        self.broadcast(
+            run_id,
+            RingEvent {
+                seq: 0,
+                ts: now_utc_rfc3339(),
+                run_id: run_id.to_owned(),
+                event: "token".into(),
+                data: json!({
+                    "run_id": run_id,
+                    "delta": delta,
+                    "step_id": "answer",
+                    "draft": true,
+                    "verified": false,
+                    "reset": reset,
+                }),
+            },
+        );
+    }
+
+    /// Start a loop turn. Returns the first tool call, or `None` when the run is already finished.
+    async fn start_native_loop(
+        &self,
+        run_id: &str,
+        req: &StartRun,
+        mut native: NativeLoopState,
+        state: &mut RunState,
+        cancel: &CancelSignal,
+        started_at: Instant,
+    ) -> RingResult<Option<(ToolCall, NativeLoopState)>> {
+        // No plan exists yet; the folders the user named are the only pins.
+        let pins = PlanPins {
+            source_root: extract_prompt_source_roots(&req.prompt, &self.roots.available_names()),
+            ..PlanPins::default()
+        };
+        let (status, text, remaining) = match self
+            .native_loop_turn(run_id, &mut native, state, &pins, cancel)
+            .await?
+        {
+            NativeLoopTurn::Tool(call) => return Ok(Some((call, native))),
+            NativeLoopTurn::Prose(text) => {
+                self.finish_native_loop_prose(run_id, req, &text, &native, state, None, started_at)
+                    .await?;
+                return Ok(None);
+            }
+            NativeLoopTurn::Stop(message) => (DoneStatus::Partial, message.clone(), vec![message]),
+            NativeLoopTurn::Cancelled => (
+                DoneStatus::Cancelled,
+                "Run cancelled.".to_owned(),
+                Vec::new(),
+            ),
+        };
+        self.finish_done_with_bot(
+            run_id,
+            req,
+            status,
+            &text,
+            remaining,
+            state,
+            None,
+            started_at,
+            Some(&native.bot_id),
+        )
+        .await?;
+        Ok(None)
+    }
+
+    /// Tools a coworker chooses from. The list depends only on the coworker, never on the
+    /// wording of the prompt, so the model decides and the prompt cache stays warm.
+    fn agent_turn_tools(&self, bot_id: &str) -> Vec<ToolDefinition> {
+        let own = self
+            .personas
+            .iter()
+            .find(|p| p.id == bot_id)
+            .map(|p| p.ring_tools.as_slice())
+            .unwrap_or_default();
+        let extra = if bot_id == "lead" {
+            LEAD_EXTRA_TOOLS
+        } else {
+            &[]
+        };
+        let mut names: Vec<String> = Vec::new();
+        let everyday = AGENT_CORE_TOOLS
+            .iter()
+            .chain(extra)
+            .map(|t| (*t).to_owned());
+        for name in everyday.chain(own.iter().cloned()) {
+            if !self.tool_is_available(&name) {
+                continue;
+            }
+            if names.len() < AGENT_MAX_TOOLS && find_tool(&name).is_some() && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        // The lead hands work out. A coworker the user picked does the work itself.
+        let others = if bot_id == "lead" {
+            self.other_coworkers(bot_id)
+        } else {
+            Vec::new()
+        };
+        if !others.is_empty() {
+            names.push("ask_agent".to_owned());
+        }
+        self.loop_tools_for(&names, others)
+    }
+
+    /// Company tools only exist while the vault is switched on.
+    fn tool_is_available(&self, name: &str) -> bool {
+        !VAULT_TOOLS.contains(&name)
+            || self
+                .tool_deps
+                .as_ref()
+                .and_then(|d| d.company_vault.as_ref())
+                .is_some_and(|v| v.is_available())
+    }
+
+    fn other_coworkers(&self, bot_id: &str) -> Vec<String> {
+        eligible_delegation_bots(&self.personas)
+            .into_iter()
+            .filter(|id| id != bot_id)
+            .collect()
+    }
+
+    fn loop_tools_for(&self, names: &[String], allowed_bots: Vec<String>) -> Vec<ToolDefinition> {
+        let ctx = SchemaCtx {
+            allowed_bots,
+            ..SchemaCtx::new()
+        };
+        names
+            .iter()
+            .filter_map(|name| {
+                let spec = find_tool(name)?;
+                let mut schema = (spec.schema)(&ctx);
+                sanitize_native_loop_schema(&mut schema);
+                Some(ToolDefinition::function(
+                    spec.name,
+                    crate::ring::llmcalls::tool_description(spec.name),
+                    schema,
+                ))
+            })
+            .collect()
+    }
+
+    /// Load the model and its standing instructions before the first message, which would
+    /// otherwise wait for both.
+    pub async fn prewarm(&self) {
+        let native = self.build_agent_turn("lead", "hi", "", None, &RunState::default());
+        let llm = self
+            .llm
+            .as_background_llm()
+            .unwrap_or_else(|| Arc::clone(&self.llm));
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+        let options = CompletionOptions {
+            max_tokens: Some(1),
+            temperature: Some(0.0),
+            tools: native.tools,
+            ..CompletionOptions::default()
+        };
+        if let Err(error) = llm
+            .stream_completion(ModelRole::Reasoning, native.messages, options, delta_tx)
+            .await
+        {
+            tracing::warn!(%error, "model prewarm failed; the first message will load it");
+        }
+    }
+
+    /// One coworker working on one user message, with the real conversation before it.
+    fn build_agent_turn(
+        &self,
+        bot_id: &str,
+        task: &str,
+        memory: &str,
+        thread: Option<&HydratedThreadContext>,
+        state: &RunState,
+    ) -> NativeLoopState {
+        let mut context = format!("Now: {}\n", Local::now().format("%A %Y-%m-%d %H:%M"));
+        if !memory.trim().is_empty() {
+            context.push_str(&format!("Memory:\n{}\n", memory.trim()));
+        }
+        if let Some(thread) = thread {
+            context.push_str(&thread.background);
+        }
+        if !state.user_attachments.is_empty() {
+            context.push_str(&format!(
+                "Files the user attached: {}\n",
+                state.user_attachments.join(", ")
+            ));
+        }
+        let mut native = self.build_native_loop_state(
+            bot_id,
+            &context,
+            &state.handles,
+            task,
+            self.agent_turn_tools(bot_id),
+            None,
+        );
+        let coworkers: Vec<String> = self
+            .other_coworkers(bot_id)
+            .iter()
+            .filter(|_| bot_id == "lead")
+            .filter_map(|id| self.personas.iter().find(|p| &p.id == id))
+            .map(|p| format!("- {} ({}): {}", p.id, p.name, p.description))
+            .collect();
+        if !coworkers.is_empty() {
+            native.messages[0].content.push_str(&format!(
+                "\n<coworkers>\nUse ask_agent only when another coworker is clearly better for a part of the job.\n{}\n</coworkers>",
+                coworkers.join("\n")
+            ));
+        }
+        let mut history: Vec<ChatMessage> = Vec::new();
+        if let Some(thread) = thread {
+            for (i, (user, answer)) in thread.turns.iter().enumerate() {
+                history.push(ChatMessage::new(ChatRole::User, user.clone()));
+                if i + 1 == thread.turns.len() {
+                    let skip = thread.last_calls.len().saturating_sub(3);
+                    for call in thread.last_calls.iter().skip(skip) {
+                        let mut made = ChatMessage::new(ChatRole::Assistant, String::new());
+                        made.tool_calls.push(call.clone());
+                        history.push(made);
+                        history.push(ChatMessage {
+                            role: ChatRole::Tool,
+                            content:
+                                json!({ "ok": true, "note": "used in the answer that follows" })
+                                    .to_string(),
+                            tool_call_id: Some(call.id.clone()),
+                            tool_calls: Vec::new(),
+                            images: Vec::new(),
+                        });
+                    }
+                }
+                history.push(ChatMessage::new(ChatRole::Assistant, answer.clone()));
+            }
+        }
+        native.messages.splice(1..1, history);
+        native.opening_len = native.messages.len();
+        native
+    }
+
+    /// A search that found nothing is where small models give up. People say "my meeting
+    /// notes"; the file is `meeting_notes.md`. Add the files that share a word.
+    #[allow(clippy::too_many_arguments)]
+    async fn with_similar_files(
+        &self,
+        tool: &str,
+        args: &Value,
+        task: &str,
+        mut value: Value,
+        pins: &PlanPins,
+        taint: &mut Vec<Taint>,
+        step_id: &str,
+    ) -> Value {
+        let empty = value.get("count").and_then(Value::as_u64) == Some(0);
+        if !empty || !matches!(tool, "search_files" | "kb_search") {
+            return value;
+        }
+        let asked: String = ["name_contains", "name_glob", "content_query", "query"]
+            .iter()
+            .filter_map(|key| args.get(*key).and_then(Value::as_str))
+            .chain(std::iter::once(task))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        const COMMON: &[&str] = &[
+            "the",
+            "and",
+            "for",
+            "with",
+            "from",
+            "into",
+            "that",
+            "this",
+            "what",
+            "which",
+            "where",
+            "about",
+            "have",
+            "should",
+            "could",
+            "would",
+            "please",
+            "find",
+            "file",
+            "files",
+            "folder",
+            "document",
+            "documents",
+            "downloads",
+            "desktop",
+            "word",
+            "did",
+            "decide",
+        ];
+        let mut words: Vec<&str> = Vec::new();
+        for word in asked.split(|c: char| !c.is_alphanumeric()) {
+            if word.chars().count() >= 3
+                && words.len() < 8
+                && !COMMON.contains(&word)
+                && !words.contains(&word)
+            {
+                words.push(word);
+            }
+        }
+        let mut hits: BTreeMap<String, usize> = BTreeMap::new();
+        for root in self.roots.available_names() {
+            for word in &words {
+                let query = serde_json::from_value(json!({
+                    "root": format!("{root}:/"),
+                    "name_contains": word,
+                    "limit": 20,
+                }));
+                let Ok(query) = query else { continue };
+                let Ok(found) = self.host.search(&query).await else {
+                    continue;
+                };
+                for file in found.files {
+                    let allowed = pins.source_root.is_empty()
+                        || pins
+                            .source_root
+                            .iter()
+                            .any(|p| vpath_matches_pin(&file.path, p));
+                    if allowed && !file.is_dir {
+                        *hits.entry(file.path.to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = hits.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(6);
+        if let Some(object) = value.as_object_mut() {
+            if ranked.is_empty() {
+                object.insert(
+                    "hint".to_owned(),
+                    json!("Nothing matched. Try one shorter word, another folder, or list_dir."),
+                );
+            } else {
+                taint.push(Taint {
+                    level: TaintLevel::Names,
+                    source: TaintSource::File,
+                    source_ref: "similar_files".to_owned(),
+                    step_id: step_id.to_owned(),
+                });
+                let paths: Vec<String> = ranked.into_iter().map(|(path, _)| path).collect();
+                object.insert("similar_files".to_owned(), json!(paths));
+                object.insert(
+                    "hint".to_owned(),
+                    json!("No exact match, but these file names are close. Open the likely one with read_document."),
+                );
+            }
+        }
+        value
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2682,6 +3353,9 @@ impl RingRuntime {
             json!({ "ok": false, "error": message })
         };
         self.emit_persisted(run_id, "tool_result", event)?;
+        native.found_nothing = ok
+            && matches!(tool_name, "search_files" | "kb_search")
+            && output.get("count").and_then(Value::as_u64) == Some(0);
         if ok {
             native.executed_tools.push(tool_name.to_owned());
             if matches!(tool_name, "search_files" | "list_dir") {
@@ -2711,30 +3385,23 @@ impl RingRuntime {
         plan: Option<&Plan>,
         started_at: Instant,
     ) -> RingResult<()> {
-        let mut summary = if text.trim().is_empty() {
-            "Done.".to_owned()
-        } else {
-            text.to_owned()
-        };
-        let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
-        if Self::should_verify_numerals(
-            !state.facts.is_empty(),
-            !state.step_outputs.is_empty(),
-            false,
-        ) {
-            let report = check_numerals(&summary, &evidence);
-            if !report.ok {
-                summary = replace_unsupported_sentences(&summary, &report.unsupported);
-            }
-        }
-        let (status, remaining) = if let Some(failure) = native.last_failure.as_ref() {
-            let remaining = vec![failure.clone()];
-            (DoneStatus::Partial, remaining)
-        } else {
-            (DoneStatus::Completed, Vec::new())
-        };
-        self.finish_done(
-            run_id, req, status, &summary, remaining, state, plan, started_at,
+        let summary = Self::checked_answer(native, state, text);
+        let (status, remaining) =
+            if let Some(reason) = native.last_failure.as_ref().or(native.wrap_up.as_ref()) {
+                (DoneStatus::Partial, vec![reason.clone()])
+            } else {
+                (DoneStatus::Completed, Vec::new())
+            };
+        self.finish_done_with_bot(
+            run_id,
+            req,
+            status,
+            &summary,
+            remaining,
+            state,
+            plan,
+            started_at,
+            Some(&native.bot_id),
         )
         .await
     }
@@ -2873,13 +3540,19 @@ impl RingRuntime {
                     }
                 }
             });
+            let agent_loop = self.config.executor == RingExecutorMode::Loop;
+            // Only a short command ("stop the run") controls runs. In a longer sentence the
+            // words "tasks" or "jobs" are the user's own work.
+            let long_prompt = agent_loop && req.prompt.split_whitespace().count() > 6;
             let meta_control = match &route_decision {
+                _ if long_prompt || !at_mentions.is_empty() => None,
                 Route::Refusal(_) => None,
                 Route::Chat => detect_meta_control_intent(&req.prompt),
                 Route::Planner(c) if c.is_empty() => detect_meta_control_intent(&req.prompt),
                 Route::Planner(_) | Route::Recipe(_) => None,
             };
-            if meta_control.is_none()
+            if !agent_loop
+                && meta_control.is_none()
                 && !matches!(route_decision, Route::Refusal(_))
                 && prompt_targets_fresh_thread_doc(&req.prompt, &thread_ctx.docs)
             {
@@ -3148,15 +3821,18 @@ impl RingRuntime {
                             .collect();
 
                         if self.config.executor == RingExecutorMode::Loop {
-                            let active_bot = self.infer_active_bot_id(&req.prompt, &candidates);
-                            let (mut mem_section, _) = self.load_prompt_memory(
-                                &req.user_id,
-                                Some(&active_bot),
-                                &req.prompt,
-                            )?;
-                            if let Some(ref tnote) = thread_ctx_note {
-                                mem_section.push_str(tnote);
-                            }
+                            let (active_bot, task) = match at_mentions.as_slice() {
+                                [(bot, task)] if !task.trim().is_empty() => {
+                                    (bot.clone(), task.clone())
+                                }
+                                _ => (
+                                    self.infer_active_bot_id(&req.prompt, &candidates),
+                                    req.prompt.clone(),
+                                ),
+                            };
+                            let (mem_section, _) =
+                                self.load_prompt_memory(&req.user_id, Some(&active_bot), &task)?;
+                            add_thread_doc_taint(&thread_ctx, &mut state);
                             let loop_catalogue = loop_tool_catalogue(
                                 &req.prompt,
                                 &candidates,
@@ -3164,64 +3840,47 @@ impl RingRuntime {
                                 &extra_fams,
                                 has_delegation_bots,
                             );
-                            let tools = native_loop_tool_definitions(
-                                &loop_catalogue,
-                                &candidates,
-                                &routing_recipes,
-                            );
-                            let mut native = self.build_native_loop_state(
+                            let mut native = self.build_agent_turn(
                                 &active_bot,
+                                &task,
                                 &mem_section,
-                                &state.handles,
-                                &req.prompt,
-                                tools,
-                                None,
+                                Some(&thread_ctx),
+                                &state,
                             );
+                            // The usual tools plus any special ones this request points to.
+                            if active_bot == "lead" {
+                                let extra: Vec<String> = loop_catalogue
+                                    .into_iter()
+                                    .filter(|name| {
+                                        self.tool_is_available(name)
+                                            && !native
+                                                .tools
+                                                .iter()
+                                                .any(|t| &t.function.name == name)
+                                    })
+                                    .collect();
+                                native.tools.extend(self.loop_tools_for(&extra, Vec::new()));
+                            }
                             self.emit_thinking(
                                 run_id,
                                 "plan",
                                 "plan",
                                 "Starting native tool loop.",
                             );
-                            match self
-                                .native_loop_turn(run_id, &mut native, &mut state)
+                            let Some((call, native)) = self
+                                .start_native_loop(
+                                    run_id, req, native, &mut state, cancel, started_at,
+                                )
                                 .await?
-                            {
-                                NativeLoopTurn::Tool(call) => {
-                                    native.tool_turns = 1;
-                                    native.previous_call =
-                                        Some((call.name.clone(), canonical_json(&call.arguments)));
-                                    native.pending_call_id = Some(call.id.clone());
-                                    plan_entries.push(PlanEntry {
-                                        use_tool: call.name.clone(),
-                                        intent: format!("Use {} for the user's request", call.name),
-                                    });
-                                    native_first_call = Some(call);
-                                    native_loop = Some(native);
-                                }
-                                NativeLoopTurn::Prose(text) => {
-                                    return self
-                                        .finish_native_loop_prose(
-                                            run_id, req, &text, &native, &state, None, started_at,
-                                        )
-                                        .await;
-                                }
-                                NativeLoopTurn::Stop(message) => {
-                                    state.remaining.push(message.clone());
-                                    return self
-                                        .finish_done(
-                                            run_id,
-                                            req,
-                                            DoneStatus::Partial,
-                                            &message,
-                                            state.remaining.clone(),
-                                            &state,
-                                            None,
-                                            started_at,
-                                        )
-                                        .await;
-                                }
-                            }
+                            else {
+                                return Ok(());
+                            };
+                            plan_entries.push(PlanEntry {
+                                use_tool: call.name.clone(),
+                                intent: format!("Use {} for the user's request", call.name),
+                            });
+                            native_first_call = Some(call);
+                            native_loop = Some(native);
                         } else {
                             self.emit_thinking(
                                 run_id,
@@ -3307,8 +3966,73 @@ impl RingRuntime {
                         });
                         }
                     }
+                    Route::Chat if agent_loop && at_mentions.len() < 2 => {
+                        let (bot_id, task) = at_mentions
+                            .first()
+                            .cloned()
+                            .or_else(|| match_explicit_delegation(&req.prompt, &self.personas))
+                            .unwrap_or_else(|| {
+                                let bot = Self::resolve_chat_bot_id(
+                                    &self.personas,
+                                    req.bot_id.as_deref(),
+                                    &req.prompt,
+                                );
+                                (bot, req.prompt.clone())
+                            });
+                        let task = if task.trim().is_empty() {
+                            req.prompt.clone()
+                        } else {
+                            task
+                        };
+                        plan_source = PlanSource::Planner;
+                        routed_kind = "chat";
+                        self.store.update_run_route(run_id, routed_kind, None)?;
+                        self.record_audit(
+                            run_id,
+                            &req.user_id,
+                            &req.client,
+                            "ring_route",
+                            json!({ "route": routed_kind, "recipes": [], "bot_id": bot_id }),
+                        )?;
+                        self.emit_persisted(
+                            run_id,
+                            "route",
+                            json!({
+                                "run_id": run_id,
+                                "kind": routed_kind,
+                                "recipes": [],
+                                "family": "chat",
+                                "bot_id": bot_id,
+                            }),
+                        )?;
+                        let fresh_start = is_greeting_or_identity_reset(&req.prompt);
+                        if !fresh_start {
+                            add_thread_doc_taint(&thread_ctx, &mut state);
+                        }
+                        let (memory, _) =
+                            self.load_prompt_memory(&req.user_id, Some(&bot_id), &task)?;
+                        let native = self.build_agent_turn(
+                            &bot_id,
+                            &task,
+                            &memory,
+                            (!fresh_start).then_some(&thread_ctx),
+                            &state,
+                        );
+                        let Some((call, native)) = self
+                            .start_native_loop(run_id, req, native, &mut state, cancel, started_at)
+                            .await?
+                        else {
+                            return Ok(());
+                        };
+                        plan_entries.push(PlanEntry {
+                            use_tool: call.name.clone(),
+                            intent: format!("Use {} for the user's request", call.name),
+                        });
+                        native_first_call = Some(call);
+                        native_loop = Some(native);
+                    }
                     Route::Chat => {
-                        if !at_mentions.is_empty()
+                        if at_mentions.len() == 1
                             && !Self::prompt_calls_for_specialist_tools(
                                 at_mentions[0].1.trim(),
                             )
@@ -3819,7 +4543,10 @@ impl RingRuntime {
                     .ok_or_else(|| RingError::internal("native loop plan lost its first tool"))?;
                 step.args = call.arguments;
                 step.fill.clear();
-                step.title = format!("{} tool call", step.tool);
+                step.title = tool_step_title(&step.tool, &step.args);
+                if let Some(native) = native_loop.as_ref() {
+                    step.agent = native.bot_id.clone();
+                }
             }
             for src_pin in expanded.extra_pins.source_root {
                 if !extra_pins.source_root.iter().any(|p| p == &src_pin) {
@@ -4025,12 +4752,19 @@ impl RingRuntime {
                 self.claim_next_pending_or_start_instance(run_id, &mut plan, &mut state)?
             else {
                 if let Some(native) = native_loop.as_mut() {
-                    match self.native_loop_turn(run_id, native, &mut state).await? {
+                    match self
+                        .native_loop_turn(run_id, native, &mut state, &plan.pins, cancel)
+                        .await?
+                    {
+                        NativeLoopTurn::Cancelled => continue,
                         NativeLoopTurn::Prose(text) => {
                             if let Some(nudge) = needs_locator_read_nudge(&req.prompt, native) {
                                 native.locator_nudge_used = true;
                                 native.messages.push(ChatMessage::new(ChatRole::Assistant, text));
-                                native.messages.push(ChatMessage::new(ChatRole::User, nudge));
+                                native.messages.push(ChatMessage::new(
+                                    ChatRole::User,
+                                    format!("{nudge}\nThe request is still: {}", native.task),
+                                ));
                                 continue;
                             }
                             return self
@@ -4061,44 +4795,6 @@ impl RingRuntime {
                                 .await;
                         }
                         NativeLoopTurn::Tool(call) => {
-                            let call_key = (call.name.clone(), canonical_json(&call.arguments));
-                            if native.tool_turns >= MAX_LOOP_TOOL_TURNS {
-                                let message = format!(
-                                    "Tool step limit reached ({MAX_LOOP_TOOL_TURNS}); the next call was refused."
-                                );
-                                state.remaining.push(message.clone());
-                                return self
-                                    .finish_done(
-                                        run_id,
-                                        req,
-                                        DoneStatus::Partial,
-                                        &message,
-                                        state.remaining.clone(),
-                                        &state,
-                                        Some(&plan),
-                                        started_at,
-                                    )
-                                    .await;
-                            }
-                            if native.previous_call.as_ref() == Some(&call_key) {
-                                let message = format!(
-                                    "Repeated identical tool call '{}' was refused.",
-                                    call.name
-                                );
-                                state.remaining.push(message.clone());
-                                return self
-                                    .finish_done(
-                                        run_id,
-                                        req,
-                                        DoneStatus::Partial,
-                                        &message,
-                                        state.remaining.clone(),
-                                        &state,
-                                        Some(&plan),
-                                        started_at,
-                                    )
-                                    .await;
-                            }
                             let available_roots = self.roots.available_names();
                             let planned_before_taint = !state
                                 .taint
@@ -4123,7 +4819,7 @@ impl RingRuntime {
                             })?;
                             step.args = call.arguments;
                             step.fill.clear();
-                            step.title = format!("{} tool call", step.tool);
+                            step.title = tool_step_title(&step.tool, &step.args);
                             for root in expanded.extra_pins.source_root {
                                 if !plan.pins.source_root.contains(&root) {
                                     plan.pins.source_root.push(root.clone());
@@ -4134,10 +4830,8 @@ impl RingRuntime {
                             }
                             state.instances.extend(expanded.instances);
                             state.step_meta.extend(expanded.step_meta);
+                            step.agent = native.bot_id.clone();
                             plan.steps.push(step);
-                            native.tool_turns += 1;
-                            native.previous_call = Some(call_key);
-                            native.pending_call_id = Some(call.id);
                             self.sync_to_live_plan(run_id, &mut plan, &mut state);
                             self.emit_checkpoint(
                                 run_id,
@@ -4927,6 +5621,8 @@ impl RingRuntime {
                         )?;
                         if let Some(native) = native_loop.as_mut() {
                             native.last_failure = Some(err_msg.to_owned());
+                            // A refusal is final: never nudge the model to get there another way.
+                            native.asked_other_route = true;
                             self.emit_native_tool_result(
                                 run_id,
                                 native,
@@ -4934,7 +5630,7 @@ impl RingRuntime {
                                 &tool_name,
                                 false,
                                 Value::Null,
-                                Some(err_msg),
+                                Some(&format!("{err_msg}. This was refused. Do not try to do it another way; say it was not done.")),
                             )?;
                             self.sync_to_live_plan(run_id, &mut plan, &mut state);
                             self.emit_checkpoint(
@@ -5207,6 +5903,7 @@ impl RingRuntime {
                             e.code,
                         );
                         if e.code == "pin_violation" || e.code == "policy_denied" {
+                            native.asked_other_route = true;
                             self.record_audit(
                                 run_id,
                                 &req.user_id,
@@ -5263,23 +5960,10 @@ impl RingRuntime {
                         self.sync_to_live_plan(run_id, &mut plan, &mut state);
                         self.emit_checkpoint(run_id, RunStatus::Running, &plan, &state, &step_id)?;
                         if stop_repeat {
-                            let abort_msg = format!(
-                                "Stopped after repeated '{}' failure ({}): {feedback}",
-                                tool_name, e.code
+                            Self::wrap_up_native_loop(
+                                native,
+                                &format!("The same step failed three times ({feedback})."),
                             );
-                            state.remaining.push(abort_msg.clone());
-                            return self
-                                .finish_done(
-                                    run_id,
-                                    req,
-                                    DoneStatus::Partial,
-                                    &abort_msg,
-                                    state.remaining.clone(),
-                                    &state,
-                                    Some(&plan),
-                                    started_at,
-                                )
-                                .await;
                         }
                         continue;
                     }
@@ -5577,14 +6261,19 @@ impl RingRuntime {
                         native.last_failure = None;
                         native.last_error_key = None;
                         native.last_error_repeats = 0;
+                        let shown = self
+                            .with_similar_files(
+                                &tool_name,
+                                &plan.steps[step_idx].args,
+                                &native.task,
+                                value.clone(),
+                                &plan.pins,
+                                &mut state.taint,
+                                &step_id,
+                            )
+                            .await;
                         self.emit_native_tool_result(
-                            run_id,
-                            native,
-                            &step_id,
-                            &tool_name,
-                            true,
-                            value.clone(),
-                            None,
+                            run_id, native, &step_id, &tool_name, true, shown, None,
                         )?;
                     }
                     if let Some(ref dlg_id) = frame_delegation {
@@ -8465,7 +9154,6 @@ impl RingRuntime {
         tools: Vec<sovereign_llm::ToolDefinition>,
         fallback_note: Option<&str>,
     ) -> NativeLoopState {
-        const NATIVE_LOOP_RULES: &str = "Use the supplied Ring tools only when you still need data or an action (at most one tool call per turn; never repeat an identical call whose output you already have). Once tool results answer the user's request, stop calling tools and reply directly in plain prose using only observed results. The executor enforces validation and approval.";
         let fallback_persona = RingBotPersona {
             id: active_bot.to_owned(),
             name: if active_bot == "lead" {
@@ -8530,6 +9218,16 @@ impl RingRuntime {
             locator_nudge_used: false,
             executed_tools: Vec::new(),
             last_locator_file: None,
+            bot_id: active_bot.to_owned(),
+            stream: true,
+            corrections: 0,
+            wrap_up: None,
+            opening_len: 0,
+            asked_other_route: false,
+            asked_figures: false,
+            asked_source: false,
+            found_nothing: false,
+            task: prompt.to_owned(),
         }
     }
 
@@ -9278,7 +9976,10 @@ impl RingRuntime {
         if let Some(tid) = thread_id {
             if tokio::runtime::Handle::try_current().is_ok() {
                 let store = Arc::clone(&self.store);
-                let llm = Arc::clone(&self.llm);
+                let llm = self
+                    .llm
+                    .as_background_llm()
+                    .unwrap_or_else(|| Arc::clone(&self.llm));
                 let user_id = req.user_id.clone();
                 let run_id_own = run_id.to_owned();
                 let prompt_own = req.prompt.clone();
@@ -9807,8 +10508,24 @@ impl RingRuntime {
                     &format!("Planning sub-agent task for {bot_id}: {task}"),
                     child_budget.spent(),
                 );
+                let mut child_native = (self.config.executor == RingExecutorMode::Loop).then(|| {
+                    let mut native = self.build_agent_turn(
+                        bot_id,
+                        task,
+                        &inputs_summary,
+                        None,
+                        parent_state,
+                    );
+                    native.tools = self.loop_tools_for(&catalogue, Vec::new());
+                    // A helper only does its own part, and its text is a report, not the answer.
+                    native.stream = false;
+                    native
+                });
+                let mut child_answer: Option<String> = None;
                 let run_llm = self.llm_for_run(run_id);
-                let plan_entries = match plan_child_with_budget(
+                let mut plan_entries: std::collections::VecDeque<PlanEntry> = if child_native.is_some() {
+                    Default::default()
+                } else { match plan_child_with_budget(
                     run_llm.as_ref(),
                     &persona,
                     task,
@@ -9820,13 +10537,13 @@ impl RingRuntime {
                 )
                 .await
                 {
-                    Ok((entries, _)) => entries,
+                    Ok((entries, _)) => entries.into(),
                     Err(e) if e.code == "delegation_budget" => {
                         budget_hit = true;
-                        Vec::new()
+                        Default::default()
                     }
                     Err(e) => return Err(e),
-                };
+                } };
 
                 let mut done_summaries: Vec<String> = Vec::new();
                 let mut step_outputs_summary = String::new();
@@ -9840,7 +10557,51 @@ impl RingRuntime {
                 }
 
                 if !budget_hit {
-                    for (idx, entry) in plan_entries.iter().enumerate() {
+                    for idx in 0usize.. {
+                        let mut native_args: Option<Value> = None;
+                        let entry = if let Some(native) = child_native.as_mut() {
+                            let before = parent_state.completion_tokens;
+                            let turn =
+                                self.native_loop_turn(run_id, native, parent_state, parent_pins, cancel)
+                                    .await?;
+                            let used = parent_state.completion_tokens.saturating_sub(before);
+                            child_budget.charge_with_usage(
+                                0,
+                                "",
+                                Some(sovereign_llm::TokenUsage {
+                                    prompt_tokens: 0,
+                                    completion_tokens: used as u32,
+                                }),
+                            );
+                            match turn {
+                                NativeLoopTurn::Tool(call) => {
+                                    let intent = tool_step_title(&call.name, &call.arguments);
+                                    native_args = Some(call.arguments);
+                                    PlanEntry {
+                                        intent,
+                                        use_tool: call.name,
+                                    }
+                                }
+                                NativeLoopTurn::Prose(text) => {
+                                    child_answer = Some(Self::checked_answer(native, parent_state, &text));
+                                    break;
+                                }
+                                NativeLoopTurn::Stop(message) => {
+                                    child_remaining.push(message);
+                                    break;
+                                }
+                                NativeLoopTurn::Cancelled => {
+                                    return Err(RingError::new(
+                                        "cancelled",
+                                        "run cancelled during delegation",
+                                    ));
+                                }
+                            }
+                        } else if let Some(entry) = plan_entries.pop_front() {
+                            entry
+                        } else {
+                            break;
+                        };
                         if cancel.is_cancelled() {
                             return Err(RingError::new(
                                 "cancelled",
@@ -9963,7 +10724,7 @@ impl RingRuntime {
                             artifacts: parent_state.run_artifacts.clone(),
                             ..Default::default()
                         };
-                        let mut filled_args = match fill_args_with_budget(
+                        let mut filled_args = if let Some(args) = native_args { args } else { match fill_args_with_budget(
                             run_llm.as_ref(),
                             &synth_step,
                             &child_schema_ctx,
@@ -10017,7 +10778,7 @@ impl RingRuntime {
                                 break;
                             }
                             Err(e) => return Err(e),
-                        };
+                        } };
 
                         self.emit_agent_thought(
                             run_id,
@@ -10029,8 +10790,17 @@ impl RingRuntime {
                             &format!("{}: {}", entry.use_tool, entry.intent),
                             child_budget.spent(),
                         );
-                        let call_id =
-                            format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        let call_id = child_native
+                            .as_ref()
+                            .and_then(|n| n.pending_call_id.clone())
+                            .unwrap_or_else(|| {
+                                format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+                            });
+                        let event_args = if child_native.is_some() {
+                            mask_tool_argument_leaves(&filled_args)
+                        } else {
+                            redact_and_cap_value(&filled_args, 256)
+                        };
                         self.emit_persisted(
                             run_id,
                             "tool_call",
@@ -10038,11 +10808,12 @@ impl RingRuntime {
                                 "run_id": run_id,
                                 "id": call_id,
                                 "name": entry.use_tool,
-                                "arguments": redact_and_cap_value(&filled_args, 256),
+                                "arguments": event_args,
                                 "step_id": c_step_id,
                             }),
                         )?;
 
+                        let call_args = filled_args.clone();
                         let step_timer = Instant::now();
                         let step_res = if entry.use_tool == "ask_agent" {
                             self.execute_ask_agent_tool(
@@ -10061,7 +10832,7 @@ impl RingRuntime {
                         } else {
                             let child_evidence =
                                 build_run_evidence(task, &child_facts, &parent_state.step_outputs);
-                            if entry.use_tool == "make_docx" {
+                            if entry.use_tool == "make_docx" && child_native.is_none() {
                                 let run_llm = self.llm_for_run(run_id);
                                 let verif = verify_or_retry_make_docx_args(
                                     run_llm.as_ref(),
@@ -10141,6 +10912,26 @@ impl RingRuntime {
                         match step_res {
                             Ok(PreviewOutcome::Result { value, taint_added }) => {
                                 child_taint.extend(taint_added.clone());
+                                if let Some(native) = child_native.as_mut() {
+                                    native.last_failure = None;
+                                    native.last_error_key = None;
+                                    native.last_error_repeats = 0;
+                                    let shown = self
+                                        .with_similar_files(
+                                            &entry.use_tool,
+                                            &call_args,
+                                            &native.task,
+                                            value.clone(),
+                                            parent_pins,
+                                            &mut child_taint,
+                                            &c_step_id,
+                                        )
+                                        .await;
+                                    self.emit_native_tool_result(
+                                        run_id, native, &c_step_id, &entry.use_tool, true, shown,
+                                        None,
+                                    )?;
+                                }
                                 extract_facts_from_child_tool_result(
                                     &entry.use_tool,
                                     idx,
@@ -10292,6 +11083,32 @@ impl RingRuntime {
                                         "error": { "code": e.code, "message": e.message },
                                     }),
                                 )?;
+                                if let Some(native) = child_native.as_mut() {
+                                    let feedback = native_loop_error_feedback(
+                                        &entry.use_tool, &call_args, e.code, &e.message,
+                                    );
+                                    let give_up = record_native_error_repeat(
+                                        &mut native.last_error_key,
+                                        &mut native.last_error_repeats,
+                                        &entry.use_tool,
+                                        e.code,
+                                    );
+                                    native.last_failure = Some(feedback.clone());
+                                    if matches!(e.code, "pin_violation" | "policy_denied") {
+                                        native.asked_other_route = true;
+                                    }
+                                    self.emit_native_tool_result(
+                                        run_id, native, &c_step_id, &entry.use_tool, false,
+                                        Value::Null, Some(&feedback),
+                                    )?;
+                                    if give_up {
+                                        Self::wrap_up_native_loop(
+                                            native,
+                                            &format!("The same step failed three times ({feedback})."),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 return Err(e);
                             }
                         }
@@ -10325,7 +11142,27 @@ impl RingRuntime {
                     })
                 } else {
                     let run_llm = self.llm_for_run(run_id);
-                    match call_child_report_with_budget(
+                    let direct = child_native.as_ref().map(|native| {
+                        let failure = native.last_failure.clone().or_else(|| native.wrap_up.clone());
+                        child_remaining.extend(failure);
+                        let summary = child_answer
+                            .take()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| child_remaining.join(" "));
+                        AgentReport {
+                            ok: child_remaining.is_empty(),
+                            summary,
+                            findings: std::mem::take(&mut child_findings),
+                            tables: Vec::new(),
+                            artifacts: Vec::new(),
+                            remaining: child_remaining.clone(),
+                            facts: BTreeMap::new(),
+                            error: None,
+                        }
+                    });
+                    let reported = if let Some(report) = direct {
+                        Ok((report, 0))
+                    } else { call_child_report_with_budget(
                         run_llm.as_ref(),
                         &persona,
                         task,
@@ -10335,8 +11172,8 @@ impl RingRuntime {
                         &mut parent_state.model_used,
                         Some((&child_budget, 0)),
                     )
-                    .await
-                    {
+                    .await };
+                    match reported {
                         Ok((mut rep, _)) => {
                             rep.tables = child_tables;
                             rep.artifacts = child_artifacts;
@@ -11590,6 +12427,52 @@ impl RingRuntime {
         if !comp.is_empty() {
             lines.push(redact_string_capped(comp, CHECKPOINT_TOTAL_CAP_CHARS));
         }
+        // Unfinished turns stay in the history: "try again" is meaningless without them.
+        let mut turns: Vec<(String, String)> = detail
+            .runs
+            .iter()
+            .rev()
+            .filter(|r| r.run_id != current_run_id)
+            .filter_map(|r| {
+                let answer = redact_string_capped(r.summary.as_deref()?, 1500);
+                let answer = match r.status {
+                    RunStatus::Completed => answer,
+                    RunStatus::Partial | RunStatus::Failed => {
+                        format!("(I could not finish this.) {answer}")
+                    }
+                    RunStatus::Cancelled => "(The user stopped this.)".to_owned(),
+                    _ => return None,
+                };
+                Some((redact_string_capped(&r.prompt, 1200), answer))
+            })
+            .take(LOOP_HISTORY_TURNS)
+            .collect();
+        turns.reverse();
+        let last_calls: Vec<ToolCall> = detail
+            .runs
+            .iter()
+            .rev()
+            .find(|r| r.run_id != current_run_id)
+            .and_then(|r| r.plan_json.as_deref())
+            .and_then(|raw| serde_json::from_str::<Plan>(raw).ok())
+            .map(|plan| plan.steps)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|step| step.status == StepStatus::Done && step.effect == Effect::Read)
+            .filter(|step| step.args.to_string().len() <= 400)
+            .map(|step| ToolCall {
+                id: generate_prefixed_id("tc_", 12),
+                name: step.tool,
+                arguments: redact_value(&step.args).sanitized,
+            })
+            .collect();
+        let mut background = String::new();
+        if !comp.is_empty() && detail.runs.len() > LOOP_HISTORY_TURNS {
+            background = format!(
+                "Earlier in this conversation:\n{}\n",
+                redact_string_capped(comp, CHECKPOINT_TOTAL_CAP_CHARS)
+            );
+        }
         // Keep the last 2 completed exchanges verbatim per PLAN P3.3.
         let prior: Vec<&RunRow> = detail
             .runs
@@ -11642,7 +12525,8 @@ impl RingRuntime {
             let mut docs_block = String::from(
                 "\n<thread_documents>\nAnswer from these thread documents first without searching disk again, unless the file hash changed or the user names a different file.\n",
             );
-            let mut remaining = 24_000usize;
+            // About a third of the 8192-token window; the coworker can re-read the rest.
+            let mut remaining = 9_000usize;
             for doc in &fresh_docs {
                 if remaining == 0 {
                     break;
@@ -11658,6 +12542,7 @@ impl RingRuntime {
                 raw_doc_evidence.push('\n');
             }
             docs_block.push_str("</thread_documents>\n");
+            background.push_str(&docs_block);
             note_parts.push(docs_block);
         }
 
@@ -11665,6 +12550,9 @@ impl RingRuntime {
             note: (!note_parts.is_empty()).then(|| note_parts.join("")),
             docs: fresh_docs,
             raw_doc_evidence,
+            turns,
+            last_calls,
+            background,
         })
     }
 
@@ -12782,6 +13670,12 @@ struct HydratedThreadContext {
     note: Option<String>,
     docs: Vec<ThreadDocRow>,
     raw_doc_evidence: String,
+    /// Recent turns, oldest first, as (user, assistant).
+    turns: Vec<(String, String)>,
+    /// Tool calls that worked in the latest of `turns`, so "again, but for May" can reuse them.
+    last_calls: Vec<ToolCall>,
+    /// Older conversation summary and thread documents, without `turns`.
+    background: String,
 }
 
 fn strip_evidence_fences(raw: &str) -> String {
@@ -12888,6 +13782,61 @@ fn prompt_targets_fresh_thread_doc(prompt: &str, docs: &[ThreadDocRow]) -> bool 
             r"\b(pdf|doc|document|file|spreadsheet|xlsx|excel|sheet|csv|resume|bio|cv|invoice|report|it|this|that|above|more|else|detail|details|who|what|when|where|which|how|why|summarize|summarise|explain|tell)\b",
         )
         .is_ok_and(|re| re.is_match(&lower))
+}
+
+/// Thread documents enter the prompt, so their taint comes with them.
+fn add_thread_doc_taint(thread: &HydratedThreadContext, state: &mut RunState) {
+    for doc in thread.docs.iter().filter(|d| d.tainted) {
+        state.taint.push(Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::File,
+            source_ref: doc.vpath.clone(),
+            step_id: "thread_doc".to_owned(),
+        });
+    }
+}
+
+/// What a step is doing, in words a person can glance at ("Reading sales.csv").
+/// Titles are stored in the event log, where arguments are redacted. They may name a file or
+/// folder, never what was searched for or written.
+fn tool_step_title(tool: &str, args: &Value) -> String {
+    let arg = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    let file = |key: &str| {
+        arg(key)
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (verb, detail) = match tool {
+        "read_document" | "extract_table" => ("Reading", file("file")),
+        "read_note" => ("Reading", file("path")),
+        "calc_table" => ("Calculating from", file("file")),
+        "search_files" => ("Looking for files", String::new()),
+        "list_dir" => ("Looking in", arg("path").trim_end_matches(":/").to_owned()),
+        "kb_search" | "company_search" => ("Searching documents", String::new()),
+        "make_dir" => ("Making folder", file("path")),
+        "make_docx" => ("Writing a Word document", String::new()),
+        "make_xlsx" => ("Making a spreadsheet", String::new()),
+        "make_pptx" => ("Making slides", String::new()),
+        "move_files" => ("Moving files", String::new()),
+        "copy_files" => ("Copying files", String::new()),
+        "rename_files" => ("Renaming files", String::new()),
+        "trash_files" => ("Moving files to the bin", String::new()),
+        "email_draft" => ("Drafting an email", String::new()),
+        "email_search" => ("Searching mail", String::new()),
+        "email_read" => ("Reading an email", String::new()),
+        "memory_save" => ("Saving a note to memory", String::new()),
+        "ask_agent" => ("Asking", arg("bot_id").to_owned()),
+        other => return other.replace('_', " "),
+    };
+    // Model-written arguments can hold anything; keep the line short and redacted.
+    redact_string_capped(format!("{verb} {detail}").trim(), 72)
 }
 
 fn clean_activity_step_label(title: &str, tool: &str) -> String {
@@ -13425,7 +14374,7 @@ mod v2_unit_tests {
     }
 
     #[test]
-    fn wave2_error_feedback_hints_and_single_retry_cap() {
+    fn wave2_error_feedback_hints_and_retry_cap() {
         let fb_root = native_loop_error_feedback(
             "read_document",
             &json!({ "file": "artifact:/abc" }),
@@ -13453,11 +14402,43 @@ mod v2_unit_tests {
 
         let mut last_key = None;
         let mut repeats = 0u8;
-        assert!(!record_native_error_repeat(&mut last_key, &mut repeats, "read_document", "invalid_input"));
-        assert!(record_native_error_repeat(&mut last_key, &mut repeats, "read_document", "invalid_input"));
+        assert!(!record_native_error_repeat(
+            &mut last_key,
+            &mut repeats,
+            "read_document",
+            "invalid_input"
+        ));
+        assert!(!record_native_error_repeat(
+            &mut last_key,
+            &mut repeats,
+            "read_document",
+            "invalid_input"
+        ));
+        assert!(record_native_error_repeat(
+            &mut last_key,
+            &mut repeats,
+            "read_document",
+            "invalid_input"
+        ));
         // Different (tool, code) resets the retry budget cleanly.
-        assert!(!record_native_error_repeat(&mut last_key, &mut repeats, "list_dir", "invalid_input"));
-        assert!(record_native_error_repeat(&mut last_key, &mut repeats, "list_dir", "invalid_input"));
+        assert!(!record_native_error_repeat(
+            &mut last_key,
+            &mut repeats,
+            "list_dir",
+            "invalid_input"
+        ));
+        assert!(!record_native_error_repeat(
+            &mut last_key,
+            &mut repeats,
+            "list_dir",
+            "invalid_input"
+        ));
+        assert!(record_native_error_repeat(
+            &mut last_key,
+            &mut repeats,
+            "list_dir",
+            "invalid_input"
+        ));
     }
 
     #[test]

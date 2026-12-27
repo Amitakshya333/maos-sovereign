@@ -910,7 +910,22 @@ export async function streamRunEvents(
   onEvent: (evt: RingStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<number> {
-  const res = await fetch(`/api/ring/runs/${encodeURIComponent(run_id)}/events?after=${after}`, {
+  return readEventStream(`/api/ring/runs/${encodeURIComponent(run_id)}/events?after=${after}`, after, onEvent, signal);
+}
+
+/** Fires on connect and whenever any of the user's runs starts or ends, whoever started it. */
+export async function streamActivity(onChange: () => void, signal: AbortSignal): Promise<void> {
+  await readEventStream('/api/ring/activity', 0, onChange, signal, onChange);
+}
+
+async function readEventStream(
+  path: string,
+  after: number,
+  onEvent: (evt: RingStreamEvent) => void,
+  signal?: AbortSignal,
+  onOpen?: () => void,
+): Promise<number> {
+  const res = await fetch(path, {
     headers: headers(),
     signal,
   });
@@ -918,6 +933,7 @@ export async function streamRunEvents(
     const errText = await res.text().catch(() => res.statusText);
     throw new RingApiError(res.status, `http_${res.status}`, errText || 'Ring event stream failed');
   }
+  onOpen?.();
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';

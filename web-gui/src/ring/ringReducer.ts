@@ -261,8 +261,11 @@ export function reduceRingEvent(s: RingViewState, evt: RingStreamEvent): RingVie
       if (typeof p.turn_index === 'number') next.turn_index = p.turn_index;
       return next;
     }
-    case 'route':
+    case 'route': {
+      const p = as<{ bot_id?: string }>(evt.data);
+      if (p.bot_id) next.bot_id = p.bot_id;
       return next;
+    }
     case 'plan': {
       const p = as<{ plan: RingPlan }>(evt.data);
       next.plan = p.plan;

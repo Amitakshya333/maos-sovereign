@@ -668,6 +668,8 @@ async fn b1_read_note_acl_cleared_returns_note_restricted_returns_not_found() {
             arguments: json!({"path": "operations/restricted_plan.md"}),
         }]),
         text_reply("Not found."),
+        // The loop asks once for another route; the note stays hidden.
+        text_reply("Not found."),
         // Subcase B — bob reads cleared internal note.
         tool_reply(vec![ToolCall {
             id: "tc_b1_p".into(),

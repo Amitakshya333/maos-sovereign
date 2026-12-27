@@ -103,6 +103,31 @@ export function useRingRun() {
       streamsRef.current.set(key, streamRec);
       let count = 0;
 
+      // Tokens arrive ~50 times a second; drawing the workspace for each one makes typing lag.
+      let pending: RingStreamEvent[] = [];
+      let timer: number | undefined;
+      const flush = () => {
+        window.clearTimeout(timer);
+        timer = undefined;
+        const batch = pending;
+        pending = [];
+        const cur = streamsRef.current.get(key);
+        if (batch.length === 0 || !cur || cur.subToken !== mySub) return;
+        if (activeKeyRef.current === key) {
+          setState((prev) => {
+            const next = batch.reduce(reduceRingEvent, prev);
+            cacheRef.current.set(key, next);
+            updateIndicatorForState(key, next);
+            return next;
+          });
+        } else {
+          const prev = cacheRef.current.get(key) ?? initialRingState();
+          const next = batch.reduce(reduceRingEvent, prev);
+          cacheRef.current.set(key, next);
+          updateIndicatorForState(key, next);
+        }
+      };
+
       const onEvent = (evt: RingStreamEvent) => {
         const cur = streamsRef.current.get(key);
         if (!cur || cur.subToken !== mySub) return;
@@ -111,25 +136,16 @@ export function useRingRun() {
           cur.seenSeq = evt.seq;
         }
         count++;
-        if (activeKeyRef.current === key) {
-          setState((prev) => {
-            const next = reduceRingEvent(prev, evt);
-            cacheRef.current.set(key, next);
-            updateIndicatorForState(key, next);
-            return next;
-          });
-        } else {
-          const prev = cacheRef.current.get(key) ?? initialRingState();
-          const next = reduceRingEvent(prev, evt);
-          cacheRef.current.set(key, next);
-          updateIndicatorForState(key, next);
-        }
+        pending.push(evt);
+        if (evt.name !== 'token') flush();
+        else timer ??= window.setTimeout(flush, 50);
       };
 
       let cursor = after;
       for (let attempt = 0; ; attempt++) {
         try {
           cursor = await streamRunEvents(run_id, cursor, onEvent, ctrl.signal);
+          flush();
           const cur = streamsRef.current.get(key);
           if (ctrl.signal.aborted || !cur || cur.subToken !== mySub) return;
           if (count === 0 && emptyMsg && activeKeyRef.current === key) {

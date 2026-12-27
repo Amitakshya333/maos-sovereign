@@ -1003,6 +1003,10 @@ pub async fn start_embedded_daemon(
 
     if let Some(ref ring) = services.ring {
         ring.startup().await.map_err(|e| e.to_sovereign_error())?;
+        if services.gpu.is_some() {
+            let ring = Arc::clone(ring);
+            tokio::spawn(async move { ring.prewarm().await });
+        }
     }
 
     let vault_cfg = config.vault.clone();
@@ -1100,6 +1104,10 @@ pub async fn run_daemon(
 
     if let Some(ref ring) = services.ring {
         ring.startup().await.map_err(|e| e.to_sovereign_error())?;
+        if services.gpu.is_some() {
+            let ring = Arc::clone(ring);
+            tokio::spawn(async move { ring.prewarm().await });
+        }
     }
 
     let vault_cfg = config.vault.clone();

@@ -24,7 +24,7 @@ export interface NotchSize {
 
 export const NOTCH_SIZES: Record<NotchVisual, NotchSize> = {
   idle: { w: 120, h: 32 },
-  working: { w: 230, h: 36 },
+  working: { w: 340, h: 36 },
   'multi-working': { w: 230, h: 36 },
   'needs-you': { w: 260, h: 36 },
   'needs-you-card': { w: 400, h: 176 },

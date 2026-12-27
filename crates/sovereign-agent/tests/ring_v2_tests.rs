@@ -604,7 +604,9 @@ async fn steer_note_reaches_the_next_model_turn() {
         .any(|m| m.role == ChatRole::User && m.content.contains("focus on pdfs")));
     assert!(calls[1].iter().any(|m| {
         m.role == ChatRole::User
-            && m.content == "New instruction from the user while you work: focus on pdfs"
+            && m.content.starts_with(
+                "New instruction from the user while you work: focus on pdfs\nThe request so far: List downloads",
+            )
     }));
 }
 
@@ -652,7 +654,8 @@ async fn steer_note_is_delivered_once() {
         msgs.iter()
             .filter(|m| {
                 m.role == ChatRole::User
-                    && m.content == "New instruction from the user while you work: only pdfs"
+                    && m.content
+                        .starts_with("New instruction from the user while you work: only pdfs")
             })
             .count()
     };
@@ -928,7 +931,10 @@ async fn cl07_c4_n01_streaming_thinking_agent_thought_draft_verified_and_redacte
         .unwrap();
     let events = collect_events(&rt, &rid).await;
     assert!(events.iter().any(|e| e.event == "thinking"));
-    assert!(events.iter().any(|e| e.event == "agent_thought"));
+    assert!(
+        events.iter().any(|e| e.event == "agent_thought"),
+        "events={events:?}"
+    );
     assert!(events.iter().any(|e| {
         e.event == "token" && e.data["draft"] == json!(true) && e.data["verified"] == json!(false)
     }));

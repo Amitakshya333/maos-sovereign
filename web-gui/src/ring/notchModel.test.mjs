@@ -71,7 +71,7 @@ function baseInput(over = {}) {
 
 test('v2 sizes and resting window margin <= 12px per side', () => {
   assert.deepEqual(NOTCH_SIZES.idle, { w: 120, h: 32 });
-  assert.deepEqual(NOTCH_SIZES.working, { w: 230, h: 36 });
+  assert.deepEqual(NOTCH_SIZES.working, { w: 340, h: 36 });
   assert.deepEqual(NOTCH_SIZES['multi-working'], { w: 230, h: 36 });
   assert.deepEqual(NOTCH_SIZES['needs-you'], { w: 260, h: 36 });
   assert.deepEqual(NOTCH_SIZES['needs-you-card'], { w: 400, h: 176 });
@@ -110,7 +110,7 @@ test('state transitions: idle -> working -> multi-working -> needs-you -> done -
     out.visual,
   );
   assert.equal(out.visual, 'working');
-  assert.equal(out.size.w, 230);
+  assert.equal(out.size.w, 340);
   assert.equal(out.badgeCount, 0);
 
   // Two tasks working -> multi-working with stacked avatars + count 2

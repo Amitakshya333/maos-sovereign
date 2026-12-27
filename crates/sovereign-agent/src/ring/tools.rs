@@ -436,6 +436,11 @@ pub static RING_DOC_AND_AGENT_TOOLS: &[RingToolSpec] = &[
         schema: schema_extract_table,
     },
     RingToolSpec {
+        name: "calc_table",
+        effect: Effect::Read,
+        schema: schema_calc_table,
+    },
+    RingToolSpec {
         name: "extract_fields",
         effect: Effect::Read,
         schema: schema_extract_fields,
@@ -971,6 +976,22 @@ fn schema_extract_table(ctx: &SchemaCtx) -> Value {
     })
 }
 
+fn schema_calc_table(ctx: &SchemaCtx) -> Value {
+    json!({
+        "type": "object",
+        "required": ["file", "value"],
+        "additionalProperties": false,
+        "properties": {
+            "file": file_ref_schema(ctx),
+            "value": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Column name, or two columns with + - * /, e.g. \"revenue - cost\"" },
+            "op": { "type": "string", "enum": ["sum", "avg", "min", "max", "count"] },
+            "group_by": { "type": "string", "maxLength": 80, "description": "Column to compare by, e.g. region" },
+            "where_column": { "type": "string", "maxLength": 80 },
+            "where_equals": { "type": "string", "maxLength": 120 }
+        }
+    })
+}
+
 fn schema_extract_fields(ctx: &SchemaCtx) -> Value {
     json!({
         "type": "object",
@@ -1389,6 +1410,7 @@ pub async fn preview_with_extract(
         "read_document" => preview_read_document(args, ctx, mail_ctx, doc_ctx).await,
         "read_note" => preview_read_note(args, ctx, doc_ctx),
         "extract_table" => preview_extract_table(args, ctx, mail_ctx, doc_ctx).await,
+        "calc_table" => preview_calc_table(args, ctx, mail_ctx, doc_ctx).await,
         "extract_fields" => preview_extract_fields(args, ctx, mail_ctx, doc_ctx, extract_ctx).await,
         "table_to_xlsx" => preview_table_to_xlsx(args, ctx, mail_ctx, doc_ctx).await,
         "move_files" => preview_move_or_copy(args, ctx, mail_ctx, doc_ctx, BatchOpKind::Move).await,
@@ -2952,8 +2974,8 @@ async fn preview_read_document(
                     taint_added,
                 }))
             }
-            Ok(None) => None,
-            Err(e) => Some(Err(RingError::from(e))),
+            // Not a vault note either: the file error is the useful one.
+            Ok(None) | Err(_) => None,
         }
     };
 
@@ -3668,6 +3690,201 @@ async fn preview_extract_table(
             step_id: ctx.step_id.to_owned(),
         }],
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalcTableArgs {
+    file: Value,
+    value: String,
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    group_by: Option<String>,
+    #[serde(default)]
+    where_column: Option<String>,
+    #[serde(default)]
+    where_equals: Option<String>,
+}
+
+fn find_column(headers: &[String], name: &str) -> RingResult<usize> {
+    let wanted = name.trim();
+    headers
+        .iter()
+        .position(|h| h.trim().eq_ignore_ascii_case(wanted))
+        .ok_or_else(|| {
+            RingError::invalid_input(format!(
+                "no column '{wanted}'; the columns are: {}. If it can be worked out from two of them, call calc_table again with value set to, for example, \"{} - {}\"",
+                headers.join(", "),
+                headers.get(headers.len().saturating_sub(2)).map_or("", String::as_str),
+                headers.last().map_or("", String::as_str)
+            ))
+        })
+}
+
+/// A column, or `A op B` over two columns.
+fn parse_calc_value(headers: &[String], expr: &str) -> RingResult<(usize, Option<(char, usize)>)> {
+    let whole = find_column(headers, expr);
+    if whole.is_err() {
+        for (i, op) in expr.char_indices().filter(|(_, c)| "+-*/".contains(*c)) {
+            if let (Ok(a), Ok(b)) = (
+                find_column(headers, &expr[..i]),
+                find_column(headers, &expr[i + 1..]),
+            ) {
+                return Ok((a, Some((op, b))));
+            }
+        }
+    }
+    whole.map(|a| (a, None))
+}
+
+fn round_calc(n: f64) -> f64 {
+    (n * 10_000.0).round() / 10_000.0
+}
+
+/// Exact arithmetic over a table, so the model never adds up columns itself.
+async fn preview_calc_table(
+    args: Value,
+    ctx: &mut ToolRunCtx<'_>,
+    mail_ctx: Option<&MailToolCtx<'_>>,
+    doc_ctx: Option<&DocToolCtx<'_>>,
+) -> RingResult<PreviewOutcome> {
+    let parsed: CalcTableArgs =
+        serde_json::from_value(args).map_err(|e| RingError::invalid_input(e.to_string()))?;
+    let dctx = doc_ctx
+        .ok_or_else(|| RingError::new("unavailable", "document extractor context unavailable"))?;
+    let extractor = dctx
+        .extractor
+        .ok_or_else(|| RingError::new("unavailable", "document extractor is not configured"))?;
+    let (bytes, name, source) = load_document_bytes(&parsed.file, ctx, mail_ctx).await?;
+    let extracted = extractor
+        .extract_for_agent(bytes, &name, dctx.allow_vision)
+        .await?;
+    let requires_review = extracted.requires_review;
+    let table = select_table_deterministically(extracted.tables, Some(&parsed.value))
+        .ok_or_else(|| RingError::invalid_input(format!("no table found in '{source}'")))?;
+    let mut value = calc_table(&table, &parsed)?;
+    value["source"] = json!(source);
+    value["requires_review"] = json!(requires_review);
+    Ok(PreviewOutcome::Result {
+        value,
+        taint_added: vec![Taint {
+            level: TaintLevel::Content,
+            source: TaintSource::File,
+            source_ref: source,
+            step_id: ctx.step_id.to_owned(),
+        }],
+    })
+}
+
+fn calc_table(table: &crate::ring::types::DocTable, args: &CalcTableArgs) -> RingResult<Value> {
+    let blank = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let (left, right) = parse_calc_value(&table.header, &args.value)?;
+    let group = blank(&args.group_by)
+        .map(|g| find_column(&table.header, &g))
+        .transpose()?;
+    let filter = match (blank(&args.where_column), blank(&args.where_equals)) {
+        (Some(col), Some(want)) => Some((find_column(&table.header, &col)?, want)),
+        (None, None) => None,
+        _ => {
+            return Err(RingError::invalid_input(
+                "where_column and where_equals must be used together",
+            ))
+        }
+    };
+    let op = args.op.as_deref().unwrap_or("sum");
+    if !matches!(op, "sum" | "avg" | "min" | "max" | "count") {
+        return Err(RingError::invalid_input(format!("unknown op '{op}'")));
+    }
+    let text = |row: &[TableCellValue], i: usize| -> String {
+        row.get(i)
+            .map(TableCellValue::as_text)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let number = |row: &[TableCellValue], i: usize| match row.get(i) {
+        Some(TableCellValue::Number(n)) => Some(*n),
+        Some(cell) => parse_numeric_claim(&cell.as_text()),
+        None => None,
+    };
+    let mut groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let (mut used, mut skipped) = (0usize, 0usize);
+    for row in &table.rows {
+        if let Some((col, want)) = &filter {
+            // "September" should match "Sep" and the other way round.
+            let (have, want) = (text(row, *col).to_lowercase(), want.to_lowercase());
+            let short = have.len().min(want.len()) >= 3
+                && (have.starts_with(&want) || want.starts_with(&have));
+            if have != want && !short {
+                continue;
+            }
+        }
+        let result = match right {
+            None => number(row, left),
+            Some((sign, col)) => number(row, left)
+                .zip(number(row, col))
+                .map(|(a, b)| match sign {
+                    '+' => a + b,
+                    '-' => a - b,
+                    '*' => a * b,
+                    _ => a / b,
+                }),
+        };
+        match result.filter(|n| n.is_finite()) {
+            Some(n) => {
+                used += 1;
+                let key = group
+                    .map(|g| text(row, g))
+                    .unwrap_or_else(|| "all rows".to_owned());
+                groups.entry(key).or_default().push(n);
+            }
+            None => skipped += 1,
+        }
+    }
+    if used == 0 {
+        return Err(RingError::invalid_input(format!(
+            "no rows with numbers matched; the columns are: {}",
+            table.header.join(", ")
+        )));
+    }
+    let apply = |v: &[f64]| {
+        round_calc(match op {
+            "avg" => v.iter().sum::<f64>() / v.len() as f64,
+            "min" => v.iter().copied().fold(f64::INFINITY, f64::min),
+            "max" => v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            "count" => v.len() as f64,
+            _ => v.iter().sum(),
+        })
+    };
+    let all: Vec<f64> = groups.values().flatten().copied().collect();
+    let mut results: Vec<(String, f64)> =
+        groups.iter().map(|(k, v)| (k.clone(), apply(v))).collect();
+    results.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut value = json!({
+        "ok": true,
+        "calculated": format!("{op} of {}", args.value.trim()),
+        "rows_used": used,
+        "rows_without_numbers": skipped,
+        "overall": apply(&all),
+    });
+    if let Some((group_col, (first, last))) = group.zip(results.first().zip(results.last())) {
+        value["by"] = json!(table.header[group_col]);
+        value["results"] = results
+            .iter()
+            .take(40)
+            .map(|(k, v)| json!({ "name": k, "value": v }))
+            .collect();
+        value["highest"] = json!(first.0);
+        value["lowest"] = json!(last.0);
+        value["difference_highest_lowest"] = json!(round_calc(first.1 - last.1));
+    }
+    Ok(value)
 }
 
 fn select_table_deterministically(
@@ -4583,7 +4800,10 @@ async fn load_document_bytes(
             return Ok((bytes, name, spec.trim().to_owned()));
         }
     }
-    let (key, vp) = resolve_file_or_unique_name(raw, ctx)?;
+    let vp = match resolve_file_or_unique_name(raw, ctx) {
+        Ok((_, vp)) => vp,
+        Err(err) => find_file_by_name(raw, ctx, err).await?,
+    };
     if matches!(vp.root(), "artifact" | "artifacts") {
         if let Some((bytes, name)) = resolve_artifact_bytes(vp.as_str(), mail_ctx)? {
             return Ok((bytes, name, vp.as_str().to_owned()));
@@ -4592,21 +4812,93 @@ async fn load_document_bytes(
             "artifact '{vp}' cannot be resolved without an artifact registry"
         )));
     }
-    if !ctx.pins.source_root.is_empty()
-        && !ctx
-            .pins
-            .source_root
-            .iter()
-            .any(|p| vpath_matches_pin(&vp, p))
-    {
+    ensure_source_pinned(&vp, ctx)?;
+    match ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await {
+        Ok(bytes) => {
+            let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+            Ok((bytes, name, vp.as_str().to_owned()))
+        }
+        Err(err) => {
+            if !matches!(ctx.host.stat(&vp).await, Ok(None)) {
+                return Err(err);
+            }
+            let vp = find_file_by_name(raw, ctx, err).await?;
+            ensure_source_pinned(&vp, ctx)?;
+            let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
+            let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
+            Ok((bytes, name, vp.as_str().to_owned()))
+        }
+    }
+}
+
+fn ensure_source_pinned(vp: &VPath, ctx: &ToolRunCtx<'_>) -> RingResult<()> {
+    let pins = &ctx.pins.source_root;
+    if !pins.is_empty() && !pins.iter().any(|p| vpath_matches_pin(vp, p)) {
         return Err(RingError::pin_violation(format!(
             "source '{vp}' is outside pinned source_root"
         )));
     }
-    let name = vp.file_name().unwrap_or(vp.as_str()).to_owned();
-    let bytes = ctx.host.read(&vp, READ_DOCUMENT_MAX_BYTES).await?;
-    let _ = key;
-    Ok((bytes, name, vp.as_str().to_owned()))
+    Ok(())
+}
+
+/// The model often knows only the file's name. Find it in the allowed folders, or say
+/// clearly where we looked. `original` is returned when `raw` holds no file name.
+async fn find_file_by_name(
+    raw: &Value,
+    ctx: &ToolRunCtx<'_>,
+    original: RingError,
+) -> RingResult<VPath> {
+    let given = raw.as_str().unwrap_or_default().trim();
+    let name = given
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let blocked = matches!(original.code, "pin_violation" | "policy_denied");
+    if blocked || !name.contains('.') || original.message.starts_with("ambiguous") {
+        return Err(original);
+    }
+    let roots = ctx.roots.available_names();
+    let mut found: Vec<VPath> = Vec::new();
+    for root in &roots {
+        let query: SearchQuery = serde_json::from_value(json!({
+            "root": VPath::from_parts(root, "")?,
+            "name_contains": name,
+            "limit": 20,
+        }))
+        .map_err(|e| RingError::internal(e.to_string()))?;
+        if let Ok(outcome) = ctx.host.search(&query).await {
+            for file in outcome.files {
+                if !file.is_dir
+                    && file.name.eq_ignore_ascii_case(name)
+                    && ensure_source_pinned(&file.path, ctx).is_ok()
+                    && !found.contains(&file.path)
+                {
+                    found.push(file.path);
+                }
+            }
+        }
+    }
+    let paths: Vec<&str> = found.iter().map(VPath::as_str).collect();
+    // A full disk path names one exact file: offer the match, never swap it silently.
+    let exact_disk_path = given.as_bytes().get(1) == Some(&b':') || given.starts_with('\\');
+    match found.as_slice() {
+        [only] if !exact_disk_path => Ok(only.clone()),
+        [] => Err(RingError::not_found(
+            "not_found",
+            format!(
+                "there is no file named '{name}' in the folders you can use ({})",
+                roots.join(", ")
+            ),
+        )),
+        _ => Err(RingError::not_found(
+            "not_found",
+            format!(
+                "'{given}' cannot be opened, but this name exists at: {}",
+                paths.join(", ")
+            ),
+        )),
+    }
 }
 
 fn resolve_file_or_unique_name(raw: &Value, ctx: &ToolRunCtx<'_>) -> RingResult<(String, VPath)> {
@@ -5653,5 +5945,51 @@ mod artifact_extract_tests {
             _ => panic!("expected PreviewOutcome::Result"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod calc_table_tests {
+    use super::*;
+
+    fn run(args: Value) -> RingResult<Value> {
+        let cell = |s: &str| {
+            s.parse()
+                .map(TableCellValue::Number)
+                .unwrap_or_else(|_| TableCellValue::Text(s.to_owned()))
+        };
+        let rows = [
+            "Jul,North,12000,8000",
+            "Jul,South,9000,7000",
+            "Sep,North,16500,9900",
+            "Sep,South,7900,n/a",
+        ];
+        let table = crate::ring::types::DocTable {
+            name: "t".to_owned(),
+            header: ["month", "region", "revenue", "cost"]
+                .map(str::to_owned)
+                .to_vec(),
+            rows: rows
+                .iter()
+                .map(|r| r.split(',').map(cell).collect())
+                .collect(),
+            page: None,
+        };
+        calc_table(&table, &serde_json::from_value(args).unwrap())
+    }
+
+    #[test]
+    fn groups_filters_and_reports_bad_columns() {
+        let v = run(json!({"file":"f","value":"revenue - cost","group_by":"Region"})).unwrap();
+        assert_eq!(v["results"][0], json!({"name":"North","value":10600.0}));
+        assert_eq!(v["difference_highest_lowest"], json!(8600.0));
+        assert_eq!(v["rows_without_numbers"], json!(1));
+        let v = run(
+            json!({"file":"f","value":"revenue","where_column":"month","where_equals":"September"}),
+        )
+        .unwrap();
+        assert_eq!(v["overall"], json!(24400.0));
+        let err = run(json!({"file":"f","value":"profit"})).unwrap_err();
+        assert!(err.message.contains("revenue, cost"), "{}", err.message);
     }
 }

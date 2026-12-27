@@ -434,6 +434,10 @@ export function RingWorkspaceView() {
 
   // Composer + queued prompt (D3 #1)
   const [instruction, setInstruction] = useState('');
+  // Up/Down in an empty box walks through what was sent before.
+  const sentRef = useRef<string[]>([]);
+  const [recallIndex, setRecallIndex] = useState<number | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
   const [queuedPrompt, setQueuedPrompt] = useState<{ text: string; attachments: string[] } | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -549,6 +553,9 @@ export function RingWorkspaceView() {
     () => roster.find((c) => c.id === activeCoworkerId) ?? roster[0],
     [activeCoworkerId, roster],
   );
+  // A tagged coworker answers under their own face, not the front desk's.
+  const answeringCoworker = roster.find((c) => c.id === state.bot_id) ?? activeCoworker;
+
 
   const mentionRoster = useMemo(
     () => filterMentionRoster(roster, mentionQuery),
@@ -1268,9 +1275,11 @@ export function RingWorkspaceView() {
     }
   }, [active, activeCoworker.name, queuedPrompt, run.busy, startPromptImmediately, state.terminal]);
 
-  const sendPrompt = async (promptText: string, extraAttachments = attachments) => {
+  const sendPrompt = async (promptText: string, extraAttachments = attachments, afterThis = false) => {
     const trimmed = promptText.trim();
     if (!trimmed && extraAttachments.length === 0) return;
+    setRecallIndex(null);
+    if (trimmed) sentRef.current = [trimmed, ...sentRef.current.filter((t) => t !== trimmed)].slice(0, 50);
 
     const diveTask = parseDiveMentionTask(trimmed);
     if (diveTask !== null) {
@@ -1282,6 +1291,16 @@ export function RingWorkspaceView() {
       setEditPromptNote(null);
       setLiveStatusAnnouncement('Opened Dive with your request.');
       return;
+    }
+
+    // While a coworker is working, a message goes straight into that work.
+    if (active && !afterThis && extraAttachments.length === 0 && trimmed.length <= 500) {
+      setInstruction('');
+      if (await run.steer('note', trimmed)) {
+        setLiveStatusAnnouncement(`Passed on to ${activeCoworker.name}.`);
+        return;
+      }
+      run.clearOpError(); // it finished in the meantime: send it as the next message
     }
 
     if (active) {
@@ -1325,8 +1344,31 @@ export function RingWorkspaceView() {
     void startPromptImmediately(trimmed, []);
   };
 
+  const slashCommands = [
+    { name: 'new', hint: 'Start a new conversation', run: () => newThread(activeCoworker.id) },
+    { name: 'stop', hint: 'Stop the current work', run: () => active && handleStopRun() },
+    {
+      name: 'retry',
+      hint: 'Send your last message again',
+      run: () => sentRef.current[0] && void sendPrompt(sentRef.current[0], []),
+    },
+    { name: 'attach', hint: 'Attach a file or folder', run: () => setAttachOpen(true) },
+    { name: 'ask', hint: 'Give the work to a coworker', run: () => handleComposerChange('@') },
+  ];
+  const slashQuery = /^\/([a-z]*)$/.exec(instruction)?.[1];
+  const slashMatches =
+    slashQuery === undefined ? [] : slashCommands.filter((cmd) => cmd.name.startsWith(slashQuery));
+  const runSlash = (cmd: (typeof slashCommands)[number]) => {
+    setInstruction('');
+    setSlashIndex(0);
+    cmd.run();
+    inputRef.current?.focus();
+  };
+
   const handleComposerChange = (val: string) => {
     setInstruction(val);
+    setSlashIndex(0);
+    setRecallIndex(null);
     const cursor = inputRef.current?.selectionStart ?? val.length;
     const beforeCursor = val.slice(0, cursor);
     const match = extractMentionQuery(beforeCursor);
@@ -2494,11 +2536,11 @@ export function RingWorkspaceView() {
 
               <div className="cw-msg cw-msg-bot">
                 <CoworkerAvatar
-                  coworkerId={activeCoworker.id}
-                  name={activeCoworker.name}
-                  initials={activeCoworker.avatar}
-                  color={activeCoworker.avatarColor}
-                  glyph={activeCoworker.avatarGlyph}
+                  coworkerId={answeringCoworker.id}
+                  name={answeringCoworker.name}
+                  initials={answeringCoworker.avatar}
+                  color={answeringCoworker.avatarColor}
+                  glyph={answeringCoworker.avatarGlyph}
                   size={28}
                   working={showActivityRow}
                 />
@@ -2710,8 +2752,8 @@ export function RingWorkspaceView() {
                           {` · ${durationSecs}s`}
                         </span>
                         {failedStepsCount > 0 && (
-                          <span className="cw-steps-fail-badge">
-                            {failedStepsCount} failed
+                          <span className={state.done?.status === 'completed' ? 'cw-pill-muted' : 'cw-steps-fail-badge'}>
+                            {failedStepsCount} {state.done?.status === 'completed' ? 'retried' : 'failed'}
                           </span>
                         )}
                       </button>
@@ -3006,6 +3048,24 @@ export function RingWorkspaceView() {
             </div>
           )}
 
+          {slashMatches.length > 0 && (
+            <div className="cw-mention-popover" role="listbox" aria-label="Commands">
+              {slashMatches.map((cmd, idx) => (
+                <button
+                  key={cmd.name}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === slashIndex}
+                  className={idx === slashIndex ? 'cw-mention-opt active' : 'cw-mention-opt'}
+                  onClick={() => runSlash(cmd)}
+                >
+                  <span className="cw-mention-name">/{cmd.name}</span>
+                  <span className="cw-mention-role">{cmd.hint}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           {attachOpen && (
             <div className="cw-attach-popover" role="region" aria-label="Attach file or folder">
               <div className="cw-attach-popover-row">
@@ -3144,12 +3204,44 @@ export function RingWorkspaceView() {
                   setMentionQuery('');
                   return;
                 }
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (slashMatches.length > 0) {
+                  const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+                  if (step !== 0) {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i + step + slashMatches.length) % slashMatches.length);
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    runSlash(slashMatches[slashIndex] ?? slashMatches[0]);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setInstruction('');
+                    return;
+                  }
+                }
+                const recalling = recallIndex !== null || instruction === '';
+                if (recalling && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                  const next = (recallIndex ?? -1) + (e.key === 'ArrowUp' ? 1 : -1);
+                  if (next < sentRef.current.length && (recallIndex !== null || next >= 0)) {
+                    e.preventDefault();
+                    setRecallIndex(next < 0 ? null : next);
+                    setInstruction(next < 0 ? '' : sentRef.current[next]);
+                  }
+                  return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  void sendPrompt(instruction);
+                  void sendPrompt(instruction, attachments, e.altKey);
                 }
               }}
-              placeholder={`Message ${activeCoworker.name}…`}
+              placeholder={
+                active
+                  ? `Add something for ${activeCoworker.name}… (Alt+Enter to send it afterwards)`
+                  : `Message ${activeCoworker.name}…  @ for a coworker, / for commands`
+              }
               aria-label={`Message ${activeCoworker.name}`}
               className="cw-composer-textarea"
             />
@@ -3171,8 +3263,8 @@ export function RingWorkspaceView() {
                 className={`cw-circle-send-btn ${
                   instruction.trim() || attachments.length > 0 ? 'ready' : ''
                 }`}
-                aria-label={active ? 'Queue message' : 'Send message'}
-                title={active ? 'Queue message' : 'Send'}
+                aria-label={active ? 'Add to the current work' : 'Send message'}
+                title={active ? 'Add to the current work' : 'Send'}
                 data-testid="composer-send-btn"
               >
                 <SendArrowIcon size={16} />

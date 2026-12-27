@@ -6,7 +6,7 @@ use super::{
     drive_sse_frames, encode_path_segment, encode_query_component, ApiResult, DaemonClient,
     SseFrame,
 };
-use reqwest::Method;
+use reqwest::{Method, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sovereign_agent::ring::{AutoApprove, RunMode};
@@ -395,6 +395,17 @@ impl DaemonClient {
             body["note"] = json!(n);
         }
         self.post_json(&path, &body).await
+    }
+
+    /// Open `/api/ring/activity`: one event each time any of the caller's runs starts or ends.
+    pub async fn ring_open_activity(&self) -> ApiResult<Response> {
+        self.open_sse(
+            Method::GET,
+            "/api/ring/activity",
+            Option::<&Value>::None,
+            None,
+        )
+        .await
     }
 
     /// Stream `/api/ring/runs/{run_id}/events` preserving `id:` sequence numbers for replay.

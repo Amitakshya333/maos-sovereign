@@ -163,9 +163,11 @@ pub fn check_numerals(text: &str, evidence: &str) -> VerifierReport {
         .map(|m| m.as_str())
         .filter(|s| has_letter_and_digit(s))
         .collect();
+    // CSV rows put separate numbers side by side ("12000,8000"), so the parts count too.
     let ev_nums: HashSet<String> = num_re()
         .find_iter(&evidence_clean)
-        .map(|m| normalize_numeral(m.as_str()))
+        .flat_map(|m| std::iter::once(m.as_str()).chain(m.as_str().split(',')))
+        .map(normalize_numeral)
         .collect();
 
     let mut covered: Vec<(usize, usize)> = Vec::new();
@@ -269,15 +271,11 @@ fn split_sentences_preserving_decimals(line: &str) -> Vec<&str> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        let is_term = match b {
-            b'!' | b'?' => true,
-            b'.' => {
-                let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-                let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
-                !(prev_digit && next_digit)
-            }
-            _ => false,
-        };
+        // A dot inside "sales_q3.csv" or "4.5" does not end a sentence.
+        let is_term = matches!(b, b'!' | b'?' | b'.')
+            && bytes
+                .get(i + 1)
+                .is_none_or(|next| !next.is_ascii_alphanumeric());
         if is_term {
             let end = i + 1;
             out.push(&line[start..end]);
@@ -315,4 +313,21 @@ fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
         offset = abs + needle.len().max(1);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_numbers_count_and_file_names_stay_whole() {
+        assert!(check_numerals("Revenue 12,000, cost 8000", "Jul,North,12000,8000").ok);
+        assert!(!check_numerals("Revenue 12,001", "Jul,North,12000,8000").ok);
+        let bad = check_numerals("See sales_q3.csv. Profit was 99.", "sales_q3.csv").unsupported;
+        let out = replace_unsupported_sentences("See sales_q3.csv. Profit was 99.", &bad);
+        assert_eq!(
+            out,
+            format!("See sales_q3.csv. {UNVERIFIED_PROSE_FALLBACK}")
+        );
+    }
 }

@@ -2,7 +2,7 @@
 // VISI face snapshot over a soft transparent radial glow, with badge dots for
 // working / needsYou / unread. Falls back to the MAOS rounded-square ring token
 // only when WebGL snapshots are unavailable.
-import React, { type CSSProperties } from 'react';
+import React, { memo, type CSSProperties } from 'react';
 import type { AvatarGlyph } from './ringTypes';
 import { MaosVisi } from '../visi/MaosVisi';
 import { useVisiLook, visiColorToken } from '../visi/visiPrefs';
@@ -136,7 +136,7 @@ const FACE_IMG_STYLE: CSSProperties = {
   pointerEvents: 'none',
 };
 
-export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
+export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
   coworkerId,
   name,
   initials,
@@ -298,7 +298,7 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = ({
       {badges}
     </span>
   );
-};
+});
 
 function floatDelay(effectiveId: string): string {
   const hash = [...effectiveId].reduce((value, char) => (value * 31 + char.charCodeAt(0)) | 0, 0);

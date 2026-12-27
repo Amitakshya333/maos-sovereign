@@ -1,6 +1,6 @@
 // Zero-dependency safe JSX Markdown + GFM table + VPath renderer.
 // Never uses dangerouslySetInnerHTML; restricts links to http(s) or copyable VPaths.
-import React, { Fragment, useState } from 'react';
+import React, { Fragment, memo, useState } from 'react';
 import '../ring/ring.css';
 
 const VPATH_RE = /^(downloads|documents|desktop|workspace|artifact):\/[^\s<>()]+$/i;
@@ -221,7 +221,7 @@ function isTableHeaderPair(lines: string[], idx: number): ('left' | 'center' | '
   return aligns;
 }
 
-export function MarkdownText({
+function renderMarkdown({
   text,
   className,
   onWikiLink,
@@ -450,6 +450,9 @@ export function MarkdownText({
 }
 
 // DEV self-check: verifies safe link filtering, GFM tables, code blocks, and snake_case preservation.
+/** Memoised: a long conversation must not be parsed again on every keystroke. */
+export const MarkdownText = memo(renderMarkdown);
+
 export function selfCheckMarkdownText(): { ok: boolean; diff: string } {
   const sample = [
     '# Pump P-12 Report',
@@ -468,7 +471,7 @@ export function selfCheckMarkdownText(): { ok: boolean; diff: string } {
     '```',
   ].join('\n');
   try {
-    const el = MarkdownText({ text: sample });
+    const el = renderMarkdown({ text: sample });
     const serialized = JSON.stringify(el);
     const hasTable = serialized.includes('"type":"table"') && serialized.includes('4.5');
     const hasCode = serialized.includes('"type":"pre"') && serialized.includes('{\\"ok\\": true}');

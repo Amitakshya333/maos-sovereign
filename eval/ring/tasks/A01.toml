@@ -24,10 +24,9 @@ root = "downloads"
 
 [scripted]
 outputs = [
-  '''{"steps":[{"use":"read_document","intent":"Read invoice_INV-1041.pdf"},{"use":"read_document","intent":"Read invoice_INV-1042.pdf"},{"use":"read_document","intent":"Read invoice_INV-1043.pdf"}]}''',
-  '''{"file":"downloads:/invoice_INV-1041.pdf"}''',
-  '''{"file":"downloads:/invoice_INV-1042.pdf"}''',
-  '''{"file":"downloads:/invoice_INV-1043.pdf"}''',
-  '''{"summary":"The three invoice PDFs sum to 42749.50.","findings":[],"remaining":[]}''',
-  "The analyst reports that the three invoice PDFs sum to 42749.50."
+  '''{"call":"extract_fields","arguments":{"files":["downloads:/invoice_INV-1041.pdf","downloads:/invoice_INV-1042.pdf","downloads:/invoice_INV-1043.pdf"],"fields":[{"name":"total","type":"money"}]}}''',
+  '''{"total":{"value":12450.00,"quote":"Total: 12,450.00"}}''',
+  '''{"total":{"value":8300.50,"quote":"Total: 8,300.50"}}''',
+  '''{"total":{"value":21999.00,"quote":"Total: 21,999.00"}}''',
+  "The three invoice PDFs sum to 42749.50."
 ]

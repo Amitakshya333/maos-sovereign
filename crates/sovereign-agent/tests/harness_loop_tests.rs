@@ -44,7 +44,6 @@ enum LoopTurn {
 struct LoopCall {
     tools_offered: Vec<String>,
     has_json_schema: bool,
-    json_schema: Option<Value>,
     transcript: String,
 }
 
@@ -139,7 +138,6 @@ impl AgentLlm for LoopScriptedLlm {
         self.calls.lock().unwrap().push(LoopCall {
             tools_offered: offered,
             has_json_schema: opts.json_schema.is_some(),
-            json_schema: opts.json_schema.as_ref().map(|j| j.schema.clone()),
             transcript,
         });
         let mut turn = self
@@ -650,17 +648,18 @@ async fn l3_malformed_tool_json_retries_once_then_stops_cleanly() {
 }
 
 #[tokio::test]
-async fn l4_step_cap_refuses_ninth_tool_call() {
+async fn l4_step_cap_stops_a_runaway_loop() {
     let env = LoopEnv::new("l4");
     fs::write(env.downloads.join("a.txt"), b"alpha").unwrap();
     let mut turns = Vec::new();
-    for i in 1usize..=9 {
+    for i in 1usize..=17 {
         turns.push(LoopTurn::Tools(vec![tool_call(
             &format!("tc{i}"),
             "list_dir",
             json!({"path": "downloads:/", "limit": i}),
         )]));
     }
+    turns.push(LoopTurn::Prose("Downloads holds a.txt.".to_owned()));
     let llm = Arc::new(LoopScriptedLlm::new(turns));
     let rt = make_loop_runtime(
         &env,
@@ -672,21 +671,20 @@ async fn l4_step_cap_refuses_ninth_tool_call() {
         .start_run(loop_req("List the files in the Downloads folder"))
         .expect("start_run");
     let events = collect_until_done(&rt, &rid).await;
-    assert!(
-        llm.call_count() >= 8,
-        "loop must keep stepping to the cap"
-    );
+    assert!(llm.call_count() >= 16, "loop must keep stepping to the cap");
     let done_ok = step_results(&events)
         .iter()
         .filter(|d| d.get("status").and_then(|v| v.as_str()) == Some("done"))
         .count();
     assert!(
-        done_ok <= 8,
-        "at most 8 tool steps may execute, events={events:?}"
+        done_ok <= 16,
+        "at most 16 tool steps may execute, events={events:?}"
     );
+    assert_eq!(done_status(&events), "partial", "events={events:?}");
+    let done = events.iter().find(|e| e.event == "done").unwrap();
     assert!(
-        terminal_text(&events).to_ascii_lowercase().contains("step limit"),
-        "cap must be visible in summary/error, events={events:?}"
+        done.data.to_string().contains("step limit"),
+        "the cap must be visible, events={events:?}"
     );
 }
 
@@ -704,7 +702,7 @@ async fn l5_repeat_guard_stops_identical_tool_call() {
     let llm = Arc::new(LoopScriptedLlm::new(vec![
         dup(),
         dup(),
-        LoopTurn::Prose("Unreached.".to_owned()),
+        LoopTurn::Prose("Downloads holds a.txt.".to_owned()),
     ]));
     let rt = make_loop_runtime(
         &env,
@@ -721,11 +719,10 @@ async fn l5_repeat_guard_stops_identical_tool_call() {
         1,
         "second identical call must not execute, events={events:?}"
     );
-    let text = terminal_text(&events).to_ascii_lowercase();
-    assert!(
-        text.contains("repeat") || text.contains("duplicate") || text.contains("identical") || text.contains("already"),
-        "guard message must surface, events={events:?}"
-    );
+    // The model is told, and still answers from the result it already has.
+    let told = llm.calls()[2].transcript.to_ascii_lowercase();
+    assert!(told.contains("exact call"), "transcript={told}");
+    assert_eq!(terminal_text(&events), "Downloads holds a.txt.");
 }
 
 #[tokio::test]
@@ -1175,26 +1172,19 @@ async fn b3_child_run_reads_parent_artifact() {
     // Subcase (a): parent registers artifact on RunState and delegates with inputs: [] ->
     // child inherits parent artifact handle / run_artifacts and succeeds via read_document.
     let child_llm = Arc::new(LoopScriptedLlm::new(vec![
-        LoopTurn::Prose(
-            json!({
-                "steps": [{
-                    "use": "read_document",
-                    "intent": "Read the parent artifact handed off to this task"
-                }]
-            })
-            .to_string(),
-        ),
-        LoopTurn::Prose(json!({ "file": "f1" }).to_string()),
-        LoopTurn::Prose(
-            json!({
-                "summary": "Read parent artifact token PARENT-ARTIFACT-TOKEN-77.",
-                "findings": [{ "claim": "PARENT-ARTIFACT-TOKEN-77", "source": "f1" }],
-                "remaining": []
-            })
-            .to_string(),
-        ),
+        LoopTurn::Tools(vec![tool_call(
+            "c1",
+            "read_document",
+            json!({ "file": "f1" }),
+        )]),
+        LoopTurn::Prose("Read parent artifact token PARENT-ARTIFACT-TOKEN-77.".to_owned()),
     ]));
-    let rt = make_b_loop_runtime(&env, child_llm, b23_personas(), Some(Arc::clone(&registry)));
+    let rt = make_b_loop_runtime(
+        &env,
+        child_llm.clone(),
+        b23_personas(),
+        Some(Arc::clone(&registry)),
+    );
     let store = env.store();
     b3_seed_run(&store, "rr_b3_parent");
 
@@ -1230,6 +1220,8 @@ async fn b3_child_run_reads_parent_artifact() {
         value["summary"].as_str().unwrap_or_default().contains("PARENT-ARTIFACT-TOKEN-77"),
         "child report must succeed from parent artifact, value={value:?}"
     );
+    // A figure the helper just read counts as checked, so nothing is asked again.
+    assert_eq!(child_llm.call_count(), 2);
 
     // Subcase (b): direct copy_files / resolve_file_ref with artifact:/<id> into documents:/
     let mut sctx = SchemaCtx::new();
@@ -1664,16 +1656,12 @@ async fn helper_coworker_cannot_delegate_or_self_delegate() {
     fs::write(env.documents.join("note.txt"), b"Line nominal.").unwrap();
     let audit = Arc::new(MemAuditSink::default());
     let llm = Arc::new(LoopScriptedLlm::new(vec![
-        // Direct delegation goes straight to depth-1 child: micro-plan -> read_document fill_args -> child report.
-        // Parent `render_completed_summary` runs deterministically in Loop mode (0 extra calls).
-        LoopTurn::Prose(
-            json!({ "steps": [{ "use": "read_document", "intent": "Read documents:/note.txt" }] })
-                .to_string(),
-        ),
-        LoopTurn::Prose(json!({ "file": "documents:/note.txt" }).to_string()),
-        LoopTurn::Prose(
-            json!({ "summary": "Line nominal.", "findings": [], "remaining": [] }).to_string(),
-        ),
+        LoopTurn::Tools(vec![tool_call(
+            "c1",
+            "read_document",
+            json!({ "file": "documents:/note.txt" }),
+        )]),
+        LoopTurn::Prose("Line nominal.".to_owned()),
     ]));
     let rt = Arc::new(
         RingRuntime::new(
@@ -1723,7 +1711,7 @@ async fn helper_coworker_cannot_delegate_or_self_delegate() {
         "expected ring_policy_denied audit event on self-delegation cycle"
     );
 
-    // 3. End-to-end Loop delegation: child micro-plan JSON schema enum must exclude `ask_agent`.
+    // 3. End to end: the coworker asked by name is never offered `ask_agent`.
     let rid = rt
         .start_run(loop_req(
             "Ask analyst to read documents:/note.txt and verify it.",
@@ -1731,26 +1719,13 @@ async fn helper_coworker_cannot_delegate_or_self_delegate() {
         .expect("start_run");
     let events = collect_until_done(&rt, &rid).await;
     assert_eq!(done_status(&events), "completed", "events={events:?}");
-    let child_plan_call = llm
-        .calls()
-        .into_iter()
-        .find(|c| {
-            c.json_schema
-                .as_ref()
-                .and_then(|s| s.pointer("/properties/steps/items/properties/use/enum"))
-                .is_some()
-        })
-        .expect("expected child micro-plan schema call");
-    let enum_vals: Vec<String> = child_plan_call.json_schema.unwrap()
-        ["properties"]["steps"]["items"]["properties"]["use"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 2);
     assert!(
-        !enum_vals.contains(&"ask_agent".to_owned()),
-        "child micro-plan schema enum must not offer ask_agent: {enum_vals:?}"
+        calls
+            .iter()
+            .all(|c| !c.tools_offered.iter().any(|t| t == "ask_agent")),
+        "calls={calls:?}"
     );
 }
 
@@ -2006,4 +1981,163 @@ async fn r2_p7_02b_locator_stop_nudges_model_to_read_document_and_answer() {
         calls.iter().any(|c| c.transcript.contains("read it with read_document")),
         "expected locator nudge in transcript: {calls:?}"
     );
+}
+
+// ---- Agent turn: the tagged coworker decides, works, and recovers on its own ----
+
+fn agent_turn_runtime(env: &LoopEnv, llm: Arc<LoopScriptedLlm>) -> Arc<RingRuntime> {
+    make_loop_runtime(
+        env,
+        llm,
+        Arc::new(ApprovalHub::new()),
+        Arc::new(MemAuditSink::default()),
+    )
+}
+
+#[tokio::test]
+async fn tagged_coworker_answers_itself_and_is_offered_tools() {
+    let env = LoopEnv::new("agent_tag");
+    let llm = Arc::new(LoopScriptedLlm::new(vec![LoopTurn::Prose(
+        "The keeper lit the lamp. The ship came home.".to_owned(),
+    )]));
+    let rt = agent_turn_runtime(&env, llm.clone());
+    let rid = rt
+        .start_run(loop_req("@Plant Analyst write a two sentence story"))
+        .expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    let reply = events.iter().find(|e| e.event == "reply").expect("reply");
+    assert_eq!(reply.data["bot_id"], "analyst");
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 1, "no planner or verifier call in between");
+    assert!(calls[0].tools_offered.iter().any(|t| t == "read_document"));
+    assert!(
+        !calls[0].tools_offered.iter().any(|t| t == "ask_agent"),
+        "a tagged coworker does the work itself"
+    );
+}
+
+#[tokio::test]
+async fn failed_step_is_pushed_to_another_route_and_the_run_completes() {
+    let env = LoopEnv::new("agent_route");
+    fs::write(
+        env.documents.join("meeting_notes.md"),
+        b"Launch moves to 14 January.",
+    )
+    .unwrap();
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call(
+            "t1",
+            "read_document",
+            json!({"file": "documents:/notes.md"}),
+        )]),
+        LoopTurn::Prose("I could not open the notes.".to_owned()),
+        LoopTurn::Tools(vec![tool_call(
+            "t2",
+            "search_files",
+            json!({"root": "documents:/", "name_contains": "launch notes"}),
+        )]),
+        LoopTurn::Tools(vec![tool_call(
+            "t3",
+            "read_document",
+            json!({"file": "meeting_notes.md"}),
+        )]),
+        LoopTurn::Prose("The launch moves to 14 January.".to_owned()),
+    ]));
+    let rt = agent_turn_runtime(&env, llm.clone());
+    let rid = rt
+        .start_run(loop_req(
+            "@Plant Analyst what did we decide about the launch?",
+        ))
+        .expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+    assert_eq!(done_status(&events), "completed", "events={events:?}");
+    assert!(terminal_text(&events).contains("14 January"));
+    let similar = tool_results(&events)
+        .into_iter()
+        .find(|d| d["name"] == "search_files")
+        .expect("search result");
+    assert_eq!(
+        similar["output"]["similar_files"],
+        json!(["documents:/meeting_notes.md"]),
+        "an empty search must offer close file names"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_is_final_and_is_not_nudged() {
+    let env = LoopEnv::new("agent_refusal");
+    fs::write(env.downloads.join("report.txt"), b"figures").unwrap();
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call(
+            "t1",
+            "move_files",
+            json!({"dest": "desktop:/", "groups": [{"folder": "", "files": ["downloads:/report.txt"]}]}),
+        )]),
+        LoopTurn::Prose("I did not move the file, because you said no.".to_owned()),
+    ]));
+    let rt = agent_turn_runtime(&env, llm.clone());
+    let rid = rt
+        .start_run(loop_req(
+            "@Plant Analyst move report.txt from Downloads to my Desktop",
+        ))
+        .expect("start_run");
+    let events = collect_with_approvals(&rt, &rid, false).await;
+    assert!(
+        events.iter().any(|e| e.event == "approval_required"),
+        "events={events:?}"
+    );
+    assert!(!env.desktop.join("report.txt").exists());
+    assert!(llm.call_count() <= 2, "calls={:?}", llm.calls());
+    assert!(!llm
+        .calls()
+        .iter()
+        .any(|c| c.transcript.contains("Try a different way")));
+}
+
+#[tokio::test]
+async fn try_again_sees_the_turn_that_failed() {
+    let env = LoopEnv::new("agent_again");
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::LlmError("model crashed".to_owned()),
+        LoopTurn::Prose("Here is the poem.".to_owned()),
+    ]));
+    let rt = agent_turn_runtime(&env, llm.clone());
+    let first = rt
+        .start_run(loop_req("@Plant Analyst write a poem about rivers"))
+        .expect("start_run");
+    collect_until_done(&rt, &first).await;
+    let thread_id = rt.get_run(&first).unwrap().unwrap().thread_id;
+    let mut again = loop_req("try again");
+    again.thread_id = thread_id;
+    let second = rt.start_run(again).expect("start_run");
+    collect_until_done(&rt, &second).await;
+    let last = llm.calls().last().unwrap().transcript.clone();
+    assert!(last.contains("poem about rivers"), "transcript={last}");
+}
+
+#[tokio::test]
+async fn a_document_is_not_made_from_a_file_that_was_never_opened() {
+    let env = LoopEnv::new("agent_source");
+    fs::write(env.downloads.join("todo.txt"), b"buy milk").unwrap();
+    let made_up =
+        json!({"title": "Todo", "sections": [{"heading": "Todo", "paragraphs": ["Task 1"]}]});
+    let llm = Arc::new(LoopScriptedLlm::new(vec![
+        LoopTurn::Tools(vec![tool_call("t1", "make_docx", made_up)]),
+        LoopTurn::Prose("I need to read your list first.".to_owned()),
+    ]));
+    let rt = agent_turn_runtime(&env, llm.clone());
+    let rid = rt
+        .start_run(loop_req(
+            "@Plant Analyst turn my todo list into a word document",
+        ))
+        .expect("start_run");
+    let events = collect_until_done(&rt, &rid).await;
+    assert!(
+        !events.iter().any(|e| e.event == "artifact"),
+        "events={events:?}"
+    );
+    let told = llm.calls()[1].transcript.clone();
+    assert!(told.contains("you have not opened any file"));
+    assert!(told.contains("downloads:/todo.txt"), "transcript={told}");
 }

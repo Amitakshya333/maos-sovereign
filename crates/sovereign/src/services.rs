@@ -267,6 +267,10 @@ impl DaemonCompanyVault {
 }
 
 impl CompanyVaultBackend for DaemonCompanyVault {
+    fn is_available(&self) -> bool {
+        self.vault.is_some()
+    }
+
     fn kb_search_as(
         &self,
         caller: &AgentCaller,

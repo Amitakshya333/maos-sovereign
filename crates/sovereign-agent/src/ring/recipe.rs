@@ -12,6 +12,7 @@ const FUTURE_CATALOGUE_TOOLS: &[&str] = &[
     "read_document",
     "archive_files",
     "extract_table",
+    "calc_table",
     "extract_fields",
     "table_to_xlsx",
     "ask_agent",

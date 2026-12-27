@@ -526,7 +526,7 @@ impl AgentLlm for ScriptedLlm {
         &self,
         _role: ModelRole,
         _messages: Vec<ChatMessage>,
-        _opts: CompletionOptions,
+        opts: CompletionOptions,
         _delta_tx: mpsc::UnboundedSender<String>,
     ) -> sovereign_types::Result<CompletionResponse> {
         let call = self
@@ -536,9 +536,22 @@ impl AgentLlm for ScriptedLlm {
         let content = self.outputs.lock().unwrap().pop_front().ok_or_else(|| {
             SovereignError::Internal(format!("scripted outputs exhausted at call {call}"))
         })?;
+        // `{"call": <tool>, "arguments": {..}}` stands for a native tool call.
+        let tool_calls: Vec<sovereign_types::ToolCall> = serde_json::from_str::<Value>(&content)
+            .ok()
+            .filter(|_| !opts.tools.is_empty())
+            .and_then(|v| {
+                Some(sovereign_types::ToolCall {
+                    id: format!("tc_{call}"),
+                    name: v.get("call")?.as_str()?.to_owned(),
+                    arguments: v.get("arguments")?.clone(),
+                })
+            })
+            .into_iter()
+            .collect();
         Ok(CompletionResponse {
             content,
-            tool_calls: Vec::new(),
+            tool_calls,
             model: "ring-eval-scripted".into(),
             finish_reason: Some("stop".into()),
             usage: None,
@@ -3076,7 +3089,7 @@ fn task_files_parse_strictly() {
             .unwrap()
             .outputs
             .len(),
-        6
+        5
     );
     assert_eq!(
         tasks
