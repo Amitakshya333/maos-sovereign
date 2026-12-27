@@ -43,6 +43,16 @@ pub enum TerminalDensity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum FacePref {
+    #[default]
+    Auto,
+    Smooth,
+    Simple,
+    Initials,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum MotionMode {
     #[default]
     Auto,
@@ -97,6 +107,8 @@ pub struct TerminalPrefs {
     pub density: TerminalDensity,
     #[serde(default)]
     pub motion: MotionMode,
+    #[serde(default)]
+    pub faces: FacePref,
     #[serde(default = "default_true")]
     pub mouse: bool,
     #[serde(default)]
@@ -105,6 +117,8 @@ pub struct TerminalPrefs {
     pub last_bot: String,
     #[serde(default = "default_view")]
     pub last_view: String,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
     #[serde(default)]
     pub recent_code_folders: Vec<String>,
 }
@@ -132,10 +146,12 @@ impl Default for TerminalPrefs {
             theme: TerminalTheme::Obsidian,
             density: TerminalDensity::Comfortable,
             motion: MotionMode::Auto,
+            faces: FacePref::Auto,
             mouse: true,
             display: DisplayPrefs::default(),
             last_bot: default_bot(),
             last_view: default_view(),
+            last_seen_at: None,
             recent_code_folders: Vec::new(),
         }
     }
@@ -310,6 +326,19 @@ impl TerminalPrefs {
                     _ => return Err("motion must be one of: auto, full, reduced".to_owned()),
                 };
             }
+            "faces" => {
+                self.faces = match v.to_ascii_lowercase().as_str() {
+                    "auto" => FacePref::Auto,
+                    "smooth" => FacePref::Smooth,
+                    "simple" => FacePref::Simple,
+                    "initials" => FacePref::Initials,
+                    _ => {
+                        return Err(
+                            "faces must be one of: auto, smooth, simple, initials".to_owned(),
+                        )
+                    }
+                };
+            }
             "mouse" => self.mouse = parse_bool(v, "mouse")?,
             "reasoning" | "display.reasoning" => {
                 self.display.reasoning = match v.to_ascii_lowercase().as_str() {
@@ -344,7 +373,7 @@ impl TerminalPrefs {
             }
             _ => {
                 return Err(format!(
-                    "unknown pref key '{key}' (valid: theme, density, motion, mouse, reasoning, tool_activity, developer_mode, last_bot, last_view)"
+                    "unknown pref key '{key}' (valid: theme, density, motion, faces, mouse, reasoning, tool_activity, developer_mode, last_bot, last_view)"
                 ));
             }
         }
