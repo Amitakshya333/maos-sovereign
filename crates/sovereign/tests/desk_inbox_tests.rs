@@ -693,8 +693,20 @@ fn mail_uses_the_real_field_names() {
     assert!(!txt.contains("<b>"));
 
     // Reply goes to Team (doc-writer) with prefilled composer and sends nothing.
+    // `team::enter` may issue read-only loads, never a run, steer, undo, or decision.
     let fx = key(&mut s, Key::Char('r'));
-    assert!(fx.is_empty());
+    assert!(
+        fx.iter().all(|f| matches!(
+            f,
+            Fx::Team(
+                sovereign::tui::desk::rooms::team::Fx::LoadThread { .. }
+                    | sovereign::tui::desk::rooms::team::Fx::LoadRun { .. }
+                    | sovereign::tui::desk::rooms::team::Fx::LoadThreadFiles { .. }
+                    | sovereign::tui::desk::rooms::team::Fx::LoadMemory { .. }
+            )
+        )),
+        "reply must not start a run, steer, undo, or decide: {fx:?}"
+    );
     assert_eq!(s.room, Room::Team);
     assert_eq!(s.who, "doc-writer");
     assert_eq!(
