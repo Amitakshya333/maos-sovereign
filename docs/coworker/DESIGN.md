@@ -19,41 +19,51 @@ Sources:
 The structure follows OpenBot; the values are ours. Put them in one file, `web-gui/src/styles/tokens.css`, as CSS variables. Nothing else in the codebase may hard-code a colour, radius, font size or shadow.
 
 ### D1.1 Type
-- **Sans:** `"Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`. Bundle Inter locally, because we are air-gapped (OFL licence).
-- **Mono:** `ui-monospace, "Cascadia Mono", Consolas, monospace`.
-- **Scale (size / line height):** xs 12/16 · sm 13/18 · md 14/20 (**body**) · lg 15/22 · xl 16/22 · 2xl 18/24 · 3xl 24/30 · display 32/38.
-- **Weights:** 400 body · 500 labels · 600 titles · 700 only the display size.
+- **Sans:** `'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`. Bundle Inter locally, because we are air-gapped (OFL licence).
+- **Mono:** `ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace`.
+- **Scale (size / line height):** xs 11/16 · sm 12/16 · md 13/20 (**body**) · lg 13/20 · xl 15/20 · 2xl 15/20 · 3xl 20/28 · display 20/28.
+- **Weights:** 400 body · 500 labels · 600 titles · 700 display (`--weight-body`, `--weight-label`, `--weight-title`, `--weight-display`).
 
 ### D1.2 Space, size, radius
 - **Spacing** on a 4 px grid: 2 · 4 · 6 · 8 · 12 · 16 · 24 · 32.
 - **Control heights:** 24 (xs) · 28 (sm) · 32 (md) · 36 (lg) · 40 (xl).
-- **Radius:** 6 for inputs and chips · 8 for buttons · 14 for cards · 16 for grouped lists · 22 for message bubbles · 999 for pills · 30 for modals.
+- **Shell dimensions:** `--rail-w: 48px` · `--topbar-h: 36px` · `--statusbar-h: 24px` · `--island-h: 32px` · `--contacts-w: 320px` · `--right-panel-w: 360px`.
+- **Radius:** 4 (`--radius-input`) · 6 (`--radius-btn`, `--radius-card`) · 8 (`--radius-group`, `--radius-bubble`, `--radius-modal`) · 999 (`--radius-pill`). Avatars: 5 (sm) · 6 (md) · 8 (lg) · 12 (xl).
 
 ### D1.3 Colour
 
-| Token | Dark (default) | Light |
-|---|---|---|
-| `--canvas` (app background, sidebars) | `#18181a` | `#f4f4f5` |
-| `--frame` (icon rail, title bar) | `#0e0e10` | `#e7e7ea` |
-| `--surface` (cards, assistant bubble) | `#212124` | `#ffffff` |
-| `--surface-raised` (hover, popovers) | `#28282c` | `#fafafa` |
-| `--text` / `--text-2` / `--text-muted` | `#f5f5f5` / `#d6d6d8` / `#94949a` | `#141416` / `#3a3a3e` / `#6b6b72` |
-| `--hairline` / `--hairline-strong` | `rgba(255,255,255,.05)` / `.08` | `rgba(20,20,22,.08)` / `.12` |
-| `--accent` (**MAOS teal**) | `#14b8a6` (hover `#2dd4bf`, text `#5eead4`) | `#0d9488` (hover `#0f766e`, text `#0f766e`) |
-| `--success` / `--warning` / `--danger` | `#34d399` / `#fbbf24` / `#f87171` | `#16a34a` / `#d97706` / `#dc2626` |
-| `--glass` | `rgba(33,33,36,.78)` + `backdrop-filter: blur(16px)` | `rgba(255,255,255,.78)` + blur |
+| Token | Dark (default) | Light | High contrast |
+|---|---|---|---|
+| `--canvas` (app background, sidebars) | `#0d0e11` | `#f8f8fa` | `#000000` |
+| `--frame` (icon rail, title bar, status line) | `#090a0d` | `#f0f1f4` | `#000000` |
+| `--surface` (cards, assistant bubble) | `#14161b` | `#ffffff` | `#000000` |
+| `--surface-raised` (popovers, raised panels) | `#1c1f26` | `#ffffff` | `#141414` |
+| `--surface-inset` (inputs, insets) | `#0a0b0e` | `#f2f3f6` | `#000000` |
+| `--surface-hover` / `--surface-active` | `#1c1f26` / `#252933` | `rgba(15, 17, 21, 0.045)` / `0.08` | `#1c1c1c` / `#2e2e2e` |
+| `--text` / `--text-2` / `--text-muted` | `#f5f7fa` / `#cad0dc` / `#8c93a3` | `#111317` / `#383b42` / `#5c606b` | `#ffffff` / `#ffffff` / `#f5f5f5` |
+| `--text-faint` (decoration only, never words) | `#4b5162` | `#b4b7c0` | `#9a9a9a` |
+| `--hairline` / `--hairline-strong` / `--border-bright` | `#1f222a` / `#282c36` / `#3a4050` | `rgba(15, 17, 21, 0.08)` / `0.14` / `0.26` | `#ffffff` / `#ffffff` / `#ffffff` |
+| `--accent` (lines, focus, indicators) | `#14b8a6` (hover `#2dd4bf`, text `#5eead4`) | `#0f766e` (hover `#0d625b`, text `#0f766e`) | `#2dd4bf` (hover `#5eead4`, text `#5eead4`) |
+| `--accent-fill` / `--accent-fill-hover` (filled controls, user bubble) | `#0f766e` / `#11857c` (`--accent-ink: #ffffff`) | `#0f766e` / `#0d625b` (`--accent-ink: #ffffff`) | `#2dd4bf` / `#5eead4` (`--accent-ink: #000000`) |
+| `--accent-subtle` | `rgba(15, 158, 144, 0.12)` | `rgba(15, 118, 110, 0.10)` | `rgba(45, 212, 191, 0.25)` |
+| `--success` / `--warning` / `--danger` / `--info` | `#34d399` / `#fbbf24` / `#f87171` / `#60a5fa` | `#1a8754` / `#b4690e` / `#c43232` / `#1d6fa5` | `#00ff00` / `#ffff00` / `#ff6666` / `#00ffff` |
+| `--diff-add-bg` / `--diff-del-bg` | `#102820` / `#2c161a` | `#dcf1e5` / `#f8e0e0` | `#003300` / `#330000` |
+| `--glass` / `--glass-island` | `rgba(24, 24, 28, 0.90)` / `rgba(15, 15, 18, 0.94)` | `rgba(255, 255, 255, 0.92)` / `rgba(17, 19, 23, 0.94)` | `rgba(0, 0, 0, 0.92)` / `#000000` |
+| `--glass-border` | `rgba(255, 255, 255, 0.12)` | `rgba(15, 17, 21, 0.14)` | `#ffffff` |
+| `--shadow-float` | `0 8px 24px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.36)` | `0 6px 20px rgba(15, 17, 21, 0.10), 0 1px 3px rgba(15, 17, 21, 0.06)` | `none` |
+| `--focus-ring` | `2px solid var(--accent)` | `2px solid var(--accent)` | `2px solid #ffff00` |
 
 **Rules:**
-- Cards are **flat**: a 1 px hairline and no shadow.
-- Only floating surfaces (popovers, menus, the island, modals) get a shadow, and only in dark mode: `0 12px 32px rgba(0,0,0,.45)`. Light mode uses `--hairline-strong` instead.
-- The **user bubble** is `--accent` filled with white text.
+- Cards are **flat**: a 1 px hairline and no shadow (`--shadow-none`).
+- Only floating surfaces (popovers, menus, the island, modals) get `--shadow-float`. High contrast uses `none`.
+- Filled primary controls and the **user bubble** (`--bubble-user`, `--cta-bg`, `--primary`) use `--accent-fill` (hover `--accent-fill-hover`) with `--accent-ink` so text passes WCAG >= 4.5:1.
 - The **assistant bubble** is `--surface` with no border in dark mode and a hairline in light mode.
 - Each coworker has a **chat colour** (D4) that tints only its avatar and its "working" dot, never the bubbles.
 
 ### D1.4 Motion
-- Hover changes snap (0 ms).
-- State transitions use 120–240 ms `cubic-bezier(.2,.8,.2,1)`.
-- Respect `prefers-reduced-motion`: no shimmer and no fades, instant swaps.
+- Hover changes snap (`--dur-hover: 0ms`).
+- State transitions use `--dur-state: 150ms` and chunk transitions `--dur-chunk: 240ms` with `--ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1)`.
+- Respect `prefers-reduced-motion`: durations drop to `0ms` (`0.001ms` on animations/transitions), no shimmer and no fades.
 
 ---
 
