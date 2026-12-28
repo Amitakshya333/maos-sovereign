@@ -1,0 +1,209 @@
+/* Desk CommandOverlay styles (docs/gui/PLAN.md sections 2, 3.2, 6).
+ * Floating overlay: shadow uses var(--shadow-float); zero blurs, zero gradients,
+ * zero literal colors, zero numeric font-size / border-radius / box-shadow.
+ */
+
+.dk-cmd-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: calc(var(--topbar-h) + var(--space-32)) var(--space-16) var(--space-24);
+  background-color: var(--scrim-bg);
+}
+
+.dk-cmd-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 560px;
+  max-height: calc(100vh - var(--topbar-h) - var(--space-32) * 2);
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-modal);
+  background-color: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-float);
+}
+
+.dk-cmd-input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  height: var(--h-xl);
+  padding: 0 var(--space-12);
+  border-bottom: 1px solid var(--hairline);
+  background-color: var(--surface-raised);
+}
+
+.dk-cmd-input-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.dk-cmd-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background-color: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  font-weight: var(--weight-body);
+}
+
+.dk-cmd-input:focus,
+.dk-cmd-input:focus-visible {
+  outline: none;
+  border: none;
+  background-color: transparent;
+}
+
+.dk-cmd-input::placeholder {
+  color: var(--text-muted);
+}
+
+.dk-cmd-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dk-cmd-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dk-cmd-group + .dk-cmd-group {
+  margin-top: var(--space-6);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--hairline);
+}
+
+.dk-cmd-group-label {
+  padding: var(--space-4) var(--space-8);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  text-transform: lowercase;
+}
+
+.dk-cmd-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  width: 100%;
+  min-height: var(--h-md);
+  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12);
+  border: 1px solid transparent;
+  border-radius: var(--radius-input);
+  background-color: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--weight-body);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-hover) var(--ease-standard),
+    color var(--dur-hover) var(--ease-standard);
+}
+
+.dk-cmd-item:hover {
+  background-color: var(--surface-hover);
+  color: var(--text);
+}
+
+.dk-cmd-item.active {
+  background-color: var(--surface-active);
+  color: var(--text);
+}
+
+.dk-cmd-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: var(--space-4);
+  bottom: var(--space-4);
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+}
+
+.dk-cmd-item:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.dk-cmd-item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-cmd-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: 0 0 auto;
+}
+
+.dk-cmd-item-hint {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.dk-cmd-empty {
+  padding: var(--space-24) var(--space-12);
+  text-align: center;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  color: var(--text-muted);
+}
+
+.dk-cmd-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  height: var(--h-sm);
+  padding: 0 var(--space-12);
+  border-top: 1px solid var(--hairline);
+  background-color: var(--frame);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+.dk-cmd-footer-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+.dk-cmd-footer-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+}
