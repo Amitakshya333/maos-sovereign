@@ -44,7 +44,7 @@ The structure follows OpenBot; the values are ours. Put them in one file, `web-g
 | `--text-faint` (decoration only, never words) | `#4b5162` | `#b4b7c0` | `#9a9a9a` |
 | `--hairline` / `--hairline-strong` / `--border-bright` | `#1f222a` / `#282c36` / `#3a4050` | `rgba(15, 17, 21, 0.08)` / `0.14` / `0.26` | `#ffffff` / `#ffffff` / `#ffffff` |
 | `--accent` (lines, focus, indicators) | `#14b8a6` (hover `#2dd4bf`, text `#5eead4`) | `#0f766e` (hover `#0d625b`, text `#0f766e`) | `#2dd4bf` (hover `#5eead4`, text `#5eead4`) |
-| `--accent-fill` / `--accent-fill-hover` (filled controls, user bubble) | `#0f766e` / `#11857c` (`--accent-ink: #ffffff`) | `#0f766e` / `#0d625b` (`--accent-ink: #ffffff`) | `#2dd4bf` / `#5eead4` (`--accent-ink: #000000`) |
+| `--accent-fill` / `--accent-fill-hover` (filled controls, user bubble) | `#0f766e` / `#0d665f` (`--accent-ink: #ffffff`) | `#0f766e` / `#0d625b` (`--accent-ink: #ffffff`) | `#2dd4bf` / `#5eead4` (`--accent-ink: #000000`) |
 | `--accent-subtle` | `rgba(15, 158, 144, 0.12)` | `rgba(15, 118, 110, 0.10)` | `rgba(45, 212, 191, 0.25)` |
 | `--success` / `--warning` / `--danger` / `--info` | `#34d399` / `#fbbf24` / `#f87171` / `#60a5fa` | `#1a8754` / `#b4690e` / `#c43232` / `#1d6fa5` | `#00ff00` / `#ffff00` / `#ff6666` / `#00ffff` |
 | `--diff-add-bg` / `--diff-del-bg` | `#102820` / `#2c161a` | `#dcf1e5` / `#f8e0e0` | `#003300` / `#330000` |
