@@ -451,54 +451,94 @@ fn parse_artifacts(v: &Value) -> Vec<String> {
 }
 
 /// Convert a daemon run JSON object into a sanitized `RunEntry`.
+/// Accepts both a flat run object (inside `GET /api/ring/threads/{id}` `runs[]`)
+/// and the wrapped `GET /api/ring/runs/{id}` payload `{ "run": { ... }, "plan": ..., "delegations": ..., "artifacts": ... }`.
 pub fn parse_run_entry(v: &Value, crew: &[Mate]) -> RunEntry {
-    let run_id = v
+    let run_obj = v.get("run").filter(|x| x.is_object()).unwrap_or(v);
+    let run_id = run_obj
         .get("run_id")
+        .or_else(|| v.get("run_id"))
         .and_then(Value::as_str)
         .map(clean_one)
         .unwrap_or_default();
-    let turn_index = v.get("turn_index").and_then(Value::as_u64).unwrap_or(0);
-    let raw_prompt = v
+    let turn_index = run_obj
+        .get("turn_index")
+        .or_else(|| v.get("turn_index"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw_prompt = run_obj
         .get("prompt")
+        .or_else(|| v.get("prompt"))
         .and_then(Value::as_str)
         .map(clean_multi)
         .unwrap_or_default();
     let prompt = rows::strip_leading_mention(&raw_prompt, crew);
-    let status = v
+    let status = run_obj
         .get("status")
+        .or_else(|| v.get("status"))
         .and_then(Value::as_str)
         .map(clean_one)
         .unwrap_or_else(|| "completed".to_owned());
-    let summary = v
+    let summary = run_obj
         .get("summary")
+        .or_else(|| run_obj.get("reply"))
+        .or_else(|| v.get("summary"))
         .or_else(|| v.get("reply"))
         .and_then(Value::as_str)
         .map(clean_multi)
         .unwrap_or_default();
-    let plan = parse_plan_steps(v);
+    let plan = {
+        let p = parse_plan_steps(v);
+        if p.is_empty() && v.get("run").is_some() {
+            parse_plan_steps(run_obj)
+        } else {
+            p
+        }
+    };
     let delegations = v
         .get("delegations")
+        .or_else(|| run_obj.get("delegations"))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(parse_delegation).collect())
         .unwrap_or_default();
-    let artifacts = parse_artifacts(v);
-    let duration_secs = v
+    let artifacts = {
+        let a = parse_artifacts(v);
+        if a.is_empty() && v.get("run").is_some() {
+            parse_artifacts(run_obj)
+        } else {
+            a
+        }
+    };
+    let duration_secs = run_obj
         .get("duration_ms")
+        .or_else(|| v.get("duration_ms"))
         .and_then(Value::as_u64)
         .map(|ms| ms / 1000)
-        .or_else(|| v.get("duration_secs").and_then(Value::as_u64));
-    let undoable = v
+        .or_else(|| {
+            run_obj
+                .get("duration_secs")
+                .or_else(|| v.get("duration_secs"))
+                .and_then(Value::as_u64)
+        });
+    let undoable = run_obj
         .get("undoable")
+        .or_else(|| v.get("undoable"))
         .and_then(Value::as_array)
         .map(Vec::len)
         .or_else(|| {
-            v.get("undoable_count")
+            run_obj
+                .get("undoable_count")
+                .or_else(|| v.get("undoable_count"))
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
         })
         .unwrap_or(0);
-    let details_loaded =
-        v.get("plan").is_some() || v.get("delegations").is_some() || v.get("artifacts").is_some();
+    let details_loaded = v.get("plan").is_some()
+        || v.get("delegations").is_some()
+        || v.get("artifacts").is_some()
+        || run_obj.get("plan").is_some()
+        || run_obj.get("delegations").is_some()
+        || run_obj.get("artifacts").is_some();
     let shown_chars = summary.chars().count();
     RunEntry {
         run_id,
@@ -2199,6 +2239,7 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
             let mut runs = parse_thread_runs(&value, &s.data.crew);
             let active_run_id = value
                 .get("active_run_id")
+                .or_else(|| value.pointer("/thread/active_run_id"))
                 .and_then(Value::as_str)
                 .map(clean_one)
                 .filter(|id| !id.is_empty());
@@ -2249,10 +2290,26 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
             run_id,
             value,
         } => {
-            let parsed = parse_run_entry(&value, &s.data.crew);
+            let mut parsed = parse_run_entry(&value, &s.data.crew);
             if let Some(run) = active_thread_run_mut(s, &thread_id, &run_id) {
                 let notes = run.steer_notes.clone();
                 let approval_note = run.approval_note.clone();
+                let prev_prompt = run.prompt.clone();
+                let prev_summary = run.summary.clone();
+                let prev_draft = run.draft_buf.clone();
+                if parsed.run_id.is_empty() {
+                    parsed.run_id = run_id.clone();
+                }
+                if parsed.prompt.is_empty() && !prev_prompt.is_empty() {
+                    parsed.prompt = prev_prompt;
+                }
+                if parsed.summary.is_empty() && !prev_summary.is_empty() {
+                    parsed.summary = prev_summary;
+                }
+                if parsed.draft_buf.is_empty() && !prev_draft.is_empty() {
+                    parsed.draft_buf = prev_draft;
+                    parsed.shown_chars = parsed.draft_buf.chars().count();
+                }
                 *run = parsed;
                 run.steer_notes = notes;
                 if run.approval_note.is_none() {

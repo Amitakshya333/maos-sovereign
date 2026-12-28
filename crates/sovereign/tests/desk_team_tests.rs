@@ -624,3 +624,85 @@ fn home_and_team_grid_empty_long_and_running() {
     let cl = render(&mut sl, 152, 42);
     assert_eq!((cl.w, cl.h), (152, 42));
 }
+
+#[test]
+fn wrapped_run_loaded_and_thread_loaded_preserve_prompt_and_answer() {
+    let mut s = make_state();
+    install_thread(
+        &mut s,
+        "inspector",
+        "th_1",
+        vec![sample_run("rr_1", "running", "initial prompt")],
+    );
+
+    // Exact shape returned by GET /api/ring/runs/{run_id}
+    let wrapped = json!({
+        "run": {
+            "run_id": "rr_1",
+            "turn_index": 0,
+            "prompt": "@Monitor can tell hi",
+            "status": "completed",
+            "summary": "Hi there! How can I assist you today?",
+            "undoable": []
+        },
+        "plan": null,
+        "delegations": [],
+        "artifacts": []
+    });
+    let _ = team::apply(
+        &mut s,
+        team::Msg::RunLoaded {
+            thread_id: "th_1".to_owned(),
+            run_id: "rr_1".to_owned(),
+            value: wrapped,
+        },
+    );
+    let run = &s.team.threads["th_1"].runs[0];
+    assert_eq!(run.run_id, "rr_1");
+    assert_eq!(run.prompt, "@Monitor can tell hi");
+    assert_eq!(run.summary, "Hi there! How can I assist you today?");
+    assert_eq!(run.status, "completed");
+
+    // Verify rendering actually shows both question and answer in the canvas
+    s.who = "inspector".to_owned();
+    s.room = Room::Team;
+    let c = render(&mut s, 120, 36);
+    let all_text: String = (0..c.h)
+        .map(|y| c.row_text(y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("can tell hi"),
+        "expected user prompt in canvas"
+    );
+    assert!(
+        all_text.contains("Hi there! How can I assist you today?"),
+        "expected coworker answer in canvas"
+    );
+
+    // Exact shape returned by GET /api/ring/threads/{thread_id} with nested thread.active_run_id
+    let thread_val = json!({
+        "thread": {
+            "thread_id": "th_2",
+            "active_run_id": "rr_2"
+        },
+        "runs": [{
+            "run_id": "rr_2",
+            "turn_index": 0,
+            "prompt": "status check",
+            "status": "running",
+            "summary": ""
+        }]
+    });
+    let fx = team::apply(
+        &mut s,
+        team::Msg::ThreadLoaded {
+            thread_id: "th_2".to_owned(),
+            value: thread_val,
+        },
+    );
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Team(team::Fx::WatchRun { run_id, .. }) if run_id == "rr_2"
+    )));
+}

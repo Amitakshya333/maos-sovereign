@@ -1705,9 +1705,17 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     };
     let ex = lw + i32::from(lw > 0);
     let ew = w - ex - aw;
-    let show_term_inline = ew > 20 && h >= 34;
+    let show_term_inline = ew > 20 && h >= 24;
     let show_term_overlay = s.code.pty.open_overlay && !show_term_inline;
-    let term_h = if show_term_inline { TERM_H } else { 0 };
+    let term_h = if show_term_inline {
+        if h >= 34 {
+            TERM_H
+        } else {
+            7
+        }
+    } else {
+        0
+    };
     let editor_shown = ew > 20 && !show_term_overlay;
 
     // 1. Files sidebar.
@@ -1737,11 +1745,6 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         if term_h > 0 {
             let ty = h - 1 - term_h;
             s.code.pty.draw(c, ex, ty, ew, term_h);
-            if !s.code.pty.focused {
-                let hint = "F6  type here";
-                let hx = ex + ew - text::len(hint) as i32 - 2;
-                c.put(hx, ty + 1, hint, tones.muted, Ink::default());
-            }
         }
     } else {
         s.code.editor_rect = (0, 0, 0, 0);
