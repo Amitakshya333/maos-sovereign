@@ -724,3 +724,297 @@ fn size_and_mode_grid_renders_without_panic() {
         }
     }
 }
+
+fn canvas_text(c: &Canvas<msg::Act>) -> String {
+    (0..c.h)
+        .map(|y| c.row_text(y))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn c4_02_all_seven_lists_scroll_selected_item_into_view() {
+    // 1. Vault
+    let mut s = make_state();
+    s.room = Room::Library;
+    s.tab[Room::Library.idx()] = 0;
+    s.library.vault_loaded = true;
+    s.library.vault_groups = vec![library::VaultGroup {
+        header: "Company".to_owned(),
+        scope: "_company".to_owned(),
+        items: (0..20)
+            .map(|i| library::VaultItem {
+                path: format!("n{i}.md"),
+                scope: "_company".to_owned(),
+                title: format!("VaultNote-{i:02}"),
+                date: None,
+                anomaly_count: 0,
+                tags: Vec::new(),
+                snippet: None,
+            })
+            .collect(),
+    }];
+    s.library.vault_selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("VaultNote-18"));
+
+    // 2. Files
+    s.tab[Room::Library.idx()] = 1;
+    s.data.files = (0..20)
+        .map(|i| FileRow {
+            id: format!("f{i}"),
+            name: format!("Report-{i:02}.md"),
+            kind: "md".to_owned(),
+            vpath: format!("/r{i}.md"),
+            role: "produced".to_owned(),
+            artifact_id: None,
+            thread_id: None,
+        })
+        .collect();
+    s.library.files_selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("Report-18.md"));
+
+    // 3. Evidence
+    s.tab[Room::Library.idx()] = 2;
+    s.library.evidence_searched = true;
+    s.library.evidence_hits = (0..20)
+        .map(|i| KbHit {
+            doc_id: format!("d{i}"),
+            chunk_id: format!("c{i}"),
+            text: format!("Evidence snippet {i}"),
+            score: 0.9,
+            source_path: format!("docs/Source-{i:02}.pdf"),
+            page: Some(i as u32 + 1),
+            requires_review: false,
+        })
+        .collect();
+    s.library.evidence_selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("Source-18.pdf"));
+
+    // 4. Memory
+    s.tab[Room::Library.idx()] = 3;
+    s.library.memory_loaded = true;
+    s.library.about_me = (0..20)
+        .map(|i| library::MemoryEntry {
+            id: i,
+            target: "about_me".to_owned(),
+            kind: "fact".to_owned(),
+            value: format!("MemoryFact-{i:02}"),
+            expires_at: None,
+        })
+        .collect();
+    s.library.memory_selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("MemoryFact-18"));
+
+    // 5. Routines (List mode)
+    s.room = Room::Routines;
+    s.tab[Room::Routines.idx()] = 1;
+    s.routines.loaded = true;
+    s.routines.routines = (0..20)
+        .map(|i| make_routine(&format!("rt-{i:02}"), "daily 09:00", true))
+        .collect();
+    s.routines.selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("Routine rt-18"));
+
+    // 6. Models
+    s.room = Room::System;
+    s.tab[Room::System.idx()] = 1;
+    s.data.models = (0..20)
+        .map(|i| ModelRow {
+            id: format!("model-item-{i:02}"),
+            resident: i == 0,
+            size_bytes: Some(1_073_741_824),
+            available: true,
+            missing_reason: None,
+        })
+        .collect();
+    s.system.model_selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("model-item-18"));
+
+    // 7. Activity (filtered_activity reverses order, so index 18 is seq 1)
+    s.tab[Room::System.idx()] = 2;
+    s.system.audit_events = (0..20)
+        .map(|i| make_audit_event(i as u64, json!({ "kind": "ring_run_completed" })))
+        .collect();
+    s.system.activity_selected = 18;
+    assert!(canvas_text(&render(&mut s, 94, 29)).contains("#1 ·"));
+}
+
+#[test]
+fn c4_03_detail_canvases_scale_and_scroll_beyond_200_lines() {
+    let mut s = make_state();
+    s.room = Room::Library;
+    s.tab[Room::Library.idx()] = 0;
+    s.library.vault_loaded = true;
+    let body_250 = (1..=250)
+        .map(|i| format!("VaultLine {i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.library.vault_note = serde_json::from_value(json!({
+        "path": "long.md",
+        "scope": "_company",
+        "title": "Long note",
+        "content_md": body_250,
+    }))
+    .ok();
+    s.library.detail_scroll = 500;
+    assert!(canvas_text(&render(&mut s, 120, 36)).contains("VaultLine 250"));
+
+    // Files preview scroll (60 lines).
+    s.tab[Room::Library.idx()] = 1;
+    s.data.files = vec![FileRow {
+        id: "f1".to_owned(),
+        name: "preview.txt".to_owned(),
+        kind: "text".to_owned(),
+        vpath: "/preview.txt".to_owned(),
+        role: "produced".to_owned(),
+        artifact_id: Some("art-1".to_owned()),
+        thread_id: None,
+    }];
+    s.library.files_selected = 0;
+    let prev_60 = (1..=60)
+        .map(|i| format!("FileLine {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.library.artifact_preview = Some(("art-1".to_owned(), prev_60, false));
+    s.library.detail_scroll = 200;
+    assert!(canvas_text(&render(&mut s, 120, 36)).contains("FileLine 60"));
+
+    // Evidence detail scroll (60 lines).
+    s.tab[Room::Library.idx()] = 2;
+    s.library.evidence_searched = true;
+    let ev_60 = (1..=60)
+        .map(|i| format!("EvidenceLine {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.library.evidence_hits = vec![KbHit {
+        doc_id: "d1".to_owned(),
+        chunk_id: "c1".to_owned(),
+        text: ev_60,
+        score: 0.9,
+        source_path: "evidence.txt".to_owned(),
+        page: Some(1),
+        requires_review: false,
+    }];
+    s.library.evidence_selected = 0;
+    s.library.detail_scroll = 200;
+    assert!(canvas_text(&render(&mut s, 120, 36)).contains("EvidenceLine 60"));
+}
+
+#[test]
+fn c4_10_week_grid_separates_0900_and_1000_mon_routines() {
+    let mut s = make_state();
+    s.room = Room::Routines;
+    s.tab[Room::Routines.idx()] = 0;
+    s.routines.loaded = true;
+    s.routines.now_unix = 1_798_354_800;
+    s.routines.offset_secs = 0;
+    s.routines.routines = vec![
+        RoutineRow {
+            title_sentence: "EarlyCheck".to_owned(),
+            ..make_routine("r9", "Mon 09:00", true)
+        },
+        RoutineRow {
+            title_sentence: "LateCheck".to_owned(),
+            ..make_routine("r10", "Mon 10:00", true)
+        },
+    ];
+    let c = render(&mut s, 94, 29);
+    let y9 = (0..c.h).find(|&y| c.row_text(y).contains("Early"));
+    let y10 = (0..c.h).find(|&y| c.row_text(y).contains("Late"));
+    assert!(y9.is_some() && y10.is_some(), "expected both routines:\n{}", canvas_text(&c));
+    assert_ne!(y9, y10, "09:00 and 10:00 routines must occupy distinct rows");
+}
+
+#[test]
+fn c4_11_list_mode_reserves_recent_runs_with_many_routines() {
+    let mut s = make_state();
+    s.room = Room::Routines;
+    s.tab[Room::Routines.idx()] = 1;
+    s.routines.loaded = true;
+    s.routines.now_unix = 1_798_354_800;
+    s.routines.offset_secs = 0;
+    s.routines.routines = (0..8)
+        .map(|i| make_routine(&format!("r{i}"), "daily 09:00", true))
+        .collect();
+    s.routines.runs = (0..3)
+        .map(|i| routines::RoutineRunRow {
+            status: "completed".to_owned(),
+            at: "2026-12-27T09:00:00Z".to_owned(),
+            summary: format!("RunSummary-{i}"),
+        })
+        .collect();
+    let txt = canvas_text(&render(&mut s, 94, 29));
+    assert!(txt.contains("Recent runs"), "Recent runs hidden:\n{txt}");
+    assert!(txt.contains("RunSummary-0"), "Run row hidden:\n{txt}");
+}
+
+#[test]
+fn c4_12_vault_graph_hits_and_right_rail_overflow_counts() {
+    let mut s = make_state();
+    s.room = Room::Library;
+    s.tab[Room::Library.idx()] = 0;
+    s.library.vault_loaded = true;
+    s.data.vault_graph_open = false;
+    s.library.vault_note = serde_json::from_value(json!({
+        "path": "hub.md",
+        "scope": "_company",
+        "title": "Hub",
+        "content_md": "Hub note",
+        "links": ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"],
+        "tags": ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]
+    }))
+    .ok();
+    s.library.vault_backlinks = (0..7)
+        .map(|i| sovereign::daemon_client::vault::VaultBacklinkRow {
+            source_path: format!("b{i}.md"),
+            title: format!("Backlink {i}"),
+            snippet: String::new(),
+        })
+        .collect();
+    let txt = canvas_text(&render(&mut s, 152, 42));
+    assert!(txt.contains("+3 more"), "missing +3 more overflow indicator:\n{txt}");
+
+    // Graph node hit target.
+    s.data.vault_graph_open = true;
+    s.library.vault_graph = Some(library::GraphLayout {
+        nodes: vec![library::GraphNode {
+            id: "node-alpha.md".to_owned(),
+            label: "Alpha".to_owned(),
+            scope: "_company".to_owned(),
+            degree: 2,
+            x: 0.5,
+            y: 0.5,
+        }],
+        edges: Vec::new(),
+        total_nodes: 1,
+    });
+    let cg = render(&mut s, 120, 36);
+    let mut found_hit = false;
+    for y in 0..cg.h {
+        for x in 0..cg.w {
+            if matches!(
+                cg.at(x, y),
+                Some(msg::Act::Library(library::Act::OpenNote(id))) if id == "node-alpha.md"
+            ) {
+                found_hit = true;
+                break;
+            }
+        }
+        if found_hit {
+            break;
+        }
+    }
+    assert!(found_hit, "vault graph node must register OpenNote hit target");
+}
+
+#[test]
+fn c6_05_routine_run_row_reads_triggered_at_and_error_fallback() {
+    let row = routines::parse_routine_run_row(&json!({
+        "status": "failed",
+        "triggered_at": "2026-12-27T10:15:00Z",
+        "summary": "   ",
+        "error": "Disk full"
+    }));
+    assert_eq!(row.at, "2026-12-27T10:15:00Z");
+    assert_eq!(row.summary, "Disk full");
+}

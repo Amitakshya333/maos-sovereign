@@ -24,6 +24,17 @@ impl Rgb {
     }
 }
 
+fn is_unsafe_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{061C}'
+            | '\u{FEFF}'
+    )
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Ink {
     pub bg: Option<Rgb>,
@@ -67,6 +78,7 @@ pub struct Canvas<A> {
     pub tones: Tones,
     pub look: Look,
     pub hits: Vec<Hit<A>>,
+    pub popup_anchor: Option<(i32, i32, i32)>,
     cells: Vec<Cell>,
 }
 
@@ -91,6 +103,7 @@ impl<A: Clone> Canvas<A> {
             tones,
             look,
             hits: Vec::new(),
+            popup_anchor: None,
             cells: vec![blank; count],
         }
     }
@@ -108,7 +121,7 @@ impl<A: Clone> Canvas<A> {
     pub fn put(&mut self, mut x: i32, y: i32, s: &str, fg: Rgb, ink: Ink) -> i32 {
         if y < 0 || y >= self.h || self.w <= 0 {
             for ch in s.chars() {
-                if ch == '\u{2060}' {
+                if ch == '\u{2060}' || is_unsafe_zero_width(ch) {
                     continue;
                 }
                 if let Some(cw) = UnicodeWidthChar::width(ch) {
@@ -120,7 +133,7 @@ impl<A: Clone> Canvas<A> {
 
         let mut prev_x: Option<i32> = None;
         for ch in s.chars() {
-            if ch == '\u{2060}' {
+            if ch == '\u{2060}' || is_unsafe_zero_width(ch) {
                 continue;
             }
             let Some(cw) = UnicodeWidthChar::width(ch) else {

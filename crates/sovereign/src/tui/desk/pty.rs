@@ -167,7 +167,13 @@ impl PtyState {
 
         c.fill(x, y, w, h, term_bg);
         // Top divider rule.
-        c.put(x, y, &rule_ch.repeat(w as usize), border_col, Ink::default());
+        c.put(
+            x,
+            y,
+            &rule_ch.repeat(w as usize),
+            border_col,
+            Ink::default(),
+        );
 
         let header_y = if h >= 2 { y + 1 } else { y };
         if h >= 2 {
@@ -179,10 +185,19 @@ impl PtyState {
             } else {
                 tones.muted
             };
+            let dot_ch = if c.look.ascii {
+                if self.focused {
+                    "*"
+                } else {
+                    "o"
+                }
+            } else {
+                "●"
+            };
             c.put(
                 x + 2,
                 header_y,
-                "●",
+                dot_ch,
                 dot_col,
                 Ink {
                     bg: Some(head_bg),
@@ -200,12 +215,17 @@ impl PtyState {
                 },
                 Ink {
                     bold: true,
+                    reverse: plain && self.focused,
                     bg: Some(head_bg),
                     ..Ink::default()
                 },
             );
             let hint = if self.focused {
-                "active · F6 back"
+                if c.look.ascii {
+                    "active - F6 back"
+                } else {
+                    "active · F6 back"
+                }
             } else {
                 "F6 focus"
             };
@@ -222,6 +242,7 @@ impl PtyState {
                     },
                     Ink {
                         bold: self.focused,
+                        reverse: plain && self.focused,
                         bg: Some(head_bg),
                         ..Ink::default()
                     },

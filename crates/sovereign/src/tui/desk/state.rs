@@ -9,6 +9,7 @@ use super::rows::{
     build_asks, default_crew, Ask, FileRow, InboxRow, Mate, ModelRow, RoutineRow, RunRow, ThreadRow,
 };
 use super::tone::{for_theme, Tones};
+use crate::cli_output::sanitize_terminal_text;
 use crate::tui::shell::state::StatusSnapshot;
 use crate::tui::shell::theme::{ColorMode, ThemeId};
 use sovereign_types::{ApprovalRequest, NetStatus};
@@ -348,7 +349,7 @@ impl DeskState {
 
     pub fn say(&mut self, text: impl Into<String>, tone: Tone) {
         self.toast = Some(Toast {
-            text: text.into(),
+            text: sanitize_terminal_text(&text.into()),
             tone,
             at: self.now,
         });

@@ -646,21 +646,11 @@ pub fn composer(
         tones.accent
     };
 
-    let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
     kit::soft(c, x, y, w, h, tones.raised);
     let left_bar = if c.look.ascii { "|" } else { "┃" };
-    let bar_bg = if plain { None } else { Some(tones.raised) };
+    // Match kit::soft's border background (None / canvas) so corners do not notch.
     for j in 1..(h - 1) {
-        c.put(
-            x,
-            y + j,
-            left_bar,
-            accent,
-            Ink {
-                bg: bar_bg,
-                ..Ink::default()
-            },
-        );
+        c.put(x, y + j, left_bar, accent, Ink::default());
     }
 
     if ring_off {
@@ -773,11 +763,12 @@ pub fn composer(
     }
     c.hit(x, y, w, h, Act::Nothing);
 
+    c.popup_anchor = None;
     if !ring_off {
         let items = pop_items(s);
         if !items.is_empty() {
             s.popup = Some(Popup { items });
-            draw_popup_now(c, s, x, y, w);
+            c.popup_anchor = Some((x, y, w));
         }
     }
     y
@@ -855,15 +846,18 @@ fn draw_popup_now(c: &mut Canvas<Act>, s: &mut DeskState, x: i32, anchor_y: i32,
     }
 }
 
-/// Re-draw the completion popup above the bottom composer after room drawing finishes.
+/// Draw the completion popup once above the composer anchor after room drawing finishes.
 pub fn draw_popup(c: &mut Canvas<Act>, s: &mut DeskState) {
     if let Some(ref popup) = s.popup {
         if popup.items.is_empty() {
             return;
         }
-        let pw = (c.w - 6).clamp(20, 66);
-        let px = ((c.w - pw) / 2).max(2);
-        let py = (c.h - 6).max(2);
+        let (px, py, pw) = c.popup_anchor.unwrap_or_else(|| {
+            let pw = (c.w - 6).clamp(20, 66);
+            let px = ((c.w - pw) / 2).max(2);
+            let py = (c.h - 6).max(2);
+            (px, py, pw)
+        });
         draw_popup_now(c, s, px, py, pw);
     }
 }

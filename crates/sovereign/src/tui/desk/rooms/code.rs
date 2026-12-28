@@ -861,26 +861,110 @@ pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
     fx
 }
 
-pub fn poll(_s: &mut DeskState) -> Vec<msg::Fx> {
+fn normalize_rel_path(raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    let mut s = slash.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_owned()
+}
+
+/// Compute layout and fitted inner `(cols, rows)` for the embedded PTY.
+/// `pty.rs` reserves 3 columns for border/padding (`draw_cols = w - 3`)
+/// and 2 rows for divider + header (`body_y = y + 2`).
+pub fn pty_layout(
+    w: i32,
+    h: i32,
+    details: bool,
+    open_overlay: bool,
+) -> (bool, bool, i32, i32, i32, u16, u16) {
+    let lw = if details && w >= 124 { FILES_W } else { 0 };
+    let aw = if w >= 96 {
+        54.min((w as f64 * 0.36).floor() as i32)
+    } else {
+        w
+    };
+    let ex = lw + i32::from(lw > 0);
+    let ew = w - ex - aw;
+    let show_term_inline = ew > 20 && h >= 24;
+    let show_term_overlay = open_overlay && !show_term_inline;
+    let term_h = if show_term_inline {
+        if h >= 34 {
+            TERM_H
+        } else {
+            7
+        }
+    } else {
+        0
+    };
+    let (pw, ph) = if show_term_overlay && ew > 20 {
+        (ew, (h - 2).max(0))
+    } else if show_term_overlay {
+        (w, (h - 2).max(0))
+    } else if show_term_inline {
+        (ew, term_h)
+    } else if ew > 20 {
+        (ew, (h - 2).max(0))
+    } else {
+        (w, (h - 2).max(0))
+    };
+    let cols = (pw - 3).max(1) as u16;
+    let rows = (ph - if ph >= 2 { 2 } else { 1 }).max(1) as u16;
+    (
+        show_term_inline,
+        show_term_overlay,
+        ex,
+        ew,
+        term_h,
+        cols,
+        rows,
+    )
+}
+
+pub fn poll(s: &mut DeskState) -> Vec<msg::Fx> {
+    let (_, _, _, _, _, cols, rows) =
+        pty_layout(s.size.0, s.size.1, s.details, s.code.pty.open_overlay);
+    if let (Some(sid), Some(pty_id)) = (s.code.session_id.clone(), s.code.pty.pty_id.clone()) {
+        if s.code.pty.should_send_resize(rows, cols, s.now) {
+            return vec![msg::Fx::Code(Fx::PtyResize {
+                session_id: sid,
+                pty_id,
+                cols,
+                rows,
+            })];
+        }
+    }
     Vec::new()
 }
 
 pub fn key(s: &mut DeskState, k: &Key) -> Option<Vec<msg::Fx>> {
     // F6 toggles terminal focus and opens the PTY lazily.
     if *k == Key::F(6) {
+        let (inline_now, _, _, _, _, _, _) = pty_layout(s.size.0, s.size.1, s.details, false);
         if s.code.pty.focused {
             s.code.pty.focused = false;
-            if s.size.1 < 34 {
+            if !inline_now {
                 s.code.pty.open_overlay = false;
             }
             return Some(Vec::new());
         }
         s.code.pty.focused = true;
-        s.code.pty.open_overlay = true;
-        if s.code.pty.pty_id.is_none() {
-            if let Some(ref sid) = s.code.session_id {
-                let cols = s.code.pty.cols.max(20);
-                let rows = s.code.pty.rows.max(4);
+        s.code.pty.open_overlay = !inline_now;
+        let (_, _, _, _, _, cols, rows) =
+            pty_layout(s.size.0, s.size.1, s.details, s.code.pty.open_overlay);
+        if let Some(ref sid) = s.code.session_id {
+            if let Some(pty_id) = s.code.pty.pty_id.clone() {
+                if s.code.pty.should_send_resize(rows, cols, s.now) {
+                    return Some(vec![msg::Fx::Code(Fx::PtyResize {
+                        session_id: sid.clone(),
+                        pty_id,
+                        cols,
+                        rows,
+                    })]);
+                }
+            } else {
+                s.code.pty.resize(rows, cols);
                 return Some(vec![msg::Fx::Code(Fx::CreatePty {
                     session_id: sid.clone(),
                     cols,
@@ -1045,14 +1129,27 @@ pub fn act(s: &mut DeskState, a: Act) -> Vec<msg::Fx> {
             Vec::new()
         }
         Act::FocusPty => {
+            let (inline_now, _, _, _, _, _, _) = pty_layout(s.size.0, s.size.1, s.details, false);
             s.code.pty.focused = true;
-            s.code.pty.open_overlay = true;
-            if s.code.pty.pty_id.is_none() {
-                if let Some(ref sid) = s.code.session_id {
+            s.code.pty.open_overlay = !inline_now;
+            let (_, _, _, _, _, cols, rows) =
+                pty_layout(s.size.0, s.size.1, s.details, s.code.pty.open_overlay);
+            if let Some(ref sid) = s.code.session_id {
+                if let Some(pty_id) = s.code.pty.pty_id.clone() {
+                    if s.code.pty.should_send_resize(rows, cols, s.now) {
+                        return vec![msg::Fx::Code(Fx::PtyResize {
+                            session_id: sid.clone(),
+                            pty_id,
+                            cols,
+                            rows,
+                        })];
+                    }
+                } else {
+                    s.code.pty.resize(rows, cols);
                     return vec![msg::Fx::Code(Fx::CreatePty {
                         session_id: sid.clone(),
-                        cols: s.code.pty.cols.max(20),
-                        rows: s.code.pty.rows.max(4),
+                        cols,
+                        rows,
                     })];
                 }
             }
@@ -1088,7 +1185,8 @@ pub fn submit(s: &mut DeskState, text_in: String) -> Vec<msg::Fx> {
             s.say("Write a command after /run.", Tone::Info);
             return Vec::new();
         }
-        s.code.pty.open_overlay = true;
+        let (inline_now, _, _, _, _, _, _) = pty_layout(s.size.0, s.size.1, s.details, false);
+        s.code.pty.open_overlay = !inline_now;
         let payload = format!("{cmd}\r");
         if let (Some(ref sid), Some(ref pty_id)) = (&s.code.session_id, &s.code.pty.pty_id) {
             return vec![msg::Fx::Code(Fx::PtyInput {
@@ -1099,10 +1197,13 @@ pub fn submit(s: &mut DeskState, text_in: String) -> Vec<msg::Fx> {
         }
         s.code.pending_run_cmd = Some(payload);
         if let Some(ref sid) = s.code.session_id {
+            let (_, _, _, _, _, cols, rows) =
+                pty_layout(s.size.0, s.size.1, s.details, s.code.pty.open_overlay);
+            s.code.pty.resize(rows, cols);
             return vec![msg::Fx::Code(Fx::CreatePty {
                 session_id: sid.clone(),
-                cols: s.code.pty.cols.max(20),
-                rows: s.code.pty.rows.max(4),
+                cols,
+                rows,
             })];
         }
         return Vec::new();
@@ -1175,27 +1276,48 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
         }
         Msg::Session(info) => {
             let sid = sanitize_terminal_text(&info.session_id);
-            let is_new = s.code.session_id.as_deref() != Some(sid.as_str());
+            let old_sid = s.code.session_id.clone();
+            let old_pty_id = s.code.pty.pty_id.clone();
+            let is_new = old_sid.as_deref() != Some(sid.as_str());
             s.code.session_id = Some(sid.clone());
             s.code.repo_root = sanitize_terminal_text(&info.repo_root);
             s.code.git_branch = info.git_branch.as_deref().map(sanitize_terminal_text);
+            let mut fx = Vec::new();
             if is_new {
+                if let (Some(prev_sid), Some(prev_pty)) = (old_sid, old_pty_id) {
+                    fx.push(msg::Fx::Code(Fx::ClosePty {
+                        session_id: prev_sid,
+                        pty_id: prev_pty,
+                    }));
+                }
                 s.code.tree.clear();
+                s.code.tree_truncated = false;
+                s.code.files_index.clear();
+                s.code.files_index_loaded = false;
+                s.code.search_hits.clear();
                 s.code.open_tabs.clear();
                 s.code.active_tab = 0;
+                s.code.editor_scroll = 0;
                 s.code.conv.clear();
+                s.code.conv_scroll = 0;
+                s.code.diff_scroll = 0;
                 s.code.waiting_approvals.clear();
                 s.code.edited_files.clear();
                 s.code.stream_seq = 0;
                 s.code.seen_seqs.clear();
-                s.code.files_index_loaded = false;
+                s.code.stream_delta_buf.clear();
+                s.code.last_user_prompt = None;
+                s.code.last_build_output = None;
+                s.code.pending_run_cmd = None;
+                s.code.status_note = None;
                 s.code.active_turn = false;
                 s.code.streaming_active = false;
+                s.code.pty = pty::PtyState::default();
             }
-            let mut fx = vec![msg::Fx::Code(Fx::LoadFiles {
+            fx.push(msg::Fx::Code(Fx::LoadFiles {
                 session_id: sid.clone(),
                 path: None,
-            })];
+            }));
             fx.push(msg::Fx::Code(Fx::IndexFiles {
                 session_id: sid.clone(),
             }));
@@ -1571,11 +1693,29 @@ fn apply_stream_event(s: &mut DeskState, ev: CodeStreamEvent) -> Vec<msg::Fx> {
                 .map(sanitize_terminal_text)
                 .unwrap_or_default();
             if !path.is_empty() {
+                let norm = normalize_rel_path(&path);
+                let existed = s
+                    .code
+                    .tree
+                    .iter()
+                    .any(|e| normalize_rel_path(&e.path) == norm)
+                    || s.code
+                        .files_index
+                        .iter()
+                        .any(|p| normalize_rel_path(p) == norm)
+                    || s.code
+                        .open_tabs
+                        .iter()
+                        .any(|t| normalize_rel_path(&t.path) == norm)
+                    || s.code
+                        .edited_files
+                        .keys()
+                        .any(|p| normalize_rel_path(p) == norm);
                 let created = ev
                     .data
                     .get("create")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(!existed);
                 s.code
                     .edited_files
                     .entry(path.clone())
@@ -1587,11 +1727,15 @@ fn apply_stream_event(s: &mut DeskState, ev: CodeStreamEvent) -> Vec<msg::Fx> {
                     .or_insert(created);
                 let mark = if created { 'A' } else { 'M' };
                 for entry in &mut s.code.tree {
-                    if entry.path == path {
+                    if normalize_rel_path(&entry.path) == norm {
                         entry.mark = Some(mark);
                     }
                 }
-                if s.code.open_tabs.iter().any(|f| f.path == path) {
+                if s.code
+                    .open_tabs
+                    .iter()
+                    .any(|f| normalize_rel_path(&f.path) == norm)
+                {
                     if let Some(ref sid) = s.code.session_id {
                         return vec![msg::Fx::Code(Fx::FetchFile {
                             session_id: sid.clone(),
@@ -1703,19 +1847,8 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     } else {
         w
     };
-    let ex = lw + i32::from(lw > 0);
-    let ew = w - ex - aw;
-    let show_term_inline = ew > 20 && h >= 24;
-    let show_term_overlay = s.code.pty.open_overlay && !show_term_inline;
-    let term_h = if show_term_inline {
-        if h >= 34 {
-            TERM_H
-        } else {
-            7
-        }
-    } else {
-        0
-    };
+    let (_show_term_inline, show_term_overlay, ex, ew, term_h, _, _) =
+        pty_layout(w, h, s.details, s.code.pty.open_overlay);
     let editor_shown = ew > 20 && !show_term_overlay;
 
     // 1. Files sidebar.
@@ -1731,20 +1864,37 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     // 2. Editor area or terminal overlay.
     if show_term_overlay && ew > 20 {
         s.code.pty.draw(c, ex, 1, ew, h - 2);
+        c.hit(ex, 1, ew, h - 2, msg::Act::Code(Act::FocusPty));
         s.code.editor_rect = (0, 0, 0, 0);
     } else if show_term_overlay {
         s.code.pty.draw(c, 0, 1, w, h - 2);
+        c.hit(0, 1, w, h - 2, msg::Act::Code(Act::FocusPty));
         s.code.editor_rect = (0, 0, 0, 0);
         chrome::hints(c, &[("F6", "back to the message")]);
         return;
     } else if editor_shown {
         let ed_h = h - 2 - term_h;
         s.code.editor_rect = (ex, 1, ew, ed_h);
+        // Register editor focus hit before draw_editor so tab hits win (LIFO).
+        c.hit(ex, 1, ew, ed_h, msg::Act::Code(Act::FocusEditor));
         pane::rule(c, ex, pane::HEAD, ew);
         first_diff_drawn = draw_editor(c, s, ex, ew, ed_h, waiting_first.as_ref());
         if term_h > 0 {
             let ty = h - 1 - term_h;
             s.code.pty.draw(c, ex, ty, ew, term_h);
+            // Avoid a double vertical rule (`││`) next to the Files pane divider when unfocused.
+            if lw > 0 && !s.code.pty.focused {
+                let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
+                let h_bg = if plain { tones.canvas } else { tones.raised };
+                let t_bg = if plain { tones.canvas } else { tones.surface };
+                if term_h >= 2 {
+                    c.put(ex, ty + 1, " ", h_bg, Ink { bg: Some(h_bg), ..Ink::default() });
+                }
+                for ry in (ty + 2)..(ty + term_h) {
+                    c.put(ex, ry, " ", t_bg, Ink { bg: Some(t_bg), ..Ink::default() });
+                }
+            }
+            c.hit(ex, ty, ew, term_h, msg::Act::Code(Act::FocusPty));
         }
     } else {
         s.code.editor_rect = (0, 0, 0, 0);
@@ -2036,34 +2186,63 @@ fn draw_editor(
     }
 
     let active_file = s.code.open_tabs.get(s.code.active_tab);
-    let ext = active_file
-        .map(|f| file_ext(&f.path))
-        .or_else(|| edit_diff.map(|d| file_ext(&d.path)))
-        .unwrap_or("");
+    let target_path = waiting.and_then(|ap| {
+        if ap.kind == CardKind::Edit {
+            ap.path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| {
+                    ap.diff
+                        .as_ref()
+                        .map(|d| d.path.as_str())
+                        .filter(|p| !p.trim().is_empty())
+                })
+                .map(normalize_rel_path)
+        } else {
+            None
+        }
+    });
+    let file_matches_diff = match (active_file, target_path.as_deref()) {
+        (Some(file), Some(tp)) => normalize_rel_path(&file.path) == tp,
+        _ => false,
+    };
+    let ext = if edit_diff.is_some() {
+        target_path
+            .as_deref()
+            .map(file_ext)
+            .or_else(|| active_file.map(|f| file_ext(&f.path)))
+            .unwrap_or("")
+    } else {
+        active_file.map(|f| file_ext(&f.path)).unwrap_or("")
+    };
 
-    // Render merged file + diff preview if waiting Edit targets this file (or no file loaded).
+    // Render merged file + diff preview ONLY when active tab matches the Edit target path.
+    // Otherwise render standalone diff under its own target-path header (never splicing into an unrelated file).
     if let Some(diff) = edit_diff {
         let mut rows: Vec<(DiffLineKind, Option<usize>, String)> = Vec::new();
         let mut first_diff_row_idx: Option<usize> = None;
+        let standalone_mismatch = !file_matches_diff;
 
-        if let Some(file) = active_file {
-            if file.error.is_none() && !diff.is_new_file {
-                if let (Some(a), Some(b)) = (diff.start_line, diff.end_line) {
-                    let pre_end = a.saturating_sub(1).min(file.lines.len());
-                    for (idx, line) in file.lines[..pre_end].iter().enumerate() {
-                        rows.push((DiffLineKind::Context, Some(idx + 1), line.clone()));
-                    }
-                    first_diff_row_idx = Some(rows.len());
-                    for dl in &diff.lines {
-                        rows.push((dl.kind, dl.new_line.or(dl.old_line), dl.text.clone()));
-                    }
-                    let post_start = b.min(file.lines.len());
-                    for (idx, line) in file.lines[post_start..].iter().enumerate() {
-                        rows.push((
-                            DiffLineKind::Context,
-                            Some(post_start + idx + 1),
-                            line.clone(),
-                        ));
+        if file_matches_diff {
+            if let Some(file) = active_file {
+                if file.error.is_none() && !diff.is_new_file {
+                    if let (Some(a), Some(b)) = (diff.start_line, diff.end_line) {
+                        let pre_end = a.saturating_sub(1).min(file.lines.len());
+                        for (idx, line) in file.lines[..pre_end].iter().enumerate() {
+                            rows.push((DiffLineKind::Context, Some(idx + 1), line.clone()));
+                        }
+                        first_diff_row_idx = Some(rows.len());
+                        for dl in &diff.lines {
+                            rows.push((dl.kind, dl.new_line.or(dl.old_line), dl.text.clone()));
+                        }
+                        let post_start = b.min(file.lines.len());
+                        for (idx, line) in file.lines[post_start..].iter().enumerate() {
+                            rows.push((
+                                DiffLineKind::Context,
+                                Some(post_start + idx + 1),
+                                line.clone(),
+                            ));
+                        }
                     }
                 }
             }
@@ -2075,17 +2254,42 @@ fn draw_editor(
             }
         }
 
+        let (diff_top, diff_body_h) = if standalone_mismatch {
+            let banner_path = target_path.as_deref().unwrap_or(&diff.path);
+            let banner = format!("Changes for {banner_path}");
+            c.fill(ex + 1, code_top, (ew - 2).max(0), 1, tones.raised);
+            c.put(
+                ex + 2,
+                code_top,
+                &text::cut(&banner, (ew - 4).max(1) as usize),
+                tones.warn,
+                Ink {
+                    bold: true,
+                    bg: Some(tones.raised),
+                    ..Ink::default()
+                },
+            );
+            (code_top + 1, (body_h - 1).max(0))
+        } else {
+            (code_top, body_h)
+        };
+
         let scroll = s.code.editor_scroll.max(0) as usize;
         if let Some(fidx) = first_diff_row_idx {
             s.code.diff_row_anchors.push(fidx as i32);
-            if fidx >= scroll && fidx < scroll + body_h as usize {
+            // Only arm shown_card when the diff belongs to the open tab (or no conflicting tab is open).
+            if !standalone_mismatch && fidx >= scroll && fidx < scroll + diff_body_h as usize {
                 first_diff_drawn = true;
             }
         }
 
-        for (vi, (kind, line_no, txt)) in rows.iter().skip(scroll).take(body_h as usize).enumerate()
+        for (vi, (kind, line_no, txt)) in rows
+            .iter()
+            .skip(scroll)
+            .take(diff_body_h as usize)
+            .enumerate()
         {
-            let y = code_top + vi as i32;
+            let y = diff_top + vi as i32;
             let (bg, marker, mcol) = match kind {
                 DiffLineKind::New => (tones.add_bg, "+", tones.ok),
                 DiffLineKind::Old => (tones.del_bg, "−", tones.bad),
@@ -2203,6 +2407,12 @@ fn draw_conversation(
     let mut y = 0i32;
 
     if s.code.conv.is_empty() && !s.code.active_turn && waiting.is_none() {
+        let subtitle = s
+            .code
+            .status_note
+            .as_deref()
+            .filter(|st| !st.is_empty())
+            .unwrap_or("Or start with one of these.");
         pane::empty(
             c,
             x,
@@ -2210,7 +2420,7 @@ fn draw_conversation(
             w,
             vh,
             "Ask for a change",
-            "Or start with one of these.",
+            subtitle,
             &[
                 ("/test", "run the tests"),
                 ("/fix", "fix what is failing"),
@@ -2611,101 +2821,156 @@ fn spawn_events_supervisor(ctx: Ctx, session_id: String, after: i64) {
 
 pub async fn run(fx: Fx, ctx: Ctx) {
     match fx {
-        Fx::Init => match ctx.client.code_config().await {
-            Ok(Some(cfg)) => {
-                let enabled = cfg.enabled;
-                let _ = ctx.tx.send(msg::Msg::Code(Msg::Config(Some(cfg))));
-                if !enabled {
-                    return;
-                }
-                match ctx.client.list_code_sessions().await {
-                    Ok(sessions) => {
-                        let newest_active =
-                            sessions.into_iter().rev().find(|s| s.active == Some(true));
-                        if let Some(sess) = newest_active {
-                            let _ = ctx.tx.send(msg::Msg::Code(Msg::Session(sess)));
-                        } else if let Ok(created) = ctx.client.create_code_session(None).await {
-                            let _ = ctx.tx.send(msg::Msg::Code(Msg::Session(created)));
+        Fx::Init => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
+            match ctx.client.code_config().await {
+                Ok(Some(cfg)) => {
+                    let enabled = cfg.enabled;
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::Config(Some(cfg))));
+                    if !enabled {
+                        return;
+                    }
+                    match ctx.client.list_code_sessions().await {
+                        Ok(sessions) => {
+                            let newest_active =
+                                sessions.into_iter().rev().find(|s| s.active == Some(true));
+                            if let Some(sess) = newest_active {
+                                let _ = ctx.tx.send(msg::Msg::Code(Msg::Session(sess)));
+                            } else {
+                                match ctx.client.create_code_session(None).await {
+                                    Ok(created) => {
+                                        let _ = ctx.tx.send(msg::Msg::Code(Msg::Session(created)));
+                                    }
+                                    Err(err) => {
+                                        let _ = ctx
+                                            .tx
+                                            .send(msg::Msg::Code(Msg::ConfigErr(err.message)));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = ctx.tx.send(msg::Msg::Code(Msg::ConfigErr(err.message)));
                         }
                     }
-                    Err(err) => {
-                        let _ = ctx.tx.send(msg::Msg::Code(Msg::ConfigErr(err.message)));
-                    }
+                }
+                Ok(None) => {
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::Config(None)));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::ConfigErr(err.message)));
                 }
             }
-            Ok(None) => {
-                let _ = ctx.tx.send(msg::Msg::Code(Msg::Config(None)));
+        }
+        Fx::CreateSession => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
+            match ctx.client.create_code_session(None).await {
+                Ok(sess) => {
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::Session(sess)));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        sanitize_terminal_text(&err.message),
+                    ));
+                }
             }
-            Err(err) => {
-                let _ = ctx.tx.send(msg::Msg::Code(Msg::ConfigErr(err.message)));
-            }
-        },
-        Fx::CreateSession => match ctx.client.create_code_session(None).await {
-            Ok(sess) => {
-                let _ = ctx.tx.send(msg::Msg::Code(Msg::Session(sess)));
-            }
-            Err(err) => {
-                let _ = ctx.tx.send(msg::Msg::Toast(
-                    Tone::Warn,
-                    sanitize_terminal_text(&err.message),
-                ));
-            }
-        },
+        }
         Fx::LoadFiles { session_id, path } => {
-            if let Ok(resp) = ctx
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
+            match ctx
                 .client
                 .list_code_files(&session_id, path.as_deref(), Some(1))
                 .await
             {
-                let _ = ctx.tx.send(msg::Msg::Code(Msg::Files { path, resp }));
+                Ok(resp) => {
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::Files { path, resp }));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        sanitize_terminal_text(&err.message),
+                    ));
+                }
             }
         }
         Fx::IndexFiles { session_id } => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             let mut all = Vec::new();
-            if let Ok(top) = ctx.client.list_code_files(&session_id, None, Some(1)).await {
-                let entries = if !top.entries.is_empty() {
-                    top.entries
-                } else {
-                    top.files
-                };
-                for item in entries {
-                    if all.len() >= MAX_INDEX_FILES {
-                        break;
-                    }
-                    if item.ends_with('/') {
-                        let dir = item.trim_end_matches('/');
-                        if let Ok(sub) = ctx
-                            .client
-                            .list_code_files(&session_id, Some(dir), Some(3))
-                            .await
-                        {
-                            let list = if !sub.files.is_empty() {
-                                sub.files
-                            } else {
-                                sub.entries
-                            };
-                            for f in list {
-                                if all.len() >= MAX_INDEX_FILES {
-                                    break;
-                                }
-                                if !f.ends_with('/') {
-                                    all.push(sanitize_terminal_text(&f));
+            match ctx.client.list_code_files(&session_id, None, Some(1)).await {
+                Ok(top) => {
+                    let entries = if !top.entries.is_empty() {
+                        top.entries
+                    } else {
+                        top.files
+                    };
+                    for item in entries {
+                        if all.len() >= MAX_INDEX_FILES {
+                            break;
+                        }
+                        if item.ends_with('/') {
+                            let dir = item.trim_end_matches('/');
+                            if let Ok(sub) = ctx
+                                .client
+                                .list_code_files(&session_id, Some(dir), Some(3))
+                                .await
+                            {
+                                let list = if !sub.files.is_empty() {
+                                    sub.files
+                                } else {
+                                    sub.entries
+                                };
+                                for f in list {
+                                    if all.len() >= MAX_INDEX_FILES {
+                                        break;
+                                    }
+                                    if !f.ends_with('/') {
+                                        all.push(sanitize_terminal_text(&f));
+                                    }
                                 }
                             }
+                        } else {
+                            all.push(sanitize_terminal_text(&item));
                         }
-                    } else {
-                        all.push(sanitize_terminal_text(&item));
                     }
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::FilesIndexed(all)));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        sanitize_terminal_text(&err.message),
+                    ));
                 }
             }
-            let _ = ctx.tx.send(msg::Msg::Code(Msg::FilesIndexed(all)));
         }
         Fx::SearchCode { session_id, query } => {
-            if let Ok(res) = ctx.client.search_code(&session_id, &query, false).await {
-                let _ = ctx.tx.send(msg::Msg::Code(Msg::SearchResults(res.matches)));
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
+            match ctx.client.search_code(&session_id, &query, false).await {
+                Ok(res) => {
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::SearchResults(res.matches)));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        sanitize_terminal_text(&err.message),
+                    ));
+                }
             }
         }
         Fx::FetchFile { session_id, path } => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             match ctx.client.get_code_file(&session_id, &path).await {
                 Ok(res) => {
                     let _ = ctx.tx.send(msg::Msg::Code(Msg::FileLoaded {
@@ -2776,14 +3041,32 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             spawn_events_supervisor(ctx, session_id, after);
         }
         Fx::CancelTurn { session_id } => {
-            let _ = ctx.client.cancel_code_session(&session_id).await;
-            let _ = ctx.tx.send(msg::Msg::Code(Msg::Cancelled));
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
+            match ctx.client.cancel_code_session(&session_id).await {
+                Ok(_) => {
+                    let _ = ctx.tx.send(msg::Msg::Code(Msg::Cancelled));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        format!(
+                            "Could not stop the current work: {}",
+                            sanitize_terminal_text(&err.message)
+                        ),
+                    ));
+                }
+            }
         }
         Fx::CreatePty {
             session_id,
             cols,
             rows,
         } => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             let req = CreatePtyRequest {
                 cols: Some(cols),
                 rows: Some(rows),
@@ -2810,6 +3093,7 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             pty_id,
             data,
         } => {
+            // Interactive terminal keystrokes must not block behind metadata HTTP fetches.
             let _ = ctx
                 .client
                 .send_code_pty_input(&session_id, &pty_id, &data)
@@ -2821,12 +3105,16 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             cols,
             rows,
         } => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             let _ = ctx
                 .client
                 .resize_code_pty(&session_id, &pty_id, cols, rows)
                 .await;
         }
         Fx::ClosePty { session_id, pty_id } => {
+            // Teardown must not block behind metadata HTTP fetches.
             let _ = ctx.client.close_code_pty(&session_id, &pty_id).await;
         }
         Fx::OpenEditor {

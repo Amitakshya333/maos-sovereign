@@ -134,7 +134,7 @@ fn build_desk_rows(s: &DeskState) -> (Vec<DeskRow>, Vec<DeskRow>, &'static str) 
         });
     }
     // Live running jobs.
-    for run in s.data.runs.iter().filter(|r| r.status == "running") {
+    for run in s.data.runs.iter().filter(|r| r.is_live()) {
         let who = run_owner(run, s);
         let text = {
             let clean = rows::strip_leading_mention(&run.prompt, &s.data.crew);

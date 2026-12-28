@@ -270,3 +270,63 @@ fn populated_rooms_render() {
     s.tab[Room::System.idx()] = 0;
     show("system", &mut s, 80, 24);
 }
+
+#[test]
+fn c4_05_vram_bar_uses_bubble_color_for_aa_contrast() {
+    let mut s = state(Room::System, 0);
+    s.look.color = ColorMode::TrueColor;
+    s.look.ascii = false;
+    s.data.status.vram_used_mb = Some(6000);
+    s.data.status.vram_total_mb = Some(8192);
+    s.data.status.model_resident = Some("qwen2.5-7b".to_owned());
+    let c = render(&mut s, 120, 36);
+    let mut found_bubble_bg = false;
+    for y in 0..c.h {
+        for x in 0..c.w {
+            if let Some(cell) = c.cell(x, y) {
+                if cell.ch == 'q' && cell.bg == s.tones.bubble {
+                    found_bubble_bg = true;
+                    break;
+                }
+            }
+        }
+        if found_bubble_bg {
+            break;
+        }
+    }
+    assert!(found_bubble_bg, "VRAM bar label should use tones.bubble bg");
+}
+
+#[test]
+fn c4_09_overview_shows_audit_chain_at_94x29_and_gaps_large_seq() {
+    let mut s = state(Room::System, 0);
+    s.system.now_unix = 1_798_354_800;
+    s.system.offset_secs = 0;
+    s.system.audit_report = Some(sovereign_safety::AuditVerifyReport {
+        ok: true,
+        status: sovereign_safety::AuditVerifyStatus::Verified,
+        checked_events: 123456,
+        error: None,
+    });
+    s.system.audit_events = vec![sovereign_types::AuditEvent {
+        seq: 123456,
+        ts: "2026-12-27T09:00:00Z".to_owned(),
+        event: json!({ "kind": "ring_run_completed" }),
+        prev_hash: "00000000".to_owned(),
+        hash: "deadbeef1234".to_owned(),
+    }];
+    let narrow = rows(&render(&mut s, 94, 29)).join("\n");
+    assert!(narrow.contains("Audit chain"), "Audit chain missing at 94x29:\n{narrow}");
+
+    let wide = rows(&render(&mut s, 120, 36));
+    let line = wide
+        .iter()
+        .find(|r| r.contains("deadbeef") && r.contains("123456"))
+        .expect("audit event row should contain hash8 and seq");
+    let h_pos = line.find("deadbeef").unwrap();
+    let s_pos = line.find("123456").unwrap();
+    assert!(
+        s_pos >= h_pos + 8 + 2,
+        "expected >= 2 col gap between hash8 and seq: {line}"
+    );
+}

@@ -563,7 +563,9 @@ pub fn detail_doc(ask: &Ask) -> String {
                         }
                     }
                 }
-                for entry in conflicts.into_iter().chain(regular).take(FILES_LIMIT) {
+                let all_entries: Vec<String> = conflicts.into_iter().chain(regular).collect();
+                let shown = all_entries.len().min(FILES_LIMIT);
+                for entry in all_entries.into_iter().take(FILES_LIMIT) {
                     lines.push(text::plain(&entry));
                 }
                 let truncated = card
@@ -576,11 +578,24 @@ pub fn detail_doc(ask: &Ask) -> String {
                         .preview
                         .pointer("/counts/move")
                         .and_then(Value::as_u64)
+                        .or_else(|| {
+                            card.preview
+                                .get("ops")
+                                .and_then(Value::as_array)
+                                .map(|a| a.len() as u64)
+                        })
                         .unwrap_or(0);
+                    let hidden = total.saturating_sub(shown as u64);
                     lines.push(String::new());
-                    lines.push(format!(
-                        "The list is longer than this. {total} files in total."
-                    ));
+                    if hidden > 0 {
+                        lines.push(format!(
+                            "The list is longer than this. {total} files in total. {hidden} not shown."
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "The list is longer than this. {total} files in total."
+                        ));
+                    }
                 }
             }
         }
@@ -1339,12 +1354,24 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
     // Track exact To / Subject row positions inside the detail page for S4 email readability.
     let page_h = (doc_src.lines().count() as i32 * 3 + 32).max(120);
     let mut page: Canvas<msg::Act> = Canvas::new(cw, page_h, page_bg, tones, s.look);
-    let (end, to_row, subject_row) = match ask_ref.map(|a| a.kind) {
-        Some(AskKind::Files) => (render_files_doc(&mut page, cw, &doc_src, tones), None, None),
-        Some(AskKind::Edit) => (render_diff_doc(&mut page, cw, &doc_src, tones), None, None),
-        Some(AskKind::Email) => render_email_doc(&mut page, cw, &doc_src),
+    let (end, to_row, subject_row, files_notice_row) = match ask_ref.map(|a| a.kind) {
+        Some(AskKind::Files) => {
+            let (end, notice_row) = render_files_doc(&mut page, cw, &doc_src, tones);
+            (end, None, None, notice_row)
+        }
+        Some(AskKind::Edit) => (
+            render_diff_doc(&mut page, cw, &doc_src, tones),
+            None,
+            None,
+            None,
+        ),
+        Some(AskKind::Email) => {
+            let (end, to_row, subject_row) = render_email_doc(&mut page, cw, &doc_src);
+            (end, to_row, subject_row, None)
+        }
         _ => (
             text::doc(&mut page, 0, 0, cw, &doc_src, f64::MAX),
+            None,
             None,
             None,
         ),
@@ -1557,21 +1584,34 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
 
     // S4: Set shown_card ONLY when title AND buttons were really drawn on screen.
     // For emails, recipient (To) AND subject MUST ALSO be on screen in the visible viewport.
+    // For truncated file batches, the truncation notice MUST ALSO be on screen.
     if let Some(a) = ask_ref {
+        let row_visible = |r: Option<i32>| {
+            r.is_some_and(|ry| {
+                ry >= s.scroll
+                    && ry < s.scroll + vh
+                    && (dy + ry - s.scroll) >= 2
+                    && (dy + ry - s.scroll) < bottom
+            })
+        };
         let email_headers_ok = if is_email {
-            let row_visible = |r: Option<i32>| {
-                r.is_some_and(|ry| {
-                    ry >= s.scroll
-                        && ry < s.scroll + vh
-                        && (dy + ry - s.scroll) >= 2
-                        && (dy + ry - s.scroll) < bottom
-                })
-            };
             row_visible(to_row) && row_visible(subject_row)
         } else {
             true
         };
-        if title_drawn && btn_drawn && email_headers_ok {
+        let files_truncated = a.kind == AskKind::Files
+            && a.card.as_ref().is_some_and(|cd| {
+                cd.preview
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            });
+        let files_notice_ok = if files_truncated {
+            row_visible(files_notice_row)
+        } else {
+            true
+        };
+        if title_drawn && btn_drawn && email_headers_ok && files_notice_ok {
             s.shown_card = Some(a.id.clone());
         }
     }
@@ -1670,12 +1710,16 @@ fn render_files_doc(
     w: i32,
     src: &str,
     tones: super::super::tone::Tones,
-) -> i32 {
+) -> (i32, Option<i32>) {
     let mut y = 0i32;
+    let mut notice_row = None;
     for line in src.split('\n') {
         if line.is_empty() {
             y += 1;
             continue;
+        }
+        if line.starts_with("The list is longer") && notice_row.is_none() {
+            notice_row = Some(y);
         }
         let col = if line.contains("already exists") {
             tones.warn
@@ -1687,7 +1731,7 @@ fn render_files_doc(
         page.put(0, y, &text::cut(line, w as usize), col, Ink::default());
         y += 1;
     }
-    y
+    (y, notice_row)
 }
 
 fn render_diff_doc(
@@ -2270,7 +2314,7 @@ pub fn key(s: &mut DeskState, k: &Key) -> Option<Vec<msg::Fx>> {
     // Queue tab unread-long-email interception (ctrl y / ctrl n are handled by input.rs).
     if tab == 0 {
         match k {
-            Key::Enter if s.text.trim().eq_ignore_ascii_case("/send") => {
+            Key::Enter if s.text.trim() == "/send" => {
                 if !s.pasted
                     && !s.completed
                     && s.data.conn == Conn::Connected
@@ -2549,12 +2593,18 @@ pub fn submit(s: &mut DeskState, text: String) -> Vec<msg::Fx> {
 
     match item {
         QueueItem::Ask(ask) => {
-            let name = s.data.mate_name(&ask.who);
             if let Some(card) = ask.card {
-                s.say(
-                    format!("{name} keeps the draft and works on your change."),
-                    Tone::Ok,
-                );
+                let trimmed = text.trim();
+                if trimmed.starts_with('/') {
+                    let word = trimmed.split_whitespace().next().unwrap_or(trimmed);
+                    if !word.strip_prefix('/').is_some_and(|w| w.contains('/')) {
+                        s.say(
+                            format!("Unknown command {word} — card left unchanged."),
+                            Tone::Warn,
+                        );
+                        return Vec::new();
+                    }
+                }
                 vec![msg::Fx::Inbox(Fx::ReviseApproval {
                     approval_id: card.approval_id,
                     thread_id: ask.thread_id,
@@ -2775,6 +2825,11 @@ pub async fn run(fx: Fx, ctx: Ctx) {
                 }));
                 return;
             }
+            let name = if bot_id == "lead" {
+                "Ring".to_owned()
+            } else {
+                bot_id.clone()
+            };
             let start_req = RingStartRunRequest {
                 prompt: text,
                 attachments: Vec::new(),
@@ -2789,7 +2844,7 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             match ctx.client.ring_start_run(&start_req).await {
                 Ok(_) => {
                     let _ = ctx.tx.send(msg::Msg::Inbox(Msg::ActionFinished {
-                        toast: "Working on your change.".to_owned(),
+                        toast: format!("{name} keeps the draft and works on your change."),
                         tone: Tone::Ok,
                         refresh: true,
                     }));

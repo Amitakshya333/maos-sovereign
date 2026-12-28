@@ -16,13 +16,144 @@ pub const DEFAULT_DELEGATION_MAX_TOKENS: u32 = 3000;
 pub const REPORT_BUDGET_RESERVE: u32 = 256;
 pub const MIN_CHILD_CALL_BUDGET: u32 = 256;
 
-/// Bots eligible for `ask_agent` delegation (excludes `lead` and bots without `ring_tools`).
+/// Bots eligible for `ask_agent` tool-backed delegation (excludes `lead` and bots without `ring_tools`).
 pub fn eligible_delegation_bots(personas: &[RingBotPersona]) -> Vec<String> {
     personas
         .iter()
         .filter(|b| b.id != "lead" && !b.ring_tools.is_empty())
         .map(|b| b.id.clone())
         .collect()
+}
+
+/// Bots eligible for `@mention` conversation and prose-only delegation (excludes `lead` only).
+/// Tool-less personas remain prose-only because [`child_tool_catalogue`] returns an empty list.
+pub fn eligible_mention_bots(personas: &[RingBotPersona]) -> Vec<String> {
+    personas
+        .iter()
+        .filter(|b| b.id != "lead")
+        .map(|b| b.id.clone())
+        .collect()
+}
+
+fn contains_phrase(lower: &str, phrase: &str) -> bool {
+    let mut off = 0usize;
+    while let Some(pos) = lower[off..].find(phrase) {
+        let abs = off + pos;
+        let end = abs + phrase.len();
+        let before_ok = abs == 0
+            || !lower[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let after_ok = end == lower.len()
+            || !lower[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            return true;
+        }
+        off = abs + phrase.len().max(1);
+    }
+    false
+}
+
+/// Detect plural/group conversation intent even when only one `@mention` is present.
+pub fn has_group_intent(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "each other",
+        "among yourself",
+        "among yourselves",
+        "together",
+        "discuss with",
+        "debate with",
+    ]
+    .iter()
+    .any(|p| contains_phrase(&lower, p))
+}
+
+/// Return true when a reply with no deliverable is purely an apology or refusal.
+pub fn is_apology_or_refusal_only(summary: &str, has_deliverables: bool) -> bool {
+    if has_deliverables {
+        return false;
+    }
+    let lower = summary.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.chars().count() > 260 {
+        return false;
+    }
+    [
+        "i cannot",
+        "i can't",
+        "i am unable",
+        "i'm unable",
+        "sorry, i can't",
+        "sorry, i cannot",
+        "i don't have access",
+        "i do not have access",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+/// Return true when a delegated task asks to save files or send external messages.
+pub fn prompt_requests_write_or_send(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    [
+        "save",
+        "write",
+        "send",
+        "email",
+        "reply",
+        "create file",
+        "move",
+        "rename",
+        "delete",
+        "trash",
+    ]
+    .iter()
+    .any(|p| contains_phrase(&lower, p))
+}
+
+/// Non-retriable security, policy, approval, cancellation, and budget errors in child runs.
+pub fn is_non_retriable_child_error(code: &str) -> bool {
+    matches!(
+        code,
+        "policy_denied"
+            | "pin_violation"
+            | "approval_denied"
+            | "approval_timeout"
+            | "delegation_budget"
+            | "cancelled"
+    )
+}
+
+/// Format a visible note naming coworkers dropped by `MAX_COWORKER_REPLIES`.
+pub fn format_skipped_mentions_note(
+    dropped: &[(String, String)],
+    personas: &[RingBotPersona],
+) -> String {
+    let names: Vec<String> = dropped
+        .iter()
+        .map(|(id, _)| {
+            personas
+                .iter()
+                .find(|p| p.id == *id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    if names.len() == 1 {
+        format!(
+            "Note: only two coworkers can reply at once — {} was not asked.",
+            names[0]
+        )
+    } else {
+        format!(
+            "Note: only two coworkers can reply at once — {} were not asked.",
+            names.join(", ")
+        )
+    }
 }
 
 /// Filter a bot's `ring_tools` to read-only and artifact tools (never `local_write`, `send`, `meta`, or `ask_agent`).
@@ -305,7 +436,7 @@ pub fn parse_at_mentions(prompt: &str, personas: &[RingBotPersona]) -> Vec<(Stri
     if trimmed.is_empty() || !trimmed.contains('@') {
         return Vec::new();
     }
-    let eligible = eligible_delegation_bots(personas);
+    let eligible = eligible_mention_bots(personas);
     if eligible.is_empty() {
         return Vec::new();
     }
@@ -679,5 +810,76 @@ mod mention_tests {
             parse_at_mentions("email alice@plant.local today", &personas),
             Vec::<(String, String)>::new()
         );
+    }
+
+    #[test]
+    fn council_unit_e_delegate_guardrails() {
+        // C5-02: MAX_COWORKER_REPLIES stays 2; dropped coworkers are named.
+        assert_eq!(MAX_COWORKER_REPLIES, 2);
+        let personas = vec![
+            RingBotPersona {
+                id: "lead".to_owned(),
+                name: "Ring".to_owned(),
+                ..Default::default()
+            },
+            RingBotPersona {
+                id: "engineer".to_owned(),
+                name: "Engineer".to_owned(),
+                ring_tools: vec!["list_dir".to_owned(), "write_file".to_owned()],
+                ..Default::default()
+            },
+            RingBotPersona {
+                id: "poet".to_owned(),
+                name: "Poet".to_owned(),
+                ring_tools: Vec::new(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            format_skipped_mentions_note(&[("engineer".to_owned(), "hi".to_owned())], &personas),
+            "Note: only two coworkers can reply at once — Engineer was not asked."
+        );
+
+        // C5-03: group intent and apology-only helpers.
+        assert!(has_group_intent("@Engineer talk to each other"));
+        assert!(has_group_intent("discuss with the team together"));
+        assert!(!has_group_intent("@Engineer check status"));
+        assert!(is_apology_or_refusal_only(
+            "Sorry, I can't access that folder.",
+            false
+        ));
+        assert!(!is_apology_or_refusal_only(
+            "Sorry, I can't access that folder.",
+            true
+        ));
+
+        // C5-04: every non-retriable error code stops immediately.
+        for code in [
+            "policy_denied",
+            "pin_violation",
+            "approval_denied",
+            "approval_timeout",
+            "delegation_budget",
+            "cancelled",
+        ] {
+            assert!(is_non_retriable_child_error(code), "{code}");
+        }
+        assert!(!is_non_retriable_child_error("invalid_input"));
+        assert!(!is_non_retriable_child_error("io_error"));
+
+        // C5-05: tool-less persona is mentionable yet stays strictly prose-only (empty catalogue).
+        assert!(eligible_mention_bots(&personas).contains(&"poet".to_owned()));
+        assert!(!eligible_delegation_bots(&personas).contains(&"poet".to_owned()));
+        assert_eq!(
+            parse_at_mentions("@Poet write a haiku", &personas),
+            vec![("poet".to_owned(), "write a haiku".to_owned())]
+        );
+        assert!(child_tool_catalogue(&personas[2], 1, 2).is_empty());
+
+        // C5-06: write/send tools are excluded from child catalogue, and write tasks are flagged.
+        let eng_cat = child_tool_catalogue(&personas[1], 1, 2);
+        assert!(!eng_cat.iter().any(|t| t == "write_file"));
+        assert!(prompt_requests_write_or_send("save the report and email Bob"));
+        assert!(!prompt_requests_write_or_send("summarize the report"));
     }
 }

@@ -111,7 +111,7 @@ pub fn button<A: Clone>(
         c.tones.text
     };
     let key_fg = if main {
-        mix(c.tones.bubble, c.tones.bubble_ink, 0.75)
+        c.tones.bubble_ink
     } else {
         c.tones.muted
     };
@@ -260,10 +260,10 @@ pub fn scrollbar<A: Clone>(
     let max_off = (total - h).max(1);
     let off = offset.clamp(0, total - h);
     let p = js_round((off as f64 / max_off as f64) * (h - n) as f64) as i32;
-    let faint = c.tones.faint;
+    let thumb = c.tones.muted;
     let line = c.tones.line;
     for j in 0..h {
-        let col = if j >= p && j < p + n { faint } else { line };
+        let col = if j >= p && j < p + n { thumb } else { line };
         c.put(x, y + j, "▐", col, Ink::default());
         c.hit(x, y + j, 1, 1, act(j));
     }

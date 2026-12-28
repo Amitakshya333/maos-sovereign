@@ -981,10 +981,24 @@ async fn a11_group_at_mentions_route_first_and_cap_coworker_replies_at_two() {
             let del_evs: Vec<_> = evs.iter().filter(|e| e.event == "delegation").collect();
             assert_eq!(reply_evs.len(), 1, "expected 1 lead synthesized reply");
             assert_eq!(act_evs.len(), 1, "expected 1 activity_summary");
+            let started_del_evs: Vec<_> = del_evs
+                .iter()
+                .filter(|e| e.data["status"].as_str() == Some("started"))
+                .collect();
             assert!(
-                del_evs.len() <= 2,
-                "A11 max-2 loop guard violated: saw {} delegations: {del_evs:?}",
-                del_evs.len()
+                started_del_evs.len() <= 2,
+                "A11 max-2 loop guard violated: saw {} started delegations: {started_del_evs:?}",
+                started_del_evs.len()
+            );
+            // C5-02: dropped 3rd coworker must be named in both thinking event and final reply summary.
+            let text_md = reply_evs[0].data["text_md"].as_str().unwrap_or_default();
+            assert!(
+                text_md.contains("only two coworkers can reply at once"),
+                "expected C5-02 notice in final reply summary, got: {text_md}"
+            );
+            assert!(
+                text_md.to_ascii_lowercase().contains("engineer"),
+                "expected skipped coworker name in final reply summary, got: {text_md}"
             );
             let _ = std::fs::remove_dir_all(&dir);
             return;

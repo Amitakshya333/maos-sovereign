@@ -942,7 +942,12 @@ pub fn apply_event(s: &mut DeskState, ev: DiveStreamEvent, at_unix: i64) -> Vec<
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok());
             // Never store or show `raw_line` or typed text.
-            if s.dive.confirm.is_some() {
+            // Only clear an active confirm when the action belongs to that exact run.
+            let run_id = val_str(data, "run_id");
+            let clear_confirm = s.dive.confirm.as_ref().is_some_and(|cf| {
+                !cf.run_id.is_empty() && run_id.as_deref() == Some(cf.run_id.as_str())
+            });
+            if clear_confirm {
                 s.dive.confirm = None;
             }
             if !s.dive.steps.iter().any(|st| st.seq == seq && seq != 0) {
@@ -1028,8 +1033,18 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
         Msg::RunCreateFailed(err) => {
             s.dive.starting = false;
             s.dive.last_error = Some(err.clone());
-            s.say(err, Tone::Warn);
-            Vec::new()
+            s.say(err.clone(), Tone::Warn);
+            if err.contains("already working") {
+                let mut fx = vec![msg::Fx::Dive(Fx::FetchStatus)];
+                if !s.dive.stream_started {
+                    fx.push(msg::Fx::Dive(Fx::StartStream {
+                        cursor: s.dive.cursor,
+                    }));
+                }
+                fx
+            } else {
+                Vec::new()
+            }
         }
         Msg::StreamEnded => {
             s.dive.stream_started = false;
@@ -1092,6 +1107,9 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             let _ = stream_task.await;
         }
         Fx::FetchStatus => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             if let Ok(st) = ctx.client.dive_status().await {
                 let _ = ctx.tx.send(msg::Msg::Dive(Msg::StatusLoaded {
                     default_mode: clean(&st.default_mode),
@@ -1099,6 +1117,9 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             }
         }
         Fx::CreateRun { task, mode } => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             let req = DiveCreateRunRequest {
                 task,
                 mode,
@@ -1120,7 +1141,8 @@ pub async fn run(fx: Fx, ctx: Ctx) {
                 }
                 Err(err) => {
                     let msg_text = if err.code == "run_active" {
-                        "Dive is already working. Stop it first with esc esc.".to_owned()
+                        "Dive is already working. Checking its status — once shown, press esc esc to stop."
+                            .to_owned()
                     } else {
                         format!("Could not start Dive: {}", clean(&err.message))
                     };
@@ -1129,6 +1151,9 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             }
         }
         Fx::StopRun { run_id, reason } => {
+            let Ok(_permit) = ctx.gate.clone().acquire_owned().await else {
+                return;
+            };
             if let Err(err) = ctx.client.stop_dive_run(&run_id, Some(&reason)).await {
                 let _ = ctx.tx.send(msg::Msg::Toast(
                     Tone::Warn,

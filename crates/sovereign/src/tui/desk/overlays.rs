@@ -73,6 +73,8 @@ pub enum PaletteAction {
     GoRoom(Room),
     GoTab(Room, usize),
     Talk(String),
+    OpenThread { thread_id: String, who: String },
+    OpenCodeFile(String),
     SelectModel(Option<String>),
     OpenDive,
     VaultGraph,
@@ -125,13 +127,37 @@ pub fn palette_items(s: &DeskState) -> Vec<PaletteItem> {
     let mut items = Vec::new();
 
     if s.search_files_only {
-        for f in &s.data.files {
-            items.push(PaletteItem {
-                label: f.name.clone(),
-                kind: "File".to_owned(),
-                who: None,
-                action: PaletteAction::GoTab(Room::Library, 1),
-            });
+        if s.room == Room::Code {
+            if !s.code.files_index.is_empty() {
+                for path in &s.code.files_index {
+                    items.push(PaletteItem {
+                        label: path.clone(),
+                        kind: "File".to_owned(),
+                        who: None,
+                        action: PaletteAction::OpenCodeFile(path.clone()),
+                    });
+                }
+            } else {
+                for entry in &s.code.tree {
+                    if !entry.is_dir {
+                        items.push(PaletteItem {
+                            label: entry.path.clone(),
+                            kind: "File".to_owned(),
+                            who: None,
+                            action: PaletteAction::OpenCodeFile(entry.path.clone()),
+                        });
+                    }
+                }
+            }
+        } else {
+            for f in &s.data.files {
+                items.push(PaletteItem {
+                    label: f.name.clone(),
+                    kind: "File".to_owned(),
+                    who: None,
+                    action: PaletteAction::GoTab(Room::Library, 1),
+                });
+            }
         }
     } else {
         // 1. Rooms
@@ -143,18 +169,7 @@ pub fn palette_items(s: &DeskState) -> Vec<PaletteItem> {
                 action: PaletteAction::GoRoom(room),
             });
         }
-        // 2. Tabs
-        for room in Room::TOP {
-            for (ti, tab) in room.tabs().iter().enumerate() {
-                items.push(PaletteItem {
-                    label: (*tab).to_owned(),
-                    kind: room.label().to_owned(),
-                    who: None,
-                    action: PaletteAction::GoTab(room, ti),
-                });
-            }
-        }
-        // 3. Coworkers
+        // 2. Coworkers
         for m in &s.data.crew {
             items.push(PaletteItem {
                 label: m.name.clone(),
@@ -163,7 +178,7 @@ pub fn palette_items(s: &DeskState) -> Vec<PaletteItem> {
                 action: PaletteAction::Talk(m.id.clone()),
             });
         }
-        // 4. Actions
+        // 3. Actions
         if s.data.local && s.data.dive_enabled {
             items.push(PaletteItem {
                 label: "Ask Dive to use this computer".to_owned(),
@@ -208,20 +223,35 @@ pub fn palette_items(s: &DeskState) -> Vec<PaletteItem> {
             who: None,
             action: PaletteAction::Quit,
         });
+        // 4. Secondary tabs
+        for room in Room::TOP {
+            for (ti, tab) in room.tabs().iter().enumerate() {
+                items.push(PaletteItem {
+                    label: (*tab).to_owned(),
+                    kind: room.label().to_owned(),
+                    who: None,
+                    action: PaletteAction::GoTab(room, ti),
+                });
+            }
+        }
 
         // With a query: add threads, files, runs.
         if !q.is_empty() {
             for th in &s.data.threads {
                 if !th.title.is_empty() {
+                    let who = if th.who.is_empty() {
+                        "lead".to_owned()
+                    } else {
+                        th.who.clone()
+                    };
                     items.push(PaletteItem {
                         label: th.title.clone(),
                         kind: "Thread".to_owned(),
-                        who: Some(th.who.clone()),
-                        action: PaletteAction::Talk(if th.who.is_empty() {
-                            "lead".to_owned()
-                        } else {
-                            th.who.clone()
-                        }),
+                        who: Some(who.clone()),
+                        action: PaletteAction::OpenThread {
+                            thread_id: th.thread_id.clone(),
+                            who,
+                        },
                     });
                 }
             }
@@ -257,7 +287,6 @@ pub fn palette_items(s: &DeskState) -> Vec<PaletteItem> {
         items.sort_by_key(|it| !it.label.to_ascii_lowercase().starts_with(&q));
     }
 
-    items.truncate(14);
     items
 }
 
@@ -274,6 +303,11 @@ pub fn apply_palette_item(s: &mut DeskState, idx: usize) -> Vec<Fx> {
         PaletteAction::GoRoom(room) => s.go(room, None, None),
         PaletteAction::GoTab(room, tab) => s.go(room, Some(tab), None),
         PaletteAction::Talk(who) => s.talk(&who),
+        PaletteAction::OpenThread { thread_id, who } => {
+            s.team.selected_thread.insert(who.clone(), Some(thread_id));
+            s.go(Room::Team, None, Some(&who))
+        }
+        PaletteAction::OpenCodeFile(path) => rooms::code::act(s, rooms::code::Act::OpenFile(path)),
         PaletteAction::SelectModel(model) => {
             s.data.model = model.clone();
             let msg = match model {
@@ -320,10 +354,19 @@ pub fn handle_key(s: &mut DeskState, k: &Key) -> Vec<Fx> {
                 s.result = s.result.saturating_add(1);
                 Vec::new()
             }
-            _ => {
+            Key::PgUp => {
+                s.result = s.result.saturating_sub(8);
+                Vec::new()
+            }
+            Key::PgDn => {
+                s.result = s.result.saturating_add(8);
+                Vec::new()
+            }
+            Key::Esc | Key::Enter | Key::Char('?') | Key::Char('q') => {
                 s.overlay = None;
                 Vec::new()
             }
+            _ => Vec::new(),
         },
         Some(Overlay::Search | Overlay::Models) => {
             let items = palette_items(s);
@@ -366,7 +409,12 @@ pub fn handle_key(s: &mut DeskState, k: &Key) -> Vec<Fx> {
                     Vec::new()
                 }
                 Key::DeleteWord => {
-                    s.query.clear();
+                    while s.query.ends_with(|c: char| c.is_whitespace()) {
+                        s.query.pop();
+                    }
+                    while s.query.ends_with(|c: char| !c.is_whitespace()) {
+                        s.query.pop();
+                    }
                     s.result = 0;
                     Vec::new()
                 }
@@ -441,6 +489,15 @@ pub fn draw(c: &mut Canvas<Act>, s: &mut DeskState) {
                         ..Ink::default()
                     },
                 );
+            }
+            if items.len() > vis_rows {
+                let count_s = format!("{}/{}", s.result + 1, items.len());
+                let cw = text::len(&count_s) as i32;
+                let cx = x + box_w - 3 - cw;
+                let min_x = x + 5 + text::len(shown_q) as i32;
+                if cx > min_x {
+                    c.put(cx, y + 1, &count_s, tones.muted, Ink::default());
+                }
             }
             let sep = "─".repeat((box_w - 2).max(0) as usize);
             c.put(x + 1, y + 2, &sep, tones.hover, Ink::default());

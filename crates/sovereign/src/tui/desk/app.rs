@@ -156,6 +156,8 @@ pub fn render(s: &mut DeskState, w: i32, h: i32) -> Canvas<Act> {
         return c;
     }
 
+    // C1-10 (pending Unit A merge): uncomment once `rooms::team::tick_reveal` lands in `team.rs`:
+    // if s.room == Room::Team && !s.still { rooms::team::tick_reveal(s); }
     match s.room {
         Room::Home => rooms::home::draw(&mut c, s),
         Room::Team => rooms::team::draw(&mut c, s),
@@ -428,6 +430,9 @@ pub async fn run_desk(cfg: SovereignConfig, opts: ShellOptions) -> sovereign_typ
             }
             _ = tokio::time::sleep(wait) => {
                 state.now = started.elapsed().as_secs_f64();
+                if state.room == Room::Team && !state.still {
+                    rooms::team::tick_reveal(&mut state);
+                }
                 if let Some(ref active_ctx) = ctx {
                     if !fast_in_flight && last_fast.elapsed() >= FAST_POLL_INTERVAL {
                         fast_in_flight = true;

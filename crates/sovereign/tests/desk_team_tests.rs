@@ -76,6 +76,7 @@ fn sample_run(run_id: &str, status: &str, prompt: &str) -> RunEntry {
         approval_note: None,
         approval_id: None,
         steer_notes: Vec::new(),
+        last_seq: None,
     }
 }
 
@@ -705,4 +706,483 @@ fn wrapped_run_loaded_and_thread_loaded_preserve_prompt_and_answer() {
         f,
         sovereign::tui::desk::msg::Fx::Team(team::Fx::WatchRun { run_id, .. }) if run_id == "rr_2"
     )));
+}
+
+#[test]
+fn c1_01_pending_start_renders_on_new_thread() {
+    let mut s = make_state();
+    s.who = "analyst".to_owned();
+    s.room = Room::Team;
+    s.team.selected_thread.insert("analyst".to_owned(), None);
+
+    let fx = team::submit(&mut s, "Check Q4 forecast".to_owned());
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Team(TeamFx::StartRun { who, prompt, .. })
+            if who == "analyst" && prompt == "Check Q4 forecast"
+    )));
+    let txt = all_text(&render(&mut s, 120, 36));
+    assert!(txt.contains("Check Q4 forecast"), "pending prompt missing: {txt}");
+    assert!(!txt.contains("Analyst is ready."), "should not stay on empty ready screen: {txt}");
+}
+
+#[test]
+fn c1_02_thread_loaded_preserves_optimistic_and_live_fields() {
+    let mut s = make_state();
+    let mut existing = sample_run("r1", "running", "Initial");
+    existing.live_line = Some("Reading files".to_owned());
+    existing.started_at = 42;
+    existing.approval_note = Some("✓ Allowed by you".to_owned());
+    existing.draft_buf = "Streaming draft that is longer than db summary".to_owned();
+    existing.shown_chars = 12;
+    existing.last_seq = Some(7);
+    install_thread(&mut s, "analyst", "t1", vec![existing]);
+    s.team.threads.get_mut("t1").unwrap().runs.push(sample_run("", "running", "Optimistic question"));
+
+    let value = json!({
+        "runs": [{
+            "run_id": "r1",
+            "turn_index": 0,
+            "prompt": "Initial",
+            "status": "running",
+            "summary": "Short"
+        }]
+    });
+    let _ = team::apply(
+        &mut s,
+        TeamMsg::ThreadLoaded {
+            thread_id: "t1".to_owned(),
+            value,
+        },
+    );
+    let runs = &s.team.threads["t1"].runs;
+    assert_eq!(runs.len(), 2, "optimistic run must survive ThreadLoaded");
+    assert_eq!(runs[0].live_line.as_deref(), Some("Reading files"));
+    assert_eq!(runs[0].started_at, 42);
+    assert_eq!(runs[0].approval_note.as_deref(), Some("✓ Allowed by you"));
+    assert_eq!(runs[0].last_seq, Some(7));
+    assert_eq!(runs[0].draft_buf, "Streaming draft that is longer than db summary");
+    assert_eq!(runs[1].prompt, "Optimistic question");
+}
+
+#[test]
+fn c1_03_long_reply_and_200_run_thread_render_bottom_completely() {
+    // 120-line single reply with Undo link visible at bottom.
+    let mut s = make_state();
+    let mut r = sample_run("r-long-ans", "completed", "Give full report");
+    r.summary = (1..=120)
+        .map(|i| format!("Line {i:03} detail"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    r.undoable = 1;
+    install_thread(&mut s, "lead", "t-120", vec![r]);
+    let txt = all_text(&render(&mut s, 120, 36));
+    assert!(txt.contains("Line 120 detail"), "tail line clipped: {txt}");
+    assert!(txt.contains("Undo"), "Undo link clipped: {txt}");
+
+    // 200-run thread shows run #200 (index 199) at scroll = 0.
+    let mut s2 = make_state();
+    let long_runs: Vec<RunEntry> = (0..200)
+        .map(|i| {
+            let mut rr = sample_run(&format!("r-{i}"), "completed", &format!("Prompt {i}"));
+            rr.summary = format!("Answer {i}");
+            rr
+        })
+        .collect();
+    install_thread(&mut s2, "lead", "t-200", long_runs);
+    let txt2 = all_text(&render(&mut s2, 120, 36));
+    assert!(txt2.contains("Answer 199"), "newest run clipped in 200-run thread: {txt2}");
+}
+
+#[test]
+fn c1_04_run_loaded_preserves_live_metadata_and_null_plan_not_loaded() {
+    let parsed_null = team::parse_run_entry(
+        &json!({ "run_id": "rx", "plan": null, "delegations": null, "artifacts": null }),
+        &[],
+    );
+    assert!(!parsed_null.details_loaded, "all-null fields must not mark details_loaded");
+
+    let mut s = make_state();
+    let mut live = sample_run("r-live", "running", "Analyze");
+    live.live_line = Some("Reading sheet".to_owned());
+    live.started_at = 55;
+    live.approval_id = Some("ap-1".to_owned());
+    live.draft_buf = "Streaming live answer text here".to_owned();
+    live.shown_chars = 10;
+    live.last_seq = Some(9);
+    install_thread(&mut s, "analyst", "t1", vec![live]);
+
+    let _ = team::apply(
+        &mut s,
+        TeamMsg::RunLoaded {
+            thread_id: "t1".to_owned(),
+            run_id: "r-live".to_owned(),
+            value: json!({
+                "run": {
+                    "run_id": "r-live",
+                    "prompt": "Analyze",
+                    "status": "running",
+                    "summary": "Short"
+                },
+                "plan": null,
+                "delegations": [],
+                "artifacts": [],
+                "last_seq": 4
+            }),
+        },
+    );
+    let run = &s.team.threads["t1"].runs[0];
+    assert_eq!(run.live_line.as_deref(), Some("Reading sheet"));
+    assert_eq!(run.started_at, 55);
+    assert_eq!(run.approval_id.as_deref(), Some("ap-1"));
+    assert_eq!(run.draft_buf, "Streaming live answer text here");
+    assert_eq!(run.shown_chars, 10);
+    assert_eq!(run.last_seq, Some(9));
+}
+
+#[test]
+fn c1_05_unapplied_steer_note_goes_to_thread_owner_not_active_who() {
+    let mut s = make_state();
+    install_thread(
+        &mut s,
+        "analyst",
+        "t-analyst",
+        vec![sample_run("r1", "running", "Work")],
+    );
+    let _ = team::submit(&mut s, "focus on margins".to_owned());
+    // User switches to Writer before Analyst finishes.
+    s.who = "writer".to_owned();
+    let fx = team::apply(
+        &mut s,
+        TeamMsg::StreamUpdate {
+            thread_id: "t-analyst".to_owned(),
+            run_id: "r1".to_owned(),
+            update: SupervisedUpdate::Event(sovereign::daemon_client::ring::RingStreamFrameEvent {
+                seq: Some(2),
+                event: "done".to_owned(),
+                data: json!({ "status": "completed", "summary": "Done." }),
+            }),
+        },
+    );
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Team(TeamFx::StartRun { who, prompt, .. })
+            if who == "analyst" && prompt == "focus on margins"
+    )));
+}
+
+#[test]
+fn c1_06_start_ok_registers_thread_and_refreshes_slow() {
+    let mut s = make_state();
+    let fx = team::apply(
+        &mut s,
+        TeamMsg::StartOk {
+            who: "analyst".to_owned(),
+            prompt: "New question".to_owned(),
+            thread_id: Some("t-new".to_owned()),
+            run_id: "r-new".to_owned(),
+        },
+    );
+    assert!(s.data.threads.iter().any(|t| t.thread_id == "t-new" && t.who == "analyst"));
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Core(sovereign::tui::desk::msg::CoreFx::RefreshSlow)
+    )));
+}
+
+#[test]
+fn c1_07_watch_run_uses_last_seq_and_dedups_persisted_replay() {
+    let mut s = make_state();
+    let mut run = sample_run("r-seq", "running", "Stream me");
+    run.draft_buf = "Stale preloaded".to_owned();
+    run.last_seq = None;
+    install_thread(&mut s, "analyst", "t-seq", vec![run]);
+
+    let fx = team::apply(
+        &mut s,
+        TeamMsg::ThreadLoaded {
+            thread_id: "t-seq".to_owned(),
+            value: json!({
+                "thread": { "thread_id": "t-seq", "active_run_id": "r-seq" },
+                "runs": [{ "run_id": "r-seq", "status": "running", "summary": "partial", "last_seq": 5 }]
+            }),
+        },
+    );
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Team(TeamFx::WatchRun { run_id, after, .. })
+            if run_id == "r-seq" && *after == Some(5)
+    )));
+
+    // Duplicate persisted seq <= 5 is ignored; ephemeral seq == 0 token still applies.
+    let _ = team::apply(
+        &mut s,
+        TeamMsg::StreamUpdate {
+            thread_id: "t-seq".to_owned(),
+            run_id: "r-seq".to_owned(),
+            update: SupervisedUpdate::Event(sovereign::daemon_client::ring::RingStreamFrameEvent {
+                seq: Some(4),
+                event: "token".to_owned(),
+                data: json!({ "delta": "DUP", "draft": true }),
+            }),
+        },
+    );
+    let _ = team::apply(
+        &mut s,
+        TeamMsg::StreamUpdate {
+            thread_id: "t-seq".to_owned(),
+            run_id: "r-seq".to_owned(),
+            update: SupervisedUpdate::Event(sovereign::daemon_client::ring::RingStreamFrameEvent {
+                seq: Some(0),
+                event: "token".to_owned(),
+                data: json!({ "delta": "!", "draft": true }),
+            }),
+        },
+    );
+    let buf = &s.team.threads["t-seq"].runs[0].draft_buf;
+    assert!(!buf.contains("DUP"), "replayed seq<=last_seq duplicated text: {buf}");
+    assert!(buf.ends_with('!'), "ephemeral seq=0 token should still append: {buf}");
+}
+
+#[test]
+fn c1_08_stop_cancels_active_team_thread_run_first() {
+    let mut s = make_state();
+    s.data.runs.push(sovereign::tui::desk::rows::RunRow {
+        run_id: "r-global".to_owned(),
+        thread_id: Some("t-other".to_owned()),
+        prompt: "Other".to_owned(),
+        status: "running".to_owned(),
+        stage: None,
+        created_at: None,
+        finished_at: None,
+        summary: String::new(),
+        undoable: 0,
+    });
+    install_thread(
+        &mut s,
+        "analyst",
+        "t-active",
+        vec![sample_run("r-here", "running", "Here")],
+    );
+    let fx = key(&mut s, Key::Ctrl('x'));
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Core(sovereign::tui::desk::msg::CoreFx::CancelRun(id))
+            if id == "r-here"
+    )));
+}
+
+#[test]
+fn c1_09_handoff_loads_target_and_keeps_group_prompt_with_lead() {
+    let mut s = make_state();
+    install_thread(&mut s, "lead", "t-lead", vec![]);
+    let fx = team::submit(&mut s, "@analyst check totals".to_owned());
+    assert_eq!(s.who, "analyst");
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Team(TeamFx::LoadMemory { bot_id }) if bot_id == "analyst"
+    )));
+
+    let mut s2 = make_state();
+    install_thread(&mut s2, "lead", "t-lead2", vec![]);
+    let fx2 = team::submit(&mut s2, "@analyst tell hi to each other".to_owned());
+    assert_eq!(s2.who, "lead", "group intent must stay with lead");
+    assert!(fx2.iter().any(|f| matches!(
+        f,
+        sovereign::tui::desk::msg::Fx::Team(TeamFx::StartRun { who, prompt, .. })
+            if who == "lead" && prompt == "@analyst tell hi to each other"
+    )));
+}
+
+#[test]
+fn c6_02_plan_steps_match_by_step_id_with_duplicate_titles() {
+    let s = make_state();
+    let mut run = sample_run("r-dup", "running", "Check");
+    apply_ring_event(
+        &mut run,
+        "plan",
+        &json!({
+            "plan": {
+                "steps": [
+                    { "id": "s1", "title": "Read file", "status": "pending", "tier": "safe" },
+                    { "id": "s2", "title": "Read file", "status": "pending", "tier": "safe" }
+                ]
+            }
+        }),
+        1.0,
+        &s.data.crew,
+    );
+    apply_ring_event(
+        &mut run,
+        "step_started",
+        &json!({ "step_id": "s2", "title": "Read file" }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(run.plan[0].status, "pending");
+    assert_eq!(run.plan[1].status, "running");
+    apply_ring_event(
+        &mut run,
+        "step_result",
+        &json!({ "step_id": "s2", "status": "ok" }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(run.plan[0].status, "pending");
+    assert_eq!(run.plan[1].status, "done");
+}
+
+#[test]
+fn c6_03_token_reset_and_verifier_failure_clear_draft() {
+    let s = make_state();
+    let mut run = sample_run("r-ver", "running", "Verify");
+    apply_ring_event(
+        &mut run,
+        "token",
+        &json!({ "delta": "bad first draft", "draft": true }),
+        1.0,
+        &s.data.crew,
+    );
+    apply_ring_event(
+        &mut run,
+        "verifier",
+        &json!({ "ok": false }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(run.draft_buf, "");
+    assert_eq!(run.shown_chars, 0);
+
+    apply_ring_event(
+        &mut run,
+        "token",
+        &json!({ "delta": "stale", "draft": true }),
+        1.0,
+        &s.data.crew,
+    );
+    apply_ring_event(
+        &mut run,
+        "token",
+        &json!({ "delta": "clean retry", "draft": true, "reset": true }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(run.draft_buf, "clean retry");
+}
+
+#[test]
+fn c6_04_approval_resolved_distinct_wording() {
+    let s = make_state();
+    let mut r_auto = sample_run("r-auto", "waiting_approval", "p");
+    apply_ring_event(
+        &mut r_auto,
+        "approval_resolved",
+        &json!({ "decision": "auto_allowed" }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(
+        r_auto.approval_note.as_deref(),
+        Some("– Allowed by a standing rule")
+    );
+    assert!(!r_auto.approval_note.as_deref().unwrap().contains("You"));
+
+    let mut r_to = sample_run("r-to", "waiting_approval", "p");
+    apply_ring_event(
+        &mut r_to,
+        "approval_resolved",
+        &json!({ "decision": "timed_out" }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(
+        r_to.approval_note.as_deref(),
+        Some("– Not allowed (timed out)")
+    );
+    assert!(!r_to.approval_note.as_deref().unwrap().contains("You"));
+
+    let mut r_deny = sample_run("r-deny", "waiting_approval", "p");
+    apply_ring_event(
+        &mut r_deny,
+        "approval_resolved",
+        &json!({ "decision": "denied" }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(r_deny.approval_note.as_deref(), Some("– You said no"));
+
+    let mut r_allow = sample_run("r-allow", "waiting_approval", "p");
+    apply_ring_event(
+        &mut r_allow,
+        "approval_resolved",
+        &json!({ "decision": "allowed" }),
+        1.0,
+        &s.data.crew,
+    );
+    assert_eq!(r_allow.approval_note.as_deref(), Some("✓ Allowed by you"));
+}
+
+#[test]
+fn c6_10_exact_send_case_sensitive() {
+    let mut s = make_state();
+    s.room = Room::Team;
+    s.set_text("/SEND".to_owned());
+    let fx = key(&mut s, Key::Enter);
+    assert!(fx.is_empty());
+    assert!(
+        s.toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("There is no command /SEND"))
+    );
+
+    s.toast = None;
+    s.set_text("/send".to_owned());
+    let fx2 = key(&mut s, Key::Enter);
+    assert!(fx2.is_empty());
+    assert!(
+        s.toast
+            .as_ref()
+            .is_some_and(|t| t.text == "There is no email open to send.")
+    );
+}
+
+#[test]
+fn c1_12_home_shows_queued_planning_and_multiline_cursor_moves() {
+    let mut s = make_state();
+    s.room = Room::Home;
+    s.data.runs.push(sovereign::tui::desk::rows::RunRow {
+        run_id: "rq".to_owned(),
+        thread_id: None,
+        prompt: "@analyst Queued task".to_owned(),
+        status: "queued".to_owned(),
+        stage: None,
+        created_at: None,
+        finished_at: None,
+        summary: String::new(),
+        undoable: 0,
+    });
+    s.data.runs.push(sovereign::tui::desk::rows::RunRow {
+        run_id: "rp".to_owned(),
+        thread_id: None,
+        prompt: "@writer Planning draft".to_owned(),
+        status: "planning".to_owned(),
+        stage: None,
+        created_at: None,
+        finished_at: None,
+        summary: String::new(),
+        undoable: 0,
+    });
+    let txt = all_text(&render(&mut s, 152, 42));
+    assert!(txt.contains("Queued task"), "queued run hidden on Home: {txt}");
+    assert!(txt.contains("Planning draft"), "planning run hidden on Home: {txt}");
+
+    // Multiline Up/Down cursor movement.
+    s.set_text("abc\ndefgh\nij".to_owned());
+    s.cur = 6; // line 1 ("defgh"), col 2 ('f')
+    let _ = key(&mut s, Key::Up);
+    assert_eq!(s.cur, 2, "Up should move to line 0 col 2");
+    let _ = key(&mut s, Key::Down);
+    assert_eq!(s.cur, 6, "Down should move to line 1 col 2");
+    let _ = key(&mut s, Key::Down);
+    assert_eq!(s.cur, 12, "Down should clamp to end of line 2 ('ij')");
 }

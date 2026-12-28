@@ -9,10 +9,11 @@ use axum::{Json, Router};
 use serde_json::json;
 use sovereign::daemon_client::DaemonClient;
 use sovereign::tui::desk::app::{next_frame_ms, render};
+use sovereign::tui::desk::canvas::{Canvas, Ink, Look};
 use sovereign::tui::desk::chrome::pop_items;
 use sovereign::tui::desk::face::FaceSet;
 use sovereign::tui::desk::input::{click, decide_target, key, paste, try_send_target};
-use sovereign::tui::desk::msg::{CoreFx, Decision, Fx, Key, Overlay, Room};
+use sovereign::tui::desk::msg::{Act, CoreFx, Decision, Fx, Key, Overlay, Room, Tone};
 use sovereign::tui::desk::net::{self, Ctx};
 use sovereign::tui::desk::rows::{
     ago, ago_with_offset, build_asks, build_crew, clock_with_offset, infer_coworker_id,
@@ -678,4 +679,83 @@ async fn slow_daemon_does_not_block_typing() {
 fn card_helper_is_accessible() {
     let card = BoundApprovalCard::from_request(&email_req("ap-x", "S", "B"));
     assert!(card.is_email_send);
+}
+
+#[test]
+fn popup_renders_once_per_room_at_composer_anchor() {
+    for room in [Room::Home, Room::Team, Room::Inbox] {
+        let mut s = make_state();
+        s.room = room;
+        s.set_text("/".to_owned());
+        s.popup = None;
+        let c = render(&mut s, 120, 36);
+        assert!(
+            c.popup_anchor.is_some(),
+            "room {room:?} must record composer popup_anchor"
+        );
+        let item_count = s.popup.as_ref().map_or(0, |p| p.items.len());
+        assert!(item_count > 0, "room {room:?} must have slash completions");
+        for i in 0..item_count {
+            let hits = c
+                .hits
+                .iter()
+                .filter(|h| matches!(h.act, Act::PickPopup(idx) if idx == i))
+                .count();
+            assert_eq!(
+                hits, 1,
+                "room {room:?} popup item {i} should have exactly 1 hit, got {hits}"
+            );
+        }
+    }
+}
+
+#[test]
+fn composer_left_bar_matches_corner_bg() {
+    let mut s = make_state();
+    s.room = Room::Home;
+    let c = render(&mut s, 120, 36);
+    let mut found = false;
+    for y in 0..(c.h - 1) {
+        for x in 0..c.w {
+            if let (Some(corner), Some(bar)) = (c.cell(x, y), c.cell(x, y + 1)) {
+                if corner.ch == '╭' && bar.ch == '┃' {
+                    assert_eq!(
+                        bar.bg, corner.bg,
+                        "composer left bar bg must match rounded corner bg"
+                    );
+                    found = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "expected composer rounded corner above left accent bar"
+    );
+}
+
+#[test]
+fn say_and_canvas_drop_escape_and_bidi() {
+    let mut s = make_state();
+    s.say("hi\x1b[31m\u{202E}world\u{200B}".to_owned(), Tone::Info);
+    let toast = &s.toast.as_ref().unwrap().text;
+    assert!(!toast.contains('\x1b'));
+    assert!(!toast.contains('\u{202E}'));
+    assert!(!toast.contains("[31m"));
+    assert!(toast.contains("hi") && toast.contains("world"));
+
+    let look = Look {
+        color: ColorMode::TrueColor,
+        ascii: false,
+    };
+    let mut c = Canvas::<()>::new(20, 3, s.tones.canvas, s.tones, look);
+    c.put(
+        0,
+        0,
+        "a\u{202E}\u{2066}\u{200B}\u{061C}\u{FEFF}b",
+        s.tones.text,
+        Ink::default(),
+    );
+    assert_eq!(c.row_text(0).trim_end(), "ab");
+    assert_eq!(c.cell(0, 0).unwrap().extra, None);
 }

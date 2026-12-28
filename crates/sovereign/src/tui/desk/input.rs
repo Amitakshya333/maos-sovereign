@@ -224,7 +224,7 @@ fn submit_composer(s: &mut DeskState) -> Vec<Fx> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let is_send = trimmed.eq_ignore_ascii_case("/send");
+    let is_send = trimmed == "/send";
     if !is_send {
         s.hist.push(trimmed.to_owned());
     }
@@ -320,11 +320,69 @@ fn submit_composer(s: &mut DeskState) -> Vec<Fx> {
 }
 
 fn stop_active_work(s: &mut DeskState) -> Vec<Fx> {
+    if s.room == Room::Team {
+        if let Some(tid) = s
+            .team
+            .selected_thread
+            .get(&s.who)
+            .and_then(|o| o.as_deref())
+        {
+            if let Some(run_id) = s
+                .team
+                .threads
+                .get(tid)
+                .and_then(|td| {
+                    td.runs
+                        .iter()
+                        .rev()
+                        .find(|r| r.is_live() && !r.run_id.is_empty())
+                })
+                .map(|r| r.run_id.clone())
+            {
+                return vec![Fx::Core(CoreFx::CancelRun(run_id))];
+            }
+        }
+    }
     if let Some(run) = s.data.runs.iter().find(|r| r.is_live()) {
         return vec![Fx::Core(CoreFx::CancelRun(run.run_id.clone()))];
     }
     s.say("Nothing is running right now.", Tone::Info);
     Vec::new()
+}
+
+fn move_cursor_vertical(text: &str, cur: usize, down: bool) -> Option<usize> {
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for part in text.split('\n') {
+        let len = part.chars().count();
+        lines.push((start, len));
+        start += len + 1;
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+    let mut line_idx = lines.len() - 1;
+    let mut col = 0usize;
+    for (i, &(st, len)) in lines.iter().enumerate() {
+        if cur >= st && cur <= st + len {
+            line_idx = i;
+            col = cur - st;
+            break;
+        }
+    }
+    let target_idx = if down {
+        if line_idx + 1 >= lines.len() {
+            return None;
+        }
+        line_idx + 1
+    } else {
+        if line_idx == 0 {
+            return None;
+        }
+        line_idx - 1
+    };
+    let (target_start, target_len) = lines[target_idx];
+    Some(target_start + col.min(target_len))
 }
 
 pub fn key(s: &mut DeskState, k: Key) -> Vec<Fx> {
@@ -581,6 +639,46 @@ pub fn key(s: &mut DeskState, k: Key) -> Vec<Fx> {
         }
         Key::Ctrl('u') => {
             s.edit(0, s.cur, "");
+            Vec::new()
+        }
+        Key::Up => {
+            if s.text.contains('\n') {
+                if let Some(next_cur) = move_cursor_vertical(&s.text, s.cur, false) {
+                    s.cur = next_cur;
+                }
+            } else if !s.hist.is_empty() && (s.text.is_empty() || s.hist_at.is_some()) {
+                let next_idx = match s.hist_at {
+                    None => s.hist.len() - 1,
+                    Some(0) => 0,
+                    Some(i) => i - 1,
+                };
+                s.text = s.hist[next_idx].clone();
+                s.cur = s.text.chars().count();
+                s.pop = 0;
+                s.pasted = false;
+                s.completed = false;
+                s.hist_at = Some(next_idx);
+            }
+            Vec::new()
+        }
+        Key::Down => {
+            if s.text.contains('\n') {
+                if let Some(next_cur) = move_cursor_vertical(&s.text, s.cur, true) {
+                    s.cur = next_cur;
+                }
+            } else if let Some(at) = s.hist_at {
+                if at + 1 < s.hist.len() {
+                    let next_idx = at + 1;
+                    s.text = s.hist[next_idx].clone();
+                    s.cur = s.text.chars().count();
+                    s.pop = 0;
+                    s.pasted = false;
+                    s.completed = false;
+                    s.hist_at = Some(next_idx);
+                } else {
+                    s.clear_text();
+                }
+            }
             Vec::new()
         }
         Key::Left => {

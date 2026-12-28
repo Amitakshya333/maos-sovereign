@@ -26,6 +26,7 @@ const DAY_SECS: i64 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanStep {
+    pub id: String,
     pub title: String,
     pub agent: Option<String>,
     pub status: String,
@@ -68,6 +69,7 @@ pub struct RunEntry {
     pub approval_note: Option<String>,
     pub approval_id: Option<String>,
     pub steer_notes: Vec<SteerNote>,
+    pub last_seq: Option<i64>,
 }
 
 impl RunEntry {
@@ -191,6 +193,7 @@ pub enum Fx {
     WatchRun {
         thread_id: String,
         run_id: String,
+        after: Option<i64>,
         cancel: watch::Receiver<bool>,
     },
 }
@@ -401,6 +404,12 @@ fn parse_plan_steps(v: &Value) -> Vec<PlanStep> {
     steps
         .iter()
         .filter_map(|st| {
+            let id = st
+                .get("id")
+                .or_else(|| st.get("step_id"))
+                .and_then(Value::as_str)
+                .map(clean_one)
+                .unwrap_or_default();
             let title = st
                 .get("title")
                 .and_then(Value::as_str)
@@ -423,6 +432,7 @@ fn parse_plan_steps(v: &Value) -> Vec<PlanStep> {
                 .map(clean_one)
                 .unwrap_or_else(|| "safe".to_owned());
             Some(PlanStep {
+                id,
                 title,
                 agent,
                 status,
@@ -533,12 +543,18 @@ pub fn parse_run_entry(v: &Value, crew: &[Mate]) -> RunEntry {
                 .map(|n| n as usize)
         })
         .unwrap_or(0);
-    let details_loaded = v.get("plan").is_some()
-        || v.get("delegations").is_some()
-        || v.get("artifacts").is_some()
-        || run_obj.get("plan").is_some()
-        || run_obj.get("delegations").is_some()
-        || run_obj.get("artifacts").is_some();
+    let is_non_null = |obj: &Value, key: &str| obj.get(key).is_some_and(|x| !x.is_null());
+    let details_loaded = is_non_null(v, "plan")
+        || is_non_null(v, "delegations")
+        || is_non_null(v, "artifacts")
+        || is_non_null(run_obj, "plan")
+        || is_non_null(run_obj, "delegations")
+        || is_non_null(run_obj, "artifacts");
+    let last_seq = v
+        .get("last_seq")
+        .or_else(|| run_obj.get("last_seq"))
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0);
     let shown_chars = summary.chars().count();
     RunEntry {
         run_id,
@@ -559,6 +575,7 @@ pub fn parse_run_entry(v: &Value, crew: &[Mate]) -> RunEntry {
         approval_note: None,
         approval_id: None,
         steer_notes: Vec::new(),
+        last_seq,
     }
 }
 
@@ -593,9 +610,29 @@ pub fn apply_ring_event(
             }
         }
         "step_started" => {
-            if let Some(title) = data.get("title").and_then(Value::as_str).map(clean_one) {
+            let step_id = data
+                .get("step_id")
+                .or_else(|| data.get("id"))
+                .and_then(Value::as_str)
+                .map(clean_one)
+                .filter(|s| !s.is_empty());
+            let title_opt = data
+                .get("title")
+                .and_then(Value::as_str)
+                .map(clean_one)
+                .filter(|s| !s.is_empty());
+            if let Some(ref title) = title_opt {
                 run.live_line = Some(title.clone());
-                if let Some(st) = run.plan.iter_mut().find(|p| p.title == title) {
+            }
+            let matched = if let Some(ref sid) = step_id {
+                run.plan.iter_mut().find(|p| !p.id.is_empty() && p.id == *sid)
+            } else {
+                None
+            };
+            if let Some(st) = matched {
+                st.status = "running".to_owned();
+            } else if let Some(ref title) = title_opt {
+                if let Some(st) = run.plan.iter_mut().find(|p| p.title == *title) {
                     st.status = "running".to_owned();
                 }
             }
@@ -613,9 +650,26 @@ pub fn apply_ring_event(
             } else {
                 status_raw.as_str()
             };
-            let title_opt = data.get("title").and_then(Value::as_str).map(clean_one);
-            if let Some(title) = title_opt {
-                if let Some(st) = run.plan.iter_mut().find(|p| p.title == title) {
+            let step_id = data
+                .get("step_id")
+                .or_else(|| data.get("id"))
+                .and_then(Value::as_str)
+                .map(clean_one)
+                .filter(|s| !s.is_empty());
+            let title_opt = data
+                .get("title")
+                .and_then(Value::as_str)
+                .map(clean_one)
+                .filter(|s| !s.is_empty());
+            let by_id = if let Some(ref sid) = step_id {
+                run.plan.iter_mut().find(|p| !p.id.is_empty() && p.id == *sid)
+            } else {
+                None
+            };
+            if let Some(st) = by_id {
+                st.status = mapped.to_owned();
+            } else if let Some(ref title) = title_opt {
+                if let Some(st) = run.plan.iter_mut().find(|p| p.title == *title) {
                     st.status = mapped.to_owned();
                 }
             } else if let Some(st) = run.plan.iter_mut().find(|p| p.status == "running") {
@@ -636,6 +690,10 @@ pub fn apply_ring_event(
             }
         }
         "token" => {
+            if data.get("reset").and_then(Value::as_bool) == Some(true) {
+                run.draft_buf.clear();
+                run.shown_chars = 0;
+            }
             let delta = data
                 .get("delta")
                 .and_then(Value::as_str)
@@ -647,6 +705,12 @@ pub fn apply_ring_event(
             } else {
                 run.draft_buf = delta;
                 run.shown_chars = run.draft_buf.chars().count();
+            }
+        }
+        "verifier" => {
+            if data.get("ok").and_then(Value::as_bool) == Some(false) {
+                run.draft_buf.clear();
+                run.shown_chars = 0;
             }
         }
         "reply" => {
@@ -682,20 +746,21 @@ pub fn apply_ring_event(
             fx.push(msg::Fx::Core(CoreFx::Refresh));
         }
         "approval_resolved" => {
-            let allow = data
-                .get("allow")
-                .and_then(Value::as_bool)
-                .or_else(|| {
-                    data.get("decision")
-                        .and_then(Value::as_str)
-                        .map(|d| d == "allow" || d == "allowed")
-                })
-                .unwrap_or(false);
-            run.approval_note = Some(if allow {
-                "✓ You allowed this".to_owned()
-            } else {
-                "– You said no".to_owned()
-            });
+            let decision = data
+                .get("decision")
+                .and_then(Value::as_str)
+                .map(clean_one);
+            let note = match decision.as_deref() {
+                Some("auto_allowed") => "– Allowed by a standing rule",
+                Some("timed_out") => "– Not allowed (timed out)",
+                Some("allow") | Some("allowed") => "✓ Allowed by you",
+                Some("deny") | Some("denied") => "– You said no",
+                _ => match data.get("allow").and_then(Value::as_bool) {
+                    Some(true) => "✓ Allowed by you",
+                    _ => "– You said no",
+                },
+            };
+            run.approval_note = Some(note.to_owned());
             run.approval_id = None;
             if run.status == "waiting_approval" {
                 run.status = "running".to_owned();
@@ -788,6 +853,16 @@ fn ensure_watcher(s: &mut DeskState, thread_id: &str, run_id: &str) -> Option<ms
     if s.team.watchers.contains_key(run_id) {
         return None;
     }
+    let after = if let Some(run) = active_thread_run_mut(s, thread_id, run_id) {
+        if run.last_seq.is_none() && run.is_live() {
+            // Reset any pre-populated draft before initial replay from seq 0 to avoid duplication.
+            run.draft_buf.clear();
+            run.shown_chars = 0;
+        }
+        run.last_seq
+    } else {
+        None
+    };
     while s.team.watcher_order.len() >= MAX_WATCHERS {
         let oldest = s.team.watcher_order.remove(0);
         if let Some(tx) = s.team.watchers.remove(&oldest) {
@@ -800,6 +875,7 @@ fn ensure_watcher(s: &mut DeskState, thread_id: &str, run_id: &str) -> Option<ms
     Some(msg::Fx::Team(Fx::WatchRun {
         thread_id: thread_id.to_owned(),
         run_id: run_id.to_owned(),
+        after,
         cancel: cancel_rx,
     }))
 }
@@ -1534,7 +1610,7 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
     );
     let desc =
         chrome::quip(s).unwrap_or_else(|| mate.as_ref().map(|m| m.role.as_str()).unwrap_or(""));
-    text::para(
+    let (desc_end, _) = text::para(
         c,
         x + 15,
         5,
@@ -1545,7 +1621,7 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
         0,
     );
 
-    let mut y = 10i32;
+    let mut y = desc_end.max(9) + 1;
     let rule_ch = if c.look.ascii { "-" } else { "─" };
     let draw_section = |c: &mut Canvas<msg::Act>, yy: &mut i32, title: &str| {
         if *yy >= h - 2 {
@@ -1677,6 +1753,37 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
     }
 }
 
+fn estimate_run_height(run: &RunEntry, col_w: i32, has_ask: bool) -> i32 {
+    let doc_w = (col_w - 9).clamp(12, 84) as usize;
+    let lines_for = |t: &str| -> i32 {
+        let mut total = 0i32;
+        for raw in t.split('\n') {
+            let w = text::len(raw);
+            total += w.div_ceil(doc_w).max(1) as i32;
+        }
+        total
+    };
+    let mut est = 8i32;
+    if !run.prompt.is_empty() {
+        est += lines_for(&run.prompt) + 3;
+    }
+    for n in &run.steer_notes {
+        est += lines_for(&n.text) + 4;
+    }
+    for d in &run.delegations {
+        est += 4 + lines_for(&d.summary) + d.findings.len() as i32 * 2;
+    }
+    est += run.plan.len() as i32 * 2;
+    let ans = run.target_answer();
+    if !ans.is_empty() {
+        est += lines_for(ans) * 2 + 4;
+    }
+    if has_ask || run.approval_id.is_some() || run.status == "waiting_approval" {
+        est += 18;
+    }
+    est
+}
+
 pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let w = c.w;
     let h = c.h;
@@ -1804,11 +1911,42 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
 
     let top = 4i32;
     let vh = (ct - top - 1).max(1);
-    let runs_snapshot: Vec<RunEntry> = sel_tid
+    let mut runs_snapshot: Vec<RunEntry> = sel_tid
         .as_deref()
         .and_then(|tid| s.team.threads.get(tid))
         .map(|td| td.runs.clone())
         .unwrap_or_default();
+    if sel_tid.is_none() {
+        for (i, (_, prompt)) in s
+            .team
+            .pending_starts
+            .iter()
+            .filter(|(pw, _)| pw == &who)
+            .enumerate()
+        {
+            runs_snapshot.push(RunEntry {
+                run_id: String::new(),
+                turn_index: i as u64,
+                prompt: prompt.clone(),
+                status: "running".to_owned(),
+                summary: String::new(),
+                live_line: None,
+                started_at: s.now as u64,
+                draft_buf: String::new(),
+                shown_chars: 0,
+                plan: Vec::new(),
+                delegations: Vec::new(),
+                artifacts: Vec::new(),
+                duration_secs: None,
+                undoable: 0,
+                details_loaded: false,
+                approval_note: None,
+                approval_id: None,
+                steer_notes: Vec::new(),
+                last_seq: None,
+            });
+        }
+    }
 
     if runs_snapshot.is_empty() {
         let fh = (vh - 9).clamp(3, 9);
@@ -1880,8 +2018,18 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             );
         }
     } else {
-        // Estimate generously; cap for very long threads (200+ msgs).
-        let page_h = (runs_snapshot.len() as i32 * 28).clamp(80, 4000);
+        // Compute dynamic height from wrapped content so long replies and 200+ run threads never clip.
+        let est_h: i32 = runs_snapshot
+            .iter()
+            .map(|r| {
+                let has_ask = s.data.asks.iter().any(|a| {
+                    r.approval_id.as_deref() == Some(a.id.as_str())
+                        || (!r.run_id.is_empty() && a.run_id.as_deref() == Some(r.run_id.as_str()))
+                });
+                estimate_run_height(r, col_w, has_ask)
+            })
+            .sum();
+        let page_h = est_h.max(vh + 16).min(16_000);
         let mut page = Canvas::new(col_w, page_h, tones.canvas, tones, s.look);
         let mut y = 0i32;
         let mut card_candidates: Vec<(String, i32, i32)> = Vec::new();
@@ -1891,7 +2039,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             if let Some(pos) = card_pos {
                 card_candidates.push(pos);
             }
-            if y >= page_h - 12 {
+            if y >= page_h {
                 break;
             }
         }
@@ -1988,10 +2136,18 @@ pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
     fx
 }
 
-pub fn poll(s: &mut DeskState) -> Vec<msg::Fx> {
-    let dt = (s.now - s.team.last_draw_now).max(0.0);
+/// Pure per-frame reveal animation for live runs in the active Team thread.
+/// Safe to call on every frame tick without issuing network requests.
+pub fn tick_reveal(s: &mut DeskState) {
+    let dt = if s.team.last_draw_now > 0.0 {
+        (s.now - s.team.last_draw_now).max(0.0)
+    } else {
+        0.04
+    };
     s.team.last_draw_now = s.now;
-    s.team.refresh_clock();
+    if dt <= 0.0 && !s.still {
+        return;
+    }
     if let Some(tid) = current_thread_id(s) {
         if let Some(td) = s.team.threads.get_mut(&tid) {
             for r in &mut td.runs {
@@ -2000,6 +2156,13 @@ pub fn poll(s: &mut DeskState) -> Vec<msg::Fx> {
                 }
             }
         }
+    }
+}
+
+pub fn poll(s: &mut DeskState) -> Vec<msg::Fx> {
+    s.team.refresh_clock();
+    if s.now != s.team.last_draw_now {
+        tick_reveal(s);
     }
     Vec::new()
 }
@@ -2122,32 +2285,44 @@ pub fn submit(s: &mut DeskState, raw_text: String) -> Vec<msg::Fx> {
     }
 
     // Check leading `@id` or `@name` coworker handoff.
+    // Avoid hijacking group-coordination prompts directed at Ring (`lead`).
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let has_group_intent = lower_trimmed.contains("each other")
+        || lower_trimmed.contains("among yourself")
+        || lower_trimmed.contains("among yourselves")
+        || lower_trimmed.contains("together");
+    let keep_with_lead = s.who == "lead" && has_group_intent;
+
     let mut target_who = s.who.clone();
     let mut message = trimmed.clone();
     let mut handoff = false;
-    if let Some(after) = trimmed.strip_prefix('@') {
-        let tok_end = after.find(char::is_whitespace).unwrap_or(after.len());
-        let tok = &after[..tok_end];
-        if let Some(m) = s
-            .data
-            .crew
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(tok) || m.name.eq_ignore_ascii_case(tok))
-        {
-            target_who = m.id.clone();
-            let rest = after[tok_end..].trim();
-            message = if rest.is_empty() {
-                trimmed.clone()
-            } else {
-                rest.to_owned()
-            };
-            handoff = target_who != s.who;
+    if !keep_with_lead {
+        if let Some(after) = trimmed.strip_prefix('@') {
+            let tok_end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let tok = &after[..tok_end];
+            if let Some(m) = s
+                .data
+                .crew
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(tok) || m.name.eq_ignore_ascii_case(tok))
+            {
+                target_who = m.id.clone();
+                let rest = after[tok_end..].trim();
+                message = if rest.is_empty() {
+                    trimmed.clone()
+                } else {
+                    rest.to_owned()
+                };
+                handoff = target_who != s.who;
+            }
         }
     }
 
+    let mut fx = Vec::new();
     let sel_tid = if handoff {
         s.who = target_who.clone();
-        s.team.selected_thread.get(&target_who).cloned().flatten()
+        fx.extend(enter(s));
+        current_thread_id(s)
     } else {
         current_thread_id(s)
     };
@@ -2221,15 +2396,17 @@ pub fn submit(s: &mut DeskState, raw_text: String) -> Vec<msg::Fx> {
             approval_note: None,
             approval_id: None,
             steer_notes: Vec::new(),
+            last_seq: None,
         });
     }
     s.scroll = 0;
-    vec![msg::Fx::Team(Fx::StartRun {
+    fx.push(msg::Fx::Team(Fx::StartRun {
         who: target_who,
         thread_id: sel_tid,
         prompt: message,
         req,
-    })]
+    }));
+    fx
 }
 
 pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
@@ -2244,15 +2421,35 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
                 .map(clean_one)
                 .filter(|id| !id.is_empty());
 
-            // Preserve any existing steer_notes or live draft state for matching run ids.
+            // Preserve existing steer notes, live/streamed fields, and optimistic in-flight runs.
             if let Some(existing) = s.team.threads.get(&thread_id) {
                 for r in &mut runs {
                     if let Some(old) = existing.runs.iter().find(|o| o.run_id == r.run_id) {
                         r.steer_notes = old.steer_notes.clone();
-                        if r.is_live() && !old.draft_buf.is_empty() {
-                            r.draft_buf = old.draft_buf.clone();
-                            r.shown_chars = old.shown_chars;
+                        if r.approval_note.is_none() {
+                            r.approval_note = old.approval_note.clone();
                         }
+                        if r.live_line.is_none() {
+                            r.live_line = old.live_line.clone();
+                        }
+                        if r.started_at == 0 && old.started_at > 0 {
+                            r.started_at = old.started_at;
+                        }
+                        r.last_seq = match (r.last_seq, old.last_seq) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                        if !old.draft_buf.is_empty()
+                            && (r.draft_buf.is_empty() || old.draft_buf.len() > r.draft_buf.len())
+                        {
+                            r.draft_buf = old.draft_buf.clone();
+                            r.shown_chars = old.shown_chars.min(r.draft_buf.chars().count());
+                        }
+                    }
+                }
+                for old in &existing.runs {
+                    if old.run_id.is_empty() {
+                        runs.push(old.clone());
                     }
                 }
             }
@@ -2297,6 +2494,11 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
                 let prev_prompt = run.prompt.clone();
                 let prev_summary = run.summary.clone();
                 let prev_draft = run.draft_buf.clone();
+                let prev_shown_chars = run.shown_chars;
+                let prev_live_line = run.live_line.clone();
+                let prev_started_at = run.started_at;
+                let prev_approval_id = run.approval_id.clone();
+                let prev_last_seq = run.last_seq;
                 if parsed.run_id.is_empty() {
                     parsed.run_id = run_id.clone();
                 }
@@ -2309,7 +2511,25 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
                 if parsed.draft_buf.is_empty() && !prev_draft.is_empty() {
                     parsed.draft_buf = prev_draft;
                     parsed.shown_chars = parsed.draft_buf.chars().count();
+                } else if parsed.is_live() && prev_draft.len() > parsed.draft_buf.len() {
+                    parsed.draft_buf = prev_draft;
+                    parsed.shown_chars = prev_shown_chars.min(parsed.draft_buf.chars().count());
                 }
+                if parsed.is_live() {
+                    if parsed.live_line.is_none() {
+                        parsed.live_line = prev_live_line;
+                    }
+                    if parsed.started_at == 0 && prev_started_at > 0 {
+                        parsed.started_at = prev_started_at;
+                    }
+                    if parsed.approval_id.is_none() {
+                        parsed.approval_id = prev_approval_id;
+                    }
+                }
+                parsed.last_seq = match (parsed.last_seq, prev_last_seq) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
                 *run = parsed;
                 run.steer_notes = notes;
                 if run.approval_note.is_none() {
@@ -2362,6 +2582,20 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
             s.team
                 .selected_thread
                 .insert(who.clone(), Some(tid.clone()));
+            if !s.data.threads.iter().any(|t| t.thread_id == tid) {
+                s.data.threads.push(ThreadRow {
+                    thread_id: tid.clone(),
+                    title: prompt.clone(),
+                    active_run_id: Some(run_id.clone()),
+                    waiting_approval: false,
+                    run_count: 1,
+                    updated_at: Some(rows::now_rfc3339()),
+                    pinned: false,
+                    archived: false,
+                    who: who.clone(),
+                });
+            }
+            fx.push(msg::Fx::Core(CoreFx::RefreshSlow));
             let td = s
                 .team
                 .threads
@@ -2396,6 +2630,7 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
                     approval_note: None,
                     approval_id: None,
                     steer_notes: Vec::new(),
+                    last_seq: None,
                 });
             }
             if let Some(wfx) = ensure_watcher(s, &tid, &run_id) {
@@ -2436,6 +2671,12 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
                 let now = s.now;
                 let (efx, toast, finished_unapplied) =
                     if let Some(run) = active_thread_run_mut(s, &thread_id, &run_id) {
+                        if let Some(seq) = ev.seq.filter(|&n| n > 0) {
+                            if run.last_seq.is_some_and(|prev| seq <= prev) {
+                                return fx;
+                            }
+                            run.last_seq = Some(seq);
+                        }
                         let (efx, toast) = apply_ring_event(run, &ev.event, &ev.data, now, &crew);
                         let unapplied = if matches!(ev.event.as_str(), "done" | "error") {
                             let pending: Vec<String> = run
@@ -2465,7 +2706,13 @@ pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                     }));
-                    let who = s.who.clone();
+                    let who = s
+                        .data
+                        .threads
+                        .iter()
+                        .find(|t| t.thread_id == thread_id)
+                        .map(|t| thread_owner(t, &s.data.crew))
+                        .unwrap_or_else(|| s.who.clone());
                     let name = s.data.mate_name(&who);
                     for note in pending {
                         s.say(
@@ -2555,32 +2802,56 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             let Ok(_p) = ctx.gate.clone().acquire_owned().await else {
                 return;
             };
-            if let Ok(value) = ctx.client.ring_get_thread(&thread_id).await {
-                let _ = ctx
-                    .tx
-                    .send(msg::Msg::Team(Msg::ThreadLoaded { thread_id, value }));
+            match ctx.client.ring_get_thread(&thread_id).await {
+                Ok(value) => {
+                    let _ = ctx
+                        .tx
+                        .send(msg::Msg::Team(Msg::ThreadLoaded { thread_id, value }));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        format!("Could not open thread: {err}"),
+                    ));
+                }
             }
         }
         Fx::LoadRun { thread_id, run_id } => {
             let Ok(_p) = ctx.gate.clone().acquire_owned().await else {
                 return;
             };
-            if let Ok(value) = ctx.client.ring_get_run(&run_id).await {
-                let _ = ctx.tx.send(msg::Msg::Team(Msg::RunLoaded {
-                    thread_id,
-                    run_id,
-                    value,
-                }));
+            match ctx.client.ring_get_run(&run_id).await {
+                Ok(value) => {
+                    let _ = ctx.tx.send(msg::Msg::Team(Msg::RunLoaded {
+                        thread_id,
+                        run_id,
+                        value,
+                    }));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        format!("Could not load reply: {err}"),
+                    ));
+                }
             }
         }
         Fx::LoadThreadFiles { thread_id } => {
             let Ok(_p) = ctx.gate.clone().acquire_owned().await else {
                 return;
             };
-            if let Ok(files) = ctx.client.ring_thread_files(&thread_id).await {
-                let _ = ctx
-                    .tx
-                    .send(msg::Msg::Team(Msg::ThreadFilesLoaded { thread_id, files }));
+            match ctx.client.ring_thread_files(&thread_id).await {
+                Ok(files) => {
+                    let _ = ctx
+                        .tx
+                        .send(msg::Msg::Team(Msg::ThreadFilesLoaded { thread_id, files }));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        format!("Could not load thread files: {err}"),
+                    ));
+                }
             }
         }
         Fx::LoadMemory { bot_id } => {
@@ -2657,12 +2928,20 @@ pub async fn run(fx: Fx, ctx: Ctx) {
             let Ok(_p) = ctx.gate.clone().acquire_owned().await else {
                 return;
             };
-            if let Ok(value) = ctx.client.ring_resume_run(&run_id).await {
-                let _ = ctx.tx.send(msg::Msg::Team(Msg::RunLoaded {
-                    thread_id,
-                    run_id,
-                    value,
-                }));
+            match ctx.client.ring_resume_run(&run_id).await {
+                Ok(value) => {
+                    let _ = ctx.tx.send(msg::Msg::Team(Msg::RunLoaded {
+                        thread_id,
+                        run_id,
+                        value,
+                    }));
+                }
+                Err(err) => {
+                    let _ = ctx.tx.send(msg::Msg::Toast(
+                        Tone::Warn,
+                        format!("Could not continue: {err}"),
+                    ));
+                }
             }
         }
         Fx::UndoRun { run_id } => {
@@ -2714,6 +2993,7 @@ pub async fn run(fx: Fx, ctx: Ctx) {
         Fx::WatchRun {
             thread_id,
             run_id,
+            after,
             cancel,
         } => {
             // Event streams do not take a permit from `ctx.gate`.
@@ -2739,7 +3019,7 @@ pub async fn run(fx: Fx, ctx: Ctx) {
                 .client
                 .ring_stream_events_supervised(
                     &run_id,
-                    None,
+                    after,
                     ReconnectPolicy {
                         initial_delay: Duration::from_millis(250),
                         max_delay: Duration::from_secs(5),
