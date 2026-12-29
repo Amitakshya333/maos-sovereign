@@ -216,12 +216,12 @@ try {
 
   $browserArgs = @(
     '--headless=new',
-    '--disable-gpu',
+    '--disable-gpu-sandbox',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-extensions',
     "--remote-debugging-port=$cdpPort",
-    "--user-data-dir=$tempProfile",
+    ("--user-data-dir=`"{0}`"" -f $tempProfile),
     'about:blank'
   )
 

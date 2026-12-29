@@ -679,6 +679,11 @@
   min-width: 0;
 }
 
+.dk-auth-controls > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 /* Responsive trimming for narrow desktop widths (1024px) */
 @media (max-width: 1120px) {
   .dk-status-dev-extra {
