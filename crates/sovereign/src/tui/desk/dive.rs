@@ -322,7 +322,19 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         return;
     }
 
-    kit::soft(c, x, y, w, h, tones.hover);
+    let dive_color = face::name_color(
+        &s.data
+            .mate("dive")
+            .map(|m| m.looks)
+            .unwrap_or_else(|| face::looks_for("dive")),
+        &tones,
+    );
+    let border_col = if ask_live {
+        tones.warn
+    } else {
+        super::tone::mix(tones.line, dive_color, 0.45)
+    };
+    kit::soft_border(c, x, y, w, h, tones.hover, border_col);
 
     let show_face = w >= 38 && h >= 7;
     let text_x = if show_face {
@@ -352,14 +364,6 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let right_pad = 3;
     let tx_w = (x + w - right_pad - text_x).max(4) as usize;
     let full_tx_w = (w - 6).max(4) as usize;
-
-    let dive_color = face::name_color(
-        &s.data
-            .mate("dive")
-            .map(|m| m.looks)
-            .unwrap_or_else(|| face::looks_for("dive")),
-        &tones,
-    );
 
     if input_mode {
         let nx = c.put(

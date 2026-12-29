@@ -1400,6 +1400,19 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
     let mut ry = 5;
     pane::section(c, rx + 3, ry, rw - 6, "Linked from", None);
     ry += 1;
+    if s.library.vault_backlinks.is_empty() {
+        c.put(
+            rx + 3,
+            ry,
+            "No backlinks yet",
+            tones.muted,
+            Ink {
+                bg: Some(tones.side),
+                ..Ink::default()
+            },
+        );
+        ry += 1;
+    }
     for bl in s.library.vault_backlinks.iter().take(4) {
         let label = if bl.title.is_empty() {
             note_title_from_path(&bl.source_path)
@@ -1441,6 +1454,19 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
     ry += 1;
     pane::section(c, rx + 3, ry, rw - 6, "Links to", None);
     ry += 1;
+    if note.links.is_empty() {
+        c.put(
+            rx + 3,
+            ry,
+            "No outgoing links",
+            tones.muted,
+            Ink {
+                bg: Some(tones.side),
+                ..Ink::default()
+            },
+        );
+        ry += 1;
+    }
     let resolved: HashMap<String, String> = note
         .resolved_links
         .iter()
@@ -1504,19 +1530,11 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
     ry += 1;
     pane::section(c, rx + 3, ry, rw - 6, "Tags", None);
     ry += 1;
-    let tag_chips: Vec<(String, msg::Act)> = note
-        .tags
-        .iter()
-        .take(5)
-        .map(|t| (sanitize_terminal_text(t), msg::Act::Nothing))
-        .collect();
-    kit::chips(c, rx + 3, ry, rx + rw - 2, &tag_chips);
-    ry += 1;
-    if note.tags.len() > 5 {
+    if note.tags.is_empty() {
         c.put(
             rx + 3,
             ry,
-            &format!("+{} more", note.tags.len() - 5),
+            "Untagged",
             tones.muted,
             Ink {
                 bg: Some(tones.side),
@@ -1524,6 +1542,28 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
             },
         );
         ry += 1;
+    } else {
+        let tag_chips: Vec<(String, msg::Act)> = note
+            .tags
+            .iter()
+            .take(5)
+            .map(|t| (sanitize_terminal_text(t), msg::Act::Nothing))
+            .collect();
+        kit::chips(c, rx + 3, ry, rx + rw - 2, &tag_chips);
+        ry += 1;
+        if note.tags.len() > 5 {
+            c.put(
+                rx + 3,
+                ry,
+                &format!("+{} more", note.tags.len() - 5),
+                tones.muted,
+                Ink {
+                    bg: Some(tones.side),
+                    ..Ink::default()
+                },
+            );
+            ry += 1;
+        }
     }
     ry += 1;
     pane::section(c, rx + 3, ry, rw - 6, "Who can see this", None);
@@ -1634,6 +1674,12 @@ fn draw_vault_graph(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: 
             graph.total_nodes
         );
         c.put(x + 2, y + h - 1, &note, tones.muted, Ink::default());
+    } else if h >= 8 {
+        let mut lx = x + 2;
+        lx = c.put(lx, y + h - 1, "●", tones.accent_text, Ink::default()) + 1;
+        lx = c.put(lx, y + h - 1, "company", tones.muted, Ink::default()) + 3;
+        lx = c.put(lx, y + h - 1, "●", tones.info, Ink::default()) + 1;
+        c.put(lx, y + h - 1, "workspace", tones.muted, Ink::default());
     }
 }
 
@@ -1681,8 +1727,9 @@ fn draw_files_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
                 sel_span = Some((vy, 1));
             }
             rows.push((vy, FileListRow::File(idx, file)));
-            vy += 2;
+            vy += 1;
         }
+        vy += 1;
     }
     let total_h = vy;
     let scroll = compute_list_scroll(sel_span, view_h);

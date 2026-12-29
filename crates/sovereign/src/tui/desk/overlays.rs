@@ -451,7 +451,40 @@ pub fn draw(c: &mut Canvas<Act>, s: &mut DeskState) {
             } else {
                 s.result = 0;
             }
-            kit::soft(c, x, y, box_w, box_h, tones.raised);
+            kit::soft_border(
+                c,
+                x,
+                y,
+                box_w,
+                box_h,
+                tones.raised,
+                mix(tones.line, tones.accent, 0.3),
+            );
+            let title_lbl = if ov == Overlay::Models {
+                " Switch model "
+            } else if s.search_files_only {
+                " Find a file "
+            } else {
+                " Find anything "
+            };
+            let title_bg = if c.look.color == crate::tui::shell::theme::ColorMode::NoColor
+                || c.look.ascii
+            {
+                None
+            } else {
+                Some(tones.raised)
+            };
+            c.put(
+                x + 2,
+                y,
+                title_lbl,
+                tones.accent_text,
+                Ink {
+                    bold: true,
+                    bg: title_bg,
+                    ..Ink::default()
+                },
+            );
 
             let placeholder = if ov == Overlay::Models {
                 "Which model should answer?"
@@ -499,8 +532,25 @@ pub fn draw(c: &mut Canvas<Act>, s: &mut DeskState) {
                     c.put(cx, y + 1, &count_s, tones.muted, Ink::default());
                 }
             }
-            let sep = "─".repeat((box_w - 2).max(0) as usize);
-            c.put(x + 1, y + 2, &sep, tones.hover, Ink::default());
+            let (jl, jr, hz) = if c.look.ascii {
+                ("+", "+", "-")
+            } else {
+                ("├", "┤", "─")
+            };
+            let sep = hz.repeat((box_w - 2).max(0) as usize);
+            c.put(x, y + 2, jl, tones.line, Ink::default());
+            c.put(x + 1, y + 2, &sep, tones.line, Ink::default());
+            c.put(x + box_w - 1, y + 2, jr, tones.line, Ink::default());
+            if box_h >= 6 {
+                let footer = "↑↓ move   enter open   esc close";
+                c.put(
+                    x + 3,
+                    y + box_h - 2,
+                    &text::cut(footer, (box_w - 6).max(1) as usize),
+                    tones.muted,
+                    Ink::default(),
+                );
+            }
 
             if items.is_empty() {
                 let empty_msg = if ov == Overlay::Models {
@@ -523,7 +573,7 @@ pub fn draw(c: &mut Canvas<Act>, s: &mut DeskState) {
                     let row_y = y + 3 + i as i32;
                     let row_bg = if on { tones.bubble } else { tones.raised };
                     if on {
-                        c.fill(x, row_y, box_w, 1, row_bg);
+                        c.fill(x + 1, row_y, (box_w - 2).max(1), 1, row_bg);
                     }
                     let mut lx = x + 3;
                     if let Some(ref who) = item.who {
@@ -604,7 +654,32 @@ pub fn draw(c: &mut Canvas<Act>, s: &mut DeskState) {
             let more = (tallest - 1 - (box_h - 4)).max(0) as usize;
             s.result = s.result.min(more);
 
-            kit::soft(c, x, y, box_w, box_h, tones.raised);
+            kit::soft_border(
+                c,
+                x,
+                y,
+                box_w,
+                box_h,
+                tones.raised,
+                mix(tones.line, tones.accent, 0.3),
+            );
+            c.put(
+                x + 2,
+                y,
+                " Keyboard shortcuts ",
+                tones.accent_text,
+                Ink {
+                    bold: true,
+                    bg: if c.look.color == crate::tui::shell::theme::ColorMode::NoColor
+                        || c.look.ascii
+                    {
+                        None
+                    } else {
+                        Some(tones.raised)
+                    },
+                    ..Ink::default()
+                },
+            );
             let tip = if more > 0 {
                 "↑ ↓ more   esc close"
             } else {

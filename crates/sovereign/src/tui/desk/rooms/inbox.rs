@@ -1148,11 +1148,11 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
                     cy += 2;
                 }
                 RowEntry::Empty => {
-                    let ey = cy - 1;
+                    let ey = cy;
                     if ey >= list_top && ey < list_bot {
                         c.put(3, ey, "Nothing needs you.", tones.muted, Ink::default());
                     }
-                    cy += 1;
+                    cy += 2;
                 }
                 RowEntry::Item { item, tall } => {
                     let on = sel_id.as_deref() == Some(item.id());
@@ -1786,8 +1786,10 @@ fn draw_mail_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: bo
     }
 
     if lw > 0 {
-        // Two folders under the tabs: Inbox and Sent.
+        // Two folders under the tabs: Inbox and Sent, with active underline + hairline.
         let inbox_on = s.inbox.mail_folder == "inbox";
+        let bar = if c.look.ascii { "=" } else { "━" };
+        pane::rule(c, 0, 5, lw);
         let fx = c.put(
             3,
             4,
@@ -1798,11 +1800,14 @@ fn draw_mail_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: bo
                 ..Ink::default()
             },
         );
+        if inbox_on {
+            c.put(3, 5, &bar.repeat(5), tones.accent, Ink::default());
+        }
         c.hit(
             3,
             4,
             5,
-            1,
+            2,
             msg::Act::Inbox(Act::MailFolder("inbox".to_owned())),
         );
         c.put(
@@ -1815,15 +1820,18 @@ fn draw_mail_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: bo
                 ..Ink::default()
             },
         );
+        if !inbox_on {
+            c.put(fx + 3, 5, &bar.repeat(4), tones.accent, Ink::default());
+        }
         c.hit(
             fx + 3,
             4,
             4,
-            1,
+            2,
             msg::Act::Inbox(Act::MailFolder("sent".to_owned())),
         );
 
-        let list_top = 6i32;
+        let list_top = 7i32;
         let list_bot = h - 3;
         if let Some(ref err) = s.inbox.mail_error {
             c.put(

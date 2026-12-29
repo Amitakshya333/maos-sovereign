@@ -540,7 +540,16 @@ pub fn topbar(c: &mut Canvas<Act>, s: &DeskState) {
                 let seg_w = 7 + text::len(&gb) as i32;
                 r -= seg_w;
                 let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
-                kit::meter(c, r, 0, 6, ratio, tones.text2, tones.raised);
+                let meter_col = if plain {
+                    tones.text2
+                } else if ratio >= 0.90 {
+                    tones.bad
+                } else if ratio >= 0.78 {
+                    tones.warn
+                } else {
+                    tones.accent_text
+                };
+                kit::meter(c, r, 0, 6, ratio, meter_col, tones.raised);
                 c.put(r + 7, 0, &gb, tones.muted, Ink::default());
             }
         }
@@ -646,9 +655,21 @@ pub fn composer(
         tones.accent
     };
 
-    kit::soft(c, x, y, w, h, tones.raised);
+    let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
+    let border_col = if ring_off || plain {
+        tones.line
+    } else {
+        mix(tones.line, accent, 0.35)
+    };
+    kit::soft_border(c, x, y, w, h, tones.raised, border_col);
     let left_bar = if c.look.ascii { "|" } else { "┃" };
-    // Match kit::soft's border background (None / canvas) so corners do not notch.
+    let tl_bar = if c.look.ascii { "+" } else { "╭" };
+    let bl_bar = if c.look.ascii { "+" } else { "╰" };
+    // Match kit::soft_border's border background (None / canvas) so corners do not notch.
+    if !plain {
+        c.put(x, y, tl_bar, accent, Ink::default());
+        c.put(x, y + h - 1, bl_bar, accent, Ink::default());
+    }
     for j in 1..(h - 1) {
         c.put(x, y + j, left_bar, accent, Ink::default());
     }
@@ -788,12 +809,20 @@ fn draw_popup_now(c: &mut Canvas<Act>, s: &mut DeskState, x: i32, anchor_y: i32,
     let ph = count as i32 + 2;
     let py = (anchor_y - ph).max(1);
     let pw = max_w.clamp(20, 66);
-    kit::soft(c, x, py, pw, ph, tones.hover);
+    kit::soft_border(
+        c,
+        x,
+        py,
+        pw,
+        ph,
+        tones.hover,
+        mix(tones.line, tones.accent, 0.3),
+    );
     for (i, p) in popup.items.iter().enumerate() {
         let on = i == pop_sel;
         let bg = if on { tones.bubble } else { tones.hover };
         let row_y = py + 1 + i as i32;
-        c.fill(x, row_y, pw, 1, bg);
+        c.fill(x + 1, row_y, (pw - 2).max(1), 1, bg);
         if let Some(ref who) = p.who {
             let looks = s
                 .data

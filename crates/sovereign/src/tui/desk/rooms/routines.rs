@@ -655,14 +655,33 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             continue;
         }
         let on = i == s.routines.selected;
-        if on {
-            kit::row_bg(c, 1, ry - 1, row_w, 5, tones.raised);
-        }
         let looks = s
             .data
             .mate(&r.bot_id)
             .map(|m| m.looks)
             .unwrap_or_else(|| super::super::face::looks_for(&r.bot_id));
+        if on {
+            kit::row_bg(c, 1, ry, row_w, 3, tones.raised);
+            let bar = if c.look.ascii { "|" } else { "▌" };
+            let bar_col = super::super::face::name_color(&looks, &tones);
+            let bar_bg = if pane::plain(c) {
+                None
+            } else {
+                Some(tones.raised)
+            };
+            for dy in 0..3 {
+                c.put(
+                    1,
+                    ry + dy,
+                    bar,
+                    bar_col,
+                    Ink {
+                        bg: bar_bg,
+                        ..Ink::default()
+                    },
+                );
+            }
+        }
         let name = s.data.mate_name(&r.bot_id);
         s.faces
             .draw(c, 3, ry, 6, 3, &name, looks, s.now, Pose::default());
@@ -829,6 +848,27 @@ fn draw_week_grid(
 
     // 1970-01-01 was a Thursday, and `DAYS` starts on Monday.
     let today = (now_unix + i64::from(offset)).div_euclid(86_400) + 3;
+    let grid_w = (dw * 7).max(0);
+    let hrule = if c.look.ascii { "-" } else { "─" };
+    for hr in [8, 10, 12, 14, 16, 18] {
+        let y = y_of(hr as f64);
+        if y < h - 2 {
+            c.put(
+                x0,
+                y,
+                &hrule.repeat(grid_w as usize),
+                tones.line,
+                Ink::default(),
+            );
+            c.put(
+                lw + 2,
+                y,
+                &format!("{hr:02}:00"),
+                tones.muted,
+                Ink::default(),
+            );
+        }
+    }
     for (i, d) in DAYS.iter().enumerate() {
         let x = x0 + i as i32 * dw;
         let on = today.rem_euclid(7) == i as i64;
@@ -846,14 +886,20 @@ fn draw_week_grid(
             },
         );
     }
-    for hr in [8, 10, 12, 14, 16, 18] {
-        let y = y_of(hr as f64);
-        if y < h - 2 {
+    // Live current-time indicator line across today's column.
+    let local_secs = (now_unix + i64::from(offset)).rem_euclid(86_400);
+    let now_hr = local_secs as f64 / 3600.0;
+    if (h0..=19.0).contains(&now_hr) {
+        let ny = y_of(now_hr);
+        let today_col = today.rem_euclid(7) as i32;
+        if ny >= top && ny < h - 2 && (0..7).contains(&today_col) {
+            let tx = x0 + today_col * dw;
+            let line_ch = if c.look.ascii { "=" } else { "━" };
             c.put(
-                lw + 2,
-                y,
-                &format!("{hr:02}:00"),
-                tones.muted,
+                tx,
+                ny,
+                &line_ch.repeat((dw - 1).max(1) as usize),
+                tones.accent,
                 Ink::default(),
             );
         }
