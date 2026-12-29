@@ -1300,3 +1300,142 @@ fn dive_action_only_clears_matching_confirm_and_run_active_hydrates() {
         .iter()
         .any(|f| matches!(f, Fx::Dive(dive::Fx::StartStream { .. }))));
 }
+
+fn file_ops_req(id: &str, ops: serde_json::Value, truncated: bool) -> ApprovalRequest {
+    ApprovalRequest {
+        id: id.to_owned(),
+        tool: "fs.apply".to_owned(),
+        risk: "medium".to_owned(),
+        args: json!({
+            "ring": true,
+            "tier": "confirm",
+            "summary": "Move files",
+            "preview": {
+                "kind": "file_ops",
+                "journal_id": "j-1",
+                "counts": { "move": ops.as_array().map(|a| a.len()).unwrap_or(0), "mkdir": 0, "conflicts": 0, "skipped": 0 },
+                "ops": ops,
+                "truncated": truncated
+            }
+        }),
+    }
+}
+
+#[test]
+fn c6_08_file_batch_exclude_ops_sent_and_all_excluded_blocked() {
+    let mut s = make_state();
+    s.now = 10.0;
+    s.data.raw_approvals = vec![file_ops_req(
+        "ap-files",
+        json!([
+            { "idx": 2, "op": "move", "from": "a/one.txt", "to": "b/one.txt", "conflict": null },
+            { "idx": 5, "op": "move", "from": "a/two.txt", "to": "b/two.txt", "conflict": null }
+        ]),
+        false,
+    )];
+    s.data.rebuild_asks();
+    let _ = render(&mut s, 152, 42);
+    s.now = 11.0;
+
+    // Toggle first op (idx 2) off with `x`.
+    let _ = key(&mut s, Key::Char('x'));
+    let c = render(&mut s, 152, 42);
+    let txt = all_text(&c);
+    assert!(txt.contains("1 excluded · 1 will apply"), "got: {txt}");
+    assert!(txt.contains("[ ] one.txt"), "got: {txt}");
+
+    // Move focus to second op (idx 5) with `]` and toggle it off too -> all excluded blocks Allow.
+    let _ = key(&mut s, Key::Char(']'));
+    let _ = key(&mut s, Key::Char('x'));
+    let blocked_fx = key(&mut s, Key::Ctrl('y'));
+    assert!(blocked_fx.is_empty(), "all-excluded batch must not send allow");
+    assert!(s
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.text.contains("Every file is excluded")));
+
+    // Re-include idx 5 -> Allow sends exact sorted exclude_ops: [2].
+    let _ = key(&mut s, Key::Char('x'));
+    let allow_fx = key(&mut s, Key::Ctrl('y'));
+    assert!(allow_fx.iter().any(|f| matches!(
+        f,
+        Fx::Core(CoreFx::Decide(Decision::Approval { action, exclude_ops, edits, .. }))
+            if action.approval_id == "ap-files"
+                && action.allow
+                && exclude_ops == &vec![2u32]
+                && edits.is_none()
+    )), "expected exclude_ops=[2], got {allow_fx:?}");
+
+    // DecisionFinished clears stored exclusions.
+    let _ = s.apply_msg(Msg::Core(sovereign::tui::desk::msg::CoreMsg::DecisionFinished {
+        id: "ap-files".to_owned(),
+        allow: true,
+        result: Ok(()),
+    }));
+    assert!(s.inbox.excluded_ops.is_empty());
+}
+
+#[test]
+fn c6_08_email_draft_edit_binds_hash_clears_shown_card_and_drops_on_drift() {
+    let mut s = make_state();
+    s.now = 10.0;
+    s.data.raw_approvals = vec![email_req("ap-ed", "Old Subject", "Old body", vec![], 0)];
+    s.data.rebuild_asks();
+    let _ = render(&mut s, 152, 42);
+    s.now = 11.0;
+
+    // Enter inline edit with `e`. shown_card must clear while editing (S4).
+    let _ = key(&mut s, Key::Char('e'));
+    assert!(s.inbox.editing_draft.is_some());
+    let editing_canvas = render(&mut s, 152, 42);
+    assert!(s.shown_card.is_none(), "shown_card must stay unset while editing");
+    assert!(all_text(&editing_canvas).contains("Editing subject"));
+
+    // Replace subject, advance to body, append text, commit.
+    let _ = key(&mut s, Key::Ctrl('u'));
+    type_str(&mut s, "New Subject");
+    let _ = key(&mut s, Key::Enter);
+    let _ = key(&mut s, Key::Ctrl('u'));
+    type_str(&mut s, "Updated body");
+    let _ = key(&mut s, Key::Enter);
+    assert!(s.inbox.editing_draft.is_none());
+
+    // Edited preview is shown and `read_to_end` was cleared so user must review before /send.
+    let reviewed = render(&mut s, 152, 42);
+    let txt = all_text(&reviewed);
+    assert!(txt.contains("New Subject"), "edited subject missing: {txt}");
+    assert!(txt.contains("Updated body"), "edited body missing: {txt}");
+    assert!(txt.contains("Edited locally"), "edited marker missing: {txt}");
+    assert!(s.shown_card.as_deref() == Some("ap-ed"));
+
+    // Pasted /send must still be rejected even with local edits (S1/S2).
+    let paste_fx = sovereign::tui::desk::input::try_send(&mut s, true, false);
+    assert!(paste_fx.is_empty());
+
+    // Manual /send carries edits JSON bound to the current draft hash.
+    s.now = 12.0;
+    let send_fx = sovereign::tui::desk::input::try_send(&mut s, false, false);
+    assert!(send_fx.iter().any(|f| matches!(
+        f,
+        Fx::Core(CoreFx::Decide(Decision::Approval { action, edits: Some(ev), .. }))
+            if action.approval_id == "ap-ed"
+                && action.allow
+                && ev.get("subject").and_then(|v| v.as_str()) == Some("New Subject")
+                && ev.get("body").and_then(|v| v.as_str()) == Some("Updated body")
+    )), "expected hash-bound edits on /send, got {send_fx:?}");
+
+    // If server draft changes hash, stale local edit is dropped and send is refused (S3/S6).
+    s.data.sending_ids.remove("ap-ed");
+    s.inbox.draft_edits.insert(
+        "ap-ed".to_owned(),
+        (
+            "stale-sha".to_owned(),
+            inbox::DraftEdit {
+                subject: Some("Wrong Draft".to_owned()),
+                body: Some("Wrong Body".to_owned()),
+            },
+        ),
+    );
+    let _ = render(&mut s, 152, 42);
+    assert!(!s.inbox.draft_edits.contains_key("ap-ed"), "stale draft edit must be dropped");
+}

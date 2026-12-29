@@ -444,6 +444,8 @@ async fn submit_decision_refetches_first() {
         Fx::Core(CoreFx::Decide(Decision::Approval {
             action,
             label: "Gone".to_owned(),
+            edits: None,
+            exclude_ops: Vec::new(),
         })),
         &ctx,
     );
@@ -461,6 +463,93 @@ async fn submit_decision_refetches_first() {
         other => panic!("unexpected msg: {other:?}"),
     }
     assert_eq!(posts.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn submit_decision_forwards_extras_only_on_allow_and_matching_hash() {
+    use std::sync::Mutex;
+    let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_h = Arc::clone(&bodies);
+    let pending = json!({
+        "pending": [
+            {
+                "id": "ap-files-http",
+                "tool": "file_move",
+                "risk": "medium",
+                "args": { "tier": "confirm", "summary": "Move", "preview": { "kind": "file_ops", "ops": [] } }
+            }
+        ]
+    });
+    let app = Router::new()
+        .route("/api/approvals", get(move || {
+            let p = pending.clone();
+            async move { Json(p) }
+        }))
+        .route(
+            "/api/approvals/{id}",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let bodies = Arc::clone(&bodies_h);
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let client = DaemonClient::new(format!("http://{addr}"), "tok").unwrap();
+    let ctx = Ctx::new(client, tx, PathBuf::from("/tmp/unused-prefs.json"));
+
+    // Allow forwards exclude_ops.
+    net::run(
+        Fx::Core(CoreFx::Decide(Decision::Approval {
+            action: ResolvedApprovalAction {
+                approval_id: "ap-files-http".to_owned(),
+                allow: true,
+                draft_sha256: None,
+            },
+            label: "Move".to_owned(),
+            edits: None,
+            exclude_ops: vec![2, 5],
+        })),
+        &ctx,
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+
+    // Deny strips edits and exclude_ops.
+    net::run(
+        Fx::Core(CoreFx::Decide(Decision::Approval {
+            action: ResolvedApprovalAction {
+                approval_id: "ap-files-http".to_owned(),
+                allow: false,
+                draft_sha256: None,
+            },
+            label: "Move".to_owned(),
+            edits: Some(json!({ "subject": "Never send" })),
+            exclude_ops: vec![2],
+        })),
+        &ctx,
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+
+    let recorded = bodies.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0]["allow"], true);
+    assert_eq!(recorded[0]["exclude_ops"], json!([2, 5]));
+    assert_eq!(recorded[1]["allow"], false);
+    assert!(
+        recorded[1]["exclude_ops"].is_null()
+            || recorded[1]["exclude_ops"] == json!([]),
+        "deny must omit or empty exclude_ops, got {}",
+        recorded[1]["exclude_ops"]
+    );
+    assert!(recorded[1]["edits"].is_null());
     srv.abort();
 }
 

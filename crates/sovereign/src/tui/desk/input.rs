@@ -78,11 +78,15 @@ pub fn decide_target(s: &mut DeskState, target_id: &str, yes: bool) -> Vec<Fx> {
         }))];
     }
 
-    let Some(card) = ask.card else {
+    let Some(ref card) = ask.card else {
         return Vec::new();
     };
 
     if yes {
+        if s.inbox.editing_draft.is_some() {
+            s.say("Finish or cancel editing the draft first (esc).", Tone::Warn);
+            return Vec::new();
+        }
         if card.is_email_send {
             s.say(
                 "Email leaves this device. Type /send to confirm.",
@@ -101,7 +105,20 @@ pub fn decide_target(s: &mut DeskState, target_id: &str, yes: bool) -> Vec<Fx> {
             s.say(format!("Blocked by policy: {first_violation}"), Tone::Warn);
             return Vec::new();
         }
+        if ask.kind == AskKind::Files && rooms::inbox::all_ops_excluded(s, &ask) {
+            s.say(
+                "Every file is excluded. Press ctrl n to cancel, or include at least one file.",
+                Tone::Warn,
+            );
+            return Vec::new();
+        }
     }
+
+    let exclude_ops = if yes && ask.kind == AskKind::Files {
+        rooms::inbox::active_exclude_ops(s, &card.approval_id)
+    } else {
+        Vec::new()
+    };
 
     s.data.sending_ids.insert(card.approval_id.clone());
     let drawn_hash = s
@@ -113,11 +130,13 @@ pub fn decide_target(s: &mut DeskState, target_id: &str, yes: bool) -> Vec<Fx> {
         .or_else(|| card.draft_sha256.clone());
     vec![Fx::Core(CoreFx::Decide(Decision::Approval {
         action: ResolvedApprovalAction {
-            approval_id: card.approval_id,
+            approval_id: card.approval_id.clone(),
             allow: yes,
             draft_sha256: drawn_hash,
         },
         label: ask.title,
+        edits: None,
+        exclude_ops,
     }))]
 }
 
@@ -191,6 +210,10 @@ pub fn try_send_target(
         return Vec::new();
     }
 
+    if s.inbox.editing_draft.is_some() {
+        s.say("Finish or cancel editing the draft first (esc).", Tone::Warn);
+        return Vec::new();
+    }
     let drawn_sha = s
         .data
         .drawn_draft_sha
@@ -205,6 +228,8 @@ pub fn try_send_target(
         return Vec::new();
     }
 
+    let edits =
+        rooms::inbox::active_draft_edits(s, &card.approval_id, card.draft_sha256.as_deref());
     s.data.sending_ids.insert(card.approval_id.clone());
     vec![Fx::Core(CoreFx::Decide(Decision::Approval {
         action: ResolvedApprovalAction {
@@ -213,6 +238,8 @@ pub fn try_send_target(
             draft_sha256: drawn_sha,
         },
         label: ask.title,
+        edits,
+        exclude_ops: Vec::new(),
     }))]
 }
 

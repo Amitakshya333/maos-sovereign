@@ -24,7 +24,7 @@ use crate::daemon_client::core::ApprovalDecisionRequest;
 use crate::daemon_client::ring::{InboxResolveRequest, RingStartRunRequest};
 use serde_json::Value;
 use sovereign_agent::ring::{AutoApprove, RunMode};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const FINISHED_LIMIT: usize = 10;
 /// First row of the roomy queue detail header.
@@ -258,6 +258,27 @@ impl Contact {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DraftEdit {
+    pub subject: Option<String>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftEditField {
+    Subject,
+    Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftEditSession {
+    pub approval_id: String,
+    pub bound_sha: String,
+    pub field: DraftEditField,
+    pub subject: String,
+    pub body: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub selected_id: Option<String>,
@@ -268,6 +289,11 @@ pub struct State {
     pub unread_lines: i32,
     pub read_to_end: HashSet<(String, String)>,
     pub warned_send: Option<(String, String)>,
+    // Per-approval C6-08 controls (file-op exclusions & hash-bound email draft edits)
+    pub excluded_ops: HashMap<String, BTreeSet<u32>>,
+    pub op_cursor: Option<(String, usize)>,
+    pub draft_edits: HashMap<String, (String, DraftEdit)>,
+    pub editing_draft: Option<DraftEditSession>,
     // Mail tab
     pub mail_folder: String,
     pub mail_messages: Vec<MailMessage>,
@@ -298,6 +324,10 @@ impl Default for State {
             unread_lines: 0,
             read_to_end: HashSet::new(),
             warned_send: None,
+            excluded_ops: HashMap::new(),
+            op_cursor: None,
+            draft_edits: HashMap::new(),
+            editing_draft: None,
             mail_folder: "inbox".to_owned(),
             mail_messages: Vec::new(),
             mail_selected: None,
@@ -317,6 +347,120 @@ impl Default for State {
     }
 }
 
+impl State {
+    pub fn clear_approval_extras(&mut self, approval_id: &str) {
+        self.excluded_ops.remove(approval_id);
+        self.draft_edits.remove(approval_id);
+        if self
+            .op_cursor
+            .as_ref()
+            .is_some_and(|(id, _)| id == approval_id)
+        {
+            self.op_cursor = None;
+        }
+        if self
+            .editing_draft
+            .as_ref()
+            .is_some_and(|ed| ed.approval_id == approval_id)
+        {
+            self.editing_draft = None;
+        }
+    }
+
+    pub fn toggle_op(&mut self, approval_id: &str, op_idx: u32) {
+        let set = self.excluded_ops.entry(approval_id.to_owned()).or_default();
+        if !set.remove(&op_idx) {
+            set.insert(op_idx);
+        }
+    }
+
+    pub fn is_op_excluded(&self, approval_id: &str, op_idx: u32) -> bool {
+        self.excluded_ops
+            .get(approval_id)
+            .is_some_and(|s| s.contains(&op_idx))
+    }
+}
+
+/// Ordered op indices for a `file_ops` approval card (uses daemon `op.idx`, falling back to position).
+pub fn file_op_indices(ask: &Ask) -> Vec<u32> {
+    let Some(ops) = ask
+        .card
+        .as_ref()
+        .and_then(|c| c.preview.get("ops"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    ops.iter()
+        .enumerate()
+        .map(|(pos, op)| {
+            op.get("idx")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(pos as u32)
+        })
+        .collect()
+}
+
+pub fn active_exclude_ops(s: &DeskState, approval_id: &str) -> Vec<u32> {
+    s.inbox
+        .excluded_ops
+        .get(approval_id)
+        .map(|set| set.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+pub fn all_ops_excluded(s: &DeskState, ask: &Ask) -> bool {
+    if ask.kind != AskKind::Files {
+        return false;
+    }
+    let Some(card) = ask.card.as_ref() else {
+        return false;
+    };
+    let truncated = card
+        .preview
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if truncated {
+        return false;
+    }
+    let indices = file_op_indices(ask);
+    !indices.is_empty()
+        && indices
+            .iter()
+            .all(|idx| s.inbox.is_op_excluded(&card.approval_id, *idx))
+}
+
+/// Return draft edits JSON only when bound to the card's current `draft_sha256` (S3/S6).
+/// Stale edits from an older hash are dropped immediately.
+pub fn active_draft_edits(
+    s: &mut DeskState,
+    approval_id: &str,
+    current_sha: Option<&str>,
+) -> Option<Value> {
+    let Some((bound_sha, _)) = s.inbox.draft_edits.get(approval_id) else {
+        return None;
+    };
+    if current_sha != Some(bound_sha.as_str()) {
+        s.inbox.draft_edits.remove(approval_id);
+        return None;
+    }
+    let (_, edit) = s.inbox.draft_edits.get(approval_id)?;
+    let mut map = serde_json::Map::new();
+    if let Some(ref subj) = edit.subject {
+        map.insert("subject".to_owned(), Value::String(subj.clone()));
+    }
+    if let Some(ref body) = edit.body {
+        map.insert("body".to_owned(), Value::String(body.clone()));
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     SelectQueue { id: String, open_detail: bool },
@@ -324,6 +468,8 @@ pub enum Act {
     SelectMail { id: String, open_detail: bool },
     SelectContact { id: String, open_detail: bool },
     ReplyMail,
+    ToggleOp { approval_id: String, op_idx: u32 },
+    EditDraft,
     Back,
 }
 
@@ -478,6 +624,11 @@ fn format_arg_value(v: &Value) -> String {
 
 /// Build the full detail document for `text::doc`. Every daemon string goes through `text::plain`.
 pub fn detail_doc(ask: &Ask) -> String {
+    detail_doc_with_edits(ask, None)
+}
+
+/// Build the full detail document, applying any hash-bound local email draft edit verbatim.
+pub fn detail_doc_with_edits(ask: &Ask, edits: Option<&DraftEdit>) -> String {
     let mut lines: Vec<String> = Vec::new();
 
     match ask.kind {
@@ -498,15 +649,24 @@ pub fn detail_doc(ask: &Ask) -> String {
                 if let Some(ref from) = card.from_addr {
                     lines.push(format!("= From|{}", text::plain(from)));
                 }
-                if let Some(ref subj) = card.subject {
+                let subj_opt = edits
+                    .and_then(|e| e.subject.as_ref())
+                    .or(card.subject.as_ref());
+                if let Some(subj) = subj_opt {
                     lines.push(format!("= Subject|{}", text::plain(subj)));
                 }
+                if edits.is_some() {
+                    lines.push("Edited locally · type /send to send".to_owned());
+                }
                 lines.push(String::new());
-                let raw_body = card
-                    .preview
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .map(sanitize_multiline_text)
+                let raw_body = edits
+                    .and_then(|e| e.body.clone())
+                    .or_else(|| {
+                        card.preview
+                            .get("body")
+                            .and_then(Value::as_str)
+                            .map(sanitize_multiline_text)
+                    })
                     .or_else(|| card.body_preview.clone())
                     .unwrap_or_default();
                 for bl in text::plain(&raw_body).split('\n') {
@@ -1328,9 +1488,32 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         (x, dw, tones.canvas)
     };
 
+    // Drop stale hash-bound draft edits if the server draft hash changed (S3/S6).
+    let active_draft_edit: Option<DraftEdit> = ask_ref.and_then(|a| {
+        if a.kind != AskKind::Email {
+            return None;
+        }
+        let cd = a.card.as_ref()?;
+        let (bound_sha, edit) = s.inbox.draft_edits.get(&cd.approval_id)?;
+        if cd.draft_sha256.as_deref() == Some(bound_sha.as_str()) {
+            Some(edit.clone())
+        } else {
+            s.inbox.draft_edits.remove(&cd.approval_id);
+            None
+        }
+    });
+    let editing_this = ask_ref.is_some_and(|a| {
+        a.card.as_ref().is_some_and(|cd| {
+            s.inbox
+                .editing_draft
+                .as_ref()
+                .is_some_and(|ed| ed.approval_id == cd.approval_id)
+        })
+    });
+
     // Build scrollable detail page.
     let doc_src = match item {
-        QueueItem::Ask(a) => detail_doc(a),
+        QueueItem::Ask(a) => detail_doc_with_edits(a, active_draft_edit.as_ref()),
         QueueItem::Working(r) => {
             let title = if !r.summary.is_empty() {
                 &r.summary
@@ -1356,7 +1539,11 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
     let mut page: Canvas<msg::Act> = Canvas::new(cw, page_h, page_bg, tones, s.look);
     let (end, to_row, subject_row, files_notice_row) = match ask_ref.map(|a| a.kind) {
         Some(AskKind::Files) => {
-            let (end, notice_row) = render_files_doc(&mut page, cw, &doc_src, tones);
+            let (end, notice_row) = if let Some(a) = ask_ref {
+                render_files_doc_interactive(&mut page, cw, a, s, tones)
+            } else {
+                render_files_doc(&mut page, cw, &doc_src, tones)
+            };
             (end, None, None, notice_row)
         }
         Some(AskKind::Edit) => (
@@ -1366,8 +1553,18 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             None,
         ),
         Some(AskKind::Email) => {
-            let (end, to_row, subject_row) = render_email_doc(&mut page, cw, &doc_src);
-            (end, to_row, subject_row, None)
+            if editing_this {
+                if let Some(ref sess) = s.inbox.editing_draft {
+                    let end = render_draft_editor(&mut page, cw, sess, tones);
+                    (end, None, None, None)
+                } else {
+                    let (end, to_row, subject_row) = render_email_doc(&mut page, cw, &doc_src);
+                    (end, to_row, subject_row, None)
+                }
+            } else {
+                let (end, to_row, subject_row) = render_email_doc(&mut page, cw, &doc_src);
+                (end, to_row, subject_row, None)
+            }
         }
         _ => (
             text::doc(&mut page, 0, 0, cw, &doc_src, f64::MAX),
@@ -1562,14 +1759,25 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
             kit::button(c, cx, cur_y, "Clear", "ctrl n", msg::Act::Deny, false);
         } else if is_strict {
             let main_label = if is_email { "Send" } else { "Allow" };
-            let main_act = if blocked {
+            let main_act = if blocked || editing_this {
                 msg::Act::Nothing
             } else {
                 msg::Act::SayTypeSend
             };
-            let bx = kit::button(c, cx, cur_y, main_label, "type /send", main_act, !blocked);
+            let bx = kit::button(c, cx, cur_y, main_label, "type /send", main_act, !blocked && !editing_this);
             let other_label = if is_email { "Keep draft" } else { "Not now" };
-            kit::button(c, bx, cur_y, other_label, "ctrl n", msg::Act::Deny, false);
+            let bx = kit::button(c, bx, cur_y, other_label, "ctrl n", msg::Act::Deny, false);
+            if is_email && !blocked && !editing_this {
+                kit::button(
+                    c,
+                    bx,
+                    cur_y,
+                    "Edit",
+                    "e",
+                    msg::Act::Inbox(Act::EditDraft),
+                    false,
+                );
+            }
         } else {
             let main_act = if blocked {
                 msg::Act::Nothing
@@ -1611,8 +1819,10 @@ fn draw_queue_split(c: &mut Canvas<msg::Act>, s: &mut DeskState, lw: i32, one: b
         } else {
             true
         };
-        if title_drawn && btn_drawn && email_headers_ok && files_notice_ok {
+        if title_drawn && btn_drawn && email_headers_ok && files_notice_ok && !editing_this {
             s.shown_card = Some(a.id.clone());
+        } else if editing_this {
+            s.shown_card = None;
         }
     }
 
@@ -1703,6 +1913,178 @@ fn render_email_doc(
         y = text::doc(page, 0, y, w, line, f64::MAX);
     }
     (y, to_row, subject_row)
+}
+
+fn render_draft_editor(
+    page: &mut Canvas<msg::Act>,
+    w: i32,
+    sess: &DraftEditSession,
+    tones: super::super::tone::Tones,
+) -> i32 {
+    let mut y = 0i32;
+    let max_w = w.max(1) as usize;
+    let subj_active = sess.field == DraftEditField::Subject;
+    page.put(
+        0,
+        y,
+        &text::cut(
+            if subj_active {
+                "Editing subject (enter -> body, esc cancel)"
+            } else {
+                "Editing body (enter -> save & review, esc cancel)"
+            },
+            max_w,
+        ),
+        tones.accent,
+        Ink {
+            bold: true,
+            ..Ink::default()
+        },
+    );
+    y += 2;
+    let subj_line = if subj_active {
+        format!("Subject: {}│", text::plain(&sess.subject))
+    } else {
+        format!("Subject: {}", text::plain(&sess.subject))
+    };
+    y = text::doc(page, 0, y, w, &subj_line, f64::MAX);
+    y += 1;
+    let body_line = if !subj_active {
+        format!("Body: {}│", text::plain(&sess.body))
+    } else {
+        format!("Body: {}", text::plain(&sess.body))
+    };
+    y = text::doc(page, 0, y, w, &body_line, f64::MAX);
+    y
+}
+
+fn render_files_doc_interactive(
+    page: &mut Canvas<msg::Act>,
+    w: i32,
+    ask: &Ask,
+    s: &DeskState,
+    tones: super::super::tone::Tones,
+) -> (i32, Option<i32>) {
+    let Some(ref card) = ask.card else {
+        return (0, None);
+    };
+    let approval_id = &card.approval_id;
+    let mut conflicts: Vec<(u32, String)> = Vec::new();
+    let mut regular: Vec<(u32, String)> = Vec::new();
+    if let Some(ops) = card.preview.get("ops").and_then(Value::as_array) {
+        for (pos, op) in ops.iter().enumerate() {
+            let op_idx = op
+                .get("idx")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(pos as u32);
+            let from_s = opt_str(op, "from").unwrap_or_default();
+            let to_s = opt_str(op, "to").unwrap_or_default();
+            let (_, from_name) = split_dir_file(&from_s);
+            let (to_dir, _) = split_dir_file(&to_s);
+            let conflict = op
+                .get("conflict")
+                .is_some_and(|c| !c.is_null() && c.as_str() != Some(""));
+            let entry = if conflict {
+                format!("{from_name} → {to_dir}  already exists")
+            } else {
+                format!("{from_name} → {to_dir}")
+            };
+            if conflict {
+                conflicts.push((op_idx, entry));
+            } else {
+                regular.push((op_idx, entry));
+            }
+        }
+    }
+    let all_entries: Vec<(u32, String)> = conflicts.into_iter().chain(regular).collect();
+    let cursor = s
+        .inbox
+        .op_cursor
+        .as_ref()
+        .filter(|(id, _)| id == approval_id)
+        .map(|(_, idx)| *idx)
+        .unwrap_or(0);
+    let excluded_count = all_entries
+        .iter()
+        .filter(|(op_idx, _)| s.inbox.is_op_excluded(approval_id, *op_idx))
+        .count();
+    let shown = all_entries.len().min(FILES_LIMIT);
+    let mut y = 0i32;
+    let mut notice_row = None;
+
+    if excluded_count > 0 {
+        let included = all_entries.len().saturating_sub(excluded_count);
+        let summary = format!("{excluded_count} excluded · {included} will apply  (x toggle, [ ] move)");
+        page.put(0, y, &text::cut(&summary, w as usize), tones.warn, Ink::default());
+        y += 1;
+    }
+    for (row_idx, (op_idx, entry)) in all_entries.into_iter().take(FILES_LIMIT).enumerate() {
+        let excluded = s.inbox.is_op_excluded(approval_id, op_idx);
+        let focused = row_idx == cursor;
+        let mark = if excluded { "[ ]" } else { "[x]" };
+        let lead = if focused { ">" } else { " " };
+        let suffix = if excluded { "  skip" } else { "" };
+        let line = format!("{lead}{mark} {}{suffix}", text::plain(&entry));
+        let col = if excluded {
+            tones.muted
+        } else if entry.contains("already exists") {
+            tones.warn
+        } else {
+            tones.text2
+        };
+        page.put(
+            0,
+            y,
+            &text::cut(&line, w as usize),
+            col,
+            Ink {
+                bold: focused,
+                ..Ink::default()
+            },
+        );
+        page.hit(
+            0,
+            y,
+            w,
+            1,
+            msg::Act::Inbox(Act::ToggleOp {
+                approval_id: approval_id.clone(),
+                op_idx,
+            }),
+        );
+        y += 1;
+    }
+
+    let truncated = card
+        .preview
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if truncated {
+        let total = card
+            .preview
+            .pointer("/counts/move")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                card.preview
+                    .get("ops")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+            })
+            .unwrap_or(0);
+        let hidden = total.saturating_sub(shown as u64);
+        y += 1;
+        notice_row = Some(y);
+        let msg = if hidden > 0 {
+            format!("The list is longer than this. {total} files in total. {hidden} not shown.")
+        } else {
+            format!("The list is longer than this. {total} files in total.")
+        };
+        page.put(0, y, &text::cut(&msg, w as usize), tones.muted, Ink::default());
+        y += 1;
+    }
+    (y, notice_row)
 }
 
 fn render_files_doc(
@@ -2274,6 +2656,63 @@ pub fn key(s: &mut DeskState, k: &Key) -> Option<Vec<msg::Fx>> {
     let tab = s.tab[Room::Inbox.idx()].min(2);
     let one = s.size.0 < 84;
 
+    // Inline email draft editor (C6-08): consume all keys cleanly while active.
+    if tab == 0 && s.inbox.editing_draft.is_some() {
+        let mut commit: Option<DraftEditSession> = None;
+        let mut cancel = false;
+        if let Some(ref mut sess) = s.inbox.editing_draft {
+            match k {
+                Key::Esc => {
+                    cancel = true;
+                }
+                Key::Enter => {
+                    if sess.field == DraftEditField::Subject {
+                        sess.field = DraftEditField::Body;
+                    } else {
+                        commit = Some(sess.clone());
+                    }
+                }
+                Key::Backspace => match sess.field {
+                    DraftEditField::Subject => {
+                        sess.subject.pop();
+                    }
+                    DraftEditField::Body => {
+                        sess.body.pop();
+                    }
+                },
+                Key::DeleteWord | Key::Ctrl('u') => match sess.field {
+                    DraftEditField::Subject => sess.subject.clear(),
+                    DraftEditField::Body => sess.body.clear(),
+                },
+                Key::Char(ch) if *ch >= ' ' => match sess.field {
+                    DraftEditField::Subject => sess.subject.push(*ch),
+                    DraftEditField::Body => sess.body.push(*ch),
+                },
+                _ => {}
+            }
+        }
+        if cancel {
+            s.inbox.editing_draft = None;
+            s.say("Edit canceled. Original draft unchanged.", Tone::Info);
+        } else if let Some(done) = commit {
+            s.inbox.editing_draft = None;
+            let edit = DraftEdit {
+                subject: Some(done.subject),
+                body: Some(done.body),
+            };
+            s.inbox
+                .draft_edits
+                .insert(done.approval_id.clone(), (done.bound_sha.clone(), edit));
+            s.inbox
+                .read_to_end
+                .remove(&(done.approval_id.clone(), done.bound_sha.clone()));
+            s.inbox.warned_send = None;
+            s.shown_card = None;
+            s.say("Draft updated locally. Read it, then type /send.", Tone::Info);
+        }
+        return Some(Vec::new());
+    }
+
     // Contacts `/` filter editing when active.
     if tab == 2 && s.inbox.contact_filtering {
         match k {
@@ -2437,6 +2876,19 @@ pub fn key(s: &mut DeskState, k: &Key) -> Option<Vec<msg::Fx>> {
             Some(switch_mail_folder(s, next_folder.to_owned()))
         }
         Key::Char('r') if tab == 1 => Some(reply_to_selected_mail(s)),
+        Key::Char('e') if tab == 0 => {
+            start_draft_edit(s);
+            Some(Vec::new())
+        }
+        Key::Char('x') if tab == 0 => {
+            toggle_focused_op(s);
+            Some(Vec::new())
+        }
+        Key::Char('[') | Key::Char(']') if tab == 0 => {
+            let delta = if *k == Key::Char('[') { -1 } else { 1 };
+            move_op_cursor(s, delta);
+            Some(Vec::new())
+        }
         Key::Char('/') if tab == 2 => {
             s.inbox.contact_filtering = true;
             Some(Vec::new())
@@ -2561,11 +3013,133 @@ pub fn act(s: &mut DeskState, a: Act) -> Vec<msg::Fx> {
             Vec::new()
         }
         Act::ReplyMail => reply_to_selected_mail(s),
+        Act::ToggleOp {
+            approval_id,
+            op_idx,
+        } => {
+            s.inbox.toggle_op(&approval_id, op_idx);
+            Vec::new()
+        }
+        Act::EditDraft => {
+            start_draft_edit(s);
+            Vec::new()
+        }
         Act::Back => {
             s.open = false;
             Vec::new()
         }
     }
+}
+
+fn start_draft_edit(s: &mut DeskState) {
+    let Some(id) = ask(s) else {
+        return;
+    };
+    let Some(a) = s.data.ask_by_id(&id).cloned() else {
+        return;
+    };
+    if a.kind != AskKind::Email {
+        return;
+    }
+    let Some(cd) = a.card else {
+        return;
+    };
+    if !cd.policy_violations.is_empty() {
+        s.say("Blocked by policy. Cannot edit draft.", Tone::Warn);
+        return;
+    }
+    let Some(bound_sha) = cd.draft_sha256.clone() else {
+        s.say("Draft has no hash yet. Wait for refresh.", Tone::Warn);
+        return;
+    };
+    let prev = s
+        .inbox
+        .draft_edits
+        .get(&cd.approval_id)
+        .filter(|(sha, _)| sha == &bound_sha)
+        .map(|(_, e)| e.clone());
+    let subject = prev
+        .as_ref()
+        .and_then(|e| e.subject.clone())
+        .or_else(|| cd.subject.clone())
+        .unwrap_or_default();
+    let body = prev
+        .as_ref()
+        .and_then(|e| e.body.clone())
+        .or_else(|| {
+            cd.preview
+                .get("body")
+                .and_then(Value::as_str)
+                .map(sanitize_multiline_text)
+        })
+        .or_else(|| cd.body_preview.clone())
+        .unwrap_or_default();
+    s.inbox.editing_draft = Some(DraftEditSession {
+        approval_id: cd.approval_id,
+        bound_sha,
+        field: DraftEditField::Subject,
+        subject,
+        body,
+    });
+    s.shown_card = None;
+}
+
+fn move_op_cursor(s: &mut DeskState, delta: isize) {
+    let Some(id) = ask(s) else {
+        return;
+    };
+    let Some(a) = s.data.ask_by_id(&id).cloned() else {
+        return;
+    };
+    let indices = file_op_indices(&a);
+    if indices.is_empty() {
+        return;
+    }
+    let aid = a
+        .card
+        .as_ref()
+        .map(|c| c.approval_id.clone())
+        .unwrap_or(id);
+    let cur = s
+        .inbox
+        .op_cursor
+        .as_ref()
+        .filter(|(cid, _)| cid == &aid)
+        .map(|(_, i)| *i)
+        .unwrap_or(0) as isize;
+    let next = (cur + delta).clamp(0, indices.len() as isize - 1) as usize;
+    s.inbox.op_cursor = Some((aid, next));
+}
+
+fn toggle_focused_op(s: &mut DeskState) {
+    let Some(id) = ask(s) else {
+        return;
+    };
+    let Some(a) = s.data.ask_by_id(&id).cloned() else {
+        return;
+    };
+    if a.kind != AskKind::Files {
+        return;
+    }
+    let indices = file_op_indices(&a);
+    if indices.is_empty() {
+        return;
+    }
+    let aid = a
+        .card
+        .as_ref()
+        .map(|c| c.approval_id.clone())
+        .unwrap_or(id);
+    let cur = s
+        .inbox
+        .op_cursor
+        .as_ref()
+        .filter(|(cid, _)| cid == &aid)
+        .map(|(_, i)| *i)
+        .unwrap_or(0)
+        .min(indices.len() - 1);
+    s.inbox.toggle_op(&aid, indices[cur]);
+    s.inbox.op_cursor = Some((aid, cur));
 }
 
 pub fn wheel(s: &mut DeskState, d: i32) -> Vec<msg::Fx> {

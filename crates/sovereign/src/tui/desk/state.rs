@@ -766,6 +766,7 @@ impl DeskState {
                         self.data
                             .raw_inbox
                             .retain(|i| i.item_id != id && i.approval_id.as_deref() != Some(&id));
+                        self.inbox.clear_approval_extras(&id);
                         self.data.rebuild_asks();
                         if allow {
                             self.say("Allowed.", Tone::Ok);
