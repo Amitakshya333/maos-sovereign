@@ -5,10 +5,12 @@ use crate::loop_runner::{
 };
 use crate::ring::delegate::{
     budget_exceeded_report, child_tool_catalogue, eligible_delegation_bots,
-    extract_facts_from_child_tool_result, match_explicit_delegation, parse_at_mentions,
-    wrap_untrusted_context_value, BudgetExceededContext, ChildBudget, CHILD_WALL_CLOCK_SECS,
-    DEFAULT_DELEGATION_MAX_TOKENS, DEFAULT_MAX_DELEGATION_DEPTH, MAX_COWORKER_REPLIES,
-    MAX_DELEGATIONS_PER_RUN, MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
+    extract_facts_from_child_tool_result, format_skipped_mentions_note, has_group_intent,
+    is_apology_or_refusal_only, is_non_retriable_child_error, match_explicit_delegation,
+    parse_at_mentions, prompt_requests_write_or_send, wrap_untrusted_context_value,
+    BudgetExceededContext, ChildBudget, CHILD_WALL_CLOCK_SECS, DEFAULT_DELEGATION_MAX_TOKENS,
+    DEFAULT_MAX_DELEGATION_DEPTH, MAX_COWORKER_REPLIES, MAX_DELEGATIONS_PER_RUN,
+    MIN_CHILD_CALL_BUDGET, REPORT_BUDGET_RESERVE,
 };
 use crate::tools::execute_tool_call_with_caller;
 use crate::tools::AgentCaller;
@@ -67,8 +69,9 @@ use crate::ring::types::{
     DEFAULT_MEMORY_CAP_CHARS,
 };
 use crate::ring::verify::{
-    build_run_evidence, check_numerals, replace_unsupported_sentences, substitute_facts,
-    VerifierReport, UNVERIFIED_PROSE_FALLBACK,
+    build_factual_evidence, build_run_evidence, check_numerals, check_numerals_with_prompt,
+    replace_unsupported_sentences, replace_unsupported_spans, substitute_facts, VerifierReport,
+    UNVERIFIED_PROSE_FALLBACK,
 };
 use crate::ring::FileHost;
 use crate::tools::ToolDependencies;
@@ -3616,7 +3619,7 @@ impl RingRuntime {
                     self.load_prompt_memory(&req.user_id, Some(&active_bot), &req.prompt)?;
                 let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
                 let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
-                let base_ev = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                let base_ev = build_factual_evidence(&state.facts, &state.step_outputs);
                 let base_ev = if thread_ctx.raw_doc_evidence.is_empty() {
                     base_ev
                 } else {
@@ -3832,7 +3835,7 @@ impl RingRuntime {
                                 }
                             }
                         }
-                        let catalogue = planner_use_catalogue(
+                        let mut catalogue = planner_use_catalogue(
                             &req.prompt,
                             &candidates,
                             &routing_recipes,
@@ -3927,7 +3930,7 @@ impl RingRuntime {
                                     mem_section.push_str(tnote);
                                 }
                                 let run_llm = self.llm_for_run(run_id);
-                                call_plan(
+                                match call_plan(
                                     run_llm.as_ref(),
                                     &req.prompt,
                                     &recipe_descs,
@@ -3937,7 +3940,64 @@ impl RingRuntime {
                                     &mut state.model_calls,
                                     &mut state.model_used,
                                 )
-                                .await?
+                                .await
+                                {
+                                    Ok(entries) => entries,
+                                    Err(err) => {
+                                        if let Some(rejected) =
+                                            extract_rejected_catalogue_tool(&err.message)
+                                        {
+                                            let active_bot_id = Self::resolve_chat_bot_id(
+                                                &self.personas,
+                                                req.bot_id.as_deref(),
+                                                &req.prompt,
+                                            );
+                                            let persona_allows = self
+                                                .personas
+                                                .iter()
+                                                .find(|p| p.id == active_bot_id)
+                                                .is_some_and(|p| {
+                                                    p.id == "lead"
+                                                        || p.ring_tools
+                                                            .iter()
+                                                            .any(|t| t == &rejected)
+                                                });
+                                            let family_allows = extra_fams.iter().any(|f| {
+                                                crate::ring::router::family_tools(f)
+                                                    .contains(&rejected.as_str())
+                                            });
+                                            let candidate_allows =
+                                                candidates.iter().any(|c| c == &rejected);
+                                            let delegation_ok =
+                                                rejected != "ask_agent" || has_delegation_bots;
+                                            if (candidate_allows || family_allows)
+                                                && persona_allows
+                                                && delegation_ok
+                                                && find_tool(&rejected).is_some()
+                                                && !catalogue.iter().any(|c| c == &rejected)
+                                            {
+                                                catalogue.push(rejected.clone());
+                                                call_plan(
+                                                    run_llm.as_ref(),
+                                                    &req.prompt,
+                                                    &recipe_descs,
+                                                    &catalogue,
+                                                    Some(&format!(
+                                                        "Tool '{rejected}' was admitted to the allowed catalogue; produce the plan now."
+                                                    )),
+                                                    Some(&mem_section),
+                                                    &mut state.model_calls,
+                                                    &mut state.model_used,
+                                                )
+                                                .await?
+                                            } else {
+                                                return Err(err);
+                                            }
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
                             };
                         }
 
@@ -4058,6 +4118,7 @@ impl RingRuntime {
                     }
                     Route::Chat => {
                         if at_mentions.len() == 1
+                            && !has_group_intent(&req.prompt)
                             && !Self::prompt_calls_for_specialist_tools(
                                 at_mentions[0].1.trim(),
                             )
@@ -4083,7 +4144,7 @@ impl RingRuntime {
                             let (kb_evidence, kb_context) =
                                 self.chat_kb_snippets(run_id, req, chat_prompt).await;
                             let base_ev =
-                                build_run_evidence(chat_prompt, &state.facts, &state.step_outputs);
+                                build_factual_evidence(&state.facts, &state.step_outputs);
                             let evidence = if kb_evidence.is_empty() {
                                 base_ev
                             } else {
@@ -4126,11 +4187,16 @@ impl RingRuntime {
                                     &mut state,
                                 )
                                 .await?;
+                            let done_status = if is_apology_or_refusal_only(&summary, false) {
+                                DoneStatus::Partial
+                            } else {
+                                DoneStatus::Completed
+                            };
                             return self
                                 .finish_done_with_bot(
                                     run_id,
                                     req,
-                                    DoneStatus::Completed,
+                                    done_status,
                                     &summary,
                                     Vec::new(),
                                     &state,
@@ -4141,14 +4207,6 @@ impl RingRuntime {
                                 .await;
                         }
                         if !at_mentions.is_empty() {
-                            let capped: Vec<(String, String)> = at_mentions
-                                .iter()
-                                .take(MAX_COWORKER_REPLIES)
-                                .cloned()
-                                .collect();
-                            routed_kind = "planner";
-                            plan_source = PlanSource::Planner;
-                            routed_recipes.push("ask_agent".to_owned());
                             // The selected bot stays primary while mentioned coworkers
                             // are delegated to: the turn summary and memory stay scoped
                             // to the requester's bot, not "lead".
@@ -4157,6 +4215,52 @@ impl RingRuntime {
                                 req.bot_id.as_deref(),
                                 &req.prompt,
                             );
+                            let mut effective_mentions = at_mentions.clone();
+                            if effective_mentions.len() == 1 && has_group_intent(&req.prompt) {
+                                let first_id = effective_mentions[0].0.clone();
+                                let partner = if primary_bot != first_id && primary_bot != "lead" {
+                                    Some(primary_bot.clone())
+                                } else {
+                                    self.personas
+                                        .iter()
+                                        .find(|p| p.id != "lead" && p.id != first_id)
+                                        .map(|p| p.id.clone())
+                                };
+                                if let Some(partner_id) = partner {
+                                    let task = effective_mentions[0].1.clone();
+                                    effective_mentions.push((partner_id, task));
+                                }
+                            }
+                            if effective_mentions.len() > MAX_COWORKER_REPLIES {
+                                let skipped_note = format_skipped_mentions_note(
+                                    &effective_mentions[MAX_COWORKER_REPLIES..],
+                                    &self.personas,
+                                );
+                                let _ = self.emit_persisted(
+                                    run_id,
+                                    "thinking",
+                                    json!({
+                                        "run_id": run_id,
+                                        "step_id": "route",
+                                        "text": &skipped_note,
+                                    }),
+                                );
+                                let _ = self.record_audit(
+                                    run_id,
+                                    &req.user_id,
+                                    &req.client,
+                                    "ring_mentions_capped",
+                                    json!({ "note": &skipped_note }),
+                                );
+                            }
+                            let capped: Vec<(String, String)> = effective_mentions
+                                .iter()
+                                .take(MAX_COWORKER_REPLIES)
+                                .cloned()
+                                .collect();
+                            routed_kind = "planner";
+                            plan_source = PlanSource::Planner;
+                            routed_recipes.push("ask_agent".to_owned());
                             let steps: Vec<RecipeStepDef> = capped
                                 .iter()
                                 .enumerate()
@@ -4177,7 +4281,7 @@ impl RingRuntime {
                                         hint: None,
                                         context: Vec::new(),
                                         agent: Some(primary_bot.clone()),
-                                        on_error: "abort".to_owned(),
+                                        on_error: "continue".to_owned(),
                                         effect: Some(Effect::Meta),
                                         only_when_slot: None,
                                         only_when_nonempty: None,
@@ -4252,8 +4356,7 @@ impl RingRuntime {
                                     (!direct_mem.trim().is_empty()).then_some(direct_mem.as_str());
                                 let (kb_evidence, kb_context) =
                                     self.chat_kb_snippets(run_id, req, &req.prompt).await;
-                                let base_ev = build_run_evidence(
-                                    &req.prompt,
+                                let base_ev = build_factual_evidence(
                                     &state.facts,
                                     &state.step_outputs,
                                 );
@@ -4405,7 +4508,7 @@ impl RingRuntime {
                             let mem_opt = (!mem_ctx.trim().is_empty()).then_some(mem_ctx.as_str());
                             let tctx_str = thread_ctx_note.as_deref().unwrap_or("");
                             let base_ev =
-                                build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+                                build_factual_evidence(&state.facts, &state.step_outputs);
                             let (kb_evidence, kb_context) =
                                 self.chat_kb_snippets(run_id, req, &req.prompt).await;
                             let evidence = if kb_evidence.is_empty() {
@@ -4473,7 +4576,7 @@ impl RingRuntime {
                                     "chat",
                                     &req.prompt,
                                     thread_ctx_note.as_deref().unwrap_or(""),
-                                    &build_run_evidence(&req.prompt, &state.facts, &state.step_outputs),
+                                    &build_factual_evidence(&state.facts, &state.step_outputs),
                                     mem_opt,
                                     persona_opt,
                                     false,
@@ -9150,7 +9253,7 @@ impl RingRuntime {
                 .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
             let ctx_text =
                 serde_json::to_string_pretty(&wrapped_outputs).unwrap_or_else(|_| "{}".to_owned());
-            let evidence = build_run_evidence(&req.prompt, &state.facts, &state.step_outputs);
+            let evidence = build_factual_evidence(&state.facts, &state.step_outputs);
             let verify_numerals = Self::should_verify_numerals(
                 !state.facts.is_empty(),
                 !state.step_outputs.is_empty(),
@@ -9859,6 +9962,34 @@ impl RingRuntime {
             DoneStatus::Failed => RunStatus::Failed,
             DoneStatus::Cancelled => RunStatus::Cancelled,
         };
+        let skipped_note = self
+            .store
+            .list_events_after(run_id, 0)
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter()
+                    .filter(|e| e.event == "thinking")
+                    .find_map(|e| {
+                        let d = &e.data;
+                        if d.get("step_id").and_then(Value::as_str) != Some("route") {
+                            return None;
+                        }
+                        let t = d.get("text").and_then(Value::as_str)?;
+                        t.starts_with("Note: only two coworkers can reply at once")
+                            .then(|| t.to_owned())
+                    })
+            });
+        let summary_owned;
+        let summary = if let Some(note) = skipped_note {
+            if summary.contains(&note) {
+                summary
+            } else {
+                summary_owned = format!("{summary}\n\n{note}");
+                summary_owned.as_str()
+            }
+        } else {
+            summary
+        };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         let run_meta = self.store.get_run(run_id)?;
         let thread_id = run_meta.as_ref().and_then(|r| r.thread_id.clone());
@@ -10249,7 +10380,7 @@ impl RingRuntime {
             let persona = self
                 .personas
                 .iter()
-                .find(|p| p.id == bot_id && p.id != "lead" && !p.ring_tools.is_empty())
+                .find(|p| p.id == bot_id && p.id != "lead")
                 .cloned()
                 .ok_or_else(|| {
                     RingError::new(
@@ -10522,6 +10653,20 @@ impl RingRuntime {
             if inputs_summary.is_empty() && !inputs.is_empty() {
                 inputs_summary = format!("inputs: {}", inputs.join(", "));
             }
+            let prior_replies: Vec<String> = parent_state
+                .step_outputs
+                .iter()
+                .filter(|(k, _)| k.contains("mention_"))
+                .filter_map(|(k, v)| {
+                    let s = v.get("summary").and_then(Value::as_str)?.trim();
+                    (!s.is_empty()).then(|| format!("  - {k}: {s}"))
+                })
+                .collect();
+            if !prior_replies.is_empty() {
+                inputs_summary.push_str("\nPrior coworker replies:\n");
+                inputs_summary.push_str(&prior_replies.join("\n"));
+                inputs_summary.push('\n');
+            }
 
             let budget = self.config.delegation_max_tokens;
             let child_budget = ChildBudget::new(budget);
@@ -10555,9 +10700,11 @@ impl RingRuntime {
                 });
                 let mut child_answer: Option<String> = None;
                 let run_llm = self.llm_for_run(run_id);
-                let mut plan_entries: std::collections::VecDeque<PlanEntry> = if child_native.is_some() {
-                    Default::default()
-                } else { match plan_child_with_budget(
+                let mut plan_entries: std::collections::VecDeque<PlanEntry> =
+                    if child_native.is_some() || catalogue.is_empty() {
+                        // Tool-less personas remain strictly prose-only (empty tool catalogue).
+                        Default::default()
+                    } else { match plan_child_with_budget(
                     run_llm.as_ref(),
                     &persona,
                     task,
@@ -10583,6 +10730,8 @@ impl RingRuntime {
                 let mut child_artifacts: Vec<String> = Vec::new();
                 let mut child_tables: Vec<String> = Vec::new();
                 let mut child_facts: BTreeMap<String, String> = parent_state.facts.clone();
+                let mut child_last_error_key: Option<(String, String)> = None;
+                let mut child_last_error_repeats: u8 = 0;
                 let mut child_taint: Vec<Taint> = parent_state.taint.clone();
                 if child_budget.spent() >= budget {
                     budget_hit = true;
@@ -11141,12 +11290,46 @@ impl RingRuntime {
                                     }
                                     continue;
                                 }
-                                return Err(e);
+                                if is_non_retriable_child_error(e.code) {
+                                    return Err(e);
+                                }
+                                let feedback = native_loop_error_feedback(
+                                    &entry.use_tool,
+                                    &call_args,
+                                    e.code,
+                                    &e.message,
+                                );
+                                let give_up = record_native_error_repeat(
+                                    &mut child_last_error_key,
+                                    &mut child_last_error_repeats,
+                                    &entry.use_tool,
+                                    e.code,
+                                );
+                                step_outputs_summary.push_str(&format!(
+                                    "Step {} ({}) error: {feedback}\n",
+                                    c_step_id, entry.use_tool
+                                ));
+                                if give_up {
+                                    child_remaining.push(format!(
+                                        "The same step failed three times ({feedback})."
+                                    ));
+                                    break;
+                                }
+                                if child_native.is_none() {
+                                    plan_entries.push_front(entry);
+                                }
+                                continue;
                             }
                         }
                     }
                 }
 
+                if prompt_requests_write_or_send(task) {
+                    let note = "Delegated coworker runs are read-only and cannot save files or send messages; run this as an approval-gated parent step.".to_owned();
+                    if !child_remaining.iter().any(|r| r == &note) {
+                        child_remaining.push(note);
+                    }
+                }
                 let tokens_used_before_report = child_budget.spent();
                 self.emit_agent_thought(
                     run_id,
@@ -11161,7 +11344,7 @@ impl RingRuntime {
                     ),
                     tokens_used_before_report,
                 );
-                let report = if budget_hit {
+                let mut report = if budget_hit {
                     budget_exceeded_report(BudgetExceededContext {
                         done_summaries: &done_summaries,
                         findings: child_findings,
@@ -11210,8 +11393,12 @@ impl RingRuntime {
                             rep.tables = child_tables;
                             rep.artifacts = child_artifacts;
                             rep.facts = child_facts;
-                            if !child_remaining.is_empty() && rep.remaining.is_empty() {
-                                rep.remaining = child_remaining;
+                            if !child_remaining.is_empty() {
+                                for rem in &child_remaining {
+                                    if !rep.remaining.iter().any(|r| r == rem) {
+                                        rep.remaining.push(rem.clone());
+                                    }
+                                }
                             }
                             let spent = child_budget.spent();
                             if spent > budget {
@@ -11244,6 +11431,38 @@ impl RingRuntime {
                         Err(e) => return Err(e),
                     }
                 };
+
+                if budget_hit
+                    || report
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == "delegation_budget")
+                {
+                    let used = child_budget.spent();
+                    let bnote = format!(
+                        "{bot_id} reached its delegation budget ({used}/{budget} tokens); partial results returned."
+                    );
+                    if !report
+                        .remaining
+                        .iter()
+                        .any(|r| r.contains("delegation budget"))
+                    {
+                        report.remaining.push(bnote.clone());
+                    }
+                    if !report.summary.to_ascii_lowercase().contains("token budget") {
+                        report.summary.push_str(&format!(" ({bnote})"));
+                    }
+                    self.emit_agent_thought(
+                        run_id,
+                        &delegation_id,
+                        parent_step_id,
+                        &child_agent_path,
+                        parent_step_id,
+                        "budget",
+                        &bnote,
+                        used,
+                    );
+                }
 
                 for (tid, tbl) in child_schema_ctx.tables {
                     parent_schema_ctx.tables.insert(tid.clone(), tbl.clone());
@@ -12851,28 +13070,44 @@ impl RingRuntime {
                     &mut state.model_used,
                 ));
                 let mut rx_open = true;
+                let mut emitted_checking = false;
                 loop {
                     tokio::select! {
                         res = &mut call_fut => break res,
                         maybe_tok = tok_rx.recv(), if rx_open => {
                             match maybe_tok {
                                 Some(delta) if !delta.is_empty() => {
-                                    self.broadcast(
-                                        run_id,
-                                        RingEvent {
-                                            seq: 0,
-                                            ts: now_utc_rfc3339(),
-                                            run_id: run_id.to_owned(),
-                                            event: "token".into(),
-                                            data: json!({
-                                                "run_id": run_id,
-                                                "delta": delta,
-                                                "step_id": step_id,
-                                                "draft": true,
-                                                "verified": false,
-                                            }),
-                                        },
-                                    );
+                                    if verify_numerals {
+                                        if !emitted_checking {
+                                            emitted_checking = true;
+                                            let _ = self.emit_persisted(
+                                                run_id,
+                                                "thinking",
+                                                json!({
+                                                    "run_id": run_id,
+                                                    "step_id": step_id,
+                                                    "text": "Checking figures against your files…",
+                                                }),
+                                            );
+                                        }
+                                    } else {
+                                        self.broadcast(
+                                            run_id,
+                                            RingEvent {
+                                                seq: 0,
+                                                ts: now_utc_rfc3339(),
+                                                run_id: run_id.to_owned(),
+                                                event: "token".into(),
+                                                data: json!({
+                                                    "run_id": run_id,
+                                                    "delta": delta,
+                                                    "step_id": step_id,
+                                                    "draft": true,
+                                                    "verified": false,
+                                                }),
+                                            },
+                                        );
+                                    }
                                 }
                                 Some(_) => {}
                                 None => rx_open = false,
@@ -12882,7 +13117,7 @@ impl RingRuntime {
                 }
             };
             while let Ok(delta) = tok_rx.try_recv() {
-                if !delta.is_empty() {
+                if !verify_numerals && !delta.is_empty() {
                     self.broadcast(
                         run_id,
                         RingEvent {
@@ -12921,7 +13156,7 @@ impl RingRuntime {
                         };
                         break;
                     }
-                    let report = check_numerals(&substituted, evidence);
+                    let report = check_numerals_with_prompt(&substituted, evidence, user_prompt);
                     if report.ok {
                         final_text = substituted;
                         final_report = report;
@@ -12948,7 +13183,7 @@ impl RingRuntime {
                         );
                     } else {
                         final_text =
-                            replace_unsupported_sentences(&substituted, &report.unsupported);
+                            replace_unsupported_spans(&substituted, &report.unsupported);
                         final_report = report;
                     }
                 }
@@ -13002,6 +13237,13 @@ impl RingRuntime {
         );
         Ok(final_text)
     }
+}
+
+fn extract_rejected_catalogue_tool(msg: &str) -> Option<String> {
+    let rest = msg.strip_prefix("tool '")?;
+    let end = rest.find("' is not in allowed catalogue")?;
+    let name = rest[..end].trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn format_deterministic_completed_summary(

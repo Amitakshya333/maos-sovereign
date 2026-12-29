@@ -56,6 +56,140 @@ pub fn build_run_evidence(
     parts.join("\n")
 }
 
+/// Factual evidence derived strictly from verified facts and tool step outputs
+/// (excludes the raw user prompt so prompt echoes are checked separately).
+pub fn build_factual_evidence(
+    facts: &BTreeMap<String, String>,
+    step_outputs: &BTreeMap<String, Value>,
+) -> String {
+    let mut parts = Vec::new();
+    for v in facts.values() {
+        parts.push(v.clone());
+    }
+    for val in step_outputs.values() {
+        collect_json_strings(val, &mut parts);
+    }
+    parts.join("\n")
+}
+
+fn word_num_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn month_date_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:,\s*\d{4})?\b|\b\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{4})?\b",
+        )
+        .unwrap()
+    })
+}
+
+/// Verify numerals, dates (ISO and month-name), times, alphanumeric identifiers, and
+/// word-numbers against `factual_evidence`, permitting verbatim echo of tokens from `user_prompt`.
+pub fn check_numerals_with_prompt(
+    text: &str,
+    factual_evidence: &str,
+    user_prompt: &str,
+) -> VerifierReport {
+    let combined_echo = if user_prompt.trim().is_empty() {
+        factual_evidence.to_owned()
+    } else if factual_evidence.trim().is_empty() {
+        user_prompt.to_owned()
+    } else {
+        format!("{factual_evidence}\n{user_prompt}")
+    };
+    let mut report = check_numerals(text, &combined_echo);
+    let ev_lower = combined_echo.to_ascii_lowercase();
+
+    for m in month_date_re().find_iter(text) {
+        let norm = m.as_str().to_ascii_lowercase();
+        if !ev_lower.contains(&norm)
+            && !report
+                .unsupported
+                .iter()
+                .any(|c| c.text.eq_ignore_ascii_case(m.as_str()))
+        {
+            report.unsupported.push(UnsupportedClaim {
+                text: m.as_str().to_owned(),
+                reason: "date not found in evidence".to_owned(),
+            });
+        }
+    }
+
+    for m in word_num_re().find_iter(text) {
+        let tok = m.as_str().to_ascii_lowercase();
+        if !contains_bounded_token(&ev_lower, &tok)
+            && !report
+                .unsupported
+                .iter()
+                .any(|c| c.text.eq_ignore_ascii_case(m.as_str()))
+        {
+            report.unsupported.push(UnsupportedClaim {
+                text: m.as_str().to_owned(),
+                reason: "word-number not found in evidence".to_owned(),
+            });
+        }
+    }
+
+    report.ok = report.unsupported.is_empty();
+    report
+}
+
+pub const UNVERIFIED_FIGURE_SPAN: &str = "[unverified figure]";
+
+/// Replace only offending token spans in `text` with [`UNVERIFIED_FIGURE_SPAN`],
+/// preserving surrounding prose without leaving unsupported numerals in place.
+pub fn replace_unsupported_spans(text: &str, unsupported: &[UnsupportedClaim]) -> String {
+    if unsupported.is_empty() {
+        return text.to_owned();
+    }
+    let mut needles: Vec<&str> = unsupported.iter().map(|c| c.text.as_str()).collect();
+    needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let mut out = text.to_owned();
+    for needle in needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut offset = 0usize;
+        let out_lower = out.to_ascii_lowercase();
+        let needle_lower = needle.to_ascii_lowercase();
+        while let Some(pos) = out_lower[offset..].find(&needle_lower) {
+            let abs = offset + pos;
+            let end = abs + needle.len();
+            let before_ok = abs == 0
+                || !out[..abs]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let after_ok = end == out.len()
+                || !out[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if before_ok && after_ok {
+                rebuilt.push_str(&out[offset..abs]);
+                rebuilt.push_str(UNVERIFIED_FIGURE_SPAN);
+                offset = end;
+            } else {
+                rebuilt.push_str(&out[offset..abs + needle.len().max(1)]);
+                offset = abs + needle.len().max(1);
+            }
+        }
+        rebuilt.push_str(&out[offset..]);
+        out = rebuilt;
+    }
+    out
+}
+
 fn collect_json_strings(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => out.push(s.clone()),
@@ -344,5 +478,28 @@ mod tests {
             out,
             format!("See sales_q3.csv. {UNVERIFIED_PROSE_FALLBACK}")
         );
+    }
+
+    #[test]
+    fn prompt_echo_allowed_and_word_numbers_and_spans_checked() {
+        // Repeating a user-typed number stays clean.
+        let echo = check_numerals_with_prompt("Comparing the 42 rows.", "", "Check the 42 rows");
+        assert!(echo.ok);
+
+        // Hallucinated word-number and month-name date are caught.
+        let rep = check_numerals_with_prompt(
+            "Revenue grew twenty-three percent on March 14, 2026.",
+            "Revenue total 100.",
+            "Summarize revenue",
+        );
+        assert!(!rep.ok);
+        let replaced = replace_unsupported_spans(
+            "Revenue grew twenty-three percent on March 14, 2026.",
+            &rep.unsupported,
+        );
+        assert!(!replaced.contains("twenty-three"));
+        assert!(!replaced.contains("March 14, 2026"));
+        assert!(replaced.contains("Revenue grew"));
+        assert!(replaced.contains(UNVERIFIED_FIGURE_SPAN));
     }
 }

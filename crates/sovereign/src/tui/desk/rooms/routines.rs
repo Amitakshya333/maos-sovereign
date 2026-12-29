@@ -57,6 +57,16 @@ pub struct State {
     pub runs: Vec<RoutineRunRow>,
     pub delete_armed: Option<(String, f64)>,
     pub error: Option<String>,
+    pub now_unix: i64,
+    pub offset_secs: i32,
+}
+
+impl State {
+    pub fn refresh_clock(&mut self) {
+        let now = now_unix_secs();
+        self.now_unix = now;
+        self.offset_secs = local_offset_secs(now);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +347,7 @@ fn week_slots(schedule: &str, offset_secs: i32) -> Vec<(usize, f64)> {
 }
 
 pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
+    s.routines.refresh_clock();
     if !s.routines.loaded {
         vec![msg::Fx::Routines(Fx::LoadRoutines)]
     } else if let Some(r) = s.routines.routines.get(s.routines.selected) {
@@ -346,7 +357,8 @@ pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
     }
 }
 
-pub fn poll(_s: &mut DeskState) -> Vec<msg::Fx> {
+pub fn poll(s: &mut DeskState) -> Vec<msg::Fx> {
+    s.routines.refresh_clock();
     Vec::new()
 }
 
@@ -454,6 +466,7 @@ pub fn submit(_s: &mut DeskState, _text: String) -> Vec<msg::Fx> {
 }
 
 pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
+    s.routines.refresh_clock();
     match m {
         Msg::Loaded(Ok(mut list)) => {
             s.routines.loaded = true;
@@ -556,8 +569,8 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let w = c.w;
     let h = c.h;
     let tones = s.tones;
-    let now_unix = now_unix_secs();
-    let offset = local_offset_secs(now_unix);
+    let now_unix = s.routines.now_unix;
+    let offset = s.routines.offset_secs;
     let tab = s.tab[Room::Routines.idx()];
     let list_mode = tab == 1 || w < 90;
     let is_empty = s.routines.routines.is_empty();
@@ -612,19 +625,38 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         pane::rule(c, 3, 6, row_w - 3);
     }
 
-    let mut short_count = 0usize;
-    let mut y = if table { 8 } else { 6 };
+    let short_count = s
+        .routines
+        .routines
+        .iter()
+        .filter(|r| is_short_interval(&r.schedule))
+        .count();
+    let list_top = if table { 8 } else { 6 };
+    let has_recent_runs = list_mode && !s.routines.runs.is_empty() && h >= 16;
+    let runs_h = if has_recent_runs {
+        (s.routines.runs.len().min(5) as i32 + 2).min((h - list_top - 6).max(3))
+    } else {
+        0
+    };
+    let short_h = if short_count > 0 { 2 } else { 0 };
+    let list_bot = (h - 2 - runs_h - short_h).max(list_top + 4);
+    let view_h = (list_bot - list_top).max(1);
+    let total_h = s.routines.routines.len() as i32 * 4;
+    let sel_y = s.routines.selected as i32 * 4;
+    let scroll = if sel_y + 4 > view_h {
+        (sel_y + 4 - view_h).max(0)
+    } else {
+        0
+    };
     for i in 0..s.routines.routines.len() {
         let r = s.routines.routines[i].clone();
-        if is_short_interval(&r.schedule) {
-            short_count += 1;
-        }
-        if y + 3 > h - 3 {
+        let ry = list_top + i as i32 * 4 - scroll;
+        if ry < list_top || ry + 2 >= list_bot {
             continue;
         }
         let on = i == s.routines.selected;
         if on {
-            kit::row_bg(c, 1, y - 1, row_w, 5, tones.raised);
+            kit::row_bg(c, 1, ry - 1, row_w, 5, tones.raised);
         }
         let looks = s
             .data
@@ -633,13 +665,13 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             .unwrap_or_else(|| super::super::face::looks_for(&r.bot_id));
         let name = s.data.mate_name(&r.bot_id);
         s.faces
-            .draw(c, 3, y, 6, 3, &name, looks, s.now, Pose::default());
+            .draw(c, 3, ry, 6, 3, &name, looks, s.now, Pose::default());
         let bg = if on { tones.raised } else { list_bg };
         let stack_w = (row_w - 13).max(1) as usize;
         let ((when_x, when_y, when_w), (state_x, state_y, state_w), title_w) = if table {
             c.put(
                 11,
-                y + 1,
+                ry + 1,
                 &text::cut(&name, (COL_WHEN - 13) as usize),
                 tones.muted,
                 Ink {
@@ -648,16 +680,16 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
                 },
             );
             (
-                (COL_WHEN, y, (COL_STATE - COL_WHEN - 2) as usize),
-                (COL_STATE, y, (row_w - COL_STATE).max(1) as usize),
+                (COL_WHEN, ry, (COL_STATE - COL_WHEN - 2) as usize),
+                (COL_STATE, ry, (row_w - COL_STATE).max(1) as usize),
                 (COL_WHEN - 13) as usize,
             )
         } else {
-            ((11, y + 1, stack_w), (11, y + 2, stack_w), stack_w)
+            ((11, ry + 1, stack_w), (11, ry + 2, stack_w), stack_w)
         };
         c.put(
             11,
-            y,
+            ry,
             &text::cut(&r.title_sentence, title_w),
             if on { tones.text } else { tones.text2 },
             Ink {
@@ -695,14 +727,19 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
                 ..Ink::default()
             },
         );
-        c.hit(0, y - 1, lw, 4, msg::Act::Routines(Act::Select(i)));
-        y += 4;
+        c.hit(0, ry - 1, lw, 4, msg::Act::Routines(Act::Select(i)));
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
 
-    if short_count > 0 && y < h - 3 {
+    let mut foot_y = list_bot;
+    if short_count > 0 && foot_y < h - 2 {
         c.put(
             3,
-            y,
+            foot_y,
             &format!("Runs all day: {short_count}"),
             tones.muted,
             Ink {
@@ -710,49 +747,52 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
                 ..Ink::default()
             },
         );
-        y += 2;
+        foot_y += 2;
     }
 
-    if list_mode && !s.routines.runs.is_empty() && y + 2 < h - 2 {
-        pane::section(c, 3, y, row_w - 3, "Recent runs", None);
-        y += 1;
-        for run in s.routines.runs.iter().take(5) {
-            if y >= h - 2 {
-                break;
+    if has_recent_runs {
+        let mut ry = (h - 2 - runs_h).max(foot_y);
+        if ry < h - 2 {
+            pane::section(c, 3, ry, row_w - 3, "Recent runs", None);
+            ry += 1;
+            for run in s.routines.runs.iter().take(5) {
+                if ry >= h - 2 {
+                    break;
+                }
+                let (mark, col) = match run.status.as_str() {
+                    "completed" | "done" | "ok" => ("✓", tones.ok),
+                    "failed" | "error" => ("×", tones.bad),
+                    _ => ("•", tones.muted),
+                };
+                let age = ago_with_offset(&run.at, now_unix, offset);
+                c.put(
+                    3,
+                    ry,
+                    mark,
+                    col,
+                    Ink {
+                        bg: Some(list_bg),
+                        ..Ink::default()
+                    },
+                );
+                let line = format!("{age}  {}", run.summary);
+                c.put(
+                    5,
+                    ry,
+                    &text::cut(&line, (lw - 8).max(1) as usize),
+                    tones.text2,
+                    Ink {
+                        bg: Some(list_bg),
+                        ..Ink::default()
+                    },
+                );
+                ry += 1;
             }
-            let (mark, col) = match run.status.as_str() {
-                "completed" | "done" | "ok" => ("✓", tones.ok),
-                "failed" | "error" => ("×", tones.bad),
-                _ => ("•", tones.muted),
-            };
-            let age = ago_with_offset(&run.at, now_unix, offset);
-            c.put(
-                3,
-                y,
-                mark,
-                col,
-                Ink {
-                    bg: Some(list_bg),
-                    ..Ink::default()
-                },
-            );
-            let line = format!("{age}  {}", run.summary);
-            c.put(
-                5,
-                y,
-                &text::cut(&line, (lw - 8).max(1) as usize),
-                tones.text2,
-                Ink {
-                    bg: Some(list_bg),
-                    ..Ink::default()
-                },
-            );
-            y += 1;
         }
     }
 
     if !list_mode {
-        draw_week_grid(c, s, lw, w, h, offset);
+        draw_week_grid(c, s, lw, w, h, now_unix, offset);
     }
 
     chrome::hints(
@@ -768,22 +808,33 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     );
 }
 
-fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i32, offset: i32) {
+fn draw_week_grid(
+    c: &mut Canvas<msg::Act>,
+    s: &DeskState,
+    lw: i32,
+    w: i32,
+    h: i32,
+    now_unix: i64,
+    offset: i32,
+) {
     let tones = c.tones;
-    let x0 = lw + 8;
+    let x0 = lw + 9;
     let dw = ((w - x0 - 2) / 7).max(4);
     let top = 5i32;
     let h0 = 7.0f64;
     let rows = (h - 8).max(4) as f64;
     let per = rows / 12.0;
     let y_of = |hr: f64| -> i32 { top + (((hr - h0) * per) + 0.5).floor() as i32 };
+    let vsep = if c.look.ascii { "|" } else { "│" };
 
     // 1970-01-01 was a Thursday, and `DAYS` starts on Monday.
-    let today = (now_unix_secs() + i64::from(offset)).div_euclid(86_400) + 3;
+    let today = (now_unix + i64::from(offset)).div_euclid(86_400) + 3;
     for (i, d) in DAYS.iter().enumerate() {
         let x = x0 + i as i32 * dw;
         let on = today.rem_euclid(7) == i as i64;
-        pane::divider(c, x - 1);
+        for dy in pane::HEAD..(h - 1) {
+            c.put(x - 1, dy, vsep, tones.line, Ink::default());
+        }
         c.put(
             x,
             pane::HEAD - 1,
@@ -802,7 +853,7 @@ fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i
                 lw + 2,
                 y,
                 &format!("{hr:02}:00"),
-                tones.faint,
+                tones.muted,
                 Ink::default(),
             );
         }
@@ -853,22 +904,40 @@ fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i
                 );
                 continue;
             }
-            let by = y_of(hr);
-            let slot_n = cell_counts.entry((d, by)).or_insert(0);
+            let base_y = y_of(hr);
+            let slot_n = cell_counts.entry((d, base_y)).or_insert(0);
             let idx_in_slot = *slot_n;
             *slot_n += 1;
-            if idx_in_slot >= 2 {
-                let plus = format!("+{}", *slot_n - 2);
-                c.put(x0 + d as i32 * dw, by, &plus, tones.muted, Ink::default());
+            let max_bh = per.floor().max(1.0) as i32;
+            let (bx, by, bw, bh) = if max_bh >= 2 && idx_in_slot < max_bh as usize {
+                // Stack same-slot routines vertically when rows permit so labels stay readable.
+                (
+                    x0 + d as i32 * dw,
+                    base_y + idx_in_slot as i32,
+                    (dw - 1).max(2),
+                    1,
+                )
+            } else if idx_in_slot >= 2 || (idx_in_slot == 1 && dw < 14) {
+                let drawn = if max_bh >= 2 {
+                    max_bh as usize
+                } else if dw >= 14 {
+                    2
+                } else {
+                    1
+                };
+                let plus = format!("+{}", (*slot_n).saturating_sub(drawn));
+                let px = x0 + d as i32 * dw + (dw - 1 - text::len(&plus) as i32).max(0);
+                c.put(px, base_y, &plus, tones.muted, Ink::default());
+                continue;
+            } else if idx_in_slot == 1 {
+                let half_w = ((dw - 2) / 2).max(2);
+                (x0 + d as i32 * dw + half_w + 1, base_y, half_w, max_bh)
+            } else {
+                (x0 + d as i32 * dw, base_y, (dw - 1).max(2), max_bh)
+            };
+            if by >= h - 2 {
                 continue;
             }
-            let bw = if idx_in_slot == 1 {
-                ((dw - 1) / 2).max(2)
-            } else {
-                (dw - 1).max(2)
-            };
-            let bx = x0 + d as i32 * dw + if idx_in_slot == 1 { bw } else { 0 };
-            let bh = ((per + 0.5).floor() as i32).max(2);
             let bg = mix(tones.canvas, col_k, if hot { 0.34 } else { 0.16 });
             c.fill(bx, by, bw, bh, bg);
             for j in 0..bh {
@@ -899,7 +968,40 @@ fn draw_week_grid(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, w: i32, h: i
     }
 }
 
+pub fn parse_routine_run_row(v: &Value) -> RoutineRunRow {
+    let at = v
+        .get("triggered_at")
+        .or_else(|| v.get("finished_at"))
+        .or_else(|| v.get("started_at"))
+        .or_else(|| v.get("created_at"))
+        .and_then(Value::as_str)
+        .map(sanitize_terminal_text)
+        .unwrap_or_default();
+    let summary = v
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            v.get("error")
+                .and_then(Value::as_str)
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+    RoutineRunRow {
+        status: v
+            .get("status")
+            .and_then(Value::as_str)
+            .map(sanitize_terminal_text)
+            .unwrap_or_default(),
+        at,
+        summary,
+    }
+}
+
 pub async fn run(fx: Fx, ctx: Ctx) {
+    let _permit = ctx.gate.clone().acquire_owned().await.ok();
     match fx {
         Fx::LoadRoutines => match ctx.client.list_routines(None).await {
             Ok(arr) => {
@@ -912,28 +1014,7 @@ pub async fn run(fx: Fx, ctx: Ctx) {
         },
         Fx::LoadRuns(id) => match ctx.client.list_routine_runs(&id, 5).await {
             Ok(arr) => {
-                let runs = arr
-                    .iter()
-                    .map(|v: &Value| RoutineRunRow {
-                        status: v
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map(sanitize_terminal_text)
-                            .unwrap_or_default(),
-                        at: v
-                            .get("started_at")
-                            .or_else(|| v.get("created_at"))
-                            .and_then(Value::as_str)
-                            .map(sanitize_terminal_text)
-                            .unwrap_or_default(),
-                        summary: v
-                            .get("summary")
-                            .or_else(|| v.get("error"))
-                            .and_then(Value::as_str)
-                            .map(sanitize_terminal_text)
-                            .unwrap_or_default(),
-                    })
-                    .collect();
+                let runs = arr.iter().map(parse_routine_run_row).collect();
                 let _ = ctx.tx.send(msg::Msg::Routines(Msg::Runs(Ok(runs))));
             }
             Err(e) => {

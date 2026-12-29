@@ -10,9 +10,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+fn deserialize_null_string<'de, D>(de: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(de)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeConfigInfo {
     pub enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub repo_root: String,
     pub context_window: u32,
     #[serde(default)]
@@ -143,9 +151,7 @@ struct CodeSessionsEnvelope {
 pub fn decode_code_frame(frame: &SseFrame) -> Option<CodeStreamUpdate> {
     let data: Value = serde_json::from_str(&frame.data).ok()?;
     Some(CodeStreamUpdate::Event(CodeStreamEvent {
-        seq: frame
-            .id
-            .or_else(|| data.get("seq").and_then(Value::as_i64)),
+        seq: frame.id.or_else(|| data.get("seq").and_then(Value::as_i64)),
         event: frame.event.clone(),
         data,
     }))
@@ -163,7 +169,10 @@ fn is_code_terminal(update: &CodeStreamUpdate) -> bool {
 
 impl DaemonClient {
     pub async fn code_config(&self) -> ApiResult<Option<CodeConfigInfo>> {
-        match self.get_json::<CodeConfigInfo>("/api/code/config", true).await {
+        match self
+            .get_json::<CodeConfigInfo>("/api/code/config", true)
+            .await
+        {
             Ok(cfg) => Ok(Some(cfg)),
             Err(err) if err.is_code_disabled() || err.is_not_found() => Ok(None),
             Err(err) => Err(err),
@@ -341,10 +350,7 @@ impl DaemonClient {
         session_id: &str,
         req: &CreatePtyRequest,
     ) -> ApiResult<CodePtyCreated> {
-        let path = format!(
-            "/api/code/sessions/{}/pty",
-            encode_path_segment(session_id)
-        );
+        let path = format!("/api/code/sessions/{}/pty", encode_path_segment(session_id));
         self.post_json(&path, req).await
     }
 

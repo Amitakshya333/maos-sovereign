@@ -138,21 +138,74 @@ impl PtyState {
             return;
         }
         let tones = c.tones;
-        c.fill(x, y, w, h, tones.side);
-
-        // Top border / tab line.
+        let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
+        let term_bg = if plain { tones.canvas } else { tones.surface };
+        let head_bg = if plain { tones.canvas } else { tones.raised };
+        let left_ch = if c.look.ascii {
+            "|"
+        } else if self.focused {
+            "┃"
+        } else {
+            "│"
+        };
+        let rule_ch = if c.look.ascii {
+            if self.focused {
+                "="
+            } else {
+                "-"
+            }
+        } else if self.focused {
+            "━"
+        } else {
+            "─"
+        };
         let border_col = if self.focused {
             tones.accent
         } else {
             tones.line
         };
-        let rule = "─".repeat(w as usize);
-        c.put(x, y, &rule, border_col, Ink::default());
+
+        c.fill(x, y, w, h, term_bg);
+        // Top divider rule.
+        c.put(
+            x,
+            y,
+            &rule_ch.repeat(w as usize),
+            border_col,
+            Ink::default(),
+        );
 
         let header_y = if h >= 2 { y + 1 } else { y };
         if h >= 2 {
+            c.fill(x, header_y, w, 1, head_bg);
+            let dot_col = if self.focused {
+                tones.accent_text
+            } else if self.pty_id.is_some() {
+                tones.ok
+            } else {
+                tones.muted
+            };
+            let dot_ch = if c.look.ascii {
+                if self.focused {
+                    "*"
+                } else {
+                    "o"
+                }
+            } else {
+                "●"
+            };
             c.put(
                 x + 2,
+                header_y,
+                dot_ch,
+                dot_col,
+                Ink {
+                    bg: Some(head_bg),
+                    ..Ink::default()
+                },
+            );
+            c.put(
+                x + 4,
                 header_y,
                 "Terminal",
                 if self.focused {
@@ -162,26 +215,58 @@ impl PtyState {
                 },
                 Ink {
                     bold: true,
-                    bg: Some(tones.side),
+                    reverse: plain && self.focused,
+                    bg: Some(head_bg),
                     ..Ink::default()
                 },
             );
-            if self.focused {
-                let hint = "F6  back to the message";
-                let hx = x + w - text::len(hint) as i32 - 2;
-                if hx > x + 12 {
-                    c.put(
-                        hx,
-                        header_y,
-                        hint,
-                        tones.muted,
-                        Ink {
-                            bg: Some(tones.side),
-                            ..Ink::default()
-                        },
-                    );
+            let hint = if self.focused {
+                if c.look.ascii {
+                    "active - F6 back"
+                } else {
+                    "active · F6 back"
                 }
+            } else {
+                "F6 focus"
+            };
+            let hx = x + w - text::len(hint) as i32 - 2;
+            if hx > x + 14 {
+                c.put(
+                    hx,
+                    header_y,
+                    hint,
+                    if self.focused {
+                        tones.accent_text
+                    } else {
+                        tones.muted
+                    },
+                    Ink {
+                        bold: self.focused,
+                        reverse: plain && self.focused,
+                        bg: Some(head_bg),
+                        ..Ink::default()
+                    },
+                );
             }
+        }
+
+        // Distinct left border bar down the full terminal height so it stands apart from the editor.
+        for row in (y + 1)..(y + h) {
+            let row_bg = if row == header_y && h >= 2 {
+                head_bg
+            } else {
+                term_bg
+            };
+            c.put(
+                x,
+                row,
+                left_ch,
+                border_col,
+                Ink {
+                    bg: Some(row_bg),
+                    ..Ink::default()
+                },
+            );
         }
 
         let body_y = if h >= 2 { y + 2 } else { y + 1 };
@@ -199,7 +284,7 @@ impl PtyState {
                     &clipped,
                     tones.muted,
                     Ink {
-                        bg: Some(tones.side),
+                        bg: Some(term_bg),
                         ..Ink::default()
                     },
                 );
@@ -209,8 +294,10 @@ impl PtyState {
 
         let screen = self.parser.screen();
         let (srows, scols) = screen.size();
+        let (cur_row, cur_col) = screen.cursor_position();
+        let draw_cursor = !screen.hide_cursor();
         let draw_rows = body_h.min(i32::from(srows.get()));
-        let draw_cols = (w - 2).max(0).min(i32::from(scols.get()));
+        let draw_cols = (w - 3).max(0).min(i32::from(scols.get()));
         let mut single = [0u8; 4];
 
         for row in 0..draw_rows {
@@ -228,17 +315,27 @@ impl PtyState {
                 } else {
                     ' '
                 };
-                let fg = vt_color_to_rgb(cell.fgcolor(), &tones, tones.text2);
-                let bg = vt_color_to_rgb(cell.bgcolor(), &tones, tones.side);
+                let is_cur = draw_cursor && row as u16 == cur_row && col as u16 == cur_col;
+                let mut fg = vt_color_to_rgb(cell.fgcolor(), &tones, tones.text);
+                let mut bg = vt_color_to_rgb(cell.bgcolor(), &tones, term_bg);
+                let mut reverse = cell.inverse();
+                if is_cur {
+                    if self.focused && !plain {
+                        fg = tones.canvas;
+                        bg = tones.accent_text;
+                    } else {
+                        reverse = !reverse;
+                    }
+                }
                 let ink = Ink {
                     bg: Some(bg),
-                    bold: cell.bold(),
+                    bold: cell.bold() || is_cur,
                     italic: cell.italic(),
                     underline: cell.underline(),
-                    reverse: cell.inverse(),
+                    reverse,
                 };
                 let s = safe_ch.encode_utf8(&mut single);
-                c.put(x + 1 + col, cy, s, fg, ink);
+                c.put(x + 2 + col, cy, s, fg, ink);
             }
         }
     }

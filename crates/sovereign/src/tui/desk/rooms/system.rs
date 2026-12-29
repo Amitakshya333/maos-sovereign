@@ -51,6 +51,25 @@ pub struct State {
     pub density_compact: bool,
     pub prefs_dir: Option<String>,
     pub detail_scroll: i32,
+    pub now_unix: i64,
+    pub offset_secs: i32,
+}
+
+impl State {
+    pub fn refresh_clock(&mut self) {
+        let now = now_unix_secs();
+        self.now_unix = now;
+        self.offset_secs = local_offset_secs(now);
+    }
+}
+
+fn estimate_doc_height(text_s: &str, width: i32, min_h: i32) -> i32 {
+    let w = width.max(1) as usize;
+    let mut lines = 0i32;
+    for raw in text_s.split('\n') {
+        lines += text::len(raw).div_ceil(w).max(1) as i32;
+    }
+    (lines * 2 + 16).max(min_h).min(4000)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +196,7 @@ fn setting_override<'a>(s: &'a DeskState, key: &str) -> Option<&'a str> {
 }
 
 pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
+    s.system.refresh_clock();
     if !s.system.audit_checked {
         vec![msg::Fx::System(Fx::VerifyAndFetchAudit)]
     } else {
@@ -184,7 +204,8 @@ pub fn enter(s: &mut DeskState) -> Vec<msg::Fx> {
     }
 }
 
-pub fn poll(_s: &mut DeskState) -> Vec<msg::Fx> {
+pub fn poll(s: &mut DeskState) -> Vec<msg::Fx> {
+    s.system.refresh_clock();
     Vec::new()
 }
 
@@ -434,6 +455,7 @@ pub fn submit(_s: &mut DeskState, _text: String) -> Vec<msg::Fx> {
 }
 
 pub fn apply(s: &mut DeskState, m: Msg) -> Vec<msg::Fx> {
+    s.system.refresh_clock();
     match m {
         Msg::Audit { report, events } => {
             s.system.audit_checked = true;
@@ -696,9 +718,9 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             let frac = (used as f64 / total as f64).clamp(0.0, 1.0);
             let used_w = ((frac * half as f64) + 0.5).floor() as i32;
             if pane::plain(c) {
-                kit::meter(c, x, y, half, frac, tones.accent, tones.raised);
+                kit::meter(c, x, y, half, frac, tones.bubble, tones.raised);
             } else {
-                c.fill(x, y, used_w, 1, tones.accent);
+                c.fill(x, y, used_w, 1, tones.bubble);
             }
             if let Some(ref model) = s.data.status.model_resident {
                 if used_w > 4 && !pane::plain(c) {
@@ -708,7 +730,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                         &text::cut(model, (used_w - 2) as usize),
                         tones.bubble_ink,
                         Ink {
-                            bg: Some(tones.accent),
+                            bg: Some(tones.bubble),
                             ..Ink::default()
                         },
                     );
@@ -723,7 +745,7 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
 
     // Activity heatmap from trailing events.
     if y + 4 < h - 2 {
-        let now_unix = now_unix_secs();
+        let now_unix = s.system.now_unix;
         let oldest_hours = s
             .system
             .audit_events
@@ -772,12 +794,31 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
         }
 
         if y < h - 3 {
-            c.put(x + 11, y, "24 h ago", tones.faint, Ink::default());
-            c.put(x + 9 + 23 * sz, y, "now", tones.faint, Ink::default());
+            c.put(x + 11, y, "24 h ago", tones.muted, Ink::default());
+            c.put(x + 9 + 23 * sz, y, "now", tones.muted, Ink::default());
             y += 1;
         }
 
-        // Audit chain on right half.
+        let (status_s, status_col) = match s.system.audit_report.as_ref() {
+            Some(rep) => match rep.status {
+                AuditVerifyStatus::Verified if rep.ok => {
+                    (format!("intact, {} records", rep.checked_events), tones.ok)
+                }
+                AuditVerifyStatus::Tampered => (
+                    format!("broken: {}", rep.error.as_deref().unwrap_or("tampered")),
+                    tones.bad,
+                ),
+                AuditVerifyStatus::KeyMissing => (
+                    "cannot be checked, the key is missing".to_owned(),
+                    tones.warn,
+                ),
+                AuditVerifyStatus::IoError => ("cannot be read".to_owned(), tones.warn),
+                _ => ("cannot be checked".to_owned(), tones.warn),
+            },
+            None => ("not checked yet".to_owned(), tones.muted),
+        };
+
+        // Audit chain on right half (or compact single-line status when narrow).
         if half < w {
             let ax = x + half + 6;
             let aw = (w - half - 6).max(10);
@@ -792,24 +833,6 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                     ..Ink::default()
                 },
             );
-            let (status_s, status_col) = match s.system.audit_report.as_ref() {
-                Some(rep) => match rep.status {
-                    AuditVerifyStatus::Verified if rep.ok => {
-                        (format!("intact, {} records", rep.checked_events), tones.ok)
-                    }
-                    AuditVerifyStatus::Tampered => (
-                        format!("broken: {}", rep.error.as_deref().unwrap_or("tampered")),
-                        tones.bad,
-                    ),
-                    AuditVerifyStatus::KeyMissing => (
-                        "cannot be checked, the key is missing".to_owned(),
-                        tones.warn,
-                    ),
-                    AuditVerifyStatus::IoError => ("cannot be read".to_owned(), tones.warn),
-                    _ => ("cannot be checked".to_owned(), tones.warn),
-                },
-                None => ("not checked yet".to_owned(), tones.muted),
-            };
             c.put(
                 ax + 13,
                 z,
@@ -824,24 +847,34 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
                 }
                 let sent = kind_to_sentence(&audit_event_kind(ev));
                 let hash8: String = ev.hash.chars().take(8).collect();
+                let seq_s = ev.seq.to_string();
+                let seq_w = text::len(&seq_s) as i32;
+                let seq_x = (ax + aw - seq_w).max(ax + 14);
+                let hash_x = (seq_x - 10).max(ax + 3);
+                let sent_w = (hash_x - (ax + 4)).max(1) as usize;
                 c.put(ax, z, "◆", tones.accent_text, Ink::default());
                 c.put(
                     ax + 3,
                     z,
-                    &text::cut(&sent, (aw - 18).max(1) as usize),
+                    &text::cut(&sent, sent_w),
                     tones.text2,
                     Ink::default(),
                 );
-                c.put(ax + aw - 14, z, &hash8, tones.muted, Ink::default());
-                c.put(
-                    ax + aw - 5,
-                    z,
-                    &ev.seq.to_string(),
-                    tones.muted,
-                    Ink::default(),
-                );
+                c.put(hash_x, z, &hash8, tones.muted, Ink::default());
+                c.put(seq_x, z, &seq_s, tones.muted, Ink::default());
                 z += 1;
             }
+        } else if y + 1 < h - 2 {
+            y += 1;
+            let compact = format!("Audit chain: {status_s}");
+            c.put(
+                x,
+                y,
+                &text::cut(&compact, w.max(1) as usize),
+                status_col,
+                Ink::default(),
+            );
+            y += 1;
         }
     }
 
@@ -901,7 +934,7 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
     );
     pane::frame(c, lw);
     kit::tabs(c, 3, 2, tab_items, 1, tones.accent);
-    let mut y = 5;
+    let y = 5;
     if s.data.models.is_empty() {
         c.put(3, y, "No models configured.", tones.muted, Ink::default());
         if lw < w {
@@ -919,13 +952,25 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
         chrome::hints(c, &[("ctrl r", "refresh"), ("ctrl k", "anything")]);
         return;
     }
+    let row_h = if s.system.density_compact { 2 } else { 3 };
+    let list_top = y;
+    let list_bot = h - 2;
+    let view_h = (list_bot - list_top).max(1);
+    let total_h = s.data.models.len() as i32 * row_h;
+    let sel_y = s.system.model_selected as i32 * row_h;
+    let scroll = if sel_y + 2 > view_h {
+        (sel_y + 2 - view_h).max(0)
+    } else {
+        0
+    };
     for (i, m) in s.data.models.iter().enumerate() {
-        if y + 2 >= h - 2 {
-            break;
+        let ry = list_top + i as i32 * row_h - scroll;
+        if ry < list_top || ry + 1 >= list_bot {
+            continue;
         }
         let on = i == s.system.model_selected;
         if on {
-            kit::row_bg(c, 1, y, lw - 2, 2, tones.raised);
+            kit::row_bg(c, 1, ry, lw - 2, 2, tones.raised);
         }
         let bg = if on {
             tones.raised
@@ -940,7 +985,7 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
             .unwrap_or_else(|| "-".to_owned());
         c.put(
             4,
-            y,
+            ry,
             &text::cut(&m.id, (lw - 16).max(1) as usize),
             if on { tones.text } else { tones.text2 },
             Ink {
@@ -951,7 +996,7 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
         );
         c.put(
             lw - 3 - text::len(&size) as i32,
-            y,
+            ry,
             &size,
             tones.muted,
             Ink {
@@ -970,7 +1015,7 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
         };
         c.put(
             4,
-            y + 1,
+            ry + 1,
             &text::cut(&sub, (lw - 8).max(1) as usize),
             scol,
             Ink {
@@ -978,8 +1023,12 @@ fn draw_models(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, msg:
                 ..Ink::default()
             },
         );
-        c.hit(0, y, lw, 2, msg::Act::System(Act::SelectModel(i)));
-        y += if s.system.density_compact { 2 } else { 3 };
+        c.hit(0, ry, lw, 2, msg::Act::System(Act::SelectModel(i)));
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
     if lw < w {
         if let Some(m) = s.data.models.get(s.system.model_selected) {
@@ -1029,7 +1078,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
     );
     pane::frame(c, lw);
     kit::tabs(c, 3, 2, tab_items, 2, tones.accent);
-    let offset = local_offset_secs(now_unix_secs());
+    let offset = s.system.offset_secs;
 
     let mut y = 5;
     if s.system.activity_filter_active || !s.system.activity_filter.is_empty() {
@@ -1073,13 +1122,25 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         );
         return;
     }
+    let row_h = if s.system.density_compact { 2 } else { 3 };
+    let list_top = y;
+    let list_bot = h - 2;
+    let view_h = (list_bot - list_top).max(1);
+    let total_h = list.len() as i32 * row_h;
+    let sel_y = s.system.activity_selected as i32 * row_h;
+    let scroll = if sel_y + 2 > view_h {
+        (sel_y + 2 - view_h).max(0)
+    } else {
+        0
+    };
     for (i, ev) in list.iter().enumerate() {
-        if y + 2 >= h - 2 {
-            break;
+        let ry = list_top + i as i32 * row_h - scroll;
+        if ry < list_top || ry + 1 >= list_bot {
+            continue;
         }
         let on = i == s.system.activity_selected;
         if on {
-            kit::row_bg(c, 1, y, lw - 2, 2, tones.raised);
+            kit::row_bg(c, 1, ry, lw - 2, 2, tones.raised);
         }
         let bg = if on {
             tones.raised
@@ -1092,7 +1153,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         let tm = clock_with_offset(&ev.ts, offset);
         c.put(
             4,
-            y,
+            ry,
             &text::cut(&sent, (lw - 12).max(1) as usize),
             if on { tones.text } else { tones.text2 },
             Ink {
@@ -1103,7 +1164,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         );
         c.put(
             lw - 3 - text::len(&tm) as i32,
-            y,
+            ry,
             &tm,
             tones.muted,
             Ink {
@@ -1115,7 +1176,7 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         let meta = format!("#{} · {hash8}", ev.seq);
         c.put(
             4,
-            y + 1,
+            ry + 1,
             &meta,
             tones.muted,
             Ink {
@@ -1123,8 +1184,12 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
                 ..Ink::default()
             },
         );
-        c.hit(0, y, lw, 2, msg::Act::System(Act::SelectActivity(i)));
-        y += if s.system.density_compact { 2 } else { 3 };
+        c.hit(0, ry, lw, 2, msg::Act::System(Act::SelectActivity(i)));
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
 
     if lw < w {
@@ -1134,16 +1199,17 @@ fn draw_activity(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
             let dw = (w - lw - 8).max(8);
             let dh = (h - 7).max(1);
             pane::title(c, dx, dw, "Record");
+            let page_h = estimate_doc_height(&detail, dw, dh + 20);
             let mut page =
-                Canvas::<msg::Act>::new(dw, 200.max(dh + 20), tones.canvas, tones, c.look);
+                Canvas::<msg::Act>::new(dw, page_h, tones.canvas, tones, c.look);
             let end = text::doc(&mut page, 0, 0, dw, &detail, f64::INFINITY);
-            c.blit(
-                &page,
-                s.system.detail_scroll.clamp(0, (end - dh).max(0)),
-                dx,
-                5,
-                dh.min(end.max(1)),
-            );
+            let sy = s.system.detail_scroll.clamp(0, (end - dh).max(0));
+            c.blit(&page, sy, dx, 5, dh.min(end.max(1)));
+            if end > dh {
+                kit::scrollbar(c, (dx + dw).min(c.w - 1), 5, dh, end, sy, |_| {
+                    msg::Act::Nothing
+                });
+            }
         }
     }
     chrome::hints(
@@ -1271,6 +1337,7 @@ fn draw_settings(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
 }
 
 pub async fn run(fx: Fx, ctx: Ctx) {
+    let _permit = ctx.gate.clone().acquire_owned().await.ok();
     match fx {
         Fx::VerifyAndFetchAudit => {
             let report = ctx.client.verify_audit().await.map_err(|e| e.message);

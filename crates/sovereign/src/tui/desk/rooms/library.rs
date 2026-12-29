@@ -1145,6 +1145,26 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     }
 }
 
+fn compute_list_scroll(sel_span: Option<(i32, i32)>, view_h: i32) -> i32 {
+    let Some((sy, sh)) = sel_span else {
+        return 0;
+    };
+    if sy + sh > view_h {
+        (sy + sh - view_h).max(0)
+    } else {
+        0
+    }
+}
+
+fn estimate_doc_height(text_s: &str, width: i32, min_h: i32) -> i32 {
+    let w = width.max(1) as usize;
+    let mut lines = 0i32;
+    for raw in text_s.split('\n') {
+        lines += text::len(raw).div_ceil(w).max(1) as i32;
+    }
+    (lines * 2 + 16).max(min_h).min(4000)
+}
+
 fn draw_vault_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg: Rgb) {
     let tones = c.tones;
     let mut y = 5;
@@ -1226,13 +1246,20 @@ fn draw_vault_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
     }
 
     let needle = s.library.filter_text.trim().to_ascii_lowercase();
+    let list_top = y;
+    let list_bot = h - 2;
+    let view_h = (list_bot - list_top).max(1);
+    enum VaultRow<'a> {
+        Section(&'a str, usize),
+        Item(usize, &'a VaultItem),
+    }
+    let mut rows: Vec<(i32, VaultRow<'_>)> = Vec::new();
+    let mut vy = 0i32;
     let mut flat_idx = 0usize;
+    let mut sel_span: Option<(i32, i32)> = None;
     for group in &s.library.vault_groups {
-        if y >= h - 2 {
-            break;
-        }
-        pane::section(c, 3, y, lw - 6, &group.header, Some(group.items.len()));
-        y += 2;
+        rows.push((vy, VaultRow::Section(&group.header, group.items.len())));
+        vy += 2;
         for item in &group.items {
             if !needle.is_empty()
                 && !item.title.to_ascii_lowercase().contains(&needle)
@@ -1240,70 +1267,94 @@ fn draw_vault_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
             {
                 continue;
             }
-            if y + 2 >= h - 2 {
-                break;
+            if flat_idx == s.library.vault_selected {
+                sel_span = Some((vy, 2));
             }
-            let on = flat_idx == s.library.vault_selected;
-            if on {
-                kit::row_bg(c, 1, y - 1, lw - 2, 4, tones.raised);
+            rows.push((vy, VaultRow::Item(flat_idx, item)));
+            flat_idx += 1;
+            vy += 3;
+        }
+        vy += 1;
+    }
+    let total_h = vy;
+    let scroll = compute_list_scroll(sel_span, view_h);
+    for (rvy, row) in rows {
+        let sy = list_top + rvy - scroll;
+        if sy < list_top || sy >= list_bot {
+            continue;
+        }
+        match row {
+            VaultRow::Section(header, count) => {
+                pane::section(c, 3, sy, lw - 6, header, Some(count));
             }
-            let right = item
-                .date
-                .as_deref()
-                .map(format_date_short)
-                .unwrap_or_default();
-            let rw = text::len(&right) as i32;
-            c.put(
-                4,
-                y,
-                &text::cut(&item.title, (lw - 8 - rw).max(1) as usize),
-                if on { tones.text } else { tones.text2 },
-                Ink {
-                    bold: on,
-                    bg: Some(if on { tones.raised } else { bg }),
-                    ..Ink::default()
-                },
-            );
-            if !right.is_empty() {
+            VaultRow::Item(idx, item) => {
+                if sy + 1 >= list_bot {
+                    continue;
+                }
+                let on = idx == s.library.vault_selected;
+                if on {
+                    kit::row_bg(c, 1, sy, lw - 2, 2, tones.raised);
+                }
+                let right = item
+                    .date
+                    .as_deref()
+                    .map(format_date_short)
+                    .unwrap_or_default();
+                let rw = text::len(&right) as i32;
                 c.put(
-                    lw - 3 - rw,
-                    y,
-                    &right,
-                    tones.muted,
+                    4,
+                    sy,
+                    &text::cut(&item.title, (lw - 8 - rw).max(1) as usize),
+                    if on { tones.text } else { tones.text2 },
+                    Ink {
+                        bold: on,
+                        bg: Some(if on { tones.raised } else { bg }),
+                        ..Ink::default()
+                    },
+                );
+                if !right.is_empty() {
+                    c.put(
+                        lw - 3 - rw,
+                        sy,
+                        &right,
+                        tones.muted,
+                        Ink {
+                            bg: Some(if on { tones.raised } else { bg }),
+                            ..Ink::default()
+                        },
+                    );
+                }
+                let (sub, scol) = if item.anomaly_count > 0 {
+                    (format!("{} items to check", item.anomaly_count), tones.warn)
+                } else {
+                    (
+                        item.tags
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        tones.muted,
+                    )
+                };
+                c.put(
+                    4,
+                    sy + 1,
+                    &text::cut(&sub, (lw - 8).max(1) as usize),
+                    scol,
                     Ink {
                         bg: Some(if on { tones.raised } else { bg }),
                         ..Ink::default()
                     },
                 );
+                c.hit(0, sy, lw, 2, msg::Act::Library(Act::SelectRow(idx)));
             }
-            let (sub, scol) = if item.anomaly_count > 0 {
-                (format!("{} items to check", item.anomaly_count), tones.warn)
-            } else {
-                (
-                    item.tags
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                    tones.muted,
-                )
-            };
-            c.put(
-                4,
-                y + 1,
-                &text::cut(&sub, (lw - 8).max(1) as usize),
-                scol,
-                Ink {
-                    bg: Some(if on { tones.raised } else { bg }),
-                    ..Ink::default()
-                },
-            );
-            c.hit(0, y, lw, 2, msg::Act::Library(Act::SelectRow(flat_idx)));
-            flat_idx += 1;
-            y += 3;
         }
-        y += 1;
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
 }
 
@@ -1325,10 +1376,16 @@ fn draw_vault_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w:
         return;
     };
     let clean_body = sanitize_multiline_text(strip_frontmatter(&note.content_md));
-    let mut page = Canvas::<msg::Act>::new(w, 200.max(h + 40), c.tones.canvas, c.tones, c.look);
+    let page_h = estimate_doc_height(&clean_body, w, h + 40);
+    let mut page = Canvas::<msg::Act>::new(w, page_h, c.tones.canvas, c.tones, c.look);
     let end = text::doc(&mut page, 0, 0, w, &clean_body, f64::INFINITY);
     let sy = s.library.detail_scroll.clamp(0, (end - h).max(0));
     c.blit(&page, sy, x, y, h.min(end.max(1)));
+    if end > h {
+        kit::scrollbar(c, (x + w).min(c.w - 1), y, h, end, sy, |_| {
+            msg::Act::Nothing
+        });
+    }
 }
 
 fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h: i32) {
@@ -1365,6 +1422,19 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
             rw - 6,
             1,
             msg::Act::Library(Act::OpenNote(bl.source_path.clone())),
+        );
+        ry += 1;
+    }
+    if s.library.vault_backlinks.len() > 4 {
+        c.put(
+            rx + 3,
+            ry,
+            &format!("+{} more", s.library.vault_backlinks.len() - 4),
+            tones.muted,
+            Ink {
+                bg: Some(tones.side),
+                ..Ink::default()
+            },
         );
         ry += 1;
     }
@@ -1418,6 +1488,19 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
         }
         ry += 1;
     }
+    if note.links.len() > 6 {
+        c.put(
+            rx + 3,
+            ry,
+            &format!("+{} more", note.links.len() - 6),
+            tones.muted,
+            Ink {
+                bg: Some(tones.side),
+                ..Ink::default()
+            },
+        );
+        ry += 1;
+    }
     ry += 1;
     pane::section(c, rx + 3, ry, rw - 6, "Tags", None);
     ry += 1;
@@ -1428,7 +1511,21 @@ fn draw_vault_right(c: &mut Canvas<msg::Act>, s: &DeskState, rx: i32, rw: i32, h
         .map(|t| (sanitize_terminal_text(t), msg::Act::Nothing))
         .collect();
     kit::chips(c, rx + 3, ry, rx + rw - 2, &tag_chips);
-    ry += 2;
+    ry += 1;
+    if note.tags.len() > 5 {
+        c.put(
+            rx + 3,
+            ry,
+            &format!("+{} more", note.tags.len() - 5),
+            tones.muted,
+            Ink {
+                bg: Some(tones.side),
+                ..Ink::default()
+            },
+        );
+        ry += 1;
+    }
+    ry += 1;
     pane::section(c, rx + 3, ry, rw - 6, "Who can see this", None);
     ry += 1;
     c.put(
@@ -1506,6 +1603,7 @@ fn draw_vault_graph(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: 
                 ..Ink::default()
             },
         );
+        c.hit(nx, ny, 1, 1, msg::Act::Library(Act::OpenNote(node.id.clone())));
         if label_set.contains(&i) {
             let lbl = text::cut(&node.label, 20);
             let lw = text::len(&lbl) as i32;
@@ -1524,6 +1622,7 @@ fn draw_vault_graph(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: 
                         ..Ink::default()
                     },
                 );
+                c.hit(lx, ny, lw, 1, msg::Act::Library(Act::OpenNote(node.id.clone())));
                 placed.push((lx, ny, lw));
             }
         }
@@ -1540,7 +1639,7 @@ fn draw_vault_graph(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w: 
 
 fn draw_files_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg: Rgb) {
     let tones = c.tones;
-    let mut y = 5;
+    let y = 5;
     if s.data.files.is_empty() {
         c.put(
             3,
@@ -1554,6 +1653,16 @@ fn draw_files_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
         );
         return;
     }
+    let list_top = y;
+    let list_bot = h - 2;
+    let view_h = (list_bot - list_top).max(1);
+    enum FileListRow<'a> {
+        Section(&'a str, usize),
+        File(usize, &'a super::super::rows::FileRow),
+    }
+    let mut rows: Vec<(i32, FileListRow<'_>)> = Vec::new();
+    let mut vy = 0i32;
+    let mut sel_span: Option<(i32, i32)> = None;
     for (group_name, want_produced) in [("Made here", true), ("Read here", false)] {
         let group: Vec<(usize, &_)> = s
             .data
@@ -1562,44 +1671,65 @@ fn draw_files_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg:
             .enumerate()
             .filter(|(_, f)| (f.role == "produced") == want_produced)
             .collect();
-        if group.is_empty() || y >= h - 2 {
+        if group.is_empty() {
             continue;
         }
-        pane::section(c, 3, y, lw - 6, group_name, Some(group.len()));
-        y += 2;
+        rows.push((vy, FileListRow::Section(group_name, group.len())));
+        vy += 2;
         for (idx, file) in group {
-            if y >= h - 2 {
-                break;
+            if idx == s.library.files_selected {
+                sel_span = Some((vy, 1));
             }
-            let on = idx == s.library.files_selected;
-            if on {
-                kit::row_bg(c, 1, y, lw - 2, 1, tones.raised);
-            }
-            let rw = text::len(&file.kind) as i32;
-            c.put(
-                4,
-                y,
-                &text::cut(&file.name, (lw - 8 - rw).max(1) as usize),
-                if on { tones.text } else { tones.text2 },
-                Ink {
-                    bold: on,
-                    bg: Some(if on { tones.raised } else { bg }),
-                    ..Ink::default()
-                },
-            );
-            c.put(
-                lw - 3 - rw,
-                y,
-                &file.kind,
-                tones.muted,
-                Ink {
-                    bg: Some(if on { tones.raised } else { bg }),
-                    ..Ink::default()
-                },
-            );
-            c.hit(0, y, lw, 1, msg::Act::Library(Act::SelectRow(idx)));
-            y += 2;
+            rows.push((vy, FileListRow::File(idx, file)));
+            vy += 2;
         }
+    }
+    let total_h = vy;
+    let scroll = compute_list_scroll(sel_span, view_h);
+    for (rvy, row) in rows {
+        let sy = list_top + rvy - scroll;
+        if sy < list_top || sy >= list_bot {
+            continue;
+        }
+        match row {
+            FileListRow::Section(group_name, count) => {
+                pane::section(c, 3, sy, lw - 6, group_name, Some(count));
+            }
+            FileListRow::File(idx, file) => {
+                let on = idx == s.library.files_selected;
+                if on {
+                    kit::row_bg(c, 1, sy, lw - 2, 1, tones.raised);
+                }
+                let rw = text::len(&file.kind) as i32;
+                c.put(
+                    4,
+                    sy,
+                    &text::cut(&file.name, (lw - 8 - rw).max(1) as usize),
+                    if on { tones.text } else { tones.text2 },
+                    Ink {
+                        bold: on,
+                        bg: Some(if on { tones.raised } else { bg }),
+                        ..Ink::default()
+                    },
+                );
+                c.put(
+                    lw - 3 - rw,
+                    sy,
+                    &file.kind,
+                    tones.muted,
+                    Ink {
+                        bg: Some(if on { tones.raised } else { bg }),
+                        ..Ink::default()
+                    },
+                );
+                c.hit(0, sy, lw, 1, msg::Act::Library(Act::SelectRow(idx)));
+            }
+        }
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
 }
 
@@ -1663,10 +1793,17 @@ fn draw_files_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w:
         if file.artifact_id.as_deref() == Some(aid.as_str()) {
             let max_h = (h - (row - y)).max(0);
             if max_h > 0 {
+                let page_h = estimate_doc_height(preview, w, max_h + 20);
                 let mut page =
-                    Canvas::<msg::Act>::new(w, 200.max(max_h + 20), tones.canvas, tones, c.look);
+                    Canvas::<msg::Act>::new(w, page_h, tones.canvas, tones, c.look);
                 let end = text::doc(&mut page, 0, 0, w, preview, f64::INFINITY);
-                c.blit(&page, 0, x, row, max_h.min(end.max(1)));
+                let sy = s.library.detail_scroll.clamp(0, (end - max_h).max(0));
+                c.blit(&page, sy, x, row, max_h.min(end.max(1)));
+                if end > max_h {
+                    kit::scrollbar(c, (x + w).min(c.w - 1), row, max_h, end, sy, |_| {
+                        msg::Act::Nothing
+                    });
+                }
                 if truncated && row + max_h - 1 < c.h - 1 {
                     c.put(
                         x,
@@ -1683,7 +1820,7 @@ fn draw_files_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w:
 
 fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg: Rgb) {
     let tones = c.tones;
-    let mut y = 5;
+    let y = 5;
     if !s.library.evidence_searched {
         let _ = text::para(
             c,
@@ -1710,13 +1847,21 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
         );
         return;
     }
+    let list_top = y;
+    let list_bot = h - 2;
+    let view_h = (list_bot - list_top).max(1);
+    let total_h = s.library.evidence_hits.len() as i32 * 3;
+    let sel_span = (!s.library.evidence_hits.is_empty())
+        .then_some((s.library.evidence_selected as i32 * 3, 2));
+    let scroll = compute_list_scroll(sel_span, view_h);
     for (idx, hit) in s.library.evidence_hits.iter().enumerate() {
-        if y + 2 >= h - 2 {
-            break;
+        let sy = list_top + idx as i32 * 3 - scroll;
+        if sy < list_top || sy + 1 >= list_bot {
+            continue;
         }
         let on = idx == s.library.evidence_selected;
         if on {
-            kit::row_bg(c, 1, y, lw - 2, 2, tones.raised);
+            kit::row_bg(c, 1, sy, lw - 2, 2, tones.raised);
         }
         let name = sanitize_terminal_text(
             Path::new(&hit.source_path)
@@ -1728,7 +1873,7 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
         let pw = text::len(&page_lbl) as i32;
         c.put(
             4,
-            y,
+            sy,
             &text::cut(&name, (lw - 8 - pw).max(1) as usize),
             if on { tones.text } else { tones.text2 },
             Ink {
@@ -1740,7 +1885,7 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
         if !page_lbl.is_empty() {
             c.put(
                 lw - 3 - pw,
-                y,
+                sy,
                 &page_lbl,
                 tones.muted,
                 Ink {
@@ -1757,7 +1902,7 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
         };
         c.put(
             4,
-            y + 1,
+            sy + 1,
             &text::cut(&sub, (lw - 8).max(1) as usize),
             col,
             Ink {
@@ -1765,8 +1910,12 @@ fn draw_evidence_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, 
                 ..Ink::default()
             },
         );
-        c.hit(0, y, lw, 2, msg::Act::Library(Act::SelectRow(idx)));
-        y += 3;
+        c.hit(0, sy, lw, 2, msg::Act::Library(Act::SelectRow(idx)));
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
 }
 
@@ -1810,16 +1959,17 @@ fn draw_evidence_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32,
     row += 1;
     let max_h = (h - (row - y)).max(0);
     if max_h > 0 {
-        let mut page = Canvas::<msg::Act>::new(w, 200.max(max_h + 20), tones.canvas, tones, c.look);
-        let end = text::doc(
-            &mut page,
-            0,
-            0,
-            w,
-            &sanitize_multiline_text(&hit.text),
-            f64::INFINITY,
-        );
-        c.blit(&page, 0, x, row, max_h.min(end.max(1)));
+        let clean = sanitize_multiline_text(&hit.text);
+        let page_h = estimate_doc_height(&clean, w, max_h + 20);
+        let mut page = Canvas::<msg::Act>::new(w, page_h, tones.canvas, tones, c.look);
+        let end = text::doc(&mut page, 0, 0, w, &clean, f64::INFINITY);
+        let sy = s.library.detail_scroll.clamp(0, (end - max_h).max(0));
+        c.blit(&page, sy, x, row, max_h.min(end.max(1)));
+        if end > max_h {
+            kit::scrollbar(c, (x + w).min(c.w - 1), row, max_h, end, sy, |_| {
+                msg::Act::Nothing
+            });
+        }
     }
 }
 
@@ -1851,67 +2001,102 @@ fn draw_memory_list(c: &mut Canvas<msg::Act>, s: &DeskState, lw: i32, h: i32, bg
         .map(|id| s.data.mate_name(id))
         .unwrap_or_else(|| "Coworker".to_owned());
     let coworker_header = format!("{cw_name} remembers");
+    let list_top = y;
+    let list_bot = h - 2;
+    let view_h = (list_bot - list_top).max(1);
+    enum MemRow<'a> {
+        Section(&'a str, usize),
+        Empty,
+        Entry(usize, &'a MemoryEntry),
+    }
+    let mut rows: Vec<(i32, MemRow<'_>)> = Vec::new();
+    let mut vy = 0i32;
     let mut flat_idx = 0usize;
+    let mut sel_span: Option<(i32, i32)> = None;
     for (header, entries) in [
         ("About you", &s.library.about_me),
         (coworker_header.as_str(), &s.library.coworker_memory),
     ] {
-        if y >= h - 2 {
-            break;
-        }
-        pane::section(c, 3, y, lw - 6, header, Some(entries.len()));
-        y += 2;
+        rows.push((vy, MemRow::Section(header, entries.len())));
+        vy += 2;
         if entries.is_empty() {
-            c.put(
-                4,
-                y,
-                "Nothing saved here yet.",
-                tones.muted,
-                Ink {
-                    bg: Some(bg),
-                    ..Ink::default()
-                },
-            );
-            y += 2;
+            rows.push((vy, MemRow::Empty));
+            vy += 2;
             continue;
         }
         for entry in entries {
-            if y + 2 >= h - 2 {
-                break;
+            if flat_idx == s.library.memory_selected {
+                sel_span = Some((vy, 2));
             }
-            let on = flat_idx == s.library.memory_selected;
-            if on {
-                kit::row_bg(c, 1, y, lw - 2, 2, tones.raised);
-            }
-            c.put(
-                4,
-                y,
-                &text::cut(&entry.value, (lw - 8).max(1) as usize),
-                if on { tones.text } else { tones.text2 },
-                Ink {
-                    bold: on,
-                    bg: Some(if on { tones.raised } else { bg }),
-                    ..Ink::default()
-                },
-            );
-            let sub = match entry.expires_at.as_deref() {
-                Some(exp) => format!("{} · until {}", entry.kind, format_date_short(exp)),
-                None => entry.kind.clone(),
-            };
-            c.put(
-                4,
-                y + 1,
-                &text::cut(&sub, (lw - 8).max(1) as usize),
-                tones.muted,
-                Ink {
-                    bg: Some(if on { tones.raised } else { bg }),
-                    ..Ink::default()
-                },
-            );
-            c.hit(0, y, lw, 2, msg::Act::Library(Act::SelectRow(flat_idx)));
+            rows.push((vy, MemRow::Entry(flat_idx, entry)));
             flat_idx += 1;
-            y += 3;
+            vy += 3;
         }
+    }
+    let total_h = vy;
+    let scroll = compute_list_scroll(sel_span, view_h);
+    for (rvy, row) in rows {
+        let sy = list_top + rvy - scroll;
+        if sy < list_top || sy >= list_bot {
+            continue;
+        }
+        match row {
+            MemRow::Section(header, count) => {
+                pane::section(c, 3, sy, lw - 6, header, Some(count));
+            }
+            MemRow::Empty => {
+                c.put(
+                    4,
+                    sy,
+                    "Nothing saved here yet.",
+                    tones.muted,
+                    Ink {
+                        bg: Some(bg),
+                        ..Ink::default()
+                    },
+                );
+            }
+            MemRow::Entry(idx, entry) => {
+                if sy + 1 >= list_bot {
+                    continue;
+                }
+                let on = idx == s.library.memory_selected;
+                if on {
+                    kit::row_bg(c, 1, sy, lw - 2, 2, tones.raised);
+                }
+                c.put(
+                    4,
+                    sy,
+                    &text::cut(&entry.value, (lw - 8).max(1) as usize),
+                    if on { tones.text } else { tones.text2 },
+                    Ink {
+                        bold: on,
+                        bg: Some(if on { tones.raised } else { bg }),
+                        ..Ink::default()
+                    },
+                );
+                let sub = match entry.expires_at.as_deref() {
+                    Some(exp) => format!("{} · until {}", entry.kind, format_date_short(exp)),
+                    None => entry.kind.clone(),
+                };
+                c.put(
+                    4,
+                    sy + 1,
+                    &text::cut(&sub, (lw - 8).max(1) as usize),
+                    tones.muted,
+                    Ink {
+                        bg: Some(if on { tones.raised } else { bg }),
+                        ..Ink::default()
+                    },
+                );
+                c.hit(0, sy, lw, 2, msg::Act::Library(Act::SelectRow(idx)));
+            }
+        }
+    }
+    if total_h > view_h {
+        kit::scrollbar(c, (lw - 1).max(0), list_top, view_h, total_h, scroll, |_| {
+            msg::Act::Nothing
+        });
     }
 }
 
@@ -1980,6 +2165,7 @@ fn draw_memory_detail(c: &mut Canvas<msg::Act>, s: &DeskState, x: i32, y: i32, w
 }
 
 pub async fn run(fx: Fx, ctx: Ctx) {
+    let _permit = ctx.gate.clone().acquire_owned().await.ok();
     match fx {
         Fx::LoadVaultTree => {
             let res = ctx.client.get_vault_tree(None).await.map_err(|e| e.message);

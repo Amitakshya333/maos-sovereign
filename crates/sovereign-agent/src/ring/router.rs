@@ -6,7 +6,30 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-const PLANNER_MAX_ENUM: usize = 8;
+const PLANNER_MAX_ENUM: usize = 12;
+
+fn contains_word_phrase(lower: &str, phrase: &str) -> bool {
+    let mut off = 0usize;
+    while let Some(pos) = lower[off..].find(phrase) {
+        let abs = off + pos;
+        let end = abs + phrase.len();
+        let before_ok = abs == 0
+            || !lower[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let after_ok = end == lower.len()
+            || !lower[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            return true;
+        }
+        off = abs + phrase.len().max(1);
+    }
+    false
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -25,7 +48,7 @@ pub enum MetaControlAction {
 }
 
 /// Progressive domain tool group index (C3-N01) injected compactly into planner prompts
-/// without inflating `PLANNER_MAX_ENUM = 8`.
+/// without inflating `PLANNER_MAX_ENUM = 12`.
 pub fn domain_tool_group_index() -> &'static str {
     "Tool groups: files(search_files,list_dir,move_files,copy_files,rename_files,trash_files), email(email_search,email_read,email_draft,email_send), report(kb_search,company_search,series_query,facts_at,entity_history,brief_ask,compare_periods,telemetry_query,telemetry_record,extract_fields,make_docx,make_xlsx), meta(runs_list,daemon_status,run_cancel,run_resume,undo_last,memory_save,routine_create,check_back)."
 }
@@ -447,7 +470,7 @@ fn prioritized_family_tools(prompt: &str, families: &[&str]) -> Vec<&'static str
     ];
     for (tool, needles) in cue_tools {
         let in_family = families.iter().any(|f| family_tools(f).contains(&tool));
-        if in_family && needles.iter().any(|n| lower.contains(n)) {
+        if in_family && needles.iter().any(|n| contains_word_phrase(&lower, n)) {
             prioritized_tools.push(tool);
         }
     }
@@ -460,7 +483,7 @@ fn prioritized_family_tools(prompt: &str, families: &[&str]) -> Vec<&'static str
     ] {
         let in_family = families.iter().any(|f| family_tools(f).contains(&tool));
         if in_family
-            && needles.iter().any(|n| lower.contains(n))
+            && needles.iter().any(|n| contains_word_phrase(&lower, n))
             && !prioritized_tools.contains(&tool)
         {
             prioritized_tools.push(tool);
@@ -1336,5 +1359,15 @@ mod tests {
             ),
             Route::Recipe("file_find".to_owned())
         );
+    }
+
+    #[test]
+    fn word_boundary_cues_avoid_substring_false_positives() {
+        assert_eq!(super::PLANNER_MAX_ENUM, 12);
+        assert!(super::contains_word_phrase("send an email today", "email"));
+        assert!(!super::contains_word_phrase("check blackmail note", "email"));
+        assert!(!super::contains_word_phrase("compute totals", "put"));
+        assert!(!super::contains_word_phrase("assorted items", "sort"));
+        assert!(!super::contains_word_phrase("descend into logs", "send"));
     }
 }

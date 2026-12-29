@@ -524,3 +524,57 @@ fn looks_are_stable() {
     c.flush(&mut buf, area);
     println!("152x42 canvas + 6x 10x5 faces + flush: {:?}", t0.elapsed());
 }
+
+fn rel_lum(c: Rgb) -> f64 {
+    let ch = |v: u8| {
+        let s = v as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
+}
+
+fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
+    let (la, lb) = (rel_lum(a), rel_lum(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn primary_button_key_hint_has_aa_contrast() {
+    for theme in [ThemeId::Dark, ThemeId::Light, ThemeId::HighContrast] {
+        let tones = for_theme(theme);
+        let mut c = Canvas::<u32>::new(40, 3, tones.canvas, tones, true_look());
+        button(&mut c, 0, 0, "Allow", "ctrl y", 1, true);
+        let key_cell = c.cell(3 + len("Allow") as i32, 0).unwrap();
+        assert_eq!(key_cell.ch, 'c');
+        assert_eq!(key_cell.bg, tones.bubble);
+        let ratio = contrast_ratio(key_cell.fg, key_cell.bg);
+        assert!(
+            ratio >= 4.5,
+            "{theme:?} primary button key hint contrast {ratio:.2}:1 < 4.5:1"
+        );
+    }
+}
+
+#[test]
+fn scrollbar_thumb_uses_muted_not_faint() {
+    for theme in [ThemeId::Dark, ThemeId::Light] {
+        let tones = for_theme(theme);
+        let mut c = Canvas::<i32>::new(5, 10, tones.canvas, tones, true_look());
+        scrollbar(&mut c, 0, 0, 10, 40, 0, |r| r);
+        assert_eq!(
+            c.cell(0, 0).unwrap().fg,
+            tones.muted,
+            "{theme:?} scrollbar thumb should use tones.muted"
+        );
+        assert_eq!(
+            c.cell(0, 9).unwrap().fg,
+            tones.line,
+            "{theme:?} scrollbar track should use tones.line"
+        );
+    }
+}

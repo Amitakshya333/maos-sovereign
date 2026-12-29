@@ -7,7 +7,7 @@ use sovereign::tui::desk::canvas::Canvas;
 use sovereign::tui::desk::dive;
 use sovereign::tui::desk::face::FaceSet;
 use sovereign::tui::desk::input::{click, key, paste};
-use sovereign::tui::desk::msg::{Act, CoreFx, Decision, Fx, Key, Room};
+use sovereign::tui::desk::msg::{Act, CoreFx, Decision, Fx, Key, Msg, Room, Tone};
 use sovereign::tui::desk::rooms::inbox::{self, detail_doc, detail_lines, Contact, MailMessage};
 use sovereign::tui::desk::rows::{build_crew, InboxRow, Mate, RunRow};
 use sovereign::tui::desk::state::{Conn, DeskState};
@@ -850,6 +850,13 @@ fn queue_composer_revises_approval_in_same_thread() {
         Fx::Inbox(inbox::Fx::ReviseApproval { approval_id, thread_id, .. })
             if approval_id == "ap-rev" && thread_id.as_deref() == Some("th-42")
     )));
+    // C3-08: no optimistic ok toast before daemon answers decide_approval.
+    assert!(s.toast.is_none());
+    let _ = s.apply_msg(Msg::Inbox(inbox::Msg::ActionFinished {
+        toast: "Ring keeps the draft and works on your change.".to_owned(),
+        tone: Tone::Ok,
+        refresh: true,
+    }));
     assert!(s
         .toast
         .as_ref()
@@ -1120,4 +1127,176 @@ fn inbox_size_and_mode_grid() {
             }
         }
     }
+}
+
+#[test]
+fn slash_typo_leaves_approval_pending_without_revise_fx() {
+    let mut s = make_state();
+    s.data.raw_approvals = vec![email_req("ap-typo", "Draft", "Body", vec![], 0)];
+    s.data.raw_inbox = vec![InboxRow::from_json(&json!({
+        "item_id": "i-typo",
+        "tab": "needs_you",
+        "source": "run",
+        "thread_id": "th-7",
+        "title": "Send Draft",
+        "ref_json": { "approval_id": "ap-typo" }
+    }))
+    .unwrap()];
+    s.data.rebuild_asks();
+    let _ = render(&mut s, 152, 42);
+
+    let fx = inbox::submit(&mut s, "/sent".to_owned());
+    assert!(fx.is_empty(), "slash typo must emit zero ReviseApproval fx");
+    let toast = s.toast.as_ref().unwrap();
+    assert_eq!(toast.tone, Tone::Warn);
+    assert!(toast.text.contains("Unknown command /sent"));
+    assert!(toast.text.contains("card left unchanged"));
+    assert_eq!(s.data.asks.len(), 1);
+}
+
+#[test]
+fn send_command_is_exact_case_in_inbox_key() {
+    let long_body = (0..60)
+        .map(|i| format!("Line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut s = make_state();
+    s.data.raw_approvals = vec![email_req("ap-case", "Hi", &long_body, vec![], 0)];
+    s.data.rebuild_asks();
+    let c = render(&mut s, 120, 30);
+    s.last_canvas = Some(c);
+    s.now += 1.0;
+
+    // Uppercase "/SEND" is ignored by inbox::key and rejected by inbox::submit.
+    s.text = "/SEND".to_owned();
+    assert!(inbox::key(&mut s, &Key::Enter).is_none());
+    assert!(s.inbox.warned_send.is_none());
+    assert!(s.toast.is_none());
+    let fx = inbox::submit(&mut s, "/SEND".to_owned());
+    assert!(fx.is_empty());
+    assert!(s
+        .toast
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("Unknown command /SEND"));
+
+    // Exact lowercase "/send" behind !pasted && !completed enters the send gate.
+    s.toast = None;
+    s.text = "/send".to_owned();
+    let res = inbox::key(&mut s, &Key::Enter);
+    assert!(
+        res.is_some(),
+        "exact /send must enter inbox unread-email gate"
+    );
+    assert!(s.inbox.warned_send.is_some());
+    assert!(s.toast.as_ref().unwrap().text.contains("more lines"));
+}
+
+#[test]
+fn truncated_files_batch_gates_shown_card_on_notice() {
+    let ops: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "from": format!("Downloads/f{i}.pdf"),
+                "to": format!("Projects/Atlas/f{i}.pdf"),
+                "conflict": null
+            })
+        })
+        .collect();
+    let mut s = make_state();
+    s.data.raw_approvals = vec![ApprovalRequest {
+        id: "ap-files-trunc".to_owned(),
+        tool: "file_move".to_owned(),
+        risk: "medium".to_owned(),
+        args: json!({
+            "tier": "confirm",
+            "preview": {
+                "kind": "file_ops",
+                "counts": { "move": 205 },
+                "truncated": true,
+                "ops": ops
+            }
+        }),
+    }];
+    s.data.rebuild_asks();
+
+    let fdoc = detail_doc(&s.data.asks[0]);
+    assert!(fdoc.contains("The list is longer than this. 205 files in total."));
+    assert!(fdoc.contains("185 not shown."));
+
+    // At scroll 0 in a short viewport, the truncation notice is below the fold.
+    s.scroll = 0;
+    let _ = render(&mut s, 120, 26);
+    assert_eq!(
+        s.shown_card, None,
+        "shown_card must not arm before truncation notice is visible"
+    );
+
+    // Scrolled to bottom so the notice row and buttons are both drawn on screen.
+    s.scroll = 100;
+    let _ = render(&mut s, 120, 26);
+    assert_eq!(s.shown_card.as_deref(), Some("ap-files-trunc"));
+}
+
+#[test]
+fn dive_action_only_clears_matching_confirm_and_run_active_hydrates() {
+    let mut s = make_state();
+    s.now = 10.0;
+    let _ = dive::apply_event(
+        &mut s,
+        dive_confirm_event("dr-1", "ap-d1", "2023-11-14T22:13:35Z", "action"),
+        1_700_000_000,
+    );
+    assert!(s.dive.confirm.is_some());
+
+    // Action from a different run must leave the active confirm untouched.
+    let _ = dive::apply_event(
+        &mut s,
+        DiveStreamEvent {
+            seq: Some(2),
+            event: "dive_action".to_owned(),
+            data: json!({
+                "run_id": "dr-other",
+                "seq": 1,
+                "human_summary": "Other run step",
+                "outcome": "applied"
+            }),
+        },
+        1_700_000_000,
+    );
+    assert!(s.dive.confirm.is_some());
+
+    // Action from the matching run clears the confirm.
+    let _ = dive::apply_event(
+        &mut s,
+        DiveStreamEvent {
+            seq: Some(3),
+            event: "dive_action".to_owned(),
+            data: json!({
+                "run_id": "dr-1",
+                "seq": 2,
+                "human_summary": "Matching run step",
+                "outcome": "applied"
+            }),
+        },
+        1_700_000_000,
+    );
+    assert!(s.dive.confirm.is_none());
+
+    // run_active error triggers status fetch + stream reconnect when stream is stopped.
+    s.dive.stream_started = false;
+    let fx = dive::apply(
+        &mut s,
+        dive::Msg::RunCreateFailed(
+            "Dive is already working. Checking its status — once shown, press esc esc to stop."
+                .to_owned(),
+        ),
+    );
+    assert!(fx
+        .iter()
+        .any(|f| matches!(f, Fx::Dive(dive::Fx::FetchStatus))));
+    assert!(fx
+        .iter()
+        .any(|f| matches!(f, Fx::Dive(dive::Fx::StartStream { .. }))));
 }
