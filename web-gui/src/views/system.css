@@ -1,0 +1,464 @@
+/* G7 — System views (Audit, Models, Monitor, Artifacts, Evidence, Cockpit)
+   and TelemetryCharts. Token colours/typography only (check-gui-rules Rule 4).
+   Chart + topology rules moved here from layout.css (telemetry 1023-1293,
+   topology 1246-1293); layout.css originals are reported for G9 cleanup. */
+
+/* Compact mono label/value strip replacing .kpi-strip in the six system views. */
+.sys-kpi-strip {
+  display: flex;
+  flex-wrap: wrap;
+  margin-bottom: var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  font-family: var(--font-mono);
+}
+
+.sys-kpi {
+  display: flex;
+  flex: 1 1 170px;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-12) var(--space-16);
+}
+
+.sys-kpi + .sys-kpi {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.sys-kpi-label {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.sys-kpi-value {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-kpi-sub {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+/* Shared small-text and description helpers (replaces inline fontSize + .bot-desc). */
+.sys-note {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-desc {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.sys-mono-sm {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.sys-body {
+  font-size: var(--text-md);
+}
+
+.sys-card-title {
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+
+.sys-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  margin-bottom: var(--space-12);
+}
+
+.sys-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+  margin-bottom: var(--space-12);
+  padding: var(--space-12);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-card);
+  background: var(--surface-inset);
+}
+
+.sys-alert--error {
+  border-color: var(--danger);
+}
+
+.sys-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-16);
+  margin-bottom: var(--space-16);
+}
+
+.sys-cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: var(--space-16);
+  min-width: 0;
+}
+
+.sys-cell-truncate {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Cockpit run list cards (moved from layout.css .bot-card/.bot-head 1836-1876). */
+.sys-run-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-12);
+  border: 1px solid transparent;
+  border-radius: var(--radius-card);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-state) var(--ease-out), border-color var(--dur-state) var(--ease-out);
+}
+
+.sys-run-card:hover {
+  border-color: var(--border);
+  background: var(--surface-hover);
+}
+
+.sys-run-card.active {
+  border-color: var(--border-bright);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-elevated);
+}
+
+.sys-run-card:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.sys-run-head {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+/* TelemetryCharts — dot matrix (moved from layout.css 1023-1100, token tones only). */
+.matrix-widget {
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--space-4);
+}
+
+.matrix-cols {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--space-12);
+  align-items: end;
+}
+
+.matrix-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.matrix-dots {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.matrix-dot {
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  transition: transform 160ms var(--ease-out), background-color 160ms var(--ease-out);
+}
+
+.matrix-widget .matrix-dot.active.tone-neutral {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.matrix-widget .matrix-dot.active.tone-emerald {
+  border-color: var(--success);
+  background: var(--success);
+}
+
+.matrix-widget .matrix-dot.active.tone-amber {
+  border-color: var(--warning);
+  background: var(--warning);
+}
+
+.matrix-widget .matrix-dot.active.tone-crimson {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+.matrix-count {
+  font-size: var(--text-md);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.matrix-label {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+/* TelemetryCharts — segmented allocation bar (moved from layout.css 1102-1175). */
+.alloc-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.alloc-track {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-4);
+  height: 12px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+}
+
+.alloc-empty {
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+}
+
+.alloc-empty-label {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.alloc-seg {
+  border-radius: var(--radius-pill);
+  transition: width 240ms var(--ease-out);
+}
+
+.alloc-wrap .alloc-seg.tone-neutral,
+.alloc-wrap .alloc-dot.tone-neutral,
+.alloc-wrap .alloc-seg.tone-muted,
+.alloc-wrap .alloc-dot.tone-muted {
+  background: var(--text-muted);
+}
+
+.alloc-wrap .alloc-seg.tone-emerald,
+.alloc-wrap .alloc-dot.tone-emerald {
+  background: var(--success);
+}
+
+.alloc-wrap .alloc-seg.tone-amber,
+.alloc-wrap .alloc-dot.tone-amber {
+  background: var(--warning);
+}
+
+.alloc-wrap .alloc-seg.tone-cyan,
+.alloc-wrap .alloc-dot.tone-cyan {
+  background: var(--info);
+}
+
+.alloc-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8) var(--space-16);
+}
+
+.alloc-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--text-sm);
+}
+
+.alloc-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: var(--radius-pill);
+}
+
+.alloc-legend-label {
+  color: var(--text-muted);
+}
+
+.alloc-legend-val {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* TelemetryCharts — VRAM ring gauge (moved from layout.css 1176-1245). */
+.vram-gauge-card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-16);
+}
+
+.vram-ring-wrap {
+  position: relative;
+  width: 100px;
+  height: 100px;
+  flex-shrink: 0;
+}
+
+.vram-ring-arc {
+  transition: stroke-dashoffset 280ms var(--ease-out);
+}
+
+.vram-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.vram-ring-pct {
+  font-size: var(--text-lg);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.vram-ring-sub {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  letter-spacing: 0.04em;
+}
+
+.vram-gauge-meta {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.vram-gauge-model {
+  font-size: var(--text-md);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vram-gauge-specs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.vram-spec-row {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-12);
+  max-width: 260px;
+}
+
+/* Monitor topology strip (moved from layout.css 1246-1293; scoped to win over the originals). */
+.sys-topology .topology-strip {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-12) var(--space-16);
+}
+
+.sys-topology .topology-node {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.sys-topology .topology-node strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-topology .topology-meta {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.sys-topology .topology-connector {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 900px) {
+  .sys-overview-grid,
+  .sys-cockpit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sys-topology .topology-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sys-topology .topology-connector {
+    transform: rotate(90deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .matrix-dot,
+  .alloc-seg,
+  .vram-ring-arc,
+  .sys-run-card {
+    transition: none;
+  }
+}

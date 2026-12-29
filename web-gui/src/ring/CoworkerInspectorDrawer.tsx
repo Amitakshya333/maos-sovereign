@@ -1,6 +1,7 @@
 // P1.2 Inspector Drawer: preserves StepFeed, Thinking, PlanCard, DelegationTree,
 // and raw IDs / token usage / netmon for auditors and judges, tucked away from default chat.
 import React from 'react';
+import { Card } from '../components/kit';
 import { DelegationTree } from './DelegationTree';
 import { PlanCard } from './PlanCard';
 import { StepFeed } from './StepFeed';
@@ -93,8 +94,8 @@ export const CoworkerInspectorDrawer: React.FC<CoworkerInspectorDrawerProps> = (
         />
 
         {(state.done || effectiveUsage || netmon) && (
-          <div className="ring-card cw-inspector-meta">
-            <div className="ring-card-title">PROVENANCE</div>
+          <Card className="cw-desk-card cw-inspector-meta" header={<span>PROVENANCE</span>}>
+            <div className="cw-desk-card-body">
             {state.done?.model_used && (
               <div className="ring-muted">Model: {state.done.model_used}</div>
             )}
@@ -113,7 +114,8 @@ export const CoworkerInspectorDrawer: React.FC<CoworkerInspectorDrawerProps> = (
                 Egress: {netmon.text}
               </div>
             )}
-          </div>
+            </div>
+          </Card>
         )}
       </div>
     </aside>

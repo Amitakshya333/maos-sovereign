@@ -212,9 +212,9 @@ export const OnboardingWizardView: React.FC<OnboardingWizardViewProps> = ({
             mood="idle"
             framing="face"
             coworkerId="lead"
-            sizeHint={72}
+            sizeHint={64}
             label="Welcome"
-            style={{ width: 72, height: 72 }}
+            style={{ width: 64, height: 64 }}
             fallback={<span aria-hidden="true">◆</span>}
           />
           <div className="cw-wizard-steps" aria-label="Onboarding progress">

@@ -8,6 +8,8 @@ import { CheckIcon } from '../components/icons';
 import { useTheme } from '../components/ThemeContext';
 import { useSession } from '../api/sessionStore';
 import { useDisplayPrefs, useNotchPrefs } from './displayPrefs';
+import { Button, Card, Input, PageFrame, Segmented, SectionLabel, Select, Switch } from '../components/kit';
+import './settings.css';
 import { NOTCH_SIZES, hubTargetHeight } from './notchModel';
 import {
   addMailPeer,
@@ -257,21 +259,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     description: string,
     control: React.ReactNode,
   ) => (
-    <div className="cw-settings-card-row">
-      <div className="cw-settings-card-copy">
-        <div className="cw-mem-val">{title}</div>
-        <div className="cw-mem-quote">{description}</div>
+    <Card padded={false} className="settings-row-card">
+      <div className="settings-row">
+        <div className="settings-row-copy">
+          <div className="settings-row-title">{title}</div>
+          <div className="settings-row-desc">{description}</div>
+        </div>
+        <div className="settings-row-ctrl">{control}</div>
       </div>
-      <div className="cw-settings-card-ctrl">{control}</div>
-    </div>
+    </Card>
   );
 
   return (
-    <div className="cw-split-page cw-settings-page" data-testid="settings-view">
-      <aside className="cw-split-nav cw-settings-nav" aria-label="Settings sections">
+    <PageFrame
+      title="Settings"
+      subtitle="Workspace configuration, local data privacy, and device preferences."
+      testId="settings-view"
+    >
+      <div className="settings-split">
+      <aside className="settings-nav" aria-label="Settings sections">
         {NAV_GROUPS.map((grp) => (
           <div key={grp.title} className="cw-settings-nav-group">
-            <div className="cw-section-label">{grp.title.toUpperCase()}</div>
+            <SectionLabel label={grp.title} />
             {grp.items.map((it) => (
               <button
                 key={it.id}
@@ -290,16 +299,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ))}
       </aside>
 
-      <div className="cw-page-scroll cw-split-main cw-settings-main">
-        <div className="cw-page-inner">
-          <header className="cw-mem-head">
-            <div>
-              <h1 className="cw-inbox-hero-title">Settings</h1>
-              <p className="cw-inbox-hero-sub">
-                Workspace configuration, local data privacy, and device preferences.
-              </p>
-            </div>
-          </header>
+      <div className="settings-main">
 
           {statusNote && (
             <div className="cw-inline-confirm" role="status">
@@ -309,11 +309,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {section === 'org-general' && (
             <>
-              <div className="cw-settings-cards">
+              <div className="settings-stack">
                 {renderSettingRow(
                   'Workspace name',
                   'Shown in your top bar and exported briefs.',
-                  <input
+                  <Input
                     type="text"
                     value={orgName}
                     onChange={(e) => {
@@ -326,7 +326,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {renderSettingRow(
                   'Daily brief schedule',
                   'Instant summary assembled from scoped metrics (zero external or model calls).',
-                  <input
+                  <Input
                     type="time"
                     value={briefTime}
                     onChange={(e) => {
@@ -338,7 +338,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </div>
 
-              <div className="cw-settings-cards" data-testid="dive-status-card">
+              <div className="settings-stack" data-testid="dive-status-card">
                 {renderSettingRow(
                   'Dive',
                   'Tell this computer what to do, by voice or typing.',
@@ -402,7 +402,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'org-models' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {modelError && (
                 <div className="inline-card approval" role="alert">
                   <div className="hit-head">
@@ -413,7 +413,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {renderSettingRow(
                 'Active local model',
                 'Used on-device for coworker replies and document summaries.',
-                <select
+                <Select
                   value={activeModel}
                   aria-label="Active local model"
                   onChange={(e) => {
@@ -440,26 +440,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {m.id}
                     </option>
                   ))}
-                </select>,
+                </Select>,
               )}
             </div>
           )}
 
           {section === 'org-personality' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Workspace tone',
                 'Default style shared across new coworkers.',
-                <select aria-label="Workspace tone" defaultValue="concise">
+                <Select aria-label="Workspace tone" defaultValue="concise">
                   <option value="concise">Calm & direct (recommended)</option>
                   <option value="detailed">Detailed with full citations</option>
-                </select>,
+                </Select>,
               )}
             </div>
           )}
 
           {section === 'cw-defaults' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Memory capture',
                 'Automatically remember preferences from finished chats with inline Undo.',
@@ -469,64 +469,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'cw-memory' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Coworker memory & About me',
                 'Review, edit, switch Always/Relevant modes, or undo past memory updates.',
-                <button type="button" className="cw-btn cw-btn-primary" onClick={onOpenMemory}>
+                <Button onClick={onOpenMemory} variant="primary" size="sm">
                   Open Memory
-                </button>,
+                </Button>,
               )}
             </div>
           )}
 
           {section === 'cw-routines' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Scheduled routines',
                 'Manage quiet hours, missed-slot behavior, and weekly schedule.',
-                <button type="button" className="cw-btn cw-btn-primary" onClick={onOpenRoutines}>
+                <Button onClick={onOpenRoutines} variant="primary" size="sm">
                   Open Routines
-                </button>,
+                </Button>,
               )}
             </div>
           )}
 
           {section === 'data-sources' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Connected folders',
                 `${sources.length} folder${sources.length === 1 ? '' : 's'} connected to your local ingest pipeline.`,
-                <button type="button" className="cw-btn cw-btn-primary" onClick={onOpenOnboarding}>
+                <Button onClick={onOpenOnboarding} variant="primary" size="sm">
                   Manage sources
-                </button>,
+                </Button>,
               )}
             </div>
           )}
 
           {section === 'data-discovery' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Domain model',
                 discovery?.confirmed
                   ? `Confirmed: ${discovery.domain?.org_kind_guess ?? 'Custom workspace'}`
                   : 'Not yet confirmed. Connect sources and confirm your workspace model.',
                 <div className="cw-mem-row-actions">
-                  <button type="button" className="cw-btn" onClick={onOpenOnboarding}>
+                  <Button onClick={onOpenOnboarding} variant="secondary" size="sm">
                     Open wizard
-                  </button>
+                  </Button>
                   {discovery?.domain && !discovery.confirmed && (
-                    <button
+                    <Button
                       disabled={confirmingDiscovery}
-                      type="button"
-                      className="cw-btn cw-btn-primary"
                       onClick={() =>
                         void (async () => { setConfirmingDiscovery(true); try { await confirmDiscoveryDomain(discovery.domain!);
                           setStatusNote('Domain model confirmed.'); } catch (err: unknown) { setStatusNote(err instanceof Error ? err.message : 'Could not confirm domain model.'); } finally { setConfirmingDiscovery(false); } })()
                       }
-                    >
+                     variant="primary" size="sm">
                       Confirm now
-                    </button>
+                    </Button>
                   )}
                 </div>,
               )}
@@ -534,19 +532,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'data-vault' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Company vault viewer',
                 'Browse scope-filtered nightly digests, backlinks, daily notes, and graph.',
-                <button type="button" className="cw-btn cw-btn-primary" onClick={onOpenVault}>
+                <Button onClick={onOpenVault} variant="primary" size="sm">
                   Open Company vault
-                </button>,
+                </Button>,
               )}
               {renderSettingRow(
                 'Run nightly digest now',
                 'Recompute facts and refresh daily Markdown notes on-device.',
                 <div className="cw-mem-row-actions">
-                  <input
+                  <Input
                     type="time"
                     value={digestTime}
                     onChange={(e) => {
@@ -555,9 +553,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }}
                     aria-label="Digest schedule"
                   />
-                  <button
-                    type="button"
-                    className="cw-btn"
+                  <Button
                     onClick={() =>
                       void runVaultDigest(undefined, new Date().toISOString().slice(0, 10))
                         .then((r) =>
@@ -567,30 +563,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           setStatusNote(err instanceof Error ? err.message : 'Digest failed.'),
                         )
                     }
-                  >
+                   variant="secondary" size="sm">
                     Build digest
-                  </button>
+                  </Button>
                 </div>,
               )}
               {renderSettingRow(
                 'Vault archive export',
                 'Confined scope export to Markdown archives is unavailable on this daemon (export archive coming soon).',
-                <button
-                  type="button"
-                  className="cw-btn"
+                <Button
                   disabled
                   aria-disabled="true"
                   title="Export archive coming soon"
-                  data-testid="settings-vault-export-disabled"
-                >
+                  testId="settings-vault-export-disabled"
+                 variant="secondary" size="sm">
                   Unavailable
-                </button>,
+                </Button>,
               )}
             </div>
           )}
 
           {section === 'data-retention' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Default source retention',
                 'Each connector enforces its own retention window with audited deletion.',
@@ -600,7 +594,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'people-members' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Workspace members',
                 'Single-user workstation token maps to local admin.',
@@ -610,7 +604,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'people-mail' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Your mailbox',
                 mailCfg?.current_mail_address
@@ -621,9 +615,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {renderSettingRow(
                 'Mail reader & relay',
                 `Reader: ${mailCfg?.mail?.reader ?? 'local'} · Relay: ${mailCfg?.mail?.relay_enabled ? 'on' : 'off'}`,
-                <button
-                  type="button"
-                  className="cw-btn"
+                <Button
                   disabled={mailBusy}
                   onClick={() =>
                     void (async () => {
@@ -638,9 +630,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }
                     })()
                   }
-                >
+                 variant="secondary" size="sm">
                   Test mail server
-                </button>,
+                </Button>,
               )}
               {renderSettingRow(
                 'Approved host ranges',
@@ -668,17 +660,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 return (
                   <div key={a.user_id} className="cw-contacts-row" data-testid={`mail-account-${a.user_id}`}>
                     <span className="cw-mail-chip">{a.user_id}</span>
-                    <input className="cw-mail-input" type="email" value={d.email_address} onChange={(e) => patch({ email_address: e.target.value })} placeholder="name@maos.local" aria-label={`Mailbox address for ${a.user_id}`} />
-                    <input className="cw-mail-input" type="text" value={d.display_name} onChange={(e) => patch({ display_name: e.target.value })} placeholder="Display name" aria-label={`Display name for ${a.user_id}`} />
-                    <input className="cw-mail-input" type="text" value={d.smtp_username} onChange={(e) => patch({ smtp_username: e.target.value })} placeholder="Server username" aria-label={`Server username for ${a.user_id}`} />
-                    <input className="cw-mail-input" type="password" value={d.password} onChange={(e) => patch({ password: e.target.value })} placeholder={a.has_password ? 'Saved — leave blank to keep' : 'Password (sealed)'} aria-label={`Mailbox password for ${a.user_id}`} autoComplete="off" />
-                    <select className="cw-mail-input" value={d.enabled ? 'enabled' : 'disabled'} onChange={(e) => patch({ enabled: e.target.value === 'enabled' })} aria-label={`Mailbox state for ${a.user_id}`}>
+                    <Input type="email" value={d.email_address} onChange={(e) => patch({ email_address: e.target.value })} placeholder="name@maos.local" aria-label={`Mailbox address for ${a.user_id}`} />
+                    <Input type="text" value={d.display_name} onChange={(e) => patch({ display_name: e.target.value })} placeholder="Display name" aria-label={`Display name for ${a.user_id}`} />
+                    <Input type="text" value={d.smtp_username} onChange={(e) => patch({ smtp_username: e.target.value })} placeholder="Server username" aria-label={`Server username for ${a.user_id}`} />
+                    <Input type="password" value={d.password} onChange={(e) => patch({ password: e.target.value })} placeholder={a.has_password ? 'Saved — leave blank to keep' : 'Password (sealed)'} aria-label={`Mailbox password for ${a.user_id}`} autoComplete="off" />
+                    <Select value={d.enabled ? 'enabled' : 'disabled'} onChange={(e) => patch({ enabled: e.target.value === 'enabled' })} aria-label={`Mailbox state for ${a.user_id}`}>
                       <option value="enabled">Enabled</option>
                       <option value="disabled">Disabled</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="cw-btn cw-btn-primary"
+                    </Select>
+                    <Button
                       disabled={mailBusy}
                       onClick={() =>
                         void (async () => {
@@ -695,13 +685,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           }
                         })()
                       }
-                    >
+                     variant="primary" size="sm">
                       Save
-                    </button>
+                    </Button>
                     {confirmDeleteUserId === a.user_id ? (
-                      <button
-                        type="button"
-                        className="cw-btn cw-btn-primary"
+                      <Button
                         disabled={mailBusy}
                         onClick={() =>
                           void (async () => {
@@ -718,26 +706,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             }
                           })()
                         }
-                      >
+                       variant="primary" size="sm">
                         Confirm delete
-                      </button>
+                      </Button>
                     ) : (
-                      <button type="button" className="cw-btn" disabled={mailBusy} onClick={() => setConfirmDeleteUserId(a.user_id)}>
+                      <Button disabled={mailBusy} onClick={() => setConfirmDeleteUserId(a.user_id)} variant="secondary" size="sm">
                         Delete
-                      </button>
+                      </Button>
                     )}
                   </div>
                 );
               })}
               <div className="cw-mail-form-row" data-testid="mail-add-member-form">
-                <input className="cw-mail-input" type="text" value={newMember.user_id} onChange={(e) => setNewMember((m) => ({ ...m, user_id: e.target.value }))} placeholder="Member id" aria-label="New member id" />
-                <input className="cw-mail-input" type="email" value={newMember.email_address} onChange={(e) => setNewMember((m) => ({ ...m, email_address: e.target.value }))} placeholder="name@maos.local" aria-label="New member mailbox address" />
-                <input className="cw-mail-input" type="text" value={newMember.display_name} onChange={(e) => setNewMember((m) => ({ ...m, display_name: e.target.value }))} placeholder="Display name" aria-label="New member display name" />
-                <input className="cw-mail-input" type="text" value={newMember.smtp_username} onChange={(e) => setNewMember((m) => ({ ...m, smtp_username: e.target.value }))} placeholder="Server username" aria-label="New member server username" />
-                <input className="cw-mail-input" type="password" value={newMember.password} onChange={(e) => setNewMember((m) => ({ ...m, password: e.target.value }))} placeholder="Password (sealed)" aria-label="New member password" autoComplete="off" />
-                <button
-                  type="button"
-                  className="cw-btn cw-btn-primary"
+                <Input type="text" value={newMember.user_id} onChange={(e) => setNewMember((m) => ({ ...m, user_id: e.target.value }))} placeholder="Member id" aria-label="New member id" />
+                <Input type="email" value={newMember.email_address} onChange={(e) => setNewMember((m) => ({ ...m, email_address: e.target.value }))} placeholder="name@maos.local" aria-label="New member mailbox address" />
+                <Input type="text" value={newMember.display_name} onChange={(e) => setNewMember((m) => ({ ...m, display_name: e.target.value }))} placeholder="Display name" aria-label="New member display name" />
+                <Input type="text" value={newMember.smtp_username} onChange={(e) => setNewMember((m) => ({ ...m, smtp_username: e.target.value }))} placeholder="Server username" aria-label="New member server username" />
+                <Input type="password" value={newMember.password} onChange={(e) => setNewMember((m) => ({ ...m, password: e.target.value }))} placeholder="Password (sealed)" aria-label="New member password" autoComplete="off" />
+                <Button
                   disabled={mailBusy || !newMember.user_id.trim()}
                   onClick={() =>
                     void (async () => {
@@ -761,9 +747,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }
                     })()
                   }
-                >
+                 variant="primary" size="sm">
                   Add mailbox
-                </button>
+                </Button>
               </div>
 
               <div className="cw-mem-val">LAN peers</div>
@@ -777,9 +763,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </span>
                   </div>
                   {confirmDeletePeerId === peer.id ? (
-                    <button
-                      type="button"
-                      className="cw-btn cw-btn-primary"
+                    <Button
                       disabled={mailBusy}
                       onClick={() =>
                         void (async () => {
@@ -796,28 +780,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           }
                         })()
                       }
-                    >
+                     variant="primary" size="sm">
                       Confirm remove
-                    </button>
+                    </Button>
                   ) : (
-                    <button type="button" className="cw-btn" disabled={mailBusy} onClick={() => setConfirmDeletePeerId(peer.id)}>
+                    <Button disabled={mailBusy} onClick={() => setConfirmDeletePeerId(peer.id)} variant="secondary" size="sm">
                       Remove
-                    </button>
+                    </Button>
                   )}
                 </div>
               ))}
               <div className="cw-mail-form-row" data-testid="mail-add-peer-form">
-                <input className="cw-mail-input" type="text" value={newPeer.name} onChange={(e) => setNewPeer((m) => ({ ...m, name: e.target.value }))} placeholder="Peer name" aria-label="New peer name" />
-                <input className="cw-mail-input" type="text" value={newPeer.host} onChange={(e) => setNewPeer((m) => ({ ...m, host: e.target.value }))} placeholder="192.168.1.50" aria-label="New peer host" />
-                <input className="cw-mail-input" type="number" value={newPeer.port} onChange={(e) => setNewPeer((m) => ({ ...m, port: e.target.value }))} placeholder="587" aria-label="New peer port" />
-                <select className="cw-mail-input" value={newPeer.tls_mode} onChange={(e) => setNewPeer((m) => ({ ...m, tls_mode: e.target.value }))} aria-label="New peer TLS mode">
+                <Input type="text" value={newPeer.name} onChange={(e) => setNewPeer((m) => ({ ...m, name: e.target.value }))} placeholder="Peer name" aria-label="New peer name" />
+                <Input type="text" value={newPeer.host} onChange={(e) => setNewPeer((m) => ({ ...m, host: e.target.value }))} placeholder="192.168.1.50" aria-label="New peer host" />
+                <Input type="number" value={newPeer.port} onChange={(e) => setNewPeer((m) => ({ ...m, port: e.target.value }))} placeholder="587" aria-label="New peer port" />
+                <Select value={newPeer.tls_mode} onChange={(e) => setNewPeer((m) => ({ ...m, tls_mode: e.target.value }))} aria-label="New peer TLS mode">
                   <option value="starttls">STARTTLS</option>
                   <option value="tls">TLS</option>
                   <option value="plain">Plain (loopback only)</option>
-                </select>
-                <button
-                  type="button"
-                  className="cw-btn cw-btn-primary"
+                </Select>
+                <Button
                   disabled={mailBusy || !newPeer.host.trim()}
                   onClick={() =>
                     void (async () => {
@@ -840,9 +822,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }
                     })()
                   }
-                >
+                 variant="primary" size="sm">
                   Add peer
-                </button>
+                </Button>
               </div>
 
               <div className="cw-mem-val">Demo member switcher</div>
@@ -856,9 +838,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span className="cw-contacts-name">{idn.label}</span>
                     {idn.email && <span className="cw-contacts-email">{idn.email}</span>}
                   </div>
-                  <button
-                    type="button"
-                    className="cw-btn cw-btn-primary"
+                  <Button
                     onClick={() => {
                       const found = activateDemoIdentity(window.sessionStorage, idn.id);
                       if (found) {
@@ -867,25 +847,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         setStatusNote(`Switched to ${found.label}. Open Mail to see that mailbox.`);
                       }
                     }}
-                  >
+                   variant="primary" size="sm">
                     Switch to {idn.label}
-                  </button>
-                  <button
-                    type="button"
-                    className="cw-btn"
+                  </Button>
+                  <Button
                     onClick={() => setIdentities(removeDemoIdentity(window.sessionStorage, idn.id))}
-                  >
+                   variant="secondary" size="sm">
                     Remove
-                  </button>
+                  </Button>
                 </div>
               ))}
               <div className="cw-mail-form-row" data-testid="demo-identity-add-form">
-                <input className="cw-mail-input" type="text" value={newIdentity.label} onChange={(e) => setNewIdentity((m) => ({ ...m, label: e.target.value }))} placeholder="Label (e.g. Priya)" aria-label="Demo identity label" />
-                <input className="cw-mail-input" type="email" value={newIdentity.email} onChange={(e) => setNewIdentity((m) => ({ ...m, email: e.target.value }))} placeholder="name@maos.local (optional)" aria-label="Demo identity email" />
-                <input className="cw-mail-input" type="password" value={newIdentity.token} onChange={(e) => setNewIdentity((m) => ({ ...m, token: e.target.value }))} placeholder="Member token" aria-label="Demo identity token" autoComplete="off" />
-                <button
-                  type="button"
-                  className="cw-btn"
+                <Input type="text" value={newIdentity.label} onChange={(e) => setNewIdentity((m) => ({ ...m, label: e.target.value }))} placeholder="Label (e.g. Priya)" aria-label="Demo identity label" />
+                <Input type="email" value={newIdentity.email} onChange={(e) => setNewIdentity((m) => ({ ...m, email: e.target.value }))} placeholder="name@maos.local (optional)" aria-label="Demo identity email" />
+                <Input type="password" value={newIdentity.token} onChange={(e) => setNewIdentity((m) => ({ ...m, token: e.target.value }))} placeholder="Member token" aria-label="Demo identity token" autoComplete="off" />
+                <Button
                   disabled={!newIdentity.label.trim() || !newIdentity.token.trim()}
                   onClick={() => {
                     try {
@@ -901,21 +877,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       setStatusNote(err instanceof Error ? err.message : 'Could not save demo identity.');
                     }
                   }}
-                >
+                 variant="secondary" size="sm">
                   Save identity
-                </button>
+                </Button>
               </div>
             </div>
           )}
 
           {section === 'people-contacts' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               <ContactsView embedded />
             </div>
           )}
 
           {section === 'people-clearances' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Access clearances & label packs',
                 'Filtering executes inside SQL before ranking or AI synthesis.',
@@ -925,13 +901,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'people-audit' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Tamper-evident audit chain',
                 `${auditEvents.length} signed local events recorded.`,
-                <button
-                  type="button"
-                  className="cw-btn"
+                <Button
                   disabled={verifyingAudit}
                   onClick={() => {
                     if (verifyingAudit) return;
@@ -950,7 +924,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       })
                       .finally(() => setVerifyingAudit(false));
                   }}
-                >
+                 variant="secondary" size="sm">
                   {verifyingAudit ? (
                     'Verifying…'
                   ) : auditVerified ? (
@@ -960,34 +934,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ) : (
                     'Verify chain'
                   )}
-                </button>,
+                </Button>,
               )}
             </div>
           )}
 
           {section === 'pc-appearance' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Color theme',
                 'Switch between Dark, Light, and High-Contrast surfaces.',
-                <div className="cw-segmented" role="group" aria-label="Color theme">
-                  {(['dark', 'light', 'high-contrast'] as const).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      className={`cw-seg-btn ${theme === t ? 'active' : ''}`}
-                      onClick={() => setTheme(t)}
-                    >
-                      {t === 'dark' ? 'Dark' : t === 'light' ? 'Light' : 'Contrast'}
-                    </button>
-                  ))}
-                </div>,
+                <Segmented
+                  ariaLabel="Color theme"
+                  value={theme}
+                  onChange={(v) => setTheme(v as 'dark' | 'light' | 'high-contrast')}
+                  options={[
+                    { value: 'dark', label: 'Dark' },
+                    { value: 'light', label: 'Light' },
+                    { value: 'high-contrast', label: 'Contrast' },
+                  ]}
+                />,
               )}
             </div>
           )}
 
           {section === 'pc-notifications' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Needs-you badge & quiet hours',
                 'Approval requests highlight in the Inbox badge without interrupting typing.',
@@ -997,7 +969,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'pc-keyboard' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Global shortcuts',
                 'Ctrl+K searches conversations; Ctrl+N starts a thread; Esc closes panels.',
@@ -1007,7 +979,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {section === 'pc-island' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Floating status pill',
                 `Top-center Sovereign Island pill (120×32 idle) and Hub (${hubSizeLabel}) appear cleanly when working, waiting on you, or summoned.`,
@@ -1016,20 +988,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {renderSettingRow(
                 'OS notch overlay',
                 `Desktop Sovereign Island pill (Idle 120×32, Hub ${hubSizeLabel}). Persists via display prefs and updates Tauri notch_set_config.`,
-                <label className="cw-settings-toggle">
-                  <input
-                    type="checkbox"
-                    checked={notch.enabled}
-                    aria-label="Enable OS notch overlay"
-                    onChange={(e) => setNotch({ enabled: e.target.checked })}
-                  />
-                  <span>Enabled</span>
-                </label>,
+                <Switch
+                  checked={notch.enabled}
+                  onChange={(checked) => setNotch({ enabled: checked })}
+                  label="Enable OS notch overlay"
+                />,
               )}
               {renderSettingRow(
                 'Notch monitor',
                 'Which display hosts the OS notch window.',
-                <select
+                <Select
                   value={notch.monitor}
                   aria-label="Notch monitor"
                   onChange={(e) => setNotch({ monitor: e.target.value })}
@@ -1037,19 +1005,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <option value="main">Main app monitor</option>
                   <option value="primary">Primary monitor</option>
                   <option value="cursor">Follow cursor</option>
-                </select>,
+                </Select>,
               )}
               {renderSettingRow(
                 'Notch hotkey',
                 `Global keyboard shortcut to summon or dismiss the ${hubSizeLabel} Hub.`,
-                <input
+                <Input
                   type="text"
-                  className="input"
-                  style={{ maxWidth: 180 }}
+                  className="settings-hotkey-input"
                   value={hotkeyDraft}
                   placeholder="Ctrl+Alt+Space"
                   aria-label="Notch hotkey"
-                  data-testid="settings-notch-hotkey"
+                  testId="settings-notch-hotkey"
                   onChange={(e) => {
                     const next = e.target.value;
                     setHotkeyDraft(next);
@@ -1072,96 +1039,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {renderSettingRow(
                 'Auto-hide when idle',
                 'Collapse the OS island to nothing when Idle; otherwise keep the 120×32 pill.',
-                <label className="cw-settings-toggle">
-                  <input
-                    type="checkbox"
-                    checked={notch.autoHideIdle}
-                    aria-label="Auto-hide notch when idle"
-                    onChange={(e) => setNotch({ autoHideIdle: e.target.checked })}
-                  />
-                  <span>Auto-hide</span>
-                </label>,
+                <Switch
+                  checked={notch.autoHideIdle}
+                  onChange={(checked) => setNotch({ autoHideIdle: checked })}
+                  label="Auto-hide notch when idle"
+                />,
               )}
               {renderSettingRow(
                 'Expand for approvals',
                 'Auto-expand the 400×176 approval card when idle or focused; keep compact 260×36 pill while typing elsewhere.',
-                <label className="cw-settings-toggle">
-                  <input
-                    type="checkbox"
-                    checked={notch.expandForApprovals}
-                    aria-label="Expand for approvals"
-                    onChange={(e) => setNotch({ expandForApprovals: e.target.checked })}
-                  />
-                  <span>Expand</span>
-                </label>,
+                <Switch
+                  checked={notch.expandForApprovals}
+                  onChange={(checked) => setNotch({ expandForApprovals: checked })}
+                  label="Expand for approvals"
+                />,
               )}
               {renderSettingRow(
                 'Show clipboard chip',
                 `Offer a one-click clipboard summary chip inside the ${hubSizeLabel} Hub when opened.`,
-                <label className="cw-settings-toggle">
-                  <input
-                    type="checkbox"
-                    checked={notch.showClipboardChip}
-                    aria-label="Show clipboard chip"
-                    onChange={(e) => setNotch({ showClipboardChip: e.target.checked })}
-                  />
-                  <span>Show chip</span>
-                </label>,
+                <Switch
+                  checked={notch.showClipboardChip}
+                  onChange={(checked) => setNotch({ showClipboardChip: checked })}
+                  label="Show clipboard chip"
+                />,
               )}
               {renderSettingRow(
                 'Edge glow on finish',
                 'Brief 1s bottom edge glow when runs longer than 20s complete or fail.',
-                <label className="cw-settings-toggle">
-                  <input
-                    type="checkbox"
-                    checked={notch.edgeGlow}
-                    aria-label="Edge glow on finish"
-                    onChange={(e) => setNotch({ edgeGlow: e.target.checked })}
-                  />
-                  <span>Edge glow</span>
-                </label>,
+                <Switch
+                  checked={notch.edgeGlow}
+                  onChange={(checked) => setNotch({ edgeGlow: checked })}
+                  label="Edge glow on finish"
+                />,
               )}
               {renderSettingRow(
                 'Open notch window',
                 'Standalone #/notch route for browser preview (Tauri invoke is a no-op here).',
-                <button
-                  type="button"
-                  className="cw-btn"
-                  data-testid="settings-preview-notch"
+                <Button
+                  testId="settings-preview-notch"
                   onClick={() => window.open('#/notch', '_blank', `width=${NOTCH_SIZES.hub.w},height=${hubHeight}`)}
-                >
+                 variant="secondary" size="sm">
                   Preview notch
-                </button>,
+                </Button>,
               )}
             </div>
           )}
 
           {section === 'pc-developer' && (
-            <div className="cw-settings-cards">
+            <div className="settings-stack">
               {renderSettingRow(
                 'Developer telemetry strip',
                 'Reveals raw run IDs, stage status bar, and bottom developer drawer.',
-                <input
-                  type="checkbox"
+                <Switch
                   checked={prefs.developerMode}
-                  aria-label="Developer mode"
-                  onChange={(e) => setPrefs({ developerMode: e.target.checked })}
+                  onChange={(checked) => setPrefs({ developerMode: checked })}
+                  label="Developer mode"
                 />,
               )}
               {renderSettingRow(
                 'Reasoning inside Steps',
                 'Shows intermediate coworker thoughts inside expanded Steps drawers.',
-                <input
-                  type="checkbox"
+                <Switch
                   checked={prefs.reasoning === 'on'}
-                  aria-label="Show reasoning in Steps"
-                  onChange={(e) => setPrefs({ reasoning: e.target.checked ? 'on' : 'off' })}
+                  onChange={(checked) => setPrefs({ reasoning: checked ? 'on' : 'off' })}
+                  label="Show reasoning in Steps"
                 />,
               )}
             </div>
           )}
-        </div>
       </div>
-    </div>
+      </div>
+    </PageFrame>
   );
 };

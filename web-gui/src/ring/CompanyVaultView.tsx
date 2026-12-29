@@ -14,6 +14,8 @@ import {
 } from 'd3-force';
 import { ChevronRightIcon, SearchIcon } from '../components/icons';
 import { MarkdownText } from '../components/MarkdownText';
+import { Button, EmptyState, IconButton, Input, PageFrame, Segmented, Select } from '../components/kit';
+import './vault.css';
 import { useSession } from '../api/sessionStore';
 import {
   getVaultBacklinks,
@@ -307,38 +309,36 @@ function VaultForceGraph({
   return (
     <div className="cw-vault-graph-wrap" data-testid="vault-graph">
       <div className="cw-vault-graph-tools">
-        <button
-          type="button"
-          className="cw-mini-btn"
-          data-testid="vault-graph-zoom-in"
-          aria-label="Zoom graph in"
+        <IconButton
+          label="Zoom graph in"
+          size="sm"
           title="Zoom in"
+          testId="vault-graph-zoom-in"
           onClick={() => zoomBy(1.25)}
         >
           +
-        </button>
-        <button
-          type="button"
-          className="cw-mini-btn"
-          data-testid="vault-graph-zoom-out"
-          aria-label="Zoom graph out"
+        </IconButton>
+        <IconButton
+          label="Zoom graph out"
+          size="sm"
           title="Zoom out"
+          testId="vault-graph-zoom-out"
           onClick={() => zoomBy(1 / 1.25)}
         >
           -
-        </button>
-        <button
-          type="button"
-          className="cw-mini-btn"
-          data-testid="vault-graph-reset"
+        </IconButton>
+        <Button
+          size="sm"
+          variant="ghost"
           aria-label="Reset graph view"
+          testId="vault-graph-reset"
           onClick={() => {
             setView({ x: 0, y: 0, k: 1 });
             setNodePositions({});
           }}
         >
           Reset
-        </button>
+        </Button>
         <span className="cw-mem-quote tabular" style={{ alignSelf: 'center', marginLeft: 'auto', paddingRight: 'var(--space-8)' }}>
           {Math.round(view.k * 100)}%
         </span>
@@ -739,16 +739,23 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
   );
 
   return (
-    <div className="cw-vault-shell" data-testid="company-vault-view">
+    <PageFrame
+      wide
+      title="Company Vault"
+      subtitle="Scoped notes, links, and the note graph from your connected folders."
+      testId="company-vault-view"
+    >
+      <div className="cw-vault-shell vault-shell">
       {/* Left Sidebar: Scopes, File Tree, Daily Notes Calendar, Tags, KB Search */}
       <aside className="cw-vault-side" aria-label="Vault navigation">
         <div className="cw-vault-side-top">
           <div className="cw-section-label">COMPANY VAULT</div>
-          <select
+          <Select
             value={scopeFilter}
             onChange={(e) => setScopeFilter(e.target.value)}
             aria-label="Filter by scope"
-            data-testid="vault-scope-select"
+            testId="vault-scope-select"
+            className="vault-scope-select"
           >
             <option value="">All cleared scopes</option>
             {availableScopes.map((sc) => (
@@ -756,7 +763,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
                 {sc}
               </option>
             ))}
-          </select>
+          </Select>
 
           <div className="cw-segmented cw-vault-side-tabs" role="tablist" aria-label="Vault sections">
             {(['notes', 'calendar', 'tags', 'search'] as const).map((tab) => (
@@ -802,7 +809,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
             <div className="cw-vault-cal-pane" data-testid="vault-calendar">
               <label className="cw-form-field">
                 <span className="cw-form-label">Month</span>
-                <input
+                <Input
                   type="month"
                   value={calendarMonth}
                   onChange={(e) => setCalendarMonth(e.target.value)}
@@ -869,7 +876,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
               <form className="cw-vault-search-form" onSubmit={(e) => void handleSearch(e)}>
                 <div className="cw-search-wrap">
                   <SearchIcon size={14} className="cw-search-icon" />
-                  <input
+                  <Input
                     type="search"
                     className="cw-search-input cw-vault-search-input"
                     placeholder="Search cleared notes…"
@@ -878,9 +885,9 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
                     aria-label="Search company vault"
                   />
                 </div>
-                <button type="submit" className="cw-btn cw-btn-primary">
+                <Button type="submit" size="sm" variant="primary">
                   Search
-                </button>
+                </Button>
               </form>
               {searchError && (
                 <div className="cw-inline-alert" role="alert" data-testid="vault-search-error">
@@ -919,39 +926,26 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
       {/* Center Pane: Note Viewer w/ clickable [[wikilinks]] OR d3-force Graph View */}
       <main className="cw-vault-center">
         <div className="cw-vault-toolbar">
-          <div className="cw-segmented" role="tablist" aria-label="Vault mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerMode === 'note'}
-              className={`cw-seg-btn ${centerMode === 'note' ? 'active' : ''}`}
-              onClick={() => setCenterMode('note')}
-              data-testid="vault-mode-note"
-            >
-              Note
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerMode === 'graph'}
-              className={`cw-seg-btn ${centerMode === 'graph' ? 'active' : ''}`}
-              onClick={() => setCenterMode('graph')}
-              data-testid="vault-mode-graph"
-            >
-              Graph
-            </button>
-          </div>
+          <Segmented
+            ariaLabel="Vault mode"
+            value={centerMode}
+            onChange={(v) => setCenterMode(v as 'note' | 'graph')}
+            options={[
+              { value: 'note', label: 'Note', testId: 'vault-mode-note' },
+              { value: 'graph', label: 'Graph', testId: 'vault-mode-graph' },
+            ]}
+          />
 
           {activeNote && (
-            <button
-              type="button"
-              className="cw-btn cw-btn-primary"
+            <Button
+              size="sm"
+              variant="primary"
               onClick={() => onAskAboutNote(activeNote.path, activeNoteTitle)}
-              data-testid="vault-ask-coworker"
+              testId="vault-ask-coworker"
               title="Ask a coworker about this note"
             >
-              <span className="cw-vault-ask-label">Ask a coworker about this note</span>
-            </button>
+              Ask a coworker about this note
+            </Button>
           )}
         </div>
 
@@ -971,7 +965,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
             />
           </div>
         ) : activeNote ? (
-          <div className="cw-vault-body" data-testid="vault-note-content">
+          <div className="cw-vault-body vault-note-body" data-testid="vault-note-content">
             <div className="cw-vault-frontmatter">
               <span className="cw-inbox-badge">Scope: {activeNote.scope}</span>
               <span
@@ -994,12 +988,10 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
             </div>
           </div>
         ) : (
-          <div className="cw-d7-card">
-            <h2 className="cw-d7-title">No vault notes visible</h2>
-            <p className="cw-d7-body">
-              Connect a folder and run nightly digest to generate plain-Markdown company notes.
-            </p>
-          </div>
+          <EmptyState
+            title="No vault notes visible"
+            description="Connect a folder and run nightly digest to generate plain-Markdown company notes."
+          />
         )}
       </main>
 
@@ -1068,6 +1060,7 @@ export const CompanyVaultView: React.FC<CompanyVaultViewProps> = ({ onAskAboutNo
           </section>
         )}
       </aside>
-    </div>
+      </div>
+    </PageFrame>
   );
 };

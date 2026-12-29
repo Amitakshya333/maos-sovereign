@@ -7,7 +7,24 @@ import {
   type AllocationSegment,
   type MatrixBucket,
 } from '../components/TelemetryCharts';
-import { AlertCircleIcon, CockpitIcon, RefreshIcon } from '../components/icons';
+import { CockpitIcon, RefreshIcon } from '../components/icons';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  PageFrame,
+  Skeleton,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  type Tone,
+} from '../components/kit';
+import './system.css';
 import type { AuditEvent, LiveSessionRun } from '../types';
 
 interface ReconstructedStep {
@@ -371,84 +388,82 @@ export const CockpitView: React.FC = () => {
     ];
   }, [combinedRuns]);
 
-  const badgeClass = (st: ReconstructedRun['status']) => {
-    if (st === 'completed') return 'status-done';
-    if (st === 'failed') return 'status-failed';
-    if (st === 'waiting_approval' || st === 'cancelled') return 'status-pending';
-    return 'status-active';
+  const badgeTone = (st: ReconstructedRun['status']): Tone => {
+    if (st === 'completed') return 'ok';
+    if (st === 'failed') return 'bad';
+    if (st === 'waiting_approval' || st === 'cancelled') return 'warn';
+    return 'info';
   };
 
+  const stepTone = (sc: ReconstructedStep['statusClass']): Tone =>
+    sc === 'status-done' ? 'ok' : sc === 'status-failed' ? 'bad' : sc === 'status-pending' ? 'warn' : 'info';
+
   return (
-    <div className="view-container" role="tabpanel" aria-label="Agent Cockpit View" data-testid="cockpit-view">
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Agent Cockpit</h1>
-          <p className="view-desc">
-            Authoritative operational timeline reconstructed from local audit ledger events and live SSE sessions.
-          </p>
-        </div>
-        <button
+    <PageFrame
+      title="Agent Cockpit"
+      subtitle="Authoritative operational timeline reconstructed from local audit ledger events and live SSE sessions."
+      testId="cockpit-view"
+      actions={
+        <Button
           type="button"
-          className="btn-secondary"
+          variant="secondary"
+          size="sm"
+          icon={<RefreshIcon size={14} />}
           onClick={() => void loadRuns()}
           disabled={refreshing}
-          data-testid="cockpit-refresh-btn"
+          testId="cockpit-refresh-btn"
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <RefreshIcon size={14} />
-            {refreshing ? 'Refreshing…' : 'Refresh'}
-          </span>
-        </button>
-      </div>
-
-      <div className="kpi-strip kpi-strip-wide-first surface-card">
-        <div className="kpi-cell">
-          <span className="metric-label">Resident Model</span>
-          <span
-            className="metric-value metric-value-text tabular"
-            title={status?.model_resident ?? 'Idle'}
-          >
+          {refreshing ? 'Refreshing…' : 'Refresh'}
+        </Button>
+      }
+    >
+      <div className="sys-kpi-strip" aria-label="Cockpit summary">
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Resident Model</span>
+          <span className="sys-kpi-value" title={status?.model_resident ?? 'Idle'}>
             {status?.model_resident ?? 'Idle'}
           </span>
-          <span className="metric-sub">
+          <span className="sys-kpi-sub">
             {status?.model_role ? `Active role: ${status.model_role}` : 'No model loaded in VRAM'}
           </span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">GPU Queue Depth</span>
-          <span className="metric-value tabular">{status ? status.gpu_queue_depth : '--'}</span>
-          <span className="metric-sub">Single-worker GPU slot</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">GPU Queue Depth</span>
+          <span className="sys-kpi-value">{status ? status.gpu_queue_depth : '--'}</span>
+          <span className="sys-kpi-sub">Single-worker GPU slot</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Pending Approvals</span>
-          <span className="metric-value tabular">{pendingApprovals.length}</span>
-          <span className="metric-sub">Paused consequential actions</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Pending Approvals</span>
+          <span className="sys-kpi-value">{pendingApprovals.length}</span>
+          <span className="sys-kpi-sub">Paused consequential actions</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Recorded Runs</span>
-          <span className="metric-value tabular">{combinedRuns.length}</span>
-          <span className="metric-sub">Verified audit + browser runs</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Recorded Runs</span>
+          <span className="sys-kpi-value">{combinedRuns.length}</span>
+          <span className="sys-kpi-sub">Verified audit + browser runs</span>
         </div>
       </div>
 
-      <div className="cockpit-overview-grid">
-        <section className="mc-card surface-card">
-          <div className="mc-card-header">
-            <h2 className="mc-card-title">Ledger Activity Matrix</h2>
-            <span className="text-muted tabular" style={{ fontSize: 12 }}>
-              {auditEvents.length} recorded events
-            </span>
-          </div>
+      <div className="sys-overview-grid">
+        <Card
+          header={
+            <>
+              <span className="sys-card-title">Ledger Activity Matrix</span>
+              <span className="sys-note">{auditEvents.length} recorded events</span>
+            </>
+          }
+        >
           <AuditActivityMatrix buckets={matrixBuckets} title="Audit event activity matrix" />
-        </section>
+        </Card>
 
-        <section className="mc-card surface-card">
-          <div className="mc-card-header">
-            <h2 className="mc-card-title">GPU Residency &amp; Run Distribution</h2>
-            <span className="text-muted tabular" style={{ fontSize: 12 }}>
-              {combinedRuns.length} total runs
-            </span>
-          </div>
+        <Card
+          header={
+            <>
+              <span className="sys-card-title">GPU Residency &amp; Run Distribution</span>
+              <span className="sys-note">{combinedRuns.length} total runs</span>
+            </>
+          }
+        >
           <VramGauge
             usedMb={status?.vram_used_mb ?? null}
             totalMb={status?.vram_total_mb ?? null}
@@ -460,78 +475,73 @@ export const CockpitView: React.FC = () => {
               emptyLabel="No recorded runs yet. Send a task in Team Chat"
             />
           </div>
-        </section>
+        </Card>
       </div>
 
       {error && (
-        <div className="state-box surface-card" data-testid="cockpit-error" style={{ borderColor: 'var(--status-red)' }}>
-          <AlertCircleIcon size={22} className="state-icon" />
-          <div className="state-title" style={{ color: 'var(--status-red)' }}>
-            Unable to Load Cockpit Runs
-          </div>
-          <p className="state-message">{error}</p>
-          <button type="button" className="btn-secondary" onClick={() => void loadRuns()}>
-            Retry
-          </button>
-        </div>
+        <ErrorState
+          title="Unable to Load Cockpit Runs"
+          message={error}
+          testId="cockpit-error"
+          onRetry={() => void loadRuns()}
+        />
       )}
 
       {!error && loading && combinedRuns.length === 0 && (
-        <div className="state-box surface-card" data-testid="cockpit-loading">
-          <CockpitIcon size={24} className="state-icon" />
-          <div className="state-title">Loading Run History…</div>
-          <p className="state-message">Reading verified ledger entries from the local sovereign daemon.</p>
-        </div>
+        <>
+          <Skeleton variant="block" height="120px" testId="cockpit-loading" />
+          <p className="sys-note">Loading Run History… Reading verified ledger entries from the local sovereign daemon.</p>
+        </>
       )}
 
       {!error && !loading && combinedRuns.length === 0 && (
-        <div className="state-box surface-card" data-testid="cockpit-empty">
-          <CockpitIcon size={24} className="state-icon" />
-          <div className="state-title">No Agent Runs Recorded Yet</div>
-          <p className="state-message">
-            The local audit ledger contains zero chat runs right now. Issue a prompt in Team Chat to observe tool invocations, approval checkpoints, and artifact outputs here.
-          </p>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => {
-              window.location.hash = '#/chat';
-            }}
-          >
-            Open Team Chat
-          </button>
-        </div>
+        <EmptyState
+          testId="cockpit-empty"
+          icon={<CockpitIcon size={24} />}
+          title="No Agent Runs Recorded Yet"
+          description="The local audit ledger contains zero chat runs right now. Issue a prompt in Team Chat to observe tool invocations, approval checkpoints, and artifact outputs here."
+          action={
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                window.location.hash = '#/chat';
+              }}
+            >
+              Open Team Chat
+            </Button>
+          }
+        />
       )}
 
       {combinedRuns.length > 0 && (
-        <div className="cockpit-grid">
-          <section className="mc-card surface-card">
-            <div className="mc-card-header">
-              <h2 className="mc-card-title">Runs ({combinedRuns.length})</h2>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div className="sys-cockpit-grid">
+          <Card
+            padded={false}
+            header={<span className="sys-card-title">Runs ({combinedRuns.length})</span>}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 'var(--space-12)' }}>
               {combinedRuns.map((run) => {
                 const selected = activeRun?.runId === run.runId;
                 return (
                   <button
                     key={run.runId}
                     type="button"
-                    className={`bot-card ${selected ? 'active' : ''}`}
+                    className={`sys-run-card ${selected ? 'active' : ''}`}
                     onClick={() => setSelectedRunId(run.runId)}
                     data-testid={`cockpit-run-${run.runId}`}
                   >
-                    <div className="bot-head">
-                      <span className="font-mono" style={{ fontSize: 11 }}>{run.runId}</span>
-                      <span className={`status-tag ${badgeClass(run.status)}`}>
-                        {run.status}
-                      </span>
+                    <div className="sys-run-head">
+                      <span className="sys-mono-sm">{run.runId}</span>
+                      <Badge tone={badgeTone(run.status)}>{run.status}</Badge>
                     </div>
-                    <div className="bot-desc">
+                    <div className="sys-desc">
                       Bot: <strong>{run.bot}</strong>
                       {run.modelUsed ? ` · ${run.modelUsed}` : ''}
                     </div>
                     {run.prompt && (
-                      <div className="bot-desc" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', width: '100%' }}>
+                      <div className="sys-desc sys-cell-truncate" style={{ width: '100%' }}>
                         {run.prompt}
                       </div>
                     )}
@@ -539,98 +549,95 @@ export const CockpitView: React.FC = () => {
                 );
               })}
             </div>
-          </section>
+          </Card>
 
-          <section className="mc-card surface-card">
-            {activeRun && (
-              <>
-                <div className="mc-card-header">
-                  <div>
-                    <h2 className="mc-card-title font-mono">{activeRun.runId}</h2>
-                    <div className="bot-desc tabular">
+          <Card
+            padded={false}
+            header={
+              activeRun ? (
+                <>
+                  <span>
+                    <span className="sys-card-title font-mono">{activeRun.runId}</span>
+                    <span className="sys-desc tabular" style={{ display: 'block' }}>
                       Bot: {activeRun.bot} · Started: {activeRun.startedAt}
                       {activeRun.modelUsed ? ` · Model: ${activeRun.modelUsed}` : ''}
-                    </div>
-                  </div>
-                  <div className="row">
-                    {activeRun.liveAbortable && (
-                      <button
-                        type="button"
-                        className="btn-deny"
-                        onClick={stopChatRun}
-                      >
-                        Cancel Run
-                      </button>
-                    )}
-                    <span className={`status-tag ${badgeClass(activeRun.status)}`}>
-                      {activeRun.status.toUpperCase()}
                     </span>
-                  </div>
-                </div>
-
+                  </span>
+                  <span className="row">
+                    {activeRun.liveAbortable && (
+                      <Button type="button" variant="danger" size="sm" onClick={stopChatRun}>
+                        Cancel Run
+                      </Button>
+                    )}
+                    <Badge tone={badgeTone(activeRun.status)}>{activeRun.status.toUpperCase()}</Badge>
+                  </span>
+                </>
+              ) : undefined
+            }
+          >
+            {activeRun && (
+              <div style={{ padding: 'var(--space-16)' }}>
                 {activeRun.prompt && (
-                  <div className="inline-card surface-inset" style={{ marginBottom: 12 }}>
-                    <span className="metric-label">Operator Prompt</span>
-                    <div className="selectable" style={{ fontSize: 13 }}>{activeRun.prompt}</div>
+                  <div className="sys-alert">
+                    <div>
+                      <span className="metric-label">Operator Prompt</span>
+                      <div className="selectable sys-body">{activeRun.prompt}</div>
+                    </div>
                   </div>
                 )}
 
                 {activeRun.error && (
-                  <div className="inline-card approval" style={{ marginBottom: 12 }}>
+                  <div className="sys-alert sys-alert--error">
                     <strong>Failure detail:</strong> {activeRun.error}
                   </div>
                 )}
 
                 {activeRun.artifactIds.length > 0 && (
-                  <div className="inline-card artifact" style={{ marginBottom: 12 }}>
+                  <div className="sys-alert">
                     <div>
                       <span className="metric-label">Generated Deliverables</span>
-                      <div className="font-mono" style={{ fontSize: 12, marginTop: 2 }}>
+                      <div className="sys-mono-sm" style={{ marginTop: 2 }}>
                         {activeRun.artifactIds.join(', ')}
                       </div>
                     </div>
                   </div>
                 )}
 
-                <div className="table-responsive">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th style={{ width: 64 }}>Seq</th>
-                        <th style={{ width: 220 }}>Stage / Event</th>
-                        <th>Detail</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeRun.steps.length === 0 ? (
-                        <tr>
-                          <td colSpan={3} className="text-muted">
-                            Run started; awaiting tool or completion events.
-                          </td>
-                        </tr>
-                      ) : (
-                        activeRun.steps.map((step) => (
-                          <tr key={`${step.seq}-${step.kind}`}>
-                            <td className="tabular">#{step.seq}</td>
-                            <td>
-                              <span className={`status-tag ${step.statusClass}`}>
-                                {step.label}
-                              </span>
-                            </td>
-                            <td className="font-mono text-muted" style={{ wordBreak: 'break-word' }}>
-                              {step.detail}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Seq</TableHeaderCell>
+                      <TableHeaderCell>Stage / Event</TableHeaderCell>
+                      <TableHeaderCell>Detail</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {activeRun.steps.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={3} className="sys-note">
+                          Run started; awaiting tool or completion events.
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      activeRun.steps.map((step) => (
+                        <TableRow key={`${step.seq}-${step.kind}`}>
+                          <TableCell mono>#{step.seq}</TableCell>
+                          <TableCell>
+                            <Badge tone={stepTone(step.statusClass)}>{step.label}</Badge>
+                          </TableCell>
+                          <TableCell mono style={{ wordBreak: 'break-word' }}>
+                            {step.detail}
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
             )}
-          </section>
+          </Card>
         </div>
       )}
-    </div>
+    </PageFrame>
   );
 };

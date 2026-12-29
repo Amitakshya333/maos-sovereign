@@ -184,7 +184,7 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
                 initials={computeInitials(s.name)}
                 color={s.color}
                 glyph={s.glyph}
-                size={44}
+                size={40}
               />
             ))}
           </div>
@@ -283,7 +283,7 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
                 initials={initials}
                 color={color}
                 glyph={glyph}
-                size={96}
+                size={64}
               />
             </div>
             <div className="cw-create-look-block">
@@ -357,7 +357,7 @@ export const CreateCoworkerView: React.FC<CreateCoworkerViewProps> = ({
                   initials={computeInitials(sug.name)}
                   color={sug.color}
                   glyph={sug.glyph}
-                  size={44}
+                  size={40}
                 />
                 <div className="cw-suggestion-name">{sug.name}</div>
                 <div className="cw-suggestion-role">{sug.role}</div>

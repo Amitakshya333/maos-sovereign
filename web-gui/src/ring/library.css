@@ -1,0 +1,51 @@
+/* G5 Library page layout (Desk). Values are tokens only; the shared
+   cw-split-*/cw-mem-* rules still live in ring.css pending G9 cleanup. */
+
+.lib-split {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: var(--space-16);
+  min-height: 0;
+  height: 100%;
+}
+
+.lib-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.lib-actions .dk-input {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+.lib-error {
+  padding: var(--space-12);
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-btn);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.lib-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.lib-preview-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lib-split {
+    gap: var(--space-12);
+  }
+}

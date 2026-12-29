@@ -1,0 +1,870 @@
+/* MAOS Desk Redesign — G3 Coworkers Workspace (docs/gui/PLAN.md §3.4 & §4 G3).
+ * Imported in RingWorkspaceView.tsx immediately after ./ring.css.
+ * Strict Rule-4 discipline: tokens only, zero hex/rgba/rgb, zero numeric
+ * font-size, border-radius, or box-shadow values. Works in dark, light,
+ * high-contrast, and prefers-reduced-motion.
+ */
+
+/* ==========================================================================
+   CoworkerAvatar Identity Frames (§3.4: 20 | 28 | 40 | 64 only)
+   ========================================================================== */
+
+.cw-visi-avatar,
+.cw-ring-token {
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-none);
+}
+
+.cw-ring-token {
+  color: var(--swatch-bg, var(--text));
+}
+
+.cw-rt-20 {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-avatar-sm);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+}
+
+.cw-rt-28 {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-avatar-md);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+}
+
+.cw-rt-40 {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-avatar-lg);
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+}
+
+.cw-rt-64 {
+  width: 64px;
+  height: 64px;
+  border-radius: var(--radius-avatar-xl);
+  font-size: var(--text-display);
+  line-height: var(--lh-display);
+}
+
+.cw-ring-inner {
+  inset: 2px;
+  border-color: var(--swatch-bg, var(--hairline-strong));
+  opacity: 0.5;
+}
+
+.cw-ring-token.is-working .cw-ring-inner {
+  border-color: var(--accent);
+  opacity: 1;
+}
+
+/* ==========================================================================
+   Workspace Shell & Contacts Column (280px, 48px rows)
+   ========================================================================== */
+
+.cw-shell {
+  background: var(--canvas);
+  color: var(--text);
+}
+
+.cw-contacts-col {
+  width: 280px;
+  min-width: 280px;
+  border-right: 1px solid var(--hairline);
+  background: var(--canvas);
+}
+
+.cw-contacts-top {
+  padding: var(--space-12) var(--space-12) var(--space-8);
+  gap: var(--space-8);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--canvas);
+}
+
+.cw-contacts-col .cw-search-wrap input.cw-search-input {
+  height: var(--h-sm);
+  border-radius: var(--radius-input);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-inset);
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+}
+
+.cw-contacts-col .cw-search-wrap input.cw-search-input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 0;
+  border-color: var(--accent);
+}
+
+.cw-contacts-tabs {
+  gap: var(--space-2);
+}
+
+.cw-contacts-tab {
+  height: var(--h-xs);
+  padding: 0 var(--space-8);
+  border: 1px solid transparent;
+  border-radius: var(--radius-input);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.cw-contacts-tab:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.cw-contacts-tab.active {
+  background: var(--surface-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.cw-contacts-list {
+  padding: var(--space-4) 0;
+  gap: 0;
+}
+
+.cw-contact-row {
+  position: relative;
+  min-height: 48px;
+  padding: var(--space-4) var(--space-12);
+  border-radius: 0;
+  border: none;
+  border-left: 2px solid transparent;
+  background: transparent;
+  gap: var(--space-8);
+  color: var(--text);
+  transition: background-color var(--dur-hover) var(--ease-standard),
+    border-color var(--dur-hover) var(--ease-standard);
+}
+
+.cw-contact-row:hover {
+  background: var(--surface-hover);
+}
+
+.cw-contact-row.active {
+  background: var(--surface-raised);
+  border-color: transparent;
+  border-left-color: var(--accent);
+}
+
+.cw-contact-row:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.cw-contact-name {
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-contact-time {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+.cw-contact-preview {
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Thread Header
+   ========================================================================== */
+
+.cw-thread-header {
+  height: 44px;
+  padding: 0 var(--space-16);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--canvas);
+}
+
+.cw-header-coworker-chip {
+  padding: var(--space-2) var(--space-8) var(--space-2) var(--space-2);
+  border-radius: var(--radius-btn);
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-thread-tab {
+  height: var(--h-xs);
+  border-radius: var(--radius-input);
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+}
+
+.cw-thread-tab.active {
+  background: var(--surface-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+/* ==========================================================================
+   Conversation Feed: Empty State (§3.4) & Messages (§4 G3)
+   ========================================================================== */
+
+.cw-main {
+  background: var(--canvas);
+}
+
+.cw-feed {
+  background: var(--canvas);
+  padding: var(--space-24);
+}
+
+.cw-empty-greeting {
+  margin: auto;
+  width: 100%;
+  max-width: 640px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8);
+  padding: var(--space-32) 0;
+}
+
+.cw-visi-greeting-frame {
+  width: 64px;
+  height: 64px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: var(--radius-avatar-xl);
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline);
+  user-select: none;
+}
+
+.cw-greeting-name {
+  margin: var(--space-4) 0 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-3xl);
+  line-height: var(--lh-3xl);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-greeting-text {
+  margin: 0;
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  color: var(--text-muted);
+  max-width: 52ch;
+}
+
+.cw-visi-greeting-hint {
+  margin-top: var(--space-2);
+}
+
+.cw-suggestion-chips {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-4);
+  margin-top: var(--space-12);
+}
+
+.cw-suggestion-chip {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: var(--h-md);
+  padding: var(--space-6) var(--space-12);
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--shadow-none);
+  transition: background-color var(--dur-hover) var(--ease-standard),
+    border-color var(--dur-hover) var(--ease-standard),
+    color var(--dur-hover) var(--ease-standard);
+}
+
+.cw-suggestion-chip:hover {
+  background: var(--surface-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.cw-suggestion-chip:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--space-2);
+}
+
+.cw-date-sep {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+  padding: var(--space-4) var(--space-12);
+}
+
+/* User message: --accent-fill bubble with --accent-ink text, --radius-bubble */
+.cw-bubble-user {
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-bubble);
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  border: none;
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  box-shadow: var(--shadow-none);
+}
+
+/* Assistant text sits directly on --canvas with no bubble */
+.cw-bubble-bot {
+  padding: var(--space-2) 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  border: none;
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  box-shadow: var(--shadow-none);
+}
+
+.cw-activity-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-4) 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+.cw-shimmer-label {
+  background: none;
+  color: var(--text-muted);
+  animation: none;
+}
+
+.cw-elapsed-timer {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Steps Pill & Mono Step Lines
+   ========================================================================== */
+
+.cw-steps-pill {
+  height: var(--h-xs);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: 0 var(--space-8);
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+}
+
+.cw-steps-pill:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.cw-steps-panel {
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  box-shadow: var(--shadow-none);
+}
+
+.cw-worked-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.cw-worked-step {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-2);
+}
+
+.cw-step-agent {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+.cw-steps-fail-badge {
+  padding: 0 var(--space-6);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-input);
+  background: var(--pill-red-bg);
+  color: var(--pill-red-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+}
+
+.cw-steps-reason-line {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+  font-style: normal;
+}
+
+/* StepFeed mono tool lines */
+.ring-tool-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-height: var(--h-xs);
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--radius-input);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+}
+
+.ring-tool-chip-btn:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+/* ==========================================================================
+   Flat Kit Cards: PlanCard, DoneCard, ApprovalCard, InlineCard
+   ========================================================================== */
+
+.cw-desk-card.dk-card {
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-none);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+}
+
+.cw-desk-card .dk-card-header {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.cw-desk-card-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.cw-desk-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.ring-card-title {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  margin-bottom: var(--space-4);
+}
+
+.ring-plan-step {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.ring-approval-summary {
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  font-weight: var(--weight-title);
+  color: var(--text);
+  margin-bottom: var(--space-4);
+}
+
+/* Keep Deny equal in size, contrast, and weight to Allow (never smaller/dimmer) */
+.ring-approval-btns,
+.cw-inline-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+}
+
+.ring-btn,
+.cw-btn {
+  min-height: var(--h-sm);
+  height: var(--h-sm);
+  padding: 0 var(--space-12);
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--weight-label);
+  opacity: 1;
+  box-shadow: var(--shadow-none);
+}
+
+.ring-btn:hover:not(:disabled),
+.cw-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-bright);
+}
+
+.ring-btn-primary,
+.cw-btn-primary {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  border-color: var(--accent-fill);
+}
+
+.ring-btn-primary:hover:not(:disabled),
+.cw-btn-primary:hover:not(:disabled) {
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
+}
+
+.ring-btn-deny {
+  background: var(--surface-raised);
+  color: var(--text);
+  border-color: var(--hairline-strong);
+  opacity: 1;
+}
+
+.cw-desk-card.ring-approval-email {
+  border-color: var(--warning);
+}
+
+/* ==========================================================================
+   Composer: Single Bordered Box, Bottom Row, Mono Hint Line
+   ========================================================================== */
+
+.cw-composer-wrap {
+  padding: var(--space-8) var(--space-24) var(--space-12);
+  border-top: 1px solid var(--hairline);
+  background: var(--canvas);
+}
+
+.cw-pill-composer {
+  max-width: 780px;
+  margin: 0 auto;
+  min-height: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-6);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-group);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-none);
+  transition: border-color var(--dur-hover) var(--ease-standard);
+}
+
+.cw-pill-composer:hover {
+  border-color: var(--border-bright);
+}
+
+.cw-pill-composer:focus-within {
+  border-color: var(--accent);
+}
+
+.cw-pill-composer .cw-composer-textarea {
+  width: 100%;
+  min-height: var(--h-md);
+  max-height: 160px;
+  padding: var(--space-2) 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  resize: none;
+}
+
+.cw-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.cw-composer-footer-left,
+.cw-composer-footer-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.cw-composer-plus-btn,
+.cw-tool-icon-btn {
+  width: var(--h-sm);
+  height: var(--h-sm);
+  border-radius: var(--radius-input);
+  border: 1px solid var(--hairline);
+  background: var(--surface-raised);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.cw-composer-plus-btn:hover,
+.cw-tool-icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+  border-color: var(--border-bright);
+}
+
+.cw-circle-send-btn,
+.cw-circle-stop-btn {
+  width: var(--h-sm);
+  height: var(--h-sm);
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-raised);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.cw-circle-send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cw-circle-send-btn.ready {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: var(--accent-ink);
+}
+
+.cw-circle-send-btn.ready:hover {
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
+}
+
+.cw-circle-stop-btn {
+  background: var(--surface-active);
+  color: var(--text);
+  border-color: var(--hairline-strong);
+}
+
+.cw-composer-hint {
+  max-width: 780px;
+  margin: var(--space-6) auto 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+.cw-composer-hint-sep {
+  color: var(--text-faint);
+}
+
+/* ==========================================================================
+   Right Panel (340px with kit Tabs) & Inspector Drawer
+   ========================================================================== */
+
+.cw-right-panel {
+  width: 340px;
+  min-width: 300px;
+  border-left: 1px solid var(--hairline);
+  background: var(--canvas);
+}
+
+.cw-right-tabs-wrap {
+  padding: 0 var(--space-12);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--canvas);
+  overflow-x: auto;
+}
+
+.cw-right-tabs-wrap .dk-tabs {
+  border-bottom: none;
+}
+
+.cw-right-body {
+  padding: var(--space-12);
+  background: var(--canvas);
+}
+
+.cw-ctx-card {
+  padding: var(--space-12);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  box-shadow: var(--shadow-none);
+}
+
+.cw-ctx-title {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.cw-pulled-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+}
+
+.cw-inspector-drawer {
+  width: 360px;
+  min-width: 320px;
+  border-left: 1px solid var(--hairline);
+  background: var(--canvas);
+  box-shadow: var(--shadow-none);
+}
+
+.cw-inspector-head {
+  border-bottom: 1px solid var(--hairline);
+  background: var(--canvas);
+}
+
+.cw-inspector-title {
+  font-size: var(--text-md);
+  line-height: var(--lh-md);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-inspector-ids {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Create Coworker & Onboarding Cards
+   ========================================================================== */
+
+.cw-create-form-card,
+.cw-d7-card,
+.cw-suggestion-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-none);
+}
+
+.cw-d7-title {
+  font-size: var(--text-3xl);
+  line-height: var(--lh-3xl);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.cw-d7-body {
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  color: var(--text-muted);
+}
+
+.cw-suggestion-card:hover {
+  background: var(--surface-raised);
+  border-color: var(--border-bright);
+}
+
+/* ==========================================================================
+   High-Contrast & Reduced Motion Safety
+   ========================================================================== */
+
+[data-theme='high-contrast'] .cw-contact-row.active {
+  border-left-color: var(--accent);
+  outline: 1px solid var(--hairline-strong);
+  outline-offset: -1px;
+}
+
+[data-theme='high-contrast'] .cw-desk-card.ring-approval-email {
+  border-color: var(--warning);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cw-stream-fade,
+  .cw-loading-dots span,
+  .cw-ring-token.is-working .cw-ring-inner,
+  .cw-avatar-working-dots i {
+    animation: none;
+  }
+}

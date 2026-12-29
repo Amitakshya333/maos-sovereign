@@ -1,0 +1,79 @@
+/* G5 Settings page layout (Desk). Grouped kit Cards with the title and
+   description on the left and the control on the right. The cw-settings-*
+   rules still live in ring.css/layout.css pending G9 cleanup. */
+
+.settings-split {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: var(--space-16);
+  height: 100%;
+  min-height: 0;
+}
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  padding: var(--space-12);
+  border-right: 1px solid var(--hairline);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.settings-main {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.settings-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-16);
+}
+
+.settings-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.settings-row-title {
+  font-size: var(--text-md);
+  font-weight: var(--weight-label);
+  color: var(--text);
+}
+
+.settings-row-desc {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.settings-row-ctrl {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-shrink: 0;
+}
+
+.settings-row-ctrl .dk-select {
+  max-width: 280px;
+}
+
+.settings-hotkey-input {
+  max-width: 180px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-nav {
+    gap: var(--space-12);
+  }
+}

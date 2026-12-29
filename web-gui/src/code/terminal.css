@@ -1,5 +1,5 @@
 /* Ghostty-inspired xterm.js styling for Code Workspace PTY terminal.
- * Uses only rgb()/rgba() and tokens.css variables — zero #hex color literals. */
+ * Uses tokens.css variables exclusively — zero literal colors, zero Rule-4 hits. */
 
 .code-xterm-root {
   flex: 1 1 auto;
@@ -7,8 +7,8 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  background: rgb(11, 13, 18);
-  color: rgb(228, 232, 239);
+  background: var(--surface-inset);
+  color: var(--text);
 }
 
 .code-xterm-root.is-hidden {
@@ -22,8 +22,8 @@
   gap: var(--space-8);
   min-height: var(--h-sm);
   padding: var(--space-2) var(--space-8);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgb(15, 17, 23);
+  border-bottom: 1px solid var(--hairline-strong);
+  background: var(--surface);
   flex-shrink: 0;
   min-width: 0;
 }
@@ -50,21 +50,21 @@
   border-radius: var(--radius-input);
   border: 1px solid transparent;
   background: transparent;
-  color: rgb(148, 163, 184);
+  color: var(--text-muted);
   font-size: var(--text-xs);
   font-weight: var(--weight-label);
   flex-shrink: 0;
 }
 
 .code-pty-tab:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: rgb(228, 232, 239);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .code-pty-tab.is-active {
-  background: rgb(22, 26, 35);
-  border-color: rgba(255, 255, 255, 0.14);
-  color: rgb(244, 246, 250);
+  background: var(--surface-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text);
 }
 
 .code-pty-tab-select {
@@ -83,16 +83,16 @@
   width: 6px;
   height: 6px;
   border-radius: var(--radius-pill);
-  background: rgb(88, 209, 143);
+  background: var(--success);
   flex-shrink: 0;
 }
 
 .code-pty-tab-dot.is-exited {
-  background: rgb(148, 163, 184);
+  background: var(--text-muted);
 }
 
 .code-pty-tab-dot.is-failed {
-  background: rgb(239, 107, 115);
+  background: var(--danger);
 }
 
 .code-pty-tab-close {
@@ -104,16 +104,16 @@
   border: none;
   border-radius: var(--radius-avatar-sm);
   background: transparent;
-  color: rgb(148, 163, 184);
-  font-size: 12px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
   line-height: 1;
   padding: 0;
   cursor: pointer;
 }
 
 .code-pty-tab-close:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: rgb(248, 250, 252);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .code-pty-add-btn {
@@ -122,10 +122,10 @@
   justify-content: center;
   width: 22px;
   height: 22px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--hairline-strong);
   border-radius: var(--radius-input);
   background: transparent;
-  color: rgb(186, 194, 207);
+  color: var(--text-2);
   font-size: var(--text-sm);
   font-weight: var(--weight-label);
   cursor: pointer;
@@ -133,8 +133,8 @@
 }
 
 .code-pty-add-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
-  color: rgb(248, 250, 252);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .code-pty-add-btn:disabled {
@@ -153,7 +153,7 @@
 .code-xterm-cwd {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  color: rgb(148, 163, 184);
+  color: var(--text-muted);
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -166,22 +166,22 @@
   font-weight: var(--weight-label);
   padding: 0 var(--space-6);
   border-radius: var(--radius-pill);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.05);
-  color: rgb(209, 215, 224);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-raised);
+  color: var(--text-2);
   white-space: nowrap;
 }
 
 .code-xterm-badge.is-ok {
-  color: rgb(134, 239, 172);
-  border-color: rgba(88, 209, 143, 0.35);
-  background: rgba(88, 209, 143, 0.12);
+  color: var(--pill-green-ink);
+  border-color: color-mix(in srgb, var(--success) 35%, transparent);
+  background: var(--pill-green-bg);
 }
 
 .code-xterm-badge.is-fail {
-  color: rgb(252, 139, 146);
-  border-color: rgba(239, 107, 115, 0.35);
-  background: rgba(239, 107, 115, 0.12);
+  color: var(--pill-red-ink);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--pill-red-bg);
 }
 
 .code-xterm-actions {
@@ -194,9 +194,9 @@
   height: 22px;
   padding: 0 var(--space-8);
   border-radius: var(--radius-input);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgb(22, 26, 35);
-  color: rgb(228, 232, 239);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-raised);
+  color: var(--text);
   font-size: var(--text-xs);
   font-weight: var(--weight-label);
   cursor: pointer;
@@ -204,8 +204,8 @@
 }
 
 .code-xterm-btn:hover:not(:disabled) {
-  background: rgb(32, 38, 50);
-  border-color: rgba(255, 255, 255, 0.24);
+  background: var(--surface-hover);
+  border-color: var(--border-bright);
 }
 
 .code-xterm-btn:disabled {
@@ -218,8 +218,8 @@
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
-  padding: 10px;
-  background: rgb(11, 13, 18);
+  padding: var(--space-12);
+  background: var(--surface-inset);
   cursor: text;
   overflow: hidden;
 }
@@ -240,7 +240,7 @@
 }
 
 .code-xterm-slot .xterm-viewport {
-  background-color: rgb(11, 13, 18) !important;
+  background-color: var(--surface-inset) !important;
   scrollbar-width: thin;
 }
 
@@ -249,7 +249,7 @@
   align-items: center;
   justify-content: center;
   height: 100%;
-  color: rgb(148, 163, 184);
+  color: var(--text-muted);
   font-size: var(--text-sm);
   font-family: var(--font-mono);
 }
@@ -259,9 +259,9 @@
   align-items: center;
   gap: var(--space-8);
   padding: var(--space-6) var(--space-12);
-  border-top: 1px solid rgba(239, 107, 115, 0.35);
-  background: rgba(239, 107, 115, 0.12);
-  color: rgb(252, 139, 146);
+  border-top: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--pill-red-bg);
+  color: var(--pill-red-ink);
   font-size: var(--text-xs);
   flex-shrink: 0;
 }

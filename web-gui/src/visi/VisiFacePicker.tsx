@@ -148,9 +148,9 @@ function PickerControls({
             interactive
             freeLife
             onReactionLabel={setReactionLabel}
-            sizeHint={112}
+            sizeHint={64}
             label={`${coworkerName} face preview`}
-            style={{ width: 112, height: 112 }}
+            style={{ width: 64, height: 64 }}
             fallback={<span className="visi-picker-head-placeholder" aria-hidden="true" />}
           />
         </div>

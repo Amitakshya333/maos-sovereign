@@ -1,0 +1,24 @@
+/* G5 Memory page layout (Desk). The cw-mem-* rules still live in ring.css
+   pending G9 cleanup; this sheet only carries the kit-era layout bits. */
+
+.mem-back-row {
+  display: flex;
+  margin-bottom: var(--space-8);
+}
+
+.mem-more-anchor {
+  position: relative;
+}
+
+.mem-state-spaced {
+  margin-top: var(--space-12);
+}
+
+.mem-search-row .dk-input {
+  width: 100%;
+}
+
+.mem-add-form .dk-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}

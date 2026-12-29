@@ -1,7 +1,17 @@
-// In-app per-user mail: folders, search, two-pane reader, coworker handoffs.
+// In-app per-user mail: folders, search, three-pane reader, coworker handoffs.
 // Identity is scoped by the signed-in Bearer token; no external inbox URL is used.
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  ErrorState,
+  Input,
+  PageFrame,
+  Skeleton,
+  Tabs,
+} from '../components/kit';
 import { ContactsView } from './ContactsView';
 import { stripEvidenceMarkers } from './mailModel';
 import { getMailMessage, listMailMessages, markMailMessageRead } from './ringClient';
@@ -35,7 +45,9 @@ function errText(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
-export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = ({ onGoCoworkers }) => {
+export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = ({
+  onGoCoworkers,
+}) => {
   const { token } = useSession();
   const [tab, setTab] = useState<Tab>('messages');
   const [folder, setFolder] = useState<Folder>('inbox');
@@ -117,119 +129,138 @@ export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = (
   };
 
   return (
-    <div className="cw-mail-page" data-testid="mail-view">
-      <header className="cw-mail-head">
-        <h1>Mail</h1>
-        {account ? (
-          <span className="cw-mail-pill" data-testid="mail-account-pill">
-            {account.display_name ? `${account.display_name} · ` : ''}
-            {account.email_address}
-          </span>
-        ) : (
-          <span className="cw-mail-pill" data-testid="mail-account-pill">
-            No mailbox assigned
-          </span>
-        )}
-        {reader === 'mailpit' && (
-          <span className="cw-mail-warn-pill" data-testid="mail-demo-pill">
-            Demo catch-all (Mailpit)
-          </span>
-        )}
-        <span style={{ flex: 1 }} />
-        <button type="button" className="cw-btn cw-btn-primary" onClick={handleCompose}>
-          Compose with Coworker
-        </button>
-      </header>
-
-      <div className="cw-mail-tabs" role="tablist" aria-label="Mail sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'messages'}
-          className={`cw-btn${tab === 'messages' ? ' cw-btn-primary' : ''}`}
-          onClick={() => setTab('messages')}
-        >
-          Messages
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'contacts'}
-          className={`cw-btn${tab === 'contacts' ? ' cw-btn-primary' : ''}`}
-          onClick={() => setTab('contacts')}
-        >
-          Contacts
-        </button>
-      </div>
-
+    <PageFrame
+      title="Mail"
+      subtitle="Per-user local mailbox scoped to your session."
+      wide
+      testId="mail-view"
+      actions={
+        <div className="cw-mail-header-actions">
+          {account ? (
+            <span className="cw-mail-pill" data-testid="mail-account-pill">
+              {account.display_name ? `${account.display_name} · ` : ''}
+              {account.email_address}
+            </span>
+          ) : (
+            <span className="cw-mail-pill" data-testid="mail-account-pill">
+              No mailbox assigned
+            </span>
+          )}
+          {reader === 'mailpit' && (
+            <span className="cw-mail-warn-pill" data-testid="mail-demo-pill">
+              Demo catch-all (Mailpit)
+            </span>
+          )}
+          <Button variant="primary" size="sm" onClick={handleCompose}>
+            Compose with Coworker
+          </Button>
+        </div>
+      }
+      tabs={
+        <Tabs
+          ariaLabel="Mail sections"
+          value={tab}
+          onChange={setTab}
+          items={[
+            { id: 'messages', label: 'Messages' },
+            { id: 'contacts', label: 'Contacts' },
+          ]}
+        />
+      }
+    >
       {tab === 'contacts' ? (
         <ContactsView embedded />
       ) : (
-        <>
+        <div className="cw-mail-stack">
           {!account && !loading && (
-            <div className="cw-mail-empty" data-testid="mail-no-account">
-              No mailbox is assigned to this signed-in user yet. Ask an admin to assign one in
-              Settings, then reopen Mail.{' '}
-              <button
-                type="button"
-                className="cw-btn"
+            <div className="cw-mail-banner" data-testid="mail-no-account">
+              <span>
+                No mailbox is assigned to this signed-in user yet. Ask an admin to assign one in
+                Settings, then reopen Mail.
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => {
                   window.location.hash = '#/settings';
                 }}
               >
                 Open Settings
-              </button>
+              </Button>
             </div>
           )}
-          <div className="cw-mail-tabs" aria-label="Folders">
-            <button
-              type="button"
-              className={`cw-btn${folder === 'inbox' ? ' cw-btn-primary' : ''}`}
-              onClick={() => {
-                setFolder('inbox');
-                setSelectedId(null);
-                setDetail(null);
-              }}
-              data-testid="mail-folder-inbox"
-            >
-              Inbox{unreadCount > 0 ? ` (${unreadCount})` : ''}
-              {unreadCount > 0 && <span className="cw-mail-unread-dot" aria-label="unread" />}
-            </button>
-            <button
-              type="button"
-              className={`cw-btn${folder === 'sent' ? ' cw-btn-primary' : ''}`}
-              onClick={() => {
-                setFolder('sent');
-                setSelectedId(null);
-                setDetail(null);
-              }}
-              data-testid="mail-folder-sent"
-            >
-              Sent
-            </button>
-          </div>
 
-          <div className="cw-mail-layout">
+          <div className="cw-mail-workbench">
+            <nav className="cw-mail-folders" aria-label="Folders">
+              <button
+                type="button"
+                className={`cw-mail-folder-btn${folder === 'inbox' ? ' cw-mail-folder-btn--active' : ''}`}
+                aria-current={folder === 'inbox' ? 'true' : undefined}
+                onClick={() => {
+                  setFolder('inbox');
+                  setSelectedId(null);
+                  setDetail(null);
+                }}
+                data-testid="mail-folder-inbox"
+              >
+                <span>Inbox</span>
+                {unreadCount > 0 && (
+                  <span className="cw-mail-folder-count">
+                    <span>{unreadCount}</span>
+                    <span className="cw-mail-unread-dot" aria-label="unread" />
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`cw-mail-folder-btn${folder === 'sent' ? ' cw-mail-folder-btn--active' : ''}`}
+                aria-current={folder === 'sent' ? 'true' : undefined}
+                onClick={() => {
+                  setFolder('sent');
+                  setSelectedId(null);
+                  setDetail(null);
+                }}
+                data-testid="mail-folder-sent"
+              >
+                <span>Sent</span>
+              </button>
+            </nav>
+
             <div className="cw-mail-list">
-              <input
-                className="cw-mail-input cw-mail-search"
-                type="search"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                placeholder="Search mail…"
-                aria-label="Search mail"
-                data-testid="mail-search"
-              />
+              <div className="cw-mail-list-head">
+                <Input
+                  className="cw-mail-search"
+                  type="search"
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  placeholder="Search mail…"
+                  aria-label="Search mail"
+                  testId="mail-search"
+                />
+              </div>
               {error && (
-                <div className="cw-mail-error" role="alert">
-                  {error}
+                <div className="cw-mail-list-state">
+                  <ErrorState
+                    title="Could not load mail"
+                    message={error}
+                    onRetry={() => void load()}
+                  />
                 </div>
               )}
               {loading && messages.length === 0 ? (
-                <div className="cw-mail-empty">Loading mail…</div>
+                <div className="cw-mail-list-state">
+                  <Skeleton variant="rows" rows={5} />
+                </div>
               ) : messages.length === 0 ? (
-                <div className="cw-mail-empty">
-                  {folder === 'inbox' ? 'No incoming messages.' : 'No sent messages yet.'}
+                <div className="cw-mail-list-state">
+                  <EmptyState
+                    title={folder === 'inbox' ? 'No incoming messages' : 'No sent messages'}
+                    description={
+                      folder === 'inbox'
+                        ? 'Messages delivered to your mailbox appear here.'
+                        : 'Messages you send appear here.'
+                    }
+                  />
                 </div>
               ) : (
                 messages.map((m) => (
@@ -241,14 +272,14 @@ export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = (
                     data-testid={`mail-row-${m.id}`}
                   >
                     <span className="cw-mail-row-subject">
-                      {m.unread && <span className="cw-mail-unread-dot" aria-label="unread" />}{' '}
-                      {m.subject || '(no subject)'}
+                      {m.unread && <span className="cw-mail-unread-dot" aria-label="unread" />}
+                      <span>{m.subject || '(no subject)'}</span>
                     </span>
                     <span className="cw-mail-row-meta">
                       {folder === 'inbox' ? m.from_address : (m.to_addresses ?? []).join(', ')} ·{' '}
                       {fmtDate(m.sent_at || m.created_at || '')}
                     </span>
-                    {m.snippet && <span className="cw-mail-row-meta">{m.snippet}</span>}
+                    {m.snippet && <span className="cw-mail-row-snippet">{m.snippet}</span>}
                   </button>
                 ))
               )}
@@ -256,7 +287,7 @@ export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = (
 
             <section className="cw-mail-reader" aria-label="Message reader" data-testid="mail-reader">
               {detail ? (
-                <>
+                <div className="cw-mail-reader-inner">
                   <div className="cw-mail-reader-head">
                     <h2 className="cw-mail-reader-subject">{detail.subject || '(no subject)'}</h2>
                     <span className="cw-mail-meta-line">
@@ -272,7 +303,7 @@ export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = (
                     )}
                     <span className="cw-mail-meta-line">
                       {fmtDate(detail.sent_at || detail.created_at || '')}{' '}
-                      <span className="cw-mail-chip">{sourceLabel(detail.source)}</span>
+                      <Badge tone="muted">{sourceLabel(detail.source)}</Badge>
                     </span>
                   </div>
                   <div className="cw-mail-body">{stripEvidenceMarkers(detail.body_text ?? '')}</div>
@@ -282,21 +313,24 @@ export const MailView: React.FC<{ onGoCoworkers: (prompt: string) => void }> = (
                     </div>
                   )}
                   <div className="cw-mail-actions">
-                    <button type="button" className="cw-btn cw-btn-primary" onClick={handleReply}>
+                    <Button variant="primary" size="sm" onClick={handleReply}>
                       Reply with Coworker
-                    </button>
-                    <button type="button" className="cw-btn" onClick={handleCompose}>
+                    </Button>
+                    <Button variant="secondary" size="sm" onClick={handleCompose}>
                       Compose with Coworker
-                    </button>
+                    </Button>
                   </div>
-                </>
+                </div>
               ) : (
-                <div className="cw-mail-empty">Select a message to read it.</div>
+                <EmptyState
+                  title="Select a message"
+                  description="Choose a message from the list to read it here."
+                />
               )}
             </section>
           </div>
-        </>
+        </div>
       )}
-    </div>
+    </PageFrame>
   );
 };

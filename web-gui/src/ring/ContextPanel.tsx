@@ -1,6 +1,7 @@
 // P1.3 Right Context Panel: replaces Agents / Memory / Telemetry tabs.
 // Renders ONLY non-empty sections in exact P1.3 order. Never shows an empty "nothing" box.
 import React from 'react';
+import { StatusDot } from '../components/kit';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import type { CoworkerProfile } from './coworkerHelpers';
 import type { RingViewState } from './ringReducer';
@@ -164,7 +165,10 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
               <div className="cw-pulled-list">
                 {pulledIn.map((p) => (
                   <span key={p.id} className="cw-pulled-chip">
-                    <span className={`status-dot ${p.status === 'started' ? 'green' : p.status === 'failed' ? 'red' : 'muted'}`} />
+                    <StatusDot
+                      tone={p.status === 'started' ? 'ok' : p.status === 'failed' ? 'bad' : 'muted'}
+                      pulse={p.status === 'started'}
+                    />
                     <span>{p.name}</span>
                   </span>
                 ))}

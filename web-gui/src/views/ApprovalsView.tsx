@@ -1,7 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from '../api/sessionStore';
-import { AlertCircleIcon, ApprovalsIcon, CheckCircleIcon, RefreshIcon } from '../components/icons';
+import { CheckCircleIcon, RefreshIcon } from '../components/icons';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  PageFrame,
+  SectionLabel,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from '../components/kit';
 import type { ApprovalItem, AuditEvent } from '../types';
+import './approvals.css';
 
 interface ApprovalHistoryRow {
   approvalId: string;
@@ -47,7 +63,6 @@ function approvalArgRows(args: Record<string, unknown>): Array<{ label: string; 
   for (const [key, value] of Object.entries(args ?? {})) push(key, value);
   return rows;
 }
-
 
 function buildApprovalHistory(
   events: AuditEvent[],
@@ -98,10 +113,9 @@ function buildApprovalHistory(
       });
     } else if (isResolved) {
       const existing = byId.get(id);
-      const decision =
-        kind.endsWith('timeout')
-          ? 'timed_out'
-          : String(ev.decision ?? ev.outcome ?? 'resolved');
+      const decision = kind.endsWith('timeout')
+        ? 'timed_out'
+        : String(ev.decision ?? ev.outcome ?? 'resolved');
       byId.set(id, {
         approvalId: id,
         runId: String(ev.run_id ?? existing?.runId ?? ''),
@@ -114,6 +128,12 @@ function buildApprovalHistory(
   }
 
   return Array.from(byId.values()).reverse();
+}
+
+function decisionTone(decision: string): 'ok' | 'bad' | 'warn' {
+  if (decision === 'allowed') return 'ok';
+  if (decision === 'denied' || decision === 'timed_out') return 'bad';
+  return 'warn';
 }
 
 export const ApprovalsView: React.FC = () => {
@@ -171,181 +191,187 @@ export const ApprovalsView: React.FC = () => {
   const error = localError ?? approvalsError ?? auditError;
 
   return (
-    <div className="view-container" role="tabpanel" aria-label="Approvals Queue View" data-testid="approvals-view">
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Operator Approval Queue</h1>
-          <p className="view-desc">
-            Live queue of consequential tool executions paused for explicit human Allow or Deny confirmation, backed by historical audit decisions.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={() => void refresh()}
-          disabled={refreshing}
-          data-testid="approvals-refresh-btn"
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <RefreshIcon size={14} />
+    <div className="apr-root" role="tabpanel" aria-label="Approvals Queue View">
+      <PageFrame
+        title="Approvals"
+        subtitle="Consequential actions paused for explicit Allow or Deny confirmation, backed by the audit ledger."
+        testId="approvals-view"
+        actions={
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<RefreshIcon size={14} />}
+            loading={refreshing}
+            onClick={() => void refresh()}
+            testId="approvals-refresh-btn"
+          >
             {refreshing ? 'Refreshing…' : 'Refresh'}
-          </span>
-        </button>
-      </div>
+          </Button>
+        }
+      >
+        <div className="apr-stack">
+          {error && (
+            <ErrorState
+              title="Failed to query approvals"
+              message={error}
+              onRetry={() => void refresh()}
+              retryLabel="Retry"
+            />
+          )}
 
-      {error && (
-        <div className="state-box surface-card" style={{ borderColor: 'var(--status-red)' }}>
-          <AlertCircleIcon size={20} className="state-icon" />
-          <div className="state-title" style={{ color: 'var(--status-red)' }}>
-            Failed to Query Approvals
-          </div>
-          <p className="state-message">{error}</p>
-        </div>
-      )}
+          {actionError && (
+            <div className="apr-alert" role="alert">
+              <strong>Approval action failed:</strong> {actionError}
+            </div>
+          )}
 
-      {actionError && (
-        <div className="inline-card approval" role="alert">
-          <strong>Approval action failed:</strong> {actionError}
-        </div>
-      )}
+          <section className="apr-group" aria-label="Pending approvals">
+            <SectionLabel label="pending approvals" count={pendingApprovals.length} />
 
-      <section className="mc-card surface-card">
-        <div className="mc-card-header">
-          <h2 className="mc-card-title tabular">Pending Approvals ({pendingApprovals.length})</h2>
-        </div>
-
-        {pendingApprovals.length === 0 ? (
-          <div className="state-box surface-inset" data-testid="approvals-empty">
-            <CheckCircleIcon size={22} className="state-icon" />
-            <div className="state-title">No Pending Consequential Approvals</div>
-            <p className="state-message">
-              When an agent requests <code className="inline-code">write_file</code>,{' '}
-              <code className="inline-code">run_sandbox</code>,{' '}
-              <code className="inline-code">make_docx</code>,{' '}
-              <code className="inline-code">make_pptx</code>, or{' '}
-              <code className="inline-code">make_xlsx</code>, the pending checkpoint appears both inline in Team Chat and in this queue.
-            </p>
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {pendingApprovals.map((apr) => (
-              <div key={apr.id} className="inline-card approval" data-testid={`queue-approval-${apr.id}`}>
-                <div className="hit-head">
-                  <span>
-                    <strong>{apr.tool}</strong> · <span className="font-mono">{apr.id}</span>
-                  </span>
-                  <span className="status-tag status-pending">risk: {apr.risk}</span>
-                </div>
-                <pre className="code-block">
-                  {approvalArgRows(apr.args ?? {})
-                    .map((r) => `${r.label}: ${r.value}`)
-                    .join('\n')}
-                </pre>
-                {confirmingAllowId === apr.id && (
-                  <div className="inline-card approval" role="alert" data-testid={`queue-allow-confirm-${apr.id}`}>
-                    <strong>High-risk action.</strong> Confirm allow for {plainToolLabel(apr.tool)}?
-                    <div className="btn-row">
-                      <button
-                        type="button"
-                        className="btn-allow"
-                        disabled={submittingId === apr.id}
-                        onClick={() => void handleDecision(apr.id, true)}
-                      >
-                        Confirm allow
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-deny"
-                        onClick={() => setConfirmingAllowId(null)}
-                      >
-                        Cancel
-                      </button>
+            {pendingApprovals.length === 0 ? (
+              <EmptyState
+                testId="approvals-empty"
+                icon={<CheckCircleIcon size={20} />}
+                title="No pending consequential approvals"
+                description={
+                  <>
+                    When an agent requests <code className="apr-inline-code">write_file</code>,{' '}
+                    <code className="apr-inline-code">run_sandbox</code>,{' '}
+                    <code className="apr-inline-code">make_docx</code>,{' '}
+                    <code className="apr-inline-code">make_pptx</code>, or{' '}
+                    <code className="apr-inline-code">make_xlsx</code>, the checkpoint appears both
+                    inline in Team Chat and in this queue.
+                  </>
+                }
+              />
+            ) : (
+              <div className="apr-list">
+                {pendingApprovals.map((apr) => (
+                  <Card
+                    key={apr.id}
+                    className="apr-card"
+                    testId={`queue-approval-${apr.id}`}
+                    header={
+                      <div className="apr-card-head">
+                        <span className="apr-card-title">
+                          <strong>{apr.tool}</strong>
+                          <span className="apr-mono">· {apr.id}</span>
+                        </span>
+                        <Badge tone="warn">risk: {apr.risk}</Badge>
+                      </div>
+                    }
+                    footer={
+                      <div className="apr-btn-row">
+                        <Button
+                          variant="primary"
+                          size="md"
+                          disabled={submittingId === apr.id}
+                          onClick={() => {
+                            if (apr.risk.toLowerCase().includes('high')) {
+                              setConfirmingAllowId(apr.id);
+                            } else {
+                              void handleDecision(apr.id, true);
+                            }
+                          }}
+                        >
+                          Allow
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          disabled={submittingId === apr.id}
+                          onClick={() => void handleDecision(apr.id, false)}
+                        >
+                          Deny
+                        </Button>
+                      </div>
+                    }
+                  >
+                    <div className="apr-body">
+                      <pre className="apr-code">
+                        {approvalArgRows(apr.args ?? {})
+                          .map((r) => `${r.label}: ${r.value}`)
+                          .join('\n')}
+                      </pre>
+                      {confirmingAllowId === apr.id && (
+                        <div
+                          className="apr-confirm"
+                          role="alert"
+                          data-testid={`queue-allow-confirm-${apr.id}`}
+                        >
+                          <span>
+                            <strong>High-risk action.</strong> Confirm allow for{' '}
+                            {plainToolLabel(apr.tool)}?
+                          </span>
+                          <div className="apr-btn-row">
+                            <Button
+                              variant="primary"
+                              size="md"
+                              disabled={submittingId === apr.id}
+                              onClick={() => void handleDecision(apr.id, true)}
+                            >
+                              Confirm allow
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="md"
+                              onClick={() => setConfirmingAllowId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
-                <div className="btn-row">
-                  <button
-                    type="button"
-                    className="btn-allow"
-                    disabled={submittingId === apr.id}
-                    onClick={() => {
-                      if (apr.risk.toLowerCase().includes('high')) {
-                        setConfirmingAllowId(apr.id);
-                      } else {
-                        void handleDecision(apr.id, true);
-                      }
-                    }}
-                  >
-                    Allow
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-deny"
-                    disabled={submittingId === apr.id}
-                    onClick={() => void handleDecision(apr.id, false)}
-                  >
-                    Deny
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="mc-card surface-card">
-        <div className="mc-card-header">
-          <h2 className="mc-card-title tabular" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <ApprovalsIcon size={15} />
-            Historical Approval Decisions ({history.length})
-          </h2>
-        </div>
-
-        {history.length === 0 ? (
-          <div className="text-muted" style={{ fontSize: 13 }}>
-            No prior approval requests recorded in the audit ledger yet.
-          </div>
-        ) : (
-          <div className="table-responsive">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Approval ID</th>
-                  <th>Run ID</th>
-                  <th>Tool</th>
-                  <th>Risk</th>
-                  <th>Decision</th>
-                  <th>Timestamp</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.map((row) => (
-                  <tr key={row.approvalId}>
-                    <td className="font-mono">{row.approvalId}</td>
-                    <td className="font-mono text-muted">{row.runId}</td>
-                    <td className="font-mono">{row.tool}</td>
-                    <td>{row.risk || '--'}</td>
-                    <td>
-                      <span
-                        className={`status-tag ${
-                          row.decision === 'allowed'
-                            ? 'status-done'
-                            : row.decision === 'denied' || row.decision === 'timed_out'
-                              ? 'status-failed'
-                              : 'status-pending'
-                        }`}
-                      >
-                        {row.decision.toUpperCase()}
-                      </span>
-                    </td>
-                    <td className="text-muted tabular">{row.ts}</td>
-                  </tr>
+                  </Card>
                 ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+              </div>
+            )}
+          </section>
+
+          <section className="apr-group" aria-label="Historical approval decisions">
+            <SectionLabel label="historical decisions" count={history.length} />
+            <Card padded={false}>
+              {history.length === 0 ? (
+                <p className="apr-empty-note">
+                  No prior approval requests recorded in the audit ledger yet.
+                </p>
+              ) : (
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Approval ID</TableHeaderCell>
+                      <TableHeaderCell>Run ID</TableHeaderCell>
+                      <TableHeaderCell>Tool</TableHeaderCell>
+                      <TableHeaderCell>Risk</TableHeaderCell>
+                      <TableHeaderCell>Decision</TableHeaderCell>
+                      <TableHeaderCell>Timestamp</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {history.map((row) => (
+                      <TableRow key={row.approvalId}>
+                        <TableCell mono>{row.approvalId}</TableCell>
+                        <TableCell mono className="apr-muted-cell">
+                          {row.runId}
+                        </TableCell>
+                        <TableCell mono>{row.tool}</TableCell>
+                        <TableCell>{row.risk || '--'}</TableCell>
+                        <TableCell>
+                          <Badge tone={decisionTone(row.decision)}>
+                            {row.decision.toUpperCase()}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="apr-muted-cell apr-tabular">{row.ts}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </Card>
+          </section>
+        </div>
+      </PageFrame>
     </div>
   );
 };

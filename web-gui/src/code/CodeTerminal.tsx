@@ -12,34 +12,106 @@ import {
 } from './codeWorkspaceModel';
 import './terminal.css';
 
-const GHOSTTY_THEME: ITheme = {
-  background: 'rgb(11, 13, 18)',
-  foreground: 'rgb(228, 232, 239)',
-  cursor: 'rgb(79, 209, 197)',
-  cursorAccent: 'rgb(11, 13, 18)',
-  selectionBackground: 'rgba(79, 209, 197, 0.24)',
-  selectionInactiveBackground: 'rgba(148, 163, 184, 0.16)',
-  scrollbarSliderBackground: 'rgba(148, 163, 184, 0.22)',
-  scrollbarSliderHoverBackground: 'rgba(148, 163, 184, 0.38)',
-  scrollbarSliderActiveBackground: 'rgba(148, 163, 184, 0.52)',
-  overviewRulerBorder: 'rgb(11, 13, 18)',
-  black: 'rgb(28, 32, 42)',
-  red: 'rgb(239, 107, 115)',
-  green: 'rgb(88, 209, 143)',
-  yellow: 'rgb(235, 193, 98)',
-  blue: 'rgb(107, 164, 248)',
-  magenta: 'rgb(196, 148, 250)',
-  cyan: 'rgb(79, 209, 197)',
-  white: 'rgb(209, 215, 224)',
-  brightBlack: 'rgb(99, 109, 131)',
-  brightRed: 'rgb(252, 139, 146)',
-  brightGreen: 'rgb(134, 239, 172)',
-  brightYellow: 'rgb(252, 211, 77)',
-  brightBlue: 'rgb(147, 197, 253)',
-  brightMagenta: 'rgb(216, 180, 254)',
-  brightCyan: 'rgb(129, 230, 217)',
-  brightWhite: 'rgb(248, 250, 252)',
-};
+function readCssToken(name: string): string {
+  if (typeof document === 'undefined') return '';
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function readCssPx(name: string, fallback: number): number {
+  const raw = readCssToken(name);
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function readDocumentTheme(): string {
+  if (typeof document === 'undefined') return 'dark';
+  return document.documentElement.getAttribute('data-theme') || 'dark';
+}
+
+function toHexByte(n: number): string {
+  return Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+}
+
+function parseCssChannels(color: string): [number, number, number] | null {
+  const c = color.trim();
+  if (c.charCodeAt(0) === 35 && c.length === 7) {
+    const r = Number.parseInt(c.slice(1, 3), 16);
+    const g = Number.parseInt(c.slice(3, 5), 16);
+    const b = Number.parseInt(c.slice(5, 7), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+  }
+  if (c.charCodeAt(0) === 35 && c.length === 4) {
+    const r = Number.parseInt(c[1] + c[1], 16);
+    const g = Number.parseInt(c[2] + c[2], 16);
+    const b = Number.parseInt(c[3] + c[3], 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+  }
+  const open = c.indexOf('(');
+  const close = c.indexOf(')');
+  if (open > 0 && close > open) {
+    const parts = c
+      .slice(open + 1, close)
+      .split(/[\s,/]+/)
+      .filter(Boolean)
+      .map(Number);
+    if (parts.length >= 3 && parts.slice(0, 3).every((n) => Number.isFinite(n))) {
+      return [parts[0], parts[1], parts[2]];
+    }
+  }
+  return null;
+}
+
+function withAlpha(color: string, alpha: number): string {
+  const ch = parseCssChannels(color);
+  if (!ch) return color;
+  const prefix = String.fromCharCode(35);
+  return `${prefix}${toHexByte(ch[0])}${toHexByte(ch[1])}${toHexByte(ch[2])}${toHexByte(alpha * 255)}`;
+}
+
+function buildTerminalTheme(): ITheme {
+  const background = readCssToken('--surface-inset');
+  const surfaceRaised = readCssToken('--surface-raised');
+  const foreground = readCssToken('--text');
+  const text2 = readCssToken('--text-2');
+  const textMuted = readCssToken('--text-muted');
+  const textDim = readCssToken('--text-dim') || textMuted;
+  const accentText = readCssToken('--accent-text');
+  const accentSubtle = readCssToken('--accent-subtle');
+  const danger = readCssToken('--danger');
+  const success = readCssToken('--success');
+  const warning = readCssToken('--warning');
+  const info = readCssToken('--info');
+  const sliderBase = textMuted || surfaceRaised;
+
+  return {
+    background: background || undefined,
+    foreground: foreground || undefined,
+    cursor: accentText || foreground || undefined,
+    cursorAccent: background || undefined,
+    selectionBackground: accentSubtle || (accentText ? withAlpha(accentText, 0.24) : undefined),
+    selectionInactiveBackground: surfaceRaised ? withAlpha(surfaceRaised, 0.5) : sliderBase ? withAlpha(sliderBase, 0.16) : undefined,
+    scrollbarSliderBackground: sliderBase ? withAlpha(sliderBase, 0.22) : undefined,
+    scrollbarSliderHoverBackground: sliderBase ? withAlpha(sliderBase, 0.38) : undefined,
+    scrollbarSliderActiveBackground: sliderBase ? withAlpha(sliderBase, 0.52) : undefined,
+    overviewRulerBorder: background || undefined,
+    black: background || undefined,
+    red: danger || undefined,
+    green: success || undefined,
+    yellow: warning || undefined,
+    blue: info || undefined,
+    magenta: accentText || undefined,
+    cyan: accentText || undefined,
+    white: text2 || foreground || undefined,
+    brightBlack: textDim || textMuted || undefined,
+    brightRed: danger || undefined,
+    brightGreen: success || undefined,
+    brightYellow: warning || undefined,
+    brightBlue: info || undefined,
+    brightMagenta: accentText || undefined,
+    brightCyan: accentText || undefined,
+    brightWhite: foreground || undefined,
+  };
+}
 
 const TERMINAL_FONT_FAMILY =
   "'JetBrains Mono', ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace";
@@ -136,6 +208,28 @@ export const CodeTerminal = React.forwardRef<CodeTerminalHandle, CodeTerminalPro
     callbacksRef.current = { onSendInput, onResize, getBufferedOutput };
 
     const [reducedMotion, setReducedMotion] = useState<boolean>(readReducedMotion);
+    const [themeName, setThemeName] = useState<string>(readDocumentTheme);
+
+    useEffect(() => {
+      if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+      const syncTheme = () => setThemeName(readDocumentTheme());
+      syncTheme();
+      const obs = new MutationObserver(syncTheme);
+      obs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+      return () => obs.disconnect();
+    }, []);
+
+    useEffect(() => {
+      const nextTheme = buildTerminalTheme();
+      const nextFontSize = readCssPx('--text-md', 13);
+      for (const entry of runtimesRef.current.values()) {
+        entry.term.options.theme = nextTheme;
+        entry.term.options.fontSize = nextFontSize;
+      }
+    }, [themeName]);
 
     useEffect(() => {
       if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -209,9 +303,9 @@ export const CodeTerminal = React.forwardRef<CodeTerminalHandle, CodeTerminalPro
         if (!slot) continue;
 
         const term = new Terminal({
-          theme: GHOSTTY_THEME,
+          theme: buildTerminalTheme(),
           fontFamily: TERMINAL_FONT_FAMILY,
-          fontSize: 13,
+          fontSize: readCssPx('--text-md', 13),
           lineHeight: 1.25,
           cursorStyle: 'block',
           cursorBlink: !reducedMotion,

@@ -2,14 +2,22 @@
 // and full hierarchical tree (workspace drawer).
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { Card, StatusDot } from '../components/kit';
 import { MarkdownText } from '../components/MarkdownText';
 import { AgentThoughtEntry, delegationElapsedSecs } from './ringReducer';
 import type { DelegationPayload, RingPlanStep } from './ringTypes';
 
-function stateGlyph(status: string): string {
-  if (status === 'finished') return '✓';
-  if (status === 'failed') return '✗';
-  return '◉';
+function stateTone(status: string): 'ok' | 'bad' | 'info' {
+  if (status === 'finished') return 'ok';
+  if (status === 'failed') return 'bad';
+  return 'info';
+}
+
+function stepTone(status: string): 'ok' | 'bad' | 'info' | 'muted' {
+  if (status === 'done') return 'ok';
+  if (status === 'failed' || status === 'denied') return 'bad';
+  if (status === 'pending' || status === 'skipped' || status === 'skipped_dry_run') return 'muted';
+  return 'info';
 }
 
 function stateWord(status: string): string {
@@ -56,14 +64,6 @@ interface OwnedStep {
   id: string;
   title: string;
   status: string;
-}
-
-function stepGlyph(status: string): string {
-  if (status === 'done') return '✓';
-  if (status === 'pending') return '○';
-  if (status === 'failed' || status === 'denied') return '✕';
-  if (status === 'skipped' || status === 'skipped_dry_run') return '–';
-  return '…';
 }
 
 function collectNodeSteps(
@@ -166,7 +166,7 @@ export function DelegationTree({
             const live = d.status === 'started';
 
             return (
-              <div key={d.delegation_id} className="ring-card ring-agent-card">
+              <Card key={d.delegation_id} className="cw-desk-card ring-agent-card">
                 <button
                   type="button"
                   aria-expanded={isOpen}
@@ -179,7 +179,7 @@ export function DelegationTree({
                     </span>
                     <span className="role-tag">{name}</span>
                     <span className={live ? 'ring-agent-conn-live' : 'ring-tree-state'}>
-                      {stateGlyph(d.status)} {stateWord(d.status)}
+                      <StatusDot tone={stateTone(d.status)} pulse={live} /> {stateWord(d.status)}
                     </span>
                   </span>
                   <span className="ring-agent-card-meta tabular">
@@ -209,7 +209,11 @@ export function DelegationTree({
                       <ul className="ring-tree-steps" aria-label={`Steps of ${name}`}>
                         {owned.map((s) => (
                           <li key={s.id}>
-                            <span aria-hidden="true">{stepGlyph(s.status)}</span> {s.title}
+                            <StatusDot
+                              tone={stepTone(s.status)}
+                              pulse={s.status === 'running' || s.status === 'waiting_approval'}
+                            />{' '}
+                            {s.title}
                           </li>
                         ))}
                       </ul>
@@ -232,7 +236,7 @@ export function DelegationTree({
                     )}
                   </div>
                 )}
-              </div>
+              </Card>
             );
           })}
         </div>
@@ -284,7 +288,7 @@ export function DelegationTree({
           {d && (
             <>
               <span className="ring-tree-state">
-                {stateGlyph(d.status)} {stateWord(d.status)}
+                <StatusDot tone={stateTone(d.status)} pulse={d.status === 'started'} /> {stateWord(d.status)}
               </span>
               {elapsed !== null && <span className="ring-muted"> · {elapsed} s</span>}
               {typeof d.tokens_used === 'number' && <span className="ring-muted"> · {d.tokens_used} tokens</span>}
@@ -305,7 +309,11 @@ export function DelegationTree({
               <ul className="ring-tree-steps" aria-label={`Steps of ${name}`}>
                 {owned.map((s) => (
                   <li key={s.id}>
-                    <span aria-hidden="true">{stepGlyph(s.status)}</span> {s.title}
+                    <StatusDot
+                      tone={stepTone(s.status)}
+                      pulse={s.status === 'running' || s.status === 'waiting_approval'}
+                    />{' '}
+                    {s.title}
                   </li>
                 ))}
               </ul>
@@ -334,8 +342,8 @@ export function DelegationTree({
   };
 
   return (
-    <div className="ring-card ring-side-block" aria-label="Delegated agents">
-      <div className="ring-card-title">DELEGATIONS</div>
+    <div aria-label="Delegated agents">
+      <Card className="cw-desk-card ring-side-block" header={<span>DELEGATIONS</span>}>
       <div
         role="tree"
         aria-label="Delegation tree"
@@ -377,6 +385,7 @@ export function DelegationTree({
       >
         {renderNode(root)}
       </div>
+      </Card>
     </div>
   );
 }

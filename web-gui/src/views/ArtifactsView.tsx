@@ -2,7 +2,25 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { downloadArtifact } from '../api/client';
 import { useSession } from '../api/sessionStore';
 import { SegmentedAllocationBar, type AllocationSegment } from '../components/TelemetryCharts';
-import { AlertCircleIcon, ArtifactsIcon, RefreshIcon } from '../components/icons';
+import { ArtifactsIcon, RefreshIcon } from '../components/icons';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  Input,
+  PageFrame,
+  Select,
+  Skeleton,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from '../components/kit';
+import './system.css';
 import type { ArtifactItem } from '../types';
 
 export const ArtifactsView: React.FC = () => {
@@ -82,165 +100,165 @@ export const ArtifactsView: React.FC = () => {
   };
 
   return (
-    <div className="view-container" role="tabpanel" aria-label="Artifact Store View" data-testid="artifacts-view">
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Safe Artifact Store</h1>
-          <p className="view-desc">
-            Registered deliverables inside confined workspace storage with SHA-256 checksums and ID-indexed downloads.
-          </p>
-        </div>
-        <button
+    <PageFrame
+      title="Safe Artifact Store"
+      subtitle="Registered deliverables inside confined workspace storage with SHA-256 checksums and ID-indexed downloads."
+      testId="artifacts-view"
+      actions={
+        <Button
           type="button"
-          className="btn-secondary"
+          variant="secondary"
+          size="sm"
+          icon={<RefreshIcon size={14} />}
           onClick={() => void load()}
           disabled={refreshing}
-          data-testid="artifacts-refresh-btn"
+          testId="artifacts-refresh-btn"
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <RefreshIcon size={14} />
-            {refreshing ? 'Refreshing…' : 'Refresh'}
-          </span>
-        </button>
-      </div>
-
-      <div className="kpi-strip surface-card">
-        <div className="kpi-cell">
-          <span className="metric-label">Total Artifacts</span>
-          <span className="metric-value tabular">{artifacts.length}</span>
-          <span className="metric-sub">Registered outputs</span>
+          {refreshing ? 'Refreshing…' : 'Refresh'}
+        </Button>
+      }
+    >
+      <div className="sys-kpi-strip" aria-label="Artifact summary">
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Total Artifacts</span>
+          <span className="sys-kpi-value">{artifacts.length}</span>
+          <span className="sys-kpi-sub">Registered outputs</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Spreadsheets (XLSX)</span>
-          <span className="metric-value tabular">{countByKind.xlsx}</span>
-          <span className="metric-sub">Workbooks &amp; charts</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Spreadsheets (XLSX)</span>
+          <span className="sys-kpi-value">{countByKind.xlsx}</span>
+          <span className="sys-kpi-sub">Workbooks &amp; charts</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Memos (DOCX)</span>
-          <span className="metric-value tabular">{countByKind.docx}</span>
-          <span className="metric-sub">Grounded Word reports</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Memos (DOCX)</span>
+          <span className="sys-kpi-value">{countByKind.docx}</span>
+          <span className="sys-kpi-sub">Grounded Word reports</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Decks (PPTX)</span>
-          <span className="metric-value tabular">{countByKind.pptx}</span>
-          <span className="metric-sub">Briefing presentations</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Decks (PPTX)</span>
+          <span className="sys-kpi-value">{countByKind.pptx}</span>
+          <span className="sys-kpi-sub">Briefing presentations</span>
         </div>
       </div>
 
       {artifacts.length > 1 && (
-        <section className="mc-card surface-card">
-          <div className="mc-card-header">
-            <h2 className="mc-card-title">Deliverable Breakdown</h2>
-            <span className="text-muted tabular" style={{ fontSize: 12 }}>
-              {artifacts.length} registered outputs
-            </span>
-          </div>
+        <Card
+          header={
+            <>
+              <span className="sys-card-title">Deliverable Breakdown</span>
+              <span className="sys-note">{artifacts.length} registered outputs</span>
+            </>
+          }
+        >
           <SegmentedAllocationBar segments={kindSegments} />
-        </section>
+        </Card>
       )}
 
       {error && (
-        <div className="state-box surface-card" data-testid="artifacts-error" style={{ borderColor: 'var(--status-red)' }}>
-          <AlertCircleIcon size={20} className="state-icon" />
-          <div className="state-title" style={{ color: 'var(--status-red)' }}>
-            Artifact Registry Error
-          </div>
-          <p className="state-message">{error}</p>
-        </div>
+        <ErrorState
+          title="Artifact Registry Error"
+          message={error}
+          testId="artifacts-error"
+          onRetry={() => void load()}
+        />
       )}
 
       {downloadError && (
-        <div className="inline-card approval" role="alert">
+        <div className="sys-alert sys-alert--error" role="alert">
           Download error: {downloadError}
         </div>
       )}
 
-      <section className="mc-card surface-card">
-        <div className="mc-card-header">
-          <div className="form-row-responsive" style={{ flex: '1 1 auto' }}>
-            <select
-              value={kindFilter}
-              onChange={(e) => setKindFilter(e.target.value)}
-              aria-label="Filter artifact kind"
-            >
-              <option value="all">All Kinds</option>
-              <option value="xlsx">xlsx</option>
-              <option value="docx">docx</option>
-              <option value="pptx">pptx</option>
-              <option value="png">png</option>
-              <option value="text">text</option>
-            </select>
-            <input
-              type="text"
-              className="input"
-              placeholder="Search by artifact ID, filename, or SHA-256…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </div>
-          <span className="text-muted tabular" style={{ fontSize: 12 }}>
-            Showing {filtered.length} artifact(s)
-          </span>
-        </div>
-
-        {error && artifacts.length === 0 ? (
-          <div className="text-muted" style={{ fontSize: 12 }}>
-            Artifact list unavailable while <code className="inline-code">/api/artifacts</code> is failing.
-          </div>
-        ) : loading ? (
-          <div className="state-box surface-inset" data-testid="artifacts-loading">
-            <ArtifactsIcon size={24} className="state-icon" />
-            <div className="state-title">Loading Artifacts Registry…</div>
-          </div>
-        ) : filtered.length === 0 ? (
-          <div className="state-box surface-inset" data-testid="artifacts-empty">
-            <ArtifactsIcon size={24} className="state-icon" />
-            <div className="state-title">No Artifacts Registered</div>
-            <p className="state-message">
-              No deliverables match the current filter. Approved <code className="inline-code">make_xlsx</code>,{' '}
-              <code className="inline-code">make_docx</code>,{' '}
-              <code className="inline-code">make_pptx</code>, and sandbox outputs appear here automatically.
+      <Card
+        padded={false}
+        header={
+          <>
+            <span className="row" style={{ flex: '1 1 auto' }}>
+              <Select
+                value={kindFilter}
+                onChange={(e) => setKindFilter(e.target.value)}
+                aria-label="Filter artifact kind"
+              >
+                <option value="all">All Kinds</option>
+                <option value="xlsx">xlsx</option>
+                <option value="docx">docx</option>
+                <option value="pptx">pptx</option>
+                <option value="png">png</option>
+                <option value="text">text</option>
+              </Select>
+              <Input
+                type="text"
+                placeholder="Search by artifact ID, filename, or SHA-256…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label="Search artifacts"
+              />
+            </span>
+            <span className="sys-note">Showing {filtered.length} artifact(s)</span>
+          </>
+        }
+      >
+        <div style={{ padding: 'var(--space-16)' }}>
+          {error && artifacts.length === 0 ? (
+            <p className="sys-note">
+              Artifact list unavailable while <code className="inline-code">/api/artifacts</code> is failing.
             </p>
-          </div>
-        ) : (
-          <div className="table-responsive">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Artifact ID</th>
-                  <th>Kind</th>
-                  <th>Relative Path</th>
-                  <th>SHA-256 Digest</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
+          ) : loading ? (
+            <>
+              <Skeleton variant="rows" rows={4} testId="artifacts-loading" />
+              <p className="sys-note">Loading Artifacts Registry…</p>
+            </>
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              testId="artifacts-empty"
+              icon={<ArtifactsIcon size={24} />}
+              title="No Artifacts Registered"
+              description={
+                <>
+                  No deliverables match the current filter. Approved{' '}
+                  <code className="inline-code">make_xlsx</code>,{' '}
+                  <code className="inline-code">make_docx</code>,{' '}
+                  <code className="inline-code">make_pptx</code>, and sandbox outputs appear here automatically.
+                </>
+              }
+            />
+          ) : (
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>Artifact ID</TableHeaderCell>
+                  <TableHeaderCell>Kind</TableHeaderCell>
+                  <TableHeaderCell>Relative Path</TableHeaderCell>
+                  <TableHeaderCell>SHA-256 Digest</TableHeaderCell>
+                  <TableHeaderCell>Action</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {filtered.map((art) => (
-                  <tr key={art.id} data-testid={`artifact-row-${art.id}`}>
-                    <td className="font-mono">{art.id}</td>
-                    <td>
-                      <span className="badge">{art.kind}</span>
-                    </td>
-                    <td className="font-mono" style={{ whiteSpace: 'nowrap' }}>{art.path}</td>
-                    <td className="font-mono text-muted" style={{ wordBreak: 'break-all' }}>
-                      {art.sha256}
-                    </td>
-                    <td>
-                      <button
+                  <TableRow key={art.id} data-testid={`artifact-row-${art.id}`}>
+                    <TableCell mono>{art.id}</TableCell>
+                    <TableCell>
+                      <Badge tone="muted">{art.kind}</Badge>
+                    </TableCell>
+                    <TableCell mono>{art.path}</TableCell>
+                    <TableCell mono>{art.sha256}</TableCell>
+                    <TableCell>
+                      <Button
                         type="button"
-                        className="btn-primary"
+                        variant="primary"
+                        size="sm"
                         onClick={() => void handleDownload(art)}
                       >
                         Download
-                      </button>
-                    </td>
-                  </tr>
+                      </Button>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-    </div>
+              </TableBody>
+            </Table>
+          )}
+        </div>
+      </Card>
+    </PageFrame>
   );
 };

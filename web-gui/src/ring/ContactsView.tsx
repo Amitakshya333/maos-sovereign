@@ -2,6 +2,15 @@
 // Reused standalone (#/contacts), as a Mail tab, and in Settings -> People -> Contacts.
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  ErrorState,
+  Input,
+  PageFrame,
+  Skeleton,
+} from '../components/kit';
 import { applyContactPatch, removeContactFromList, validateContactInput } from './mailModel';
 import { addContact, deleteContact, listContacts, patchContact } from './ringClient';
 import type { RingContact } from './ringTypes';
@@ -132,32 +141,29 @@ export const ContactsView: React.FC<{ embedded?: boolean }> = ({ embedded = fals
     prefix: string,
   ) => (
     <>
-      <input
-        className="cw-mail-input"
+      <Input
         type="text"
         value={draft.name}
         onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
         placeholder="Name"
         aria-label={`${prefix} contact name`}
       />
-      <input
-        className="cw-mail-input"
+      <Input
         type="email"
+        mono
         value={draft.email}
         onChange={(e) => setDraft((d) => ({ ...d, email: e.target.value }))}
         placeholder="name@maos.local"
         aria-label={`${prefix} contact email`}
       />
-      <input
-        className="cw-mail-input"
+      <Input
         type="text"
         value={draft.role}
         onChange={(e) => setDraft((d) => ({ ...d, role: e.target.value }))}
         placeholder="Role (optional)"
         aria-label={`${prefix} contact role`}
       />
-      <input
-        className="cw-mail-input"
+      <Input
         type="text"
         value={draft.aliases}
         onChange={(e) => setDraft((d) => ({ ...d, aliases: e.target.value }))}
@@ -168,28 +174,30 @@ export const ContactsView: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   );
 
   const body = (
-    <>
+    <div className="cw-contacts-embedded">
       <div className="cw-mail-form-row">
-        <input
-          className="cw-mail-input cw-mail-search"
+        <Input
+          className="cw-mail-search"
           type="search"
           value={q}
           onChange={(e) => setQ(e.target.value)}
           placeholder="Search contacts…"
           aria-label="Search contacts"
-          data-testid="contacts-search"
+          testId="contacts-search"
         />
       </div>
       <div className="cw-mail-form-row" data-testid="contacts-add-form">
         {draftInputs(addDraft, setAddDraft, 'New')}
-        <button type="button" className="cw-btn cw-btn-primary" disabled={busy} onClick={() => void handleAdd()}>
+        <Button variant="primary" size="sm" disabled={busy} onClick={() => void handleAdd()}>
           Add contact
-        </button>
+        </Button>
       </div>
       {error && (
-        <div className="cw-mail-error" role="alert">
-          {error}
-        </div>
+        <ErrorState
+          title="Could not update contacts"
+          message={error}
+          onRetry={() => void load()}
+        />
       )}
       {note && (
         <div className="cw-mail-meta-line" role="status">
@@ -197,67 +205,100 @@ export const ContactsView: React.FC<{ embedded?: boolean }> = ({ embedded = fals
         </div>
       )}
       {loading && contacts.length === 0 ? (
-        <div className="cw-mail-empty">Loading contacts…</div>
+        <Skeleton variant="rows" rows={4} />
       ) : contacts.length === 0 ? (
-        <div className="cw-mail-empty">No contacts yet. Add one above.</div>
+        <EmptyState title="No contacts yet" description="Add a contact using the form above." />
       ) : (
-        contacts.map((c) =>
-          editingId === c.id ? (
-            <div key={c.id} className="cw-contacts-row" data-testid={`contact-edit-${c.id}`}>
-              {draftInputs(editDraft, setEditDraft, 'Edit')}
-              <button type="button" className="cw-btn cw-btn-primary" disabled={busy} onClick={() => void saveEdit(c.id)}>
-                Save
-              </button>
-              <button type="button" className="cw-btn" disabled={busy} onClick={() => setEditingId(null)}>
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <div key={c.id} className="cw-contacts-row" data-testid={`contact-row-${c.id}`}>
-              <div className="cw-contacts-main">
-                <span className="cw-contacts-name">{c.name}</span>
-                <span className="cw-contacts-email">
-                  {c.email}
-                  {c.role ? ` · ${c.role}` : ''}
-                  {c.aliases ? ` · ${c.aliases}` : ''}
-                </span>
+        <div className="cw-contacts-list">
+          {contacts.map((c) =>
+            editingId === c.id ? (
+              <div key={c.id} className="cw-contacts-row" data-testid={`contact-edit-${c.id}`}>
+                {draftInputs(editDraft, setEditDraft, 'Edit')}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void saveEdit(c.id)}
+                >
+                  Save
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setEditingId(null)}
+                >
+                  Cancel
+                </Button>
               </div>
-              {confirmDeleteId === c.id ? (
-                <>
-                  <button type="button" className="cw-btn cw-btn-primary" disabled={busy} onClick={() => void handleDelete(c.id)}>
-                    Confirm delete
-                  </button>
-                  <button type="button" className="cw-btn" disabled={busy} onClick={() => setConfirmDeleteId(null)}>
-                    Cancel
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button type="button" className="cw-btn" disabled={busy} onClick={() => startEdit(c)}>
-                    Edit
-                  </button>
-                  <button type="button" className="cw-btn" disabled={busy} onClick={() => setConfirmDeleteId(c.id)}>
-                    Delete
-                  </button>
-                </>
-              )}
-            </div>
-          ),
-        )
+            ) : (
+              <div key={c.id} className="cw-contacts-row" data-testid={`contact-row-${c.id}`}>
+                <div className="cw-contacts-main">
+                  <span className="cw-contacts-name">{c.name}</span>
+                  <span className="cw-contacts-email">
+                    {c.email}
+                    {c.role ? ` · ${c.role}` : ''}
+                    {c.aliases ? ` · ${c.aliases}` : ''}
+                  </span>
+                </div>
+                {confirmDeleteId === c.id ? (
+                  <>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void handleDelete(c.id)}
+                    >
+                      Confirm delete
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => startEdit(c)}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteId(c.id)}
+                    >
+                      Delete
+                    </Button>
+                  </>
+                )}
+              </div>
+            ),
+          )}
+        </div>
       )}
-    </>
+    </div>
   );
 
   if (embedded) {
     return <div data-testid="contacts-view">{body}</div>;
   }
   return (
-    <div className="cw-mail-page" data-testid="contacts-view">
-      <header className="cw-mail-head">
-        <h1>Contacts</h1>
-        <span className="cw-mail-pill">Your address book</span>
-      </header>
+    <PageFrame
+      title="Contacts"
+      subtitle="Your caller-scoped address book."
+      actions={<Badge tone="muted">Your address book</Badge>}
+      testId="contacts-view"
+    >
       {body}
-    </div>
+    </PageFrame>
   );
 };
